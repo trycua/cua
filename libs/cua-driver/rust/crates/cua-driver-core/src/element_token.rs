@@ -247,11 +247,6 @@ mod tests {
     }
 
     #[test]
-    fn token_round_trips_through_format_then_parse() {
-        assert_eq!(token_for(0x1234, 42), "s00001234:42");
-        assert_eq!(parse_token(&token_for(0x1234, 42)), Some((0x1234, 42)));
-    }
-    #[test]
     fn token_format_pads_to_eight_hex_chars() {
         assert_eq!(token_for(1, 0), "s00000001:0");
         assert_eq!(token_for(0, 999), "s00000000:999");

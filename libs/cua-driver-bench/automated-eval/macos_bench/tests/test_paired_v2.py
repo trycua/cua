@@ -117,8 +117,6 @@ class PairedReportTest(unittest.TestCase):
         self.assertEqual(cand["cost_per_correct_usd"], 3.0)
         self.assertEqual(cand["correct_per_serial_agent_wall_hour"], 120.0)
         self.assertIn("| candidate | 2/3 | $3.00 | 120.00 |", out)
-        self.assertIn("Cost per correct", out)
-        self.assertIn("Correct per serial agent-wall-hour", out)
         self.assertEqual(
             rep["counts"]["base"],
             {

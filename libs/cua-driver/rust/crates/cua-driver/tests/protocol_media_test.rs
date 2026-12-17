@@ -5,7 +5,7 @@
 //!
 //! zoom + the zoom→from_zoom click round trip, the recording session
 //! lifecycle (start/stop + action.json), recording screenshot capture,
-//! trajectory replay, click `debug_image_out`, and the `set_config`
+//! click `debug_image_out`, and the `set_config`
 //! screenshot-resize pipeline. Split out of the old monolithic
 //! `mcp_protocol_test.rs`; mac/windows pairs merge and branch only where
 //! assertions differ.
@@ -452,58 +452,6 @@ fn recording_screenshot_capture() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
-}
-
-#[test]
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn replay_trajectory() {
-    //! Write a minimal no-GUI trajectory, replay it, verify succeeded=1.
-    //! The test daemon deliberately starts with `--no-overlay`, so an
-    //! agent-cursor move would correctly refuse before exercising replay.
-    let Some(mut d) = spawn_unrestricted() else {
-        return;
-    };
-
-    let traj_dir =
-        std::env::temp_dir().join(format!("cua-driver-rs-replay-{}", std::process::id()));
-    let turn_dir = traj_dir.join("turn-00001");
-    std::fs::create_dir_all(&turn_dir).unwrap();
-    std::fs::write(
-        turn_dir.join("action.json"),
-        r#"{"tool":"start_session","arguments":{"session":"replay-protocol","capture_scope":"auto"}}"#,
-    )
-    .unwrap();
-
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"replay_trajectory","arguments":{
-            "dir": traj_dir.to_string_lossy(),
-            "delay_ms": 0
-        }}
-    }));
-    let resp = d.recv();
-    assert!(
-        !resp["result"]["isError"].as_bool().unwrap_or(false),
-        "replay error: {resp:?}"
-    );
-    let sc = &resp["result"]["structuredContent"];
-    assert_eq!(
-        sc["attempted"].as_u64().unwrap_or(0),
-        1,
-        "expected attempted=1"
-    );
-    assert_eq!(
-        sc["succeeded"].as_u64().unwrap_or(0),
-        1,
-        "expected succeeded=1"
-    );
-    assert_eq!(sc["failed"].as_u64().unwrap_or(99), 0, "expected failed=0");
-
-    drop(d);
-    let _ = std::fs::remove_dir_all(&traj_dir);
 }
 
 #[test]

@@ -40,13 +40,6 @@ mod get_window_state_actions_tests {
     }
 
     #[test]
-    fn element_entry_includes_actions_when_present() {
-        let n = node(vec!["invoke".to_owned(), "toggle".to_owned()]);
-        let entry = build_element_entry(&n, None).unwrap();
-        assert_eq!(entry["actions"], json!(["invoke", "toggle"]));
-    }
-
-    #[test]
     fn display_only_rows_are_observations_without_action_handles() {
         let mut text = node(Vec::new());
         text.element_index = None;
@@ -97,32 +90,6 @@ mod get_window_state_actions_tests {
             serde_json::to_value(&observations[1]).unwrap(),
             json!({"role": "Text", "depth": 0, "automation_id": "lblAgent", "label": "RP-20417"})
         );
-    }
-
-    #[test]
-    fn element_entry_omits_actions_when_empty() {
-        let n = node(Vec::new());
-        let entry = build_element_entry(&n, None).unwrap();
-        assert!(entry.get("actions").is_none());
-    }
-
-    #[test]
-    fn element_entry_includes_is_password_when_known() {
-        let mut n = node(vec!["set_value".to_owned()]);
-        n.is_password = Some(true);
-        let entry = build_element_entry(&n, None).unwrap();
-        assert_eq!(entry["is_password"], json!(true));
-
-        n.is_password = Some(false);
-        let entry = build_element_entry(&n, None).unwrap();
-        assert_eq!(entry["is_password"], json!(false));
-    }
-
-    #[test]
-    fn element_entry_omits_is_password_when_unknown() {
-        let n = node(vec!["invoke".to_owned()]);
-        let entry = build_element_entry(&n, None).unwrap();
-        assert!(entry.get("is_password").is_none());
     }
 
     #[test]

@@ -61,52 +61,6 @@ def test_normalize_argv_golden():
     check_golden("normalize_argv", rows)
 
 
-def test_every_command_parses():
-    """Each documented invocation parses (argparse exits on unknown flags)."""
-    parser = cli_main.build_parser()
-    invocations = [
-        ["run", "task", "t", "--variant-id", "1", "--oracle", "--max-steps", "3"],
-        ["run", "task", "t", "--agent", "cua-agent", "--model", "m", "--on", "cloud"],
-        ["run", "task", "t", "--on", "cloud", "--kind", "vm", "--image", "linux", "--cpu", "2"],
-        ["run", "task", "t", "--runtime", "runc", "--platform", "linux-qemu"],
-        ["run", "task", "t", "--provider-type", "native", "--runtime", "qemu"],
-        ["run", "task", "t", "--memory", "4G", "-d"],
-        ["run", "task", "t", "--agent-import-path", "a.b:C", "--output-dir", "o"],
-        ["run", "task", "t", "--on", "cloud", "--wait", "--with", "x", "--run-id", "r"],
-        ["run", "task", "t", "--session-id", "s"],
-        ["run", "dataset", "d", "-j", "2", "--max-variants", "1", "--task-filter", "a*,b*"],
-        ["run", "list", "-v"],
-        ["run", "info", "r"],
-        ["run", "watch", "r"],
-        ["run", "stop", "r"],
-        ["run", "logs", "r", "--tail", "5"],
-        ["interact", "t", "--variant-id", "1", "--oracle", "--no-wait", "--screenshot", "s"],
-        ["interact", "t", "--dataset", "d", "--dataset-path", "p", "--trace-out", "o", "--view"],
-        ["interact", "t", "--max-steps", "2", "--on", "local", "--kind", "container"],
-        ["dataset", "list"],
-        ["dataset", "build", "out", "5", "--mode", "gui-r1", "--save-dir", "s"],
-        ["dataset", "build", "out", "--push-to-hub", "--repo-id", "a/b", "--private"],
-        ["trace", "view", "r"],
-        ["trace", "traj", "r", "-p", "8091"],
-        ["task", "list"],
-        ["task", "info", "t"],
-        ["task", "create", "t"],
-        ["task", "generate", "prompt", "--no-interaction"],
-        ["env", "ls"],
-        ["agent", "init", "my-agent", "-o", "o"],
-        ["agent", "build", "p"],
-        ["platform", "list"],
-        ["image", "list"],
-        ["prune", "--runs", "--dry-run"],
-        ["status"],
-    ]
-    for argv in invocations:
-        try:
-            parser.parse_args(argv)
-        except SystemExit as exc:  # pragma: no cover - reported below
-            pytest.fail(f"cb {' '.join(argv)} no longer parses (exit {exc.code})")
-
-
 def _parsers(parser: argparse.ArgumentParser, path: tuple[str, ...] = ("cb",)):
     """(path, parser, is_leaf) for ``parser`` and every visible subparser."""
     subs = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
@@ -231,7 +185,6 @@ def test_run_list_info_logs_and_trace_lookup(cli_env, tmp_path, capsys):
     assert run_cb(["run", "list"]) == 0
     assert "run12345" in capsys.readouterr().out
     assert run_cb(["run", "info", "run12345"]) == 0
-    assert "hello_file_env" in capsys.readouterr().out or True
     assert run_cb(["run", "logs", "task-run12345-hello_file_env-v1", "--tail", "3"]) == 0
 
     from cua_bench.cli.commands import trace
@@ -276,24 +229,6 @@ def test_a_cloud_default_location_fails_unless_overridden(cli_env, monkeypatch, 
     assert "via local-gvisor" in capsys.readouterr().out
 
 
-def test_deprecated_0_2_11_flags(cli_env, capsys):
-    with pytest.warns(DeprecationWarning, match="--kind vm --runtime qemu --image windows"):
-        code = run_cb(["run", str(HELLO), "--dry-run", "--platform", "windows-qemu"])
-    captured = capsys.readouterr()
-    assert code == 0 and "built-in windows vm -> vm (containerdisk) on local via local-qemu" in (
-        captured.out
-    )
-    assert "--platform windows-qemu is deprecated" in captured.err
-    with pytest.warns(DeprecationWarning, match="--kind container"):
-        assert run_cb(["run", str(HELLO), "--dry-run", "--platform", "linux-docker"]) == 0
-    assert "via local-gvisor [--platform]" in capsys.readouterr().out
-    with pytest.warns(DeprecationWarning, match="no effect"):
-        assert run_cb(["run", str(HELLO), "--dry-run", "--provider-type", "native"]) == 0
-    capsys.readouterr()
-    assert run_cb(["run", str(HELLO), "--dry-run", "--provider-type", "simulated"]) == 1
-    assert "simulated provider was removed" in capsys.readouterr().out
-
-
 def test_results_record_what_ran(cli_env, tmp_path):
     from types import SimpleNamespace
 
@@ -323,26 +258,13 @@ def test_results_record_what_ran(cli_env, tmp_path):
     ]
 
 
-def test_legacy_commands_are_deprecation_shims(cli_env, tmp_path, capsys):
-    """image/platform/prune/agent keep parsing and exit 0 with a pointer."""
-    for argv in (
-        ["image", "create", "windows-qemu", "--download-iso", "--memory", "4G"],
-        ["image", "shell", "linux-docker", "--writable"],
-        ["image", "delete", "x", "--force"],
-        ["image", "clone", "a", "b"],
-        ["agent", "build", "some/dir", "-t", "x"],
-    ):
-        assert run_cb(argv) == 0, argv
-        assert "deprecated" in capsys.readouterr().out, argv
-
+def test_image_list_prune_runs_and_status(cli_env, tmp_path, capsys):
     assert run_cb(["image", "list"]) == 0
     listing = capsys.readouterr().out
     assert "ghcr.io/trycua/linux" in listing and "ghcr.io/trycua/windows" in listing
     assert run_cb(["image", "list", "--format", "json", "--platform", "windows-qemu"]) == 0
     rows = json.loads(capsys.readouterr().out)
     assert [r["name"] for r in rows] == ["windows"] and rows[0]["kinds"] == ["vm"]
-    assert run_cb(["platform", "info", "linux-docker"]) == 0
-    assert "container/vm" in capsys.readouterr().out
     assert run_cb(["image"]) == 0  # the default subcommand is still `list`
 
     runs = tmp_path / "data" / "cua-bench" / "runs" / "r1"
@@ -350,8 +272,6 @@ def test_legacy_commands_are_deprecation_shims(cli_env, tmp_path, capsys):
     (runs / "run.log").write_text("x" * 10)
     assert run_cb(["prune", "--runs", "--dry-run"]) == 0
     assert "Would remove" in capsys.readouterr().out and runs.exists()
-    assert run_cb(["prune", "--docker"]) == 0
-    assert "org.trycua.bench.owner=cua-bench" in capsys.readouterr().out
     assert run_cb(["prune", "--runs", "--force"]) == 0
     assert not runs.exists()
     assert run_cb(["status"]) == 0

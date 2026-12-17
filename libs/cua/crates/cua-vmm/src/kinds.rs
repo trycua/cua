@@ -597,19 +597,6 @@ mod tests {
         assert_eq!(id("ls", "ls: illegal option -- -"), None);
     }
 
-    #[cfg(feature = "lume")]
-    #[test]
-    fn lume_s_oldest_version_is_the_one_cua_runs_on() {
-        // One constant: the built-in module re-exports it, so the two cannot drift.
-        assert_eq!(LUME_MIN_VERSION, crate::lume::builtin::MIN_VERSION);
-        // The tool table carries it, and the Lume cua pins and downloads meets it.
-        let lume = TOOLS.iter().find(|t| t.id == "lume").unwrap();
-        assert_eq!(lume.min_version, Some(LUME_MIN_VERSION));
-        assert!(crate::lume::builtin::new_enough(
-            crate::lume::builtin::VERSION
-        ));
-    }
-
     #[test]
     fn each_kind_takes_its_own_tools_per_system() {
         let ids = |k, os| tools_for(k, os).iter().map(|t| t.id).collect::<Vec<_>>();

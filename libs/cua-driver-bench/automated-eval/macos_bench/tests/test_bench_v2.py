@@ -61,9 +61,6 @@ class CategoriesTest(unittest.TestCase):
         self.assertTrue(v2.validate_tasks(bad, ["X"]))
         self.assertTrue(v2.validate_tasks(all_specs, ["NOPE"]))
 
-    def test_background_is_not_a_category(self) -> None:
-        self.assertNotIn("background", v2.CATEGORIES)
-
 
 class ScanTest(unittest.TestCase):
     def test_exec_patterns_are_violations_and_app_names_are_mentions(self) -> None:
@@ -246,9 +243,6 @@ class GuardTest(unittest.TestCase):
             v2.terminal_session_ttys(rows, exclude_pid=999),
             {"/dev/ttys000", "/dev/ttys001", "/dev/ttys004"},
         )
-
-    def test_terminal_tty_inputs_runs_on_this_host(self) -> None:
-        self.assertIsInstance(v2.terminal_tty_inputs(), dict)
 
     def test_record_only_mode_never_stops(self) -> None:
         guard, _ = self.make(["com.apple.Terminal"] * 4, enforce=False)

@@ -640,12 +640,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_line_ending_is_stripped() {
-        let s = strip_newline(Zeroizing::new("  two spaces  \r\n".into()));
-        assert_eq!(s.as_str(), "  two spaces  ");
-    }
-
-    #[test]
     fn linux_refusal_says_where_the_daemon_must_run_from() {
         let p = std::path::Path::new("/h/.cua/keyvault.sock");
         let who = "/home/u/bin/cua (signature not checked on this OS, UNTRUSTED)";

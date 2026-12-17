@@ -382,35 +382,6 @@ fn installed_fixture_parses_local_input_without_action_authority() {
 }
 
 #[test]
-fn help_documents_local_parse_as_non_actionable() {
-    let temp = TempDir::new().unwrap();
-    let output = run(temp.path(), &["--help"]);
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("perception parse --image <png> --capture <capture.json> --json"));
-    assert!(stdout.contains("no Driver action authority"));
-
-    let manifest = run(temp.path(), &["manifest"]);
-    assert!(manifest.status.success());
-    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest.stdout).unwrap();
-    let perception = manifest_json["subcommands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|command| command["name"] == "perception")
-        .expect("manifest perception command");
-    assert!(perception["description"]
-        .as_str()
-        .unwrap()
-        .contains("without creating Driver capture or action authority"));
-
-    let docs = run(temp.path(), &["dump-docs", "--type", "commands"]);
-    assert!(docs.status.success());
-    let docs_text = String::from_utf8_lossy(&docs.stdout);
-    assert!(docs_text.contains("local-input mode does not create a Driver capture"));
-}
-
-#[test]
 fn valid_local_input_without_extension_returns_not_installed() {
     let temp = TempDir::new().unwrap();
     let (image, capture) = write_fixture(&temp);

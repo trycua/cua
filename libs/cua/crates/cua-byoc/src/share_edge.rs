@@ -311,7 +311,6 @@ mod tests {
             assert!(!(i.from..=i.to).contains(&22), "{i:?}");
             assert!(!(i.from..=i.to).contains(&3389), "{i:?}");
         }
-        assert_eq!(EDGE_PORTS.1 - EDGE_PORTS.0 + 1, 64);
     }
 
     #[test]

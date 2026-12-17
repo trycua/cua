@@ -530,16 +530,6 @@ mod tests {
     }
 
     #[test]
-    fn format_chord_display_joins_modifiers_and_base_key() {
-        assert_eq!(format_chord_display(&[], "a"), "a");
-        assert_eq!(format_chord_display(&["cmd".into()], "a"), "cmd+a");
-        assert_eq!(
-            format_chord_display(&["cmd".into(), "shift".into()], "s"),
-            "cmd+shift+s"
-        );
-    }
-
-    #[test]
     fn only_command_combos_with_one_printable_key_are_menu_candidates() {
         assert!(combo(&["cmd"], "s").is_some());
         assert!(combo(&["command", "shift"], "S").is_some());

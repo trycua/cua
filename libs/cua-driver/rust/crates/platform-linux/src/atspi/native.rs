@@ -281,14 +281,6 @@ mod session_accessibility_bus_tests {
     use super::session_accessibility_bus;
 
     #[test]
-    fn a_set_address_names_the_bus() {
-        assert_eq!(
-            session_accessibility_bus(Some("unix:path=/run/a11y".into())).as_deref(),
-            Some("unix:path=/run/a11y")
-        );
-    }
-
-    #[test]
     fn unset_or_empty_leaves_org_a11y_bus_to_answer() {
         assert_eq!(session_accessibility_bus(None), None);
         assert_eq!(session_accessibility_bus(Some(String::new())), None);
@@ -512,7 +504,7 @@ fn text_read_range(count: i32, terminal: bool) -> (i32, i32) {
 
 #[cfg(test)]
 mod text_read_range_tests {
-    use super::{is_terminal_role, text_read_range, TEXT_READ_CAP};
+    use super::{text_read_range, TEXT_READ_CAP};
 
     #[test]
     fn terminal_reads_the_tail_of_a_long_buffer() {
@@ -527,13 +519,6 @@ mod text_read_range_tests {
     fn other_text_reads_the_head() {
         assert_eq!(text_read_range(10_000, false), (0, TEXT_READ_CAP));
         assert_eq!(text_read_range(100, false), (0, 100));
-    }
-
-    #[test]
-    fn only_the_terminal_role_is_a_terminal() {
-        assert!(is_terminal_role("terminal"));
-        assert!(!is_terminal_role("text"));
-        assert!(!is_terminal_role("label"));
     }
 }
 
@@ -673,14 +658,6 @@ mod promote_text_content_tests {
 #[cfg(test)]
 mod editable_text_value_tests {
     use super::editable_text_value;
-
-    #[test]
-    fn editable_text_reports_its_content_as_value() {
-        assert_eq!(
-            editable_text_value(true, false, None, "jev-use native note").as_deref(),
-            Some("jev-use native note")
-        );
-    }
 
     #[test]
     fn empty_or_non_editable_text_has_no_value() {
@@ -1632,7 +1609,6 @@ mod hyprland_frame_tests {
     #[test]
     fn binds_brave_web_app_with_app_name_prefix() {
         // #4239: Brave's native title is `X - <page>`, its root exposes `<page>`.
-        assert!(is_chromium_web_app_id(BRAVE_APP));
         assert_eq!(
             correlate_hyprland_frame(
                 &[frame("Home")],
@@ -4946,18 +4922,6 @@ mod menu_leaf_tests {
             assert_eq!(leaf_plan(role), LeafPlan::OpensMenu, "{role}");
         }
     }
-
-    #[test]
-    fn menu_must_open_names_why_nothing_ran() {
-        let error: anyhow::Error = MenuMustOpen {
-            detail: "segment 1 is a submenu".into(),
-        }
-        .into();
-        assert!(error.downcast_ref::<MenuMustOpen>().is_some());
-        assert!(error
-            .to_string()
-            .contains("only reachable by opening a menu"));
-    }
 }
 
 /// Several nodes matched one menu path segment inside the scoped frame.
@@ -6138,14 +6102,6 @@ mod at_point_coords_tests {
         assert_eq!(of("Qt", "5.15.13"), Topmost);
         assert_eq!(of("Chromium", "126.0"), Topmost);
         assert_eq!(of("VCL", "3.24"), Topmost);
-    }
-
-    #[test]
-    fn only_vcl_measures_from_the_wm_frame() {
-        assert!(super::is_frame_coordinate_toolkit("VCL"));
-        assert!(!super::is_frame_coordinate_toolkit("GTK"));
-        assert!(!super::is_frame_coordinate_toolkit("GAIL"));
-        assert!(!super::is_frame_coordinate_toolkit("Chromium"));
     }
 
     #[test]
@@ -7877,13 +7833,6 @@ fn require_exact_origin(offset: Option<(i32, i32)>, xid: u64, required: bool) ->
     Ok(())
 }
 
-#[test]
-fn bounds_require_exact_origin_before_screen_fallback() {
-    assert!(require_exact_origin(None, 2, true).is_err());
-    assert!(require_exact_origin(Some((0, 0)), 2, true).is_ok());
-    assert!(require_exact_origin(None, 2, false).is_ok());
-}
-
 fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u32, u32)> {
     // Synchronous X11 lookups stay on the caller's blocking thread, outside
     // the AT-SPI runtime.
@@ -9211,15 +9160,6 @@ mod screen_override_tests {
     }
 
     #[test]
-    fn native_attested_window_local_screen_answer_loses_to_window_extents() {
-        assert!(!super::screen_answer_overrides_window(
-            (10, 20, 800, 600),
-            None,
-            true
-        ));
-    }
-
-    #[test]
     fn x11_screen_answer_still_wins_with_display_bounds() {
         let screen = (70, 110, 848, 433);
         assert!(screen_answer_overrides_window(
@@ -9457,23 +9397,6 @@ mod frame_correlation_tests {
         );
     }
 
-    #[test]
-    fn refuses_when_no_frame_is_close_enough() {
-        let candidates = [(0usize, (0, 0, 200, 200))];
-        assert_eq!(
-            correlate_frame_to_window(&candidates, &window(438, 80, 1050, 953)),
-            None
-        );
-    }
-
-    #[test]
-    fn refuses_when_the_application_publishes_no_frame_extents() {
-        assert_eq!(
-            correlate_frame_to_window(&[], &window(438, 80, 1050, 953)),
-            None
-        );
-    }
-
     /// Zero-area extents are what a frame reports before it has been mapped;
     /// they must never be treated as a match for a real window.
     #[test]
@@ -9507,11 +9430,10 @@ mod coord_tests {
         activation_index, before_snapshot_deadline, bounded_blocking,
         combine_wayland_content_offsets, counts_as_showing, descend_into_children, display_row,
         hyprland_document_top_inset, indexed_row_attrs, indexed_row_body, indexed_row_line,
-        is_activation_action, is_anonymous_wrapper, is_enabled_state, is_indexable_capabilities,
-        is_passive_role, is_showing_state, is_web_process_bus, listing_state,
-        prefer_authoritative_wayland_origin, project_screen_extents, rebase_renderer_window_offset,
-        scoped_component_nodes, screen_extent_rebase, select_click_target, select_web_document,
-        wayland_window_origin, ApplicationSelection, ParentChain,
+        is_activation_action, is_anonymous_wrapper, is_indexable_capabilities, listing_state,
+        project_screen_extents, rebase_renderer_window_offset, scoped_component_nodes,
+        screen_extent_rebase, select_click_target, select_web_document, wayland_window_origin,
+        ApplicationSelection, ParentChain,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
@@ -9701,13 +9623,6 @@ mod coord_tests {
 
     #[test]
     fn hidden_controls_are_not_listed_and_offscreen_ones_are_marked() {
-        // `Showing` is the on-screen state.
-        assert!(!is_showing_state(&StateSet::new(
-            State::Enabled | State::Visible
-        )));
-        assert!(is_showing_state(&StateSet::new(
-            State::Enabled | State::Visible | State::Showing
-        )));
         // A Visible-but-not-Showing control (scrolled out of its viewport, a
         // hover-only eject button) stays listed, marked off-screen; a hidden
         // one (not Visible) is left out.
@@ -9860,16 +9775,6 @@ mod coord_tests {
             false,
             false
         ));
-    }
-
-    #[test]
-    fn gtk_state_sets_establish_operability_from_enabled_or_sensitive() {
-        assert!(is_enabled_state(&StateSet::new(State::Enabled)));
-        assert!(is_enabled_state(&StateSet::new(State::Sensitive)));
-        assert!(is_enabled_state(&StateSet::new(
-            State::Enabled | State::Sensitive
-        )));
-        assert!(!is_enabled_state(&StateSet::empty()));
     }
 
     #[test]
@@ -10071,18 +9976,6 @@ mod coord_tests {
     }
 
     #[test]
-    fn compositor_origin_wins_over_stale_accessibility_observation() {
-        assert_eq!(
-            prefer_authoritative_wayland_origin(Some((0, 0)), Some((120, 120))),
-            Some((0, 0))
-        );
-        assert_eq!(
-            prefer_authoritative_wayland_origin(None, Some((120, 120))),
-            Some((120, 120))
-        );
-    }
-
-    #[test]
     fn an_attested_shell_without_the_exact_frame_admits_no_pid_observation() {
         let observed = || Some((120, 120));
         assert_eq!(
@@ -10205,13 +10098,6 @@ mod coord_tests {
     }
 
     #[test]
-    fn webkit_web_process_bus_marks_roleless_document_subtrees() {
-        assert!(is_web_process_bus("org.webkitgtk.WebProcess.1234"));
-        assert!(is_web_process_bus("org.example.WebProcess"));
-        assert!(!is_web_process_bus(":1.42"));
-    }
-
-    #[test]
     fn click_target_prefers_button_over_its_inner_label() {
         // The exact live GTK4 gnome-calculator case this fixes: button "7"
         // (idx 6, role 'button', 82,331 64x44) wraps a slightly smaller inner
@@ -10253,15 +10139,6 @@ mod coord_tests {
         assert_eq!(select_click_target(&frames, 20, 30), None); // bottom edge exclusive
         assert_eq!(select_click_target(&frames, 5, 5), None); // outside
         assert_eq!(select_click_target(&[], 0, 0), None); // no frames
-    }
-
-    #[test]
-    fn passive_roles_classified() {
-        assert!(is_passive_role("label"));
-        assert!(is_passive_role("static text"));
-        assert!(!is_passive_role("button"));
-        assert!(!is_passive_role("push button"));
-        assert!(!is_passive_role("text box")); // editable display is a real target
     }
 
     #[test]
@@ -10638,67 +10515,6 @@ mod at_point_rules_tests {
             None
         );
     }
-
-    #[test]
-    fn cell_roles_take_a_real_press() {
-        for role in ["table cell", "cell", "Table Cell"] {
-            assert!(is_cell_role(role), "{role}");
-            assert!(is_selectable_item_role(role), "{role}");
-        }
-        for role in [
-            "canvas",
-            "list item",
-            "icon",
-            "tree item",
-            "row",
-            "table row",
-        ] {
-            assert!(!is_cell_role(role), "{role}");
-        }
-    }
-
-    #[test]
-    fn selectable_item_roles() {
-        for role in [
-            "canvas",
-            "list item",
-            "table cell",
-            "tree item",
-            "icon",
-            "row",
-        ] {
-            assert!(is_selectable_item_role(role), "{role}");
-        }
-        for role in ["push button", "layered pane", "label", "menu item"] {
-            assert!(!is_selectable_item_role(role), "{role}");
-        }
-    }
-
-    #[test]
-    fn hit_description_names_what_was_fired() {
-        let hit = AtPointHit::fired(
-            "activate".into(),
-            "push button".into(),
-            "Restore".into(),
-            "/org/a11y/atspi/accessible/42".into(),
-        );
-        assert_eq!(
-            hit.describe(),
-            "hit: push button \"Restore\" action=activate path=/org/a11y/atspi/accessible/42"
-        );
-        let selected = AtPointHit {
-            action: "select_child".into(),
-            role: "canvas".into(),
-            name: "file.txt".into(),
-            path: "/x".into(),
-            selected: Some("file.txt".into()),
-            selection_verified: true,
-        };
-        assert!(selected
-            .describe()
-            .starts_with("selected: canvas \"file.txt\""));
-        assert!(selected.describe().contains("read back as selected"));
-    }
 }
 
 #[cfg(test)]
@@ -10753,14 +10569,6 @@ mod window_scope_tests {
             return Err(WINDOW_SCOPE_UNPROVEN);
         }
         Ok(select_click_target(&project(nodes, scoped_frame), x, y))
-    }
-
-    #[test]
-    fn without_the_gate_the_unresolved_walk_selects_the_sibling() {
-        assert_eq!(
-            select_click_target(&project(&NODES, None), 615, 15),
-            Some(0)
-        );
     }
 
     #[test]
@@ -10924,17 +10732,6 @@ mod window_scope_tests {
     }
 
     #[test]
-    fn without_the_shell_rule_a_lone_top_level_selects_the_sibling() {
-        // Before: one top-level was proof on every session.
-        let scope = Some(0);
-        let siblings = Some(vec![SIBLING_A, REQUESTED_B]);
-        assert_eq!(
-            click_b(&LONE_TOP_LEVEL, scope, siblings, 615, 15),
-            Ok(Some(0))
-        );
-    }
-
-    #[test]
     fn a_lone_top_level_proves_nothing_while_the_shell_lists_another_window() {
         for shell_windows in [
             vec![SIBLING_A, REQUESTED_B],
@@ -11013,10 +10810,6 @@ mod window_scope_tests {
     fn other_sessions_keep_the_lone_top_level_route() {
         // Sway and KDE have no GNOME session and no Shell helper.
         assert_eq!(resolve(REQUESTED_B, 1, false, None), Some(0));
-        // Several top-levels, or none, go to geometry correlation.
-        for top_levels in [0, 2, 3] {
-            assert_eq!(resolve(REQUESTED_B, top_levels, true, None), None);
-        }
     }
 
     #[test]

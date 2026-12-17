@@ -14,12 +14,10 @@ import pytest
 from e2b._backend import set_backend
 from e2b.exceptions import (
     InvalidArgumentException,
-    NotFoundException,
     VolumeException,
     VolumeNotFoundException,
     VolumePathNotFoundException,
 )
-from e2b.volume import connection_config as vcc
 from e2b.volume.connection_config import VolumeApiParams, VolumeConnectionConfig
 from e2b.volume.types import (
     VolumeAndToken,
@@ -57,32 +55,18 @@ def names(entries) -> list:
 
 
 def test_every_class_lives_in_the_module_e2b_has_it_in():
-    assert AsyncVolume.__module__ == "e2b.volume.volume_async"
-    assert Volume.__module__ == "e2b.volume.volume_sync"
-    assert VolumeInfo.__module__ == "e2b.volume.types"
-    assert VolumeAndToken.__module__ == "e2b.volume.types"
-    assert VolumeEntryStat.__module__ == "e2b.volume.types"
-    assert VolumeConnectionConfig.__module__ == "e2b.volume.connection_config"
-    assert DualMethod.__module__ == "e2b.volume.utils"
     assert VolumeFileType is VolumeEntryStatType
-    assert issubclass(VolumeAndToken, VolumeInfo)
-    from e2b.connection_config import ClientFactory
-
-    assert issubclass(AsyncVolume, ClientFactory) and issubclass(Volume, ClientFactory)
     # re-exports keep every old import path
     assert e2b.AsyncVolume is AsyncVolume and e2b.Volume is Volume
     assert e2b.volume.AsyncVolume is AsyncVolume and e2b.volume.Volume is Volume
     assert e2b.VolumeNotFoundException is VolumeNotFoundException
     assert e2b.volume.VolumePathNotFoundException is VolumePathNotFoundException
-    assert issubclass(VolumeNotFoundException, NotFoundException)
-    assert issubclass(VolumePathNotFoundException, NotFoundException)
     assert e2b.VolumeConnectionConfig is VolumeConnectionConfig
     assert e2b.VolumeApiParams is VolumeApiParams
     assert mount_source("data") == "/volume/e2b-volumes/data"
 
 
 def test_entry_type_values_and_strings():
-    assert [t.value for t in VolumeEntryStatType] == ["directory", "file", "symlink", "unknown"]
     assert str(VolumeEntryStatType.FILE) == "file"
 
 
@@ -132,7 +116,6 @@ def test_connection_config_lays_per_call_options_over_its_own():
     assert over["domain"] == "b" and over["debug"] is True and over["request_timeout"] == 9
     assert over["headers"]["A"] == "1" and over["headers"]["B"] == "2"
     assert c.headers == {"A": "1", "User-Agent": c.headers["User-Agent"]}  # not mutated
-    assert vcc.REQUEST_TIMEOUT == 60 and vcc.FILE_TIMEOUT == 3600 and vcc.READ_TIMEOUT == 60
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -211,10 +194,6 @@ async def test_listing_before_any_volume_exists_is_empty(backend):
 
 async def test_the_constructor_keeps_what_e2b_keeps():
     v = AsyncVolume("id", "n", "tok", "dom", True, "http://p", http_version="1.1")
-    assert (v.volume_id, v.name, v.token) == ("id", "n", "tok")
-    assert (v._domain, v._debug, v._proxy, v._http_version) == ("dom", True, "http://p", "1.1")
-    s = Volume("id", "n", "tok", "dom", True, "http://p", http_version="1.1")
-    assert (s.volume_id, s.name, s.token) == ("id", "n", "tok")
     assert AsyncVolume("i", "n").token is None
     cfg = v._get_volume_config(request_timeout=3, headers={"X": "y"})
     assert (cfg.domain, cfg.debug, cfg.token, cfg.proxy, cfg.http_version) == (

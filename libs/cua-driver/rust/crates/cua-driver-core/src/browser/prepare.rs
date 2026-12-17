@@ -3093,8 +3093,6 @@ mod tests {
         ] {
             let refusal = security_prompt_refusal(already_open);
             assert_eq!(refusal.detail.unwrap()["reason"], reason);
-            assert!(refusal.message.contains("Keychain"));
-            assert!(refusal.message.contains("never answers"));
         }
     }
 

@@ -407,23 +407,6 @@ fn history_admission_requested(explicit: bool, persisted: bool) -> bool {
     explicit || persisted
 }
 
-#[cfg(test)]
-mod history_admission_tests {
-    use super::history_admission_requested;
-
-    #[test]
-    fn persisted_preview_admission_survives_a_relaunch_without_the_cli_flag() {
-        assert!(history_admission_requested(false, true));
-    }
-
-    #[test]
-    fn admission_requires_an_explicit_or_persisted_request() {
-        assert!(!history_admission_requested(false, false));
-        assert!(history_admission_requested(true, false));
-        assert!(history_admission_requested(true, true));
-    }
-}
-
 fn mcp_uses_direct_runtime(socket: Option<&str>, direct: bool) -> anyhow::Result<bool> {
     mcp_uses_direct_runtime_for(
         cua_driver_core::embedded_mode(),

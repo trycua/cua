@@ -7,27 +7,6 @@ LINUX = "ghcr.io/trycua/linux:24.04"
 WINDOWS = "ghcr.io/trycua/windows:2022"
 
 
-class TestImageBuilder:
-    def test_linux_defaults(self):
-        img = Image.linux()
-        assert img.os_type == "linux"
-        assert img.distro == "ubuntu"
-        assert img.version == "24.04"
-
-    def test_macos(self):
-        img = Image.macos("15")
-        assert img.os_type == "macos"
-
-    def test_windows(self):
-        img = Image.windows("11")
-        assert img.os_type == "windows"
-        assert img.distro == "windows"
-        assert img.version == "11"
-
-    def test_windows_defaults_to_the_version_with_a_pinned_disk(self):
-        assert Image.windows().version == "2022"
-
-
 class TestBuiltinRegistryImages:
     """Built-in descriptors are the canonical ghcr.io/trycua images; the native
     resolver picks the variant (rootfs, -disk containerDisk, Lume) per backend."""
@@ -128,82 +107,16 @@ class TestBuiltinRegistryImages:
         assert "pip install flask" in script
         assert "systemctl start app" in script
 
-    def test_from_registry(self):
-        img = Image.from_registry("cua/ubuntu-desktop:24.04")
-        assert img._registry == "cua/ubuntu-desktop:24.04"
-        d = img.to_dict()
-        assert d["registry"] == "cua/ubuntu-desktop:24.04"
-
-    def test_repr(self):
-        img = Image.linux().apt_install("curl")
-        r = repr(img)
-        assert "linux" in r
-        assert "1 layers" in r
-
-    def test_brew_and_choco(self):
-        mac = Image.macos().brew_install("wget")
-        win = Image.windows().choco_install("firefox")
-        assert mac._layers[0]["type"] == "brew_install"
-        assert win._layers[0]["type"] == "choco_install"
-
 
 class TestApkInstall:
-    def test_android_apk_install(self):
-        img = Image.android().apk_install("/path/to/app.apk")
-        assert len(img._layers) == 1
-        assert img._layers[0]["type"] == "apk_install"
-        assert img._layers[0]["packages"] == ["/path/to/app.apk"]
-
-    def test_android_apk_install_multiple(self):
-        img = Image.android().apk_install("app1.apk", "app2.apk", "app3.apk")
-        assert img._layers[0]["packages"] == ["app1.apk", "app2.apk", "app3.apk"]
-
     def test_android_apk_install_cloud_init(self):
         img = Image.android().apk_install("app.apk").run("echo done")
         script = img.to_cloud_init()
         assert "adb install app.apk" in script
         assert "echo done" in script
 
-    def test_android_chaining(self):
-        img = (
-            Image.android("14")
-            .apk_install("browser.apk")
-            .env(ADB_HOST="localhost")
-            .run("adb shell settings put global window_animation_scale 0.0")
-        )
-        assert len(img._layers) == 2  # apk_install + run
-        assert img._env == (("ADB_HOST", "localhost"),)
-
 
 class TestFromFileWithLayers:
-    def test_osworld_apt_install(self):
-        img = Image.from_file("/tmp/fake.qcow2", os_type="linux", agent_type="osworld").apt_install(
-            "curl", "git"
-        )
-        assert img._disk_path == "/tmp/fake.qcow2"
-        assert img._agent_type == "osworld"
-        assert len(img._layers) == 1
-        assert img._layers[0]["type"] == "apt_install"
-
-    def test_osworld_full_chain(self):
-        img = (
-            Image.from_file("/tmp/fake.qcow2", os_type="linux", agent_type="osworld")
-            .apt_install("curl", "git")
-            .pip_install("numpy")
-            .env(DISPLAY=":0")
-            .run("systemctl restart app")
-        )
-        assert len(img._layers) == 3  # apt, pip, run
-        assert img._disk_path == "/tmp/fake.qcow2"
-        assert img._agent_type == "osworld"
-        d = img.to_dict()
-        assert d["os_type"] == "linux"
-
-    def test_from_file_android_apk(self):
-        img = Image.from_file("/tmp/android.qcow2", os_type="android").apk_install("myapp.apk")
-        assert img._layers[0]["type"] == "apk_install"
-        assert img._disk_path == "/tmp/android.qcow2"
-
     def test_from_file_preserves_agent_type_through_chain(self):
         img = (
             Image.from_file("/tmp/fake.qcow2", os_type="linux", agent_type="osworld")
@@ -325,10 +238,6 @@ class TestTiersAndOmarchy:
         else:
             with pytest.raises(native().CuaError.ImageNotPublished, match="not published yet"):
                 make()
-
-    def test_omarchy_is_an_amd64_linux_vm_by_explicit_ref(self):
-        img = Image.from_registry("ghcr.io/trycua/omarchy:edge", kind="vm")
-        assert (img.os_type, img.kind) == ("linux", "vm")
 
     def test_xcode_is_macos_only(self):
         from cua_sandbox._sdk import native

@@ -379,16 +379,4 @@ mod tests {
         let out = colima_yaml_with_runsc("cpu: 2\n", RUNSC_PATH).unwrap();
         assert_eq!(out, format!("cpu: 2\ndocker:\n{RUNSC}\n"));
     }
-
-    #[test]
-    fn real_colima_config_parses_as_registered_if_present() {
-        let p = colima_home().join("default/colima.yaml");
-        if let Ok(y) = std::fs::read_to_string(&p) {
-            // Read-only check against the developer's config.
-            eprintln!(
-                "colima.yaml registered runsc: {}",
-                colima_yaml_with_runsc(&y, RUNSC_PATH).is_none()
-            );
-        }
-    }
 }

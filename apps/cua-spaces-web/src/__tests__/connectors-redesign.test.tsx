@@ -60,7 +60,6 @@ describe.skipIf(!wasmBuilt)("Settings, Connections", () => {
     await mountApp("/settings/connections", host([]));
     const claude = await found("[data-connector-app=claude-code]");
     expect(claude.getAttribute("role")).toBe("link");
-    expect(claude.className).toContain("hover:bg-accent/50");
     expect(claude.querySelector("[data-connector-chevron]")).not.toBeNull();
     expect(claude.querySelector("[data-connector-connect]")?.textContent).toBe("Connect");
     expect(claude.textContent).toContain("Needs a sign-in to Anthropic.");

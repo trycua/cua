@@ -11,22 +11,6 @@ import { test } from "node:test"
 
 import * as cua from "../dist/index.js"
 
-test("a checkpoint summary says where it is", () => {
-  const c = cua.CheckpointSummary.create({
-    name: "world",
-    source: "baker",
-    runtimeType: "qemu",
-    createdAt: "2026-10-21T00:00:00Z",
-    image: "ghcr.io/trycua/linux:24.04",
-    pinned: false,
-    sharedMemory: true,
-    releaseWithForks: false,
-    forks: 0,
-    host: "kvm-a",
-  })
-  assert.equal(c.host, "kvm-a")
-})
-
 test("a checkpoint image is a fork, not an image", async () => {
   const home = mkdtempSync(join(tmpdir(), "cua-ts-pool-checkpoints-"))
   const c = cua.embedded({

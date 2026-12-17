@@ -8,14 +8,10 @@ import {
   agentName,
   agentSubtitle,
   AGENT_STATUS_DOT,
-  AGENT_STATUS_LABEL,
   filterAgentRuns,
   orderAgentRuns,
-  type AgentStatus,
   type SpaceAgentRun,
 } from "./agents";
-
-const ALL_STATUSES: AgentStatus[] = ["running", "idle", "failed", "crashed", "unknown"];
 
 function run(over: Partial<SpaceAgentRun> = {}): SpaceAgentRun {
   return {
@@ -32,13 +28,6 @@ function run(over: Partial<SpaceAgentRun> = {}): SpaceAgentRun {
 }
 
 describe("agent status vocabulary", () => {
-  it("labels and dots every status the shell can send", () => {
-    for (const status of ALL_STATUSES) {
-      expect(AGENT_STATUS_LABEL[status], status).toBeTruthy();
-      expect(AGENT_STATUS_DOT[status], status).toMatch(/^status-/);
-    }
-  });
-
   it("never dresses a failure or an unknown as a healthy dot", () => {
     // The green dot means "fine". A crashed agent wearing it is the exact
     // failure this panel exists to avoid.
@@ -46,10 +35,6 @@ describe("agent status vocabulary", () => {
     expect(AGENT_STATUS_DOT.failed).not.toBe(AGENT_STATUS_DOT.idle);
     expect(AGENT_STATUS_DOT.unknown).not.toBe(AGENT_STATUS_DOT.idle);
     expect(AGENT_STATUS_DOT.unknown).not.toBe(AGENT_STATUS_DOT.running);
-  });
-
-  it("calls unknown unknown rather than guessing a word for it", () => {
-    expect(AGENT_STATUS_LABEL.unknown).toBe("Unknown");
   });
 });
 

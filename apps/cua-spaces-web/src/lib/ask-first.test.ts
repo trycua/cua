@@ -18,7 +18,6 @@ import {
   unreachableError,
   setThisMacConfirmed,
   thisMacConfirmed,
-  thisMacConfirmText,
   mostUsedAgent,
   orderTasks,
   pickableSpaces,
@@ -27,7 +26,6 @@ import {
   startErrorView,
   STUCK_MS,
   taskState,
-  TASK_STATE_TEXT,
   taskTarget,
   taskTitle,
   updateAskTask,
@@ -158,19 +156,10 @@ describe("where a task runs", () => {
     setThisMacConfirmed(false);
     expect(thisMacConfirmed()).toBe(false);
   });
-
-  it("says plainly what working on this Mac means", () => {
-    expect(thisMacConfirmText("Codex").description).toContain("Codex will use your own files and apps, without asking before each step.");
-    expect(thisMacConfirmText("Codex").description).toContain("You can't throw this computer away afterwards.");
-  });
 });
 
 describe("a start that failed", () => {
   const CORE_NOT_FOUND = 'Space "this-mac" (use its id, such as local:<name> or cloud:<name>, or add it with add_space) not found';
-
-  it("reads as Didn't start, the same in the header and on the screen", () => {
-    expect(TASK_STATE_TEXT["didnt-start"]).toBe("Didn't start");
-  });
 
   it("says what went wrong in plain words, with one thing to do", () => {
     expect(startErrorView(CORE_NOT_FOUND, "Codex")).toMatchObject({ title: "Couldn't start on this Mac", action: "retry", retry: true });

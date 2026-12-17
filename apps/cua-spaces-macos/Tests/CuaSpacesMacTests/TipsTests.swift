@@ -14,23 +14,6 @@ import Testing
 struct TipsTests {
     private func settingsOnDisk(_ m: AppModel) -> AppSettings { appSettingsLoad(path: m.settingsPath) }
 
-    @Test func theSidebarHasNoTip() {
-        // Its only tip was a CLI flag (`cua create --on auto`): it lives in the CLI docs now.
-        let none = AppTipsState(off: false, done: [])
-        #expect(AppModel.sidebarTip(machinesOnline: 1, tips: none) == nil)
-        #expect(AppModel.sidebarTip(machinesOnline: 2, tips: none) == nil)
-    }
-
-    @Test func closingTheTipKeepsItClosedAcrossLaunches() async {
-        let m = ViewModelTests().makeModel()
-        await m.refresh()
-        #expect(m.sidebarTip == nil, "the fixtures have one computer online")
-        m.sendTips(.close(id: "on-auto"))
-        #expect(m.settings.tips.done == ["on-auto"])
-        #expect(settingsOnDisk(m).tips.done == ["on-auto"])
-        #expect(AppModel.sidebarTip(machinesOnline: 3, tips: m.settings.tips) == nil)
-    }
-
     @Test func sharingASpaceFinishesTheShareTip() {
         let m = ViewModelTests().makeModel()
         m.sendTips(.shared)

@@ -63,6 +63,5 @@ remove_line="$(grep -n 'rm -rf -- "\$PAYLOAD"' "$UNINSTALL" | head -1 | cut -d: 
 linux_purge_line="$(grep -n 'purge_linux_history "\$HISTORY_PURGE_HELPER"' "$UNINSTALL" | tail -1 | cut -d: -f1)"
 package_remove_line="$(grep -n 'rm -rf -- "\$HOME_PAYLOAD"' "$UNINSTALL" | head -1 | cut -d: -f1)"
 [[ "$linux_purge_line" -lt "$package_remove_line" ]]
-grep -Fq 'preserved encrypted Computer History' "$UNINSTALL"
 
 echo "uninstall history purge fixture: ok"

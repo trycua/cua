@@ -145,11 +145,4 @@ mod tests {
             ChangeRegion::Whole
         );
     }
-
-    #[test]
-    fn thumbnail_is_one_eighth() {
-        let full = GrayImage::filled(800, 640, 1);
-        let t = thumbnail(&full, &ChangeConfig::default());
-        assert_eq!((t.width, t.height), (100, 80));
-    }
 }

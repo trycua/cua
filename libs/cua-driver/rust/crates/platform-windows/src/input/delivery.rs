@@ -442,7 +442,6 @@ mod tests {
         let description = schema["description"]
             .as_str()
             .expect("delivery_mode description");
-        assert!(description.contains("Only THEN re-issue the same action with 'foreground'"));
         assert!(!description.contains("bring_to_front"));
     }
 

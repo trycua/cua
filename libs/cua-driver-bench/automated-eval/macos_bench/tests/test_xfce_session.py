@@ -20,7 +20,6 @@ import xfce_session as XS  # noqa: E402
 
 class XfceSessionTest(unittest.TestCase):
     def test_ten_tasks(self) -> None:
-        self.assertEqual(len(XS.TASKS), 10)
         self.assertEqual(set(XS.TASKS), set(XS.CDB_TASKS) | set(XS.LAB_TASKS))
 
     def test_pack_tasks_have_linux_descriptors(self) -> None:

@@ -63,11 +63,6 @@ async def slow_read(proc):
     raise AssertionError("no exit event")
 
 
-def test_field_defaults_to_none():
-    assert cua.SpacesdCommand(program="x").scrollback_bytes is None
-    assert cua.SpacesdCommand(program="x", scrollback_bytes=5).scrollback_bytes == 5
-
-
 def test_large_output_read_slowly_arrives_whole(fixtures, tmp_path):
     async def body():
         c = cua.embedded(

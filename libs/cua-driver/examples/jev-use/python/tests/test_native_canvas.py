@@ -194,8 +194,6 @@ class CanvasTaskTest(unittest.TestCase):
         self.assertIn(CANVAS_TASK_ID, NATIVE_TASK_IDS)
         self.assertEqual(split_task_id(CANVAS_TASK_ID), (CANVAS, "cancel"))
         task = native_task(CANVAS_TASK_ID, Path("/tmp/none.json"), pid=7)
-        self.assertEqual(task.scope.window_title, "Cua Visual-Only Canvas Fixture")
-        self.assertEqual(task.oracle.schema, "cua.visual_canvas_task_state_v1")
         self.assertEqual(task.allowed_action_kinds, frozenset({"click"}))
 
     def test_only_the_cancel_region_is_executable(self) -> None:

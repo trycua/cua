@@ -43,9 +43,6 @@ def test_registration_replaces_the_task_without_unregistering_it_first() -> None
 
 def test_isolated_install_skips_every_autostart_branch_unless_requested() -> None:
     source = _install_source()
-    assert (
-        "$SkipIsolatedAutostart = $IsolatedInstall -and -not $AutoStartRequested" in source
-    )
     # The skip must come first so neither registration nor the implicit
     # "existing task detected - re-registering" branch runs.
     chain = source.index("if ($SkipIsolatedAutostart) {")

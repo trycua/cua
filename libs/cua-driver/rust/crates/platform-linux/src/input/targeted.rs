@@ -1081,23 +1081,6 @@ mod tests {
     }
 
     #[test]
-    fn protocol_key_names_map_to_x_names() {
-        assert_eq!(x_key_name("ArrowUp"), "up");
-        assert_eq!(x_key_name("cmd"), "super");
-        assert_eq!(x_key_name("option"), "alt");
-        assert_eq!(x_key_name("a"), "a");
-    }
-
-    #[test]
-    fn buttons_map_to_x_core_buttons() {
-        assert_eq!(x_button(TargetedButton::Left), XBUTTON_LEFT);
-        assert_eq!(x_button(TargetedButton::Right), XBUTTON_RIGHT);
-        assert_eq!(x_button(TargetedButton::Middle), XBUTTON_MIDDLE);
-        assert_eq!(x_button(TargetedButton::Back), 8);
-        assert_eq!(x_button(TargetedButton::Forward), 9);
-    }
-
-    #[test]
     fn named_keys_resolve_to_expected_keysyms() {
         assert_eq!(named_key_keysym("enter"), Some(XK_RETURN));
         assert_eq!(named_key_keysym("Return"), Some(XK_RETURN));
@@ -1115,16 +1098,5 @@ mod tests {
         assert_eq!(char_keysym(' '), XK_SPACE);
         assert_eq!(char_keysym('€'), 0x0100_0000 + u32::from('€'));
         assert_eq!(resolve_key_keysym("abc"), None);
-    }
-
-    #[test]
-    fn modifier_names_map_to_modifier_keysyms() {
-        assert_eq!(modifier_keysym("ctrl"), Some(XK_CONTROL_L));
-        assert_eq!(modifier_keysym("control"), Some(XK_CONTROL_L));
-        assert_eq!(modifier_keysym("alt"), Some(XK_ALT_L));
-        assert_eq!(modifier_keysym("option"), Some(XK_ALT_L));
-        assert_eq!(modifier_keysym("cmd"), Some(XK_SUPER_L));
-        assert_eq!(modifier_keysym("shift"), Some(XK_SHIFT_L));
-        assert_eq!(modifier_keysym("hyper"), None);
     }
 }

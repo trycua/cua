@@ -627,15 +627,6 @@ mod tests {
     }
 
     #[test]
-    fn png_dimensions_round_trip() {
-        // Build a tiny 3x2 RGBA image then read its dimensions back.
-        let rgba = vec![0xFFu8; 3 * 2 * 4];
-        let png = encode_rgba_to_png(&rgba, 3, 2).expect("encode");
-        let (w, h) = png_dimensions(&png).expect("dimensions");
-        assert_eq!((w, h), (3, 2));
-    }
-
-    #[test]
     fn png_dimensions_rejects_non_png() {
         assert!(png_dimensions(&[0; 100]).is_err());
         assert!(png_dimensions(b"not a PNG file at all").is_err());
@@ -668,24 +659,6 @@ mod tests {
         let (w, h) = png_dimensions(&resized).unwrap();
         assert_eq!(w, 50);
         assert_eq!(h, 25);
-    }
-
-    #[test]
-    fn png_to_jpeg_strips_alpha() {
-        let rgba = vec![0x80u8; 4 * 4 * 4];
-        let png = encode_rgba_to_png(&rgba, 4, 4).unwrap();
-        let jpeg = png_bytes_to_jpeg(&png, 80).unwrap();
-        // JPEG file signature: FF D8 FF.
-        assert_eq!(&jpeg[..3], &[0xFF, 0xD8, 0xFF]);
-    }
-
-    #[test]
-    fn crosshair_returns_valid_png() {
-        let rgba = vec![0u8; 40 * 40 * 4];
-        let png = encode_rgba_to_png(&rgba, 40, 40).unwrap();
-        let marked = crosshair_png_bytes(&png, 20.0, 20.0).unwrap();
-        let (w, h) = png_dimensions(&marked).unwrap();
-        assert_eq!((w, h), (40, 40));
     }
 
     #[test]

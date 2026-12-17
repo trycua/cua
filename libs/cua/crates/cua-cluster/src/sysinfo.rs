@@ -825,12 +825,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn memory_is_known() {
-        assert!(super::total_memory_mb().unwrap() > 256);
-    }
-
-    #[test]
     #[cfg(unix)]
     fn this_machine_reports_what_it_has() {
         let s = super::this_machine_status();

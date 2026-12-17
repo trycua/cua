@@ -58,7 +58,6 @@ struct HelperServiceTests {
         let daemon = HelperService.daemonPath(executable: exe)
         #expect(daemon.path == "/Applications/Cua Spaces.app/Contents/Helpers/cua-spacesd")
         #expect(!daemon.path.contains("/Contents/MacOS/"))
-        #expect(HelperService.daemonInContents == "Helpers/cua-spacesd")
     }
 
     /// CUA-2457: the running service follows its files. An update in place

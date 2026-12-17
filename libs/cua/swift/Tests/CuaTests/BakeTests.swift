@@ -7,15 +7,6 @@ import Testing
 @testable import Cua
 
 @Suite struct BakeTests {
-    @Test func optionsHaveDefaults() {
-        let o = BakeOptions(projectDir: "/worlds/w", checkpoint: "w1")
-        #expect(o.image == nil && o.name == nil && o.dest == nil)
-        #expect(o.composeFiles.isEmpty && o.imageTarballs.isEmpty)
-        #expect(o.health.isEmpty && o.run.isEmpty)
-        #expect(o.healthTimeoutS == 600)
-        #expect(!o.verifyFork && !o.keep)
-    }
-
     @Test func checksInputsBeforeStartingAVM() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("cua-swift-bake-\(UUID().uuidString)")

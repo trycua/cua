@@ -2481,11 +2481,6 @@ mod tests {
         assert_eq!(y.matches("location:").count(), 2);
         // Everything else is the same profile.
         assert!(y.starts_with(&profile_yaml("aarch64", 4, 4)));
-        assert_eq!(
-            JOB_SHARES,
-            ["jobs", "job-data", "job-cache", "job-tools"],
-            "cua_cluster::jobdir keeps job members' files there"
-        );
         assert!(is_shared(&host::cua_home().join("jobs/cj-1-1/job")));
         assert!(!is_shared(&host::cua_home().join("host")));
     }

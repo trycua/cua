@@ -586,33 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn the_sidebar_waits_for_page_tips() {
-        let f = TipFacts {
-            second_computer_online: true,
-            ..Default::default()
-        };
-        // No sidebar tip any more: the CLI flag it named is in the docs.
-        assert_eq!(view(TipPlace::Sidebar, &f, &TipsState::default()), None);
-        let busy = TipFacts {
-            page_tip_shown: true,
-            ..f.clone()
-        };
-        assert_eq!(view(TipPlace::Sidebar, &busy, &TipsState::default()), None);
-        let one = TipFacts {
-            second_computer_online: false,
-            ..f.clone()
-        };
-        assert_eq!(view(TipPlace::Sidebar, &one, &TipsState::default()), None);
-        let closed = reduce(
-            &TipsState::default(),
-            &TipsEvent::Close {
-                id: "on-auto".into(),
-            },
-        );
-        assert_eq!(view(TipPlace::Sidebar, &f, &closed), None);
-    }
-
-    #[test]
     fn dont_show_turns_them_all_off_until_settings() {
         let off = reduce(&TipsState::default(), &TipsEvent::DontShow);
         assert!(off.off);

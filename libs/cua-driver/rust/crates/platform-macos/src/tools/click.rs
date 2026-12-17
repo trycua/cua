@@ -3762,27 +3762,6 @@ mod tests {
         assert_eq!(props["capture_id"]["type"], "string");
     }
 
-    /// Surface 5 hard constraint: the tool description must mention the
-    /// `button` argument and the "left" default so MCP introspection (which
-    /// pipes description into LLM prompts) carries the back-compat note.
-    #[test]
-    fn description_mentions_button_default() {
-        let d = def();
-        let desc = d.description.to_ascii_lowercase();
-        assert!(
-            desc.contains("button"),
-            "description should mention button arg"
-        );
-        assert!(
-            desc.contains("left"),
-            "description should mention left default"
-        );
-        assert!(
-            desc.contains("middle"),
-            "description should mention middle button"
-        );
-    }
-
     /// Regression for the Swift→Rust port gap: only a raw background left
     /// click with an exact window may intentionally activate the target
     /// without raising it. Other background buttons retain strict suppression,

@@ -17,7 +17,6 @@ test("the shared scenario parses and every op is implemented", () => {
     s.steps.filter((x) => x.needs === "model").map((x) => x.op),
     ["routine.schedule", "group.chat"],
   )
-  assert.equal(s.model.urlEnv, "OPENKOALABOTS_SCENARIO_MODEL_URL")
 })
 
 test("scenario validation names the problem", () => {

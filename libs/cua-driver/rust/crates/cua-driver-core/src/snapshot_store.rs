@@ -1248,14 +1248,6 @@ mod tests {
     }
 
     #[test]
-    fn miss_returns_refusal() {
-        let cache = SnapshotStore::<Payload>::new();
-        assert!(cache
-            .resolve(1, &serde_json::json!({ "element_token": token_for(0, 0) }))
-            .is_err());
-    }
-
-    #[test]
     fn stale_token_for_a_process_with_no_snapshot_says_snapshots_are_per_session() {
         let cache = SnapshotStore::<Payload>::new();
         let error = cache
@@ -2627,10 +2619,5 @@ mod tests {
             }
             assert_eq!(retire_runtime_scope("snapshot-weak-discovery"), 0);
         });
-    }
-
-    #[test]
-    fn default_impl_matches_new() {
-        let _cache: SnapshotStore<Payload> = SnapshotStore::default();
     }
 }

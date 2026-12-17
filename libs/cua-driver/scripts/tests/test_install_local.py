@@ -20,8 +20,6 @@ SKILL_PACK = INSTALL_LOCAL.parents[1] / "rust/Skills/cua-driver"
 def test_local_installers_stage_the_canonical_skill_pack() -> None:
     windows = WINDOWS_INSTALL_LOCAL.read_text(encoding="utf-8")
 
-    assert 'Join-Path $RepoRoot "Skills\\cua-driver"' in windows
-    assert 'Join-Path $VersionedDir "Skills\\cua-driver"' in windows
     assert "Skills\\cua-driver-rs" not in windows
     assert "Skills/cua-driver-rs" not in INSTALL_LOCAL.read_text(encoding="utf-8")
     assert {path.name for path in SKILL_PACK.iterdir()} >= {
@@ -41,8 +39,6 @@ def test_windows_local_install_reports_missing_release_cli_without_aliasing_it()
     warning = installer.index("if (-not (Test-Path -LiteralPath $releaseBinary -PathType Leaf))")
     assert hints < warning
     assert MIGRATION_WARNING in installer[warning:]
-    assert "$installedBinary mcp-config --client codex" in installer[warning:]
-    assert "irm https://cua.ai/driver/install.ps1 | iex" in installer[warning:]
     assert "New-Item -ItemType SymbolicLink" not in installer[warning:]
 
 

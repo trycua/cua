@@ -68,6 +68,15 @@ language-native MCP facade and have no `/sdk`, `/mcp`, or `/native` public
 suffix. MCP remains implemented by the `cua-driver` executable as the
 runtime-neutral agent boundary.
 
+### Embedded Wayland sessions
+
+The embedded launcher passes `NIRI_SOCKET`, `SWAYSOCK` and
+`HYPRLAND_INSTANCE_SIGNATURE` to the driver when present. With native Wayland
+enabled and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
+`XDG_RUNTIME_DIR` using the display name and the process ID serving
+`WAYLAND_DISPLAY`. An explicit socket takes precedence. The driver verifies
+that both sockets belong to the same compositor before using niri IPC.
+
 ## Permission modes
 
 `standard` is the promptless default for normal automation. `bounded` admits

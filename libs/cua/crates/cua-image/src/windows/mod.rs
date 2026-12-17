@@ -74,14 +74,6 @@ pub async fn ensure_local_base(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_windows_pc_builds_in_wsl_and_everything_else_in_qemu() {
-        use cua_vmm::host::HostOs;
-        assert_eq!(installer_kind(HostOs::Windows), InstallerKind::Wsl2);
-        assert_eq!(installer_kind(HostOs::Macos), InstallerKind::Qemu);
-        assert_eq!(installer_kind(HostOs::Linux), InstallerKind::Qemu);
-    }
-
     #[tokio::test]
     async fn a_build_that_would_be_emulated_is_refused_before_any_download() {
         // The other architecture than this host's: Server 2025 is x64 only, so

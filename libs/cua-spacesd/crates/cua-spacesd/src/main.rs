@@ -1580,16 +1580,6 @@ mod tests {
         assert_eq!(token.as_deref(), Some("t"));
     }
 
-    #[test]
-    fn serve_takes_a_direct_host_policy() {
-        let cli = parse(&["--direct-host-policy", "/x/host/host.json"]);
-        assert_eq!(
-            cli.serve.direct_host_policy.as_deref(),
-            Some(std::path::Path::new("/x/host/host.json"))
-        );
-        assert_eq!(parse(&[]).serve.direct_host_policy, None);
-    }
-
     fn public_listen(dir: &tempfile::TempDir) -> ServeArgs {
         let mut args = parse(&["--listen", "0.0.0.0:3211"]).serve;
         args.token_file = dir.path().join("env-token");

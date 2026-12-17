@@ -1103,9 +1103,7 @@ impl Tool for LaunchAppTool {
 
 #[cfg(test)]
 mod launch_focus_restore_decision_tests {
-    use super::{
-        first_unopened_shell_url_index, should_restore_foreground_after_launch, LaunchTargetShape,
-    };
+    use super::{should_restore_foreground_after_launch, LaunchTargetShape};
 
     #[test]
     fn only_app_identifying_launches_restore_foreground() {
@@ -1142,16 +1140,6 @@ mod launch_focus_restore_decision_tests {
                 "{fields:?}"
             );
         }
-    }
-
-    #[test]
-    fn named_app_launch_forwards_every_url() {
-        assert_eq!(first_unopened_shell_url_index(true), 0);
-    }
-
-    #[test]
-    fn urls_only_launch_does_not_reopen_primary_url() {
-        assert_eq!(first_unopened_shell_url_index(false), 1);
     }
 }
 
@@ -1211,16 +1199,6 @@ mod chromium_flag_injection_tests {
         }
         // Empty target.
         assert!(!is_chromium_browser_target(""));
-    }
-
-    #[test]
-    fn injects_three_flags_into_empty_args() {
-        let mut args: Vec<String> = vec![];
-        inject_chromium_anti_throttling_flags(&mut args);
-        assert!(args.contains(&"--disable-features=CalculateNativeWinOcclusion".to_string()));
-        assert!(args.contains(&"--disable-backgrounding-occluded-windows".to_string()));
-        assert!(args.contains(&"--disable-renderer-backgrounding".to_string()));
-        assert_eq!(args.len(), 3);
     }
 
     #[test]

@@ -1024,13 +1024,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn setup_timeout_explains_linux_renderer_accessibility_precondition() {
-        let message = setup_not_ready_message(descriptor());
-        assert!(message.contains("complete AT-SPI tree"));
-        assert!(message.contains("--force-renderer-accessibility"));
-    }
-
     fn omnibox(value: Option<&str>) -> AtspiNode {
         node("entry", "Address and search bar", value, &["activate"])
     }

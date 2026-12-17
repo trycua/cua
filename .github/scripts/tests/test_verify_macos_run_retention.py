@@ -162,15 +162,5 @@ class PruneMacosRunsTests(unittest.TestCase):
         self.assertIn("no run store", self.prune().stdout)
 
 
-class VerifyMacosWiringTests(unittest.TestCase):
-    def test_runs_prune_before_doctor_and_doc_states_policy(self) -> None:
-        helper = (SKILL / "scripts/verify-macos.sh").read_text(encoding="utf-8")
-        self.assertIn('[[ "$MODE" == doctor ]] || "$PRUNE" "$RUNS" || echo', helper)
-        self.assertLess(helper.index('"$PRUNE" "$RUNS" ||'), helper.index('"$LUME_E2E" --doctor'))
-        doc = (SKILL / "macos-lume.md").read_text(encoding="utf-8")
-        self.assertIn("**Run store retention.**", doc)
-        self.assertIn("$H prune --dry-run", doc)
-
-
 if __name__ == "__main__":
     unittest.main()

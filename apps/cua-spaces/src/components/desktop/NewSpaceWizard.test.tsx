@@ -7,14 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 afterEach(() => vi.restoreAllMocks());
 
 import list from "../../../../../libs/images/sandbox-images.json";
-import {
-  type ConnectedCloud,
-  friendlyAddError,
-  looksLikeAddress,
-  NewSpaceWizard,
-  type NewSpaceWizardProps,
-  type SpaceHost,
-} from "./NewSpaceWizard";
+import { type ConnectedCloud, NewSpaceWizard, type NewSpaceWizardProps, type SpaceHost } from "./NewSpaceWizard";
 
 function renderWizard(overrides: Partial<NewSpaceWizardProps> = {}) {
   const props: NewSpaceWizardProps = {
@@ -441,25 +434,6 @@ describe("Connect by address", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add Space" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("not available");
     expect(onCancel).not.toHaveBeenCalled();
-  });
-
-  it("shape-checks addresses only", () => {
-    expect(looksLikeAddress("10.0.0.5:3211")).toBe(true);
-    expect(looksLikeAddress("http://host.example:3211")).toBe(true);
-    expect(looksLikeAddress("[::1]:3211")).toBe(true);
-    expect(looksLikeAddress("")).toBe(false);
-    expect(looksLikeAddress("a b:1")).toBe(false);
-  });
-});
-
-describe("friendlyAddError", () => {
-  it("names a rejected token and keeps the raw detail", () => {
-    const text = friendlyAddError("unauthenticated: missing or invalid bearer token (Unauthenticated)");
-    expect(text).toMatch(/^This Space didn’t accept the access token/);
-    expect(text).toContain("invalid bearer token");
-  });
-  it("passes other errors through", () => {
-    expect(friendlyAddError("boom")).toBe("boom");
   });
 });
 

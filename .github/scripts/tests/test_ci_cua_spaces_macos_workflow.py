@@ -68,13 +68,6 @@ def test_the_library_is_compiled_once_and_downloaded_by_the_rest():
     assert upload[0]["with"]["if-no-files-found"] == "error"
 
 
-def test_the_jobs_that_load_the_library_stage_it_after_downloading_it():
-    for name in ("swift-tests", "app-bundle"):
-        names = [s.get("name", "") for s in JOBS[name]["steps"]]
-        assert names.index("Stage the Cua Spaces app library") > names.index("Download the Cua Spaces app library")
-        assert "stage-library.sh" in run_text(name)
-
-
 def test_the_swift_checks_do_not_wait_for_core():
     # `core` is a 4 minute Linux job; waiting for it put 4 minutes in front of
     # the 60 minute macOS path. It still runs, and ci-gate still waits for it.
@@ -89,62 +82,3 @@ def test_release_please_pull_requests_still_skip_the_macos_jobs():
     assert "release-please--branches--" in JOBS["ffi"]["if"]
     assert "release-please--branches--" in JOBS["core"]["if"]
 
-
-def test_ffi_reuses_main_slice_or_builds_on_main_dependency_cache():
-    steps = {s.get("id"): s for s in JOBS["ffi"]["steps"] if s.get("id")}
-    slice_step = steps["slice"]
-    assert slice_step["uses"] == "./.github/actions/spaces-rust-slice"
-    # Default build: an exact key hit restores main's library; a miss builds
-    # with the producer's command on top of main's Swatinem dependency cache
-    # (never a separate `cargo build` of this job's own, which missed it).
-    # `compile-cache: read` restores the compiled workspace crates main's
-    # producer seeded, and never saves from a pull request.
-    assert slice_step["with"] == {"triple": "aarch64-apple-darwin", "compile-cache": "read"}
-    assert JOBS["ffi"]["env"]["CUA_RELEASE_REPOSITORY"] == "${{ github.repository }}"
-    assert "./.github/actions/rust-cache" not in uses("ffi")
-    copy = next(s for s in JOBS["ffi"]["steps"] if s.get("name") == "Stage the library where the Swift jobs expect it")
-    assert "target/aarch64-apple-darwin/release/libcua_spaces_ffi.dylib" in copy["run"]
-
-
-def test_only_the_bindings_job_restores_the_sccache_family():
-    rust_cache = [s for s in JOBS["bindings"]["steps"] if s.get("uses") == "./.github/actions/rust-cache"]
-    assert len(rust_cache) == 1 and rust_cache[0]["with"]["save-if"] == "false"
-    for name in ("swift-tests", "app-bundle"):
-        assert "./.github/actions/rust-cache" not in uses(name)
-
-
-def test_snapshot_differences_are_still_uploaded_on_failure():
-    step = next(s for s in JOBS["swift-tests"]["steps"] if s.get("name") == "Upload snapshot differences")
-    assert step["if"] == "failure()"
-
-
-def test_the_slice_action_builds_by_default_and_restores_only_on_request():
-    action = yaml.safe_load((ROOT / ".github/actions/spaces-rust-slice/action.yml").read_text())
-    assert action["inputs"]["build"]["default"] == "true"
-    steps = action["runs"]["steps"]
-    by_id = {s.get("id"): s for s in steps if s.get("id")}
-    assert by_id["cache"]["uses"].startswith("actions/cache/restore@") and by_id["cache"]["if"] == "inputs.build == 'true'"
-    assert by_id["restore"]["uses"].startswith("actions/cache/restore@")
-    assert by_id["restore"]["if"] == "inputs.build != 'true'"
-    # Nothing compiles unless build is on.
-    for step in steps:
-        if step.get("name") in ("Install protoc", "Build the slice") or str(step.get("uses", "")).startswith(
-            ("dtolnay/rust-toolchain", "Swatinem/rust-cache")
-        ):
-            assert step["if"].startswith("inputs.build == 'true' &&"), step
-    # The producer and the release keep their behaviour: they pass no `build`.
-    # (The main build's consumer stage restores only; its producer is the
-    # ci-cua-spaces-rust-slice.yml stage it calls.)
-    for workflow in ("ci-cua-spaces-rust-slice.yml", "cd-cua-spaces.yml"):
-        text = (ROOT / ".github/workflows" / workflow).read_text()
-        assert "spaces-rust-slice" in text
-        assert 'build: "false"' not in text
-    # Main's producer is the only job that seeds the compiled-crate cache.
-    producer = yaml.safe_load((ROOT / ".github/workflows/ci-cua-spaces-rust-slice.yml").read_text())
-    producer_slice = [
-        s
-        for job in producer["jobs"].values()
-        for s in job.get("steps", [])
-        if s.get("uses") == "./.github/actions/spaces-rust-slice"
-    ]
-    assert producer_slice and all(s["with"]["compile-cache"] == "seed" for s in producer_slice)

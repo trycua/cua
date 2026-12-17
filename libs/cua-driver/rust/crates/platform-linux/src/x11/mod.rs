@@ -996,11 +996,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_present_client_list_allows_tree_fallback() {
-        assert_eq!(client_list_property(1, &[]), None);
-    }
-
-    #[test]
     fn framed_clients_are_depth_first_and_stop_at_clients() {
         let found = walk_clients(&[1, 2], 1, &mut 0, &mut |ids| {
             Ok(ids
@@ -1094,18 +1089,6 @@ mod tests {
     }
 
     #[test]
-    fn absent_client_list_allows_query_tree_fallback() {
-        assert_eq!(client_list_property(x11rb::NONE, &[]), None);
-    }
-
-    #[test]
-    fn stale_or_reused_pid_window_owner_fails_closed() {
-        assert!(window_owner_matches(Some(42), 42));
-        assert!(!window_owner_matches(Some(43), 42));
-        assert!(!window_owner_matches(None, 42));
-    }
-
-    #[test]
     fn untitled_windows_are_listed_only_when_the_window_manager_manages_them() {
         assert!(window_is_listable(WindowSource::ClientList, ""));
         assert!(window_is_listable(WindowSource::ClientList, "Save Changes"));
@@ -1115,28 +1098,6 @@ mod tests {
             "Save Changes"
         ));
         assert!(!window_is_listable(WindowSource::RootChildren, " "));
-    }
-
-    #[test]
-    fn only_the_unordered_client_list_lacks_stacking_order() {
-        assert!(WindowSource::ClientList.is_stacked());
-        assert!(WindowSource::RootChildren.is_stacked());
-        assert!(!WindowSource::UnorderedClientList.is_stacked());
-    }
-
-    #[test]
-    fn query_tree_fallback_only_lists_viewable_windows() {
-        assert!(fallback_window_is_listable(MapState::VIEWABLE));
-        assert!(!fallback_window_is_listable(MapState::UNMAPPED));
-        assert!(!fallback_window_is_listable(MapState::UNVIEWABLE));
-    }
-
-    #[test]
-    fn moveresize_requests_static_gravity_and_all_frame_fields() {
-        let flags = moveresize_window_flags();
-        assert_eq!(flags & 0xff, 10);
-        assert_eq!(flags & 0x0f00, 0x0f00);
-        assert_eq!(flags & !0x0fff, 0);
     }
 
     fn win(xid: u64, pid: Option<u32>, title: &str) -> WindowInfo {

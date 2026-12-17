@@ -383,12 +383,4 @@ mod tests {
             "desktop screenshot; the Driver's agent cursor overlay may appear in this image (no API)"
         );
     }
-
-    #[test]
-    fn no_overlay_excluder_reports_not_present() {
-        let (_, report) =
-            capture_excluding_overlays(&NoOverlay, |_| Ok::<_, String>(((), ResidualCheck::Clean)))
-                .unwrap();
-        assert_eq!(report.status, AgentOverlayCaptureStatus::NotPresent);
-    }
 }

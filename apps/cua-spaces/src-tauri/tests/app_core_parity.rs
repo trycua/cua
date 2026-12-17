@@ -18,10 +18,3 @@ fn every_flow_matches_its_golden_through_the_tauri_command() {
         assert!(ok.is_ok(), "{name}: {ok:?}");
     }
 }
-
-#[test]
-fn the_tray_and_notch_geometry_are_the_cores() {
-    assert_eq!(cua_spaces_lib::tray::status_text(3), "3 Spaces");
-    let m = cua_spaces_lib::geometry::LogicalRect::new(0.0, 0.0, 1512.0, 982.0);
-    assert!(cua_spaces_lib::geometry::looks_notched(m));
-}

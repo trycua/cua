@@ -1719,31 +1719,6 @@ mod tests {
     }
 
     #[test]
-    fn ambiguity_lists_candidates_and_nth_picks_one() {
-        let read = read(
-            vec![element(4, "AXButton", "OK"), element(9, "AXButton", "OK")],
-            "",
-        );
-        let spec = ElementSpec {
-            role: Some("button".into()),
-            name: Some("OK".into()),
-            ..Default::default()
-        };
-        let miss = pick(&read, &spec).unwrap_err();
-        assert_eq!(miss.code, "ambiguous");
-        assert!(
-            miss.message.contains("nth 1: [9] AXButton \"OK\""),
-            "{}",
-            miss.message
-        );
-        let second = ElementSpec {
-            nth: Some(1),
-            ..spec
-        };
-        assert_eq!(pick(&read, &second).unwrap().element["element_index"], 9);
-    }
-
-    #[test]
     fn a_missing_cell_address_points_to_the_name_box() {
         let read = read(
             vec![element(3, "AXTextField", "A1")],

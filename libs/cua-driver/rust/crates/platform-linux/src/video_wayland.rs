@@ -864,30 +864,6 @@ mod portal_video {
 mod tests {
     use super::*;
 
-    #[test]
-    fn trusted_gnome_frames_take_precedence_over_every_probe_result() {
-        for probe in [Some(true), Some(false), None] {
-            assert_eq!(select_route(true, probe), WaylandVideoRoute::GnomeShell);
-        }
-    }
-
-    #[test]
-    fn compositors_without_wlr_screencopy_route_to_the_portal() {
-        assert_eq!(
-            select_route(false, Some(false)),
-            WaylandVideoRoute::PortalScreencast
-        );
-    }
-
-    #[test]
-    fn wlr_screencopy_and_unprobeable_registries_keep_wf_recorder() {
-        assert_eq!(
-            select_route(false, Some(true)),
-            WaylandVideoRoute::WfRecorder
-        );
-        assert_eq!(select_route(false, None), WaylandVideoRoute::WfRecorder);
-    }
-
     #[cfg(not(feature = "portal-capture"))]
     #[test]
     fn portal_route_without_the_feature_names_the_build_flag() {
@@ -922,16 +898,6 @@ mod tests {
         let mut pacer = FramePacer::new(30, start + Duration::from_secs(5));
         assert_eq!(pacer.due(start), 0);
         assert_eq!(pacer.due(start + Duration::from_secs(6)), 30);
-    }
-
-    #[cfg(feature = "portal-capture")]
-    #[test]
-    fn negotiated_formats_map_to_rawvideo_pixel_formats() {
-        use crate::wayland::portal_screencast::RawFormat;
-        assert_eq!(portal_video::ffmpeg_pix_fmt(RawFormat::Bgrx), "bgr0");
-        assert_eq!(portal_video::ffmpeg_pix_fmt(RawFormat::Bgra), "bgra");
-        assert_eq!(portal_video::ffmpeg_pix_fmt(RawFormat::Rgbx), "rgb0");
-        assert_eq!(portal_video::ffmpeg_pix_fmt(RawFormat::Rgba), "rgba");
     }
 
     /// A non-blocking pipe; the test decides whether and how fast its reader

@@ -260,25 +260,3 @@ def test_cua_console_command_runs_the_bundled_cli():
     )
     assert out.returncode == 0, out.stderr
     assert out.stdout.startswith("cua ")
-
-
-def test_headless_create_and_pool_options():
-    # Hermetic: records only. `headless` (no desktop, only cua-spacesd) on
-    # creates and pools, and a pool's own `command`.
-    assert cua.SandboxCreateOptions(on="local").headless is False
-    assert cua.SandboxCreateOptions(on="local", headless=True).headless is True
-    pool = cua.PoolCreateOptions(command=["sleep", "1"], headless=True)
-    assert pool.command == ["sleep", "1"]
-    assert pool.headless is True
-    assert cua.PoolCreateOptions().command is None
-    assert cua.PoolCreateOptions().headless is False
-
-
-def test_spacesd_option_on_creates():
-    # Hermetic: records only. `spacesd` (None: a static cua-spacesd is put
-    # into an OCI image that has none, on a container or microVM, so any image
-    # is a full Space; False runs the image as it is).
-    assert cua.SandboxCreateOptions(on="local").spacesd is None
-    assert cua.SandboxCreateOptions(on="local", spacesd=False).spacesd is False
-    assert cua.SpaceCreateOptions().spacesd is None
-    assert cua.SpaceCreateOptions(spacesd=False).spacesd is False

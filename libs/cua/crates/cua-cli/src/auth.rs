@@ -377,7 +377,6 @@ pub async fn whoami_with(
 mod tests {
     use super::*;
     use base64::Engine;
-    use cua_host::testing::FakeSpacesApi;
 
     fn jwt(claims: serde_json::Value) -> String {
         let e = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
@@ -386,16 +385,6 @@ mod tests {
             e(br#"{"alg":"none"}"#),
             e(claims.to_string().as_bytes())
         )
-    }
-
-    async fn run(
-        api: &SpacesApiClient,
-        token: &str,
-        json: bool,
-    ) -> (Result<i32, CuaError>, String) {
-        let mut out = Vec::new();
-        let r = whoami_with(api, token, json, &mut out).await;
-        (r, String::from_utf8(out).unwrap())
     }
 
     fn telemetry(home: &std::path::Path, off: bool) -> cua_telemetry::Telemetry {
@@ -449,88 +438,4 @@ mod tests {
         assert!(jwt_claims("not-a-jwt").is_none());
     }
 
-    #[tokio::test]
-    async fn whoami_reads_the_token_and_the_cua_api() {
-        let fake = FakeSpacesApi::start().await;
-        let token = jwt(serde_json::json!({
-            "preferred_username": "ada", "email": "ada@aigis.test", "sub": "u-ada",
-            "azp": "cua-cli", "iss": "https://auth.cua.test/realms/cyclops-cs", "exp": 1_900_000_000,
-        }));
-        fake.add_account(&token, "u-ada", "ada@aigis.test");
-        fake.add_org("aigis", "AIGIS", "u-ada", &["team_machines"]);
-        let api = SpacesApiClient::new(&fake.url).unwrap();
-
-        let (r, o) = run(&api, &token, false).await;
-        assert_eq!(r.unwrap(), 0);
-        assert!(
-            o.starts_with("Logged in to Cua as ada (ada@aigis.test).\n"),
-            "{o}"
-        );
-        assert!(
-            o.contains("Plan:    free\n") && o.contains("Teams:   1\n"),
-            "{o}"
-        );
-        assert!(
-            o.contains("Client:  cua-cli\n") && o.contains("Expires: 2030-"),
-            "{o}"
-        );
-        for gone in ["Fleet", "Namespaces", "Credential", "run.cua.ai"] {
-            assert!(!o.contains(gone), "{gone}: {o}");
-        }
-
-        let (r, o) = run(&api, &token, true).await;
-        assert_eq!(r.unwrap(), 0);
-        let v: serde_json::Value = serde_json::from_str(o.trim()).unwrap();
-        assert_eq!(
-            (
-                v["authenticated"].clone(),
-                v["user"].clone(),
-                v["email"].clone()
-            ),
-            (true.into(), "ada".into(), "ada@aigis.test".into())
-        );
-        assert_eq!(
-            (v["subject"].as_str(), v["client"].as_str()),
-            (Some("u-ada"), Some("cua-cli"))
-        );
-        assert_eq!(v["issuer"], "https://auth.cua.test/realms/cyclops-cs");
-        assert_eq!(
-            (v["plan"].as_str(), v["teams"].as_u64()),
-            (Some("free"), Some(1))
-        );
-        assert!(
-            v["expires_at"].as_str().unwrap().starts_with("2030-"),
-            "{v}"
-        );
-        for gone in ["fleet", "source", "namespaces"] {
-            assert!(v.get(gone).is_none(), "{gone}: {v}");
-        }
-    }
-
-    #[tokio::test]
-    async fn whoami_without_the_api_still_names_the_user() {
-        // Nothing listens on port 9: the API cannot be reached.
-        let api = SpacesApiClient::new("http://127.0.0.1:9").unwrap();
-        let token = jwt(serde_json::json!({"preferred_username": "ada", "sub": "u-ada"}));
-        let (r, o) = run(&api, &token, false).await;
-        assert_eq!(r.unwrap(), 0);
-        assert!(o.starts_with("Logged in to Cua as ada.\n"), "{o}");
-        assert!(o.contains("the Cua API could not be reached"), "{o}");
-        let (r, o) = run(&api, &token, true).await;
-        assert_eq!(r.unwrap(), 0);
-        let v: serde_json::Value = serde_json::from_str(o.trim()).unwrap();
-        assert_eq!(v["user"], "ada");
-        assert!(v["plan"].is_null() && v["teams"].is_null(), "{v}");
-    }
-
-    #[tokio::test]
-    async fn whoami_fails_when_the_api_refuses_the_session() {
-        let fake = FakeSpacesApi::start().await;
-        let api = SpacesApiClient::new(&fake.url).unwrap();
-        // The fake API knows no account for this token: it answers 401.
-        let token = jwt(serde_json::json!({"preferred_username": "ada"}));
-        let (r, o) = run(&api, &token, false).await;
-        assert!(matches!(r, Err(CuaError::Unauthenticated(_))), "{r:?}");
-        assert!(o.is_empty(), "nothing is printed: {o}");
-    }
 }

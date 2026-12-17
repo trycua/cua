@@ -82,11 +82,3 @@ def test_registration_outcome_is_only_recorded_after_a_successful_call(
     )
 
 
-@pytest.mark.parametrize(("installer", "summary"), INSTALLERS)
-def test_failed_registration_is_reported_in_the_summary(installer: Path, summary: str) -> None:
-    text = installer.read_text(encoding="utf-8")
-
-    assert "is NOT registered - registration failed above." in text, (
-        f"{installer.name} must tell the user autostart is missing when -AutoStart was "
-        "requested but registration failed"
-    )

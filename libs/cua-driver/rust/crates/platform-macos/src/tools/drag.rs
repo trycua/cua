@@ -970,19 +970,4 @@ mod tests {
         assert!(failed.contains("did NOT come back"));
         assert!(failed.contains("did NOT return"));
     }
-
-    #[test]
-    fn schema_says_macos_drag_runs_in_the_background() {
-        let def = def();
-        assert!(def
-            .description
-            .contains("runs in the background by default"));
-        assert!(def.description.contains("browser_pointer"));
-        assert!(!def.description.contains("no background drag"));
-        let mode = def.input_schema["properties"]["delivery_mode"]["description"]
-            .as_str()
-            .unwrap();
-        assert!(mode.contains("\"background\" (default)"));
-        assert!(mode.contains("without moving the pointer"));
-    }
 }

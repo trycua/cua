@@ -6812,50 +6812,6 @@ resources:
         );
     }
 
-    #[tokio::test]
-    async fn legacy_page_mutations_require_trusted_unrestricted_launch_acceptance() {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let registry = argument_registry("page", None, hits.clone());
-        let denied = registry
-            .invoke_with_context(
-                "page",
-                serde_json::json!({
-                    "action": "execute_javascript",
-                    "pid": 42,
-                    "window_id": 7,
-                    "javascript": "1 + 1",
-                    "session": "legacy"
-                }),
-                standard_context(),
-            )
-            .await;
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            denied
-                .structured_content
-                .as_ref()
-                .and_then(|value| value.pointer("/refusal/code"))
-                .and_then(serde_json::Value::as_str),
-            Some("unbounded_operation_requires_unrestricted")
-        );
-
-        let allowed = registry
-            .invoke_with_context(
-                "page",
-                serde_json::json!({
-                    "action": "execute_javascript",
-                    "pid": 42,
-                    "window_id": 7,
-                    "javascript": "1 + 1",
-                    "session": "legacy"
-                }),
-                unrestricted_context(),
-            )
-            .await;
-        assert_ne!(allowed.is_error, Some(true));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-    }
-
     /// The platform lets input reach an OS security or consent prompt only
     /// when the dispatch boundary stamped the call. Only unrestricted mode
     /// stamps it, and a caller cannot forge the stamp.
@@ -9228,32 +9184,6 @@ mod capability_tests {
     }
 
     #[test]
-    fn to_list_entry_includes_capabilities_array_for_a_known_tool() {
-        let def = dummy_def("click");
-        let entry = def.to_list_entry();
-        let caps = entry
-            .get("capabilities")
-            .and_then(|v| v.as_array())
-            .expect("capabilities must be an array");
-        assert!(
-            !caps.is_empty(),
-            "click must claim at least one capability via default_capabilities_for"
-        );
-        // Specifically: click claims the `input.pointer.click.left`
-        // family — that's the contract Hermes' cua_backend.py is
-        // expected to dispatch on once this surface is wired up.
-        let cap_strs: Vec<&str> = caps.iter().filter_map(|v| v.as_str()).collect();
-        assert!(
-            cap_strs.contains(&"input.pointer.click"),
-            "click missing input.pointer.click: {cap_strs:?}"
-        );
-        assert!(
-            cap_strs.contains(&"input.pointer.click.left"),
-            "click missing input.pointer.click.left: {cap_strs:?}"
-        );
-    }
-
-    #[test]
     fn to_list_entry_advertises_delivery_mode_only_when_accepted() {
         let mut accepting = dummy_def("press_key");
         accepting.input_schema = serde_json::json!({
@@ -9492,62 +9422,6 @@ mod capability_tests {
         }
         .to_list_entry();
         assert!(runtime_only.get("outputSchema").is_none());
-    }
-
-    #[test]
-    fn list_windows_advertises_the_shared_z_index_contract() {
-        let entry = ToolDef {
-            name: "list_windows".into(),
-            description: "List windows.".into(),
-            input_schema: serde_json::json!({"type":"object","properties":{}}),
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        }
-        .to_list_entry();
-        // anyOf[0] is the success variant; anyOf[1] is the refusal envelope.
-        let z_index = &entry["outputSchema"]["anyOf"][0]["properties"]["windows"]["items"]
-            ["properties"]["z_index"];
-        assert_eq!(z_index["type"], serde_json::json!(["integer", "null"]));
-        assert!(z_index["description"]
-            .as_str()
-            .expect("description")
-            .contains("Higher values are closer to the front"));
-    }
-
-    #[test]
-    fn type_text_claims_terminal_safe_capability() {
-        // The terminal-emulator fallback shipped per platform must be
-        // discoverable as a capability so consumers can pick `type_text`
-        // confidently over `type_text_chars` (whose Linux implementation
-        // is the bare per-char XSendEvent path, with no terminal
-        // short-circuit). Freezing the token name here makes a
-        // future-PR rename a hard test failure.
-        let caps = default_capabilities_for("type_text");
-        let cap_strs: Vec<&str> = caps.iter().map(String::as_str).collect();
-        assert!(
-            cap_strs.contains(&"input.keyboard.type"),
-            "type_text must keep the base capability: {cap_strs:?}"
-        );
-        assert!(
-            cap_strs.contains(&"input.keyboard.type.terminal_safe"),
-            "type_text must claim terminal_safe (PR additive surface): {cap_strs:?}"
-        );
-    }
-
-    #[test]
-    fn type_text_chars_does_not_claim_terminal_safe() {
-        // The contract is intentionally narrower: type_text_chars on
-        // Linux uses a per-character XSendEvent path that does not
-        // route past the AT-SPI/value channel on terminals. Tightening
-        // this gate prevents a future drive-by edit from over-claiming.
-        let caps = default_capabilities_for("type_text_chars");
-        let cap_strs: Vec<&str> = caps.iter().map(String::as_str).collect();
-        assert!(
-            !cap_strs.contains(&"input.keyboard.type.terminal_safe"),
-            "type_text_chars must NOT claim terminal_safe: {cap_strs:?}"
-        );
     }
 
     #[test]

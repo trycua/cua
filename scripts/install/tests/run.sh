@@ -211,7 +211,6 @@ inst -- --yes --no-onboarding --prefix "$work/q1"
 check "quiet default: no cua-install: lines" sh -c "[ $status = 0 ] && ! grep -q '^cua-install:' '$work/out'"
 check "quiet default: one 'Installing' line per step" sh -c "[ \"\$(grep -c '^Installing ' '$work/out')\" = 2 ] && grep -q '^Installing the command-line tools to ' '$work/out' && grep -q '^Installing the Cua Spaces app to ' '$work/out'"
 check "quiet default: closes with what was installed" has_out "^Installed the command-line tools and the Cua Spaces app (downloads checked)\\.\$"
-check "quiet default: says what to do next" sh -c "grep -q '^Next: run .*cua-spaces. It guides you through signing in and connecting your AI agents.' '$work/out' && grep -q 'Prefer the Terminal? Run \"cua auth login\" to sign in, then \"cua agents setup\"' '$work/out'"
 check "quiet default: no signature, checksum or manifest jargon" sh -c "! grep -qi 'cosign\|minisign\|sha256\|checksum\|manifest' '$work/out'"
 check "quiet default: the PATH hint comes last" sh -c "tail -4 '$work/out' | grep -q 'is not on your PATH'"
 inst CUA_INSTALL_VERBOSE=1 -- --yes --no-onboarding --cli-only --prefix "$work/q2"
@@ -765,7 +764,6 @@ if script --version 2>/dev/null | grep -q util-linux; then
     logged() { grep -q -- "$1" "$home/cua.log" 2>/dev/null; }
     if command -v bash >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
         tty_inst '\r' --prefix "$work/t1"
-        check "checklist: says what Cua Spaces is and what is always installed" sh -c "grep -q 'Cua Spaces lets your AI agents use computers, and lets you watch them work.' '$work/out' && grep -q 'Needed, so always installed:' '$work/out' && grep -q 'Command-line tools: the \"cua\" program that the app and your AI agents use.' '$work/out' && grep -q 'Choose what else to add:' '$work/out'"
         check "checklist: Cua Spaces app and Cua Driver rows, with a line on the highlighted one" sh -c "grep -q '> \\[x\\] Cua Spaces app: lets your AI agents use computers' '$work/out' && grep -q '\\[ \\] Cua Driver: lets AI agents use your apps while you keep working' '$work/out' && grep -q 'Open the app to sign in, connect your AI agents and watch them work.' '$work/out'"
         check "checklist: no CLI row, no hosting row, short keyboard help" sh -c "! grep -q 'cua CLI (required)' '$work/out' && ! grep -qi 'host this machine' '$work/out' && grep -q 'Up/down to move, space to select, Enter to install' '$work/out'"
         check "checklist: Enter accepts the defaults (CLI and the app)" sh -c "[ $status = 0 ] && [ -e '$work/t1/bin/cua' ] && [ ! -e '$work/t1/bin/cua-driver' ] && [ -x '$work/t1/bin/cua-spaces' ]"

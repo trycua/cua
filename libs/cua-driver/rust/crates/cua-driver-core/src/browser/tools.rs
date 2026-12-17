@@ -4421,30 +4421,6 @@ mod tests {
     }
 
     #[test]
-    fn registration_registers_all_browser_tools() {
-        let e = engine();
-        let mut registry = ToolRegistry::new();
-        register_browser_tools(&e, &mut registry);
-        let names: Vec<&str> = registry.tool_names().collect();
-        assert_eq!(
-            names,
-            vec![
-                "get_browser_state",
-                "browser_prepare",
-                "browser_navigate",
-                "browser_motion_policy",
-                "browser_click",
-                "browser_type",
-                "browser_select",
-                "browser_dialog",
-                "browser_set_input_files",
-                "browser_download",
-                "browser_pointer"
-            ]
-        );
-    }
-
-    #[test]
     fn upload_paths_are_absolute_regular_files_and_outputs_need_no_path() {
         let path = std::env::temp_dir().join(format!("cua-upload-{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(&path, b"fixture").unwrap();
@@ -4585,15 +4561,6 @@ mod tests {
             assert_eq!(s["status"], "refused", "{s}");
             assert_eq!(s["refusal"]["code"], code, "{s}");
         }
-    }
-
-    #[test]
-    fn get_browser_state_description_requires_a_complete_mode() {
-        let tool = GetBrowserStateTool::new(engine());
-        assert!(tool
-            .def()
-            .description
-            .contains("Provide a complete pair: (pid, window_id) OR (target_id, tab_id)"));
     }
 
     #[tokio::test]

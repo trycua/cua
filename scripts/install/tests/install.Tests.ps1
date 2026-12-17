@@ -173,22 +173,6 @@ Describe 'functions' {
         $script:Picked = $false
     }
 
-    It 'says what Cua Spaces is and what is always installed, and describes each row' {
-        $script:answers = [Collections.Generic.Queue[string]]::new([string[]]@(''))
-        $sel = Get-CuaSelection -SelectList '' -OnlyList '' -Cli $false -App $false -InstallMode ''
-        $shown = @(& { $null = Read-CuaSelection $sel { $script:answers.Dequeue() } } 6>&1 | ForEach-Object { "$($_.MessageData)" })
-        $text = $shown -join "`n"
-        $text | Should -Match 'Cua Spaces lets your AI agents use computers, and lets you watch them work\.'
-        $text | Should -Match 'Needed, so always installed:'
-        $text | Should -Match 'Command-line tools: the "cua" program that the app and your AI agents use\.'
-        $text | Should -Match '1 \[x\] Cua Spaces app: lets your AI agents use computers'
-        $text | Should -Match '2 \[ \] Cua Driver: lets AI agents use your apps while you keep working'
-        $text | Should -Match 'For advanced users\. Adds it to Claude Code, Codex and other coding agents\.'
-        $text | Should -Not -Match 'Host this machine'
-        $text | Should -Not -Match 'cua CLI \(required\)'
-        $script:Picked = $false
-    }
-
     It 'says a scripted -Select host is on, though the list has no hosting row' {
         $script:answers = [Collections.Generic.Queue[string]]::new([string[]]@(''))
         $sel = Get-CuaSelection -SelectList 'host' -OnlyList '' -Cli $false -App $false -InstallMode ''

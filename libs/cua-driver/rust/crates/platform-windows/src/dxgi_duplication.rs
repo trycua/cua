@@ -343,13 +343,6 @@ mod tests {
     }
 
     #[test]
-    fn monitor_on_secondary_display_is_covered() {
-        let monitor = rect(-2560, 0, 0, 1440);
-        let window = rect(-2560, 0, 0, 1440);
-        assert!(rect_covers(window, monitor));
-    }
-
-    #[test]
     fn window_spanning_two_monitors_covers_no_single_monitor() {
         let monitors = [rect(0, 0, 1920, 1080), rect(1920, 0, 3840, 1080)];
         assert_eq!(

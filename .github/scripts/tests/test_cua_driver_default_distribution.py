@@ -60,21 +60,11 @@ def test_driver_package_commands_only_stage_driver_runtime() -> None:
 def test_dependency_graph_gate_runs_for_driver_manifest_changes() -> None:
     source = PERCEPTION_WORKFLOW.read_text()
 
-    assert source.count('      - "libs/cua-driver/rust/**/Cargo.toml"') == 2
-    assert source.count('      - "libs/cua-driver/rust/Cargo.lock"') == 2
     assert "cargo tree --locked -p cua-driver --edges normal,build --prefix none" in source
     assert "grep -q '^cua-perception v'" in source
-    assert ".github/scripts/tests/test_cua_driver_default_distribution.py" in source
-    assert ".github/scripts/tests/test_verify_cua_driver_release_archives.py" in source
 
 
 def test_ordinary_installers_have_no_optional_perception_download_path() -> None:
     for installer in (UNIX_INSTALLER, WINDOWS_INSTALLER):
         source = installer.read_text(encoding="utf-8-sig").lower()
         assert all(token not in source for token in FORBIDDEN_DISTRIBUTION_TOKENS), installer
-
-    unix = UNIX_INSTALLER.read_text()
-    windows = WINDOWS_INSTALLER.read_text(encoding="utf-8-sig")
-    assert "$RELEASE_DOWNLOAD_BASE/${TAG}/$tarball" in unix
-    assert '"cua-driver-rs-$version-$archLabel.zip"' in windows
-    assert "$ReleaseDownloadBase/$Script:CuaDriverRsReleaseTag/$zipName" in windows

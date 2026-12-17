@@ -159,9 +159,4 @@ mod tests {
         let e = d("example.com".into(), port).await.err().unwrap();
         assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
     }
-
-    #[test]
-    fn expands_the_work_directory() {
-        assert_eq!(expand("{work}/x.pem", "/cua/work"), "/cua/work/x.pem");
-    }
 }

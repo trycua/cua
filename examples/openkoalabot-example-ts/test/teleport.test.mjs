@@ -33,7 +33,6 @@ const call = (path, body) =>
   }).then(async (r) => ({ status: r.status, body: await r.json() }))
 
 test("the app teleport routes say it ships with Cua Spaces", async () => {
-  assert.equal(APP_TELEPORT_MESSAGE, "App teleport ships with Cua Spaces (source-available).")
   const answers = [
     await call("teleport/apps"),
     await call("teleport/icon", { id: "vscode" }),

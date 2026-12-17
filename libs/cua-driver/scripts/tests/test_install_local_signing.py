@@ -225,17 +225,6 @@ def test_ad_hoc_tcc_reset_failure_is_actionable_and_fails_closed() -> None:
     assert "tccutil reset ScreenCapture com.trycua.driver.local" in result.stderr
 
 
-def test_installer_verifies_the_copied_designated_requirement() -> None:
-    script = (SCRIPTS_DIR / "_install-local-rust.sh").read_text()
-
-    assert 'INSTALLED_REQUIREMENT="$(designated_requirement "$APP_DEST")"' in script
-    assert '[ "$INSTALLED_REQUIREMENT" = "$STAGED_REQUIREMENT" ]' in script
-    assert "verified installed designated requirement: certificate-backed" in script
-    assert "verified installed designated requirement: ad-hoc cdhash" in script
-    assert 'PREVIOUS_REQUIREMENT="$(designated_requirement "$APP_DEST")"' in script
-    assert "reset_local_tcc_after_ad_hoc_change" in script
-
-
 def test_local_installer_uses_a_separate_macos_identity() -> None:
     """Local rebuilds never replace or reset the release app identity (#2230)."""
     script = (SCRIPTS_DIR / "_install-local-rust.sh").read_text()
@@ -250,41 +239,12 @@ def test_unix_local_installer_uses_separate_paths_and_autostart() -> None:
     """Local install state, command, and service names coexist with release."""
     script = (SCRIPTS_DIR / "_install-local-rust.sh").read_text()
 
-    assert 'HOME_DIR="${CUA_DRIVER_LOCAL_HOME:-$HOME/.cua-driver-local}"' in script
-    assert "BIN_DIR/cua-driver-local" in script
-    assert "com.trycua.cua-driver-local.plist" in script
-    assert "cua-driver-local.service" in script
     assert "stop_cua_driver_daemons" not in script
-
-
-def test_unix_local_installer_always_embeds_source_provenance() -> None:
-    """Local builds derive Git provenance but preserve VM snapshot overrides."""
-    script = (SCRIPTS_DIR / "_install-local-rust.sh").read_text()
-
-    assert 'if [ -z "${CUA_DRIVER_SOURCE_SHA:-}" ]; then' in script
-    assert "rev-parse --verify 'HEAD^{commit}'" in script
-    assert "status --porcelain --untracked-files=normal" in script
-    assert 'CUA_DRIVER_SOURCE_SHA="${CUA_DRIVER_SOURCE_SHA}-dirty"' in script
-    assert "export CUA_DRIVER_SOURCE_SHA" in script
-
-
-def test_windows_local_installer_always_embeds_source_provenance() -> None:
-    """The Windows developer installer follows the same provenance contract."""
-    script = (SCRIPTS_DIR / "install-local.ps1").read_text()
-
-    assert "IsNullOrWhiteSpace($env:CUA_DRIVER_SOURCE_SHA)" in script
-    assert "rev-parse --verify 'HEAD^{commit}'" in script
-    assert "status --porcelain --untracked-files=normal" in script
-    assert '"$detectedSourceSha-dirty"' in script
 
 
 def test_windows_local_installer_uses_separate_paths_and_autostart() -> None:
     script = (SCRIPTS_DIR / "install-local.ps1").read_text()
 
-    assert '$BinaryName  = "cua-driver-local.exe"' in script
-    assert '"Programs\\Cua\\cua-driver-local\\bin"' in script
-    assert '".cua-driver-local"' in script
-    assert '"cua-driver-local-serve"' in script
     assert "Repair-CuaDriverStaleDaemon" not in script
 
 

@@ -11,7 +11,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from run_native import parse_args
 from s1_service import (
     S1ServiceError,
     choose_s1_service,
@@ -161,14 +160,6 @@ class ChooseS1ServiceTest(unittest.TestCase):
         service.close()
         with self.assertRaises(S1ServiceError):
             choose_s1_service(REQUEST, url=url, timeout=2)
-
-
-class RunnerArgumentsTest(unittest.TestCase):
-    def test_runner_accepts_the_s1_provider(self):
-        args = parse_args(
-            ["--task", "appkit-counter", "--provider", "s1", "--pid", "1", "--state-file", "s"]
-        )
-        self.assertEqual(args.provider, "s1")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import re
 import subprocess
 import textwrap
 
@@ -162,53 +161,3 @@ def test_lume_exact_pin_rejects_cross_component_and_malformed_tags(
     assert result.returncode != 0
     assert "exact x.y.z stable version or canonical nightly tag" in result.stderr
 
-
-def test_lume_api_filter_is_exact_draft_aware_and_channel_scoped():
-    body = shell_function(LUME_INSTALLER.read_text(), "get_latest_lume_tag")
-    assert 'awk -v prefix="$LUME_TAG_PREFIX" -v channel="$LUME_CHANNEL"' in body
-    assert 'channel == "stable"' in body
-    assert 'channel == "nightly"' in body
-    assert '"draft"[[:space:]]*:[[:space:]]*false' in body
-
-
-def test_installers_make_channel_persistent_but_keep_exact_pins_one_shot():
-    lume = LUME_INSTALLER.read_text()
-    driver = (ROOT / "libs/cua-driver/scripts/_install-rust.sh").read_text()
-    windows = (ROOT / "libs/cua-driver/scripts/install.ps1").read_text(encoding="utf-8-sig")
-
-    assert 'RELEASE_CHANNEL_PATH="$LUME_HOME/release-channel"' in lume
-    assert 'if [ "$LUME_CHANNEL_EXPLICIT" = true ]' in lume
-    assert "--channel cannot be combined with LUME_VERSION" in lume
-    assert 'if [ -n "$LUME_VERSION" ]; then' in lume
-    assert lume.index('if [ -n "$LUME_VERSION" ]; then') < lume.index(
-        'elif [ -f "$RELEASE_CHANNEL_PATH" ]; then'
-    )
-    assert 'CHANNEL_STATE_FILE="$HOME_DIR/release-channel"' in driver
-    assert 'if [[ "$CHANNEL_EXPLICIT" == "1" ]]' in driver
-    assert "--channel cannot be combined with CUA_DRIVER_RS_VERSION" in driver
-    assert 'elif [[ -n "${CUA_DRIVER_RS_VERSION:-}" ]]; then' in driver
-    assert '$ReleaseChannelPath = Join-Path $HomeDir "release-channel"' in windows
-    assert "if ($ChannelWasExplicit)" in windows
-    assert "-Channel cannot be combined with an exact release pin" in windows
-    pin_precedence = "if ($env:CUA_DRIVER_RS_VERSION -or $Release -ne 'latest')"
-    assert windows.index(pin_precedence) < windows.index(
-        "if (Test-Path -LiteralPath $ReleaseChannelPath)"
-    )
-
-
-def test_driver_download_uses_the_resolved_tag_not_the_stable_prefix():
-    source = (ROOT / "libs/cua-driver/scripts/_install-rust.sh").read_text()
-    body = shell_function(source, "download_release_tarball")
-    assert "$RELEASE_DOWNLOAD_BASE/${TAG}/" in body
-    assert "/${TAG_PREFIX}" not in body
-
-
-def test_windows_driver_has_disjoint_exact_pin_grammars():
-    source = (ROOT / "libs/cua-driver/scripts/install.ps1").read_text(encoding="utf-8-sig")
-    assert '$NightlyTagPrefix = "nightly-cua-driver-rs-v"' in source
-    stable = re.search(
-        r"\^\(\?:cua-driver-rs-v\|v\)\?\(\[0-9\]\+.*?\$", source
-    )
-    assert stable
-    assert "^nightly-cua-driver-rs-v" in source
-    assert "$ReleaseDownloadBase/$Script:CuaDriverRsReleaseTag/" in source

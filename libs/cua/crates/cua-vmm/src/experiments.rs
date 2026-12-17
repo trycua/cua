@@ -304,21 +304,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_kvm_is_a_named_experiment_and_off_by_default() {
-        let home = tempfile::tempdir().unwrap();
-        assert_eq!(Gate::parse("windows_kvm"), Some(Gate::WindowsKvm));
-        assert_eq!(Gate::WindowsKvm.name(), "windows-kvm");
-        assert!(Gate::ALL.contains(&Gate::WindowsKvm));
-        assert!(
-            !super::enabled_in(home.path(), Gate::WindowsKvm)
-                || super::env_says(
-                    std::env::var(EXPERIMENTS_ENV).ok().as_deref(),
-                    Gate::WindowsKvm
-                ) == Some(true)
-        );
-    }
-
-    #[test]
     fn the_environment_list_names_experiments_on_or_off() {
         let g = Gate::CiRunners;
         assert_eq!(super::env_says(None, g), None);

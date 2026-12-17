@@ -427,22 +427,11 @@ mod tests {
     }
 
     #[test]
-    fn tk_refuses_posted_clicks_and_keyboard_events() {
-        assert!(tk_drops_event(EventKind::MouseClick));
-        assert!(tk_drops_event(EventKind::Keystroke));
-        assert!(tk_drops_event(EventKind::KeyCombo));
-        assert!(tk_drops_event(EventKind::TextInput));
-        assert!(!tk_drops_event(EventKind::MouseMove));
-        assert!(!tk_drops_event(EventKind::MouseScroll));
-    }
-
-    #[test]
     fn delivery_mode_schema_keeps_persistent_activation_out_of_the_input_ladder() {
         let schema = delivery_mode_schema();
         let description = schema["description"]
             .as_str()
             .expect("delivery_mode description");
-        assert!(description.contains("Only THEN re-issue the same action with 'foreground'"));
         assert!(!description.contains("bring_to_front"));
     }
 

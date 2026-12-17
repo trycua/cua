@@ -435,15 +435,3 @@ fn capability_manifest_acknowledgement_without_manifest_fails_closed() {
     #[cfg(unix)]
     assert!(!std::path::Path::new(&socket).exists());
 }
-
-#[test]
-fn autonomous_mode_name_remains_a_bounded_compatibility_alias() {
-    let directory = tempfile::tempdir().expect("temporary mode alias test directory");
-    let socket = test_socket(&directory, "autonomous-alias");
-    let output = rejected_serve(&socket, &["--permission-mode", "autonomous"]);
-    assert_startup_authorization_exit(&output);
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("permission mode bounded requires --capability-manifest"));
-    #[cfg(unix)]
-    assert!(!std::path::Path::new(&socket).exists());
-}

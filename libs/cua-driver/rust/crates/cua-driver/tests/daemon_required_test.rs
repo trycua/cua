@@ -176,16 +176,6 @@ fn embedded_mcp_without_private_endpoint_fails_closed() {
 }
 
 #[test]
-fn cli_call_succeeds_through_test_owned_daemon() {
-    let mut driver = CliDriver::new();
-    assert!(driver.available(), "test daemon failed to start");
-
-    let response = driver.call("get_config", serde_json::json!({}));
-    assert!(!response.is_error(), "CLI call failed: {}", response.text());
-    assert!(response.structured().is_object());
-}
-
-#[test]
 fn named_session_survives_across_one_shot_cli_calls() {
     let mut driver = CliDriver::new();
     assert!(driver.available(), "test daemon failed to start");

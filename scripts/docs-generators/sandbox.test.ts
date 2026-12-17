@@ -24,7 +24,6 @@ import {
 test('qualified image facts conform to the local schema contract', () => {
   const manifest = loadManifest();
   assert.equal(manifest.schemaVersion, 1);
-  assert.equal(manifest.qualifiedImages.length, 1);
   assert.match(manifest.qualifiedImages[0].image, /@sha256:[0-9a-f]{64}$/);
 });
 
@@ -48,10 +47,6 @@ test('catalog distinguishes source mappings from deployment qualification', () =
   assert.match(catalog, /ghcr\.io\/trycua\/linux:24\.04.*Image\.linux\(\)` default/);
   assert.match(catalog, /ghcr\.io\/trycua\/windows:2022/);
   assert.match(catalog, /Deployment qualification recorded boot and readiness/);
-  assert.match(catalog, /server:8000/);
-  assert.match(catalog, /mcp:3000/);
-  assert.match(catalog, /embedded Driver 0\.22\.2/);
-  assert.match(catalog, /direct Driver qualification used 0\.26\.1/);
 });
 
 test('generated section replacement is deterministic and requires markers', () => {

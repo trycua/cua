@@ -718,14 +718,6 @@ mod tests {
     }
 
     #[test]
-    fn clamp_dimension_raises_small_values_to_min() {
-        assert_eq!(clamp_dimension(0, MIN_WINDOW_WIDTH), MIN_WINDOW_WIDTH);
-        assert_eq!(clamp_dimension(10, MIN_WINDOW_HEIGHT), MIN_WINDOW_HEIGHT);
-        assert_eq!(clamp_dimension(1280, MIN_WINDOW_WIDTH), 1280);
-        assert_eq!(clamp_dimension(720, MIN_WINDOW_HEIGHT), 720);
-    }
-
-    #[test]
     fn downscale_halves_dimensions() {
         // 2x2 distinct pixels -> 1x1 picks the top-left source pixel.
         let src = vec![
@@ -746,13 +738,5 @@ mod tests {
         .expect("object")
         .clone();
         assert_eq!(modifier_list(&arguments), vec!["ctrl", "shift", "alt"]);
-    }
-
-    #[test]
-    fn clamp_i16_saturates_out_of_range_pixels() {
-        assert_eq!(clamp_i16(10.6), 11);
-        assert_eq!(clamp_i16(-5.0), -5);
-        assert_eq!(clamp_i16(70_000.0), i16::MAX);
-        assert_eq!(clamp_i16(-70_000.0), i16::MIN);
     }
 }

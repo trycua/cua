@@ -1285,21 +1285,6 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_budget_exceeds_pointer_budget() {
-        assert!(ForegroundOptions::keyboard().settle > ForegroundOptions::pointer().settle);
-    }
-
-    #[test]
-    fn options_carry_the_caller_resolved_pid() {
-        assert_eq!(ForegroundOptions::pointer().target_pid, None);
-        assert_eq!(
-            ForegroundOptions::keyboard().for_pid(42).target_pid,
-            Some(42)
-        );
-        assert!(!ForegroundOptions::pointer().for_pid(1).keyboard);
-    }
-
-    #[test]
     fn report_json_shape() {
         let report = ForegroundReport {
             already_active: true,

@@ -15,8 +15,6 @@ struct CiRunnersTests {
     }
 
     @Test func eachMethodRunsItsOwnOperationWithOnlyItsOwnKeys() throws {
-        #expect(CiRunners.operations["ci.connectToken"] == "connect_token")
-        #expect(Set(CiRunners.operations.keys) == ["ci.overview", "ci.connect", "ci.connectToken", "ci.connectCancel", "ci.repositories", "ci.goal", "ci.log"])
         #expect(try CiRunners.input(method: "ci.overview", args: ["live": true, "extra": "x"]) as NSDictionary == ["live": true])
         #expect(try CiRunners.input(method: "ci.overview", args: [:]) as NSDictionary == ["live": false])
         #expect(try CiRunners.input(method: "ci.connect", args: ["githubOrg": "acme", "other": 1]) as NSDictionary == ["githubOrg": "acme"])

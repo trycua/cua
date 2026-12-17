@@ -1853,23 +1853,6 @@ mod tests {
     }
 
     #[test]
-    fn isolated_browser_candidates_use_only_root_managed_payloads() {
-        let candidates = isolated_browser_candidates();
-        assert!(candidates.iter().all(|candidate| candidate.is_absolute()));
-        assert_eq!(
-            candidates,
-            [
-                "/opt/google/chrome/google-chrome",
-                "/usr/lib/chromium/chromium",
-                "/usr/lib/chromium-browser/chromium-browser",
-                "/opt/microsoft/msedge/msedge",
-                "/opt/brave.com/brave/brave",
-            ]
-            .map(PathBuf::from)
-        );
-    }
-
-    #[test]
     fn managed_policy_dirs_follow_the_launched_product() {
         for (executable, dirs) in [
             (

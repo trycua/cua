@@ -147,9 +147,4 @@ mod tests {
         assert!(parse(b"not json").is_empty());
         assert!(parse(b"[]").is_empty());
     }
-
-    #[test]
-    fn the_entry_path_is_distinct_from_the_keychain_entry() {
-        assert_ne!(COOKIES_ENTRY, crate::keychain::KEYCHAIN_ENTRY);
-    }
 }

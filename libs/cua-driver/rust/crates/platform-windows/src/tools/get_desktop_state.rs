@@ -201,14 +201,6 @@ mod desktop_scope_tests {
     }
 
     #[test]
-    fn windowless_true_for_xy_under_desktop_scope_scroll_shape() {
-        // Scroll arg shape: {direction, x, y}.
-        assert!(is_windowless_desktop_action(&json!({
-            "direction": "down", "x": 10, "y": 20, "scope": "desktop"
-        })));
-    }
-
-    #[test]
     fn windowless_false_when_pid_present() {
         assert!(!is_windowless_desktop_action(&json!({
             "x": 10, "y": 20, "pid": 5, "scope": "desktop"

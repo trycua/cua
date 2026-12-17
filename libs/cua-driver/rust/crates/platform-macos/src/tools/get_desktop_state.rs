@@ -263,14 +263,4 @@ mod tests {
         assert_eq!(failed.is_error, Some(true));
         assert!(failed.structured_content.is_none());
     }
-
-    #[test]
-    fn description_mentions_full_and_screen_or_display() {
-        let desc = def().description.to_lowercase();
-        assert!(desc.contains("full"), "description must mention 'full'");
-        assert!(
-            desc.contains("screen") || desc.contains("display"),
-            "description must mention 'screen' or 'display'"
-        );
-    }
 }

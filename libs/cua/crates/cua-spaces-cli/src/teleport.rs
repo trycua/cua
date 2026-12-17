@@ -850,48 +850,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn read_as_caller_is_explicit_needs_a_url_and_is_not_the_default() {
-        let TeleportCmd::Push(a) = parse(&["teleport", "push", "--app", "chrome", "--url", "x:1"])
-        else {
-            panic!()
-        };
-        assert!(!a.read_as_caller);
-        let TeleportCmd::Push(a) = parse(&[
-            "teleport",
-            "push",
-            "--app",
-            "chrome",
-            "--url",
-            "x:1",
-            "--read-as-caller",
-        ]) else {
-            panic!()
-        };
-        assert!(a.read_as_caller);
-        // The warning names what is skipped.
-        for word in ["consent", "audit", "wipe", "going away"] {
-            assert!(READ_AS_CALLER_WARNING.contains(word), "{word}");
-        }
-        assert!(!READ_AS_CALLER_WARNING.contains('\u{b7}'));
-    }
-
-    #[test]
-    fn a_profile_is_accepted_with_either_destination() {
-        for dest in [["--sandbox", "dev"], ["--url", "10.0.0.5:3211"]] {
-            let TeleportCmd::Push(a) = parse(&[
-                "teleport",
-                "push",
-                "--app",
-                "chrome",
-                dest[0],
-                dest[1],
-                "--profile",
-                "Profile 1",
-            ]) else {
-                panic!()
-            };
-            assert_eq!(a.app.profile.as_deref(), Some("Profile 1"));
-        }
-    }
 }

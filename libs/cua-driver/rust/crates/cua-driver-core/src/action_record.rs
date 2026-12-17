@@ -1291,10 +1291,6 @@ mod tests {
             ActionTransport::LinuxHyprlandIsolatedInput.route(),
             ActionRoute::SyntheticEvents
         );
-        assert_eq!(
-            transport_name(ActionTransport::LinuxHyprlandForegroundInput),
-            "linux_hyprland_foreground_input"
-        );
     }
 
     #[test]

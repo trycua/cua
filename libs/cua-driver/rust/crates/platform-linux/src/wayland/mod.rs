@@ -1437,6 +1437,11 @@ pub(crate) fn niri_capture_output_png(name: &str) -> anyhow::Result<Vec<u8>> {
     niri_display_capture(Some(name)).map(|capture| capture.png)
 }
 
+/// Capture one Umbriel output by name as PNG, for the multi-output composer.
+pub(super) fn umbriel_capture_output_png(name: &str) -> anyhow::Result<Vec<u8>> {
+    screencopy_output(Some(name)).map(|(png, _)| png)
+}
+
 /// Copy the window's own toplevel when niri offers that source. Otherwise
 /// crop a settled display capture to a placed, unoverlapped window and scale
 /// it to the window's logical size, the window-local coordinate frame input
@@ -1894,6 +1899,12 @@ impl DesktopInputSpace {
                 kwin_distorted: None,
             });
         }
+        if umbriel_ipc::is_session() {
+            return Ok(Self {
+                snapshot: Some(umbriel_ipc::desktop_snapshot()?),
+                kwin_distorted: None,
+            });
+        }
         // KWin and Mutter input goes through libei, which takes layout
         // coordinates, so it has no virtual-pointer layout to qualify.
         let Some(layout) = logical_desktop_layout()? else {
@@ -2046,6 +2057,12 @@ pub(crate) fn compositor_logical_frame() -> Option<anyhow::Result<(u32, u32)>> {
     if hyprland::is_session() {
         return Some(hyprland::screen_size().map(|(width, height, _scale)| (width, height)));
     }
+    if umbriel_ipc::is_session() {
+        return Some(
+            umbriel_ipc::desktop_snapshot()
+                .map(|snapshot| (snapshot.frame.width, snapshot.frame.height)),
+        );
+    }
     logical_desktop_layout()
         .transpose()
         .map(|layout| layout.map(|layout| (layout.frame.width, layout.frame.height)))
@@ -2057,7 +2074,7 @@ pub(crate) fn compositor_logical_frame() -> Option<anyhow::Result<(u32, u32)>> {
 /// compositor; one that cannot report a usable layout is an error rather than
 /// a silent return to the mismatched physical frame.
 pub(crate) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
-    if !is_wayland() || hyprland::is_session() || niri::is_session() {
+    if !is_wayland() || hyprland::is_session() || niri::is_session() || umbriel_ipc::is_session() {
         return Ok(None);
     }
     logical_layout::desktop_layout()
@@ -2078,6 +2095,8 @@ fn virtual_pointer_space(output_mode: (u32, u32)) -> anyhow::Result<(i32, i32, u
         hyprland::pointer_space()?
     } else if niri::is_session() {
         Some(niri::pointer_space()?)
+    } else if umbriel_ipc::is_session() {
+        Some(umbriel_ipc::pointer_space()?)
     } else {
         None
     };
@@ -2160,9 +2179,10 @@ fn open_vptr_session_in(
         }
     })?;
 
+    let umbriel = umbriel_ipc::is_session();
     // foreign-toplevel is only needed to activate a specific window before
     // synthesising input; require it only when a caller actually asks for that.
-    if activate_window_id.is_some() && !niri && state.manager.is_none() {
+    if activate_window_id.is_some() && !niri && !umbriel && state.manager.is_none() {
         anyhow::bail!("compositor does not expose zwlr_foreign_toplevel_manager_v1");
     }
 
@@ -2171,10 +2191,14 @@ fn open_vptr_session_in(
     })?;
 
     if let Some(id) = activate_window_id.filter(|_| !niri) {
-        let handle = matching_handle(&state, id)
-            .ok_or_else(|| anyhow::anyhow!("no native Wayland toplevel for window_id {id}"))?;
-        handle.activate(&seat);
-        sync_by(&conn, &mut queue, &mut state, deadline)?;
+        if umbriel {
+            umbriel_ipc::activate(id, None)?;
+        } else {
+            let handle = matching_handle(&state, id)
+                .ok_or_else(|| anyhow::anyhow!("no native Wayland toplevel for window_id {id}"))?;
+            handle.activate(&seat);
+            sync_by(&conn, &mut queue, &mut state, deadline)?;
+        }
     }
 
     let vptr = mgr.create_virtual_pointer(Some(&seat), &qh, ());
@@ -2573,7 +2597,11 @@ fn click_vptr(
     crate::interaction::pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let (x, y) = at.point;
-    let centre = centres_origin_click(x, y, hyprland::is_session() || niri::is_session());
+    let centre = centres_origin_click(
+        x,
+        y,
+        hyprland::is_session() || niri::is_session() || umbriel_ipc::is_session(),
+    );
     let (px, py) = if centre {
         (w / 2, h / 2)
     } else {

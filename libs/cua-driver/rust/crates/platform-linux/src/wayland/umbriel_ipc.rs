@@ -73,11 +73,23 @@ struct OutputSize {
     height: i32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_scale() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Deserialize)]
 struct RawOutput {
     name: String,
     #[serde(default)]
     enabled: bool,
+    #[serde(default = "default_true")]
+    powered: bool,
+    #[serde(default = "default_scale")]
+    scale: f64,
     #[serde(default)]
     position: OutputPos,
     #[serde(default)]
@@ -115,14 +127,6 @@ struct RawWindow {
     tab_hidden: bool,
     #[serde(default)]
     scratchpad: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct Envelope {
-    #[serde(default)]
-    ok: Option<Value>,
-    #[serde(default)]
-    err: Option<String>,
 }
 
 fn remaining(deadline: Instant) -> Result<Duration> {
@@ -163,11 +167,19 @@ fn read_line_capped(stream: &mut impl Read) -> Result<Vec<u8>> {
 }
 
 fn unwrap_envelope(bytes: &[u8]) -> Result<Value> {
-    let env: Envelope = serde_json::from_slice(bytes).context("invalid Umbriel IPC JSON reply")?;
-    if let Some(err) = env.err {
-        bail!("Umbriel IPC error: {err}");
+    let mut obj: serde_json::Map<String, Value> =
+        serde_json::from_slice(bytes).context("invalid Umbriel IPC JSON reply")?;
+    if let Some(err) = obj.remove("err") {
+        let msg = err
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| err.to_string());
+        bail!("Umbriel IPC error: {msg}");
     }
-    env.ok.context("Umbriel IPC reply missing `ok` field")
+    // Action replies such as `window-focus` return `{"ok": null}`; checking key
+    // presence avoids misreading JSON `null` as a missing `ok` field.
+    obj.remove("ok")
+        .context("Umbriel IPC reply missing `ok` field")
 }
 
 /// Send one JSON-line request over a newly attested `UMBRIEL_SOCKET` connection
@@ -293,6 +305,143 @@ fn parse_windows_with_outputs(
         });
     }
     Ok(out)
+}
+
+fn query_outputs(deadline: Instant) -> Result<Vec<RawOutput>> {
+    let outputs_val = request(br#"{"cmd":"outputs"}"#, deadline)?;
+    serde_json::from_value(outputs_val).context("invalid Umbriel outputs payload")
+}
+
+fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<super::hyprland::DesktopFrame> {
+    let mut outputs = Vec::new();
+    let mut scale: f64 = 0.0;
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+
+    for raw in raw_outputs {
+        if !raw.enabled || !raw.powered {
+            continue;
+        }
+        let Ok(width) = u32::try_from(raw.logical_size.width) else {
+            continue;
+        };
+        let Ok(height) = u32::try_from(raw.logical_size.height) else {
+            continue;
+        };
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let out_scale = if raw.scale.is_finite() && raw.scale > 0.0 {
+            raw.scale
+        } else {
+            1.0
+        };
+        scale = scale.max(out_scale);
+        let x1 = i64::from(raw.position.x);
+        let y1 = i64::from(raw.position.y);
+        let x2 = x1 + i64::from(width);
+        let y2 = y1 + i64::from(height);
+        min_x = min_x.min(x1);
+        min_y = min_y.min(y1);
+        max_x = max_x.max(x2);
+        max_y = max_y.max(y2);
+        outputs.push(super::hyprland::FrameOutput {
+            name: raw.name.clone(),
+            x: raw.position.x,
+            y: raw.position.y,
+            width,
+            height,
+        });
+    }
+
+    if outputs.is_empty() {
+        bail!("Umbriel has no enabled powered output");
+    }
+    let frame_x = i32::try_from(min_x).context("Umbriel output origin x out of range")?;
+    let frame_y = i32::try_from(min_y).context("Umbriel output origin y out of range")?;
+    let width = u32::try_from(max_x - min_x).context("Umbriel desktop width out of range")?;
+    let height = u32::try_from(max_y - min_y).context("Umbriel desktop height out of range")?;
+    if width == 0 || height == 0 || width > 32_768 || height > 32_768 {
+        bail!(
+            "Umbriel outputs span {width}x{height} logical pixels, too large for one desktop frame"
+        );
+    }
+
+    Ok(super::hyprland::DesktopFrame {
+        x: frame_x,
+        y: frame_y,
+        width,
+        height,
+        scale: if scale > 0.0 { scale } else { 1.0 },
+        outputs,
+    })
+}
+
+/// The desktop frame and virtual-pointer space from one Umbriel outputs query.
+pub fn desktop_snapshot() -> Result<super::hyprland::DesktopSnapshot> {
+    let deadline = crate::interaction::operation_deadline(QUERY_CAP);
+    let raw_outputs = query_outputs(deadline)?;
+    let frame = desktop_frame_from_outputs(&raw_outputs)?;
+    let pointer = Some((frame.x, frame.y, frame.width, frame.height));
+    Ok(super::hyprland::DesktopSnapshot { frame, pointer })
+}
+
+/// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`:
+/// `(origin_x, origin_y, width, height)` spanning every enabled powered output.
+pub fn pointer_space() -> Result<(i32, i32, u32, u32)> {
+    let frame = desktop_snapshot()?.frame;
+    Ok((frame.x, frame.y, frame.width, frame.height))
+}
+
+/// Compose every Umbriel output's screencopy into the logical bounding-box desktop frame.
+pub fn compose_desktop_capture(frame: &super::hyprland::DesktopFrame) -> Result<Vec<u8>> {
+    let canvas = super::hyprland::compose_frame(frame, |output| {
+        let png = super::umbriel_capture_output_png(&output.name)?;
+        Ok(image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgba8())
+    })?;
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(canvas).write_to(&mut encoded, image::ImageFormat::Png)?;
+    Ok(encoded.into_inner())
+}
+
+/// The desktop frame plus the monitor list `get_screen_size` reports.
+pub fn screen_report() -> Result<(super::hyprland::DesktopFrame, Value)> {
+    let deadline = crate::interaction::operation_deadline(QUERY_CAP);
+    let raw_outputs = query_outputs(deadline)?;
+    let frame = desktop_frame_from_outputs(&raw_outputs)?;
+    let monitors: Vec<Value> = raw_outputs
+        .iter()
+        .filter(|o| o.enabled && o.logical_size.width > 0 && o.logical_size.height > 0)
+        .map(|o| {
+            let scale = if o.scale.is_finite() && o.scale > 0.0 {
+                o.scale
+            } else {
+                frame.scale
+            };
+            if o.powered {
+                serde_json::json!({
+                    "name": o.name,
+                    "width": o.logical_size.width,
+                    "height": o.logical_size.height,
+                    "scale": scale,
+                    "powered": true,
+                    "frame_x": o.position.x - frame.x,
+                    "frame_y": o.position.y - frame.y,
+                })
+            } else {
+                serde_json::json!({
+                    "name": o.name,
+                    "width": o.logical_size.width,
+                    "height": o.logical_size.height,
+                    "scale": scale,
+                    "powered": false,
+                })
+            }
+        })
+        .collect();
+    Ok((frame, Value::Array(monitors)))
 }
 
 fn query_windows(deadline: Instant) -> Result<Vec<Window>> {
@@ -555,6 +704,75 @@ mod tests {
         // On DP-4 [2560..5120]: visible, NOT globally focused
         assert!(parsed[3].visible && !parsed[3].focused);
         assert_eq!((parsed[3].x, parsed[3].y), (2568, 56));
+    }
+
+    #[test]
+    fn unwrap_envelope_accepts_null_ok_and_rejects_errors() {
+        assert_eq!(
+            unwrap_envelope(
+                br#"{"ok":null}
+"#
+            )
+            .unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            unwrap_envelope(
+                br#"{"ok":[1,2]}
+"#
+            )
+            .unwrap(),
+            serde_json::json!([1, 2])
+        );
+        assert!(unwrap_envelope(
+            br#"{"err":"no such window"}
+"#
+        )
+        .is_err());
+        assert!(unwrap_envelope(
+            br#"{}
+"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn desktop_frame_spans_powered_outputs_and_skips_standby() {
+        let raw: Vec<RawOutput> = serde_json::from_value(serde_json::json!([
+            {
+                "name": "HDMI-A-1",
+                "enabled": true,
+                "powered": true,
+                "scale": 1.0,
+                "position": {"x": 0, "y": 0},
+                "logical_size": {"width": 2560, "height": 1440}
+            },
+            {
+                "name": "DP-4",
+                "enabled": true,
+                "powered": true,
+                "scale": 1.5,
+                "position": {"x": 2560, "y": 0},
+                "logical_size": {"width": 2560, "height": 1440}
+            },
+            {
+                "name": "DP-5",
+                "enabled": true,
+                "powered": false,
+                "scale": 1.0,
+                "position": {"x": 5120, "y": 0},
+                "logical_size": {"width": 1920, "height": 1080}
+            }
+        ]))
+        .unwrap();
+        let frame = desktop_frame_from_outputs(&raw).unwrap();
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height),
+            (0, 0, 5120, 1440)
+        );
+        assert_eq!(frame.scale, 1.5);
+        assert_eq!(frame.outputs.len(), 2);
+        assert!(desktop_frame_from_outputs(&[]).is_err());
     }
 
     #[test]

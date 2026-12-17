@@ -47,6 +47,8 @@ impl Tool for GetScreenSizeTool {
                     Some(crate::wayland::hyprland::screen_report()?)
                 } else if crate::wayland::niri::is_session() {
                     Some(crate::wayland::niri::screen_report()?)
+                } else if crate::wayland::umbriel_ipc::is_session() {
+                    Some(crate::wayland::umbriel_ipc::screen_report()?)
                 } else {
                     crate::wayland::logical_layout::screen_report()?
                 };

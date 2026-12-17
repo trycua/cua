@@ -28,3 +28,12 @@ struct CWindow {
 struct CWindow {};
 #endif
 using PHLWINDOW = std::shared_ptr<CWindow>;
+
+struct CCompositor {};
+#if defined(CUA_PROBE_manager_namespace)
+namespace Core {
+std::unique_ptr<CCompositor>& compositor();
+}
+#elif defined(CUA_PROBE_manager_legacy)
+extern std::unique_ptr<CCompositor> g_pCompositor;
+#endif

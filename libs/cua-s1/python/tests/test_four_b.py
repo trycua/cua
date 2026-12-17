@@ -155,8 +155,10 @@ class _FakeModel:
         self.num_positions = num_positions
         self.vocab_size = vocab_size
         self.device = "cpu"
+        self.last_kwargs: dict = {}
 
     def __call__(self, **inputs):
+        self.last_kwargs = inputs
         logits = torch.zeros(1, self.num_positions, self.vocab_size)
         logits[0, -1, self.favored_index] = 20.0
         return _FakeOutput(logits)
@@ -210,6 +212,7 @@ def test_forward_softmaxes_only_the_option_letter_logits():
     assert abs(sum(probs) - 1.0) < 1e-6
     assert results[1].element_id == "cancel"
     assert results[1].action == "click"
+    assert model._model.last_kwargs["logits_to_keep"] == 1
 
 
 def test_resolve_adapter_path_picks_modality_subdir_when_present(tmp_path):

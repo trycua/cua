@@ -134,13 +134,19 @@ fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
     (current, client)
 }
 
+/// The native recipient at a screen point inside the requested window.
+/// Resolve the window's own subtree even when another app is in front.
+pub(crate) fn child_at(root: u64, x: i32, y: i32) -> u64 {
+    let (hit, _) = deepest_child(HWND(root as *mut _), POINT { x, y });
+    hit.0 as u64
+}
+
 /// Check the target's own child stack even before foreground activation.
 /// A native control may contain the hit (e.g. an edit inside a combo), but
 /// a sibling covering its old center must never receive an element click.
 pub(crate) fn hits_control(root: u64, control: u64, x: i32, y: i32) -> bool {
-    let root = HWND(root as *mut _);
     let expected = HWND(control as *mut _);
-    let (hit, _) = deepest_child(root, POINT { x, y });
+    let hit = HWND(child_at(root, x, y) as *mut _);
     hit == expected
         || unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(expected, hit) }.as_bool()
 }

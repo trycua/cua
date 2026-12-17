@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use super::gesture_focus::GestureFocus;
 use super::impl_::{
-    bitmap_to_screen, chromium_click_short_circuit, element_target_rect, overlay_glide_to,
-    overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, screenshot_scale, winui3_background_gesture, ToolState,
+    bitmap_to_screen, chromium_click_short_circuit, element_target_rect, overlay_glide_to_target,
+    pin_overlay_above, prepare_pixel_click, resolve_cursor_key, resolve_onscreen_point_with_scroll,
+    screenshot_scale, winui3_background_gesture, ToolState,
 };
 
 // ── double_click ──────────────────────────────────────────────────────────────
@@ -293,10 +293,8 @@ impl Tool for DoubleClickTool {
             // `bitmap_to_screen` doc for why ClientToScreen is wrong).
             let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
             let (sx, sy) = (sx_i as f64, sy_i as f64);
-            pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to(&cursor_key, sx, sy).await;
             if let Some(refusal) =
-                super::impl_::refuse_blocked_window(pid, hwnd, None, "double_click")
+                prepare_pixel_click(pid, hwnd, &cursor_key, (sx_i, sy_i), "double_click").await
             {
                 return refusal;
             }

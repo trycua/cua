@@ -18,8 +18,9 @@ use crate::uia::snapshot::RetainedElement;
 use super::gesture_focus::GestureFocus;
 use super::impl_::{
     bitmap_to_screen, element_target_rect, is_windowless_desktop_action, minimized_element_refusal,
-    overlay_glide_to, overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, screenshot_scale, winui3_background_gesture, ToolState,
+    overlay_glide_to, overlay_glide_to_target, pin_overlay_above, prepare_pixel_click,
+    resolve_cursor_key, resolve_onscreen_point_with_scroll, screenshot_scale,
+    winui3_background_gesture, ToolState,
 };
 
 fn tool_result_text(result: ToolResult) -> String {
@@ -1401,9 +1402,9 @@ impl Tool for ClickTool {
             // mapping (DWM-frame top-left + 1-px inset, NOT ClientToScreen).
             let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
             let (sx, sy) = (sx_i as f64, sy_i as f64);
-            pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to(&cursor_key, sx, sy).await;
-            if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "click") {
+            if let Some(refusal) =
+                prepare_pixel_click(pid, hwnd, &cursor_key, (sx_i, sy_i), "click").await
+            {
                 return refusal;
             }
             crate::overlay::send_command(

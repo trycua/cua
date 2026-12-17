@@ -215,6 +215,32 @@ pub(super) fn refuse_covered_control(
     })
 }
 
+/// A coordinate has no retained element. Bind it to the native recipient
+/// before gliding, so a new child window that appears during motion cannot
+/// silently receive the click. This does not identify windowless controls.
+pub(super) async fn prepare_pixel_click(
+    pid: u32,
+    hwnd: u64,
+    key: &str,
+    (x, y): (i32, i32),
+    tool: &str,
+) -> Option<ToolResult> {
+    let before = crate::input::mouse::child_at(hwnd, x, y);
+    pin_overlay_above(key, hwnd);
+    overlay_glide_to(key, f64::from(x), f64::from(y)).await;
+    refuse_blocked_window(pid, hwnd, None, tool)
+        .or_else(|| refuse_changed_pixel_target(hwnd, x, y, before))
+}
+
+fn refuse_changed_pixel_target(hwnd: u64, x: i32, y: i32, before: u64) -> Option<ToolResult> {
+    (crate::input::mouse::child_at(hwnd, x, y) != before).then(|| {
+        element_not_visible(format!(
+            "The control at ({x},{y}) changed during cursor motion. No click was sent. \
+             Check the new view before retrying."
+        ))
+    })
+}
+
 pub(crate) fn app_unresponsive_refusal(message: String) -> ToolResult {
     ToolResult::error(message.clone()).with_structured(json!({
         "status": "refused",
@@ -1734,34 +1760,57 @@ mod foreground_element_focus_tests {
 mod modal_glide_tests {
     use super::refuse_blocked_window;
     use windows::core::w;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_POPUP,
+        WS_VISIBLE,
     };
+
+    // Keep the top-level windows hidden. No focus change or input is required.
+    fn window(parent: Option<HWND>, style: WINDOW_STYLE, size: i32) -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                style,
+                0,
+                0,
+                size,
+                size,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_new_child_at_the_click_point_refuses_only_the_covered_point() {
+        let parent = window(None, WS_POPUP, 100);
+        let hwnd = parent.0 as u64;
+        let before = crate::input::mouse::child_at(hwnd, 5, 5);
+        let recheck = || super::refuse_changed_pixel_target(hwnd, 5, 5, before);
+        assert_eq!(before, hwnd);
+        assert!(recheck().is_none());
+        let child = window(Some(parent), WS_CHILD | WS_VISIBLE, 30);
+        let refusal = recheck().unwrap().structured_content.unwrap();
+        assert_eq!(refusal["code"], "element_not_visible");
+        assert_eq!(refusal["effect"], "refused");
+        assert!(super::refuse_changed_pixel_target(hwnd, 50, 50, before).is_none());
+        unsafe { DestroyWindow(child) }.unwrap();
+        assert!(recheck().is_none());
+        unsafe { DestroyWindow(parent) }.unwrap();
+    }
 
     #[test]
     fn disabling_the_owner_during_motion_refuses_only_the_owner() {
-        // Both handles stay hidden. No focus change or input is required.
         unsafe {
-            let popup = |owner| {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("STATIC"),
-                    w!(""),
-                    WS_POPUP,
-                    0,
-                    0,
-                    10,
-                    10,
-                    owner,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap()
-            };
-            let owner = popup(None);
-            let dialog = popup(Some(owner));
+            let owner = window(None, WS_POPUP, 10);
+            let dialog = window(Some(owner), WS_POPUP, 10);
             let pid = std::process::id();
             let check = |window| refuse_blocked_window(pid, window, None, "click");
             assert!(check(owner.0 as u64).is_none());

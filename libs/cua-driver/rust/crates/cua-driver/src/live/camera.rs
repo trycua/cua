@@ -6,7 +6,11 @@
 //! The event watch only wakes capture, and capture runs only on demand. A
 //! failed capture publishes nothing and never ends the watch or its view.
 
-use super::{call, preview, source::Source, structured, window_image, Driver, Journal};
+use super::{
+    call, preview,
+    source::{Media, Source},
+    structured, window_image, Driver, Journal,
+};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -105,8 +109,7 @@ pub enum FrameCheck {
 pub struct Camera {
     pub window: u64,
     pub backend: &'static str,
-    // A native stream opened by this camera. Its startup can move windows.
-    pub native: bool,
+    pub media: Media,
     film: watch::Receiver<Film>,
     lease: watch::Sender<Instant>,
     request: watch::Sender<preview::Demand>,
@@ -178,8 +181,13 @@ impl Drop for Camera {
 impl Camera {
     /// Watch the window before minting its first view. Starting a stream
     /// can change decorations, bounds and the window list.
-    pub async fn open(driver: &Driver, window: u64, publisher: preview::Publisher) -> Result<Self> {
-        let source = Source::prepare(driver, window).await?;
+    pub async fn open(
+        driver: &Driver,
+        window: u64,
+        publisher: preview::Publisher,
+        retry: bool,
+    ) -> Result<Self> {
+        let source = Source::prepare(driver, window, retry).await?;
         let driver = driver.clone();
         let period = if source.sampled() {
             FALLBACK
@@ -188,7 +196,7 @@ impl Camera {
         };
         let Source {
             name: backend,
-            native,
+            media,
             mut changes,
             run,
         } = source;
@@ -246,7 +254,7 @@ impl Camera {
         Ok(Self {
             window,
             backend,
-            native,
+            media,
             film,
             lease,
             request,
@@ -445,7 +453,7 @@ mod tests {
         let camera = Camera {
             window: 1,
             backend: "sampled",
-            native: false,
+            media: Media::Off,
             lease: watch::channel(Instant::now()).0,
             request: watch::Sender::new(preview::Demand::default()),
             reported: (0, 0),

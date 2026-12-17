@@ -438,7 +438,15 @@ impl Live {
         if let Some(camera) = camera {
             camera.report(log, turn.replay);
         }
-        if let Some(old) = camera.take_if(|c| Some(c.window) != next || c.ended()) {
+        // Retry only a cold start, never an unsupported surface. Keep the old
+        // sampled camera through all input and verification on its view.
+        let retry = camera
+            .as_ref()
+            .filter(|c| c.media == source::Media::RetryOnce)
+            .map(|c| c.window);
+        if let Some(old) =
+            camera.take_if(|c| Some(c.window) != next || c.ended() || retry.is_some())
+        {
             old.close().await;
         }
         // AX and capture can straddle a dialog appearing. Reconcile once
@@ -450,8 +458,9 @@ impl Live {
         for attempt in 0..2 {
             let Some(id) = next else { break };
             if camera.is_none() {
-                let opened = Camera::open(&self.driver, id, self.preview.clone()).await?;
-                started = opened.native;
+                let opened =
+                    Camera::open(&self.driver, id, self.preview.clone(), retry == Some(id)).await?;
+                started = opened.media == source::Media::Running;
                 *camera = Some(opened);
                 if started {
                     // Stream startup can be much slower than a snapshot.

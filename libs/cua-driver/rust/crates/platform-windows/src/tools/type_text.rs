@@ -386,19 +386,12 @@ impl Tool for TypeTextTool {
         // duration of the keystrokes (both XAML/UIA and PostMessage paths).
         pin_overlay_above(&cursor_key, hwnd);
 
-        // Glide the agent cursor onto the field being typed into, so the viewer
-        // can see *where* the agent is typing — same visual feedback as a click.
+        // Pulse the field the cursor already targeted above so background
+        // typing gets the same visual feedback as a click.
         // Only when an element_index is supplied (we have its cached center);
         // the focused-element path has no resolvable position to point at.
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
-            overlay_glide_to_target(
-                &cursor_key,
-                cx as f64,
-                cy as f64,
-                element_target_rect(Some(element), (0, 0)),
-            )
-            .await;
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {

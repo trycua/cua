@@ -291,6 +291,193 @@ fn harness_winui3_type_text() {
     });
 }
 
+fn wait_cursor_state(driver: &mut McpDriver, expected_glide_ms: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = driver.call("get_agent_cursor_state", serde_json::json!({}));
+        assert!(
+            !state.is_error(),
+            "get_agent_cursor_state failed: {}",
+            state.text()
+        );
+        let structured = state.structured();
+        let enabled = structured["enabled"].as_bool().unwrap_or(false);
+        let glide_ms = structured["motion"]["glide_duration_ms"]
+            .as_f64()
+            .unwrap_or(-1.0);
+        if enabled && (glide_ms - expected_glide_ms as f64).abs() < 0.5 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cursor state did not converge (enabled={enabled}, glide_duration_ms={glide_ms}, expected={expected_glide_ms}): {structured}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn set_cursor_motion(driver: &mut McpDriver, glide_ms: u64) {
+    let resp = driver.call(
+        "set_agent_cursor_motion",
+        serde_json::json!({
+            "glide_duration_ms": glide_ms,
+            "idle_hide_ms": 0
+        }),
+    );
+    assert!(
+        !resp.is_error(),
+        "set_agent_cursor_motion({glide_ms}) failed: {}",
+        resp.text()
+    );
+    wait_cursor_state(driver, glide_ms);
+}
+
+#[test]
+#[ignore]
+fn harness_winui3_type_text_waits_for_single_cursor_glide() {
+    const SHORT_GLIDE_MS: u64 = 100;
+    const LONG_GLIDE_MS: u64 = 1100;
+
+    let mut case =
+        native_background_case("winui3", "type_text", Targeting::Ax, DriverRoute::UiaValue);
+    case.cell_id.push_str("-single-cursor-glide");
+    let cell_id = case.cell_id.clone();
+
+    execute_case(case, |evidence| {
+        let state_dir = tempfile::tempdir().expect("create isolated WinUI3 state directory");
+        let state_path = state_dir.path().join("fixture-state.json");
+        let mut driver = McpDriver::spawn_named_with_overlay(&cell_id)
+            .expect("required source-built Windows driver with cursor overlay did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+
+        let pid = launch_winui3_with_state_file(&mut driver, Some(&state_path))
+            .expect("required WinUI3 harness did not launch");
+        let (wid, _) = driver
+            .find_window(pid as i64, "CuaTestHarness WinUI3")
+            .expect("WinUI3 main window not found");
+        wait_for_winui3_ready(&mut driver, pid, wid);
+
+        let enable = driver.call(
+            "set_agent_cursor_enabled",
+            serde_json::json!({"enabled": true}),
+        );
+        assert!(
+            !enable.is_error(),
+            "set_agent_cursor_enabled failed: {}",
+            enable.text()
+        );
+        set_cursor_motion(&mut driver, SHORT_GLIDE_MS);
+        // Seed the cursor on-screen once so subsequent fixed-duration glides sleep.
+        let seed = driver.call("move_cursor", serde_json::json!({"x": 120.0, "y": 120.0}));
+        assert!(!seed.is_error(), "seed move_cursor failed: {}", seed.text());
+
+        let (_, passed) = run_with_background_oracles(
+            &mut driver,
+            TargetWindow {
+                pid,
+                native_id: wid,
+            },
+            |driver| {
+                let clear_and_type = |driver: &mut McpDriver, glide_ms: u64, expected: &str| -> i64 {
+                    set_cursor_motion(driver, SHORT_GLIDE_MS);
+                    let snap = driver.call(
+                        "get_window_state",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "capture_mode": "ax"
+                        }),
+                    );
+                    assert!(!snap.is_error(), "snapshot failed: {}", snap.text());
+                    let idx = element_index_by_id(snap.text(), "txt-input")
+                        .expect("txt-input not in WinUI3 snapshot");
+                    let clear = driver.call(
+                        "set_value",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "element_token": snap.element_token(idx),
+                            "value": ""
+                        }),
+                    );
+                    assert!(
+                        !clear.is_error(),
+                        "clear txt-input failed: {}",
+                        clear.text()
+                    );
+
+                    set_cursor_motion(driver, glide_ms);
+                    let snap = driver.call(
+                        "get_window_state",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "capture_mode": "ax"
+                        }),
+                    );
+                    assert!(!snap.is_error(), "snapshot failed: {}", snap.text());
+                    let idx = element_index_by_id(snap.text(), "txt-input")
+                        .expect("txt-input not in WinUI3 snapshot");
+                    let started = Instant::now();
+                    let resp = driver.call(
+                        "type_text",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "element_token": snap.element_token(idx),
+                            "text": expected,
+                            "delivery_mode": "background"
+                        }),
+                    );
+                    let elapsed_ms = started.elapsed().as_millis() as i64;
+                    assert!(
+                        !resp.is_error(),
+                        "WinUI3 type_text(glide={glide_ms}ms) failed: {}",
+                        resp.text()
+                    );
+                    assert_eq!(stable_text(&state_path, "txt-input"), expected);
+                    elapsed_ms
+                };
+
+                // Warm up WinUI3 UIA ValuePattern before timing paired glides.
+                let _ = clear_and_type(driver, SHORT_GLIDE_MS, "warmup");
+
+                let pair_orders = [
+                    (SHORT_GLIDE_MS, LONG_GLIDE_MS),
+                    (LONG_GLIDE_MS, SHORT_GLIDE_MS),
+                    (SHORT_GLIDE_MS, LONG_GLIDE_MS),
+                ];
+                let mut deltas_ms = Vec::with_capacity(pair_orders.len());
+                for (pair_idx, (first_ms, second_ms)) in pair_orders.into_iter().enumerate() {
+                    let mut short_elapsed_ms = None;
+                    let mut long_elapsed_ms = None;
+                    for glide_ms in [first_ms, second_ms] {
+                        let expected = format!("glide-{pair_idx}-{glide_ms}");
+                        let elapsed_ms = clear_and_type(driver, glide_ms, &expected);
+                        if glide_ms == SHORT_GLIDE_MS {
+                            short_elapsed_ms = Some(elapsed_ms);
+                        } else {
+                            long_elapsed_ms = Some(elapsed_ms);
+                        }
+                    }
+                    deltas_ms.push(long_elapsed_ms.unwrap() - short_elapsed_ms.unwrap());
+                }
+                deltas_ms.sort_unstable();
+                let median_delta_ms = deltas_ms[deltas_ms.len() / 2];
+                eprintln!(
+                    "harness_winui3_type_text_waits_for_single_cursor_glide: deltas_ms={deltas_ms:?} median={median_delta_ms}ms"
+                );
+                assert!(
+                    (500..1500).contains(&median_delta_ms),
+                    "expected single fixed-duration glide delta near 1000ms (got median {median_delta_ms}ms from {deltas_ms:?})"
+                );
+            },
+        )
+        .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+        Observation::delivered_with_fixture_state(passed)
+    });
+}
+
 #[test]
 #[ignore]
 fn harness_winui3_type_text_foreground_single_line_application_state() {

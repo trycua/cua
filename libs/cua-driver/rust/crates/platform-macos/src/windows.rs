@@ -330,9 +330,47 @@ const INDICATOR_HEIGHT: std::ops::RangeInclusive<f64> = 12.0..=40.0;
 /// its bounds. Every window is described, whatever `list_windows` was asked
 /// to filter, because the service's window belongs to another process.
 pub(crate) fn window_sharing_indicator_ids() -> std::collections::HashSet<u32> {
-    sharing_indicators_in(&descriptions(kCGWindowListExcludeDesktopElements), |pid| {
+    let windows = descriptions(kCGWindowListExcludeDesktopElements);
+    let mut ids = sharing_indicators_in(&windows, |pid| {
         executable_for_pid(pid).as_deref() == Some(THEME_WIDGET_SERVICE_PATH)
-    })
+    });
+    ids.extend(own_stream_indicators_in(
+        &windows,
+        &crate::capture::live::own_streams(),
+    ));
+    ids
+}
+
+/// The indicator macOS attaches to an app the driver itself is streaming,
+/// before the theme-widget service has drawn its control.
+///
+/// WindowServer creates that window empty and off screen, then sizes it and
+/// puts it on screen about 70 ms before the service's window exists (measured
+/// on macOS 26.5.2). In that gap [`sharing_indicators_in`] cannot recognize
+/// it, and a caller that lists windows sees a second, frontmost window of the
+/// app that no capture can read. A window of a streamed app that is not a
+/// streamed window, on layer 0, and either indicator-sized or empty, is the
+/// indicator the driver's own stream caused. An empty window is not a target
+/// for any tool, so classifying it costs nothing.
+fn own_stream_indicators_in(
+    windows: &[WindowDescription],
+    streams: &[(i32, u32)],
+) -> std::collections::HashSet<u32> {
+    if streams.is_empty() {
+        return Default::default();
+    }
+    windows
+        .iter()
+        .filter(|window| {
+            window.layer == 0
+                && streams.iter().any(|&(pid, _)| pid == window.pid)
+                && !streams.iter().any(|&(_, id)| id == window.window_id)
+                && (is_indicator_shaped(window)
+                    || window.bounds.width < 1.0
+                    || window.bounds.height < 1.0)
+        })
+        .map(|window| window.window_id)
+        .collect()
 }
 
 /// [`window_sharing_indicator_ids`] over a window list in any order: an
@@ -1489,6 +1527,29 @@ mod tests {
             windows[2].clone(),
         ];
         assert!(sharing_indicators_in(&stray, |pid| pid == SERVICE).is_empty());
+    }
+
+    /// While the driver streams an app, its indicator is classified without
+    /// waiting for the theme-widget service's control to be drawn.
+    #[test]
+    fn the_indicator_of_an_app_the_driver_streams_is_classified_before_its_widget_exists() {
+        const APP: i32 = 2088;
+        let windows = [
+            sized(146, APP, 60., 80., (760., 560.)),
+            sized(176, APP, 66., 86., (66., 20.)),
+            sized(177, APP, 0., 0., (0., 0.)),
+            sized(147, APP, 0., 0., (1024., 30.)),
+            sized(300, 77, 66., 86., (66., 20.)),
+        ];
+        let streams = [(APP, 146)];
+        let ids = own_stream_indicators_in(&windows, &streams);
+        // The indicator and the empty window of the streamed app are classified.
+        // The streamed window, a full-size helper and another app's window are not.
+        assert_eq!(ids, std::collections::HashSet::from([176, 177]));
+        // Nothing is classified when the driver holds no stream.
+        assert!(own_stream_indicators_in(&windows, &[]).is_empty());
+        // A streamed window that happens to be indicator-sized is still a target.
+        assert!(!own_stream_indicators_in(&windows, &[(APP, 176)]).contains(&176));
     }
 
     /// The service also hosts controls inside ordinary app windows (four on

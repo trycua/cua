@@ -12,11 +12,59 @@ use screencapturekit::prelude::{
     CMSampleBuffer, CMSampleBufferExt, CMTime, ErrorHandler, SCStream, SCStreamConfiguration,
     SCStreamOutputType,
 };
-use std::sync::{mpsc, Once};
+use std::sync::{mpsc, Mutex, Once};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
-pub struct Surface(SCStream);
+/// The windows this process's own window streams are watching, as
+/// `(registration, pid, window)`.
+///
+/// While a window-sharing stream runs, macOS attaches an indicator window to
+/// the captured app. WindowServer creates it before the theme-widget service
+/// draws the control inside it, and for that gap `list_windows` cannot tell it
+/// from an ordinary app window by that control alone. The driver knows it
+/// caused the indicator, so it can say which app to expect one on.
+static OWN_STREAMS: Mutex<Vec<(u64, i32, u32)>> = Mutex::new(Vec::new());
+
+/// `(pid, window)` of every window stream this process currently holds.
+pub(crate) fn own_streams() -> Vec<(i32, u32)> {
+    OWN_STREAMS
+        .lock()
+        .map(|streams| {
+            streams
+                .iter()
+                .map(|&(_, pid, window)| (pid, window))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Removes its entry from [`OWN_STREAMS`] when the stream is dropped.
+struct Registration(u64);
+
+impl Registration {
+    fn new(pid: u32, window: u32) -> Option<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = i32::try_from(pid).ok()?;
+        OWN_STREAMS.lock().ok()?.push((id, pid, window));
+        Some(Self(id))
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Ok(mut streams) = OWN_STREAMS.lock() {
+            streams.retain(|&(id, ..)| id != self.0);
+        }
+    }
+}
+
+pub struct Surface {
+    stream: SCStream,
+    // Held for its Drop: the entry leaves `OWN_STREAMS` after the stream stops.
+    _registration: Option<Registration>,
+}
 
 impl Surface {
     pub const NAME: &'static str = "ScreenCaptureKit";
@@ -30,7 +78,7 @@ impl Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
-        let _ = self.0.stop_capture();
+        let _ = self.stream.stop_capture();
     }
 }
 
@@ -42,7 +90,11 @@ pub fn subscribe(
     ready: &oneshot::Sender<()>,
 ) -> Result<Surface> {
     let window = u32::try_from(window)?;
-    objc2::rc::autoreleasepool(|_| start(pid, window, paint, stop, ready)).map(Surface)
+    let stream = objc2::rc::autoreleasepool(|_| start(pid, window, paint, stop, ready))?;
+    Ok(Surface {
+        stream,
+        _registration: Registration::new(pid, window),
+    })
 }
 
 fn start(
@@ -139,6 +191,14 @@ fn watch_size(width: f64, height: f64) -> Result<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_registration_is_listed_until_it_is_dropped() {
+        let registration = Registration::new(4242, 7).unwrap();
+        assert!(own_streams().contains(&(4242, 7)));
+        drop(registration);
+        assert!(!own_streams().contains(&(4242, 7)));
+    }
 
     #[test]
     fn subscription_surface_is_bounded_and_preserves_aspect() {

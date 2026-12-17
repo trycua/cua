@@ -273,6 +273,10 @@ impl View {
     fn hover(&self, [x, y]: [u32; 2], desktop: Option<&ScreenSizeOutput>) -> Result<Value> {
         let (w, h) = self.frame([x, y])?;
         let Some(screen) = desktop else {
+            ensure!(
+                hover_available(false),
+                "hover requires foreground delivery on macOS"
+            );
             return Ok(json!({"x":x, "y":y,
                 "target":{"kind":"window","pid":self.pid,"window_id":self.window}}));
         };
@@ -453,7 +457,11 @@ fn field_schema(typing: bool) -> Value {
     })
 }
 
-pub fn inventory(delivery: &str, menus: bool) -> Value {
+fn hover_available(foreground: bool) -> bool {
+    foreground || !cfg!(target_os = "macos")
+}
+
+pub fn inventory(delivery: &str, menus: bool, foreground: bool) -> Value {
     let shortcuts: Vec<_> = SHORTCUTS.iter().map(|(name, _)| *name).collect();
     let mut actions = json!({
         "click":{"description":"row number, name, or [x,y]"},
@@ -465,10 +473,12 @@ pub fn inventory(delivery: &str, menus: bool) -> Value {
         "scroll":{"type":"array","minItems":4,"maxItems":4,"description":"[x, y, direction, amount]. up/down/left/right, 1-50 steps."},
         "set":field_schema(false),
         "type":field_schema(true),
-        "hover":{"type":"array","minItems":2,"maxItems":2,"description":"Move the cursor to [x,y] in the window.","items":{"type":"integer"}},
         "drag":{"type":"array","minItems":4,"maxItems":4,"description":"Drag from [x1,y1] to [x2,y2] as [x1,y1,x2,y2].","items":{"type":"integer"}},
         "expect":{"type":"string","description":"Wait for visible tree text before continuing"}
     });
+    if hover_available(foreground) {
+        actions["hover"] = json!({"type":"array","minItems":2,"maxItems":2,"description":"Move the cursor to [x,y] in the window.","items":{"type":"integer"}});
+    }
     if menus {
         actions["menu"] = json!({
             "type":"array","minItems":1,"maxItems":16,"items":{"type":"string","minLength":1},
@@ -659,7 +669,7 @@ mod tests {
         }))
         .unwrap();
         for available in [false, true] {
-            let tool = inventory("", available);
+            let tool = inventory("", available, false);
             let actions =
                 &tool["tools"][0]["inputSchema"]["properties"]["actions"]["items"]["properties"];
             assert!(actions["click"].is_object());
@@ -827,10 +837,39 @@ mod tests {
     }
 
     #[test]
+    fn hover_is_advertised_only_when_dispatchable() {
+        for foreground in [false, true] {
+            let tool = inventory("", false, foreground);
+            let actions =
+                &tool["tools"][0]["inputSchema"]["properties"]["actions"]["items"]["properties"];
+            assert_eq!(
+                actions["hover"].is_object(),
+                foreground || !cfg!(target_os = "macos")
+            );
+        }
+        let turn: Turn = serde_json::from_value(json!({
+            "view":7,"actions":[{"click":"Edit"},{"hover":[4,5]}]
+        }))
+        .unwrap();
+        let result = view().compile(&turn, false, None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "hover requires foreground delivery on macOS"
+            );
+        } else {
+            assert_eq!(
+                result.unwrap()[1],
+                json!({"move_cursor":{"x":4,"y":5,"target":{"kind":"window","pid":42,"window_id":9}}})
+            );
+        }
+    }
+
+    #[test]
     fn navigation_stays_window_scoped_and_pointer_steps_require_a_frame() {
         let t: Turn = serde_json::from_value(json!({
             "view":7, "actions":[{"key":"down"},{"scroll":[24,52,"up",2]},
-                {"double_click":[30,1]}, {"right_click":0}, {"hover":[4,5]}],
+                {"double_click":[30,1]}, {"right_click":0}],
             "wait_for":"window","wait_ms":800
         }))
         .unwrap();
@@ -841,7 +880,6 @@ mod tests {
                 json!({"scroll":{"x":24,"y":52,"direction":"up","amount":2}}),
                 json!({"double_click":{"x":30,"y":1}}),
                 json!({"right_click":{"element_token":"s00000003:0"}}),
-                json!({"move_cursor":{"x":4,"y":5,"target":{"kind":"window","pid":42,"window_id":9}}}),
             ]
         );
         assert_eq!(
@@ -849,7 +887,7 @@ mod tests {
                 .iter()
                 .map(Action::uses_pixels)
                 .collect::<Vec<_>>(),
-            [false, true, true, false, true]
+            [false, true, true, false]
         );
     }
 }

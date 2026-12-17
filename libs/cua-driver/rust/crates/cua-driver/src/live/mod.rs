@@ -204,6 +204,21 @@ fn select(previous: &Windows, now: &Windows, current: Option<u64>) -> Option<u64
     }
 }
 
+async fn startup_windows(
+    previous: &Windows,
+    mut discover: impl AsyncFnMut() -> Result<Windows>,
+) -> Result<Windows> {
+    let mut active = discover().await?;
+    for delay in [20, 40, 80, 160] {
+        if active.keys().all(|id| previous.contains_key(id)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        active = discover().await?;
+    }
+    Ok(active)
+}
+
 // A direct action receipt reports dispatch through effect, whereas
 // run_steps reports ok. Neither means the app achieved the desired result.
 fn dispatched(direct: bool, data: &Value) -> bool {
@@ -504,7 +519,8 @@ impl Live {
                     // Stream startup can be much slower than a snapshot.
                     // Re-establish the observation baseline while the stream
                     // is active. Input still requires a later, separate call.
-                    let active = self.windows(log).await?;
+                    let active =
+                        startup_windows(&self.windows, async || self.windows(log).await).await?;
                     next = select(&self.windows, &active, Some(id));
                     self.windows = active;
                     if next != Some(id) {
@@ -518,7 +534,11 @@ impl Live {
                 args["timeout_ms"] = json!(ms);
             }
             let result = call(&self.driver, "get_window_state", args).await?;
-            let after = self.windows(log).await?;
+            let after = if started {
+                startup_windows(&self.windows, async || self.windows(log).await).await?
+            } else {
+                self.windows(log).await?
+            };
             if stable(&self.windows, &after, id) {
                 self.windows = after;
                 ensure!(!result.is_error, "observation failed: {}", result.text);
@@ -1122,6 +1142,36 @@ mod tests {
             assert_eq!(original, now);
             assert_eq!(select(&original, &now, Some(2)), Some(2));
         }
+    }
+
+    #[tokio::test]
+    async fn stream_start_keeps_the_target_until_the_sharing_widget_is_identified() {
+        let mut data = json!({"windows":[{"pid":5,"window_id":1},{"pid":5,"window_id":2}]});
+        let original = authorized_windows(&data, 5).unwrap().0;
+        data["windows"].as_array_mut().unwrap().push(json!({
+            "pid":5,"window_id":3,"layer":0,"bounds":{"width":52,"height":20}
+        }));
+        let pending = authorized_windows(&data, 5).unwrap().0;
+        data["windows"][2]["kind"] = cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR.into();
+        let classified = authorized_windows(&data, 5).unwrap().0;
+        let mut snapshots = [pending.clone(), pending, classified].into_iter();
+        let active = startup_windows(&original, async || Ok(snapshots.next().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(active, original);
+        assert_eq!(select(&original, &active, Some(1)), Some(1));
+    }
+
+    #[tokio::test]
+    async fn stream_start_does_not_hide_a_persistent_new_window() {
+        let original = Windows::from([(1, "main".into())]);
+        let mut dialog = original.clone();
+        dialog.insert(2, json!({"bounds":{"width":52,"height":20}}));
+        let active = startup_windows(&original, async || Ok(dialog.clone()))
+            .await
+            .unwrap();
+        assert_eq!(select(&original, &active, Some(1)), Some(2));
+        assert!(!stable(&original, &active, 1));
     }
 
     #[test]

@@ -130,7 +130,7 @@ pub async fn serve(live: &mut Live, viewer: Viewer) -> Result<()> {
 
 async fn requests(live: &mut Live, mut viewer: Viewer, out: &Output) -> Result<()> {
     let mut rx = read_stdin();
-    let tools = program::inventory(live.delivery_notice(), live.menus());
+    let tools = program::inventory(live.delivery_notice(), live.menus(), live.driver.foreground);
     let mut protocol = ProtocolSession::default();
     #[cfg(feature = "experimental-realtime")]
     let mut guard = {

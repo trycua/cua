@@ -43,6 +43,15 @@ const CAPTURE_CAP: Duration = Duration::from_secs(5);
 
 const DEST: &str = "org.cua.WinRects";
 const COMPOSITOR_DEST: &str = "org.gnome.Shell";
+/// The running Shell exports `org.gnome.Shell.Extensions` on
+/// `SHELL_OBJECT_PATH` with a read-only `ShellVersion` property: the Shell's
+/// own `Config.PACKAGE_VERSION`, i.e. the version actually running — the same
+/// value `extension.js` gates capture on. The well-known name
+/// `org.gnome.Shell.Extensions` has no owner, so reads go to the attested
+/// unique owner of `COMPOSITOR_DEST` instead.
+const SHELL_OBJECT_PATH: &str = "/org/gnome/Shell";
+const SHELL_EXTENSIONS_IFACE: &str = "org.gnome.Shell.Extensions";
+const SHELL_VERSION_PROPERTY: &str = "ShellVersion";
 const PATH: &str = "/org/cua/WinRects";
 const IFACE: &str = "org.cua.WinRects";
 const DBUS_DEST: &str = "org.freedesktop.DBus";
@@ -66,6 +75,37 @@ struct ShellWindow {
 
 pub fn available() -> bool {
     shell_owner(false, operation_deadline(CALL_CAP)).is_some()
+}
+
+/// The running GNOME Shell's major version, read from the attested Shell's
+/// own session-bus connection — the same connection that hosts the helper.
+/// This is the version running now (`Config.PACKAGE_VERSION`, the value
+/// `extension.js` gates capture on), not a `gnome-shell --version` from PATH
+/// that a package update before the next logout can already have moved on.
+///
+/// The read goes to the attested unique owner of `COMPOSITOR_DEST` at
+/// `SHELL_OBJECT_PATH`, because the well-known name
+/// `org.gnome.Shell.Extensions` has no owner. `None` when the helper is not
+/// attested or the property cannot be read; callers then keep their tier
+/// cascade, and the helper still refuses capture at 50+ at capture time.
+pub fn running_shell_major_version() -> Option<u32> {
+    let deadline = operation_deadline(CALL_CAP);
+    let owner = shell_owner(false, deadline)?;
+    let raw = transport::get_property(
+        &owner,
+        SHELL_OBJECT_PATH,
+        SHELL_EXTENSIONS_IFACE,
+        SHELL_VERSION_PROPERTY,
+        deadline,
+    )?;
+    parse_shell_version_major(&raw)
+}
+
+/// The major of a `ShellVersion` string like `"50.1"`. Anything that is
+/// not a numeric major fails closed to `None`.
+fn parse_shell_version_major(raw: &str) -> Option<u32> {
+    let major = raw.split('.').next()?.trim();
+    major.parse().ok()
 }
 
 /// Whether GNOME Shell is this session's compositor: the desktop name says
@@ -1378,5 +1418,17 @@ mod tests {
 
         assert!(!EXTENSION_SOURCE.contains("const VERTS"));
         assert!(!EXTENSION_SOURCE.contains("setSourceRGBA(0.10, 0.75, 1.00"));
+    }
+
+    #[test]
+    fn the_running_shell_version_property_parses_to_its_major() {
+        // The session-bus property is a bare "major.minor" (GNOME 50.1
+        // answers "50.1"); anything unparseable keeps the caller on its
+        // tier cascade instead of guessing.
+        assert_eq!(parse_shell_version_major("50.1"), Some(50));
+        assert_eq!(parse_shell_version_major("51"), Some(51));
+        assert_eq!(parse_shell_version_major("49.2"), Some(49));
+        assert_eq!(parse_shell_version_major("not-a-version"), None);
+        assert_eq!(parse_shell_version_major(""), None);
     }
 }

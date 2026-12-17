@@ -17,7 +17,6 @@ use cua_driver_core::health_report::{
     NAME_BUNDLE_IDENTITY, NAME_PLATFORM_SUPPORTED, NAME_SCREEN_CAPTURE_CAPABILITY,
     NAME_SESSION_ACTIVE, NAME_TCC_ACCESSIBILITY, NAME_TCC_SCREEN_RECORDING,
 };
-use std::time::{Duration, Instant};
 
 /// Doctor entry that surfaces which wlroots manager globals the running
 /// Wayland compositor advertises (foreign-toplevel / screencopy /
@@ -181,89 +180,15 @@ async fn check_screen_capture_capability() -> CheckEntry {
     // misleading "screen capture will fail" just because wlroots isn't
     // present.
     if is_wayland_session() {
-        // Tier order follows `routes::display_routes`: the KWin adapter,
-        // when the operator switched it on, comes before the native tiers.
-        let kwin = tokio::task::spawn_blocking(kwin_switch)
+        return tokio::task::spawn_blocking(|| wayland_capture_verdict(&LiveWaylandCaptureProbe))
             .await
-            .unwrap_or(KwinSwitch::Off);
-        if let Some(entry) = kwin_capture_first(&kwin) {
-            return entry;
-        }
-        // The GNOME helper route sits ahead of every native tier in
-        // `routes::display_routes` and is terminal when the attested
-        // WinRects helper is loaded. On GNOME Shell 50 the helper's
-        // capture entry points fail closed and the driver does not fall
-        // through to the portal, so no later tier's verdict below
-        // describes what capture does there; report the refusal instead
-        // (see `gnome50_fail_closed_capture_entry`).
-        let helper_attested = tokio::task::spawn_blocking(gnome_helper_attested)
-            .await
-            .unwrap_or(false);
-        let shell_version = if helper_attested {
-            tokio::task::spawn_blocking(probe_gnome_shell_version)
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        if let Some(entry) = gnome50_fail_closed_capture_entry(helper_attested, shell_version) {
-            return entry;
-        }
-        let snap = tokio::task::spawn_blocking(probe_wayland_managers)
-            .await
-            .ok()
-            .and_then(|r| r.ok());
-        match &snap {
-            Some(m) if m.screencopy && m.wl_shm => {
-                return CheckEntry::pass(
+            .unwrap_or_else(|error| {
+                CheckEntry::fail(
                     NAME_SCREEN_CAPTURE_CAPABILITY,
-                    "Wayland session: zwlr_screencopy_manager_v1 + wl_shm advertised; \
-                     native output capture is functional.",
-                );
-            }
-            Some(m) if m.ext_image_copy_capture && m.ext_output_image_capture_source => {
-                return CheckEntry::pass(
-                    NAME_SCREEN_CAPTURE_CAPABILITY,
-                    "Wayland session: ext-image-copy-capture-v1 + \
-                     ext-output-image-capture-source-v1 advertised; cross-DE \
-                     native output capture is functional.",
-                );
-            }
-            _ => {}
-        }
-        // No wlr screencopy AND no ext-image-copy-capture. Probe the
-        // portal as the last native tier. The probe is read-only — it
-        // checks for a name owner on the bus, does NOT take a screenshot.
-        let portal_ok = tokio::task::spawn_blocking(probe_portal_screenshot)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(false);
-        if portal_ok {
-            return CheckEntry::pass(
-                NAME_SCREEN_CAPTURE_CAPABILITY,
-                "Wayland session: no native screencopy globals, but \
-                 xdg-desktop-portal Screenshot is reachable; capture will go \
-                 through the portal (one consent prompt per session).",
-            );
-        }
-        // The cascade ends in the X11 root, as on WSLg's Weston (#7582).
-        let root = tokio::task::spawn_blocking(probe_x11_root_read)
-            .await
-            .unwrap_or(X11RootRead::Unreachable);
-        if let Some(entry) = wayland_x11_fallback_entry(root) {
-            return entry;
-        }
-        return CheckEntry::fail(
-            NAME_SCREEN_CAPTURE_CAPABILITY,
-            "Wayland session: no native screencopy globals, \
-             xdg-desktop-portal is not reachable on the session bus, and X11 \
-             is not reachable; screen capture will fail.",
-            "Use a wlroots-based compositor (sway, labwc, hyprland, kwin 5.27+) \
-             or install xdg-desktop-portal-gnome / xdg-desktop-portal-kde / \
-             xdg-desktop-portal-wlr.",
-        );
+                    format!("Wayland capture probe task error: {error}"),
+                    "Run `cua-driver doctor` again; if the error persists, report it with the driver version.",
+                )
+            });
     }
     // On Linux the canonical capture path is X11 GetImage / xwd / scrot
     // — all require an open X11 connection. The probe is the same one
@@ -289,6 +214,177 @@ async fn check_screen_capture_capability() -> CheckEntry {
     )
 }
 
+/// The capture-relevant globals a Wayland compositor advertises, as the
+/// capture verdict reads them — a subset of `wayland::WaylandManagers`,
+/// kept platform-neutral so the verdict seam compiles and is tested on
+/// every host like the rest of this provider.
+#[derive(Clone, Copy, Debug, Default)]
+struct WaylandCaptureGlobals {
+    screencopy: bool,
+    wl_shm: bool,
+    ext_image_copy_capture: bool,
+    ext_output_image_capture_source: bool,
+}
+
+/// The live session facts behind the Wayland capture verdict, one probe per
+/// fact. [`wayland_capture_verdict`] calls them through this seam so the
+/// verdict — including the GNOME 50 refusal and its ordering against the
+/// KWin switch — is testable without a live session, the same
+/// injectable-probe pattern `wayland::shell_helper` uses for owner
+/// attestation.
+trait WaylandCaptureProbe {
+    /// Whether the attested WinRects GNOME Shell helper is loaded.
+    fn gnome_helper_attested(&self) -> bool;
+    /// The running GNOME Shell's major version; only read when the helper
+    /// is attested, because only an attested helper makes the version
+    /// capture-relevant.
+    fn running_shell_major_version(&self) -> Option<u32>;
+    /// The KWin adapter's switch, as the capture dispatch reads it.
+    fn kwin_switch(&self) -> KwinSwitch;
+    /// The compositor's capture-relevant globals, or `None` when the
+    /// Wayland connection failed.
+    fn wayland_globals(&self) -> Option<WaylandCaptureGlobals>;
+    /// Whether xdg-desktop-portal Screenshot is reachable on the session bus.
+    fn portal_screenshot(&self) -> bool;
+    /// What a one-pixel read of the X11 root found.
+    fn x11_root(&self) -> X11RootRead;
+}
+
+/// The live probe: each fact comes from the same source the capture route
+/// consults at capture time, so the verdict cannot drift from the route.
+#[cfg(target_os = "linux")]
+struct LiveWaylandCaptureProbe;
+
+#[cfg(target_os = "linux")]
+impl WaylandCaptureProbe for LiveWaylandCaptureProbe {
+    fn gnome_helper_attested(&self) -> bool {
+        gnome_helper_attested()
+    }
+    fn running_shell_major_version(&self) -> Option<u32> {
+        probe_gnome_shell_version()
+    }
+    fn kwin_switch(&self) -> KwinSwitch {
+        kwin_switch()
+    }
+    fn wayland_globals(&self) -> Option<WaylandCaptureGlobals> {
+        probe_wayland_managers()
+            .ok()
+            .map(|m| WaylandCaptureGlobals {
+                screencopy: m.screencopy,
+                wl_shm: m.wl_shm,
+                ext_image_copy_capture: m.ext_image_copy_capture,
+                ext_output_image_capture_source: m.ext_output_image_capture_source,
+            })
+    }
+    fn portal_screenshot(&self) -> bool {
+        probe_portal_screenshot().unwrap_or(false)
+    }
+    fn x11_root(&self) -> X11RootRead {
+        probe_x11_root_read()
+    }
+}
+
+/// Off Linux the session is never Wayland, so the verdict is never reached;
+/// the stub keeps the seam compiling for workspace checks like the other
+/// `#[cfg(not(target_os = "linux"))]` probes in this file.
+#[cfg(not(target_os = "linux"))]
+struct LiveWaylandCaptureProbe;
+
+#[cfg(not(target_os = "linux"))]
+impl WaylandCaptureProbe for LiveWaylandCaptureProbe {
+    fn gnome_helper_attested(&self) -> bool {
+        false
+    }
+    fn running_shell_major_version(&self) -> Option<u32> {
+        None
+    }
+    fn kwin_switch(&self) -> KwinSwitch {
+        KwinSwitch::Off
+    }
+    fn wayland_globals(&self) -> Option<WaylandCaptureGlobals> {
+        None
+    }
+    fn portal_screenshot(&self) -> bool {
+        false
+    }
+    fn x11_root(&self) -> X11RootRead {
+        X11RootRead::Unreachable
+    }
+}
+
+/// The Wayland capture verdict, in `routes::display_routes` order: the
+/// attested GNOME helper's terminal verdict first — a GNOME 50+ refusal
+/// must never be masked by a KWin pass — then the KWin switch, then the
+/// native tiers, and finally the X11 root fallback.
+fn wayland_capture_verdict(probe: &dyn WaylandCaptureProbe) -> CheckEntry {
+    // The GNOME helper route sits ahead of every native tier in
+    // `routes::display_routes` and is terminal when the attested WinRects
+    // helper is loaded. On GNOME Shell 50 the helper's capture entry
+    // points fail closed and the driver does not fall through to the
+    // portal, so no later tier's verdict describes what capture does
+    // there; report the refusal instead (see
+    // `gnome50_fail_closed_capture_entry`).
+    let helper_attested = probe.gnome_helper_attested();
+    let shell_version = if helper_attested {
+        probe.running_shell_major_version()
+    } else {
+        None
+    };
+    if let Some(entry) = gnome50_fail_closed_capture_entry(helper_attested, shell_version) {
+        return entry;
+    }
+    // Tier order follows `routes::display_routes`: the KWin adapter,
+    // when the operator switched it on, comes before the native tiers.
+    let kwin = probe.kwin_switch();
+    if let Some(entry) = kwin_capture_first(&kwin) {
+        return entry;
+    }
+    match probe.wayland_globals() {
+        Some(globals) if globals.screencopy && globals.wl_shm => {
+            return CheckEntry::pass(
+                NAME_SCREEN_CAPTURE_CAPABILITY,
+                "Wayland session: zwlr_screencopy_manager_v1 + wl_shm advertised; \
+                 native output capture is functional.",
+            );
+        }
+        Some(globals)
+            if globals.ext_image_copy_capture && globals.ext_output_image_capture_source =>
+        {
+            return CheckEntry::pass(
+                NAME_SCREEN_CAPTURE_CAPABILITY,
+                "Wayland session: ext-image-copy-capture-v1 + \
+                 ext-output-image-capture-source-v1 advertised; cross-DE \
+                 native output capture is functional.",
+            );
+        }
+        _ => {}
+    }
+    // No wlr screencopy AND no ext-image-copy-capture. Probe the
+    // portal as the last native tier. The probe is read-only — it
+    // checks for a name owner on the bus, does NOT take a screenshot.
+    if probe.portal_screenshot() {
+        return CheckEntry::pass(
+            NAME_SCREEN_CAPTURE_CAPABILITY,
+            "Wayland session: no native screencopy globals, but \
+             xdg-desktop-portal Screenshot is reachable; capture will go \
+             through the portal (one consent prompt per session).",
+        );
+    }
+    // The cascade ends in the X11 root, as on WSLg's Weston (#7582).
+    if let Some(entry) = wayland_x11_fallback_entry(probe.x11_root()) {
+        return entry;
+    }
+    CheckEntry::fail(
+        NAME_SCREEN_CAPTURE_CAPABILITY,
+        "Wayland session: no native screencopy globals, \
+         xdg-desktop-portal is not reachable on the session bus, and X11 \
+         is not reachable; screen capture will fail.",
+        "Use a wlroots-based compositor (sway, labwc, hyprland, kwin 5.27+) \
+         or install xdg-desktop-portal-gnome / xdg-desktop-portal-kde / \
+         xdg-desktop-portal-wlr.",
+    )
+}
+
 /// The capture verdict for GNOME Shell 50 with the attested WinRects
 /// helper, or `None` when the caller's tier cascade should decide.
 ///
@@ -309,23 +405,28 @@ fn gnome50_fail_closed_capture_entry(
     helper_attested: bool,
     shell_major_version: Option<u32>,
 ) -> Option<CheckEntry> {
-    if !helper_attested {
+    let version = shell_major_version?;
+    if !helper_attested || version < 50 {
         return None;
     }
-    if shell_major_version.is_none_or(|version| version < 50) {
-        return None;
-    }
+    // The gate stays at `>= 50` — the helper refuses every 50-and-newer
+    // Shell — but the message interpolates the observed major so it names
+    // the Shell actually running if attestation rules ever admit a 51+.
     Some(CheckEntry::fail(
         NAME_SCREEN_CAPTURE_CAPABILITY,
-        "Wayland session: GNOME Shell 50 with the attested WinRects Shell \
-         helper is active. The driver does not fall through to the portal \
-         route on GNOME Shell 50: the helper's capture entry points fail \
-         closed before any offscreen render (Mutter #5278; cua #3985, \
-         #5416), so display and window capture are refused.",
-        "Do not try to force a GNOME 50 capture; wait for a helper version \
-         that documents a validated safe capture path. There is no bypass \
-         and no environment switch. Window geometry, activation, Move, and \
-         the cursor overlay keep working on GNOME 50.",
+        format!(
+            "Wayland session: GNOME Shell {version} with the attested WinRects \
+             Shell helper is active. The driver does not fall through to the \
+             portal route on GNOME Shell {version}: the helper's capture entry \
+             points fail closed before any offscreen render (Mutter #5278; cua \
+             #3985, #5416), so display and window capture are refused."
+        ),
+        format!(
+            "Do not try to force a GNOME {version} capture; wait for a helper \
+             version that documents a validated safe capture path. There is no \
+             bypass and no environment switch. Window geometry, activation, \
+             Move, and the cursor overlay keep working on GNOME {version}."
+        ),
     ))
 }
 
@@ -406,65 +507,24 @@ fn gnome_helper_attested() -> bool {
     false
 }
 
-/// How long to wait for `gnome-shell --version` before giving up. The flag
-/// prints the version and exits immediately; the bound only catches a
-/// wedged Shell binary so a health check can never park on it.
-#[cfg(target_os = "linux")]
-const GNOME_SHELL_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// The running GNOME Shell's major version from `gnome-shell --version`
-/// ("GNOME Shell 50.2"). The query reads the running Shell rather than the
-/// extension files on disk: the loaded helper and Shell versions only
-/// change at the next login (see `Skills/cua-driver/LINUX.md`). `None`
-/// when the binary is not on PATH, fails, times out, or the output is
-/// unparseable; callers then keep their tier cascade.
+/// The running GNOME Shell's major version, read over the session bus from
+/// the attested Shell's own connection
+/// (`wayland::shell_helper::running_shell_major_version`): the Shell's
+/// `Config.PACKAGE_VERSION`, i.e. the version actually running — the same
+/// value `extension.js` gates capture on. A `gnome-shell --version` from
+/// PATH would report the installed binary, which a package update before
+/// the next logout can already have moved on. `None` when the helper is
+/// not attested or the property cannot be read; callers then keep their
+/// tier cascade, and the helper still refuses capture at 50+ at capture
+/// time.
 #[cfg(target_os = "linux")]
 fn probe_gnome_shell_version() -> Option<u32> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("gnome-shell")
-        .arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + GNOME_SHELL_VERSION_PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_gnome_shell_major_version(&String::from_utf8_lossy(&output.stdout))
+    crate::wayland::shell_helper::running_shell_major_version()
 }
 
 #[cfg(not(target_os = "linux"))]
 fn probe_gnome_shell_version() -> Option<u32> {
     None
-}
-
-/// Parse the major version out of `gnome-shell --version` output
-/// ("GNOME Shell 50.2"). Only the first line is considered; anything that
-/// is not `GNOME Shell <major>` fails closed to `None`.
-fn parse_gnome_shell_major_version(output: &str) -> Option<u32> {
-    let rest = output
-        .lines()
-        .next()?
-        .trim()
-        .strip_prefix("GNOME Shell")?
-        .trim();
-    let major = rest.split('.').next()?.trim();
-    major.parse().ok()
 }
 
 /// The KWin adapter's switch, as the capture dispatch reads it.
@@ -1063,23 +1123,165 @@ mod tests {
         assert!(gnome50_fail_closed_capture_entry(true, None).is_none());
     }
 
+    /// The live session facts, faked per test: the verdict seam in
+    /// `wayland_capture_verdict` reads them exactly like the live probe.
+    struct FakeWaylandCaptureProbe {
+        helper_attested: bool,
+        shell_version: Option<u32>,
+        version_reads: std::cell::Cell<u32>,
+        kwin: KwinSwitch,
+        globals: Option<WaylandCaptureGlobals>,
+        portal: bool,
+        x11: X11RootRead,
+    }
+
+    impl FakeWaylandCaptureProbe {
+        fn new(helper_attested: bool, shell_version: Option<u32>) -> Self {
+            Self {
+                helper_attested,
+                shell_version,
+                version_reads: std::cell::Cell::new(0),
+                kwin: KwinSwitch::Off,
+                globals: None,
+                portal: false,
+                x11: X11RootRead::Unreachable,
+            }
+        }
+    }
+
+    impl WaylandCaptureProbe for FakeWaylandCaptureProbe {
+        fn gnome_helper_attested(&self) -> bool {
+            self.helper_attested
+        }
+        fn running_shell_major_version(&self) -> Option<u32> {
+            self.version_reads.set(self.version_reads.get() + 1);
+            self.shell_version
+        }
+        fn kwin_switch(&self) -> KwinSwitch {
+            self.kwin.clone()
+        }
+        fn wayland_globals(&self) -> Option<WaylandCaptureGlobals> {
+            self.globals
+        }
+        fn portal_screenshot(&self) -> bool {
+            self.portal
+        }
+        fn x11_root(&self) -> X11RootRead {
+            self.x11
+        }
+    }
+
     #[test]
-    fn parses_the_gnome_shell_major_version_from_the_version_flag() {
-        assert_eq!(
-            parse_gnome_shell_major_version("GNOME Shell 50.2\n"),
-            Some(50)
+    fn the_health_path_selects_the_gnome_50_refusal_over_every_other_tier() {
+        // Every later tier would report capture as functional: if the
+        // verdict stopped consulting the attested helper — or ran after
+        // the KWin switch like the pre-fix ordering — this test would
+        // pass instead of refusing.
+        let probe = FakeWaylandCaptureProbe {
+            kwin: KwinSwitch::On(KwinEntry::Current),
+            globals: Some(WaylandCaptureGlobals {
+                screencopy: true,
+                wl_shm: true,
+                ..Default::default()
+            }),
+            portal: true,
+            x11: X11RootRead::Readable,
+            ..FakeWaylandCaptureProbe::new(true, Some(50))
+        };
+        let entry = wayland_capture_verdict(&probe);
+        assert_eq!(entry.status, CheckStatus::Fail);
+        assert_eq!(entry.name, NAME_SCREEN_CAPTURE_CAPABILITY);
+        assert!(
+            entry
+                .message
+                .contains("does not fall through to the portal route on GNOME Shell 50")
+                && entry.message.contains("capture are refused"),
+            "{}",
+            entry.message
         );
-        assert_eq!(
-            parse_gnome_shell_major_version("GNOME Shell 45.0\n"),
-            Some(45)
+        assert!(
+            !entry.message.contains("capture will go through the portal"),
+            "{}",
+            entry.message
         );
-        assert_eq!(
-            parse_gnome_shell_major_version("GNOME Shell 50\n"),
-            Some(50)
+        // The version is read exactly once, because the helper is attested.
+        assert_eq!(probe.version_reads.get(), 1);
+    }
+
+    #[test]
+    fn the_shell_version_is_only_read_when_the_helper_is_attested() {
+        let probe = FakeWaylandCaptureProbe {
+            portal: true,
+            ..FakeWaylandCaptureProbe::new(false, Some(50))
+        };
+        let entry = wayland_capture_verdict(&probe);
+        // Without an attested helper the GnomeHelper route falls through
+        // and the portal tier describes what capture does.
+        assert_eq!(entry.status, CheckStatus::Pass);
+        assert!(
+            entry.message.contains("capture will go through the portal"),
+            "{}",
+            entry.message
         );
-        assert_eq!(parse_gnome_shell_major_version(""), None);
-        assert_eq!(parse_gnome_shell_major_version("gnome-shell: error"), None);
-        assert_eq!(parse_gnome_shell_major_version("GNOME Shell x.y"), None);
+        assert_eq!(probe.version_reads.get(), 0);
+    }
+
+    #[test]
+    fn an_unreadable_shell_version_keeps_the_tier_cascade() {
+        let probe = FakeWaylandCaptureProbe {
+            globals: Some(WaylandCaptureGlobals {
+                screencopy: true,
+                wl_shm: true,
+                ..Default::default()
+            }),
+            ..FakeWaylandCaptureProbe::new(true, None)
+        };
+        let entry = wayland_capture_verdict(&probe);
+        assert_eq!(entry.status, CheckStatus::Pass);
+        assert!(
+            entry
+                .message
+                .contains("zwlr_screencopy_manager_v1 + wl_shm advertised"),
+            "{}",
+            entry.message
+        );
+        assert_eq!(probe.version_reads.get(), 1);
+    }
+
+    #[test]
+    fn gnome_45_through_49_with_the_attested_helper_keeps_the_tier_cascade() {
+        for version in [45, 46, 47, 48, 49] {
+            let probe = FakeWaylandCaptureProbe {
+                portal: true,
+                ..FakeWaylandCaptureProbe::new(true, Some(version))
+            };
+            let entry = wayland_capture_verdict(&probe);
+            assert_eq!(entry.status, CheckStatus::Pass);
+            assert!(
+                entry.message.contains("capture will go through the portal"),
+                "GNOME {version}: {}",
+                entry.message
+            );
+        }
+    }
+
+    #[test]
+    fn the_refusal_message_names_the_observed_shell_major() {
+        // The gate stays at >= 50, but the message must name the Shell
+        // actually running, not a hardcoded 50.
+        let probe = FakeWaylandCaptureProbe::new(true, Some(51));
+        let entry = wayland_capture_verdict(&probe);
+        assert_eq!(entry.status, CheckStatus::Fail);
+        assert!(
+            entry.message.contains("GNOME Shell 51"),
+            "{}",
+            entry.message
+        );
+        assert!(
+            !entry.message.contains("GNOME Shell 50"),
+            "{}",
+            entry.message
+        );
     }
 
     #[test]

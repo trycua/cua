@@ -68,6 +68,78 @@ pub(super) fn call(
         .flatten()
 }
 
+/// Read one property from `destination` over the session bus. The reply is a
+/// `(v)`; only a string variant is a success, anything else is [`Failure::Reply`].
+/// Connection failures and timeouts follow the same rules as [`call`]: the
+/// shared connection is dropped for the next call, and a reply error keeps it.
+pub(super) fn get_property(
+    destination: &str,
+    path: &str,
+    interface: &str,
+    property: &str,
+    deadline: Instant,
+) -> Option<String> {
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    if timeout.is_zero() {
+        return None;
+    }
+    let destination = destination.to_owned();
+    let path = path.to_owned();
+    let interface = interface.to_owned();
+    let property = property.to_owned();
+    let (tx, rx) = mpsc::sync_channel(1);
+    runtime().spawn(async move {
+        let result = tokio::time::timeout(timeout, async {
+            let connection = {
+                let mut shared = CONNECTION.lock().await;
+                if shared.is_none() {
+                    *shared = Some(
+                        Connection::session()
+                            .await
+                            .map_err(|_| Failure::Transport)?,
+                    );
+                }
+                shared.as_ref().ok_or(Failure::Transport)?.clone()
+            };
+            read_property(&connection, &destination, &path, &interface, &property).await
+        })
+        .await
+        .unwrap_or(Err(Failure::Transport));
+        if matches!(result, Err(Failure::Transport)) {
+            CONNECTION.lock().await.take();
+        }
+        let _ = tx.send(result.ok());
+    });
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten()
+}
+
+async fn read_property(
+    connection: &Connection,
+    destination: &str,
+    path: &str,
+    interface: &str,
+    property: &str,
+) -> Result<String, Failure> {
+    let reply = connection
+        .call_method(
+            Some(destination),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(interface, property),
+        )
+        .await
+        .map_err(classify)?;
+    // The body signature is `v`; decoding it yields the contained value. A
+    // non-string property is a shape mismatch, not a reason to reconnect.
+    let value: zbus::zvariant::OwnedValue =
+        reply.body().deserialize().map_err(|_| Failure::Reply)?;
+    let text: String = value.try_into().map_err(|_| Failure::Reply)?;
+    Ok(text)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Failure {
     /// The peer answered with an error, or the call or reply had an
@@ -177,6 +249,13 @@ mod tests {
     struct Helper;
     #[zbus::interface(name = "org.cua.WinRects")]
     impl Helper {
+        // The running-Shell version property, served the way GNOME Shell
+        // serves its own version: a plain string on the object's interface.
+        #[zbus(property)]
+        fn shell_version(&self) -> String {
+            "50.1".to_string()
+        }
+
         fn get_version(&self) -> u32 {
             10
         }
@@ -360,6 +439,86 @@ mod tests {
         assert_eq!(
             call("GetVersion", vec![]).await.as_deref(),
             Ok("(uint32 10,)")
+        );
+        drop(service);
+    }
+
+    #[tokio::test]
+    async fn property_reads_round_trip_a_string_variant() {
+        // Same private bus as the method round trip: property reads must
+        // never touch the real session bus.
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("bus.conf");
+        std::fs::write(
+            &config,
+            format!(
+                "<busconfig><type>session</type>\
+                 <listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
+                 <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                 <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let spawned = Command::new("dbus-daemon")
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn();
+        let mut bus = match spawned {
+            Ok(child) => PrivateBus(child),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping: dbus-daemon is not installed");
+                return;
+            }
+            Err(error) => panic!("private test bus: {error}"),
+        };
+        let mut address = String::new();
+        std::io::BufReader::new(bus.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        assert!(!address.trim().is_empty(), "dbus-daemon printed no address");
+        let service = zbus::connection::Builder::address(address.trim())
+            .unwrap()
+            .name("org.cua.WinRects")
+            .unwrap()
+            .serve_at("/org/cua/WinRects", Helper)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let client = zbus::connection::Builder::address(address.trim())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        // zbus PascalCases the getter's name, so the helper's
+        // `shell_version` property is served as `ShellVersion` — the same
+        // wire name GNOME Shell uses. The read comes back as the plain
+        // contained string.
+        assert_eq!(
+            read_property(
+                &client,
+                "org.cua.WinRects",
+                "/org/cua/WinRects",
+                "org.cua.WinRects",
+                "ShellVersion"
+            )
+            .await,
+            Ok("50.1".to_string())
+        );
+        // A property the interface does not have is an error reply — the
+        // connection stays healthy and the caller gets no value.
+        assert_eq!(
+            read_property(
+                &client,
+                "org.cua.WinRects",
+                "/org/cua/WinRects",
+                "org.cua.WinRects",
+                "NoSuchProperty"
+            )
+            .await,
+            Err(Failure::Reply)
         );
         drop(service);
     }

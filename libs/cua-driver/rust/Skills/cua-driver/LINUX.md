@@ -325,7 +325,11 @@ backend from compositor capabilities:
   Window capture needs helper API 9 or newer; with an older helper loaded,
   `get_window_state` returns the tree and `surface_identity_unproven`, whose
   reason names the API the helper reports, if any. Ask the user to re-run the Cua Driver
-  installer and log in again; `get_desktop_state` still works meanwhile.
+  installer and log in again; `get_desktop_state` still works meanwhile. On
+  GNOME Shell 50 the helper loads and stays active for geometry, activation,
+  move, and cursor overlay, but its capture methods fail closed with
+  `org.cua.WinRects.CaptureFailed` (see GNOME/Mutter below); window and
+  display capture are refused there.
 - KDE/KWin uses AT-SPI and portal facilities where available. Where the
   operator has enabled it, it also gets exact window geometry, stacking,
   capture of a covered window, and `bring_to_front`; otherwise window capture
@@ -401,10 +405,15 @@ raw background PX possible on a standard compositor.
 
 ### GNOME/Mutter
 
-- **Supported Shell versions.** The WinRects helper supports GNOME Shell 45
-  to 49. On GNOME Shell 50 or newer, keep it disabled. If an older copy is
-  still active, leave disabling it to the user or trusted host before any
-  helper diagnostics.
+- **Supported Shell versions.** The WinRects helper (API 14) supports GNOME
+  Shell 45 to 50. On GNOME Shell 51 or newer it refuses to enable with a
+  clear error until it is ported and tested there; expect State OUT OF DATE
+  or ERROR. On GNOME Shell 50 it loads and stays active, but capture fails
+  closed (below); geometry, activation, move, and the cursor overlay still
+  work, so keep the helper enabled there. Helpers v13 and earlier refuse
+  GNOME 50, so only v14 loads; if the helper is missing or out of date on
+  GNOME 50, ask the user to re-run the Cua Driver installer and log out and
+  back in so v14 loads.
 - **Shell attestation.** The driver uses the WinRects helper only when its
   bus owner also owns `org.gnome.Shell` and runs a root-owned `gnome-shell`
   image that no other user can write.
@@ -415,6 +424,21 @@ raw background PX possible on a standard compositor.
   window. Shell loads a new helper version only at the next login, so query
   the running helper's version, not the files on disk:
   `gdbus call --session --dest org.cua.WinRects --object-path /org/cua/WinRects --method org.cua.WinRects.GetVersion`.
+- **GNOME 50 capture fails closed.** On GNOME Shell 50, `Capture`,
+  `CaptureWindow`, and `CaptureWindowPreview` each return
+  `org.cua.WinRects.CaptureFailed` before any offscreen render. This is
+  deliberate: Mutter 50's offscreen capture path can dereference a NULL
+  shaped texture and crash gnome-shell when an Xwayland window is touched
+  (Mutter #5278, open and unmerged), and a single helper capture call on
+  GNOME Shell 50.1 has been reported to fail and take the whole session down
+  ([cua #3985](https://github.com/trycua/cua/issues/3985);
+  [#5416](https://github.com/trycua/cua/issues/5416) ties helper activity to
+  crashes around Xwayland startup). The driver does not fall through to the
+  portal route on GNOME 50; window and display capture are reported as
+  refused there. `GetRects`, `Activate`, `Move`, and the cursor overlay keep
+  working, and GNOME Shell 45-49 capture is unchanged. There is no bypass
+  and no environment switch. Do not try to force a GNOME 50 capture; wait
+  for a helper version that documents a validated safe capture path.
 - **Window scope.** AT-SPI publishes one tree per process and can omit a
   window the Shell has mapped. Element tokens, pixel hit-tests and element
   bounds are bound to one exact Shell window only when the driver proves
@@ -626,7 +650,7 @@ ask the user.
 | X11/Openbox             | AT-SPI trees and actions, foreground pointer and keyboard input, window and desktop capture, and video                         | Raw background delivery remains toolkit-specific; unsupported shapes refuse                                                                                                                                    |
 | Sway/wlroots            | AT-SPI, native discovery, full-display and cropped-window screencopy, foreground input, semantic background actions, and video | Raw background pointer and keyboard input remains focus-bound                                                                                                                                                  |
 | Hyprland/Omarchy        | Experimental source candidate with separate discovery-foundation and bounded two-seat app evidence                             | Default plugin is discovery-only; raw background v3 qualification is limited to the exact native Calc/Inkscape packages and a private agent US keymap; user Caps-to-Ctrl/Super remaps do not alter agent semantics; complete native harness and release acceptance are separate gates |
-| GNOME/Mutter            | AT-SPI, WinRects geometry and activation, capture, and portal/libei foreground input                                           | Requires the helper and portal grant; portal video parity remains open                                                                                                                                         |
+| GNOME/Mutter            | AT-SPI, WinRects geometry and activation, capture on Shell 45-49, and portal/libei foreground input                            | Requires the helper and portal grant; on Shell 50 helper capture fails closed with `CaptureFailed` (Mutter #5278, cua #3985/#5416) while geometry, activation, move, and cursor overlay remain; portal video parity remains open                                                                                                                                         |
 | KDE/KWin                | AT-SPI and generic discovery where exposed; where the operator enabled it, exact window geometry, capture and `bring_to_front` | Raw input at a window runs only in the foreground with the KWin helper's input gate loaded, else refuses with `foreground_unavailable`; otherwise window capture returns `surface_identity_unproven`; video needs a `portal-capture` build and a portal monitor grant                     |
 | Nested `cua-compositor` | Versioned direct per-surface input, native GTK 31/31, capture/scope 5/5, and partial Electron coverage                         | The complete shared matrix remains experimental; do not infer standard-Wayland support                                                                                                                         |
 

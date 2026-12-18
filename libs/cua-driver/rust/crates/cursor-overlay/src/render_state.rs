@@ -139,6 +139,12 @@ pub struct RenderStateCore {
     /// Float amplitude when the current move began, eased out during the
     /// move so the float never jumps.
     pub float_start_amp: f64,
+    /// Seconds since the previous `MoveTo` command, used to adapt cursor
+    /// glide duration to rapid interaction cadences without stalling input.
+    since_move_secs: Option<f64>,
+    /// Smoothed inter-move interval (seconds) while consecutive moves arrive
+    /// rapidly; cleared after an idle pause so single moves keep natural timing.
+    cadence_ema_secs: Option<f64>,
     /// Moves planned so far; seeds each trajectory.
     pub move_seq: u64,
     /// Seconds since the last click, while click effects play.
@@ -249,6 +255,8 @@ impl RenderStateCore {
                 + crate::cursor_pose::FLOAT_EASE_IN_SECS,
             float_from: 0.0,
             float_start_amp: 1.0,
+            since_move_secs: None,
+            cadence_ema_secs: None,
             move_seq: 0,
             click_age: None,
             click_point: (0.0, 0.0),
@@ -783,6 +791,16 @@ impl RenderStateCore {
         }
     }
 
+    /// Advance only the inter-move cadence clock without stepping trajectory
+    /// physics. Used when a parked render loop wakes after an idle gap before
+    /// applying the newly arrived command so stale burst cadence resets.
+    pub fn advance_cadence_clock(&mut self, dt: f64) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        if let Some(since) = &mut self.since_move_secs {
+            *since = (*since + dt).min(3_600.0);
+        }
+    }
+
     /// Advance the animation by `dt` seconds on every platform: play the
     /// planned trajectory, age click effects, and run the idle fade.
     ///
@@ -793,6 +811,7 @@ impl RenderStateCore {
     pub fn tick_motion(&mut self, dt: f64) -> bool {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let mut fire_arrival = false;
+        self.advance_cadence_clock(dt);
         self.float_secs = (self.float_secs + dt) % (86_400.0 * crate::cursor_pose::FLOAT_SECS);
         self.float_hold_secs = (self.float_hold_secs + dt).min(3_600.0);
         if let Some(traj) = self.trajectory.as_ref() {
@@ -968,7 +987,25 @@ impl RenderStateCore {
                     seed: format!("{}|{}", self.cfg.cursor_id, self.move_seq),
                     reduced_motion: self.reduced_motion(),
                 };
-                let trajectory = plan_move(&self.motion, &request);
+                let mut trajectory = plan_move(&self.motion, &request);
+                let fixed_override = self.motion.glide_duration_ms > 0.0
+                    || matches!(self.motion.timing, crate::MotionTiming::Fixed);
+                if !fixed_override {
+                    if let Some(elapsed) = self.since_move_secs {
+                        if elapsed < CADENCE_RESET_SECS {
+                            let ema = self
+                                .cadence_ema_secs
+                                .map_or(elapsed, |prev| 0.45 * elapsed + 0.55 * prev);
+                            self.cadence_ema_secs = Some(ema);
+                            trajectory.fit_arrival(ema.max(MIN_ADAPTIVE_ARRIVAL_SECS));
+                        } else {
+                            self.cadence_ema_secs = None;
+                        }
+                    }
+                } else {
+                    self.cadence_ema_secs = None;
+                }
+                self.since_move_secs = Some(0.0);
                 self.release_t = release_time(&self.motion, &request, &trajectory);
                 self.trajectory = Some(trajectory);
                 self.motion_t = 0.0;
@@ -1013,17 +1050,14 @@ impl RenderStateCore {
             }
             OverlayCommand::ClickPulse { x, y } => {
                 let reveal_badge = !self.is_revealed();
-                // macOS only snaps on first placement (sentinel state); after
-                // that the cursor stays where the animation landed. Windows
-                // and Linux always snap. Both anchor the click point so the
-                // hotspot stays on it instead of jumping by the anchor offset.
-                // A move still settling onto this click point (follow-through,
-                // bounce) finishes on it by itself; snapping would cut it off.
-                let settling_here = self.trajectory.as_ref().is_some_and(|traj| {
-                    let end = traj.end();
-                    self.motion_t < traj.duration() && (end.x - x).hypot(end.y - y) <= 2.0
-                });
-                if (!click_pulse_sentinel_only || !self.placed) && !settling_here {
+                // A move still playing (whether heading to this click point or
+                // retargeted toward the next step) finishes on its curve; never
+                // yank or teleport the cursor off an active trajectory.
+                let active_move = self
+                    .trajectory
+                    .as_ref()
+                    .is_some_and(|traj| self.motion_t < traj.duration());
+                if (!click_pulse_sentinel_only || !self.placed) && !active_move {
                     self.pos = crate::anchor_for_pointer(x, y, self.heading);
                 }
                 self.click_t = Some(0.0);
@@ -1181,14 +1215,21 @@ impl RenderStateCore {
 
 use cua_cursor_motion::effects::{self, EffectFrame, CLICK_FX_SECS, MAGNET_INFLATE};
 
-/// When a move releases the action waiting on it, in seconds into `planned`.
+/// Idle gap after which the adaptive cadence EMA resets so isolated moves
+/// play at their full planned duration.
+const CADENCE_RESET_SECS: f64 = 1.5;
+
+/// Shortest adapted arrival time (60 ms, ~3–4 frames at 60 Hz) so rapid
+/// consecutive moves keep smooth visible motion without snapping.
+const MIN_ADAPTIVE_ARRIVAL_SECS: f64 = 0.06;
+
+/// When a move releases an arrival signal, in seconds into `planned`
+/// (retained for trajectory introspection; platform overlays no longer stall
+/// interactions waiting for arrival).
 ///
 /// A floor timing (`relaxed`, `steady`, `calm`) stretches a short hop so a
-/// person watching can follow it. The action does not wait for the stretch:
-/// it is released when the same move under `native` timing would have
-/// arrived, and the glide plays on to the target during the action. A move
-/// the floor did not stretch (its native arrival is past the floor), and
-/// every other timing, releases at its own arrival.
+/// person watching can follow it; `release_time` keeps the unstretched native
+/// arrival for callers that inspect it.
 fn release_time(motion: &MotionConfig, request: &MoveRequest, planned: &Trajectory) -> f64 {
     let Some(floor_ms) = motion.timing.floor_ms() else {
         return planned.arrival_t;
@@ -3839,5 +3880,104 @@ mod plain_cursor_tests {
             let cursor = core(options);
             assert_eq!(paint(&cursor, focus), paint(&cursor, None));
         }
+    }
+
+    #[test]
+    fn rapid_retargeting_adapts_trajectory_duration_and_idle_resets_it() {
+        let mut cursor = core(CursorOptions::DEFAULT);
+        move_to(&mut cursor, 900.0, 600.0);
+        let baseline_arrival = cursor.trajectory.as_ref().unwrap().arrival_t;
+        assert!(baseline_arrival > 0.25, "baseline move should be >250 ms");
+
+        // Advance part-way through the move, then retarget at a 100 ms cadence.
+        cursor.tick_motion(0.10);
+        let mid_pos = cursor.pos;
+        move_to(&mut cursor, 120.0, 520.0);
+        let adapted = cursor.trajectory.as_ref().unwrap();
+        let start = adapted.sample_at(0.0);
+        let mid_pointer = crate::pointer_for_anchor(mid_pos.0, mid_pos.1, cursor.heading);
+        assert!(
+            (start.x - mid_pointer.0).hypot(start.y - mid_pointer.1) < 1.0,
+            "retargeted move starts from the live in-flight pose without jumping"
+        );
+        assert!(
+            adapted.arrival_t <= 0.105 && adapted.arrival_t >= MIN_ADAPTIVE_ARRIVAL_SECS,
+            "rapid cadence compresses arrival toward 100 ms, got {:.3}s",
+            adapted.arrival_t
+        );
+
+        // Even faster burst clamps at MIN_ADAPTIVE_ARRIVAL_SECS instead of snapping.
+        cursor.tick_motion(0.01);
+        move_to(&mut cursor, 880.0, 140.0);
+        cursor.tick_motion(0.01);
+        move_to(&mut cursor, 140.0, 620.0);
+        let clamped = cursor.trajectory.as_ref().unwrap().arrival_t;
+        assert!(
+            clamped >= MIN_ADAPTIVE_ARRIVAL_SECS - 1e-6,
+            "adapted arrival must stay >= {MIN_ADAPTIVE_ARRIVAL_SECS}s, got {clamped:.3}s"
+        );
+
+        // After an idle gap past CADENCE_RESET_SECS, cadence resets to natural duration.
+        cursor.advance_cadence_clock(CADENCE_RESET_SECS + 0.1);
+        move_to(&mut cursor, 900.0, 600.0);
+        let reset_arrival = cursor.trajectory.as_ref().unwrap().arrival_t;
+        assert!(
+            reset_arrival > 0.25,
+            "idle gap must restore natural glide duration, got {reset_arrival:.3}s"
+        );
+    }
+
+    #[test]
+    fn fixed_timing_is_not_compressed_by_rapid_cadence() {
+        let mut cfg = CursorConfig::default();
+        cfg.motion.timing = crate::MotionTiming::Fixed;
+        cfg.motion.glide_duration_ms = 320.0;
+        let mut cursor = RenderStateCore::new(cfg);
+        cursor.apply_command_base(
+            OverlayCommand::SnapTo {
+                x: 100.0,
+                y: 100.0,
+                heading_radians: Some(std::f64::consts::FRAC_PI_4),
+            },
+            false,
+            false,
+        );
+        move_to(&mut cursor, 800.0, 500.0);
+        let first_arrival = cursor.trajectory.as_ref().unwrap().arrival_t;
+        cursor.tick_motion(0.05);
+        move_to(&mut cursor, 120.0, 520.0);
+        let second_arrival = cursor.trajectory.as_ref().unwrap().arrival_t;
+        assert!(
+            second_arrival >= 0.25 && (second_arrival - first_arrival).abs() < 0.02,
+            "explicit fixed duration should be preserved (first={first_arrival:.3}s, second={second_arrival:.3}s)"
+        );
+    }
+
+    #[test]
+    fn click_pulse_mid_flight_fires_ripple_without_teleporting_cursor() {
+        let mut cursor = core(CursorOptions::DEFAULT);
+        move_to(&mut cursor, 900.0, 600.0);
+        cursor.tick_motion(0.04);
+        let pos_before = cursor.pos;
+
+        // Even with click_sentinel_only = false (Linux/Windows), an immediate
+        // ClickPulse sent right after a non-blocking MoveTo must not snap pos.
+        cursor.apply_command_base(
+            OverlayCommand::ClickPulse { x: 900.0, y: 600.0 },
+            false,
+            false,
+        );
+        assert_eq!(
+            cursor.pos, pos_before,
+            "mid-flight ClickPulse must not teleport cursor"
+        );
+        assert!(
+            cursor.click_t.is_some(),
+            "ClickPulse still fires its click ripple"
+        );
+        assert!(
+            cursor.trajectory.is_some(),
+            "active glide trajectory stays in flight"
+        );
     }
 }

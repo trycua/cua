@@ -52,15 +52,6 @@ use cursor_overlay::{
 static ARRIVAL_TX: Mutex<Option<HashMap<CursorKey, tokio::sync::oneshot::Sender<()>>>> =
     Mutex::new(None);
 
-fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
-    let mut guard = ARRIVAL_TX.lock().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    // Cancel only the same key's previous waiter (superseded by new animation).
-    if let Some(old_tx) = map.insert(key, tx) {
-        let _ = old_tx.send(());
-    }
-}
-
 fn arrival_fire(key: &CursorKey) {
     if let Ok(mut guard) = ARRIVAL_TX.lock() {
         if let Some(map) = guard.as_mut() {
@@ -93,9 +84,7 @@ static DISPLAY_LAYOUT: Mutex<Option<super::display_layout::DisplayLayout>> = Mut
 /// initializes the overlay but never hands it the main thread has no one to
 /// fire an arrival, so [`animate_cursor_to`] must not wait for one.
 static RENDER_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
-/// The longest [`animate_cursor_to`] waits for an arrival. A glide across the
-/// largest display at the reference peak speed (900 pt/s) plus the spring
-/// settles well inside it; a stalled render loop must never wedge a tool.
+#[cfg(test)]
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Whether the overlay windows are ordered in, as `request << 2 | state`.
@@ -753,10 +742,11 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
     animate_cursor_to_target(key, x, y, None).await;
 }
 
-/// [`animate_cursor_to`] with the targeted element's screen rect
-/// `[x, y, width, height]` (same space as `x`/`y`), so motion styles can use
-/// Fitts timing and highlight the target. `None` when the action has no
-/// element (pixel coordinates).
+/// Enqueue a cursor glide toward `(x, y)` without stalling the calling action.
+///
+/// The overlay render loop glides and smoothly retargets the cursor trajectory
+/// concurrently, adapting duration to rapid interaction cadences so input
+/// dispatch never waits on visual arrival.
 pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
     // Empty key is the explicit no-cursor sentinel → nothing to animate.
     if key.is_empty() {
@@ -779,12 +769,7 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
         return;
     }
 
-    // Create a one-shot channel; store the sender (keyed) so the render thread
-    // can fire it when this cursor's path finishes.
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    arrival_register(key.clone(), tx);
-
-    // Send the MoveTo command (click offset applied inside apply_command).
+    // Send the MoveTo command without blocking the calling interaction.
     send_command(
         key,
         OverlayCommand::MoveTo {
@@ -796,23 +781,20 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
             target,
         },
     );
-
-    // Await arrival signal (fired from render thread when Dubins path ends).
-    // Without a render loop nothing ever fires it (a daemon whose main
-    // thread never entered `run_on_main_thread`): the command stays queued
-    // for a loop that starts later, and the action proceeds now. Bounded
-    // either way.
-    await_arrival(rx, RENDER_LOOP_RUNNING.load(Ordering::Acquire)).await;
 }
 
-/// Waits for the cursor's arrival signal for as long as the current step's
-/// pacing allows. A step of a batch waits only briefly for the glide (it plays
-/// on), so a chain of actions is not held up by one cursor move per step.
+/// Cursor motion never stalls an interaction; retained for tests/benchmarks
+/// that inspect the arrival wait helper. Returns `true` only if an arrival is
+/// already ready without waiting.
+#[cfg(test)]
 pub(crate) async fn await_arrival(
-    rx: tokio::sync::oneshot::Receiver<()>,
+    mut rx: tokio::sync::oneshot::Receiver<()>,
     render_loop_running: bool,
 ) -> bool {
     let limit = cua_driver_core::step_pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
+    if limit.is_zero() {
+        return render_loop_running && rx.try_recv().is_ok();
+    }
     if limit < ARRIVAL_TIMEOUT {
         wait_for_arrival_briefly(rx, render_loop_running, limit).await
     } else {
@@ -822,6 +804,7 @@ pub(crate) async fn await_arrival(
 
 /// [`wait_for_arrival`] for a deliberately short wait: the cursor is still
 /// gliding when the limit passes, which is expected and not logged.
+#[cfg(test)]
 async fn wait_for_arrival_briefly(
     rx: tokio::sync::oneshot::Receiver<()>,
     render_loop_running: bool,
@@ -832,6 +815,7 @@ async fn wait_for_arrival_briefly(
 
 /// Waits for `rx` only while a render loop runs, and never longer than
 /// `limit`. Returns whether the arrival came.
+#[cfg(test)]
 async fn wait_for_arrival(
     rx: tokio::sync::oneshot::Receiver<()>,
     render_loop_running: bool,
@@ -1188,6 +1172,7 @@ fn render_loop(
 
         let woke_from_idle = first_msg.is_some();
         let now = Instant::now();
+        let parked_dt = woke_from_idle.then(|| now.duration_since(last_tick).as_secs_f64());
         let dt = if woke_from_idle {
             // The blocking recv() above can span an arbitrarily long idle period.
             // Do not charge that time to the first animation tick after a command;
@@ -1235,6 +1220,11 @@ fn render_loop(
             let mut guard = RENDER.lock().unwrap();
             match guard.as_mut() {
                 Some(map) => {
+                    if let Some(idle_dt) = parked_dt {
+                        for rs in map.cursors.values_mut() {
+                            rs.core.advance_cadence_clock(idle_dt);
+                        }
+                    }
                     // Drain via get-or-create; track the last-touched key so we
                     // can read its pinned_wid after ticking.
                     let mut last_key: Option<CursorKey> = None;
@@ -1909,11 +1899,11 @@ mod tests {
         );
     }
 
-    /// A cursor turned off with `set_agent_cursor_enabled(false)` after it was
-    /// shown never registers a glide waiter, so the action does not wait for
-    /// an arrival the hidden cursor never reports (#4276).
+    /// Neither an enabled cursor nor one turned off at runtime ever registers
+    /// a blocking glide waiter; cursor motion runs asynchronously without
+    /// stalling input dispatch.
     #[test]
-    fn a_cursor_turned_off_at_runtime_registers_no_glide_wait() {
+    fn cursor_moves_never_register_blocking_glide_waits() {
         init(CursorConfig {
             enabled: true,
             ..CursorConfig::default()
@@ -1928,16 +1918,19 @@ mod tests {
         let rt = runtime();
         for (key, enabled) in [("session-runtime-on", true), ("session-runtime-off", false)] {
             rt.block_on(animate_cursor_to(key.to_owned(), 240.0, 180.0));
-            assert!(waits(key), "{key}: a shown cursor glides");
-            arrival_cancel(&key.to_owned());
-            // The render loop applies queued commands; none runs in a test.
+            assert!(
+                !waits(key),
+                "{key}: glide must not register a blocking wait"
+            );
             let mut guard = RENDER.lock().unwrap();
             let map = guard.as_mut().unwrap();
             map.apply_command(key.to_owned(), OverlayCommand::SetEnabled(enabled));
             drop(guard);
             rt.block_on(animate_cursor_to(key.to_owned(), 300.0, 220.0));
-            assert_eq!(waits(key), enabled, "{key}");
-            arrival_cancel(&key.to_owned());
+            assert!(
+                !waits(key),
+                "{key}: glide must not register a blocking wait"
+            );
         }
     }
 
@@ -1956,26 +1949,19 @@ mod tests {
     }
 
     #[test]
-    fn a_batched_step_waits_for_the_glide_only_up_to_the_batch_cap() {
-        use cua_driver_core::step_pacing::{glide_wait_limit, scope, StepPacing, BATCH_GLIDE_WAIT};
+    fn neither_direct_nor_batched_steps_stall_on_cursor_glide() {
+        use cua_driver_core::step_pacing::{glide_wait_limit, scope, StepPacing};
         let rt = runtime();
-        // The sender stays alive and never fires: the glide is still playing.
+        // The sender stays alive and never fires: await_arrival returns immediately.
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
         let started = Instant::now();
-        let arrived = rt.block_on(scope(StepPacing::Batched, async {
-            let limit = glide_wait_limit(ARRIVAL_TIMEOUT);
-            assert_eq!(limit, BATCH_GLIDE_WAIT);
-            wait_for_arrival_briefly(rx, true, limit).await
-        }));
-        assert!(!arrived);
-        assert!(started.elapsed() >= BATCH_GLIDE_WAIT);
-        assert!(started.elapsed() < ARRIVAL_TIMEOUT / 4);
-        // A direct call keeps the full arrival limit.
-        assert_eq!(glide_wait_limit(ARRIVAL_TIMEOUT), ARRIVAL_TIMEOUT);
-        // An arrival inside the cap is still seen.
+        assert!(!rt.block_on(scope(StepPacing::Batched, await_arrival(rx, true))));
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(glide_wait_limit(ARRIVAL_TIMEOUT), Duration::ZERO);
+        // An arrival already sent before the check is still observed immediately.
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         tx.send(()).unwrap();
-        assert!(rt.block_on(wait_for_arrival_briefly(rx, true, BATCH_GLIDE_WAIT)));
+        assert!(rt.block_on(await_arrival(rx, true)));
     }
 
     fn window(window_id: u32, pid: i32, z_index: usize) -> crate::windows::WindowInfo {

@@ -458,7 +458,7 @@ Press and release a single key. Background delivery uses PostMessage(WM_KEYDOWN/
 
 Optional `window_id` selects a specific HWND when the pid owns more than one; without it the first visible top-level window for the pid is used.
 
-Key vocabulary: return, tab, escape, up/down/left/right, space, delete, home, end, pageup, pagedown, f1-f12, plus any letter or digit. Optional `modifiers` array takes ctrl/shift/alt/win. For true combinations (ctrl+c), `hotkey` is a cleaner surface. A posted modifier never reaches GetKeyState, so background delivery of a key with modifiers returns background_unavailable instead of typing the bare key; retry it with delivery_mode:"foreground".
+Key vocabulary: return/enter, tab, escape, backspace, up/down/left/right, space, delete, insert, home, end, pageup, pagedown, capslock, numlock, f1-f12, plus any letter or digit. Optional `modifiers` array takes ctrl/shift/alt/win. For true combinations (ctrl+c), `hotkey` is a cleaner surface. A posted modifier never reaches GetKeyState, so background delivery of a key with modifiers returns background_unavailable instead of typing the bare key; retry it with delivery_mode:"foreground".
 
 `element_token` addresses the cached UIA control. Foreground delivery focuses it before sending the key. Background native-control delivery posts to its exact HWND without focus preparation, or returns background_unavailable when no safe exact target exists. Embedded WebView elements retain their background focus-click route; do not rely on a native background key establishing focus for later keys without an element_token. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
 
@@ -467,7 +467,7 @@ Key vocabulary: return, tab, escape, up/down/left/right, space, delete, home, en
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="press_key--windows--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Input delivery mode. 'background' (default) never swaps foreground: it routes through UIA Invoke / PostMessage and the window is never raised. For targets whose input stack silently drops posted events (Chromium/Electron content, GTK buttons, VCL/LibreOffice accelerators, modifier chords such as Ctrl+Z on classic Win32 controls) the tool returns a structured background_unavailable error rather than fronting. 'foreground' is the explicit escalation: a brief SetForegroundWindow swap + SendInput, restoring the prior foreground afterward. IMPORTANT: 'background' is not a hint to weigh; it is the mandatory first attempt. Do NOT pass 'foreground' preemptively because a target 'looks like' GTK/Chromium/Electron; the DRIVER decides when background is impossible and tells you so via a background_unavailable error (or a verified no-op). Only THEN re-issue the same action with 'foreground'. The lists above are the driver's detectors, not a checklist for you to front on a guess: fronting up-front needlessly steals the user's focus and is a bug, not a shortcut. Matches the macOS delivery_mode surface. |
-| <span id="press_key--windows--key"></span>`key` | `string` | required | Key name (return, tab, escape, up, down, left, right, space, delete, home, end, pageup, pagedown, f1-f12, letter, digit). |
+| <span id="press_key--windows--key"></span>`key` | `string` | required | Key name (return/enter, tab, escape, backspace, up, down, left, right, space, delete, insert, home, end, pageup, pagedown, capslock, numlock, f1-f12, letter, digit). |
 | <span id="press_key--windows--modifiers"></span>`modifiers` | `string[]` |  | Optional modifier names held while the key is pressed (ctrl/shift/alt/win). |
 | <span id="press_key--windows--pid"></span>`pid` | `integer` |  | Target process ID. |
 | <span id="press_key--windows--scope"></span>`scope` | `"window" \| "desktop"` |  | Use desktop with no pid/window_id to send the key to the current foreground application. |
@@ -557,7 +557,7 @@ The target does NOT need to be frontmost in any branch.
 
 **`window_id`** (optional): explicit HWND when the pid owns more than one window; otherwise the pid's first visible window is used.
 
-Recognized modifiers: ctrl/control, shift, alt, win/windows. Non-modifier keys use the same vocabulary as `press_key` (return, tab, escape, up/down/left/right, space, delete, home, end, pageup, pagedown, f1-f12, letters, digits). Order: modifiers first, one non-modifier last.
+Recognized modifiers: ctrl/control, shift, alt, win/windows. Non-modifier keys use the same vocabulary as `press_key` (return/enter, tab, escape, backspace, up/down/left/right, space, delete, insert, home, end, pageup, pagedown, capslock, numlock, f1-f12, letters, digits). Order: modifiers first, one non-modifier last.
 
 **Windows parameters**
 

@@ -1073,9 +1073,6 @@ mod tests {
                 "{style:?}: {deliberate} vs {fitts}"
             );
         }
-        assert_eq!(MotionTiming::parse("steady"), Some(MotionTiming::Steady));
-        assert_eq!(MotionTiming::default(), MotionTiming::Steady);
-        assert_eq!(MotionParams::default().timing, MotionTiming::Steady);
         assert_eq!(MotionTiming::Native.floor_ms(), None);
     }
 

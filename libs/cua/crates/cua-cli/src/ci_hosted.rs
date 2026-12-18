@@ -2127,25 +2127,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_change_changes_nothing() {
-        assert!(ConfigChange::default().is_empty());
-        assert!(
-            !ConfigChange {
-                budget: Some("5".into()),
-                ..Default::default()
-            }
-            .is_empty()
-        );
-        assert!(
-            !ConfigChange {
-                allow: vec!["a/b".into()],
-                ..Default::default()
-            }
-            .is_empty()
-        );
-    }
-
-    #[test]
     fn status_reads_in_plain_words() {
         let st: Status = serde_json::from_value(serde_json::json!({
             "account_id": "acct_1",

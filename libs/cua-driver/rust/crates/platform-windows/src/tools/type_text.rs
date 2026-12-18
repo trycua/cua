@@ -228,12 +228,13 @@ impl Tool for TypeTextTool {
             }
         }
         // SetWindowLongPtr can block on a hung app. Probe before arming this guard.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
-            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(h as *mut _),
-            )),
-            _ => None,
-        };
+        let _noact =
+            match super::impl_::background_guard(hwnd_opt, delivery != DeliveryMode::Foreground)
+                .await
+            {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
             pin_overlay_above(&cursor_key, hwnd);
@@ -244,6 +245,11 @@ impl Tool for TypeTextTool {
                 element_target_rect(Some(element), (0, 0)),
             )
             .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
+            {
+                return refusal;
+            }
             self.state
                 .cursor_registry
                 .update_position(&cursor_key, cx as f64, cy as f64);
@@ -392,6 +398,11 @@ impl Tool for TypeTextTool {
         // the focused-element path has no resolvable position to point at.
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {

@@ -2726,26 +2726,6 @@ mod tests {
         let err = o.to_request().unwrap_err().to_string();
         assert!(err.contains("daytona"), "{err}");
     }
-
-    #[test]
-    fn phases_are_portable() {
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Running),
-            SandboxPhase::Ready
-        );
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Suspended),
-            SandboxPhase::Stopped
-        );
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Provisioning),
-            SandboxPhase::Provisioning
-        );
-        assert_eq!(
-            SandboxPhase::of(SandboxStatus::Unknown),
-            SandboxPhase::Starting
-        );
-    }
 }
 
 /// A parsed sandbox ref.

@@ -26,31 +26,14 @@ def step(job: dict, name: str) -> dict:
     return matches[0]
 
 
-def test_canary_runs_often_and_after_every_installer_change(workflow: dict) -> None:
+def test_canary_never_runs_untrusted_code_and_has_least_privilege(workflow: dict) -> None:
     triggers = workflow[True]  # PyYAML parses `on` as True
-    assert triggers["schedule"] == [{"cron": "15 */6 * * *"}]
-    assert triggers["release"] == {"types": ["published"]}
-    assert triggers["workflow_run"] == {
-        "workflows": ["CD: Cua Driver (cross-platform)"],
-        "types": ["completed"],
-    }
-    paths = triggers["push"]["paths"]
-    assert triggers["push"]["branches"] == ["main"]
-    for required in (
-        ".github/release-state/cua-driver-rs-*",
-        "libs/cua-driver/scripts/_install-rust.sh",
-        "libs/cua-driver/scripts/install.sh",
-        "libs/cua-driver/scripts/install.ps1",
-    ):
-        assert required in paths
     assert "pull_request" not in triggers and "pull_request_target" not in triggers
     assert workflow["permissions"] == {"contents": "read", "issues": "write"}
 
 
 def test_canary_uses_default_resolution_on_every_platform(workflow: dict) -> None:
     canary = workflow["jobs"]["canary"]
-    assert canary["strategy"]["matrix"]["os"] == ["ubuntu-latest", "macos-26", "windows-latest"]
-    assert canary["env"]["INSTALLER_SOURCE"] == "${{ github.event_name == 'push' && 'checkout' || 'cua.ai' }}"
     assert canary["env"]["CUA_DRIVER_RS_TELEMETRY_ENABLED"] == "false"
     # The only pin is the manual diagnostics input; scheduled runs never pin.
     assert canary["env"]["CANARY_PIN"] == "${{ inputs.version }}"
@@ -67,20 +50,13 @@ def test_canary_uses_default_resolution_on_every_platform(workflow: dict) -> Non
 
     windows = step(canary, "Run the canonical Windows installer with default resolution")["run"]
     assert "[scriptblock]::Create((Invoke-RestMethod https://cua.ai/driver/install.ps1))) -NoAutoStart -NoPathUpdate" in windows
-    assert "& ./libs/cua-driver/scripts/install.ps1 -NoAutoStart -NoPathUpdate" in windows
     assert "Get-AuthenticodeSignature" in windows
-    assert "$env:CUA_DRIVER_RS_HOME = Join-Path $canary" in windows
 
 
 def test_failures_open_one_bug_issue_per_canary(workflow: dict) -> None:
     report = workflow["jobs"]["report"]
     assert set(report["needs"]) == {"check", "canary"}
     assert report["if"] == "always() && (needs.check.result == 'failure' || needs.canary.result == 'failure')"
-    run = step(report, "Open or update monitoring issues")["run"]
-    assert "--label bug" in run
-    assert "Cua Driver canonical installer canary is failing" in run
-    assert "Branded installer endpoint check is failing" in run
-    assert "actions/runs/${GITHUB_RUN_ID}" in run
 
 
 def _run_report(

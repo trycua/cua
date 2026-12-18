@@ -145,15 +145,7 @@ pub(crate) fn resolve_onscreen_point_with_scroll(
              input dispatch. Restore or move the window onto a display, then \
              re-snapshot with get_window_state before retrying."
         );
-        return Err(ToolResult::error(message.clone()).with_structured(json!({
-            "status": "refused",
-            "code": "element_not_visible",
-            "effect": "refused",
-            "refusal": {
-                "code": "element_not_visible",
-                "message": message,
-            }
-        })));
+        return Err(element_not_visible(message));
     }
     // A center can still be clipped by a ScrollViewer or a docked sibling while
     // remaining inside the outer HWND rectangle. UIA's IsOffscreen property is
@@ -189,7 +181,11 @@ pub(crate) fn resolve_onscreen_point_with_scroll(
          would land on whatever covers that point. Make the window taller or \
          scroll the region into view, then retry."
     );
-    Err(ToolResult::error(message.clone()).with_structured(json!({
+    Err(element_not_visible(message))
+}
+
+fn element_not_visible(message: String) -> ToolResult {
+    ToolResult::error(message.clone()).with_structured(json!({
         "status": "refused",
         "code": "element_not_visible",
         "effect": "refused",
@@ -197,7 +193,60 @@ pub(crate) fn resolve_onscreen_point_with_scroll(
             "code": "element_not_visible",
             "message": message,
         }
-    })))
+    }))
+}
+
+/// UIA IsOffscreen does not detect a sibling covering a native control.
+/// Check after the cursor glide, immediately before a foreground gesture.
+/// Semantic Invoke and windowless provider elements have no such hit test.
+pub(super) fn refuse_covered_control(
+    hwnd: u64,
+    idx: usize,
+    admitted: Option<&crate::uia::snapshot::RetainedElement>,
+    x: i32,
+    y: i32,
+) -> Option<ToolResult> {
+    let control = admitted?.cached_native_window_handle()?;
+    (!crate::input::mouse::hits_control(hwnd, control, x, y)).then(|| {
+        element_not_visible(format!(
+            "Element [{idx}] moved or is covered at ({x},{y}). No click was sent. \
+             Check the new view for an obstruction before retrying."
+        ))
+    })
+}
+
+/// A coordinate has no retained element. Bind it to the native recipient
+/// before gliding, so a new child window that appears during motion cannot
+/// silently receive the click. This does not identify windowless controls.
+pub(super) async fn prepare_pixel_click(
+    pid: u32,
+    hwnd: u64,
+    key: &str,
+    (x, y): (i32, i32),
+    tool: &str,
+) -> Option<ToolResult> {
+    let before = crate::input::mouse::child_at(hwnd, x, y);
+    if !crate::input::mouse::ClickAnchor::matches(pid, hwnd, (x, y), before) {
+        return refuse_blocked_window(pid, hwnd, None, tool).or_else(|| {
+            Some(element_not_visible(format!(
+                "The control at ({x},{y}) changed since this plan began. No click was sent. \
+                 Check the new view before retrying."
+            )))
+        });
+    }
+    pin_overlay_above(key, hwnd);
+    overlay_glide_to(key, f64::from(x), f64::from(y)).await;
+    refuse_blocked_window(pid, hwnd, None, tool)
+        .or_else(|| refuse_changed_pixel_target(hwnd, x, y, before))
+}
+
+fn refuse_changed_pixel_target(hwnd: u64, x: i32, y: i32, before: u64) -> Option<ToolResult> {
+    (crate::input::mouse::child_at(hwnd, x, y) != before).then(|| {
+        element_not_visible(format!(
+            "The control at ({x},{y}) changed during cursor motion. No click was sent. \
+             Check the new view before retrying."
+        ))
+    })
 }
 
 pub(crate) fn app_unresponsive_refusal(message: String) -> ToolResult {
@@ -240,10 +289,54 @@ pub(crate) async fn refuse_if_disabled(
     (enabled == Some(false)).then(|| element_disabled_refusal(pid, tool))
 }
 
+/// Wait only for a pending Task View registration, before dispatching any
+/// input. The caller still owns the guard across the whole background action.
+pub(super) async fn background_guard(
+    window: Option<u64>,
+    protect: bool,
+) -> Result<Option<crate::input::NoActivateGuard>, ToolResult> {
+    let Some(window) = window.filter(|_| protect) else {
+        return Ok(None);
+    };
+    crate::input::NoActivateGuard::for_action(window)
+        .await
+        .map(Some)
+        .map_err(|cause| {
+            cua_driver_core::delivery::background_unavailable_result_with_suggestion(
+                format!("Background input refused: {cause}. No input was sent."),
+                "background_unavailable",
+                cause.to_string(),
+                serde_json::json!({}),
+                "Check the current window before retrying.",
+            )
+        })
+}
+
+/// The app can disable the owner during a cursor glide. UIA may still
+/// report its child enabled, and a window message can still mutate it.
+/// An admitted native control on an enabled owned dialog remains valid.
+pub(super) fn refuse_blocked_window(
+    pid: u32,
+    hwnd: u64,
+    admitted: Option<&crate::uia::snapshot::RetainedElement>,
+    tool: &str,
+) -> Option<ToolResult> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    if unsafe { IsWindowEnabled(HWND(hwnd as *mut _)) }.as_bool() {
+        return None;
+    }
+    let control = admitted.and_then(|e| e.cached_native_window_handle());
+    if control.is_some_and(|h| crate::win32::windows::in_enabled_owned_dialog(pid, hwnd, h)) {
+        return None;
+    }
+    Some(element_disabled_refusal(pid, tool))
+}
+
 pub(crate) fn element_disabled_refusal(pid: u32, tool: &str) -> ToolResult {
     ToolResult::error(format!(
-        "refusing {tool}: the target reports IsEnabled=false, so the app would ignore it. \
-         Nothing was sent. Snapshot again and act once the element reports enabled"
+        "refusing {tool}: the target or its window is disabled. Nothing was sent. \
+         Check the new snapshot for a modal dialog before continuing."
     ))
     .with_structured(json!({
         "code": "element_disabled",
@@ -1691,6 +1784,110 @@ mod foreground_element_focus_tests {
              element [3] in HWND 0x10; UIA SetFocus failed: provider refused; no keyboard \
              input was sent"
         );
+    }
+}
+
+#[cfg(test)]
+mod modal_glide_tests {
+    use super::refuse_blocked_window;
+    use windows::core::w;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_POPUP,
+        WS_VISIBLE,
+    };
+
+    // Keep the top-level windows hidden. No focus change or input is required.
+    fn window(parent: Option<HWND>, style: WINDOW_STYLE, size: i32) -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                style,
+                0,
+                0,
+                size,
+                size,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_new_child_at_the_click_point_refuses_only_the_covered_point() {
+        let parent = window(None, WS_POPUP, 100);
+        let hwnd = parent.0 as u64;
+        let before = crate::input::mouse::child_at(hwnd, 5, 5);
+        let recheck = || super::refuse_changed_pixel_target(hwnd, 5, 5, before);
+        assert_eq!(before, hwnd);
+        assert!(recheck().is_none());
+        let child = window(Some(parent), WS_CHILD | WS_VISIBLE, 30);
+        let refusal = recheck().unwrap().structured_content.unwrap();
+        assert_eq!(refusal["code"], "element_not_visible");
+        assert_eq!(refusal["effect"], "refused");
+        assert!(super::refuse_changed_pixel_target(hwnd, 50, 50, before).is_none());
+        unsafe { DestroyWindow(child) }.unwrap();
+        assert!(recheck().is_none());
+        unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_planned_point_cannot_follow_a_replacement_before_the_glide() {
+        use crate::input::mouse::ClickAnchor;
+        let parent = window(None, WS_POPUP, 100);
+        let hwnd = parent.0 as u64;
+        let pid = std::process::id();
+        let bounds = cua_driver_contract::WindowBounds {
+            x: -2.0,
+            y: -2.0,
+            width: 150.0,
+            height: 150.0,
+        };
+        let bind = |pid| ClickAnchor::bind(pid, hwnd, &bounds, 100, [5, 5]);
+        assert_eq!(
+            bind(pid + 1).err().unwrap().to_string(),
+            "click target window changed"
+        );
+        let anchor = bind(pid).unwrap();
+        let check = || super::prepare_pixel_click(pid, hwnd, "", (5, 5), "click");
+        assert!(ClickAnchor::scope(Some(anchor), check()).await.is_none());
+        let child = window(Some(parent), WS_CHILD | WS_VISIBLE, 30);
+        let refusal = ClickAnchor::scope(Some(anchor), check())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(refusal["code"], "element_not_visible");
+        assert_eq!(refusal["effect"], "refused");
+        // A subsequent dispatch is independent of the earlier plan.
+        assert!(check().await.is_none());
+        unsafe { DestroyWindow(child) }.unwrap();
+        unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[test]
+    fn disabling_the_owner_during_motion_refuses_only_the_owner() {
+        unsafe {
+            let owner = window(None, WS_POPUP, 10);
+            let dialog = window(Some(owner), WS_POPUP, 10);
+            let pid = std::process::id();
+            let check = |window| refuse_blocked_window(pid, window, None, "click");
+            assert!(check(owner.0 as u64).is_none());
+            let _ = EnableWindow(owner, false);
+            let refusal = check(owner.0 as u64).unwrap().structured_content.unwrap();
+            assert_eq!(refusal["code"], "element_disabled");
+            assert_eq!(refusal["effect"], "refused");
+            assert!(check(dialog.0 as u64).is_none());
+            let _ = EnableWindow(owner, true);
+            assert!(check(owner.0 as u64).is_none());
+            DestroyWindow(owner).unwrap();
+        }
     }
 }
 

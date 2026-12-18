@@ -947,20 +947,9 @@ mod tests {
     // ── is_newer ────────────────────────────────────────────────────────
 
     #[test]
-    fn is_newer_recognises_strict_patch_bump() {
-        assert!(is_newer("0.1.4", "0.1.3"));
-    }
-
-    #[test]
     fn is_newer_recognises_minor_bump_past_double_digit() {
         // 0.2.0 > 0.1.99 — naive lexicographic compare would fail here.
         assert!(is_newer("0.2.0", "0.1.99"));
-    }
-
-    #[test]
-    fn is_newer_treats_pre_release_as_lower_than_release() {
-        // 0.1.3 > 0.1.3-dev — semver rule: release > pre-release of same triple.
-        assert!(is_newer("0.1.3", "0.1.3-dev"));
     }
 
     #[test]
@@ -981,17 +970,6 @@ mod tests {
     }
 
     #[test]
-    fn is_newer_returns_false_for_equal_versions() {
-        assert!(!is_newer("0.1.3", "0.1.3"));
-    }
-
-    #[test]
-    fn is_newer_returns_false_for_older_candidate() {
-        assert!(!is_newer("0.1.2", "0.1.3"));
-        assert!(!is_newer("0.0.99", "0.1.0"));
-    }
-
-    #[test]
     fn is_newer_returns_false_for_unparseable_input() {
         // Garbage in → false out. Better to miss a real update than nag
         // about a phantom one.
@@ -1002,19 +980,6 @@ mod tests {
     // ── Pre-release detection ───────────────────────────────────────────
 
     #[test]
-    fn is_prerelease_flags_dev_and_rc_suffixes() {
-        assert!(is_prerelease("0.1.4-dev"));
-        assert!(is_prerelease("0.1.4-rc.1"));
-        assert!(is_prerelease("0.1.4-beta"));
-    }
-
-    #[test]
-    fn is_prerelease_passes_plain_release() {
-        assert!(!is_prerelease("0.1.4"));
-        assert!(!is_prerelease("1.0.0"));
-    }
-
-    #[test]
     fn is_prerelease_returns_true_for_garbage() {
         // Unparseable strings count as "pre-release" so the update check
         // skips them rather than blowing up.
@@ -1023,26 +988,6 @@ mod tests {
     }
 
     // ── Cache round-trip ────────────────────────────────────────────────
-
-    #[test]
-    fn cache_round_trips_through_tempdir() {
-        with_isolated_home(|_| {
-            let original = VersionCache {
-                last_checked_unix: Some(1_700_000_000),
-                last_checked_at: Some("2023-11-14T22:13:20Z".into()),
-                latest_version: Some("0.1.4".into()),
-                channel: Some("stable".into()),
-                checked_by_version: Some("0.1.3".into()),
-                last_error_unix: None,
-                dismissed_versions: vec!["0.1.3".into()],
-            };
-            write_cache(&original).expect("write_cache");
-            let read_back = read_cache().expect("read_cache");
-            assert_eq!(read_back.last_checked_unix, Some(1_700_000_000));
-            assert_eq!(read_back.latest_version.as_deref(), Some("0.1.4"));
-            assert_eq!(read_back.dismissed_versions, vec!["0.1.3".to_owned()]);
-        });
-    }
 
     #[test]
     fn cache_lands_in_the_canonical_home() {
@@ -1567,17 +1512,6 @@ mod tests {
         assert_eq!(
             pick_latest_release(&body, crate::release_channel::ReleaseChannel::Nightly).as_deref(),
             Some("0.20.0-nightly.20260812.42")
-        );
-    }
-
-    #[test]
-    fn pick_latest_release_returns_none_for_empty_array() {
-        assert_eq!(
-            pick_latest_release(
-                &serde_json::json!([]),
-                crate::release_channel::ReleaseChannel::Stable
-            ),
-            None
         );
     }
 

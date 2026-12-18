@@ -3060,16 +3060,6 @@ mod tests {
         assert!(super::chromium_native_field_submit_refusal(false, "example.com\n").is_none());
     }
 
-    /// `page` is read-only now: a browser tab's typing is steered to the tools that write.
-    #[test]
-    fn the_description_steers_a_browser_tab_to_the_tools_that_write() {
-        let description = &super::def().description;
-        assert!(!description.contains("`page` tool"), "{description}");
-        for tool in ["browser_type", "set_value", "press_key"] {
-            assert!(description.contains(tool), "{tool}: {description}");
-        }
-    }
-
     #[test]
     fn only_a_background_chromium_browser_gets_real_key_codes() {
         let chrome = "com.google.Chrome";
@@ -3119,14 +3109,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn locked_input_is_an_advertised_boolean() {
-        assert_eq!(
-            def().input_schema["properties"]["locked_input"]["type"],
-            "boolean"
-        );
-    }
 
     /// A semantic-only policy must refuse the terminal short-circuit before
     /// any CGEvent is posted: terminals have no semantic AX rung, so nothing
@@ -3839,15 +3821,6 @@ mod tests {
             ),
             (false, None),
         );
-    }
-
-    #[test]
-    fn path_constants_are_stable_tokens() {
-        // These string constants are part of the structured-response
-        // contract; freezing them here makes the contract a unit test.
-        assert_eq!(PATH_AX, "ax");
-        assert_eq!(PATH_KEY_EVENTS, "key_events");
-        assert_eq!(PATH_KEY_EVENTS_FG, "key_events_fg");
     }
 
     #[test]

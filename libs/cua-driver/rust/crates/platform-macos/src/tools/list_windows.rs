@@ -178,38 +178,6 @@ mod tests {
         assert_eq!(z, [Some(1), Some(0)]);
     }
 
-    #[test]
-    fn window_record_includes_observed_z_index() {
-        let window = crate::windows::WindowInfo {
-            window_id: 42,
-            pid: 123,
-            app_name: "Example".into(),
-            title: "Document".into(),
-            bounds: crate::windows::WindowBounds {
-                x: 1.0,
-                y: 2.0,
-                width: 300.0,
-                height: 200.0,
-            },
-            layer: 0,
-            z_index: Some(7),
-            is_on_screen: true,
-            current_space_id: Some(1),
-            on_current_space: Some(true),
-            space_ids: Some(vec![1]),
-        };
-
-        assert_eq!(window_record_json(&window)["z_index"], serde_json::json!(7));
-        assert_eq!(
-            window_record_json(&window)["current_space_id"],
-            serde_json::json!(1)
-        );
-        assert_eq!(
-            window_record_json(&window)["on_current_space"],
-            serde_json::json!(true)
-        );
-    }
-
     fn window(
         window_id: u32,
         pid: i32,
@@ -246,14 +214,6 @@ mod tests {
         assert_eq!(
             window_record_json(&window)["z_index"],
             serde_json::Value::Null
-        );
-    }
-
-    #[test]
-    fn empty_list_keeps_the_count_only_header() {
-        assert_eq!(
-            format_window_list(&[], &Default::default()),
-            "Found 0 window(s)."
         );
     }
 

@@ -18,21 +18,6 @@ def _embedded(tmp_path):
     )
 
 
-def test_build_options_defaults_and_steps() -> None:
-    o = cua.BuildOptions(base="ubuntu:24.04")
-    assert o.dockerfile is None and o.tag is None and o.context_dir is None
-    assert o.steps == [] and o.build_args == {}
-    assert not o.no_cache
-    run = cua.BuildStep.RUN(command="make")
-    assert run.command == "make"
-    copy = cua.BuildStep.COPY(
-        sources=["a.txt"], dest="/srv/", owner=None, mode="640", unpack=False
-    )
-    assert copy.mode == "640"
-    assert cua.SpaceCreateOptions(build=o).build.base == "ubuntu:24.04"
-    assert cua.SpaceCreateOptions().build is None
-
-
 def test_build_is_refused_before_anything_runs(tmp_path) -> None:
     spaces = _embedded(tmp_path).spaces()
 

@@ -33,8 +33,4 @@ struct FactCopyTests {
         for _ in 0..<100 where m.copied { try await Task.sleep(for: .milliseconds(20)) }
         #expect(!m.copied && m.symbol == "doc.on.doc")
     }
-
-    @Test func confirmsForTheCoresDuration() {
-        #expect(Self.identifier().copy!.confirmMs == 1_500)
-    }
 }

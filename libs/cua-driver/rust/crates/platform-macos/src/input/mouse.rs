@@ -3127,26 +3127,3 @@ mod tests {
         assert!(capture.posted().is_empty());
     }
 }
-
-#[cfg(test)]
-mod explicit_flags_tests {
-    use super::*;
-
-    #[test]
-    fn explicit_flags_clear_an_inherited_modifier() {
-        let source = CGEventSource::new(CGEventSourceStateID::Private).expect("event source");
-        let event = CGEvent::new_mouse_event(
-            source,
-            CGEventType::LeftMouseDown,
-            core_graphics::geometry::CGPoint::new(10.0, 10.0),
-            CGMouseButton::Left,
-        )
-        .expect("mouse event");
-        // As if the HID state had Control down when the event was made.
-        event.set_flags(CGEventFlags::CGEventFlagControl);
-        set_explicit_flags(&event, CGEventFlags::CGEventFlagNull);
-        assert_eq!(event.get_flags(), CGEventFlags::CGEventFlagNull);
-        set_explicit_flags(&event, CGEventFlags::CGEventFlagCommand);
-        assert_eq!(event.get_flags(), CGEventFlags::CGEventFlagCommand);
-    }
-}

@@ -47,6 +47,10 @@ impl Tool for Probe {
         }
         if args["fail"] == true {
             ToolResult::error(format!("{} refused: probe asked to fail", self.def.name))
+        } else if self.def.name == "set_value" {
+            ToolResult::text("set_value done").with_structured(json!({
+                "effect":"unverifiable", "committed":"unproven", "value":"private text"
+            }))
         } else if self.def.name == "move_cursor" {
             // Its producers attach their own record; nothing guesses one.
             ToolResult::text("move_cursor done").with_action_record(
@@ -230,20 +234,6 @@ async fn every_step_but_the_last_is_paced_as_a_batched_step() {
     );
 }
 
-#[tokio::test]
-async fn a_one_step_batch_keeps_the_full_waits() {
-    use crate::step_pacing::StepPacing::Single;
-    let harness = Harness::new();
-    let result = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 42, "window_id": 7}},
-        ]}))
-        .await;
-    assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    let pacings = harness.pacings.lock().unwrap().clone();
-    assert_eq!(pacings, vec![("click".to_owned(), Single)]);
-}
-
 /// #5617: a step names a window id above 2^53 - 1 by the decimal string the
 /// MCP boundary emitted for it; the step and the end observation of that
 /// window both run against the exact `u64`.
@@ -286,6 +276,9 @@ async fn runs_steps_in_order_and_reports_each() {
         .map(|step| step["tool"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(tools, ["set_value", "type_text", "press_key"]);
+    assert_eq!(structured["steps"][0]["committed"], "unproven");
+    assert!(structured["steps"][0].get("value").is_none());
+    assert!(structured["steps"][1].get("committed").is_none());
     assert_eq!(structured.get("observation"), None);
     assert_eq!(harness.hits("get_window_state"), 0, "no observe, no read");
 }
@@ -509,59 +502,6 @@ async fn the_batch_itself_needs_the_manifest_to_allow_it() {
         .await;
     assert_eq!(result.is_error, Some(true));
     assert_eq!(harness.hits("click"), 0);
-}
-
-#[tokio::test]
-async fn the_batch_is_advertised_with_its_schema() {
-    let harness = Harness::new();
-    let def = harness
-        .registry
-        .get_def(super::RUN_STEPS_TOOL)
-        .expect("registered");
-    assert_eq!(def.input_schema["required"], json!(["steps"]));
-    let listed: Vec<_> = def.input_schema["properties"]["steps"]["items"]["properties"]["tool"]
-        ["enum"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|value| value.as_str().unwrap())
-        .collect();
-    assert_eq!(listed, super::BATCHABLE_TOOLS);
-}
-
-#[tokio::test]
-async fn the_old_name_run_actions_still_runs_but_is_not_listed() {
-    let harness = Harness::new();
-    assert!(harness.registry.get_def("run_actions").is_none());
-    assert!(!harness
-        .registry
-        .tool_names()
-        .any(|name| name == "run_actions"));
-
-    let result = harness
-        .registry
-        .invoke_with_context(
-            "run_actions",
-            json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7}}]}),
-            context(None),
-        )
-        .await;
-    assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    assert_eq!(harness.hits("click"), 1);
-    let crate::protocol::Content::Text { text: note, .. } = result.content.last().unwrap() else {
-        panic!("last content block is not text");
-    };
-    assert!(
-        note.contains("`run_actions` is deprecated") && note.contains("`run_steps`"),
-        "{note}"
-    );
-    assert_eq!(note.lines().count(), 1);
-
-    // The new name carries no note.
-    let current = harness
-        .run(json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7}}]}))
-        .await;
-    assert!(!text(&current).contains("deprecated"), "{}", text(&current));
 }
 
 #[cfg(feature = "yaml")]

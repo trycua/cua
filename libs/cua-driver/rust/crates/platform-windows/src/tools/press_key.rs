@@ -305,13 +305,11 @@ impl Tool for PressKeyTool {
             .unwrap_or(false);
         // Native controls are addressed directly below; only the existing
         // WebView focus-click route needs an activation guard.
-        let mut noact = if background_webview_focus {
-            Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(hwnd as *mut _),
-            ))
-        } else {
-            None
-        };
+        let mut noact =
+            match super::impl_::background_guard(Some(hwnd), background_webview_focus).await {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
         if let Some(idx) = elem_idx.filter(|_| background_webview_focus) {
             let Some((cx, cy)) = admitted.as_ref().map(|element| element.center) else {
                 return ToolResult::error(format!(

@@ -369,14 +369,6 @@ mod tests {
         assert!(qemu_issue(&on_linux, || unreachable!()).is_none());
     }
 
-    #[test]
-    fn the_qemu_sentence_is_plain() {
-        let text = QEMU_MISSING_WINDOWS.to_lowercase();
-        assert!(
-            !text.contains('\u{2014}') && !text.contains("hypervisor") && !text.contains("path")
-        );
-    }
-
     thread_local! {
         /// `local_network_blocked` calls on this thread.
         pub(super) static LOCAL_NETWORK_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

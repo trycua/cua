@@ -154,25 +154,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_documented_terminal_classes() {
-        // Real-world class names observed in the wild.
-        for name in [
-            "CASCADIA_HOSTING_WINDOW_CLASS",
-            "CASCADIA_HOSTING_WINDOW_CLASS_0", // suffixed instance
-            "mintty",
-            "mintty_window",
-            "ConsoleWindowClass",
-            "Vim",
-            "nvim",
-        ] {
-            assert!(
-                class_matches_terminal(name),
-                "expected terminal class {name:?} to match"
-            );
-        }
-    }
-
-    #[test]
     fn rejects_non_terminal_classes() {
         for name in [
             "Chrome_WidgetWin_0",

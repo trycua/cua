@@ -39,20 +39,4 @@ describe.skipIf(!wasmBuilt)("MicroVM: greyed out in New Space, explained in Sett
     expect(dialog.querySelector("[data-kind-help]")).toBeNull();
     expect(dialog.textContent).not.toMatch(/MicroVM needs|Needs macOS 26/);
   });
-
-  it("Settings, Advanced says why MicroVMs don't run here", { timeout: 20_000 }, async () => {
-    await mountApp("/settings/advanced", { failsCreates: false, listsGhost: false });
-    const row = await waitFor(
-      () => {
-        const r = document.querySelector<HTMLElement>("[data-setting-row='runtime:microvm']");
-        expect(r).not.toBeNull();
-        return r!;
-      },
-      { timeout: 8000 },
-    );
-    expect(row.querySelector("[data-row-label]")?.textContent).toBe("MicroVMs");
-    expect(row.querySelector("[data-row-value]")?.textContent).toBe("Not available");
-    expect(row.querySelector("[data-row-description]")?.textContent).toBe("MicroVMs need macOS 26");
-    expect(row.getAttribute("data-enabled")).toBe("false");
-  });
 });

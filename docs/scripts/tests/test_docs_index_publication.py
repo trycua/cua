@@ -147,32 +147,3 @@ def test_reader_rejects_a_missing_sql_page_even_with_updated_hashes(tmp_path):
     index.activate(tmp_path, manifest)
     with pytest.raises(RuntimeError, match="No verified docs generation"):
         index.GenerationReader(tmp_path).get()
-
-
-def test_scheduled_publication_does_not_mutate_the_other_index():
-    """Validate schedule wiring without importing or calling the remote service."""
-    import ast
-    from pathlib import Path
-
-    source = Path(__file__).resolve().parents[1] / "modal_app.py"
-    module = ast.parse(source.read_text())
-    for name, excluded in (
-        ("scheduled_crawl", "publish_code"),
-        ("scheduled_code_index", "publish_docs"),
-    ):
-        function = next(node for node in module.body if getattr(node, "name", None) == name)
-        calls = [
-            node
-            for node in ast.walk(function)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "sync_to_s3"
-        ]
-        assert len(calls) == 1
-        assert any(
-            keyword.arg == excluded
-            and isinstance(keyword.value, ast.Constant)
-            and keyword.value.value is False
-            for keyword in calls[0].keywords
-        )

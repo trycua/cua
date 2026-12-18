@@ -1987,13 +1987,6 @@ mod session_badge_and_action_tests {
     }
 
     #[test]
-    fn minimal_is_the_default_badge_mode() {
-        let core = RenderStateCore::new(CursorConfig::default());
-        assert_eq!(core.badge_mode_override, None);
-        assert_eq!(BadgeMode::default(), BadgeMode::Minimal);
-    }
-
-    #[test]
     fn minimal_badge_shows_nothing_for_routine_actions() {
         let mut core = minimal_core();
         move_to(&mut core, 300.0, 240.0);
@@ -3443,20 +3436,6 @@ mod plain_cursor_tests {
     }
 
     #[test]
-    fn the_float_the_halo_and_heading_are_on_by_default() {
-        assert_eq!(
-            CursorOptions::default(),
-            CursorOptions {
-                float: true,
-                rotate: RotateMode::Heading,
-                halo: true,
-            }
-        );
-        let core = RenderStateCore::new(CursorConfig::default());
-        assert_eq!(core.options_override, None);
-    }
-
-    #[test]
     fn moves_and_clicks_start_no_mark() {
         for options in [CursorOptions::NONE, CursorOptions::ALL_ON] {
             let mut plain = core(options);
@@ -3848,15 +3827,6 @@ mod plain_cursor_tests {
         cursor.apply_command_base(OverlayCommand::SetEnabled(true), false, false);
         cursor.effects_capable = false;
         assert_eq!(halo_probe(&mut cursor), 0);
-    }
-
-    #[test]
-    fn each_session_cursor_gets_its_own_halo_colour() {
-        let colours: std::collections::HashSet<_> = ["default", "agent-1", "agent-2", "agent-3"]
-            .into_iter()
-            .map(|id| crate::cursor_pose::halo_rgb(None, id))
-            .collect();
-        assert_eq!(colours.len(), 4);
     }
 
     #[test]

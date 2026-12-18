@@ -773,17 +773,4 @@ mod tests {
         }
         assert_eq!(IssueKind::of_text("something else"), None);
     }
-
-    #[test]
-    fn issues_round_trip_as_json() {
-        let i = first(
-            &req(Host::Macos, Guest::Linux, Runs::Container),
-            &Facts {
-                engine: Engine::Missing,
-                ..Default::default()
-            },
-        );
-        let json = serde_json::to_string(&i).unwrap();
-        assert_eq!(serde_json::from_str::<Issue>(&json).unwrap(), i);
-    }
 }

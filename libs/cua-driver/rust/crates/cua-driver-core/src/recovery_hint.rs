@@ -313,6 +313,13 @@ static RULES: &[Rule] = &[
     Rule {
         codes: &["element_not_visible", "element_bounds_unavailable"],
         build: |c| {
+            if c.reason() == Some("point_owned_by_another_element") {
+                return RecoveryHint::new(
+                    "Check what is covering the control in a fresh view. Resolve the obstruction \
+                     if appropriate, then locate the original target again.",
+                )
+                .call(c.read_window());
+            }
             RecoveryHint::new(
                 "The element has no on-screen bounds right now. Scroll it into view, or read the window \
                  again and pick a visible element. Use pixel x,y only if it is missing from the tree.",

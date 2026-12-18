@@ -31,9 +31,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_NamePropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId,
-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_RangeValuePatternId,
+    UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
+    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{IsChild, IsWindow};
@@ -42,6 +42,7 @@ pub mod fg_bypass;
 pub(crate) mod focused_document;
 pub mod scroll;
 pub mod snapshot;
+mod tooltip;
 pub mod windows_enum;
 pub use snapshot::Snapshots;
 
@@ -344,7 +345,19 @@ pub fn walk_tree_budgeted(
     max_depth: usize,
     budget: &mut WalkBudget,
 ) -> UiaTreeResult {
-    unsafe { walk_tree_unsafe(hwnd, query, max_depth, budget) }
+    unsafe { walk_tree_unsafe(hwnd, query, max_depth, budget, None) }
+}
+
+/// Only an authorized window-state read can supplement UIA with a popup
+/// outside this window's native subtree. Keep recording and action walks local.
+pub(crate) fn walk_window_state(
+    pid: u32,
+    hwnd: u64,
+    query: Option<&str>,
+    max_depth: usize,
+    budget: &mut WalkBudget,
+) -> UiaTreeResult {
+    unsafe { walk_tree_unsafe(hwnd, query, max_depth, budget, Some(pid)) }
 }
 
 /// Join this thread to the MTA unless COM is already up on it. The init is
@@ -371,6 +384,7 @@ unsafe fn walk_tree_unsafe(
     query: Option<&str>,
     max_depth: usize,
     budget: &mut WalkBudget,
+    popup_pid: Option<u32>,
 ) -> UiaTreeResult {
     // Layered + noactivate + toolwindow overlays (the Wails floating ball in
     // #5783) have been seen to crash uiautomationcore.dll during the subtree
@@ -562,6 +576,14 @@ unsafe fn walk_tree_unsafe(
                 lines = fallback_lines;
             } else {
                 release_walk_nodes(fallback_nodes);
+            }
+        }
+    }
+
+    if let Some(pid) = popup_pid {
+        if !walk_state.budget.expired() && !nodes.iter().any(|n| n.control_type == "ToolTip") {
+            if let Some(text) = tooltip::text(pid, hwnd_win) {
+                tooltip::append(text, &mut nodes, &mut lines, &mut walk_state);
             }
         }
     }
@@ -761,6 +783,7 @@ unsafe fn node_cache_request(
         UIA_IsOffscreenPropertyId,
         UIA_IsPasswordPropertyId,
         UIA_BoundingRectanglePropertyId,
+        UIA_NativeWindowHandlePropertyId,
         UIA_ToggleToggleStatePropertyId,
         UIA_SelectionItemIsSelectedPropertyId,
     ] {

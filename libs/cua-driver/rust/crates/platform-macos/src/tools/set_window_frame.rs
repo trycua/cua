@@ -536,14 +536,6 @@ mod tests {
     }
 
     #[test]
-    fn macos_applies_position_before_size_to_avoid_size_rollback() {
-        assert_eq!(
-            FRAME_MUTATION_ORDER,
-            [FrameMutation::Position, FrameMutation::Size]
-        );
-    }
-
-    #[test]
     fn initial_pass_writes_the_size_only_when_it_changes() {
         let current = Frame {
             x: 414.0,

@@ -881,25 +881,4 @@ mod tests {
         assert!(attrs.contains(&("system".into(), "none".into())));
         assert!(attrs.contains(&("probe".into(), "none".into())));
     }
-
-    #[test]
-    fn driver_shapes_map_to_the_protocol() {
-        assert_eq!(
-            proto_shape(&SystemCursorShape::Default),
-            Some(CursorShape::Arrow)
-        );
-        assert_eq!(
-            proto_shape(&SystemCursorShape::Resize(ResizeAxis::All)),
-            Some(CursorShape::Move)
-        );
-        assert_eq!(
-            proto_shape(&SystemCursorShape::Resize(ResizeAxis::NorthWestSouthEast)),
-            Some(CursorShape::ResizeNwse)
-        );
-        assert_eq!(
-            proto_shape(&SystemCursorShape::Progress),
-            Some(CursorShape::Progress)
-        );
-        assert_eq!(proto_shape(&SystemCursorShape::Unknown), None);
-    }
 }

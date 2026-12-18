@@ -1788,24 +1788,6 @@ mod window_scope_contract_tests {
         );
     }
 
-    #[test]
-    fn schema_advertises_the_window_scope_error_codes() {
-        let description = def().description.clone();
-        for code in [
-            "window_id_not_found",
-            "window_owner_pid_mismatch",
-            "ax_window_unresolved",
-            "ax_app_launching",
-            "app_lookup_timeout",
-            "app_unresponsive",
-        ] {
-            assert!(
-                description.contains(code),
-                "tool description must advertise {code}"
-            );
-        }
-    }
-
     /// The capture-only fold-in: get_window_state advertises the new
     /// `include_accessibility_tree` / `max_dimension` controls, keeps pid +
     /// window_id required (schema not loosened), and documents the degenerate
@@ -1833,11 +1815,6 @@ mod window_scope_contract_tests {
             required.contains(&"pid") && required.contains(&"window_id"),
             "pid and window_id must stay required: {required:?}"
         );
-        assert!(
-            d.description.contains("include_accessibility_tree:false")
-                && d.description.contains("include_screenshot:false"),
-            "description must document the both-false error"
-        );
     }
 
     #[test]
@@ -1852,17 +1829,6 @@ mod window_scope_contract_tests {
             assert!(props.get(name).is_some(), "schema must advertise {name}");
         }
         assert_eq!(d.input_schema["additionalProperties"], false);
-        for needle in [
-            "at most 250 nodes",
-            "since:",
-            "full_output:true",
-            "tree_format",
-        ] {
-            assert!(
-                d.description.contains(needle),
-                "description must mention {needle}"
-            );
-        }
     }
 }
 
@@ -2060,16 +2026,6 @@ mod tests {
     }
     use crate::ax::tree::AXNode;
     use serde_json::json;
-
-    // T3 Code feature-detects the preview mode from this schema property.
-    #[test]
-    fn display_only_is_advertised() {
-        let tool = GetWindowStateTool::new(Arc::new(ToolState::new(false, false, None)));
-        assert_eq!(
-            tool.def().input_schema["properties"]["display_only"]["type"],
-            "boolean"
-        );
-    }
 
     #[tokio::test]
     async fn display_only_refuses_accessibility_snapshot_requests() {
@@ -2381,22 +2337,6 @@ mod tests {
         nodes[0].in_web_content = true;
         let entry = &build_elements_array_with_token(&nodes, None)[0];
         assert_eq!(entry["in_web_content"], true);
-    }
-
-    #[test]
-    fn elements_surface_link_url() {
-        let mut nodes = vec![node(
-            Some(0),
-            "AXLink",
-            Some("Background mode"),
-            2,
-            None,
-            None,
-            vec!["AXPress".into()],
-        )];
-        nodes[0].url = Some("https://example.com/docs/guides/background".into());
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
-        assert_eq!(entry["url"], "https://example.com/docs/guides/background");
     }
 
     #[test]

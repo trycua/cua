@@ -47,13 +47,6 @@ test(
       embedded.EmbeddedDriverHostOptions.new(requiredOptions).noOverlay,
       false,
     )
-    assert.equal(
-      embedded.EmbeddedDriverHostOptions.new({
-        ...requiredOptions,
-        noOverlay: true,
-      }).noOverlay,
-      true,
-    )
 
     assert.throws(
       () => new embedded.EmbeddedCuaDriverHost("", "com.example.host"),

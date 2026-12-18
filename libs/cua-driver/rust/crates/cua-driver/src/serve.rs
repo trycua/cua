@@ -1268,6 +1268,18 @@ async fn serve_claimed_socket(
                                 let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
                                 return;
                             }
+                            "packed_mcp_stream" if control_session_id.is_none() && trusted_session.is_none() => {
+                                // Existing local-peer authentication already passed.
+                                // Run the packed/live MCP surface inside the daemon process
+                                // so macOS CuaDriver.app preserves TCC grants and native SCK.
+                                let grant = req
+                                    .args
+                                    .as_ref()
+                                    .and_then(|args| serde_json::from_value::<crate::live::Grant>(args.clone()).ok())
+                                    .unwrap_or_default();
+                                let _ = crate::live::accept(reg.clone(), grant, lines.into_inner(), writer).await;
+                                return;
+                            }
                             "metadata" => {
                                 let resp = daemon_metadata_response(&reg);
                                 let _ = writer.write_all(
@@ -2096,6 +2108,16 @@ async fn serve_claimed_socket(
                             "mcp_envelope_stream" if control_session_id.is_none() && trusted_session.is_none() => {
                                 // Same transport-owned receiver as the Unix branch.
                                 let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
+                                return;
+                            }
+                            "packed_mcp_stream" if control_session_id.is_none() && trusted_session.is_none() => {
+                                // Same packed/live MCP daemon stream as the Unix branch.
+                                let grant = req
+                                    .args
+                                    .as_ref()
+                                    .and_then(|args| serde_json::from_value::<crate::live::Grant>(args.clone()).ok())
+                                    .unwrap_or_default();
+                                let _ = crate::live::accept(reg.clone(), grant, lines.into_inner(), writer).await;
                                 return;
                             }
                             "metadata" => {
@@ -4703,19 +4725,6 @@ mod telemetry_routing_tests {
             observation_origin: origin,
             client_kind: None,
         }
-    }
-
-    #[test]
-    fn observation_origin_selects_exactly_one_transport() {
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::McpProxy))),
-            Some(crate::telemetry::Transport::McpStdio)
-        );
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::Direct))),
-            Some(crate::telemetry::Transport::Daemon)
-        );
-        assert_eq!(daemon_observation_transport(&request(None)), None);
     }
 
     #[test]

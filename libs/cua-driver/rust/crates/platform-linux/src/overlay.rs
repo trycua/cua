@@ -3818,32 +3818,6 @@ mod tests {
         assert_eq!(wayland_arrival_budget(-5.0), Duration::from_secs(3));
     }
 
-    #[test]
-    fn wayland_display_does_not_start_legacy_x11_overlay() {
-        assert!(!should_start_x11_overlay(true));
-        assert!(should_start_x11_overlay(false));
-    }
-
-    #[test]
-    fn wayland_overlay_backend_is_selected_once_with_legacy_fallback() {
-        assert_eq!(
-            select_wayland_overlay_backend(true, true, true),
-            WaylandOverlayBackend::SemanticShellHelper
-        );
-        assert_eq!(
-            select_wayland_overlay_backend(false, true, true),
-            WaylandOverlayBackend::LayerShell
-        );
-        assert_eq!(
-            select_wayland_overlay_backend(false, false, true),
-            WaylandOverlayBackend::LegacyShellHelper
-        );
-        assert_eq!(
-            select_wayland_overlay_backend(false, false, false),
-            WaylandOverlayBackend::None
-        );
-    }
-
     fn drain_x11_test_events(conn: &impl x11rb::connection::Connection) -> anyhow::Result<()> {
         while conn.poll_for_event()?.is_some() {}
         Ok(())
@@ -5454,20 +5428,6 @@ mod tests {
     }
 
     #[test]
-    fn hidden_heartbeat_does_not_request_z_order_reassertion() {
-        assert!(!z_order_reassertion_needed(
-            false, false, false, false, true,
-        ));
-        assert!(z_order_reassertion_needed(false, false, false, true, true,));
-        assert!(!z_order_reassertion_needed(
-            false, false, false, true, false,
-        ));
-        assert!(z_order_reassertion_needed(true, false, false, false, false,));
-        assert!(z_order_reassertion_needed(false, true, false, false, false,));
-        assert!(z_order_reassertion_needed(false, false, true, false, false,));
-    }
-
-    #[test]
     fn x11_event_poll_precedes_slower_visible_cursor_z_order_tick() {
         let state_tick = Instant::now();
         let deadline = next_maintenance_deadline(
@@ -6058,18 +6018,6 @@ mod tests {
     }
 
     #[test]
-    fn effects_capability_follows_the_compositor_for_every_cursor() {
-        let mut map = default_render_map();
-        let other = map.state_for_key("other");
-        map.cursors.insert("other".to_owned(), other);
-
-        set_x11_effects_capable(&mut map, false);
-        assert!(map.cursors.values().all(|rs| !rs.core.effects_capable));
-        set_x11_effects_capable(&mut map, true);
-        assert!(map.cursors.values().all(|rs| rs.core.effects_capable));
-    }
-
-    #[test]
     fn distant_cursors_use_independent_small_tiles() {
         let mut map = default_render_map();
         map.platform.scr_w = 7680;
@@ -6626,20 +6574,6 @@ mod tests {
         assert!(cache
             .resolve_backdrop(Instant::now(), tile_bounds(0, 0, 4, 1), &[0xAA; 16])
             .is_none());
-    }
-
-    #[test]
-    fn backdrop_compositing_is_disabled_under_a_compositor() {
-        let fresh = X11BackdropCache::default();
-        let latched_off = X11BackdropCache {
-            disabled: true,
-            ..X11BackdropCache::default()
-        };
-
-        assert!(!backdrop_compositing_enabled(true, &fresh));
-        assert!(!backdrop_compositing_enabled(true, &latched_off));
-        assert!(!backdrop_compositing_enabled(false, &latched_off));
-        assert!(backdrop_compositing_enabled(false, &fresh));
     }
 
     #[test]

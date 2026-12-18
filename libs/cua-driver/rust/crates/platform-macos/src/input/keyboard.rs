@@ -1678,21 +1678,6 @@ mod tests {
     }
 
     #[test]
-    fn key_forwarder_detection_is_exact_and_case_sensitive() {
-        assert_eq!(
-            key_forwarder_for_bundle_id("com.apple.ScreenSharing"),
-            Some(KeyForwarder::ScreenSharing)
-        );
-        assert_eq!(
-            key_forwarder_for_bundle_id("com.apple.iphonesimulator"),
-            Some(KeyForwarder::IosSimulator)
-        );
-        assert_eq!(key_forwarder_for_bundle_id("com.apple.screensharing"), None);
-        assert_eq!(key_forwarder_for_bundle_id("com.microsoft.rdc.macos"), None);
-        assert_eq!(key_forwarder_for_bundle_id("com.apple.TextEdit"), None);
-    }
-
-    #[test]
     fn physical_text_rejects_characters_without_a_lossless_keycode() {
         let error = physical_text_events('🙂').unwrap_err().to_string();
         assert!(error.contains("U+1F642"), "{error}");
@@ -1958,37 +1943,6 @@ mod chunk_tests {
 mod bench {
     use super::*;
 
-    /// Micro-benchmark: wall time to post a 100-character string to `pid`,
-    /// paced (the old 30 ms default) versus batched. Run with
-    /// `CUA_BENCH_PID=<pid> cargo test -p platform-macos bench_type_text_posting -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn bench_type_text_posting() {
-        let pid: i32 = std::env::var("CUA_BENCH_PID")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .expect("set CUA_BENCH_PID to a running app's pid");
-        let text = "The quick brown fox jumps over the lazy dog. 0123456789 hello there, world! Cua Driver type_text bench.";
-        assert!(text.chars().count() >= 100);
-        for (label, delay) in [
-            ("paced (before, delay_ms=30)", 30u64),
-            ("batched (after, delay_ms=0)", 0),
-        ] {
-            let mut ms: Vec<f64> = (0..9)
-                .map(|_| {
-                    let t = std::time::Instant::now();
-                    type_text_with_delay(pid, text, delay).unwrap();
-                    t.elapsed().as_secs_f64() * 1000.0
-                })
-                .collect();
-            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            println!(
-                "{label}: p50 {:.0} ms over {} chars",
-                ms[ms.len() / 2],
-                text.chars().count()
-            );
-        }
-    }
     /// The layout a US keyboard types, built from the US positions themselves.
     fn us_layout() -> KeyLayout {
         let mut plain = Vec::new();

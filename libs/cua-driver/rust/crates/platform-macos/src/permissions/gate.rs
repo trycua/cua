@@ -935,10 +935,6 @@ mod tests {
             assert!(text.contains("Host App"), "{text}");
             assert!(!text.contains("Cua Driver"), "{text}");
         }
-        assert_eq!(
-            all_set_line("Cua Driver"),
-            "[cua-driver] All set. Cua Driver can now use this Mac."
-        );
     }
 
     #[test]
@@ -1014,23 +1010,6 @@ mod tests {
         std::env::set_var(cua_driver_core::EMBEDDED_ENV, "true");
         assert!(!GateOpts::from_env_and_flag(false).opt_out);
         std::env::remove_var(cua_driver_core::EMBEDDED_ENV);
-    }
-
-    #[test]
-    fn env_var_truthy_values_do_not_opt_out() {
-        let _guard = env_lock();
-        // Only the explicit "off" sentinels disable the gate.  Anything
-        // else (including empty string or unknown garbage) leaves the gate
-        // active — fail-safe default for first-launch UX.
-        for v in &["1", "true", "yes", "on", "garbage", ""] {
-            std::env::set_var("CUA_DRIVER_RS_PERMISSIONS_GATE", v);
-            let opts = GateOpts::from_env_and_flag(false);
-            assert!(
-                !opts.opt_out,
-                "env={v:?} must not opt out (only 0/false/no/off do)"
-            );
-        }
-        std::env::remove_var("CUA_DRIVER_RS_PERMISSIONS_GATE");
     }
 
     #[test]

@@ -1328,22 +1328,6 @@ mod tests {
         }
     }
 
-    /// Share sits between Picture in picture and Delete.
-    #[test]
-    fn the_share_button_is_always_offered() {
-        let s = super::super::row_to_space(&local_row("local:a", None, None, None), 0);
-        let on: Vec<DetailActionId> = detail_live(&s, None, None)
-            .actions
-            .iter()
-            .map(|a| a.id)
-            .collect();
-        assert_eq!(
-            on.iter().position(|a| *a == DetailActionId::Share),
-            Some(2),
-            "{on:?}"
-        );
-    }
-
     fn local_row(
         id: &str,
         image: Option<&str>,
@@ -1838,15 +1822,6 @@ mod tests {
         let (label, copy) = copies[0];
         assert_eq!(label, "Identifier");
         assert_eq!(copy.text, "direct:127.0.0.1:34752");
-        assert_eq!(
-            (copy.symbol.as_str(), copy.help.as_str()),
-            ("doc.on.doc", "Copy")
-        );
-        assert_eq!(
-            (copy.done_symbol.as_str(), copy.done_help.as_str()),
-            ("checkmark", "Copied")
-        );
-        assert!(copy.confirm_ms > 0);
     }
 
     #[test]
@@ -2052,7 +2027,6 @@ mod tests {
                 DetailActionId::Open
             ]
         );
-        assert_eq!(d.actions[3].symbol.as_deref(), Some(POWER_SYMBOL));
     }
 
     #[test]

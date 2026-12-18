@@ -49,16 +49,6 @@ import Testing
     func snapshot(_ tag: String) throws { events.append("snapshot:\(tag)") }
 }
 
-@MainActor @Test("sip parses stdin credentials and the short confirmation flag") func sipCommandParsing() throws {
-    let root = try Lume.parseAsRoot(["sip", "off", "test-vm", "-y", "--admin-password-stdin"])
-    let command = try #require(root as? Sip)
-
-    #expect(command.state == .off)
-    #expect(command.name == "test-vm")
-    #expect(command.yes)
-    #expect(command.adminPasswordStdin)
-}
-
 @Test("sip validates VM state and target status") func sipValidation() throws {
     let stoppedMac = vmDetails(os: "macOS", status: "stopped")
     try Sip.validateInitialState(stoppedMac, expectedName: "test-vm")

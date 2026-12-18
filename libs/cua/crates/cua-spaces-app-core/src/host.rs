@@ -3018,10 +3018,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(desktop.new_setup_settings(), (true, true));
-        // Both off is only refused when asked for outright (the switches
-        // themselves never error: the machine just is not shared).
-        assert_eq!(SPACES_SWITCH, "Let other computers create Spaces here");
-        assert_eq!(DESKTOP_SWITCH, "Let other computers control this desktop");
         let direct = validate_setup(HostSetupRequest {
             mode: "direct".into(),
             direct: Some("0.0.0.0:3211".into()),

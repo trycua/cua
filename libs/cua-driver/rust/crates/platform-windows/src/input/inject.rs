@@ -203,30 +203,72 @@ pub struct NoActivateGuard {
 impl NoActivateGuard {
     /// Arm on the top-level (GA_ROOT) ancestor of `hwnd`.
     pub fn arm(hwnd: HWND) -> Self {
-        unsafe {
-            let root = {
-                let r = GetAncestor(hwnd, GA_ROOT);
-                if r.0.is_null() {
-                    hwnd
-                } else {
-                    r
-                }
-            };
-            let prev = GetWindowLongPtrW(root, GWL_EXSTYLE);
-            let want = WS_EX_NOACTIVATE.0 as isize;
-            // Apply WS_EX_NOACTIVATE if not already set (prev can be 0, so don't
-            // gate on it — we just need to check the bit and set it if absent).
-            let applied = (prev & want) == 0 && on_current_task_view_desktop(root) && {
-                SetWindowLongPtrW(root, GWL_EXSTYLE, prev | want);
-                // Confirm it took (cross-process SetWindowLongPtr can be denied
-                // by UIPI on higher-integrity targets).
-                (GetWindowLongPtrW(root, GWL_EXSTYLE) & want) != 0
-            };
-            Self {
-                root_addr: root.0 as isize,
-                applied,
+        Self::arm_now(hwnd).0
+    }
+
+    /// Removing WS_EX_NOACTIVATE after the previous action can briefly leave a
+    /// visible window without a Task View assignment. Wait for Explorer to
+    /// register it before the next action. Never sleep while holding a style
+    /// change and never move a window between desktops.
+    pub(crate) async fn for_action(window: u64) -> Result<Self> {
+        let (guard, desktop) = Self::arm_now(HWND(window as *mut _));
+        if desktop != Desktop::Pending {
+            return Ok(guard);
+        }
+        let root = guard.root_addr as u64;
+        let Some(pid) = crate::win32::window_owner_pid(root) else {
+            bail!("background window closed");
+        };
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if crate::win32::window_owner_pid(root) != Some(pid)
+                || root_window(HWND(window as *mut _)).0 as u64 != root
+            {
+                bail!("background window changed");
+            }
+            match Self::arm_now(HWND(root as *mut _)) {
+                (guard, Desktop::Current) => return Ok(guard),
+                (_, Desktop::Other) => bail!("background window changed desktops"),
+                (_, Desktop::Pending) => {}
             }
         }
+        bail!("Windows has not assigned the background window to a desktop")
+    }
+
+    fn arm_now(hwnd: HWND) -> (Self, Desktop) {
+        let root = root_window(hwnd);
+        let mut guard = Self {
+            root_addr: root.0 as isize,
+            applied: false,
+        };
+        unsafe {
+            let want = WS_EX_NOACTIVATE.0 as isize;
+            if GetWindowLongPtrW(root, GWL_EXSTYLE) & want != 0 {
+                return (guard, Desktop::Current);
+            }
+            let desktop = task_view_desktop(root);
+            if desktop != Desktop::Current {
+                return (guard, desktop);
+            }
+            // Re-read after the shell query. Preserve unrelated style changes
+            // and never take ownership of a bit already set by the application.
+            let prev = GetWindowLongPtrW(root, GWL_EXSTYLE);
+            if prev & want == 0 {
+                SetWindowLongPtrW(root, GWL_EXSTYLE, prev | want);
+                // Cross-process writes can be denied by UIPI.
+                guard.applied = GetWindowLongPtrW(root, GWL_EXSTYLE) & want != 0;
+            }
+        }
+        (guard, Desktop::Current)
+    }
+}
+
+fn root_window(hwnd: HWND) -> HWND {
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.0.is_null() {
+        hwnd
+    } else {
+        root
     }
 }
 
@@ -246,20 +288,53 @@ impl Drop for NoActivateGuard {
     }
 }
 
-/// True when top-level `root` belongs to the Task View desktop the user is
-/// viewing. Fails open (`true`) when the shell can't answer, e.g. no Explorer
-/// in the session, so `NoActivateGuard` keeps its usual behavior there.
-fn on_current_task_view_desktop(root: HWND) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum Desktop {
+    Current,
+    Other,
+    Pending,
+}
+
+fn classify_desktop(on_current: bool, unassigned: bool, cloaked: Option<bool>) -> Desktop {
+    if on_current {
+        Desktop::Current
+    } else if unassigned && cloaked == Some(false) {
+        Desktop::Pending
+    } else {
+        Desktop::Other
+    }
+}
+
+/// A successful negative answer with an empty desktop ID can be transient.
+/// Retain the existing no-shell behavior when the manager is unavailable.
+fn task_view_desktop(root: HWND) -> Desktop {
+    use windows::core::GUID;
+    use windows::Win32::System::Com::CoUninitialize;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let manager: IVirtualDesktopManager =
-            match CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) {
-                Ok(manager) => manager,
-                Err(_) => return true,
-            };
-        manager
-            .IsWindowOnCurrentVirtualDesktop(root)
-            .map_or(true, |on| on.as_bool())
+        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let desktop =
+            CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL)
+                .map_or(Desktop::Current, |manager| {
+                    let current = manager
+                        .IsWindowOnCurrentVirtualDesktop(root)
+                        .map_or(true, |on| on.as_bool());
+                    let unassigned = !current
+                        && IsWindowVisible(root).as_bool()
+                        && manager
+                            .GetWindowDesktopId(root)
+                            .is_ok_and(|id| id == GUID::zeroed());
+                    let cloaked = if unassigned {
+                        crate::win32::windows::window_is_cloaked(root)
+                    } else {
+                        None
+                    };
+                    classify_desktop(current, unassigned, cloaked)
+                });
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        desktop
     }
 }
 
@@ -625,6 +700,15 @@ mod task_view_desktop_tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn only_an_uncloaked_window_with_no_desktop_id_needs_a_recheck() {
+        assert_eq!(classify_desktop(true, false, None), Desktop::Current);
+        assert_eq!(classify_desktop(false, true, Some(false)), Desktop::Pending);
+        assert_eq!(classify_desktop(false, false, Some(false)), Desktop::Other);
+        assert_eq!(classify_desktop(false, true, Some(true)), Desktop::Other);
+        assert_eq!(classify_desktop(false, true, None), Desktop::Other);
     }
 
     /// #5711. No public API creates a Task View desktop, so make a second one

@@ -171,12 +171,8 @@ scripts/check-proto.sh                   # buf lint, format --diff, breaking
 scripts/check-proto.sh --fix             # apply buf format
 ```
 
-When you add a `.proto` file:
-
-1. List it in `PROTOS` in `build.rs`. A test compares that list with the
-   files on disk.
-2. If it adds a service, add the service to the lists in
-   `tests/descriptor.rs`.
+When you add a `.proto` file, list it in `PROTOS` in `build.rs`. A test
+compares that list with the files on disk.
 
 The `serde` feature adds canonical proto3-JSON impls through pbjson.
 Well-known types map to `pbjson_types`, which is wire-identical to

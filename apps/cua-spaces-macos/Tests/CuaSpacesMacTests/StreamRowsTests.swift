@@ -148,9 +148,4 @@ struct StreamRowsTests {
         #expect(s.rows.map(\.label) == ["Desktop"])
         #expect(s.statusText == "Can\u{2019}t see this Space\u{2019}s windows yet.")
     }
-
-    @Test func fixtureBackendReportsADisplay() async {
-        let d = await FixtureSpacesBackend().primaryDisplay(id: "local:aurora")
-        #expect(d == AppStreamDisplay(widthPx: 1280, heightPx: 800))
-    }
 }

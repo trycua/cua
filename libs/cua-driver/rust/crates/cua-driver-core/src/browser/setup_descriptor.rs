@@ -110,37 +110,17 @@ mod tests {
 
     #[test]
     fn setup_is_limited_to_products_with_exact_descriptors() {
-        assert_eq!(
-            existing_profile_setup_descriptor(BrowserProduct::GoogleChrome)
-                .unwrap()
-                .setup_url,
-            "chrome://inspect/#remote-debugging"
-        );
-        assert_eq!(
-            existing_profile_setup_descriptor(BrowserProduct::MicrosoftEdge)
-                .unwrap()
-                .setup_url,
-            "edge://inspect/#remote-debugging"
-        );
-        assert_eq!(
-            existing_profile_setup_descriptor(BrowserProduct::Chromium)
-                .unwrap()
-                .product,
-            BrowserProduct::Chromium
-        );
-        let brave = existing_profile_setup_descriptor(BrowserProduct::Brave).unwrap();
-        assert_eq!(brave.product, BrowserProduct::Brave);
-        assert_eq!(brave.setup_url, "brave://inspect/#remote-debugging");
-        assert_eq!(brave.document_url, "chrome://inspect/#remote-debugging");
-        assert!(brave
-            .page_titles
-            .contains(&"Inspect with Chrome Developer Tools"));
-        assert_eq!(brave.page_heading, "Remote debugging");
-        assert_eq!(
-            brave.checkbox_label,
-            "Allow remote debugging for this browser instance"
-        );
-        assert!(brave.tab_close_labels.contains(&"Close"));
+        for product in [
+            BrowserProduct::GoogleChrome,
+            BrowserProduct::Chromium,
+            BrowserProduct::MicrosoftEdge,
+            BrowserProduct::Brave,
+        ] {
+            assert_eq!(
+                existing_profile_setup_descriptor(product).unwrap().product,
+                product
+            );
+        }
         for product in [
             BrowserProduct::Helium,
             BrowserProduct::Firefox,

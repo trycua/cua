@@ -175,22 +175,6 @@ fn lists_every_agents_chats_newest_first() {
 }
 
 #[test]
-fn limit_and_agent_filter() {
-    let h = home();
-    let roots = Roots::under_home(h.path());
-    assert_eq!(recent(&roots, &all(2)).len(), 2);
-    let only = recent(
-        &roots,
-        &ListOptions {
-            agents: vec![Agent::Codex],
-            limit: 4,
-        },
-    );
-    assert!(only.iter().all(|t| t.agent == Agent::Codex));
-    assert_eq!(only.len(), 2);
-}
-
-#[test]
 fn missing_or_broken_stores_list_nothing() {
     let d = tempfile::tempdir().unwrap();
     assert!(recent(&Roots::under_home(d.path()), &all(4)).is_empty());

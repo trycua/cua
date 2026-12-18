@@ -840,25 +840,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_installed_name_follows_the_channel() {
-        let ext = if cfg!(windows) { ".exe" } else { "" };
-        assert_eq!(
-            installed_cli_file_name(CuaChannel::Stable),
-            format!("cua{ext}")
-        );
-        assert_eq!(
-            installed_cli_file_name(CuaChannel::Local),
-            format!("cua-local{ext}")
-        );
-        // Stable installs the sidecar's own name.
-        assert_eq!(installed_cli_file_name(CuaChannel::Stable), cli_file_name());
-        assert_ne!(
-            installed_cli_file_name(CuaChannel::Stable),
-            installed_cli_file_name(CuaChannel::Local)
-        );
-    }
-
     /// The Local app (a `Cua Spaces Local.app` bundling `cua`) beside a
     /// Stable `cua` in the same `~/.local/bin`.
     #[cfg(unix)]

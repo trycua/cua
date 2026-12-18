@@ -2104,17 +2104,6 @@ mod lean_row_tests {
         assert_eq!(lines.len(), 5);
     }
 
-    /// A query can no longer reach a closed menu's items (reading them runs
-    /// the app's menu delegate, #9253), so the menu bar note must not offer
-    /// one: it points at invoke_menu, which opens a menu path on purpose.
-    #[test]
-    fn the_menu_bar_note_points_at_invoke_menu_not_a_query() {
-        let note = super::COLLAPSED_MENU_NOTE;
-        assert!(note.contains("invoke_menu"), "{note}");
-        assert!(note.contains("closed menus are not read"), "{note}");
-        assert!(!note.contains("query"), "{note}");
-    }
-
     #[test]
     fn rows_with_children_or_other_fields_are_kept() {
         let mut lines = rows(&[

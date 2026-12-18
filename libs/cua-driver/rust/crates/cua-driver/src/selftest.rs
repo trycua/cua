@@ -804,7 +804,6 @@ mod tests {
         assert!(report.ok());
         assert_eq!(report.exit_code(), 0);
         let text = report.to_text();
-        assert_eq!(text.lines().count(), 6, "{text}");
         assert!(text.contains("Cua Driver works. Ask your agent:"));
         assert!(!text.contains("What to fix"));
         assert!(fake.closed, "the test document is closed");

@@ -115,21 +115,31 @@ impl RawDriver {
         })
     }
 
-    /// Spawn the platform-default direct MCP runtime without a service.
+    /// Spawn the platform-default direct MCP runtime without a service,
+    /// serving the legacy tool surface these contract tests pin.
     ///
     /// Standalone macOS intentionally retains the signed app/service topology,
     /// so this helper is available only where bare `mcp` owns its runtime.
     #[cfg(not(target_os = "macos"))]
     pub fn spawn_direct() -> Option<Self> {
-        Self::spawn_direct_with_args(&["mcp"])
+        Self::spawn_direct_with_args(&["mcp", "--legacy-mcp"])
     }
 
-    /// Spawn the explicitly selected direct MCP runtime without a service.
+    /// Spawn the explicitly selected direct MCP runtime without a service,
+    /// serving the legacy tool surface.
     ///
     /// Unlike [`Self::spawn_direct`], this is available on macOS because the
     /// caller has deliberately opted out of the signed app/service default.
     pub fn spawn_explicit_direct() -> Option<Self> {
-        Self::spawn_direct_with_args(&["mcp", "--direct"])
+        Self::spawn_direct_with_args(&["mcp", "--direct", "--legacy-mcp"])
+    }
+
+    /// Spawn `cua-driver mcp <args>` as an MCP host would, in an isolated
+    /// state root. A direct runtime serves the packed surface unless `args`
+    /// select `--legacy-mcp`, or the live `computer` tool alone with `--pid`.
+    pub fn spawn_mcp(args: &[&str]) -> Option<Self> {
+        let args: Vec<&str> = std::iter::once("mcp").chain(args.iter().copied()).collect();
+        Self::spawn_direct_with_args(&args)
     }
 
     fn spawn_direct_with_args(args: &[&str]) -> Option<Self> {

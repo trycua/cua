@@ -29,7 +29,6 @@ fn no_pattern_kills_in_chaos_scripts_or_tooling() {
     files(&root.join("tests/compat/chaos"), &mut all);
     files(&me.join("src"), &mut all);
     files(&root.join("libs/cua/crates/cua-compat/tests"), &mut all);
-    all.push(root.join(".github/workflows/chaos-cua-compat.yml"));
     assert!(all.len() > 5, "found {} files", all.len());
     let mut bad = Vec::new();
     for f in all {

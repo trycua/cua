@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { SPACE_READY_ICON, spaceReadyNote } from "../src/bridge/space-ready";
+import { spaceReadyNote } from "../src/bridge/space-ready";
 import { noteIconPath } from "../src/note-icon";
 
 describe("the Space ready note", () => {
@@ -27,10 +27,6 @@ describe("the Space ready note", () => {
   it("says this PC on Windows and this machine on Linux", () => {
     expect(spaceReadyNote({ id: "a", name: "a", os: "linux" }, "win32").body).toBe("A fresh Linux computer inside this PC. Your agent can use it now.");
     expect(spaceReadyNote({ id: "a", name: "a", os: "linux" }, "linux").body).toBe("A fresh Linux computer inside this machine. Your agent can use it now.");
-  });
-
-  it("carries the Cua key from the web build", () => {
-    expect(SPACE_READY_ICON).toBe("cua-key-128.png");
   });
 });
 

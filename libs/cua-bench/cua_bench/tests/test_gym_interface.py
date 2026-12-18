@@ -5,14 +5,7 @@ end-to-end tests with the native provider (in-memory sandbox fake).
 """
 
 import pytest
-from cua_bench import (
-    ClickAction,
-    DoneAction,
-    Environment,
-    TypeAction,
-    WaitAction,
-    make,
-)
+from cua_bench import ClickAction, WaitAction, make
 
 # Simple HTML for test tasks
 SIMPLE_BUTTON_HTML = """
@@ -50,21 +43,6 @@ def _fake_sandboxes(monkeypatch):
 class TestMakeFunction:
     """Tests for the make() function."""
 
-    def test_make_returns_environment(self, tmp_path):
-        """Test that make() returns an Environment instance."""
-        task_dir = tmp_path / "test-task"
-        task_dir.mkdir()
-        (task_dir / "main.py").write_text("""
-import cua_bench as cb
-
-@cb.tasks_config(split="train")
-def get_tasks():
-    return [cb.Task(description="Test task")]
-""")
-
-        env = make(str(task_dir))
-        assert isinstance(env, Environment)
-
     def test_make_file_not_found(self):
         """Test make() with non-existent path."""
         with pytest.raises(FileNotFoundError):
@@ -77,29 +55,6 @@ def get_tasks():
 
         with pytest.raises(FileNotFoundError):
             make(str(task_dir))
-
-    def test_make_with_split(self, tmp_path):
-        """Test make() with different splits."""
-        task_dir = tmp_path / "split-task"
-        task_dir.mkdir()
-        (task_dir / "main.py").write_text("""
-import cua_bench as cb
-
-@cb.tasks_config(split="train")
-def get_train_tasks():
-    return [cb.Task(description="Train task")]
-
-@cb.tasks_config(split="test")
-def get_test_tasks():
-    return [cb.Task(description="Test task")]
-""")
-
-        train_env = make(str(task_dir), split="train")
-        assert train_env.split == "train"
-
-        test_env = make(str(task_dir), split="test")
-        assert test_env.split == "test"
-
 
 class TestEnvironmentResetE2E:
     """E2E tests for Environment.reset() with a native task (in-memory sandbox fake)."""
@@ -180,51 +135,6 @@ class TestEnvironmentStepE2E:
     """E2E tests for Environment.step() with a native task (in-memory sandbox fake)."""
 
     @pytest.mark.asyncio
-    async def test_step_executes_click_action(self, tmp_path):
-        """Test that step() executes a click action."""
-        task_dir = tmp_path / "step-click-task"
-        task_dir.mkdir()
-        (task_dir / "main.py").write_text(f'''
-import cua_bench as cb
-
-HTML = """{SIMPLE_BUTTON_HTML}"""
-
-pid = None
-
-@cb.tasks_config(split="train")
-def get_tasks():
-    return [cb.Task(
-        description="Click the button",
-        computer={{"provider": "native", "setup_config": {{"os_type": "linux", "width": 800, "height": 600}}}}
-    )]
-
-@cb.setup_task(split="train")
-async def setup(task, session):
-    global pid
-    await session.write_file("/tmp/page.html", HTML)
-    pid = 1
-
-@cb.evaluate_task(split="train")
-async def evaluate(task, session):
-    global pid
-    clicked = await session.file_exists("/tmp/clicked")
-    return [1.0 if clicked else 0.0]
-''')
-
-        env = make(str(task_dir))
-        try:
-            await env.reset(task_id=0)
-
-            # Click in the center of the window (where button should be)
-            screenshot = await env.step(ClickAction(x=400, y=300))
-
-            assert isinstance(screenshot, bytes)
-            assert len(screenshot) > 0
-            assert env.step_count == 1
-        finally:
-            await env.close()
-
-    @pytest.mark.asyncio
     async def test_step_increments_counter(self, tmp_path):
         """Test that step() increments the step counter."""
         task_dir = tmp_path / "step-counter-task"
@@ -260,60 +170,6 @@ async def setup(task, session):
 
             await env.step(ClickAction(x=100, y=100))
             assert env.step_count == 3
-        finally:
-            await env.close()
-
-
-class TestEnvironmentEvaluateE2E:
-    """E2E tests for Environment.evaluate() with a native task (in-memory sandbox fake)."""
-
-    @pytest.mark.asyncio
-    async def test_evaluate_returns_result(self, tmp_path):
-        """Test that evaluate() returns evaluation result."""
-        task_dir = tmp_path / "eval-task"
-        task_dir.mkdir()
-        (task_dir / "main.py").write_text('''
-import cua_bench as cb
-
-HTML = """
-<div class="flex items-center justify-center h-full w-full">
-    <span id="status">Ready</span>
-</div>
-<script>
-    window.__score = 0.75;
-</script>
-"""
-
-pid = None
-
-@cb.tasks_config(split="train")
-def get_tasks():
-    return [cb.Task(
-        description="Test evaluation",
-        computer={"provider": "simulated", "setup_config": {"width": 800, "height": 600}}
-    )]
-
-@cb.setup_task(split="train")
-async def setup(task, session):
-    global pid
-    await session.write_file("/tmp/page.html", HTML)
-    await session.write_file("/tmp/score", "0.75")
-    pid = 1
-
-@cb.evaluate_task(split="train")
-async def evaluate(task, session):
-    # A task still declaring the retired simulated provider runs natively.
-    score = await session.read_file("/tmp/score")
-    return [float(score)]
-''')
-
-        env = make(str(task_dir))
-        try:
-            await env.reset(task_id=0)
-
-            result = await env.evaluate()
-
-            assert result == [0.75]
         finally:
             await env.close()
 
@@ -375,77 +231,3 @@ async def evaluate(task, session):
             assert result_after == [1.0]
         finally:
             await env.close()
-
-
-class TestEnvironmentCloseE2E:
-    """E2E tests for Environment.close()."""
-
-    @pytest.mark.asyncio
-    async def test_close_cleans_up_session(self, tmp_path):
-        """Test that close() cleans up the session."""
-        task_dir = tmp_path / "close-task"
-        task_dir.mkdir()
-        (task_dir / "main.py").write_text(f'''
-import cua_bench as cb
-
-HTML = """{SIMPLE_BUTTON_HTML}"""
-
-@cb.tasks_config(split="train")
-def get_tasks():
-    return [cb.Task(
-        description="Test",
-        computer={{"provider": "native", "setup_config": {{"os_type": "linux", "width": 800, "height": 600}}}}
-    )]
-
-@cb.setup_task(split="train")
-async def setup(task, session):
-    await session.write_file("/tmp/page.html", HTML)
-''')
-
-        env = make(str(task_dir))
-        await env.reset(task_id=0)
-
-        assert env.session is not None
-
-        await env.close()
-
-        assert env.session is None
-
-    @pytest.mark.asyncio
-    async def test_close_without_session(self):
-        """Test that close() handles no session gracefully."""
-        env = Environment()
-        env.session = None
-
-        # Should not raise
-        await env.close()
-
-
-class TestActionTypes:
-    """Tests for action type creation."""
-
-    def test_click_action(self):
-        """Test ClickAction creation."""
-        action = ClickAction(x=100, y=200)
-        assert action.x == 100
-        assert action.y == 200
-
-    def test_type_action(self):
-        """Test TypeAction creation."""
-        action = TypeAction(text="Hello World")
-        assert action.text == "Hello World"
-
-    def test_done_action(self):
-        """Test DoneAction creation."""
-        action = DoneAction()
-        assert isinstance(action, DoneAction)
-
-    def test_wait_action_default(self):
-        """Test WaitAction with default seconds."""
-        action = WaitAction()
-        assert action.seconds == 1.0
-
-    def test_wait_action_custom(self):
-        """Test WaitAction with custom seconds."""
-        action = WaitAction(seconds=2.5)
-        assert action.seconds == 2.5

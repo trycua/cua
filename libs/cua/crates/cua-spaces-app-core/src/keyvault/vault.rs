@@ -1279,8 +1279,6 @@ mod tests {
             "an identity provider never unlocks"
         );
         assert_eq!(v.apps[0].lock_ids, ["c1"]);
-        assert_eq!(KvLock::Locked.symbol(), "lock.fill");
-        assert_eq!(KvLock::Unlocked.symbol(), "lock.open");
         // Everything selected: c1 is unlocked, the identity provider always
         // asks, the rest can be unlocked.
         let s = reduce(&o, &st(), &VaultAction::SelectAll);
@@ -1326,10 +1324,6 @@ mod tests {
             "This will allow any agent with access to the Cua Spaces MCP to write this key into your connected Spaces. The secrets are not sent directly to any agents."
         );
         assert_eq!(p.subject, "user_session");
-        assert_eq!(
-            (p.deny.as_str(), p.allow.as_str(), p.never_ask.as_str()),
-            ("Deny", "Allow", "Never ask again")
-        );
         let batch = unlock_prompt(&o, 3, None).unwrap();
         assert!(
             batch

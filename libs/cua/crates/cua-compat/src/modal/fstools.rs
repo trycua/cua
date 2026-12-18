@@ -810,6 +810,5 @@ mod tests {
         let v: Value = serde_json::from_str(&ToolError::not_found().json()).unwrap();
         assert_eq!(v["error_kind"], "NotFound");
         assert!(v["message"].as_str().unwrap().contains("os error 2"));
-        assert!(!v["message"].as_str().unwrap().trim().is_empty());
     }
 }

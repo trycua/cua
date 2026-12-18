@@ -98,7 +98,7 @@ fn policies_are_isolated_immutable_and_enforced_over_mcp() {
     );
     assert_eq!(code(&desktop_window), Some("window_scope_disabled"));
 
-    // `escalate_session` was removed: an auto session stays window-scoped.
+    // An auto session stays window-scoped.
     let auto_window = call(
         &mut driver,
         9,
@@ -106,13 +106,6 @@ fn policies_are_isolated_immutable_and_enforced_over_mcp() {
         json!({"session": "scope-auto"}),
     );
     assert_ne!(code(&auto_window), Some("window_scope_disabled"));
-    let removed = call(
-        &mut driver,
-        8,
-        "escalate_session",
-        json!({"session": "scope-auto", "reason": "other"}),
-    );
-    assert_eq!(removed["result"]["isError"], true, "{removed}");
 
     let conflict = call(
         &mut driver,

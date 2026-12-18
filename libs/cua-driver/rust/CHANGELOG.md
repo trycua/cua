@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.77.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.8...cua-driver-rs-v0.77.0) (2026-12-18)
+
+
+### Features
+
+* **cua-driver:** pack desktop MCP with live window control across OSes ([#9647](https://github.com/trycua/cua/issues/9647)) ([c01fad7](https://github.com/trycua/cua/commit/c01fad777bb934856b3d6598b839a51da4395101))
+
+
+### Performance Improvements
+
+* **cua-driver:** make cursor motion non-blocking and adapt to interaction cadence ([#9746](https://github.com/trycua/cua/issues/9746)) ([099f41e](https://github.com/trycua/cua/commit/099f41ec251b9751ffad9eb1cc2ffab94501e5fb))
+
 ## [0.76.8](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.7...cua-driver-rs-v0.76.8) (2026-12-18)
 
 

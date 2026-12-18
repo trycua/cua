@@ -61,3 +61,18 @@ def test_cua_sdk_windows_rust_leg_keeps_its_compile():
     test = next(s for s in steps if s.get("name", "").startswith("Test (embedded"))
     job = yaml.safe_load((REPO_ROOT / ".github/workflows/ci-cua-sdk.yml").read_text())["jobs"]["rust"]
     assert test["timeout-minutes"] + 15 <= job["timeout-minutes"]
+
+
+def test_every_external_action_in_the_rust_cache_actions_is_pinned_to_a_commit_sha():
+    """A mutable tag such as @v4 can be moved to different code. Every external `uses:` in the two
+    composite cache actions must name a full 40-character commit SHA."""
+    import re
+
+    sha_ref = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+    for name in ("rust-cache", "rust-cache-save"):
+        path = REPO_ROOT / ".github/actions" / name / "action.yml"
+        for step in yaml.safe_load(path.read_text())["runs"]["steps"]:
+            uses = step.get("uses")
+            if uses is None or uses.startswith("./"):
+                continue
+            assert sha_ref.match(uses), f"{name}: {uses!r} is not pinned to a 40-char commit SHA"

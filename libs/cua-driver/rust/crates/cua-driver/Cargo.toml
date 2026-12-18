@@ -74,6 +74,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 platform-macos = { path = "../platform-macos" }
+core-foundation = "0.10"
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

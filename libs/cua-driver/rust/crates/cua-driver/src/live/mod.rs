@@ -1055,7 +1055,10 @@ pub(crate) fn main(grant: Grant) -> i32 {
     #[cfg(target_os = "macos")]
     {
         use crate::platform_main::PlatformMainHooks;
-        crate::Platform::run_long_lived(run, || dispatch2::dispatch_main())
+        crate::Platform::run_long_lived(run, || {
+            core_foundation::runloop::CFRunLoop::run_current();
+            dispatch2::dispatch_main()
+        })
     }
     #[cfg(not(target_os = "macos"))]
     run()

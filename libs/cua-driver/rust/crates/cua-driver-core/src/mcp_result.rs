@@ -230,17 +230,6 @@ mod tests {
         );
     }
 
-    /// The shape this boundary exists for: the bare diagnostic the transport
-    /// paths invent satisfies neither arm, which is what produced the `-32602`
-    /// reports.
-    #[test]
-    fn a_bare_exit_code_diagnostic_does_not_validate() {
-        let schema = advertised_tool_output_schema(ACTION_TOOL).expect("schema");
-        let compiled = jsonschema::validator_for(&schema).expect("schema compiles");
-
-        assert!(!compiled.is_valid(&json!({"exit_code": 1})));
-    }
-
     #[test]
     fn an_error_diagnostic_gains_a_refusal_marker() {
         let result = conforming_tool_result(

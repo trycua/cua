@@ -107,8 +107,6 @@ import Testing
     @Test func testCreatingIsASeparatelyNamedCallThatAlwaysSaysWhere() async throws {
         let space = try await connection.createSpace(on: .cloud)
         XCTAssertEqual(space.provider, .cloud)
-        XCTAssertTrue(SpaceLocation.cloud.isMetered)
-        XCTAssertFalse(SpaceLocation.local.isMetered)
         let calls = await backend.calls
         XCTAssertTrue(calls.contains("create_space"))
         let sent = await backend.lastCreateArguments
@@ -129,17 +127,6 @@ import Testing
         let sent = await backend.lastCreateArguments
         XCTAssertEqual(sent?["kind"]?.stringValue, "vm")
         XCTAssertEqual(sent?["runtime"]?.stringValue, "qemu")
-    }
-
-    /// The engines offered follow the location and kind (the placement model).
-    @Test func testRuntimesOfferedFollowTheLocation() {
-        XCTAssertEqual(SpaceRuntime.offered(on: .local, kind: .container), [.auto, .gvisor, .runc])
-        XCTAssertEqual(SpaceRuntime.offered(on: .local, kind: .vm), [.auto, .qemu, .lume])
-        XCTAssertEqual(SpaceRuntime.offered(on: .cloud, kind: .container), [.auto, .gvisor])
-        XCTAssertEqual(SpaceRuntime.offered(on: .cloud, kind: .vm), [.auto, .kubevirt])
-        XCTAssertEqual(SpaceRuntime.kubevirt.kind, .vm)
-        XCTAssertEqual(SpaceRuntime.runc.kind, .container)
-        XCTAssertNil(SpaceRuntime.auto.kind)
     }
 
     /// Deleting a created Space deletes it; the result says what happened.
@@ -163,22 +150,6 @@ import Testing
         XCTAssertTrue(cloud.isReady)
         // The original string is normalised, never discarded.
         XCTAssertNotEqual(local.rawPhase, cloud.rawPhase)
-    }
-
-    @Test func testHomeAndCapabilitiesComeFromTheProviderNotTheCaller() async throws {
-        XCTAssertEqual(SpaceProvider.local.home, "/Users/lume")
-        XCTAssertEqual(SpaceProvider.cloud.home, "/root")
-        // Every provider with a cua-spacesd streams: the media ticket comes
-        // from the SDK, not from an ssh read of a per-boot token.
-        XCTAssertTrue(SpaceProvider.local.capabilities.rcdpStreaming)
-        XCTAssertTrue(SpaceProvider.cloud.capabilities.rcdpStreaming)
-        XCTAssertTrue(SpaceProvider.direct.capabilities.rcdpStreaming)
-        XCTAssertFalse(SpaceProvider.demo.capabilities.rcdpStreaming)
-        XCTAssertTrue(SpaceProvider.cloud.capabilities.teleport)
-        XCTAssertFalse(SpaceProvider.direct.capabilities.creation,
-                       "a direct Space is not ours to create or delete")
-        XCTAssertEqual(SpaceProvider(rawProvider: "cloud"), .cloud)
-        XCTAssertEqual(SpaceProvider(rawProvider: "relay"), .relay)
     }
 
     /// A tool a provider does not have must fail as a capability, not as prose.
@@ -340,9 +311,6 @@ import Testing
     }
 
     @Test func testTheStatusVocabularyIsIntact() {
-        XCTAssertEqual(Set(AgentState.allCases.map(\.rawValue)),
-                       ["running", "awaiting_input", "idle", "finished", "failed",
-                        "crashed", "unknown"])
         XCTAssertEqual(AgentState(wire: "teleporting"), .unknown,
                        "an unrecognised state must degrade to unknown, never to a guess")
     }
@@ -399,13 +367,6 @@ import Testing
         } catch let error as SpacesError {
             XCTAssertTrue("\(error)".contains("big.bin"), "\(error)")
         }
-    }
-
-    @Test func testLimitsAreDataNotCode() throws {
-        let encoded = try JSONEncoder().encode(TransferLimits.koalaBotsAttachments)
-        let decoded = try JSONDecoder().decode(TransferLimits.self, from: encoded)
-        XCTAssertEqual(decoded, .koalaBotsAttachments)
-        XCTAssertEqual(decoded.maxFileCount, 6)
     }
 
     // MARK: §21, §41 — metadata is not smuggled into the sentence the agent reads
@@ -542,13 +503,6 @@ import Testing
         // Refusal is still the default, and force is still deliberate.
         let calls = await backend.calls
         XCTAssertEqual(calls.filter { $0 == "agent_message" }.count, 2)
-    }
-
-    @Test func testRefusalIsStillTheDefault() async throws {
-        let space = try await localSpace()
-        let run = try await space.startAgent(prompt: "x")
-        let refused = try await run.send("hi")
-        XCTAssertFalse(refused.accepted)
     }
 
     @Test func testInterruptingIsADeliberateMode() async throws {

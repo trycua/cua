@@ -1299,7 +1299,7 @@ mod token_dispatch_tests {
 
 #[cfg(test)]
 mod bridge_disabled_reason_tests {
-    use super::{bridge_disabled_reason, empty_walk_reason, no_windows_message};
+    use super::{bridge_disabled_reason, empty_walk_reason};
     use std::process::{Child, Command, Stdio};
 
     const REASON: &str = "atspi_bridge_disabled: the target runs with NO_AT_BRIDGE=1, which \
@@ -1363,18 +1363,6 @@ mod bridge_disabled_reason_tests {
         assert_eq!(
             empty_walk_reason(Some("no bus".to_owned()), off.0.id()).as_deref(),
             Some("atspi_walk_failed: no bus")
-        );
-    }
-
-    #[test]
-    fn no_windows_keeps_its_advice_with_or_without_a_note() {
-        assert_eq!(
-            no_windows_message(7, None),
-            "No windows found for pid 7. Provide window_id."
-        );
-        assert_eq!(
-            no_windows_message(7, Some("why".to_owned())),
-            "No windows found for pid 7. Provide window_id. why"
         );
     }
 

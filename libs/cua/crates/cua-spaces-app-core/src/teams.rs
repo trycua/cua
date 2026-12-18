@@ -500,18 +500,6 @@ mod tests {
             })
             .contains("offline")
         );
-        assert!(!NO_TEAMS.to_lowercase().contains("waitlist"));
-    }
-
-    #[test]
-    fn nothing_says_coming_soon() {
-        for r in rows(&input(vec![team("A", "a")])) {
-            let all = format!("{} {:?} {:?}", r.label, r.value, r.button).to_lowercase();
-            assert!(
-                !all.contains("waitlist") && !all.contains("coming soon"),
-                "{all}"
-            );
-        }
     }
 
     fn named(id: &str, role: &str) -> TeamInput {

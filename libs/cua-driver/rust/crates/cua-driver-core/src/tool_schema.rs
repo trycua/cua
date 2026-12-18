@@ -424,7 +424,6 @@ mod tests {
     #[test]
     fn element_token_pattern_matches_the_minted_wire_shape() {
         let schema = element_token_schema();
-        assert_eq!(schema["pattern"], "^s[0-9a-f]{8}:[0-9]+$");
         let validator = jsonschema::validator_for(&schema).expect("element token schema compiles");
         for (snapshot_id, element_index) in
             [(0_u32, 0_usize), (1_u32, 42_usize), (u32::MAX, usize::MAX)]

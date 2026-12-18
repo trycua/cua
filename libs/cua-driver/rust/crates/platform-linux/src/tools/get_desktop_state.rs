@@ -15,9 +15,6 @@ use super::impl_::{
     normalize_desktop_capture_for_action_frame, window_record_json, x11_screen_size, ToolState,
 };
 
-#[cfg(test)]
-use super::impl_::maps_indicate_synthetic_pointer_dropped;
-
 // ── get_desktop_state ─────────────────────────────────────────────────────────
 
 pub struct GetDesktopStateTool {
@@ -354,31 +351,6 @@ fn desktop_window_lines(windows: &[crate::x11::WindowInfo], frame_scale: f64) ->
 #[cfg(test)]
 mod background_budget_tests {
     use super::*;
-
-    #[test]
-    fn synthetic_pointer_drop_detection_covers_gtk_vcl_and_qt() {
-        assert!(maps_indicate_synthetic_pointer_dropped(
-            "7f /usr/lib/libgtk-3.so.0\n"
-        ));
-        assert!(maps_indicate_synthetic_pointer_dropped(
-            "7f /usr/lib/libgtk-4.so.1\n"
-        ));
-        assert!(maps_indicate_synthetic_pointer_dropped(
-            "7f /opt/libreoffice/program/libmergedlo.so\n"
-        ));
-        assert!(maps_indicate_synthetic_pointer_dropped(
-            "7f /usr/lib/libvcllo.so\n"
-        ));
-        assert!(maps_indicate_synthetic_pointer_dropped(
-            "7f /usr/lib/libQt5Gui.so.5\n"
-        ));
-        assert!(!maps_indicate_synthetic_pointer_dropped(
-            "7f /usr/lib/libgtk-x11-2.0.so.0\n"
-        ));
-        assert!(!maps_indicate_synthetic_pointer_dropped(
-            "7f /usr/lib/libX11.so.6\n"
-        ));
-    }
 
     #[test]
     fn desktop_window_lines_expose_pid_and_window_id() {

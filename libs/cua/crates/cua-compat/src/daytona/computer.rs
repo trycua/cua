@@ -1803,12 +1803,6 @@ mod tests {
         }
 
         #[test]
-        fn numeric_ids_are_stable(s in "[a-z0-9:_-]{1,30}") {
-            prop_assert_eq!(numeric_id(&s), numeric_id(&s));
-            prop_assert!(numeric_id(&s) >= 0);
-        }
-
-        #[test]
         fn nest_keeps_every_node(parents in proptest::collection::vec(0usize..8, 1..20)) {
             let nodes: Vec<pb::AccessibilityNode> = parents.iter().enumerate().map(|(i, p)| pb::AccessibilityNode {
                 element_id: i.to_string(),

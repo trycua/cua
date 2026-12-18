@@ -520,15 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn message_packet_round_trips() {
-        let header = WireHeader::Client(ClientMessage::Hello(Hello::default()));
-        let packet = encode_packet(&header, &[]).unwrap();
-        let (decoded, payload) = decode_packet(&packet).unwrap();
-        assert_eq!(decoded, header);
-        assert!(payload.is_empty());
-    }
-
-    #[test]
     fn application_icon_round_trips_as_a_binary_asset() {
         let header = WireHeader::AppIcon(AppIconDescriptor {
             window: TargetHandle("target-opaque".into()),

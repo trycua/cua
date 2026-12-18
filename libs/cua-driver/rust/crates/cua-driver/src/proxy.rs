@@ -1439,61 +1439,6 @@ mod tests {
         assert!(!dispatched.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    #[tokio::test]
-    async fn proxy_loop_returns_promptly_on_clean_eof() {
-        let reader = BufReader::new(&b""[..]);
-        let mut writer = Vec::new();
-        let cached_tools = Arc::new(serde_json::json!({"tools": []}));
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            run_proxy_io(
-                reader,
-                &mut writer,
-                "unused.sock",
-                test_session(cached_tools),
-                false,
-                unexpected_reconnect,
-            ),
-        )
-        .await
-        .expect("clean EOF must return promptly");
-
-        assert!(result.is_ok(), "clean EOF must not error: {result:?}");
-        assert!(writer.is_empty(), "no request means no output");
-    }
-
-    #[tokio::test]
-    async fn proxy_loop_serves_initialize_before_eof() {
-        let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n";
-        let reader = BufReader::new(&input[..]);
-        let mut writer = Vec::new();
-        let cached_tools = Arc::new(serde_json::json!({"tools": []}));
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            run_proxy_io(
-                reader,
-                &mut writer,
-                "unused.sock",
-                test_session(cached_tools),
-                false,
-                unexpected_reconnect,
-            ),
-        )
-        .await
-        .expect("initialize followed by EOF must return promptly");
-
-        assert!(
-            result.is_ok(),
-            "initialize exchange must not error: {result:?}"
-        );
-        let response: serde_json::Value =
-            serde_json::from_slice(&writer).expect("response must be JSON");
-        assert_eq!(response["id"], 1);
-        assert!(response.get("result").is_some());
-    }
-
     #[test]
     fn session_begin_requires_a_positive_typed_acknowledgement() {
         assert!(

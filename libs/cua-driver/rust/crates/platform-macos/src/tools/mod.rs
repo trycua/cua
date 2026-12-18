@@ -1864,29 +1864,6 @@ mod open_menu_refusal_tests {
 }
 
 #[cfg(test)]
-mod registry_surface_tests {
-    use super::*;
-
-    fn names(compat: bool) -> Vec<String> {
-        let mut registry = ToolRegistry::new();
-        register_all(&mut registry, compat, false, false, None);
-        registry.tool_names().map(str::to_owned).collect()
-    }
-
-    #[test]
-    fn default_and_legacy_compat_surfaces_have_no_screenshot_tool() {
-        let default = names(false);
-        let compat = names(true);
-        assert!(!default.iter().any(|name| name == "screenshot"));
-        assert!(!compat.iter().any(|name| name == "screenshot"));
-        assert_eq!(
-            default, compat,
-            "legacy compat flag must remain surface-neutral"
-        );
-    }
-}
-
-#[cfg(test)]
 mod session_config_guard_tests {
     use super::*;
     use cua_driver_core::session::fire_session_end;

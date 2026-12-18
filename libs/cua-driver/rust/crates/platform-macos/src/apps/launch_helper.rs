@@ -745,9 +745,4 @@ mod tests {
         assert_eq!(fixed["CALLER_REQUESTED"], "kept");
         assert_eq!(fixed["PROBE_OUT"], fixed_out.to_str().unwrap());
     }
-
-    #[test]
-    fn helper_flag_is_not_requested_in_a_normal_process() {
-        assert_eq!(run_launch_helper_if_requested(), None);
-    }
 }

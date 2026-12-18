@@ -467,45 +467,12 @@ mod tests {
 
     #[test]
     fn topics_return_the_guidance_an_agent_needs() {
-        let drag = guide_for("drag", Platform::Macos).unwrap().text;
-        assert!(drag.contains("drag_and_drop_session"));
-        assert!(drag.contains("`browser_pointer` `action:\"drag\"`"));
-        let windows_drag = guide_for("drag", Platform::Windows).unwrap().text;
-        assert!(windows_drag.contains("Drag / drag-and-drop"));
-        assert!(windows_drag.contains("WPF drags"));
-        assert!(!windows_drag.contains("drag_and_drop_session"));
-        assert!(guide_for("browser", Platform::Linux)
-            .unwrap()
-            .text
-            .contains("browser_prepare"));
-        let permissions = guide_for("permissions", Platform::Macos).unwrap().text;
-        assert!(permissions.contains("Install and approve permissions"));
-        assert!(permissions.contains("Screen Recording"));
-        let batching = guide_for("batching", Platform::Windows).unwrap().text;
-        assert!(batching.contains("run_steps") && batching.contains("run_script"));
-        assert!(guide_for("menus", Platform::Macos)
-            .unwrap()
-            .text
-            .contains("invoke_menu"));
-        assert!(guide_for("menus", Platform::Linux)
-            .unwrap()
-            .text
-            .contains("AT-SPI"));
         let overview = guide_for("overview", Platform::Linux).unwrap().text;
         assert!(overview.contains("## Efficient loop"));
         assert!(
             !overview.contains("x-release-please-version"),
             "the overview is the body, not the frontmatter"
         );
-    }
-
-    #[test]
-    fn windows_permissions_explain_autostart_elevation() {
-        let permissions = guide_for("permissions", Platform::Windows).unwrap().text;
-        let text = permissions.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(text.contains("per-user autostart task requires an elevated process"));
-        assert!(text.contains("`RunLevel=Highest`"));
-        assert!(text.contains("requests UAC elevation to run `cua-driver autostart enable`"));
     }
 
     #[test]

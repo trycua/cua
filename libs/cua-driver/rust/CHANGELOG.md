@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.76.7](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.6...cua-driver-rs-v0.76.7) (2026-12-17)
+
+
+### Bug Fixes
+
+* **cua-driver:** apply batch pacing and a ceiling to the Windows cursor glide wait ([#9699](https://github.com/trycua/cua/issues/9699)) ([6ea2567](https://github.com/trycua/cua/commit/6ea2567dd346cce16d780e16a356cfdd543bf511))
+* **cua-driver:** wake the Linux launch_app window wait on a client-list change ([#9692](https://github.com/trycua/cua/issues/9692)) ([ee2f897](https://github.com/trycua/cua/commit/ee2f897c5e1327d85219334321e18bff088e8fdc))
+
+## [0.76.6](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.5...cua-driver-rs-v0.76.6) (2026-12-16)
+
+
+### Performance Improvements
+
+* **cua-driver:** remember each process's list_apps identity for manifest checks ([#9689](https://github.com/trycua/cua/issues/9689)) ([eb26c5c](https://github.com/trycua/cua/commit/eb26c5c8cb7ccb180d0fca2753669b62c95777a0))
+
+## [0.76.5](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.4...cua-driver-rs-v0.76.5) (2026-12-16)
+
+
+### Bug Fixes
+
+* **cua-driver:** name both modes in get_browser_state argument errors ([#9652](https://github.com/trycua/cua/issues/9652)) ([02b37e9](https://github.com/trycua/cua/commit/02b37e98e2b91f7bcfc10554887e27cc96c6095f))
+* **cua-driver:** retry the Computer History writer lease briefly while a spawned child holds the lock ([#9674](https://github.com/trycua/cua/issues/9674)) ([b821a2e](https://github.com/trycua/cua/commit/b821a2e0b55fb5a5861f2363bf44610711c06294))
+* **cua-driver:** say when an update leaves the running copy unchanged ([#9679](https://github.com/trycua/cua/issues/9679)) ([0f5d71e](https://github.com/trycua/cua/commit/0f5d71e6e478c075e0bd948e935d28091fba168e))
+
+## [0.76.4](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.3...cua-driver-rs-v0.76.4) (2026-12-15)
+
+
+### Bug Fixes
+
+* **cua-driver:** retry a missed lookup sooner before the fixed poll cadence ([#9649](https://github.com/trycua/cua/issues/9649)) ([f13e2ce](https://github.com/trycua/cua/commit/f13e2ceb93fee7db7e36971f7eaac1137d8e29bb)), closes [#9646](https://github.com/trycua/cua/issues/9646)
+
 ## [0.76.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.2...cua-driver-rs-v0.76.3) (2026-12-15)
 
 

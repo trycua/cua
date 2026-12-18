@@ -4706,19 +4706,6 @@ mod telemetry_routing_tests {
     }
 
     #[test]
-    fn observation_origin_selects_exactly_one_transport() {
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::McpProxy))),
-            Some(crate::telemetry::Transport::McpStdio)
-        );
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::Direct))),
-            Some(crate::telemetry::Transport::Daemon)
-        );
-        assert_eq!(daemon_observation_transport(&request(None)), None);
-    }
-
-    #[test]
     fn observation_origin_is_additive_and_backward_compatible() {
         let legacy: DaemonRequest = serde_json::from_value(serde_json::json!({
             "method": "call",

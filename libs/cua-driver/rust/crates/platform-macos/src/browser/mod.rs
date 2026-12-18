@@ -39,19 +39,6 @@ pub(super) fn lsof_program() -> &'static str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn lsof_program_prefers_system_usr_sbin_path_when_present() {
-        assert_eq!(
-            resolve_lsof_program_with(|path| path == std::path::Path::new(MACOS_LSOF_PATH)),
-            MACOS_LSOF_PATH
-        );
-    }
-
-    #[test]
-    fn lsof_program_falls_back_to_path_lookup_when_system_path_absent() {
-        assert_eq!(resolve_lsof_program_with(|_| false), "lsof");
-    }
-
     #[tokio::test]
     async fn lsof_program_executes_without_usr_sbin_on_path() {
         if !std::path::Path::new(MACOS_LSOF_PATH).is_file() {

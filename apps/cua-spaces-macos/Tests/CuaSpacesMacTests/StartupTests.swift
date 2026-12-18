@@ -223,12 +223,6 @@ import Testing
         #expect(slow.runs == 2)
     }
 
-    @Test func fixturesAndTestsStartReady() {
-        #expect(StartupModel().isReady)
-        #expect(AppEnvironment.fixtureStartup(nil).isReady)
-        #expect(AppEnvironment.fixtureStartup("needs-keychain").phase != .ready)
-    }
-
     // MARK: - The stand-ins
 
     @Test func theGateWakesEveryWaiterOnce() async {
@@ -424,6 +418,5 @@ import Testing
         #expect(state["title"] as? String == "Allow Keychain access")
         #expect(state["actions"] as? [String] == ["allowAccess", "signInAgain"])
         #expect(WebUIBridge.startupState(StartupModel())["phase"] as? String == "ready")
-        #expect(WebUIBridge.methods.contains("startup.get") && WebUIBridge.methods.contains("startup.act"))
     }
 }

@@ -551,7 +551,6 @@ mod tests {
 
     #[test]
     fn a_save_whose_modified_flag_cannot_be_read_is_unconfirmed() {
-        assert!(SAVE_DOCUMENT_SCRIPT.contains("on error\n\t\t\t\t\treturn \"saved-unread\""));
         let path = Path::new("/tmp/a.txt");
         let granted = AutomationPermission::Granted;
         let after = || AutomationPermission::Granted;

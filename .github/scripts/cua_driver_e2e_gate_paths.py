@@ -9,9 +9,10 @@ input, browser routing). It missed `platform-macos/src/tools/type_text.rs` and
 `platform-macos/src/apps/` (#8089, #8220), so two regressions shipped in 0.55.1
 through 0.56.x without a single lane running on their PRs. A path allowlist by
 behavior name always lags the next break; gating the whole tree does not.
-Documentation and changelogs stay out.
+Only Markdown and extensionless CHANGELOG files stay out within these trees.
 """
 
+import os
 import re
 import sys
 
@@ -27,20 +28,27 @@ GATED_PATTERNS = (
     r"\.github/scripts/cua_driver_e2e_gate_paths\.py$",
     r"\.github/workflows/(e2e-rust-(linux|windows|macos|standalone-browsers)|e2e-cua-driver-release-gate)\.yml$",
 )
-# Prose never changes behavior: markdown and docs stay out even under a gated tree.
-EXCLUDED = re.compile(r"(\.(md|mdx|txt)$|/docs/|/CHANGELOG)")
 _COMPILED = [re.compile(p) for p in GATED_PATTERNS]
 
 
 def gated(path: str) -> bool:
-    return not EXCLUDED.search(path) and any(rx.match(path) for rx in _COMPILED)
+    if path.endswith((".md", ".mdx", "/CHANGELOG")):
+        return False
+    return any(rx.match(path) for rx in _COMPILED)
 
 
 def main() -> None:
     for line in sys.stdin:
         path = line.strip()
         if path and gated(path):
-            print(path)
+            try:
+                print(path, flush=True)
+            except BrokenPipeError:
+                # The workflow samples five matches with head under pipefail.
+                # Avoid retrying the failed write during interpreter shutdown.
+                with open(os.devnull, "w") as sink:
+                    os.dup2(sink.fileno(), sys.stdout.fileno())
+                return
 
 
 if __name__ == "__main__":

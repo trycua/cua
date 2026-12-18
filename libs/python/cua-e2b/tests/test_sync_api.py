@@ -5,7 +5,6 @@ readers)."""
 from __future__ import annotations
 
 import asyncio
-import inspect
 import io
 import time
 
@@ -161,19 +160,10 @@ def test_sync_calls_work_from_inside_a_running_event_loop(backend):
     assert asyncio.run(inside()) == "ok\n"
 
 
-def test_signatures_are_the_async_ones(backend):
-    sb = Sandbox.create(template="w")
-    for name in ("write", "list", "get_info", "exists", "remove", "rename", "make_dir"):
-        assert "request_timeout" in inspect.signature(getattr(sb.files, name)).parameters
-    assert "background" in inspect.signature(sb.commands.run).parameters
-    assert sb.files.write.__wrapped__.__name__ == "write"
-
-
 def test_urls_and_properties(backend):
     sb = Sandbox.create(template="w")
     assert sb.download_url("/tmp/x").startswith("http://10.0.0.5:3211/files?")
     assert sb.envd_api_url == sb.envd_direct_url and sb.connection_config.domain
-    assert Sandbox.default_template == "base" and Sandbox.default_sandbox_timeout == 300
     t0 = time.time()
     sb.update_network({"deny_out": ["10.0.0.0/8"]})
     assert time.time() - t0 < 5

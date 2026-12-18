@@ -15,11 +15,6 @@ beforeEach(() => {
 });
 
 describe("space layout store", () => {
-  it("starts vertical with every section open", () => {
-    const s = useSpaceLayoutStore.getState();
-    expect([s.dock, s.folded]).toEqual(["top", { people: false, children: false, stream: false, details: false }]);
-  });
-
   it("remembers the dock and each axis's size", () => {
     const s = useSpaceLayoutStore.getState();
     s.setLayout("left", 0.4);

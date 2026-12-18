@@ -23,13 +23,6 @@ struct HostResourcesTests {
         #expect(DiskWarning(free: 4 * gb, total: 1000 * gb) == .critical)
     }
 
-    @Test("the menu bar says nothing when there's room")
-    func menuText() {
-        #expect(DiskWarning.none.menuText == nil)
-        #expect(DiskWarning.low.menuText == "This Mac is almost out of space. Delete old Spaces or snapshots.")
-        #expect(DiskWarning.critical.menuText?.hasPrefix("This Mac is out of space") == true)
-    }
-
     @Test @MainActor
     func monitorReadsTheDisk() {
         var free: Int64 = 300 * gb

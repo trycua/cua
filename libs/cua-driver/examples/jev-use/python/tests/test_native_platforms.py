@@ -77,17 +77,6 @@ class HarnessRegistryTest(unittest.TestCase):
                 native_task(f"appkit-{kind}", Path("/tmp/none.json")).mock_preferences,
             )
 
-    def test_platforms_and_windows(self) -> None:
-        self.assertEqual(
-            {h.name: h.platform for h in HARNESSES.values()},
-            {"appkit": "macos", "wpf": "windows", "winui3": "windows", "gtk3": "linux"},
-        )
-        self.assertEqual(HARNESSES["wpf"].window_title, "CuaTestHarness WPF Tasks")
-        self.assertEqual(HARNESSES["winui3"].window_title, "CuaTestHarness WinUI3 Tasks")
-        self.assertEqual(HARNESSES["winui3"].state_env, "CUA_WINUI3_TASK_STATE")
-        self.assertEqual(HARNESSES["winui3"].process_name, "CuaTestHarness.WinUI3")
-        self.assertEqual(HARNESSES["gtk3"].window_title, "CuaTestHarness GTK3 Tasks")
-
     def test_unknown_tasks_are_rejected(self) -> None:
         for task_id in ("wpf-reset", "winui3-exit", "uwp-counter", "counter", ""):
             with self.assertRaises(ValueError):

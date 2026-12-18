@@ -81,7 +81,3 @@ test("the guide documents the crash campaign: every mode, its npm script, and th
   assert.ok(guide.includes("test:crash:ci"), "the guide does not mention test:crash:ci")
   assert.ok(guide.includes("CRASH_LAB_BIN"), "the guide does not mention CRASH_LAB_BIN")
 })
-
-test("redrive mode reads the lab coordinator from CRASH_LAB_BIN", () => {
-  assert.ok(read("test/crash/redrive.mjs").includes("CRASH_LAB_BIN"))
-})

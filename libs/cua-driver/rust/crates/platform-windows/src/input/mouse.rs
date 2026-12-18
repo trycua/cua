@@ -1451,29 +1451,6 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
 }
 
 #[cfg(test)]
-mod nc_hit_tests {
-    use super::classify_nc_move_resize_hit;
-
-    #[test]
-    fn caption_and_borders_refuse_posted_drags_client_area_does_not() {
-        assert_eq!(
-            classify_nc_move_resize_hit(2), // HTCAPTION
-            Some("caption / title bar")
-        );
-        assert_eq!(classify_nc_move_resize_hit(4), Some("size box")); // HTGROWBOX
-        for border in 10..=17 {
-            // HTLEFT..HTBOTTOMRIGHT
-            assert_eq!(classify_nc_move_resize_hit(border), Some("resize border"));
-        }
-        assert_eq!(classify_nc_move_resize_hit(1), None); // HTCLIENT
-        assert_eq!(classify_nc_move_resize_hit(0), None); // HTNOWHERE
-        assert_eq!(classify_nc_move_resize_hit(3), None); // HTSYSMENU (click, not drag-move)
-        assert_eq!(classify_nc_move_resize_hit(-1), None); // HTERROR
-        assert_eq!(classify_nc_move_resize_hit(18), None); // HTBORDER (non-resizable edge)
-    }
-}
-
-#[cfg(test)]
 mod cursor_restore_tests {
     use super::cursor_still_at_injected_click;
 

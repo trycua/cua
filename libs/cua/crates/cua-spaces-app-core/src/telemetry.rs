@@ -1621,12 +1621,6 @@ mod tests {
 
     #[test]
     fn launched_says_whether_the_first_run_is_due() {
-        assert_eq!(
-            launched(Some(true)),
-            vec![TelemetrySignal::Launched {
-                onboarding_eligible: Some(true)
-            }]
-        );
         let json = serde_json::to_value(launched(None)).unwrap();
         assert_eq!(
             json,

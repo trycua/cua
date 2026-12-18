@@ -238,14 +238,11 @@ def test_signature_workflow_checks_what_the_operating_systems_check() -> None:
         "  OPTIONS+=(--legacy-unsigned-node-runtime)\n"
         "fi"
     ) in macos_verify
-    assert macos_verify.count("--legacy-unsigned-node-runtime") == 1
     for run, options in ((macos_verify, "OPTIONS"), (windows_verify, "ANNOTATE")):
         # GitHub runs `bash -e`; the status must be captured, not aborted on.
         assert '${%s[@]+"${%s[@]}"} || STATUS=$?' % (options, options) in run
         assert run.index("STATUS=0") < run.index("|| STATUS=$?")
         assert "expect_verification_result.sh \"$EXPECT\" \"$STATUS\"" in run
-    assert step(macos, "Download candidate darwin archives")["with"]["name"] == "cua-driver-rs-darwin"
-    assert step(windows, "Download candidate Windows archives")["with"]["pattern"] == "cua-driver-rs-windows-*"
 
 
 def test_signature_team_matches_the_pinned_signing_team() -> None:

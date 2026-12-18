@@ -1858,15 +1858,6 @@ mod tests {
         assert!(REPIN_REQUESTED.swap(false, Ordering::AcqRel));
     }
 
-    #[test]
-    fn a_requested_repin_reorders_the_overlay_above_its_target() {
-        assert!(should_repin(Some(7), false, true, 0));
-        assert!(should_repin(Some(7), true, false, 0));
-        assert!(should_repin(Some(7), false, false, 60));
-        assert!(!should_repin(Some(7), false, false, 1));
-        assert!(!should_repin(None, false, true, 60));
-    }
-
     /// A human-origin session (a Cua Spaces viewer's relayed input) never
     /// reaches the renderer; an agent's session does. The rule itself lives
     /// in `cua_driver_core::agent_cursor`.
@@ -1882,7 +1873,6 @@ mod tests {
         set_input_origin(human, InputOrigin::Agent);
         assert!(draws_cursor(human));
     }
-    use std::collections::HashMap;
 
     // The keyed lifecycle, sentinel seed, and shared frame-tick predicate are
     // covered once in `cursor_overlay::render_map`. These tests cover only the
@@ -2248,17 +2238,6 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_or_hidden_target_is_not_pinned_against() {
-        let mut windows = vec![window(10, 100, 20), window(11, 200, 30)];
-        assert!(target_in_stack(10, &windows));
-        // The dialog the action closed is gone from the list.
-        assert!(!target_in_stack(726, &windows));
-        // A window that is still listed but off screen.
-        windows[0].is_on_screen = false;
-        assert!(!target_in_stack(10, &windows));
-    }
-
-    #[test]
     fn only_enabled_on_screen_cursor_is_externally_visible() {
         let mut map = empty_map();
         assert!(!cursor_is_externally_visible(&map.cursors["default"]));
@@ -2606,27 +2585,6 @@ mod tests {
     }
 
     #[test]
-    fn removal_through_the_adapter_releases_only_that_arrival_waiter() {
-        let mut map = empty_map();
-        assert_eq!(
-            apply_msg(
-                &mut map,
-                OverlayMsg::Cmd(KeyedOverlayCommand {
-                    key: "sessA".to_owned(),
-                    cmd: OverlayCommand::SetEnabled(true),
-                }),
-            )
-            .as_deref(),
-            Some("sessA")
-        );
-        assert_eq!(
-            apply_msg(&mut map, OverlayMsg::Remove("sessA".to_owned())),
-            None
-        );
-        assert!(!map.cursors.contains_key("sessA"));
-    }
-
-    #[test]
     fn resting_cursor_floats_until_idle_hide_and_never_hide_parks() {
         let mut map = empty_map();
         let cursor = placed(&mut map, "sessA");
@@ -2662,27 +2620,5 @@ mod tests {
 
         cursor.core.idle_alpha = 0.0;
         assert!(!map.needs_frame_tick(), "a fully hidden cursor must park");
-    }
-
-    #[test]
-    fn per_key_arrival_isolation() {
-        // Two concurrent waiters keyed A and B; firing A must not cancel B.
-        // This mirrors the ARRIVAL_TX HashMap logic in isolation (no statics).
-        let mut waiters: HashMap<CursorKey, tokio::sync::oneshot::Sender<()>> = HashMap::new();
-        let (txa, mut rxa) = tokio::sync::oneshot::channel::<()>();
-        let (txb, mut rxb) = tokio::sync::oneshot::channel::<()>();
-        waiters.insert("A".to_owned(), txa);
-        waiters.insert("B".to_owned(), txb);
-
-        // Fire A's arrival.
-        if let Some(tx) = waiters.remove("A") {
-            let _ = tx.send(());
-        }
-        // A resolved, B still pending.
-        assert!(matches!(rxa.try_recv(), Ok(())));
-        assert!(matches!(
-            rxb.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
     }
 }

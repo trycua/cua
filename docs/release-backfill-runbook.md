@@ -172,4 +172,3 @@ Preserve the journal and inspect the new body. Do not overwrite the newer edit.
 ## Related reference
 
 - [Historical release backfill reference](../.github/release-backfill/README.md)
-- [Release attribution and announcements plan](release-attribution-and-announcements-plan.md)

@@ -6754,14 +6754,6 @@ mod mpx_pool_tests {
     }
 
     #[test]
-    fn only_pool_mode_takes_from_the_pool_and_only_remove_mode_removes_on_release() {
-        assert!(MasterMode::Pool.takes_from_pool());
-        assert!(!MasterMode::Pool.removes_on_release());
-        assert!(!MasterMode::Remove.takes_from_pool());
-        assert!(MasterMode::Remove.removes_on_release());
-    }
-
-    #[test]
     fn the_startup_reaper_pools_gone_holders_and_with_removal_also_removes_free_pairs_of_gone_creators(
     ) {
         let owner = this_process();

@@ -2128,7 +2128,9 @@ mod tests {
                 }
             })
             .await;
-            write_turn(pending, "clicked", None, false).unwrap();
+            // This test only checks click evidence. Another test may already have set
+            // the process-wide capture hooks, so pass an empty after capture.
+            write_turn_with_after(pending, TurnCapture::default(), "clicked", None, false).unwrap();
             let read = |file: &str| -> Value {
                 serde_json::from_slice(&std::fs::read(root.path().join(file)).unwrap()).unwrap()
             };

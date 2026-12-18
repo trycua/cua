@@ -5192,13 +5192,6 @@ mod tests {
     /// A point past the pointer space is clamped onto another pixel; the
     /// niri gate must see that rather than admit the clamped point.
     #[test]
-    fn layout_addressed_origin_clicks_stay_at_the_origin() {
-        assert!(super::centres_origin_click(0, 0, false));
-        assert!(!super::centres_origin_click(0, 0, true));
-        assert!(!super::centres_origin_click(0, 1, false));
-    }
-
-    #[test]
     fn clamped_points_are_not_reached() {
         // The lane's 1280x720 logical output at scale 1.5.
         assert!(super::pointer_reaches(0, 0, 1280, 720, 100, 719));

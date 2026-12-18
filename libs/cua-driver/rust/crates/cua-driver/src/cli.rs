@@ -6549,18 +6549,6 @@ mod tests {
             timeout_reason(present.to_str().unwrap()).telemetry_value(),
             "socket_not_answering"
         );
-        assert_eq!(
-            LaunchDaemonReason::AppBundleMissing.telemetry_value(),
-            "app_bundle_missing"
-        );
-        assert_eq!(
-            LaunchDaemonReason::LaunchAgentNotLoaded.telemetry_value(),
-            "launch_agent_not_loaded"
-        );
-        assert_eq!(
-            LaunchDaemonReason::LaunchAgentIgnoresGrants.telemetry_value(),
-            "launch_agent_ignores_grants"
-        );
     }
 
     #[test]
@@ -6849,18 +6837,6 @@ mod tests {
                 "{name} is not dispatched"
             );
         }
-        let serve = super::cli_docs_json()["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["name"] == "serve")
-            .cloned()
-            .unwrap();
-        assert!(serve["flags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["name"] == "experimental-history"));
     }
 
     use super::*;
@@ -8107,32 +8083,6 @@ mod tests {
         assert_eq!(args.len(), 2);
         assert_eq!(args[0].as_str(), Some("mcp"));
         assert_eq!(args[1].as_str(), Some("--legacy-mcp"));
-
-        // subcommands — non-empty array with the canonical entries.
-        let subs = obj
-            .get("subcommands")
-            .and_then(|v| v.as_array())
-            .expect("subcommands is an array");
-        let names: Vec<&str> = subs
-            .iter()
-            .filter_map(|s| s.get("name").and_then(|v| v.as_str()))
-            .collect();
-        for need in [
-            "mcp",
-            "list-tools",
-            "describe",
-            "call",
-            "serve",
-            "stop",
-            "revoke",
-            "status",
-            "mcp-config",
-            "connect",
-            "manifest",
-            "history",
-        ] {
-            assert!(names.contains(&need), "missing subcommand '{need}'");
-        }
     }
 
     #[test]

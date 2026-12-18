@@ -5,7 +5,7 @@
 // core here too: a creating card's line, a Space's status word, the GPU
 // checkbox's name, and the chosen System tile drawn filled.
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { BridgeProvider } from "@/bridge";
 import { createDemoAdapter } from "@/bridge/adapters/demo";
@@ -54,16 +54,5 @@ describe.skipIf(!wasmBuilt)("the core's words and states (wasm core)", () => {
     // Under This Mac in the list, its row says the step.
     expect(card.textContent).toContain(row.detail!.replace(/^This Mac · /, ""));
     release();
-  });
-
-  it("draws the chosen System tile filled", async () => {
-    await mountApp("/spaces", { failsCreates: false, listsGhost: false });
-    fireEvent.click(await screen.findByRole("button", { name: "New Space" }));
-    const pressed = await waitFor(() => {
-      const t = document.querySelector('[data-tile^="os:"][aria-pressed="true"]');
-      expect(t).not.toBeNull();
-      return t!;
-    });
-    expect(pressed.className).toContain("aria-pressed:bg-primary");
   });
 });

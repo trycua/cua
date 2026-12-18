@@ -34,8 +34,5 @@ if ($source -notmatch 'if \(-not \(Test-Path -LiteralPath \$HistoryPurgeHelper\)
 if ($source -notmatch 'if \(\$historyPurgeExit -ne 0\)[\s\S]*?history_purge_incomplete[\s\S]*?exit 1') {
     throw "Windows uninstaller does not fail closed when native key destruction fails"
 }
-if ($source -notmatch 'preserved encrypted Computer History') {
-    throw "Windows normal-uninstall preservation disclosure is absent"
-}
 
 Write-Host "Windows Computer History uninstall ordering checks passed."

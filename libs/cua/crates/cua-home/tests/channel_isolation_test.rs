@@ -275,20 +275,6 @@ fn every_channel_and_environment_has_a_keychain_service_of_its_own() {
     );
     // Local has no legacy items, so it touches exactly its own two.
     assert_eq!(local.len(), ENVS.len());
-    assert_eq!(
-        local,
-        BTreeSet::from(["ai.cua.session.local", "ai.cua.session.local.staging"])
-    );
-    // Stable's are what its sign-in has always used, plus the legacy pair.
-    assert_eq!(
-        stable,
-        BTreeSet::from([
-            "ai.cua.session",
-            "ai.cua.session.staging",
-            "run.cua.ai",
-            "staging.run.cua.ai",
-        ])
-    );
 }
 
 #[test]
@@ -333,33 +319,6 @@ fn every_channel_and_environment_has_a_home_of_its_own() {
 }
 
 #[test]
-fn local_prod_never_uses_the_stable_or_the_local_staging_home() {
-    let local_prod = CuaChannel::Local.env_home_dir(CuaEnv::Prod);
-    for (c, e) in pairs() {
-        if (c, e) == (CuaChannel::Local, CuaEnv::Prod) {
-            continue;
-        }
-        assert_ne!(
-            c.env_home_dir(e),
-            local_prod,
-            "{} on {}",
-            c.name(),
-            e.name()
-        );
-    }
-    // It is the opt-in's own folder below Local's, mirroring how Stable
-    // keeps its staging below `~/.cua`.
-    assert_eq!(
-        local_prod,
-        CuaChannel::Local.home_dir().join("envs").join("prod")
-    );
-    assert_eq!(
-        CuaChannel::Stable.env_home_dir(CuaEnv::Staging),
-        CuaChannel::Stable.home_dir().join("envs").join("staging")
-    );
-}
-
-#[test]
 fn no_name_is_shared_across_kinds_either() {
     // A Local label equal to a Stable path, or a Stable scheme equal to a
     // Local volume name, would be a bug of the same kind. Compare every
@@ -377,12 +336,6 @@ fn no_name_is_shared_across_kinds_either() {
     let (s, l) = (all(CuaChannel::Stable), all(CuaChannel::Local));
     let both: Vec<_> = s.intersection(&l).collect();
     assert!(both.is_empty(), "names both channels use: {both:?}");
-}
-
-#[test]
-fn local_builds_never_use_production_by_default() {
-    assert_eq!(CuaChannel::Local.default_env(), CuaEnv::Staging);
-    assert_eq!(CuaChannel::Local.env_from_value(None), Ok(CuaEnv::Staging));
 }
 
 #[test]

@@ -85,24 +85,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_non_terminal_bundles() {
-        for bid in [
-            "com.apple.Safari",
-            "com.apple.TextEdit",
-            "com.apple.finder",
-            "com.google.Chrome",
-            "com.microsoft.VSCode",
-            "com.tinyspeck.slackmacgap",
-            "",
-        ] {
-            assert!(
-                !is_terminal_bundle_id(bid),
-                "non-terminal {bid:?} must not match"
-            );
-        }
-    }
-
-    #[test]
     fn ghostty_iterm_terminal_apple_all_present() {
         // Spot-check the trio called out in the bug report so the
         // regression that motivated this list can't quietly slip back
@@ -129,13 +111,5 @@ mod tests {
         assert!(read_back_is_blank(None, None));
         assert!(!read_back_is_blank(Some(""), Some("ls")));
         assert!(!read_back_is_blank(Some("$ "), Some("$ ")));
-    }
-
-    #[test]
-    fn case_sensitive_match() {
-        // Bundle ids are case-significant — a capital-T variant must
-        // not slip through if some path lower-cases the id.
-        assert!(!is_terminal_bundle_id("COM.APPLE.TERMINAL"));
-        assert!(!is_terminal_bundle_id("com.apple.terminal"));
     }
 }

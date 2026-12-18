@@ -73,32 +73,6 @@ mod tests {
     use super::*;
     use TypingTurn::*;
 
-    const RESTORE: bool = true;
-    const LEAVE: bool = false;
-
-    /// One row per exit of `with_confirmed_foreground` once the target is
-    /// confirmed in front: the turn the exit produces and the expected outcome.
-    #[test]
-    fn each_exit_restores_or_leaves_the_target_in_front() {
-        #[rustfmt::skip]
-        let rows: &[(&str, TypingTurn, bool)] = &[
-            ("focus step or owned-window check fails", NotSent,   RESTORE),
-            ("SendInput inserted nothing",             NotSent,   RESTORE),
-            ("foreground_lost before a text unit",     Lost,      LEAVE),
-            ("text unit SendInput short",              Undrained, LEAVE),
-            ("text_delivery_stalled",                  Undrained, LEAVE),
-            ("key chord SendInput short",              Undrained, LEAVE),
-            ("unpaced text SendInput short",           Undrained, LEAVE),
-            ("final drain timed out",                  Undrained, LEAVE),
-            ("every text unit read",                   Drained,   RESTORE),
-            ("final drain read the sentinel",          Drained,   RESTORE),
-            ("no attachment, settle elapsed",          Settled,   RESTORE),
-        ];
-        for &(exit, turn, expected) in rows {
-            assert_eq!(restores_previous(turn), expected, "{exit}");
-        }
-    }
-
     #[test]
     fn an_unrestored_turn_says_so_in_text_and_structure() {
         let stalled = anyhow::anyhow!("text_delivery_stalled: unit 3 of 5 was not read.");

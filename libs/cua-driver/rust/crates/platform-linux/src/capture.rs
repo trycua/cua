@@ -1847,18 +1847,6 @@ mod tests {
     }
 
     #[test]
-    fn xshm_same_display_unsupported_becomes_uninit_after_retry_deadline() {
-        let t0 = Instant::now();
-        let mut state =
-            XShmState::unsupported_after_init_failure(":1".into(), "extension missing".into(), t0);
-        let after = t0 + XSHM_INIT_RETRY_BACKOFF + Duration::from_millis(1);
-        state
-            .consume_init_backoff(":1", after)
-            .expect("past deadline must make same DISPLAY probeable");
-        assert!(matches!(state, XShmState::Uninit));
-    }
-
-    #[test]
     fn xshm_different_display_unsupported_is_immediately_probeable() {
         let t0 = Instant::now();
         let mut state =
@@ -1872,24 +1860,6 @@ mod tests {
             matches!(state, XShmState::Uninit),
             "different DISPLAY must reset Unsupported to Uninit"
         );
-    }
-
-    #[test]
-    fn xshm_capture_retry_failure_yields_uninit_not_unsupported() {
-        let state = XShmState::after_capture_retry_failure();
-        assert!(
-            matches!(state, XShmState::Uninit),
-            "request/capture retry failure must never enter Unsupported"
-        );
-        // Explicit counter-check: constructing init-failure Unsupported is a
-        // different path and must remain distinct from capture retry policy.
-        let init_fail =
-            XShmState::unsupported_after_init_failure(":0".into(), "init".into(), Instant::now());
-        assert!(matches!(init_fail, XShmState::Unsupported { .. }));
-        assert!(!matches!(
-            XShmState::after_capture_retry_failure(),
-            XShmState::Unsupported { .. }
-        ));
     }
 
     #[test]

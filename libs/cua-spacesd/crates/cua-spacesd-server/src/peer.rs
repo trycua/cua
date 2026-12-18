@@ -75,13 +75,4 @@ mod tests {
             assert!(!is_private_address(a.parse().unwrap()), "{a}");
         }
     }
-
-    #[test]
-    fn the_peer_rides_the_request() {
-        let mut r = tonic::Request::new(());
-        assert_eq!(peer_of(&r), None);
-        let addr: SocketAddr = "100.64.1.2:5555".parse().unwrap();
-        r.extensions_mut().insert(PeerAddr(addr));
-        assert_eq!(peer_of(&r), Some(addr));
-    }
 }

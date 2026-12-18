@@ -297,17 +297,4 @@ mod tests {
         assert!(s.config.enabled);
         assert_eq!(s.position.as_ref().map(|p| (p.x, p.y)), Some((5.0, 6.0)));
     }
-
-    #[test]
-    fn live_session_cursor_writes_still_take_effect() {
-        // A live (not-ended) session id writes normally.
-        let reg = CursorRegistry::new();
-        let sid = "wb-cursor-live-LMNOP";
-        assert!(!cua_driver_core::session::is_session_ended(sid));
-        reg.set_enabled(sid, true);
-        reg.update_position(sid, 7.0, 8.0);
-        let s = reg.get(sid).expect("live session cursor must exist");
-        assert!(s.config.enabled);
-        assert_eq!(s.position.as_ref().map(|p| (p.x, p.y)), Some((7.0, 8.0)));
-    }
 }

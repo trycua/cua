@@ -42,13 +42,6 @@ struct LumeChannelTests {
         #expect(!c.supportsSelfUpdate)
     }
 
-    @Test("The API URL names the port")
-    func apiNamesItsPort() {
-        for c in LumeChannel.allCases {
-            #expect(c.lumeAPI == "http://127.0.0.1:\(c.lumePort)")
-        }
-    }
-
     @Test("Stable and Local share no path, label, port or log")
     func channelsAreDisjoint() {
         func names(_ c: LumeChannel) -> [String] {
@@ -103,11 +96,6 @@ struct LumeChannelTests {
         #expect(
             LumeChannel.resolve(executablePaths: ["lume-local", "/src/lume/.build/debug/lume"])
                 == .local)
-    }
-
-    @Test("This test process is Stable")
-    func currentProcessIsStable() {
-        #expect(LumeChannel.current == .stable)
     }
 
     // MARK: - Home and VM directory

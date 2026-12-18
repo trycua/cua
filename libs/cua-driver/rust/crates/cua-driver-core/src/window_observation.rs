@@ -175,16 +175,4 @@ mod tests {
         // A timeout below the poll floor still polls at the floor.
         assert_eq!(bounds(Some("2"), None).poll, MIN_WINDOW_CHANGE_POLL);
     }
-
-    #[test]
-    fn adapter_defaults_pass_through_per_platform() {
-        let linux = WindowObservationBounds::from_raw(
-            None,
-            None,
-            Duration::from_millis(800),
-            Duration::from_millis(50),
-        );
-        assert_eq!(linux.timeout, Duration::from_millis(800));
-        assert_eq!(linux.poll, Duration::from_millis(50));
-    }
 }

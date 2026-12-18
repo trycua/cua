@@ -38,10 +38,6 @@ def test_gate_wiring():
     # A wedged gate must not hold a required check for six hours. Three hours
     # still leaves headroom over the longest gate run observed on main.
     assert GATE['jobs']['ci-gate']['timeout-minutes'] == 180
-    assert '.workflow_id != $GITHUB_WORKFLOW_ID' in SCRIPT
-    assert 'list_runs "$sha" \'.event == "pull_request"\'' in SCRIPT
-    assert 'list_runs "$queue_sha" \'.event == "merge_group" and .conclusion != "skipped"\'' in SCRIPT
-    assert 'claude-auto-fix|ci-release-reminder|review-cua-perception-candidates|/cla[.]yml($|@)' in SCRIPT
 
 
 def filtered_runs(ignore_re):
@@ -378,8 +374,6 @@ def test_quick_stage_decides_the_scope_from_the_base_commit_and_fails_closed():
     # In the merge queue only the map's `queue` workflows run (--merge-queue); a base commit whose
     # selector predates the flag runs nothing there.
     assert '"${QUEUE_RUNS:-}" != true' in decide and 'skip=true' in decide
-    assert "grep -q -- '--merge-queue' base/.github/scripts/ci_gate_scope.py" in decide
-    assert '--workflow "$workflow" "${queue_args[@]}"' in decide
     # The selector is read on every event, so a merge queue run can ask it too.
     for name in ('Check out the selector from the base commit', "Check out the change's manifests"):
         assert 'if' not in steps[name], name

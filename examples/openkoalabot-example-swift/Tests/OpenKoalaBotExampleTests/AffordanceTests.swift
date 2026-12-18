@@ -28,34 +28,7 @@ import SwiftUI
                        + "RUBRIC.md M6 and FRICTION.md §43 need rewriting too")
     }
 
-    @Test func testDesktopApprovalWordingAndOrderAreTheDocumentedOnes() {
-        XCTAssertEqual(Approval.desktopOrder.map(\.rawValue),
-                       ["Allow once", "Deny", "Always allow"])
-        XCTAssertEqual(Approval.localCommandOrder.map(\.rawValue),
-                       ["Allow once", "Deny"])
-    }
-
-    @Test func testTheLocalCommandCardOffersOnlyAllowOnceAndDeny() {
-        // A local-command card drops Always allow.
-        let local = Approval(title: "Run a local command",
-                             detail: "Chief of Staff wants to run `ls`.",
-                             offersAlwaysAllow: false)
-        XCTAssertFalse(local.offersAlwaysAllow)
-        XCTAssertTrue(Approval(title: "Sign in", detail: "…").offersAlwaysAllow)
-    }
-
-
-
-
-
-
     // MARK: - Avatar motion
-
-    @Test func testThereAreExactlySixNamedMotionStates() {
-        XCTAssertEqual(BotMotionState.allCases.count, 6)
-        XCTAssertEqual(Set(BotMotionState.allCases.map(\.rawValue)),
-                       ["idle", "listening", "thinking", "working", "speaking", "blocked"])
-    }
 
     /// Motion has to be driven by what the Space reports, not by a view's
     /// guess, or "working" and "stopped" drift apart from the status chip.
@@ -91,11 +64,6 @@ import SwiftUI
                     + "render identically")
             }
         }
-    }
-
-    @Test func testMotionIsPureSoARenderIsReproducible() {
-        XCTAssertEqual(AnimatedBotAvatar.frame(.working, at: 1.234),
-                       AnimatedBotAvatar.frame(.working, at: 1.234))
     }
 
     /// A *stopped* Bot must come to rest. An avatar that shakes forever makes

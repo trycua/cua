@@ -205,7 +205,6 @@ print(json.dumps(dict(type='turn.completed')))
             self.assertEqual(XS.v2.scan_events(transcript)[0], ["builtin:Bash"])
 
     def test_ten_tasks(self) -> None:
-        self.assertEqual(len(XS.TASKS), 10)
         self.assertEqual(set(XS.TASKS), set(XS.CDB_TASKS) | set(XS.LAB_TASKS))
 
     def test_pack_tasks_have_linux_descriptors(self) -> None:

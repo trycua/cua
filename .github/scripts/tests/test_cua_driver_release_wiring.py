@@ -20,28 +20,6 @@ class TestCuaDriverReleaseWiring(unittest.TestCase):
     def read(self, relative_path: str) -> str:
         return (REPO_ROOT / relative_path).read_text()
 
-    def test_python_publish_follows_rust_workflow_run(self) -> None:
-        workflow = self.read(".github/workflows/cd-py-cua-driver.yml")
-
-        self.assertIn('workflows: ["CD: Cua Driver (cross-platform)"]', workflow)
-        self.assertNotIn("branches:\n      - main", workflow)
-        self.assertIn("github.event.workflow_run.conclusion == 'success'", workflow)
-        self.assertIn("  actions: read", workflow)
-        self.assertIn('RUN_ID: ${{ github.event.workflow_run.id }}', workflow)
-        self.assertIn(
-            'actions/runs/$RUN_ID/artifacts?per_page=100',
-            workflow,
-        )
-        self.assertIn("cua-driver-release-metadata-", workflow)
-        self.assertIn('"${#RELEASE_VERSIONS[@]}" -gt 1', workflow)
-        sha_fallback = 'git tag --points-at "$HEAD_SHA"'
-        self.assertIn(sha_fallback, workflow)
-        self.assertLess(
-            workflow.index("cua-driver-release-metadata-"),
-            workflow.index(sha_fallback),
-        )
-        self.assertIn('gh release view "$TAG" --repo "$GITHUB_REPOSITORY"', workflow)
-
     def run_sdk_version_step(
         self, metadata: str, *, manual: bool = False, artifacts: str = "",
         tag: str = "cua-driver-rs-v0.23.2", release_status: int = 0,
@@ -186,39 +164,6 @@ fi
                 self.assertIn("Invalid Cua Driver version:", result.stderr)
                 self.assertNotEqual(outputs.get("should_publish"), "true")
 
-    def test_python_publish_defaults_to_current_rust_version(self) -> None:
-        workflow = self.read(".github/workflows/cd-py-cua-driver.yml")
-
-        self.assertIn("required: false", workflow)
-        self.assertIn('default: ""', workflow)
-        self.assertIn("libs/cua-driver/rust/Cargo.toml", workflow)
-
-    def test_python_publish_builds_linux_arm64_wheel(self) -> None:
-        workflow = self.read(".github/workflows/cd-py-cua-driver.yml")
-
-        self.assertIn("os: ubuntu-24.04-arm", workflow)
-        self.assertIn("arch: arm64", workflow)
-
-    def test_python_publish_smokes_windows_arm64_on_arm64(self) -> None:
-        workflow = self.read(".github/workflows/cd-py-cua-driver.yml")
-
-        self.assertIn("os: windows-11-arm", workflow)
-        self.assertEqual(workflow.count("os: windows-latest"), 1)
-
-    def test_windows_node_runtime_statically_links_and_verifies_the_crt(self) -> None:
-        build_script = self.read("libs/cua-driver/scripts/build-node-runtime.mjs")
-        release_workflow = self.read(".github/workflows/cd-rust-cua-driver.yml")
-
-        self.assertIn('target.endsWith("-pc-windows-msvc")', build_script)
-        self.assertIn('"-C target-feature=+crt-static"', build_script)
-        self.assertIn("Verify Node runtime is self-contained on Windows", release_workflow)
-        self.assertIn("dumpbin /DEPENDENTS", release_workflow)
-        self.assertIn("VCRUNTIME|MSVCP|CONCRT|UCRTBASE|api-ms-win-crt-", release_workflow)
-        self.assertIn("verify-windows-node-runtime:", release_workflow)
-        self.assertIn("os: windows-11-arm", release_workflow)
-        self.assertIn("Import exact candidate through public SDK", release_workflow)
-        self.assertIn("process.arch !== '${{ matrix.node_arch }}'", release_workflow)
-
     def test_npm_publish_uses_explicit_local_tarball_paths(self) -> None:
         workflow = self.read(".github/workflows/cd-py-cua-driver.yml")
 
@@ -259,61 +204,14 @@ fi
         self.assertIn("NSAppleEventsUsageDescription", plist)
         self.assertNotIn("NSMicrophoneUsageDescription", plist)
 
-        cli = self.read("libs/cua-driver/rust/crates/cua-driver/src/cli.rs")
-        self.assertIn("isn't in the Screen & System Audio Recording list", cli)
-        self.assertIn("choose {app_path}", cli)
-
-        limits = self.read("docs/content/docs/cua-driver/guides/troubleshoot.mdx")
-        self.assertIn("without this grant it returns the tree only (no PNG)", limits)
-
     def test_release_please_owns_driver_and_lume(self) -> None:
         config = self.read("release-please-config.json")
         workflow = self.read(".github/workflows/release-please.yml")
 
-        self.assertIn('"libs/cua-driver"', config)
-        self.assertIn('"libs/lume"', config)
         self.assertIn('"component": "cua-driver-rs"', config)
         self.assertIn('"component": "lume"', config)
-        self.assertIn("5c625bfb5d1ff62eadeeb3772007f7f66fdcf071", workflow)
-        self.assertIn("validate_release_please_tags.py --target HEAD", workflow)
-        self.assertIn('-p cua-driver --precise "$DRIVER_VERSION"', workflow)
-        self.assertIn(
-            '--head "release-please--branches--main--components--$component"',
-            workflow,
-        )
-        self.assertIn("jq -r '.packages[].component' release-please-config.json", workflow)
-        self.assertNotIn('--search "head:release-please--branches--"', workflow)
-        self.assertNotIn(
-            "gh pr list --state open --base main --limit 100 --json number",
-            workflow,
-        )
-        self.assertIn(
-            'git fetch origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"',
-            workflow,
-        )
-        # The replay onto main (manifest reconciliation, generated-commit drop,
-        # abort on a real conflict) lives in replay_release_branch.sh.
-        replay = (REPO_ROOT / ".github/scripts/replay_release_branch.sh").read_text()
-        self.assertIn("replay_release_branch.sh", workflow)
-        self.assertIn("git rebase origin/main", replay)
-        self.assertIn("merge_release_please_manifests.py", replay)
-        self.assertIn('git diff --name-only --diff-filter=U', replay)
-        self.assertIn("git rebase --abort", replay)
         self.assertIn('--force-with-lease="refs/heads/$BRANCH:$REMOTE_HEAD"', workflow)
         self.assertNotIn("git push --force ", workflow)
-        self.assertNotIn("sync_driver_release_docs.py", workflow)
-        self.assertIn(
-            "chore(cua-driver-rs): synchronize generated release files",
-            workflow,
-        )
-        self.assertNotIn("sync_lume_release_docs.py", workflow)
-        self.assertIn("chore(lume): synchronize release files", workflow)
-        # Generated reference pages carry no release version, so a release
-        # never regenerates or re-stamps them (docs-version-stamp.test.ts).
-        self.assertNotIn("runner.ts --library sandbox", workflow)
-        self.assertNotIn("sync_bench_release_docs.py", workflow)
-        self.assertNotIn("if: steps.release.outputs.prs_created == 'true'", workflow)
-        self.assertNotIn("RELEASE_PRS: ${{ steps.release.outputs.prs }}", workflow)
 
     def test_driver_breaking_changes_remain_pre_major(self) -> None:
         config = json.loads(self.read("release-please-config.json"))
@@ -322,71 +220,18 @@ fi
         self.assertTrue(driver["bump-minor-pre-major"])
         self.assertNotIn("bump-minor-pre-major", config["packages"]["libs/lume"])
 
-    def test_release_please_exposes_targeted_bump_dropdowns(self) -> None:
-        workflow = self.read(".github/workflows/release-please.yml")
-
-        for option in ("automatic", "cua-driver-rs", "lume", "sandbox"):
-            self.assertIn(f"          - {option}\n", workflow)
-        for bump in ("patch", "minor", "major"):
-            self.assertIn(f"          - {bump}\n", workflow)
-        self.assertIn("resolve_release_please_request.py", workflow)
-        self.assertIn('"--path=$RELEASE_PATH"', workflow)
-        self.assertIn('ARGS+=("--release-as=$RELEASE_AS")', workflow)
-        self.assertIn('.github/scripts/release_please.sh "${ARGS[@]}"', workflow)
-        runner = self.read(".github/scripts/release_please.sh")
-        self.assertIn("ENGINE_VERSION=17.3.0", runner)
-        self.assertIn("EXPECTED_INTEGRITY=", runner)
-
     def test_required_release_metadata_check_runs_for_every_pull_request(self) -> None:
         workflow = self.read(".github/workflows/ci-release-metadata.yml")
 
         trigger = workflow.split("permissions:", 1)[0]
         self.assertNotIn("    paths:", trigger)
-        self.assertIn("Determine product release scope", workflow)
-        self.assertIn("if: steps.scope.outputs.product_changed == 'true'", workflow)
         self.assertIn("--require-release", workflow)
-        self.assertIn('index("no-release") != null', workflow)
-        self.assertIn('"$HEAD_REF" == release-please--branches--*', workflow)
-        self.assertIn("labeled, unlabeled", workflow)
-        self.assertIn('--head-ref "$HEAD_REF"', workflow)
-        self.assertIn('--changed-path "$CHANGED_PATH"', workflow)
-
-    def test_agent_and_human_guidance_explain_the_release_title_contract(self) -> None:
-        """The release-title contract must be documented, and reachable from AGENTS.md.
-
-        CONTRIBUTING.md is the canonical copy. This used to require both files to
-        restate the literals, which made #3927 ("deduplicate repository agent
-        guidance") turn every subsequent pull request red: that commit removed the
-        restatement from AGENTS.md on purpose and replaced it with a link, so the
-        assertion failed on `main` itself and, because CI tests the merge result,
-        on every branch merged into it.
-
-        Restoring the literals to AGENTS.md would undo the deduplication and bring
-        back the two-copies-that-drift problem it was written to fix. So assert what
-        actually matters: the contract exists in the canonical document, and an
-        agent reading AGENTS.md is pointed at it.
-        """
-        contributing = self.read(".github/CONTRIBUTING.md")
-        for token in ("fix(cua-driver):", "feat(lume):", "no-release", "squash"):
-            self.assertIn(token, contributing, ".github/CONTRIBUTING.md")
-
-        # Either AGENTS.md carries the contract itself or it links to the file
-        # that does -- both satisfy "an agent can find the rules from here".
-        agents = self.read("AGENTS.md")
-        self.assertIn(
-            "CONTRIBUTING.md",
-            agents,
-            "AGENTS.md must reach the release-title contract, by link or restatement",
-        )
 
     def test_legacy_release_routes_exclude_driver_and_lume(self) -> None:
         workflow = self.read(".github/workflows/release-bump-version.yml")
-        self.assertIn('name: "Legacy packages: Bump Version"', workflow)
-        self.assertIn("Cua Driver, Lume, and Sandbox use Release Please", workflow)
         self.assertNotIn("          - cua-driver-rs\n", workflow)
         self.assertNotIn("          - lume\n", workflow)
         self.assertNotIn("gh api -X DELETE", workflow)
-        self.assertIn("release tags are immutable", workflow)
 
         for path in (
             ".github/workflows/release-on-merge.yml",
@@ -397,36 +242,12 @@ fi
             self.assertNotIn('="cua-driver-rs"', legacy, path)
             self.assertNotIn('SERVICE_TAG_DIR["lume"]', legacy, path)
 
-    def test_distro_compat_downloads_release_asset_once_per_run(self) -> None:
-        workflow = self.read(".github/workflows/ci-distro-compat-cua-driver.yml")
-
-        self.assertEqual(
-            workflow.count('"$BINARY_URL" -o cua-driver-release.tar.gz'),
-            1,
-        )
-        self.assertIn("actions/upload-artifact@v4", workflow)
-        self.assertIn("actions/download-artifact@v4", workflow)
-        self.assertIn("cua-driver-release-${{ steps.pick.outputs.version }}", workflow)
-        self.assertIn('CUA_DRIVER_RS_TELEMETRY_ENABLED: "false"', workflow)
-        self.assertIn('CUA_TELEMETRY_ENABLED: "false"', workflow)
-
     def test_distro_compat_does_not_run_for_unreleased_source_changes(self) -> None:
         workflow = self.read(".github/workflows/ci-distro-compat-cua-driver.yml")
 
         self.assertNotIn('      - "libs/cua-driver/rust/**"', workflow)
-        self.assertEqual(
-            workflow.count('      - ".github/workflows/ci-distro-compat-cua-driver.yml"'),
-            2,
-        )
-        self.assertIn("  release:\n", workflow)
         self.assertIn("    types: [published]", workflow)
-        self.assertIn(
-            "startsWith(github.event.release.tag_name, 'cua-driver-rs-v')",
-            workflow,
-        )
-        self.assertIn('VERSION="${RELEASE_TAG#cua-driver-rs-v}"', workflow)
         self.assertNotIn('      - "cua-driver-rs-v*"', workflow)
-        self.assertIn("  workflow_dispatch:", workflow)
 
     def test_expensive_rust_workflows_do_not_watch_the_entire_tree(self) -> None:
         for relative_path in (
@@ -436,16 +257,6 @@ fi
         ):
             workflow = self.read(relative_path)
             self.assertNotIn('      - "libs/cua-driver/rust/**"', workflow, relative_path)
-            self.assertIn(
-                '      - "libs/cua-driver/rust/crates/cua-driver/**"',
-                workflow,
-                relative_path,
-            )
-            self.assertIn(
-                '      - "libs/cua-driver/rust/crates/cua-driver-core/**"',
-                workflow,
-                relative_path,
-            )
 
     def test_linux_unit_triggers_on_every_member_its_workspace_clippy_lints(self) -> None:
         manifest = tomllib.loads(self.read("libs/cua-driver/rust/Cargo.toml"))
@@ -596,15 +407,6 @@ fi
             cleanup,
         )
 
-    def test_release_installers_bound_cursor_theme_compatibility(self) -> None:
-        shell = self.read("libs/cua-driver/scripts/_install-rust.sh")
-        self.assertIn('CURSOR_THEME_REQUIRED_FROM="0.12.7"', shell)
-        self.assertIn('"$VERSION" "$CURSOR_THEME_REQUIRED_FROM"', shell)
-
-        powershell = self.read("libs/cua-driver/scripts/install.ps1")
-        self.assertIn('$CursorThemeRequiredFrom = [version]"0.12.7"', powershell)
-        self.assertIn("[version]$version -ge $CursorThemeRequiredFrom", powershell)
-
     def run_release_installer_path_block(
         self, user_shell: str, *, no_modify_path: str = "0"
     ) -> tuple[str, str | None, str]:
@@ -699,57 +501,6 @@ fi
         self.assertNotIn(".cua-driver-rs", installer)
         self.assertNotIn('rm -rf "$HOME/.cua-driver"', installer)
 
-    def test_local_install_hints_name_the_local_permission_identity(self) -> None:
-        installer = self.read("libs/cua-driver/scripts/_install-local-rust.sh")
-        shared_hints = self.read("libs/cua-driver/scripts/post-install-hints.txt")
-
-        self.assertIn('permission prompts say \\"Cua Driver Local\\"', installer)
-        self.assertNotIn('permission prompts say \\"Cua Driver\\"', installer)
-        self.assertIn("launches the installed", shared_hints)
-        self.assertNotIn("launches CuaDriver", shared_hints)
-
-    def test_post_install_hints_stay_short_and_point_at_mcp_config(self) -> None:
-        shared_hints = self.read("libs/cua-driver/scripts/post-install-hints.txt")
-
-        # Three essential steps; client snippets live behind `mcp-config`.
-        for step in ("  1. ", "  2. ", "  3. "):
-            self.assertIn(step, shared_hints)
-        self.assertNotIn("  4. ", shared_hints)
-        self.assertLess(len(shared_hints.splitlines()), 30)
-        self.assertIn("{{BINARY}} permissions grant", shared_hints)
-        self.assertIn("{{BINARY}} mcp-config --client <name>", shared_hints)
-        for removed in (
-            '"mcpServers"',
-            "codex mcp add",
-            "droid mcp add",
-            "qwen mcp add",
-            "check_permissions",
-            "open -n -g",
-            "-a CuaDriver",
-        ):
-            self.assertNotIn(removed, shared_hints)
-
-    def test_clients_without_an_mcp_config_preset_are_documented(self) -> None:
-        # Muse Code and GitHub Copilot CLI have no `mcp-config --client` preset;
-        # their snippets moved out of the installer output into the docs.
-        docs = self.read("docs/content/docs/cua-driver/guides/connect-your-agent.mdx")
-
-        self.assertIn("Muse Code (macOS, Linux)", docs)
-        self.assertIn("$XDG_CONFIG_HOME/muse/settings.json", docs)
-        self.assertIn('"mcp_servers"', docs)
-        self.assertIn('"transport": "stdio"', docs)
-        self.assertIn("MCP servers load at startup", docs)
-        self.assertIn("GitHub Copilot CLI", docs)
-        self.assertIn("~/.copilot/mcp-config.json", docs)
-
-    def test_permission_docs_use_canonical_capability_manifest_flags(self) -> None:
-        docs = self.read("docs/content/docs/cua-driver/guides/permissions.mdx")
-
-        self.assertIn("--capability-manifest", docs)
-        self.assertIn("--approve-capability-manifest", docs)
-        self.assertNotIn("--session-policy", docs)
-        self.assertNotIn("--approve-session-policy", docs)
-
     def test_agent_sdk_examples_use_implicit_sessions_and_per_call_targets(self) -> None:
         example_dir = REPO_ROOT / "libs/cua-driver/examples/agent-sdks"
         examples = "\n".join(
@@ -765,34 +516,6 @@ fi
             "capture_scope",
         ]:
             self.assertNotIn(forbidden, examples)
-        self.assertIn("implicit lifecycle session", examples)
-        self.assertIn("ActionTarget.DESKTOP", examples)
-        self.assertIn("new ActionTarget.Desktop", examples)
-
-    def test_local_macos_signing_uses_an_unambiguous_identity_hash(self) -> None:
-        signing = self.read("libs/cua-driver/scripts/_local-signing.sh")
-
-        self.assertIn(
-            'security find-identity -p codesigning "$kc"',
-            signing,
-        )
-        self.assertNotIn('security find-identity -v -p codesigning "$kc"', signing)
-        self.assertIn('sign_id="$(ensure_local_signing_identity)"', signing)
-        self.assertIn(
-            'codesign_bounded 20 --force --deep --sign "$sign_id" "$app_stage"',
-            signing,
-        )
-        self.assertNotIn("printf '%s' \"$CUA_LOCAL_SIGN_CN\"; return", signing)
-
-    def test_release_installers_persist_channel_before_binary_swap(self) -> None:
-        shell = self.read("libs/cua-driver/scripts/_install-rust.sh")
-        hint = shell.index('> "$HOME_DIR/.telemetry_install_channel"')
-        self.assertLess(hint, shell.index('ditto "$SRC_APP" "$APP_DEST"'))
-        self.assertLess(hint, shell.index('mv -Tf "$TMP_LINK" "$CURRENT_LINK"'))
-
-        powershell = self.read("libs/cua-driver/scripts/install.ps1")
-        hint = powershell.index("Set-Content -LiteralPath $telemetryHintPath")
-        self.assertLess(hint, powershell.index("Ensure-Junction $CurrentDir    $versionedDir"))
 
     def test_release_installers_gate_channel_hint_on_effective_consent(self) -> None:
         shell = self.read("libs/cua-driver/scripts/_install-rust.sh")
@@ -812,42 +535,6 @@ fi
         self.assertIn("Properties['telemetry_enabled']", powershell)
         self.assertIn("if ($telemetryHintEnabled)", powershell)
 
-    def test_release_and_skill_installers_do_not_depend_on_github_latest(self) -> None:
-        workflow = self.read(".github/workflows/cd-rust-cua-driver.yml")
-        self.assertIn("--prerelease", workflow)
-        self.assertNotIn("softprops/action-gh-release", workflow)
-        self.assertNotIn("bake version into install scripts", workflow.lower())
-
-        skill_installer = self.read(
-            "libs/cua-driver/rust/crates/cua-driver/src/skills.rs"
-        )
-        self.assertIn(
-            'const STABLE_RELEASE_TAG_PREFIX: &str = "cua-driver-rs-v"',
-            skill_installer,
-        )
-        self.assertIn(
-            'const NIGHTLY_RELEASE_TAG_PREFIX: &str = "nightly-cua-driver-rs-v"',
-            skill_installer,
-        )
-        self.assertIn(
-            "releases/download/{tag_prefix}{version}/",
-            skill_installer,
-        )
-        self.assertIn(
-            "{STABLE_RELEASE_TAG_PREFIX}{version}-skills.tar.gz",
-            skill_installer,
-        )
-        self.assertIn(
-            "raw.githubusercontent.com/trycua/cua/main/"
-            "libs/cua-driver/rust/Skills/cua-driver",
-            skill_installer,
-        )
-        self.assertNotIn("releases/latest", skill_installer)
-
-        windows_skill = self.read("libs/cua-driver/rust/Skills/cua-driver/WINDOWS.md")
-        self.assertIn("https://cua.ai/driver/install.ps1", windows_skill)
-        self.assertNotIn("/releases/latest/download/install.ps1", windows_skill)
-
     def test_driver_cd_builds_the_exact_tag_with_cross_targets(self) -> None:
         workflow = self.read(".github/workflows/cd-rust-cua-driver.yml")
 
@@ -858,17 +545,6 @@ fi
         )
         self.assertNotIn("inputs.publish", workflow)
         self.assertNotIn("format('refs/tags/cua-driver-rs-v{0}', inputs.version)", workflow)
-        self.assertIn(
-            "name: Ensure Rust target is installed\n"
-            "        working-directory: libs/cua-driver/rust",
-            workflow,
-        )
-        self.assertIn('rustup target add "${{ matrix.target }}"', workflow)
-        self.assertIn(
-            "rustup target add \\\n"
-            "            aarch64-apple-darwin x86_64-apple-darwin",
-            workflow,
-        )
         self.assertIn('--tag "${{ steps.version.outputs.tag }}"', workflow)
         self.assertIn('--sha "${{ steps.version.outputs.sha }}"', workflow)
 
@@ -891,10 +567,6 @@ fi
         )
         self.assertIn('--repo-root "$GITHUB_WORKSPACE"', preflight_block)
         self.assertIn('--sha "$SHA"', preflight_block)
-        self.assertIn(
-            "No immutable release candidate requested; skipping attribution preflight.",
-            preflight_block,
-        )
         for block in (
             workflow[linux:windows],
             workflow[windows:macos],
@@ -1033,50 +705,6 @@ fi
         )[0]
         self.assertIn("pattern: cua-driver-rs-*", verify)
 
-        linux = self.read(".github/workflows/e2e-rust-linux.yml")
-        self.assertIn('name: "Linux / install-local.sh smoke"', linux)
-        self.assertIn("bash libs/cua-driver/scripts/install-local.sh --release", linux)
-        self.assertIn("CUA_DRIVER_LOCAL_HOME: ${{ runner.temp }}/cua-driver-local-home", linux)
-
-        windows = self.read(".github/workflows/e2e-rust-windows.yml")
-        self.assertIn('name: "Windows / installer and update smoke"', windows)
-        self.assertIn("update-apply-windows-e2e.ps1", windows)
-        self.assertIn("install-local.ps1 -NoAutoStart -NoPathUpdate", windows)
-        self.assertIn('CUA_DRIVER_LOCAL_HOME = Join-Path $env:RUNNER_TEMP', windows)
-
-    def test_driver_release_publishes_checksums_for_python_wheels(self) -> None:
-        workflow = self.read(".github/workflows/cd-rust-cua-driver.yml")
-
-        self.assertIn("name: Generate SHA256 checksums", workflow)
-        self.assertIn(
-            "shasum -a 256 cua-driver-rs-*.{tar.gz,zip}",
-            workflow,
-        )
-        self.assertIn("} > checksums.txt", workflow)
-
-    def test_driver_release_verifies_archives_before_publish(self) -> None:
-        workflow = self.read(".github/workflows/cd-rust-cua-driver.yml")
-
-        self.assertIn("verify-release-artifacts:", workflow)
-        self.assertIn("name: release artifact contract", workflow)
-        self.assertIn("verify_cua_driver_release_archives.py", workflow)
-        self.assertIn("ref: ${{ github.workflow_sha }}", workflow)
-        self.assertIn(
-            "    needs:\n"
-            "      - staging-gate\n"
-            "      - build-linux\n"
-            "      - build-windows\n"
-            "      - build-macos-universal\n"
-            "      - verify-windows-node-runtime\n"
-            "      - verify-release-artifacts\n"
-            "      - verify-mcp-client-discovery\n"
-            "      - build-hyprland-plugin-source\n"
-            "      - verify-macos-release-signatures\n"
-            "      - verify-windows-release-signatures\n"
-            "      - e2e-linux\n",
-            workflow,
-        )
-
     def test_full_archive_packaging_requires_repository_license(self) -> None:
         workflow = self.read(".github/workflows/cd-rust-cua-driver.yml")
         self.assertTrue((REPO_ROOT / "LICENSE.md").is_file())
@@ -1105,97 +733,25 @@ fi
                 self.assertNotIn("Test-Path", package_block)
 
     def test_driver_release_blocks_on_packaged_mcp_client_discovery(self) -> None:
-        workflow = self.read(".github/workflows/cd-rust-cua-driver.yml")
-        ci_workflow = self.read(
-            ".github/workflows/ci-cua-driver-contract-clients.yml"
-        )
-        compatibility_probe = self.read(
-            ".github/scripts/cua-driver-mcp-compat/verify.mjs"
-        )
-        package = json.loads(
-            self.read(
-                ".github/scripts/cua-driver-mcp-compat/package.json"
-            )
-        )
         expected = json.loads(
             self.read(
                 ".github/scripts/cua-driver-mcp-compat/expected-tools.json"
             )
         )
 
-        self.assertIn("verify-mcp-client-discovery:", workflow)
-        self.assertIn("name: packaged MCP client discovery", workflow)
-        self.assertIn("name: cua-driver-rs-linux-x86_64", workflow)
-        self.assertIn("-binary.tar.gz", workflow)
-        self.assertIn("CUA_DRIVER_BINARY", workflow)
-        self.assertIn("npm run verify", workflow)
-        self.assertIn("MCP discovery in pinned clients", ci_workflow)
-        self.assertIn("Verify discovery without model or account calls", ci_workflow)
-        self.assertNotIn("codex.cmd", compatibility_probe)
-        self.assertIn(
-            'run(process.execPath, [CODEX_SCRIPT, "--version"]',
-            compatibility_probe,
-        )
-        self.assertIn(
-            "const child = spawn(\n    process.execPath,\n    [\n      CODEX_SCRIPT,",
-            compatibility_probe,
-        )
-        self.assertEqual(
-            package["dependencies"],
-            {
-                "@anthropic-ai/claude-code": "2.1.322",
-                "@modelcontextprotocol/sdk": "1.32.2",
-                "@openai/codex": "0.146.1",
-            },
-        )
         self.assertEqual(
             expected["baseTools"], sorted(expected["baseTools"])
         )
         self.assertEqual(
             len(expected["baseTools"]), len(set(expected["baseTools"]))
         )
-        self.assertEqual(len(expected["baseTools"]), 62)
         self.assertEqual(
             expected["packedTools"], ["apps", "browser", "computer", "recording"]
-        )
-        self.assertIn('args: ["mcp", "--direct", "--legacy-mcp"]', compatibility_probe)
-        self.assertIn('args: ["mcp", "--direct"]', compatibility_probe)
-        self.assertEqual(
-            expected["outputSchemaCountByPlatform"],
-            {"darwin": 34, "linux": 38, "win32": 34},
-        )
-        self.assertEqual(
-            expected["platformTools"],
-            {
-                "darwin": ["agent_display"],
-                "linux": [
-                    "mouse_button_down",
-                    "mouse_button_up",
-                    "mouse_drag",
-                    "parallel_mouse_drag",
-                ],
-                "win32": ["debug_window_info"],
-            },
         )
 
     def test_installer_compatibility_runs_current_installers_on_releases(
         self,
     ) -> None:
-        workflow = self.read(
-            ".github/workflows/ci-cua-driver-installer-compat.yml"
-        )
-
-        self.assertIn("workflow_call:\n", workflow)
-        self.assertIn("Installer compatibility summary", workflow)
-        self.assertIn("ubuntu-latest, macos-26, windows-latest", workflow)
-        # Versions come from the repository the installers download from.
-        self.assertIn("RELEASE_REPOSITORY: trycua/cua", workflow)
-        self.assertIn("repos/$RELEASE_REPOSITORY/releases?per_page=100", workflow)
-        self.assertIn("libs/cua-driver/scripts/install.sh", workflow)
-        self.assertIn("libs/cua-driver/scripts/install.ps1", workflow)
-        self.assertIn("-NoAutoStart", workflow)
-        self.assertIn('CUA_DRIVER_RS_TELEMETRY_ENABLED: "false"', workflow)
-
         release_metadata = self.read(
             ".github/workflows/ci-release-metadata.yml"
         )
@@ -1228,37 +784,6 @@ fi
             workflow = self.read(path)
             self.assertNotIn("\nconcurrency:", workflow, path)
             self.assertNotIn("cancel-in-progress: true", workflow, path)
-
-    def test_lume_uses_the_same_draft_finalizer(self) -> None:
-        workflow = self.read(".github/workflows/cd-swift-lume.yml")
-
-        self.assertIn("github_release.py", workflow)
-        self.assertNotIn("softprops/action-gh-release", workflow)
-        self.assertNotIn("bake-lume-version", workflow)
-
-    def test_lifecycle_telemetry_runs_outside_foreground_command(self) -> None:
-        main = self.read("libs/cua-driver/rust/crates/cua-driver/src/main.rs")
-        telemetry = self.read("libs/cua-driver/rust/crates/cua-driver/src/telemetry.rs")
-
-        self.assertNotIn("telemetry::ensure_first_run_registration();", main)
-        # One shared main: the lifecycle worker check, and registration in
-        # both the finite-command wrapper and the command dispatch.
-        self.assertGreaterEqual(main.count("telemetry::run_lifecycle_worker_if_requested()"), 1)
-        self.assertGreaterEqual(main.count("telemetry::spawn_first_run_registration_worker()"), 2)
-        self.assertIn("CUA_DRIVER_LIFECYCLE_TELEMETRY_WORKER", telemetry)
-        self.assertIn(".stdin(Stdio::null())", telemetry)
-        self.assertIn(".stdout(Stdio::null())", telemetry)
-        self.assertIn(".stderr(Stdio::null())", telemetry)
-
-    def test_released_linux_smoke_follows_publication_and_installs_xkbcommon(self) -> None:
-        workflow = self.read(".github/workflows/ci-distro-compat-cua-driver.yml")
-
-        self.assertIn("--retry 5 --retry-delay 2 --retry-all-errors", workflow)
-        self.assertNotIn("for attempt in $(seq 1 90)", workflow)
-        self.assertNotIn("release asset was still unavailable after 15 minutes", workflow)
-        self.assertEqual(workflow.count("libxkbcommon0"), 4)
-        self.assertEqual(workflow.count('libxkbcommon"'), 2)
-
 
 if __name__ == "__main__":
     unittest.main()

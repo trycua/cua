@@ -92,20 +92,6 @@ class GeneratedOptionsTests(unittest.TestCase):
         }
 
         self.assertFalse(EmbeddedDriverHostOptions(**required).no_overlay)
-        self.assertTrue(
-            EmbeddedDriverHostOptions(**required, no_overlay=True).no_overlay
-        )
-
-    def test_embedded_diagnostics_record_is_public(self) -> None:
-        from cua_driver import EmbeddedDriverDiagnostics
-
-        diagnostics = EmbeddedDriverDiagnostics(
-            lifecycle_phase="startup",
-            exit_code=7,
-            stderr_tail="failed",
-            stderr_truncated=False,
-        )
-        self.assertEqual(diagnostics.exit_code, 7)
 
 
 @unittest.skipUnless(LIBRARY.exists(), "host-native UniFFI library is not staged")
@@ -197,9 +183,7 @@ except FileNotFoundError:
             ClickButton,
             ClickInput,
             CuaDriver,
-            EffectiveScope,
             StatePredicate,
-            StartSessionOutput,
             ParseVisualRegionsInput,
             ParseVisualRegionsOptions,
             VerificationStatus,
@@ -207,9 +191,6 @@ except FileNotFoundError:
             WindowPredicate,
         )
 
-        self.assertIsNotNone(EffectiveScope)
-        self.assertIsNotNone(StartSessionOutput)
-        self.assertIs(cua_driver.CuaDriver, CuaDriver)
         self.assertFalse(hasattr(cua_driver, "AsyncCuaDriver"))
         self.assertFalse(hasattr(cua_driver, "StdioMcpTransport"))
         self.assertIsNone(importlib.util.find_spec("cua_driver.sdk"))

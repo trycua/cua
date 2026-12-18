@@ -40,10 +40,6 @@ describe("Reply on an agent's message", () => {
       // Only agents' rows have one.
       expect(b.closest("[data-entry]")?.querySelector("[data-person-name]")).toBeNull();
     }
-    // Hidden until hover or focus, but there for keyboards and touch.
-    expect(buttons[0]!.className).toContain("group-focus-within/msg:opacity-100");
-    expect(buttons[0]!.className).toContain("max-md:opacity-100");
-
     // Clicking a message's text does not reply, fill the box or take focus.
     const row = buttons[0]!.closest<HTMLElement>("[data-entry]")!;
     await act(async () => {

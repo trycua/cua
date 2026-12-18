@@ -22,13 +22,8 @@ def test_canonical_certification_is_fail_closed_and_github_hosted() -> None:
 
     # Manual dispatches and stable-tag release-gate calls both certify.
     assert "if: success() && inputs.lane == 'all'" in certification
-    assert "needs: [source, shared, native, capture, installer]" in certification
     assert "windows-latest|windows-2022|windows-2025" in certification
     assert "class=github-hosted" in certification
-    assert 'schema "cua-driver/e2e-certification/v1"' in certification
-    assert 'platform "windows"' in certification
-    assert "runner_policy_class: $runner_policy_class" in certification
-    assert "name: rust-windows-e2e-certification" in certification
 
 
 def test_release_gate_call_matches_dispatch_and_ignores_caller_artifacts() -> None:

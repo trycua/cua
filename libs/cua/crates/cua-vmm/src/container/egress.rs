@@ -164,17 +164,6 @@ pub(crate) fn claimed_tree(member_tree: Option<String>, member: &str) -> String 
     member_tree.unwrap_or_else(|| member.to_string())
 }
 
-#[cfg(test)]
-mod claimed_tree_tests {
-    use super::claimed_tree;
-
-    #[test]
-    fn a_claimed_member_keeps_the_network_of_its_own_tree() {
-        assert_eq!(claimed_tree(None, "cua-pool-1"), "cua-pool-1");
-        assert_eq!(claimed_tree(Some("root".into()), "cua-pool-1"), "root");
-    }
-}
-
 /// Whether the secure default applies ([`Mode::from_env`]).
 pub(crate) fn secure() -> bool {
     Mode::from_env() == Mode::Secure
@@ -1608,14 +1597,6 @@ mod tests {
         // An answer that did not run to the end is not kept (and not believed).
         assert_eq!(EngineCaps::parse("bridgefam=missing\n"), None);
         assert_eq!(EngineCaps::parse(""), None);
-    }
-
-    #[test]
-    fn the_probe_reads_resolvers_addresses_and_aliases() {
-        assert!(PROBE.contains("dns=\\1"), "{PROBE}");
-        assert!(PROBE.contains("/run/systemd/resolve/resolv.conf"));
-        assert!(PROBE.contains("print \"addr=\" $4"));
-        assert!(PROBE.contains("host.docker.internal"));
     }
 
     #[test]

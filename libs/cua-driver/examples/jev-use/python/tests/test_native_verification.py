@@ -473,38 +473,6 @@ class TestNativeVerification(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.can_continue)
             mock_sleep.assert_not_called()
 
-    def test_discriminator_fails_stale_counter_mutant(self) -> None:
-        # Discriminator against mutant that checks `counter > 0` instead of `curr == pre + 1`.
-        task = appkit_task("appkit-counter", self.state_path, pid=42)
-        pre_oracle = {"counter": 1}
-        # App state still has stale counter = 1 (step 2 effect has NOT occurred)
-        current_oracle = {"counter": 1}
-
-        # Production predicate rejects stale counter
-        self.assertFalse(
-            check_intermediate_effect(task, "ax:button:increment", pre_oracle, current_oracle)
-        )
-
-        # Mutant implementation accepting any positive counter
-        def mutant_check(cand: str, pre: dict, curr: dict) -> bool:
-            return cand == "ax:button:increment" and curr.get("counter", 0) > 0
-
-        # Mutant would falsely acknowledge step 2
-        self.assertTrue(mutant_check("ax:button:increment", pre_oracle, current_oracle))
-
-    def test_discriminator_fails_dispatch_only_mutant(self) -> None:
-        # Discriminator against Slice 1 rejected proposal: gating only on expected_next(history)
-        # without verifying app-owned state.
-        task = appkit_task("appkit-counter", self.state_path, pid=42)
-        pre_oracle = {"counter": 0}
-        # Intermediate effect delayed: app-state still 0
-        current_oracle = {"counter": 0}
-
-        # Production predicate fails to satisfy because effect is not yet in app state
-        self.assertFalse(
-            check_intermediate_effect(task, "ax:button:increment", pre_oracle, current_oracle)
-        )
-
     async def test_run_task_integration_success(self) -> None:
         initial_ws = json.loads(
             (

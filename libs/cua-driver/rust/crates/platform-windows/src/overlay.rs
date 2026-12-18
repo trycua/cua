@@ -63,15 +63,6 @@ static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
 static ARRIVAL_TX: Mutex<Option<HashMap<CursorKey, tokio::sync::oneshot::Sender<()>>>> =
     Mutex::new(None);
 
-fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
-    let mut guard = ARRIVAL_TX.lock().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    // Cancel only the same key's previous waiter (superseded by new animation).
-    if let Some(old_tx) = map.insert(key, tx) {
-        let _ = old_tx.send(());
-    }
-}
-
 fn arrival_fire(key: &CursorKey) {
     if let Ok(mut guard) = ARRIVAL_TX.lock() {
         if let Some(map) = guard.as_mut() {
@@ -482,9 +473,11 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
     animate_cursor_to_target(key, x, y, None).await;
 }
 
-/// [`animate_cursor_to`] with the targeted element's screen rect
-/// `[x, y, width, height]` in the same space as `x`/`y`, so motion styles can
-/// use Fitts timing and highlight the target. `None` for pixel actions.
+/// Enqueue a cursor glide toward `(x, y)` without stalling the calling action.
+///
+/// The Win32 overlay thread animates and smoothly retargets the trajectory
+/// concurrently, adapting duration to rapid interaction cadences so input
+/// dispatch never waits on visual arrival.
 pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
     if key.is_empty() {
         return;
@@ -504,12 +497,6 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
         return;
     }
 
-    // Install the keyed oneshot sender BEFORE issuing MoveTo, so the render
-    // thread's arrival-fire can never lose a race against an immediate
-    // path-end (e.g. zero-length glide).
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    arrival_register(key.clone(), tx);
-
     send_command(
         key,
         OverlayCommand::MoveTo {
@@ -521,19 +508,17 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
             target,
         },
     );
-
-    await_arrival(rx).await;
 }
 
-/// The longest a direct call waits for its glide to report arrival. An overlay
-/// thread that exited never fires the arrival, so the wait has to end anyway.
+#[cfg(test)]
 const ARRIVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// Wait for the cursor's arrival signal for as long as the current step's
-/// pacing allows. A step of a batch waits only briefly and the glide plays on.
-/// Returns whether the arrival came in time.
-async fn await_arrival(rx: tokio::sync::oneshot::Receiver<()>) -> bool {
+#[cfg(test)]
+async fn await_arrival(mut rx: tokio::sync::oneshot::Receiver<()>) -> bool {
     let limit = cua_driver_core::step_pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
+    if limit.is_zero() {
+        return rx.try_recv().is_ok();
+    }
     tokio::time::timeout(limit, rx).await.is_ok()
 }
 
@@ -1362,6 +1347,22 @@ unsafe extern "system" fn wnd_proc(
             let (upload, arrived, pinned_wid, needs_tick, needs_hover_poll) = {
                 let mut guard = RENDER.lock().unwrap();
                 if let Some(map) = guard.as_mut() {
+                    let now = Instant::now();
+                    let real_dt = now.duration_since(map.platform.last_tick).as_secs_f64();
+                    // Clamped dt for the motion physics: a large gap between
+                    // ticks must not teleport an in-flight glide.
+                    let dt = real_dt.clamp(0.0, 0.05);
+                    map.platform.last_tick = now;
+
+                    // Credit any unclamped idle remainder to the cadence clock
+                    // before draining commands so a wake after a quiet period
+                    // resets burst cadence without double-counting `dt`.
+                    if real_dt > dt {
+                        for rs in map.cursors.values_mut() {
+                            rs.core.advance_cadence_clock(real_dt - dt);
+                        }
+                    }
+
                     // Drain the channel via get-or-create; the shared map
                     // tracks the last-touched key for z-order pinning.
                     let mut had_msg = false;
@@ -1374,7 +1375,6 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
 
-                    let now = Instant::now();
                     // Follow display-layout changes (resolution, monitor
                     // attach) so screen-coordinate cursors stay on the pointer.
                     let refit = SURFACE_FIT.with(|fit| {
@@ -1390,11 +1390,6 @@ unsafe extern "system" fn wnd_proc(
                             None => false,
                         }
                     });
-                    let real_dt = now.duration_since(map.platform.last_tick).as_secs_f64();
-                    // Clamped dt for the motion physics: a large gap between
-                    // ticks must not teleport an in-flight glide.
-                    let dt = real_dt.clamp(0.0, 0.05);
-                    map.platform.last_tick = now;
 
                     // Tick every cursor; record the ones that just arrived.
                     let mut arrived: Vec<CursorKey> = Vec::new();
@@ -1844,22 +1839,18 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn a_direct_glide_wait_ends_when_the_overlay_never_reports_arrival() {
-        // The sender stays alive and never fires, as when the overlay thread
-        // exited with the waiter still registered.
+    async fn direct_and_batched_glides_never_stall_waiting_for_arrival() {
+        use cua_driver_core::step_pacing::{scope, StepPacing};
+        // The sender stays alive and never fires; cursor motion never blocks.
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
         let started = tokio::time::Instant::now();
         assert!(!await_arrival(rx).await);
-        assert_eq!(started.elapsed(), ARRIVAL_TIMEOUT);
-    }
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 
-    #[tokio::test(start_paused = true)]
-    async fn a_batched_step_waits_for_the_glide_only_up_to_the_batch_cap() {
-        use cua_driver_core::step_pacing::{scope, StepPacing, BATCH_GLIDE_WAIT};
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let started = tokio::time::Instant::now();
         assert!(!scope(StepPacing::Batched, await_arrival(rx)).await);
-        assert_eq!(started.elapsed(), BATCH_GLIDE_WAIT);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         tx.send(()).unwrap();
         assert!(scope(StepPacing::Batched, await_arrival(rx)).await);

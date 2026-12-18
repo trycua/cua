@@ -422,6 +422,8 @@ pub(crate) async fn overlay_glide_to(key: &str, sx: f64, sy: f64) {
 
 /// [`overlay_glide_to`] with the targeted element's screen rect
 /// `[x, y, width, height]` (same space as `sx`/`sy`); `None` for pixel actions.
+///
+/// Enqueues the overlay glide without stalling the calling input action.
 pub(crate) async fn overlay_glide_to_target(key: &str, sx: f64, sy: f64, target: Option<[f64; 4]>) {
     if key.is_empty() {
         return;
@@ -436,32 +438,6 @@ pub(crate) async fn overlay_glide_to_target(key: &str, sx: f64, sy: f64, target:
             key.to_owned(),
             cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
         );
-        return;
-    }
-    // Fixed-duration glide → decouple the click from the render thread. When
-    // `glide_duration_ms > 0` the path completes in exactly that wall-clock time
-    // (see render_state::tick_motion), so instead of `await`-ing the render
-    // thread's arrival oneshot — which couples click latency to overlay FPS and
-    // degrades under many concurrent cursors — we fire the move and sleep the
-    // known duration. The click then lands a deterministic time after dispatch
-    // regardless of render load, while the cursor still animates visually on the
-    // render thread. Speed-based glides (`== 0`, the default) keep the precise
-    // arrival-await since their duration depends on distance.
-    let motion = crate::overlay::current_motion(key);
-    if motion.glide_duration_ms > 0.0 {
-        crate::overlay::send_command(
-            key.to_owned(),
-            cursor_overlay::OverlayCommand::MoveTo {
-                x: sx,
-                y: sy,
-                end_heading_radians: std::f64::consts::FRAC_PI_4,
-                target,
-            },
-        );
-        tokio::time::sleep(cua_driver_core::step_pacing::glide_wait_limit(
-            std::time::Duration::from_millis(motion.glide_duration_ms as u64),
-        ))
-        .await;
         return;
     }
     crate::overlay::animate_cursor_to_target(key.to_owned(), sx, sy, target).await;

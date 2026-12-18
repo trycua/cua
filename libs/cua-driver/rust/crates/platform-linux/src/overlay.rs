@@ -84,6 +84,7 @@ static ARRIVAL_TX: Mutex<Option<HashMap<CursorKey, tokio::sync::oneshot::Sender<
 static X11_RANDR_REPAIR_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
 fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
     let mut guard = ARRIVAL_TX.lock().unwrap();
     let map = guard.get_or_insert_with(HashMap::new);
@@ -99,7 +100,6 @@ pub(crate) fn arrival_fire(key: &CursorKey) {
         if let Some(map) = guard.as_mut() {
             if let Some(tx) = map.remove(key) {
                 let _ = tx.send(());
-                ARRIVAL_DEGRADED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -476,7 +476,7 @@ impl OverlayRoute {
 /// before acting anyway. The layer-shell renderer connects lazily and paints
 /// in software, so its first glide can lag the planned duration; a renderer
 /// that failed mid-glide must not stall input.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn wayland_arrival_budget(glide_duration_ms: f64) -> Duration {
     let glide = if glide_duration_ms.is_finite() {
         glide_duration_ms.clamp(0.0, 5_000.0)
@@ -890,9 +890,11 @@ pub async fn animate_cursor_to_for(key: CursorKey, x: f64, y: f64) {
     animate_cursor_to_target_for(key, x, y, None).await;
 }
 
-/// [`animate_cursor_to_for`] with the targeted element's screen rect
-/// `[x, y, width, height]` in the same space as `x`/`y`, so motion styles can
-/// use Fitts timing and highlight the target. `None` for pixel actions.
+/// Enqueue a cursor glide toward `(x, y)` without stalling the calling action.
+///
+/// The overlay renderer animates and smoothly retargets the cursor trajectory
+/// concurrently on its own thread, adapting duration to rapid interaction
+/// cadences so input dispatch is never held up waiting for arrival.
 pub async fn animate_cursor_to_target_for(
     key: CursorKey,
     x: f64,
@@ -914,65 +916,16 @@ pub async fn animate_cursor_to_target_for(
         return;
     }
 
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    arrival_register(key.clone(), tx);
-
-    if !try_send_command_for(
-        key.clone(),
+    let _ = try_send_command_for(
+        key,
         OverlayCommand::MoveTo {
             x,
             y,
             end_heading_radians: std::f64::consts::FRAC_PI_4,
             target,
         },
-    ) {
-        // A full or disconnected channel cannot ever produce an arrival. Drop
-        // the registered sender now so this async operation cannot hang.
-        arrival_cancel(&key);
-        return;
-    }
-
-    #[cfg(target_os = "linux")]
-    if crate::wayland::is_wayland() {
-        let budget = wayland_arrival_budget(current_motion_for(&key).glide_duration_ms);
-        if tokio::time::timeout(budget, rx).await.is_err() {
-            tracing::debug!(key = %key, "overlay: Wayland glide arrival timed out");
-            arrival_cancel(&key);
-        }
-        return;
-    }
-    if ARRIVAL_DEGRADED.load(std::sync::atomic::Ordering::Relaxed) {
-        // The renderer already failed to report one arrival. Keep the glide
-        // fire-and-forget until it proves itself again rather than charging
-        // every action the full cap.
-        arrival_cancel(&key);
-        return;
-    }
-    match tokio::time::timeout(ARRIVAL_WAIT_CAP, rx).await {
-        Ok(_) => {}
-        Err(_elapsed) => {
-            arrival_cancel(&key);
-            ARRIVAL_DEGRADED.store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!(
-                key = %key,
-                cap_ms = ARRIVAL_WAIT_CAP.as_millis() as u64,
-                "overlay: cursor glide did not report arrival in time;                  continuing without waiting (further glides are fire-and-forget                  until the renderer reports an arrival again)"
-            );
-        }
-    }
+    );
 }
-
-/// Upper bound on how long an input action waits for its agent-cursor glide
-/// to land. The glide is cosmetic: a renderer that never reports arrival
-/// (deferred paints, a dropped MoveTo, a stalled X11 overlay thread) must not
-/// hold the tool call — and, since the stdio transport handles requests one
-/// at a time, every later tool call — open indefinitely. Sized above the
-/// longest legal glide (`glide_duration_ms` ≤ 5000; speed-based glides cross
-/// a 4K diagonal in ≈5 s at 900 px/s).
-const ARRIVAL_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(5_500);
-
-/// Latched once an arrival wait expired; cleared by the next real arrival.
-static ARRIVAL_DEGRADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn remove_cursor(key: CursorKey) {
     if key.is_empty() {
@@ -5086,14 +5039,13 @@ mod tests {
         ));
     }
 
-    /// Regression: a MoveTo whose arrival the renderer never reports (the
-    /// GIMP menu-item element click wedged the whole stdio daemon this way)
-    /// must not hold the awaiting tool call open; the wait is capped and the
-    /// registration is dropped.
+    /// Regression: `animate_cursor_to_for` never stalls the calling action
+    /// waiting for an overlay arrival signal, even when no renderer drains
+    /// `CMD_TX`.
     #[tokio::test(start_paused = true)]
-    async fn unreported_arrival_releases_the_waiter_after_the_cap() {
+    async fn animate_cursor_never_stalls_waiting_for_arrival() {
         init(CursorConfig::default());
-        let key = "arrival-cap-regression".to_owned();
+        let key = "nonblocking-glide-regression".to_owned();
         {
             let mut guard = RENDER.lock().unwrap();
             let map = guard.get_or_insert_with(default_render_map);
@@ -5103,30 +5055,18 @@ mod tests {
             rs.core.pos = (10.0, 10.0);
             rs.core.placed = true;
         }
-        ARRIVAL_DEGRADED.store(false, std::sync::atomic::Ordering::Relaxed);
         let started = tokio::time::Instant::now();
         // Nobody drains CMD_TX here, so no arrival can ever fire.
-        tokio::time::timeout(
-            ARRIVAL_WAIT_CAP + Duration::from_secs(5),
-            animate_cursor_to_for(key.clone(), 60.0, 60.0),
-        )
-        .await
-        .expect("glide wait must be bounded");
-        assert!(started.elapsed() >= ARRIVAL_WAIT_CAP);
+        animate_cursor_to_for(key.clone(), 60.0, 60.0).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
         assert!(ARRIVAL_TX
             .lock()
             .unwrap()
             .as_ref()
             .is_none_or(|map| !map.contains_key(&key)));
-        // Degraded: the next glide returns without waiting at all.
-        let started = tokio::time::Instant::now();
+        // Consecutive rapid moves return immediately with zero wait too.
         animate_cursor_to_for(key.clone(), 20.0, 20.0).await;
-        assert!(started.elapsed() < Duration::from_millis(100));
-        // A real arrival re-arms the wait.
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        arrival_register(key.clone(), tx);
-        arrival_fire(&key);
-        assert!(!ARRIVAL_DEGRADED.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]

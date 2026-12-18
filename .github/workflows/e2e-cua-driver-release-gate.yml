@@ -22,8 +22,12 @@ name: "E2E: Cua Driver release gate"
 #
 # A PR gets the quick lane when the `e2e-gate` label is present or it touches the
 # gated paths (.github/scripts/cua_driver_e2e_gate_paths.py: any driver crate,
-# test app, build input, fixture or this gate; docs and changelogs are excluded). release-please PRs
-# skip the lanes unless labelled.
+# test app, build input, fixture or this gate; docs and changelogs are excluded).
+# A cua-driver-rs Release Please PR skips the lanes on the PR, in the merge queue
+# and on its push to main, because the stable tag run reruns every lane on that
+# exact commit; .github/scripts/cua_driver_release_pr_skip.py grants the skip only
+# to the release bot's PR from the exact cua-driver-rs release branch that changes
+# nothing but the release files, and the e2e-gate label still runs the lanes.
 #
 # A full run that fails on main alerts (workflow-failure-alerts.yml, Alertmanager)
 # and opens or updates ONE tracking issue (the nightly-report job). The break is
@@ -53,6 +57,7 @@ on:
       - "libs/cua-driver/**"
       - "scripts/ci/**"
       - ".github/scripts/cua_driver_e2e_gate_paths.py"
+      - ".github/scripts/cua_driver_release_pr_skip.py"
       - ".github/workflows/e2e-rust-*.yml"
       - ".github/workflows/e2e-cua-driver-release-gate.yml"
   pull_request:
@@ -104,8 +109,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.sha }}
@@ -129,27 +133,25 @@ jobs:
             (( $(grep -c . <<< "$out") < 300 )) || return 0
             printf '%s\n' "$out"
           }
-          compare_commit_count() {
-            gh api "repos/$REPO/compare/$1...$2" --jq '.total_commits // 0' 2>/dev/null || echo 0
-          }
-          is_release_please_pr() {
-            local pr="$1" info head_repo head_ref pr_labels
-            info=$(gh api "repos/$REPO/pulls/$pr" --jq '[(.head.repo.full_name // ""), (.head.ref // ""), ([.labels[].name] | join(","))] | @tsv' 2>/dev/null) || return 1
-            IFS=$'\t' read -r head_repo head_ref pr_labels <<< "$info"
-            [[ "$head_repo" == "$REPO" && "$head_ref" == release-please--branches--* && ",$pr_labels," != *",e2e-gate,"* ]]
+          # A cua-driver-rs Release Please change: the stable tag run in cd-rust-cua-driver.yml reruns every
+          # lane on its exact merge commit, so the PR, queue and push runs would only repeat it. The helper
+          # prints `skip: <reason>` only after checking the PR's author, branch, base, labels and its full
+          # changed-file list (see the script); every other answer, a missing script included, runs the lanes.
+          release_skip() {
+            local verdict=""
+            if [[ -f .github/scripts/cua_driver_release_pr_skip.py ]]; then
+              verdict=$(python3 .github/scripts/cua_driver_release_pr_skip.py) || verdict=""
+            fi
+            echo "release check: ${verdict:-not available}" >&2
+            [[ "$verdict" == "skip: "* && "$verdict" != *$'\n'* ]] || return 1
+            printf '%s' "${verdict#skip: }"
           }
           if [[ "$EVENT" == push ]]; then
             # Post-merge: the full suite when the pushed commits touch a gated path. The paths
             # filter of the trigger is broad (all of libs/cua-driver); this narrows it to the
             # globs the PR gate uses. Anything we cannot read runs the suite.
-            if [[ ! "$PUSH_BEFORE" =~ ^0+$ ]] && [[ "$(compare_commit_count "$PUSH_BEFORE" "$PUSH_AFTER")" == 1 ]]; then
-              pr_num=$(gh api "repos/$REPO/commits/$PUSH_AFTER/pulls" --jq 'if length == 1 then .[0].number else empty end' 2>/dev/null || true)
-              if [[ "$pr_num" =~ ^[0-9]+$ ]] && is_release_please_pr "$pr_num"; then
-                # Release Please cuts the tag on this exact commit and cd-rust-cua-driver.yml
-                # runs the full E2E gate on that tag; running a second full matrix on push
-                # duplicates every macOS/Linux/Windows runner right as the release starts.
-                emit false post-merge "release-please release commit #$pr_num (the tag release gate runs the lanes)"; exit 0
-              fi
+            if reason=$(release_skip); then
+              emit false post-merge "$reason"; exit 0
             fi
             files=$(compare_files "$PUSH_BEFORE" "$PUSH_AFTER")
             if [[ -z "$files" || "$PUSH_BEFORE" =~ ^0+$ ]]; then
@@ -169,13 +171,8 @@ jobs:
           if [[ "$EVENT" == merge_group ]]; then
             # The merged result of the queued pull requests, when they touch a gated path. Anything we
             # cannot read runs the lanes.
-            if [[ "${QUEUE_REF:-}" =~ /pr-([0-9]+) ]] && [[ "$(compare_commit_count "$QUEUE_BASE" "$QUEUE_HEAD")" == 1 ]]; then
-              pr_num="${BASH_REMATCH[1]}"
-              if is_release_please_pr "$pr_num"; then
-                # Mirror the pull_request rule: a solo Release Please PR only bumps versions,
-                # changelogs and lockfiles, and the tag run certifies the exact release commit.
-                emit false queue "release-please PR #$pr_num in merge queue (the tag release gate runs the lanes)"; exit 0
-              fi
+            if reason=$(release_skip); then
+              emit false queue "$reason"; exit 0
             fi
             files=$(compare_files "$QUEUE_BASE" "$QUEUE_HEAD")
             if [[ -z "$files" || ! -f .github/scripts/cua_driver_e2e_gate_paths.py ]]; then
@@ -199,14 +196,11 @@ jobs:
           if [[ "$PR_DRAFT" == true ]]; then
             emit false pr "draft PR without the e2e-gate label"; exit 0
           fi
-          files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
-          if [[ "$PR_HEAD_REPO" == "$REPO" && "$PR_HEAD_REF" == release-please--branches--* ]]; then
-            # Release PRs only change versions, changelogs and lockfiles. The
-            # tag run in cd-rust-cua-driver.yml runs every lane on the exact
-            # release commit and blocks publishing, so the PR skips them.
+          if reason=$(release_skip); then
             # Add the e2e-gate label to run the lanes on a release PR anyway.
-            emit false pr "release-please PR (the tag release gate runs the lanes)"; exit 0
+            emit false pr "$reason"; exit 0
           fi
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
           if [[ ! -f .github/scripts/cua_driver_e2e_gate_paths.py ]]; then
             # Bootstrap: the base branch does not carry the path script until
             # this workflow merges. Label, schedule and release PRs still gate.

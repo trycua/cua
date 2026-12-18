@@ -41,71 +41,6 @@ class QuickLane(unittest.TestCase):
         self.assertEqual(files("seq 300"), [])
         self.assertEqual(len(files("seq 299")), 299)
 
-    def test_release_please_skips_redundant_merge_queue_and_push_e2e(self):
-        import os
-        import subprocess
-        import tempfile
-        import yaml
-
-        wf = yaml.safe_load(GATE)
-        decide_step = next(s for s in wf["jobs"]["decide"]["steps"] if s.get("id") == "decide")
-        script = decide_step["run"]
-
-        def run_decide(event: str, *, commits: int, pr_head_repo: str = "o/r",
-                       pr_head_ref: str = "release-please--branches--main--components--cua-driver-rs",
-                       pr_labels: str = "", queue_ref: str = "refs/heads/gh-readonly-queue/main/pr-9748-abc"):
-            with tempfile.TemporaryDirectory() as d:
-                out_file = Path(d) / "github_output"
-                out_file.touch()
-                gh = Path(d) / "gh"
-                gh.write_text(
-                    "#!/bin/bash\n"
-                    "case \"$*\" in\n"
-                    "  *'/compare/'*'.total_commits'*) echo \"$STUB_COMMITS\" ;;\n"
-                    "  *'/compare/'*) printf 'libs/cua-driver/rust/Cargo.toml\\n' ;;\n"
-                    "  *'/commits/'*'/pulls'*) echo 9748 ;;\n"
-                    "  *'/pulls/'*) printf '%s\\t%s\\t%s\\n' \"$STUB_HEAD_REPO\" \"$STUB_HEAD_REF\" \"$STUB_LABELS\" ;;\n"
-                    "esac\n",
-                    encoding="utf-8",
-                )
-                gh.chmod(0o755)
-                env = {
-                    **os.environ,
-                    "PATH": f"{d}:{os.environ['PATH']}",
-                    "GITHUB_OUTPUT": str(out_file),
-                    "GITHUB_REF_NAME": "main",
-                    "REPO": "o/r",
-                    "EVENT": event,
-                    "PUSH_BEFORE": "1111111",
-                    "PUSH_AFTER": "2222222",
-                    "QUEUE_BASE": "1111111",
-                    "QUEUE_HEAD": "2222222",
-                    "QUEUE_REF": queue_ref,
-                    "STUB_COMMITS": str(commits),
-                    "STUB_HEAD_REPO": pr_head_repo,
-                    "STUB_HEAD_REF": pr_head_ref,
-                    "STUB_LABELS": pr_labels,
-                }
-                res = subprocess.run(
-                    ["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True, check=True
-                )
-                return dict(line.split("=", 1) for line in out_file.read_text().splitlines()), res.stdout
-
-        # Solo Release Please PR in merge_group skips E2E (the tag gate runs all lanes).
-        out, _ = run_decide("merge_group", commits=1)
-        self.assertEqual(out["run"], "false")
-
-        # Batched merge_group (2 commits), e2e-gate label, or non-RP branch still runs E2E.
-        self.assertEqual(run_decide("merge_group", commits=2)[0]["run"], "true")
-        self.assertEqual(run_decide("merge_group", commits=1, pr_labels="e2e-gate")[0]["run"], "true")
-        self.assertEqual(run_decide("merge_group", commits=1, pr_head_ref="feat/driver")[0]["run"], "true")
-        self.assertEqual(run_decide("merge_group", commits=1, pr_head_repo="fork/r")[0]["run"], "true")
-
-        # Solo Release Please merge commit on push skips duplicate post-merge E2E; normal pushes still run.
-        self.assertEqual(run_decide("push", commits=1)[0]["run"], "false")
-        self.assertEqual(run_decide("push", commits=2)[0]["run"], "true")
-        self.assertEqual(run_decide("push", commits=1, pr_head_ref="feat/driver")[0]["run"], "true")
-
     def test_release_gate_still_runs_every_lane_on_the_tag_sha(self):
         for wf in ("e2e-rust-linux.yml", "e2e-rust-windows.yml", "e2e-rust-macos.yml", "e2e-rust-standalone-browsers.yml"):
             self.assertIn(f"uses: ./.github/workflows/{wf}", CD)
@@ -115,6 +50,353 @@ class QuickLane(unittest.TestCase):
                 self.assertNotIn("harness_filter", body)
                 self.assertNotIn("quick", body)
                 self.assertNotRegex(body, r"lane:\s")
+
+
+
+# --- The cua-driver-rs Release Please skip (.github/scripts/cua_driver_release_pr_skip.py) ---
+
+import copy
+import importlib.util
+import json
+import os
+import subprocess
+import tempfile
+
+_SPEC = importlib.util.spec_from_file_location(
+    "cua_driver_release_pr_skip", ROOT / ".github/scripts/cua_driver_release_pr_skip.py"
+)
+skipper = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(skipper)
+
+REPO = "o/r"
+PR = 9748
+BEFORE = "1" * 40
+AFTER = "2" * 40
+PR_HEAD = "3" * 40
+QUEUE_REF = f"refs/heads/gh-readonly-queue/main/pr-{PR}-{'4' * 40}"
+# The files the real cua-driver-rs 0.77.0 release PR changed.
+RELEASE = sorted(skipper.RELEASE_FILES)
+
+
+def release_pr(**over):
+    pr = {
+        "number": PR,
+        "state": "open",
+        "draft": False,
+        "merged": False,
+        "merge_commit_sha": None,
+        "user": {"login": "cua-release-bot[bot]"},
+        "base": {"ref": "main"},
+        "head": {"ref": skipper.RELEASE_BRANCH, "sha": PR_HEAD, "repo": {"full_name": REPO}},
+        "labels": [{"name": "autorelease: pending"}],
+        "changed_files": len(RELEASE),
+    }
+    pr.update(over)
+    return pr
+
+
+def merged_pr(**over):
+    return release_pr(**{"state": "closed", "merged": True, "merge_commit_sha": AFTER,
+                         "labels": [{"name": "autorelease: tagged"}], **over})
+
+
+def compare(files, commits=1, status="ahead"):
+    return {"status": status, "ahead_by": commits, "total_commits": commits,
+            "files": [{"filename": f} for f in files]}
+
+
+def world(event, *, pr=None, files=None, commits=1, pulls=None, broken=()):
+    """API answers for one event: path -> JSON body, or an exception for each path in `broken`."""
+    files = RELEASE if files is None else files
+    responses = {}
+    if event == "pull_request":
+        responses[f"repos/{REPO}/pulls/{PR}"] = release_pr() if pr is None else pr
+        for page in range(1, 5):
+            chunk = files[(page - 1) * 100: page * 100]
+            responses[f"repos/{REPO}/pulls/{PR}/files?per_page=100&page={page}"] = [{"filename": f} for f in chunk]
+    elif event == "merge_group":
+        responses[f"repos/{REPO}/pulls/{PR}"] = release_pr() if pr is None else pr
+        responses[f"repos/{REPO}/compare/{BEFORE}...{AFTER}"] = compare(files, commits)
+    elif event == "push":
+        responses[f"repos/{REPO}/pulls/{PR}"] = merged_pr() if pr is None else pr
+        responses[f"repos/{REPO}/compare/{BEFORE}...{AFTER}"] = compare(files, commits)
+        responses[f"repos/{REPO}/commits/{AFTER}/pulls"] = [{"number": PR}] if pulls is None else pulls
+    for path in broken:
+        responses[path] = skipper.Refuse(f"HTTP 502 {path}")
+    return responses
+
+
+def env_for(event, **over):
+    env = {"EVENT": event, "REPO": REPO, "PR_NUMBER": "", "PR_HEAD_SHA": "", "QUEUE_REF": "",
+           "QUEUE_BASE": "", "QUEUE_HEAD": "", "PUSH_BEFORE": "", "PUSH_AFTER": ""}
+    if event == "pull_request":
+        env.update(PR_NUMBER=str(PR), PR_HEAD_SHA=PR_HEAD)
+    elif event == "merge_group":
+        env.update(QUEUE_REF=QUEUE_REF, QUEUE_BASE=BEFORE, QUEUE_HEAD=AFTER)
+    elif event == "push":
+        env.update(PUSH_BEFORE=BEFORE, PUSH_AFTER=AFTER)
+    env.update(over)
+    return env
+
+
+def verdict(event, env=None, **kw):
+    """`skip` or `run` for one event, as the helper decides it."""
+    responses = world(event, **kw)
+
+    def api(path):
+        if path not in responses:
+            raise skipper.Refuse(f"HTTP 404 {path}")
+        body = responses[path]
+        if isinstance(body, Exception):
+            raise body
+        return copy.deepcopy(body)
+
+    try:
+        skipper.decide(env_for(event, **(env or {})), api)
+    except skipper.Refuse:
+        return "run"
+    return "skip"
+
+
+EVENTS = ("pull_request", "merge_group", "push")
+
+
+def base_pr(event):
+    return merged_pr if event == "push" else release_pr
+
+
+class ReleasePleaseSkip(unittest.TestCase):
+    def test_a_real_cua_driver_rs_release_skips_on_every_event(self):
+        for event in EVENTS:
+            self.assertEqual(verdict(event), "skip", event)
+        # Release Please swaps `pending` for `tagged` right after the merge; the push may see either.
+        self.assertEqual(verdict("push", pr=merged_pr(labels=[{"name": "autorelease: pending"}])), "skip")
+
+    def test_allowlist_is_what_release_please_writes_for_cua_driver_rs(self):
+        config = json.loads((ROOT / "release-please-config.json").read_text())
+        pkg_dir = "libs/cua-driver"
+        pkg = config["packages"][pkg_dir]
+        self.assertEqual(pkg["component"], "cua-driver-rs")
+        expected = {".release-please-manifest.json", f"{pkg_dir}/{pkg['version-file']}",
+                    f"{pkg_dir}/{pkg['changelog-path']}"}
+        for extra in pkg["extra-files"]:
+            path = extra["path"]
+            expected.add(path.lstrip("/") if path.startswith("/") else f"{pkg_dir}/{path}")
+        # release-please.yml then synchronizes the lockfiles for a driver release.
+        rp = (WF / "release-please.yml").read_text()
+        block = rp[rp.index('elif [[ "$DRIVER" == "true" ]]; then'):]
+        block = block[:block.index("COMMIT_MESSAGE=")]
+        add = re.search(r"git add ((?:[^\n]*\\\n)*[^\n]*)", block).group(1).replace("\\\n", " ").split()
+        for pattern in add:
+            matches = sorted(str(m.relative_to(ROOT)) for m in ROOT.glob(pattern))
+            self.assertTrue(matches, pattern)
+            expected.update(matches)
+        self.assertEqual(set(skipper.RELEASE_FILES), expected)
+        self.assertEqual(skipper.RELEASE_BRANCH, f"release-please--branches--main--components--{pkg['component']}")
+
+    def test_any_change_outside_the_release_files_runs(self):
+        for extra in ("libs/cua-driver/rust/crates/platform-macos/src/tools/type_text.rs",
+                      ".github/workflows/e2e-cua-driver-release-gate.yml",
+                      ".github/workflows/cd-rust-cua-driver.yml",
+                      ".github/scripts/cua_driver_e2e_gate_paths.py",
+                      ".github/scripts/cua_driver_release_pr_skip.py",
+                      "libs/cua-driver/rust/crates/cua-perception/VERSION",
+                      "scripts/ci/macos/run-rust-e2e.sh"):
+            files = RELEASE + [extra]
+            for event in EVENTS:
+                pr = base_pr(event)(changed_files=len(files))
+                self.assertEqual(verdict(event, files=files, pr=pr), "run", (event, extra))
+
+    def test_a_partial_or_unreadable_file_list_runs(self):
+        no_version = [f for f in RELEASE if f != skipper.VERSION_FILE]
+        # 300 files or more: the list may be cut off, even when every name repeats a release file.
+        big = [RELEASE[i % len(RELEASE)] for i in range(300)]
+        for event in EVENTS:
+            for files in ([], no_version, big):
+                pr = base_pr(event)(changed_files=len(files))
+                self.assertEqual(verdict(event, files=files, pr=pr), "run", (event, len(files)))
+        # A PR whose file pages disagree with its own count.
+        self.assertEqual(verdict("pull_request", pr=release_pr(changed_files=len(RELEASE) + 1)), "run")
+        self.assertEqual(verdict("pull_request", pr=release_pr(changed_files=None)), "run")
+
+    def test_api_errors_run(self):
+        paths = {
+            "pull_request": [f"repos/{REPO}/pulls/{PR}", f"repos/{REPO}/pulls/{PR}/files?per_page=100&page=1"],
+            "merge_group": [f"repos/{REPO}/pulls/{PR}", f"repos/{REPO}/compare/{BEFORE}...{AFTER}"],
+            "push": [f"repos/{REPO}/pulls/{PR}", f"repos/{REPO}/compare/{BEFORE}...{AFTER}",
+                     f"repos/{REPO}/commits/{AFTER}/pulls"],
+        }
+        for event, broken in paths.items():
+            for path in broken:
+                self.assertEqual(verdict(event, broken=[path]), "run", (event, path))
+
+    def test_provenance_must_be_the_release_bots_exact_cua_driver_rs_branch(self):
+        def head(ref=skipper.RELEASE_BRANCH, repo={"full_name": REPO}):
+            return {"head": {"ref": ref, "sha": PR_HEAD, "repo": repo}}
+
+        bad = {
+            "wrong author": {"user": {"login": "someone"}},
+            "lookalike bot": {"user": {"login": "cua-release-bot"}},
+            "base not main": {"base": {"ref": "release/1.x"}},
+            "draft": {"draft": True},
+            "draft unknown": {"draft": None},
+            "fork head": head(repo={"full_name": "fork/r"}),
+            "null head repo": head(repo=None),
+            "empty head repo": head(repo={"full_name": ""}),
+            "cua-perception branch": head(ref="release-please--branches--main--components--cua-perception"),
+            "lookalike suffix": head(ref="release-please--branches--main--fake"),
+            "extended branch": head(ref=skipper.RELEASE_BRANCH + "-x"),
+            "e2e-gate label": {"labels": [{"name": "autorelease: pending"}, {"name": "e2e-gate"}]},
+            "e2e-gate label first": {"labels": [{"name": "e2e-gate"}, {"name": "autorelease: pending"}]},
+            "no autorelease label": {"labels": []},
+            "unreadable labels": {"labels": None},
+        }
+        for name, over in bad.items():
+            for event in EVENTS:
+                self.assertEqual(verdict(event, pr=base_pr(event)(**over)), "run", (event, name))
+        # Before the merge, only `autorelease: pending` qualifies.
+        tagged = [{"name": "autorelease: tagged"}]
+        self.assertEqual(verdict("pull_request", pr=release_pr(labels=tagged)), "run")
+        self.assertEqual(verdict("merge_group", pr=release_pr(labels=tagged)), "run")
+
+    def test_pull_request_identity(self):
+        self.assertEqual(verdict("pull_request", pr=release_pr(state="closed")), "run")
+        self.assertEqual(verdict("pull_request", pr=release_pr(number=PR + 1)), "run")
+        # The PR moved after the event: its files are not the commit being gated.
+        self.assertEqual(verdict("pull_request", env={"PR_HEAD_SHA": "5" * 40}), "run")
+        self.assertEqual(verdict("pull_request", env={"PR_HEAD_SHA": ""}), "run")
+        self.assertEqual(verdict("pull_request", env={"PR_NUMBER": ""}), "run")
+
+    def test_merge_group_identity(self):
+        for ref in ("refs/heads/gh-readonly-queue/main/pr-9748",
+                    "refs/heads/gh-readonly-queue/release/pr-9748-abc123",
+                    "refs/heads/gh-readonly-queue/main/pr-9748-abc123/x",
+                    "refs/heads/gh-readonly-queue/main/pr-9748-XYZ",
+                    "refs/heads/feature/pr-9748-abc123",
+                    "x/refs/heads/gh-readonly-queue/main/pr-9748-abc123",
+                    ""):
+            self.assertEqual(verdict("merge_group", env={"QUEUE_REF": ref}), "run", ref)
+        # A batched queue entry is more than one commit.
+        self.assertEqual(verdict("merge_group", commits=2), "run")
+        self.assertEqual(verdict("merge_group", pr=release_pr(state="closed")), "run")
+
+    def test_push_identity(self):
+        self.assertEqual(verdict("push", env={"PUSH_BEFORE": "0" * 40}), "run")
+        self.assertEqual(verdict("push", env={"PUSH_BEFORE": ""}), "run")
+        self.assertEqual(verdict("push", commits=2), "run")
+        self.assertEqual(verdict("push", pulls=[]), "run")
+        self.assertEqual(verdict("push", pulls=[{"number": PR}, {"number": PR + 1}]), "run")
+        self.assertEqual(verdict("push", pulls=[{"number": str(PR)}]), "run")
+        self.assertEqual(verdict("push", pr=merged_pr(merged=False)), "run")
+        self.assertEqual(verdict("push", pr=merged_pr(merge_commit_sha="6" * 40)), "run")
+        self.assertEqual(verdict("push", pr=merged_pr(base={"ref": "dev"})), "run")
+        self.assertEqual(verdict("pull_request", env={"EVENT": "schedule"}), "run")
+
+
+def decide_step_script() -> str:
+    import yaml
+    steps = yaml.safe_load(GATE)["jobs"]["decide"]["steps"]
+    return next(s for s in steps if s.get("id") == "decide")["run"]
+
+
+# `gh api [--paginate] [--jq EXPR] PATH`, answered from a JSON map of path -> body (null: HTTP error).
+GH_STUB = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+assert args[0] == "api", args
+args = args[1:]
+jq = None
+rest = []
+while args:
+    a = args.pop(0)
+    if a == "--paginate":
+        continue
+    if a == "--jq":
+        jq = args.pop(0)
+        continue
+    rest.append(a)
+path = rest[0]
+with open(os.environ["GH_STUB_RESPONSES"]) as fh:
+    bodies = json.load(fh)
+if path.endswith("/files?per_page=100"):
+    path += "&page=1"
+body = bodies.get(path)
+if body is None:
+    sys.stderr.write("HTTP 502\\n")
+    sys.exit(1)
+if jq is None:
+    print(json.dumps(body))
+elif jq == ".files[].filename":
+    print("\\n".join(f["filename"] for f in body["files"]))
+elif jq == ".[].filename":
+    print("\\n".join(f["filename"] for f in body))
+else:
+    sys.exit(f"unsupported jq {jq}")
+"""
+
+
+def run_decide(event, responses, *, cwd=ROOT):
+    """Run the workflow's decide step with a `gh` stub that answers from `responses`."""
+    with tempfile.TemporaryDirectory() as d:
+        fixtures = Path(d) / "responses.json"
+        fixtures.write_text(json.dumps({k: (None if isinstance(v, Exception) else v) for k, v in responses.items()}))
+        gh = Path(d) / "gh"
+        gh.write_text(GH_STUB, encoding="utf-8")
+        gh.chmod(0o755)
+        out = Path(d) / "github_output"
+        out.touch()
+        env = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(out),
+               "GITHUB_REF_NAME": "main", "GH_STUB_RESPONSES": str(fixtures), "PR_DRAFT": "false",
+               "PR_LABELS": "[]", **env_for(event)}
+        res = subprocess.run(["bash", "-c", decide_step_script()], cwd=cwd, env=env, capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+class ReleasePleaseSkipInTheWorkflow(unittest.TestCase):
+    def test_the_decide_step_skips_only_a_real_cua_driver_rs_release(self):
+        mode = {"pull_request": "pr", "merge_group": "queue", "push": "post-merge"}
+        for event in EVENTS:
+            out = run_decide(event, world(event))
+            self.assertEqual((out["run"], out["mode"]), ("false", mode[event]), (event, out))
+            self.assertIn(f"#{PR}", out["reason"])
+
+    def test_the_decide_step_runs_the_lanes_for_lookalikes(self):
+        rs = RELEASE + ["libs/cua-driver/rust/crates/platform-macos/src/tools/type_text.rs"]
+        for event in EVENTS:
+            pr = base_pr(event)
+
+            def head(ref=skipper.RELEASE_BRANCH, repo={"full_name": REPO}):
+                return {"head": {"ref": ref, "sha": PR_HEAD, "repo": repo}}
+
+            cases = {
+                "touches a .rs file": world(event, files=rs, pr=pr(changed_files=len(rs))),
+                "e2e-gate label": world(event, pr=pr(labels=[{"name": "autorelease: pending"},
+                                                            {"name": "e2e-gate"}])),
+                "fork": world(event, pr=pr(**head(repo={"full_name": "fork/r"}))),
+                "null head repo": world(event, pr=pr(**head(repo=None))),
+                "cua-perception": world(event, pr=pr(**head(
+                    ref="release-please--branches--main--components--cua-perception"))),
+            }
+            for name, responses in cases.items():
+                # The release files include gated paths (the driver Cargo.toml and Cargo.lock), so
+                # once the skip is refused the normal path rule runs the lanes.
+                out = run_decide(event, responses)
+                self.assertEqual(out["run"], "true", (event, name, out))
+
+    def test_without_the_helper_the_decide_step_runs_the_lanes(self):
+        # A checkout without the helper (bootstrap, or a broken base branch) never skips.
+        with tempfile.TemporaryDirectory() as d:
+            for event in ("merge_group", "push"):
+                out = run_decide(event, world(event), cwd=Path(d))
+                self.assertEqual(out["run"], "true", event)
+
+    def test_the_workflow_has_no_wildcard_branch_or_tsv_parsing(self):
+        decide = job(GATE, "decide")
+        self.assertNotIn("release-please--branches--*", decide)
+        self.assertNotIn("@tsv", decide)
+        self.assertNotIn("IFS=$'\\t'", decide)
+        self.assertEqual(decide.count("if reason=$(release_skip); then"), 3)
 
 
 if __name__ == "__main__":

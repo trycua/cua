@@ -208,18 +208,22 @@ jobs:
           target_dir="${RUNNER_TEMP}/cua-driver-target-${CUA_E2E_SHARD_NAME}"
           echo "CARGO_TARGET_DIR=${target_dir}" >> "${GITHUB_ENV}"
 
-      # Own family: macOS hosted lanes compile both the release driver
-      # (install-local.sh --release) and E2E test binaries, while keeping
-      # CARGO_TARGET_DIR clean per job. sccache routes rustc through
-      # $RUNNER_TEMP/sccache without pre-creating CARGO_TARGET_DIR.
+      # Two families by build profile: browser shards compile the standalone
+      # browser tests in release, while the shared, native, capture, and live
+      # shards compile the E2E test binaries in debug. Both also compile the
+      # release driver (install-local.sh --release). A shared family would let
+      # whichever shard saves first lock the other profile out of the day's
+      # entry. One designated shard per family saves it, only on main at the
+      # workflow's own SHA; every other shard restores only. sccache routes
+      # rustc through $RUNNER_TEMP/sccache without pre-creating CARGO_TARGET_DIR.
       - name: Restore Rust sccache
         id: rust-cache
         uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          shared-key: cua-driver-macos-e2e
+          shared-key: cua-driver-macos-e2e-${{ matrix.shard.lane == 'browser' && 'browser' || 'desktop' }}
           save-always: "true"
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha }}
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha && inputs.mode != 'live' && (matrix.shard.name == 'shared-electron-wkwebview' || matrix.shard.name == 'browser-chrome') }}
 
       - name: Install missing test dependencies
         shell: bash
@@ -323,8 +327,10 @@ jobs:
               github: {run_id: $run_id, run_attempt: $run_attempt,
                 workflow_ref: $workflow_ref, workflow_sha: $workflow_sha},
               jobs: {probe: $probe, matrix: $matrix},
-              lanes: ["shared", "native", "capture", "browser"],
-              shards: ["shared-electron-wkwebview", "shared-tauri", "native", "capture", "browser-chrome", "browser-edge", "browser-helium"],
+              lanes: (if $quick == "true" then ["shared", "native"]
+                else ["shared", "native", "capture", "browser"] end),
+              shards: (if $quick == "true" then ["shared", "native"]
+                else ["shared-electron-wkwebview", "shared-tauri", "native", "capture", "browser-chrome", "browser-edge", "browser-helium"] end),
               standalone_browser: true,
               quick: ($quick == "true"),
               passed: ($probe == "success" and $matrix == "success")}' \

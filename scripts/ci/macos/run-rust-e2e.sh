@@ -151,6 +151,49 @@ filter_contains_exact() {
   return 1
 }
 
+# The full shared lane certifies at least SHARED_MIN_CELLS_PER_HOST cells for
+# each macOS shared harness host (120 for the unfiltered run). A sharded
+# certification run names its hosts in CUA_E2E_HARNESS_FILTER and keeps the
+# same per-host floor, so the shards together still certify 120 cells. Every
+# token must name a known shared host: a typo must not shrink the gate.
+MACOS_SHARED_HOSTS=(electron tauri wkwebview)
+SHARED_MIN_CELLS_PER_HOST=40
+shared_min_cells_for_harness_filter() {
+  local filter="$1"
+  local token known host
+  local -a selected=()
+  if [[ -z "${filter//[[:space:],]/}" ]]; then
+    if [[ -n "${filter}" ]]; then
+      echo "CUA_E2E_HARNESS_FILTER names no harness host: '${filter}'" >&2
+      return 1
+    fi
+    printf '%s\n' "$((SHARED_MIN_CELLS_PER_HOST * ${#MACOS_SHARED_HOSTS[@]}))"
+    return 0
+  fi
+  while IFS= read -r token; do
+    token="${token#"${token%%[![:space:]]*}"}"
+    token="${token%"${token##*[![:space:]]}"}"
+    if [[ -z "${token}" ]]; then
+      echo "CUA_E2E_HARNESS_FILTER has an empty host name: '${filter}'" >&2
+      return 1
+    fi
+    known=0
+    for host in "${MACOS_SHARED_HOSTS[@]}"; do
+      [[ "${token}" == "${host}" ]] && known=1
+    done
+    if ((known == 0)); then
+      echo "CUA_E2E_HARNESS_FILTER names an unknown macOS shared host: '${token}'" \
+        "(known: ${MACOS_SHARED_HOSTS[*]})" >&2
+      return 1
+    fi
+    for host in ${selected[@]+"${selected[@]}"}; do
+      [[ "${token}" == "${host}" ]] && continue 2
+    done
+    selected+=("${token}")
+  done < <(tr ',' '\n' <<< "${filter}")
+  printf '%s\n' "$((SHARED_MIN_CELLS_PER_HOST * ${#selected[@]}))"
+}
+
 native_retry_filter_active() {
   [[ -n "${CUA_E2E_CELL_FILTER:-}" || -n "${CUA_E2E_HARNESS_FILTER:-}" ]]
 }
@@ -262,10 +305,11 @@ export CUA_TEST_REQUIRE_FIXTURES=1
 export CUA_TEST_DRIVER_STDERR=1
 export CUA_E2E_FORBID_SKIPS=1
 unset CUA_E2E_EXPECTED_MIN_CELLS
-if [[ ("${SUITE}" == shared || "${SUITE}" == all) \
-  && -z "${CUA_E2E_CELL_FILTER:-}" \
-  && -z "${CUA_E2E_HARNESS_FILTER:-}" ]]; then
-  export CUA_E2E_EXPECTED_MIN_CELLS=120
+if [[ ("${SUITE}" == shared || "${SUITE}" == all) && -z "${CUA_E2E_CELL_FILTER:-}" ]]; then
+  if ! CUA_E2E_EXPECTED_MIN_CELLS="$(shared_min_cells_for_harness_filter "${CUA_E2E_HARNESS_FILTER:-}")"; then
+    exit 2
+  fi
+  export CUA_E2E_EXPECTED_MIN_CELLS
 fi
 
 command -v ffmpeg >/dev/null || { echo "ffmpeg is required for E2E trajectory videos" >&2; exit 1; }

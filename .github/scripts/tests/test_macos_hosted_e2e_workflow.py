@@ -7,6 +7,7 @@ tag run calls it as an automatic release gate.
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -240,10 +241,25 @@ def test_hosted_macos_probe_is_manual_exact_sha_and_least_privilege() -> None:
 def test_hosted_macos_lanes_use_in_repo_sccache_without_pr_writes() -> None:
     workflow = read(".github/workflows/e2e-rust-macos.yml")
     assert "uses: ./.github/actions/rust-cache" in workflow
-    assert "shared-key: cua-driver-macos-e2e" in workflow
     assert "uses: ./.github/actions/rust-cache-save" in workflow
-    assert "save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha }}" in workflow
     assert "Swatinem/rust-cache" not in workflow
+    # Browser shards build release test binaries and the other shards build
+    # debug ones, so each profile has its own family and one writer.
+    assert (
+        "shared-key: cua-driver-macos-e2e-"
+        "${{ matrix.shard.lane == 'browser' && 'browser' || 'desktop' }}"
+    ) in workflow
+    assert (
+        "save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha"
+        " && inputs.mode != 'live'"
+        " && (matrix.shard.name == 'shared-electron-wkwebview'"
+        " || matrix.shard.name == 'browser-chrome') }}"
+    ) in workflow
+    full = _matrix_shards()["full"]
+    writers = {"shared-electron-wkwebview": "desktop", "browser-chrome": "browser"}
+    for name, family in writers.items():
+        shard = next(shard for shard in full if shard["name"] == name)
+        assert ("browser" if shard["lane"] == "browser" else "desktop") == family
 
 
 def test_hosted_macos_full_matrix_shards_browser_and_shared_lanes_in_parallel() -> None:
@@ -259,3 +275,122 @@ def test_hosted_macos_full_matrix_shards_browser_and_shared_lanes_in_parallel() 
     ):
         assert shard in workflow
     assert "if: matrix.shard.browser_product == 'helium'" in workflow
+
+
+RUN_RUST_E2E = REPO_ROOT / "scripts/ci/macos/run-rust-e2e.sh"
+CROSS_PLATFORM_TEST = (
+    REPO_ROOT / "libs/cua-driver/rust/crates/cua-driver-e2e/tests/cross_platform_behavior_test.rs"
+)
+
+
+def _matrix_shards() -> dict[str, list[dict[str, str]]]:
+    """The live, quick, and full shard lists of the hosted matrix's fromJSON expression."""
+    workflow = read(".github/workflows/e2e-rust-macos.yml")
+    line = next(line for line in workflow.splitlines() if line.strip().startswith("shard: ${{ fromJSON("))
+    literals = re.findall(r"'(\[.*?\])'", line)
+    assert len(literals) == 3, line
+    live, quick, full = (json.loads(literal) for literal in literals)
+    assert "inputs.mode == 'live' &&" in line and "|| inputs.quick &&" in line
+    return {"live": live, "quick": quick, "full": full}
+
+
+def _certify_list(field: str, quick: bool) -> list[str]:
+    workflow = read(".github/workflows/e2e-rust-macos.yml")
+    match = re.search(
+        rf'{field}: \(if \$quick == "true" then (\[[^\]]*\])\s*else (\[[^\]]*\]) end\)', workflow
+    )
+    assert match, f"certify must record {field} for quick and full runs"
+    return json.loads(match.group(1 if quick else 2))
+
+
+def _macos_shared_hosts() -> set[str]:
+    source = CROSS_PLATFORM_TEST.read_text()
+    body = source.split("fn host_specs() -> Vec<HostSpec> {", 1)[1].split(
+        "retain_selected_hosts(&mut hosts);", 1
+    )[0]
+    macos = body.split('#[cfg(target_os = "macos")]', 1)[1].split("#[cfg(", 1)[0]
+    hosts = set(re.findall(r'name: "([a-z0-9]+)"', macos))
+    assert hosts, "host_specs() must declare macOS shared hosts"
+    known = re.search(
+        r'#\[cfg\(target_os = "macos"\)\]\nconst KNOWN_HARNESS_HOSTS: &\[&str\] = &\[([^\]]*)\];',
+        source,
+    )
+    assert known, "the e2e test must list the macOS harness hosts it accepts"
+    assert set(re.findall(r'"([a-z0-9]+)"', known.group(1))) == hosts
+    return hosts
+
+
+def _filter_tokens(shard: dict[str, str]) -> list[str]:
+    return [token.strip() for token in shard["harness_filter"].split(",") if token.strip()]
+
+
+def test_hosted_macos_full_shared_shards_cover_every_macos_host_once() -> None:
+    full = _matrix_shards()["full"]
+    shared = [shard for shard in full if shard["lane"] == "shared"]
+    tokens = [token for shard in shared for token in _filter_tokens(shard)]
+    assert all(_filter_tokens(shard) for shard in shared), "a full shared shard must name its hosts"
+    assert len(tokens) == len(set(tokens)), "a host must not run in two shared shards"
+    assert set(tokens) == _macos_shared_hosts()
+    for shard in full:
+        if shard["lane"] != "shared":
+            assert shard["harness_filter"] == ""
+
+
+@pytest.mark.parametrize("quick", [False, True], ids=["full", "quick"])
+def test_hosted_macos_shard_names_are_unique_and_match_certify(quick: bool) -> None:
+    shards = _matrix_shards()["quick" if quick else "full"]
+    names = [shard["name"] for shard in shards]
+    assert len(names) == len(set(names))
+    assert names == _certify_list("shards", quick)
+    assert sorted({shard["lane"] for shard in shards}) == sorted(_certify_list("lanes", quick))
+
+
+def _min_cells(harness_filter: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1"; shared_min_cells_for_harness_filter "$2"',
+            "_",
+            str(RUN_RUST_E2E),
+            harness_filter,
+        ],
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ["PATH"], "CUA_E2E_RUNNER_LIB_ONLY": "1"},
+        check=False,
+    )
+
+
+def test_hosted_macos_shared_shards_keep_the_full_minimum_cell_gate() -> None:
+    unfiltered = _min_cells("")
+    assert unfiltered.returncode == 0, unfiltered.stderr
+    assert int(unfiltered.stdout) == 120
+
+    total = 0
+    for shard in _matrix_shards()["full"]:
+        if shard["lane"] != "shared":
+            continue
+        completed = _min_cells(shard["harness_filter"])
+        assert completed.returncode == 0, completed.stderr
+        assert int(completed.stdout) == 40 * len(set(_filter_tokens(shard)))
+        total += int(completed.stdout)
+    assert total == int(unfiltered.stdout)
+
+    quick_shared = next(shard for shard in _matrix_shards()["quick"] if shard["lane"] == "shared")
+    assert int(_min_cells(quick_shared["harness_filter"]).stdout) == 80
+
+    runner = RUN_RUST_E2E.read_text()
+    assert (
+        'if [[ ("${SUITE}" == shared || "${SUITE}" == all) && -z "${CUA_E2E_CELL_FILTER:-}" ]]; then\n'
+        '  if ! CUA_E2E_EXPECTED_MIN_CELLS="$(shared_min_cells_for_harness_filter '
+        '"${CUA_E2E_HARNESS_FILTER:-}")"; then'
+    ) in runner
+
+
+@pytest.mark.parametrize("harness_filter", ["electron,", "appkit", "Tauri", " , ", "electron,wkwebvew"])
+def test_hosted_macos_minimum_cell_gate_rejects_unknown_or_empty_hosts(harness_filter: str) -> None:
+    completed = _min_cells(harness_filter)
+    assert completed.returncode != 0
+    assert completed.stdout == ""
+    assert "CUA_E2E_HARNESS_FILTER" in completed.stderr

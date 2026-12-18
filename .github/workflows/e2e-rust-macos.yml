@@ -278,7 +278,7 @@ jobs:
           retention-days: 14
 
       - name: Save Rust sccache
-        if: always() && steps.rust-cache.outputs.save == 'true'
+        if: ${{ always() && steps.rust-cache.outputs.save == 'true' }}
         uses: ./.github/actions/rust-cache-save
         with:
           key: ${{ steps.rust-cache.outputs.key }}

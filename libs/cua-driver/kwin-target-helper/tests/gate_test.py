@@ -378,7 +378,7 @@ check(
     and closed.get("drained") is True
     and 0 < k < len(sent)
     and landed == expected_prefix
-    and closed.get("dropped", 0) >= len(sent) - k  # press-count semantics: held-back presses,
+    and closed.get("dropped", 0) >= len(sent) - k,  # press-count semantics: held-back presses
     (closed, landed, sent),
 )
 priv3.close()

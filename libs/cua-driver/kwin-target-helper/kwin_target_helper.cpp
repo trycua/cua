@@ -475,11 +475,19 @@ public slots:
                 return toJson(reply);
             }
             gate.arm->closing = true;
-            bool drained = gate.arm->lastEventNs == 0;
+            // Delta-1.3 (drain honesty): drained reports that the drain
+            // OBSERVED a quiet window — either the stream's last event
+            // going quiet, or, for an arm that has seen no events at all,
+            // one full quiet window passing after the close began. Budget
+            // expiry without an observed quiet window reports drained=false;
+            // an idle arm returns after one quiet window instead of
+            // spinning the cap.
+            bool drained = false;
             const qint64 started = nowNs();
             while (gate.arm && nowNs() - started < CLOSE_DRAIN_CAP_NS) {
-                if (gate.arm->lastEventNs
-                    && nowNs() - gate.arm->lastEventNs >= gate.arm->quietNs()) {
+                const qint64 reference
+                    = gate.arm->lastEventNs ? gate.arm->lastEventNs : started;
+                if (nowNs() - reference >= gate.arm->quietNs()) {
                     drained = true;
                     break;
                 }

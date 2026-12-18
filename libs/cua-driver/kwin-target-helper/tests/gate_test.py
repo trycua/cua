@@ -443,6 +443,41 @@ check(
     and released == ["A key a"],
     (closed18, landed, sent18, held, released),
 )
+
+# delta-1.3 case (ours): an arm that has seen NO events closes promptly —
+# one quiet window, not the 15 s cap — with drained=true honestly earned,
+# zero counts, and the latch holding post-close input until the closer ends.
+activate("A")
+fresh()
+a19 = arm("A")
+priv6 = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+closer6 = dbus.Interface(
+    priv6.get_object("org.cua.KWinTarget", "/org/cua/KWinTarget"),
+    "org.cua.KWinTarget",
+)
+t0 = time.monotonic()
+closed19 = json.loads(str(closer6.CloseInput()))
+dur19 = time.monotonic() - t0
+time.sleep(0.4)
+drv.tap(30)  # post-close: the latch must hold it
+time.sleep(0.4)
+held19 = log()
+priv6.close()
+time.sleep(0.4)
+fresh()
+drv.tap(30)
+released19 = log()
+check(
+    "19 idle arm closes after one quiet window, not the cap",
+    closed19.get("closed") is True
+    and closed19.get("drained") is True
+    and closed19.get("passed", -1) == 0
+    and closed19.get("dropped", -1) == 0
+    and dur19 < 5.0  # one quiet window (~360 ms floor), far under the 15 s cap
+    and held19 == []
+    and released19 == ["A key a"],
+    (closed19, round(dur19, 3), held19, released19),
+)
 print("gate suite", sum(results), "/", len(results))
 if not all(results):
     sys.exit(1)

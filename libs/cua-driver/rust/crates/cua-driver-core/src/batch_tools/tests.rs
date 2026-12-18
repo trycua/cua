@@ -47,6 +47,10 @@ impl Tool for Probe {
         }
         if args["fail"] == true {
             ToolResult::error(format!("{} refused: probe asked to fail", self.def.name))
+        } else if self.def.name == "set_value" {
+            ToolResult::text("set_value done").with_structured(json!({
+                "effect":"unverifiable", "committed":"unproven", "value":"private text"
+            }))
         } else if self.def.name == "move_cursor" {
             // Its producers attach their own record; nothing guesses one.
             ToolResult::text("move_cursor done").with_action_record(
@@ -286,6 +290,9 @@ async fn runs_steps_in_order_and_reports_each() {
         .map(|step| step["tool"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(tools, ["set_value", "type_text", "press_key"]);
+    assert_eq!(structured["steps"][0]["committed"], "unproven");
+    assert!(structured["steps"][0].get("value").is_none());
+    assert!(structured["steps"][1].get("committed").is_none());
     assert_eq!(structured.get("observation"), None);
     assert_eq!(harness.hits("get_window_state"), 0, "no observe, no read");
 }

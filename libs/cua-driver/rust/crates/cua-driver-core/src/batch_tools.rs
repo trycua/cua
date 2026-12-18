@@ -1100,6 +1100,13 @@ async fn run_step(
                 ok: false,
             };
         }
+        if let Some(commit) = result
+            .action_record
+            .as_ref()
+            .and_then(|record| record.committed)
+        {
+            report["committed"] = json!(commit.as_wire());
+        }
         if !message.is_empty() {
             notes.insert(0, message);
         }

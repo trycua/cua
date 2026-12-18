@@ -269,6 +269,15 @@ fn live_step(mut step: Value, pacing: Option<&str>) -> Value {
     step
 }
 
+fn needs_edit_review(data: &Value) -> bool {
+    let step = &data["steps"][0];
+    use cua_driver_contract::ActionCommit;
+    matches!(
+        step["committed"].as_str().and_then(ActionCommit::from_wire),
+        Some(ActionCommit::Unproven | ActionCommit::NotCommitted)
+    )
+}
+
 // A plan's original pixels can only be verified before its first input.
 // A leading expectation is read-only. Later points still need a fresh
 // authorized frame (including cross-process modal checks). A long edit
@@ -923,6 +932,12 @@ impl Live {
                 let dwell = platform_windows::input::mouse::hover_dwell();
                 tokio::time::sleep_until((Instant::now() + dwell).min(deadline)).await;
             }
+            if (streaming || n < actions.len()) && needs_edit_review(&data) {
+                log.fail(format!(
+                    "Stopped after action {n}: edit sent but not confirmed. Check the rendered value before continuing."
+                ));
+                break;
+            }
             if action.is_text_block() {
                 // An app may still be processing queued keys after
                 // type_text returns. Do not blindly advance past that edit.
@@ -1100,6 +1115,18 @@ mod tests {
         turn.wait_for = Some(program::WaitFor::Window);
         assert!(!needs_hover_dwell(&turn, 2, true, false));
         assert!(needs_hover_dwell(&turn, 2, true, true));
+    }
+
+    #[test]
+    fn only_uncertain_edit_receipts_interrupt_a_live_plan() {
+        let review =
+            |commit: &str| needs_edit_review(&json!({"ok":true,"steps":[{"committed":commit}]}));
+        assert!(review("unproven"));
+        assert!(review("not_committed"));
+        assert!(!review("committed"));
+        assert!(!needs_edit_review(
+            &json!({"ok":true,"steps":[{"tool":"type_text"}]})
+        ));
     }
 
     #[test]

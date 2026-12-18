@@ -1035,7 +1035,7 @@
       "type": "string"
      },
      "key": {
-      "description": "Key name (return/enter, tab, escape, backspace, up, down, left, right, space, delete, insert, home, end, pageup, pagedown, capslock, numlock, f1-f12, letter, digit).",
+      "description": "Key name; see the Key vocabulary in the tool description.",
       "type": "string"
      },
      "modifiers": {

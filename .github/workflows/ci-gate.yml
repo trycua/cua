@@ -177,6 +177,12 @@ jobs:
           if [[ "$head_repo" == "$GITHUB_REPOSITORY" && "$head_ref" == release-please--branches--* && ",$pr_labels," == *",autorelease: pending,"* ]]; then
             kind=release
             what="no sign-off (Release Please pull request)"
+          elif [[ "$head_repo" == "$GITHUB_REPOSITORY" && "$head_ref" == automation/cua-sandbox-driver-bound ]]; then
+            # Automated driver-bound PRs opened by release-please.yml have no local laptop
+            # to post a `local-ci` status, so require the same passing CI: Quick Actions run
+            # as a fork instead of stalling for 75 minutes on every minor release.
+            kind=fork
+            what="a successful CI: Quick run (bin/ci --quick in GitHub Actions)"
           elif [[ "$head_repo" == "$GITHUB_REPOSITORY" ]]; then
             kind=local
             what="a successful local-ci status (bin/ci --quick, then bin/ci --signoff)"

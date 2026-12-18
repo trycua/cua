@@ -448,6 +448,16 @@ def test_branch_of_this_repo_needs_a_local_ci_status():
     assert run_local_ci(state='success').returncode == 0
 
 
+def test_automated_driver_bound_branch_uses_quick_run_sign_off():
+    branch = 'automation/cua-sandbox-driver-bound'
+    missing = run_local_ci(head_ref=branch)
+    assert missing.returncode == 1
+    assert 'no successful run on this head commit' in missing.stdout
+    assert set(missing.source) == {'quick-run'}
+    assert run_local_ci(head_ref=branch, state='failure').returncode == 1
+    assert run_local_ci(head_ref=branch, state='success').returncode == 0
+
+
 def test_fork_needs_a_successful_quick_run_in_github_actions():
     missing = run_local_ci(head_repo='someone/fork')
     assert missing.returncode == 1

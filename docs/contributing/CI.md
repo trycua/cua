@@ -95,8 +95,8 @@ sign off a run that failed, or that skipped a check because this machine could n
 to GitHub CI on purpose, so those checks do not block it; the status description says how many were left to CI.
 `--full` has no such allowance: every check must run. Sign off again after every new commit.
 
-`ci-gate` requires a sign-off on the head commit of **every pull request**, whoever opens it. The author,
-labels and commit trailers are not read.
+`ci-gate` requires a sign-off on the head commit of **every pull request**, whoever opens it. For pull
+requests that people and agents open, the author, labels and commit trailers are not read.
 
 - **A branch of this repository** (members and agents): a successful `local-ci` status. Our Mac runner sets
   it after `bin/ci --quick` (`ci-remote-sweep` starts that run for each such PR), or you set it with
@@ -105,6 +105,16 @@ labels and commit trailers are not read.
 - **A fork** (community): fork code never runs on our Macs. The sign-off is a successful `CI: Quick` run
   (`ci-quick.yml`, which runs `bin/ci --quick`) on the head commit in GitHub Actions: a `pull_request` job
   with a read-only token and no secrets. A first-time contributor's run needs a maintainer to approve it.
+- **The automated cua-sandbox driver-bound pull request**: when a Cua Driver release moves to a new minor,
+  `release-please.yml` opens a pull request from `automation/cua-sandbox-driver-bound` that raises
+  cua-sandbox's `cua-driver` bound (`.github/scripts/sync_cua_sandbox_driver_bound.py`). No one runs it on a
+  Mac, so its sign-off is the same successful `CI: Quick` run a fork needs. The gate accepts that only when
+  `.github/scripts/ci_gate_driver_bound.py`, read from the base commit, confirms every point: the release
+  App (`cua-release-bot[bot]`) opened it from that branch of this repository into `main`; it is open and not
+  a draft; its head is the commit being gated (in the merge queue, the queue ref names this pull request);
+  and it only modifies files the sync script owns, including the pyproject, with the full file list read.
+  If any check fails or errors, it needs the `local-ci` status like any other branch. Release Please pull
+  requests themselves need no sign-off.
 
 The `agent` label is only for filtering; it does not change the gate.
 

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -382,48 +383,120 @@ def test_quick_stage_decides_the_scope_from_the_base_commit_and_fails_closed():
 LOCAL_CI_FAST = STEPS['Check the sign-off on the pull request (fail fast)']['run']
 LOCAL_CI_WAIT = STEPS['Require the sign-off on the pull request']['run']
 # The stub answers every sign-off lookup with STATE: a commit status for a branch of this repository,
-# the newest CI: Quick run for a fork. SOURCE records which one the gate asked.
+# the newest CI: Quick run for a fork or the driver-bound pull request. SOURCE records which one the
+# gate asked. The pull request is PR_JSON; the driver-bound helper (base/.github/scripts, a real
+# Python process) reads its file listing through the `gh` executable on PATH, which serves FILES_JSON.
 GH_STUB = """
 sleep() { :; }
 gh() {
   case "$*" in
-    *'/pulls/'*) printf '%s\\t%s\\t%s\\t%s\\n' "deadbeefcafe" "$HEAD_REPO" "${HEAD_REF:-feat/x}" "${PR_LABELS:-}" ;;
     *'/statuses'*) echo statuses >> "$SOURCE"; printf '%s\\n' "$STATE" ;;
     *'/workflows/ci-quick.yml/runs'*) echo quick-run >> "$SOURCE"; printf '%s\\n' "$STATE" ;;
+    *'/pulls/'*) printf '%s\\n' "$PR_JSON" ;;
+    *) return 1 ;;
   esac
 }
 """
+GH_FILES_EXE = """#!/bin/bash
+case "$*" in
+  *'/files?per_page=100&page=1') [[ -z "${FILES_FAIL:-}" ]] || { echo 'HTTP 502' >&2; exit 1; }; printf '%s\\n' "$FILES_JSON" ;;
+  *'/files?per_page=100&page='*) printf '[]\\n' ;;
+  *) exit 1 ;;
+esac
+"""
+HEAD_SHA = 'deadbeefcafe' + '0' * 28
+DRIVER_BOUND_REF = 'automation/cua-sandbox-driver-bound'
 
 
-def run_local_ci(head_repo='test/repo', state='', require='true', head_ref='feat/x', pr_labels=''):
+def driver_bound_files():
+    import sys
+    sys.path.insert(0, str(ROOT / '.github/scripts'))
+    import sync_cua_sandbox_driver_bound as sync
+    return [{'filename': name, 'status': 'modified'} for name in sync.FILES]
+
+
+def pr_payload(head_repo='test/repo', head_ref='feat/x', pr_labels='', login='someone', user_type='User',
+               base_ref='main', state='open', draft=False, sha=HEAD_SHA, changed_files=8, title='feat: x'):
+    return {
+        'number': 7, 'state': state, 'draft': draft, 'changed_files': changed_files, 'title': title,
+        'user': {'login': login, 'type': user_type},
+        'labels': [{'name': name} for name in pr_labels.split(',') if name],
+        'head': {'sha': sha, 'ref': head_ref,
+                 'repo': None if head_repo is None else {'full_name': head_repo}},
+        'base': {'ref': base_ref, 'repo': {'full_name': 'test/repo'}},
+    }
+
+
+def driver_bound_pr(**changes):
+    return pr_payload(**{'head_ref': DRIVER_BOUND_REF, 'login': 'cua-release-bot[bot]', 'user_type': 'Bot',
+                         'title': 'fix(cua-sandbox): accept cua-driver 0.77', **changes})
+
+
+def run_local_ci(head_repo='test/repo', state='', require='true', head_ref='feat/x', pr_labels='', pr=None,
+                 files=None, files_fail=False, pr_head_sha=HEAD_SHA, queue_ref='', base=None):
     """Run the two sign-off steps in order, as the job does: the fast check, then the wait that is
-    the last step. Returns the first failure, or the last result; `.source` is what was asked."""
+    the last step. Returns the first failure, or the last result; `.source` is what was asked.
+    `base` is the directory checked out as base/ (this checkout unless given)."""
+    import sys
     import tempfile
-    with tempfile.NamedTemporaryFile('r+') as out, tempfile.NamedTemporaryFile('r+') as source:
-        env = {**os.environ, 'PR_NUMBER': '7', 'QUEUE_REF': '', 'GITHUB_REPOSITORY': 'test/repo',
-               'HEAD_REPO': head_repo, 'HEAD_REF': head_ref, 'PR_LABELS': pr_labels, 'STATE': state, 'SOURCE': source.name,
+    if pr is None:
+        pr = pr_payload(head_repo=head_repo, head_ref=head_ref, pr_labels=pr_labels)
+    with tempfile.TemporaryDirectory() as work, tempfile.NamedTemporaryFile('r+') as out, \
+            tempfile.NamedTemporaryFile('r+') as source:
+        work = Path(work)
+        (work / 'base').symlink_to(ROOT if base is None else base)
+        bin_dir = work / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'gh').write_text(GH_FILES_EXE)
+        (bin_dir / 'gh').chmod(0o755)
+        (bin_dir / 'python3').symlink_to(sys.executable)
+        (work / 'tmp').mkdir()
+        env = {**os.environ, 'PATH': f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+               'PR_NUMBER': '' if queue_ref else '7', 'QUEUE_REF': queue_ref, 'PR_HEAD_SHA': pr_head_sha,
+               'GITHUB_REPOSITORY': 'test/repo', 'RUNNER_TEMP': str(work / 'tmp'),
+               'PR_JSON': json.dumps(pr), 'FILES_JSON': json.dumps(driver_bound_files() if files is None else files),
+               'FILES_FAIL': '1' if files_fail else '',
+               'STATE': state, 'SOURCE': source.name,
                'REQUIRE_LOCAL_CI': require, 'GITHUB_OUTPUT': out.name}
-        fast = subprocess.run(['bash', '-e', '-c', GH_STUB + LOCAL_CI_FAST], env=env,
-                              capture_output=True, text=True, timeout=20)
+        fast = subprocess.run(['bash', '-e', '-c', GH_STUB + LOCAL_CI_FAST], env=env, cwd=work,
+                              capture_output=True, text=True, timeout=30)
         outputs = dict(line.split('=', 1) for line in out.read().splitlines())
         if fast.returncode != 0:
             fast.source = source.read().split()
+            fast.kind = outputs.get('kind')
             return fast
         wait = subprocess.run(['bash', '-e', '-c', GH_STUB + LOCAL_CI_WAIT],
-                              env={**env, 'SHA': outputs['sha'], 'KIND': outputs['kind']},
-                              capture_output=True, text=True, timeout=20)
+                              env={**env, 'SHA': outputs['sha'], 'KIND': outputs['kind']}, cwd=work,
+                              capture_output=True, text=True, timeout=30)
         wait.stdout = fast.stdout + wait.stdout
+        wait.stderr = fast.stderr + wait.stderr
         wait.source = source.read().split()
+        wait.kind = outputs['kind']
     return wait
 
 
 def test_every_pull_request_needs_a_sign_off_whoever_opens_it():
-    # The author, the labels and the commit trailers are not read: a branch of this repository
-    # always needs the local-ci status, a fork always needs the CI: Quick run.
+    # For pull requests people and agents open, the author, the labels and the commit trailers are not
+    # read: a branch of this repository needs the local-ci status, a fork the CI: Quick run.
     assert 'author' not in LOCAL_CI_FAST.lower().replace('author:', '')
-    for word in ('trailer', 'agent/'):
+    for word in ('trailer', 'agent/', '.user', '.title', '.body'):
         assert word not in LOCAL_CI_FAST
         assert word not in LOCAL_CI_WAIT
+    # The one exception for a branch of this repository, the release App's driver-bound pull request,
+    # is decided only by the helper read from the base commit, so a pull request cannot widen it. The
+    # gate falls back to the local-ci status when the helper says anything else or fails.
+    assert 'python3 -I base/.github/scripts/ci_gate_driver_bound.py' in LOCAL_CI_FAST
+    assert '|| verdict=local' in LOCAL_CI_FAST
+    assert LOCAL_CI_FAST.count('kind=driver-bound') == 1
+    assert LOCAL_CI_FAST.index('kind=driver-bound') > LOCAL_CI_FAST.index('if [[ "$verdict" == driver-bound ]]')
+    sparse = STEPS['Check out the selector from the base commit']['with']['sparse-checkout'].split()
+    assert {'/.github/scripts/ci_gate_driver_bound.py', '/.github/scripts/sync_cua_sandbox_driver_bound.py'} <= set(sparse)
+    helper = (ROOT / '.github/scripts/ci_gate_driver_bound.py').read_text()
+    for field in ('labels', '"title"', '"body"', 'trailer', 'commit"'):
+        assert field not in helper, field
+    # A whole-name match: one opener (the release App), one branch, one base.
+    assert 'OPENER = "cua-release-bot[bot]"' in helper
+    assert 'pr.get("draft") is not False' in helper
 
 
 RP_REF = 'release-please--branches--main--components--cua-spaces'
@@ -449,13 +522,119 @@ def test_branch_of_this_repo_needs_a_local_ci_status():
 
 
 def test_automated_driver_bound_branch_uses_quick_run_sign_off():
-    branch = 'automation/cua-sandbox-driver-bound'
-    missing = run_local_ci(head_ref=branch)
-    assert missing.returncode == 1
-    assert 'no successful run on this head commit' in missing.stdout
+    missing = run_local_ci(pr=driver_bound_pr())
+    assert missing.returncode == 1 and missing.kind == 'driver-bound', missing.stderr
+    assert 'no successful run on this head commit of the automated driver-bound pull request' in missing.stdout
+    assert 'first-time contributor' not in missing.stdout
     assert set(missing.source) == {'quick-run'}
-    assert run_local_ci(head_ref=branch, state='failure').returncode == 1
-    assert run_local_ci(head_ref=branch, state='success').returncode == 0
+    assert run_local_ci(pr=driver_bound_pr(), state='failure').returncode == 1
+    ok = run_local_ci(pr=driver_bound_pr(), state='success')
+    assert ok.returncode == 0 and ok.kind == 'driver-bound'
+    # In the merge queue the queue ref names the pull request instead of the event's head commit.
+    queued = run_local_ci(pr=driver_bound_pr(), state='success', pr_head_sha='',
+                          queue_ref='refs/heads/gh-readonly-queue/main/pr-7-0123abcd')
+    assert queued.returncode == 0 and queued.kind == 'driver-bound', queued.stderr
+
+
+def needs_local_ci(**kwargs):
+    # STATE answers whichever sign-off the gate asks for; empty, so a missing one fails.
+    done = run_local_ci(**kwargs)
+    assert done.returncode == 1 and done.kind == 'local', (done.stdout, done.stderr)
+    assert set(done.source) == {'statuses'}
+    assert 'Run bin/ci --quick and bin/ci --signoff on this head commit.' in done.stdout
+    return done
+
+
+@pytest.mark.parametrize('ref', ['automation/cua-sandbox-driver-bound-2', 'automation/other',
+                                 'feat/automation/cua-sandbox-driver-bound'])
+def test_lookalike_driver_bound_branches_need_the_local_ci_status(ref):
+    needs_local_ci(pr=driver_bound_pr(head_ref=ref))
+
+
+def test_a_driver_bound_title_on_a_normal_branch_needs_the_local_ci_status():
+    needs_local_ci(pr=pr_payload(title='fix(cua-sandbox): accept cua-driver 0.77'))
+    needs_local_ci(pr=driver_bound_pr(head_ref='feat/x'))
+
+
+@pytest.mark.parametrize('login, user_type', [('someone', 'User'), ('cua-agents[bot]', 'Bot'), ('', 'Bot')])
+def test_a_driver_bound_branch_opened_by_anyone_else_needs_the_local_ci_status(login, user_type):
+    needs_local_ci(pr=driver_bound_pr(login=login, user_type=user_type))
+
+
+@pytest.mark.parametrize('changes', [{'base_ref': 'release/x'}, {'draft': True}, {'state': 'closed'},
+                                     {'sha': 'f' * 40}])
+def test_a_driver_bound_pull_request_off_main_draft_closed_or_moved_needs_the_local_ci_status(changes):
+    needs_local_ci(pr=driver_bound_pr(**changes))
+
+
+@pytest.mark.parametrize('files, changed', [
+    ([{'filename': 'bin/ci', 'status': 'modified'}], 9),
+    ([{'filename': '.github/workflows/ci-quick.yml', 'status': 'modified'}], 9),
+    ([{'filename': 'libs/python/cua-sandbox/cua_sandbox/x.py', 'status': 'modified'}], 9),
+    ([{'filename': 'uv.lock', 'status': 'renamed', 'previous_filename': 'bin/ci'}], 9),
+])
+def test_a_driver_bound_pull_request_with_other_files_needs_the_local_ci_status(files, changed):
+    needs_local_ci(pr=driver_bound_pr(changed_files=changed), files=driver_bound_files() + files)
+
+
+def test_a_driver_bound_file_list_that_is_empty_short_or_miscounted_needs_the_local_ci_status():
+    needs_local_ci(pr=driver_bound_pr(changed_files=0), files=[])
+    needs_local_ci(pr=driver_bound_pr(changed_files=7), files=driver_bound_files()[1:])  # no pyproject
+    needs_local_ci(pr=driver_bound_pr(changed_files=9))
+    full_page = [{'filename': f'f{i}', 'status': 'modified'} for i in range(100)]
+    needs_local_ci(pr=driver_bound_pr(changed_files=100), files=full_page)
+
+
+def test_a_driver_bound_pull_request_with_a_wrong_queue_ref_needs_the_local_ci_status():
+    needs_local_ci(pr=driver_bound_pr(), pr_head_sha='',
+                   queue_ref='refs/heads/gh-readonly-queue/release/pr-7-0123abcd')
+    needs_local_ci(pr=driver_bound_pr(), pr_head_sha='',
+                   queue_ref='refs/heads/gh-readonly-queue/main/pr-7-0123abcd/x')
+
+
+def test_a_driver_bound_check_that_errors_needs_the_local_ci_status(tmp_path):
+    needs_local_ci(pr=driver_bound_pr(), files_fail=True)
+    # A base commit without the helper (before it existed, or a broken checkout).
+    needs_local_ci(pr=driver_bound_pr(), base=tmp_path)
+
+
+@pytest.mark.parametrize('head_ref', [DRIVER_BOUND_REF, 'test/repo', 'feat/x'])
+def test_a_fork_or_deleted_fork_never_takes_the_same_repository_path(head_ref):
+    for head_repo in ('someone/fork', None, ''):
+        done = run_local_ci(pr=driver_bound_pr(head_repo=head_repo, head_ref=head_ref), state='success')
+        assert done.returncode == 0 and done.kind == 'fork', (head_repo, done.stdout, done.stderr)
+        assert set(done.source) == {'quick-run'}
+
+
+QUICK_STATE_JQ = re.findall(r"--jq '(\[\.workflow_runs\[\]\][^']*)'", (WORKFLOWS / 'ci-gate.yml').read_text())
+
+
+def quick_state(*runs):
+    """The sign-off state the gate reads from CI: Quick runs (status, conclusion, created_at), by real jq."""
+    payload = {'workflow_runs': [{'status': s, 'conclusion': c, 'created_at': t} for s, c, t in runs]}
+    return subprocess.run(['jq', '-r', QUICK_STATE_JQ[0]], input=json.dumps(payload),
+                          capture_output=True, text=True, check=True, timeout=10).stdout.strip()
+
+
+def test_the_quick_run_state_filter_reads_the_newest_completed_run():
+    # The fail-fast step and the wait step read the run with the same filter.
+    assert len(QUICK_STATE_JQ) == 2 and QUICK_STATE_JQ[0] == QUICK_STATE_JQ[1]
+    t1, t2 = '2026-12-18T10:00:00Z', '2026-12-18T11:00:00Z'
+    assert quick_state() == ''
+    assert quick_state(('completed', 'success', t1)) == 'success'
+    assert quick_state(('completed', 'failure', t1)) == 'failure'
+    assert quick_state(('in_progress', None, t1)) == ''
+    assert quick_state(('queued', None, t1)) == ''
+    assert quick_state(('completed', 'cancelled', t1)) == ''  # waits for the run that replaced it
+    # Only a success signs off: a skipped or neutral run checked nothing.
+    assert quick_state(('completed', 'skipped', t1)) == 'failure'
+    assert quick_state(('completed', 'neutral', t1)) == 'failure'
+    assert quick_state(('completed', 'timed_out', t1)) == 'failure'
+    # The newest run decides, in whatever order the API lists them.
+    assert quick_state(('completed', 'failure', t1), ('completed', 'success', t2)) == 'success'
+    assert quick_state(('completed', 'success', t2), ('completed', 'failure', t1)) == 'success'
+    assert quick_state(('completed', 'success', t1), ('completed', 'failure', t2)) == 'failure'
+    assert quick_state(('completed', 'success', t1), ('in_progress', None, t2)) == ''
 
 
 def test_fork_needs_a_successful_quick_run_in_github_actions():

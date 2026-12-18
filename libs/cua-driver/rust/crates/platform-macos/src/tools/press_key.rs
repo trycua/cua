@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
-    copy_bool_attr, copy_string_attr, focused_element_of_pid, AXUIElementRef,
+    copy_bool_attr, copy_string_attr, focused_element_of_pid, is_attribute_settable, AXUIElementRef,
 };
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
@@ -560,6 +560,25 @@ impl Tool for PressKeyTool {
         } else {
             (None, false)
         };
+
+        // Priming a key window can activate the app even if the AXFocused
+        // write that follows would never work (for example a static list).
+        let background_window = window_id.filter(|_| !fg && !under_lock);
+        if let Some(target) = pre_focus_guard
+            .clone()
+            .filter(|_| background_window.is_some())
+        {
+            let can_focus = tokio::task::spawn_blocking(move || {
+                let ptr = target.as_ptr();
+                let settable = unsafe { is_attribute_settable(ptr as AXUIElementRef, "AXFocused") };
+                settable || crate::input::ax_actions::element_has_keyboard_focus(pid, ptr)
+            })
+            .await
+            .unwrap_or(false);
+            if !can_focus {
+                return delivery_failed(crate::input::ax_actions::KeyFocusUnconfirmed.into());
+            }
+        }
 
         // The addressed window must be the app's confirmed key window before
         // any key (or focus click) goes out; otherwise refuse (window_not_key).

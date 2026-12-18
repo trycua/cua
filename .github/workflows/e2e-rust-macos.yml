@@ -202,6 +202,19 @@ jobs:
           target_dir="${RUNNER_TEMP}/cua-driver-target-${CUA_E2E_INTERNAL_LANE}"
           echo "CARGO_TARGET_DIR=${target_dir}" >> "${GITHUB_ENV}"
 
+      # Own family: macOS hosted lanes compile both the release driver
+      # (install-local.sh --release) and E2E test binaries, while keeping
+      # CARGO_TARGET_DIR clean per job. sccache routes rustc through
+      # $RUNNER_TEMP/sccache without pre-creating CARGO_TARGET_DIR.
+      - name: Restore Rust sccache
+        id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: cua-driver-macos-e2e
+          save-always: "true"
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha }}
+
       - name: Install missing test dependencies
         shell: bash
         run: |
@@ -263,6 +276,14 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+      - name: Save Rust sccache
+        if: always() && steps.rust-cache.outputs.save == 'true'
+        uses: ./.github/actions/rust-cache-save
+        with:
+          key: ${{ steps.rust-cache.outputs.key }}
+          dir: ${{ steps.rust-cache.outputs.dir }}
+          exact-hit: ${{ steps.rust-cache.outputs.exact-hit }}
 
   certify:
     if: ${{ always() && inputs.mode != 'lume' && inputs.mode != 'live' }}

@@ -547,6 +547,18 @@ fn settled_value(
     }
 }
 
+/// Read the embedded Electron version, independent of the host app's version.
+fn electron_major(pid: i32) -> Option<u32> {
+    use core_foundation::{bundle::CFBundle, string::CFString, url::CFURL};
+    let framework = crate::apps::bundle_path_for_pid(pid)?
+        .join("Contents/Frameworks/Electron Framework.framework");
+    let bundle = CFBundle::new(CFURL::from_path(framework, true)?)?;
+    let info = bundle.info_dictionary();
+    let raw = info.find(CFString::from_static_string("CFBundleVersion"))?;
+    let version = raw.downcast::<CFString>()?.to_string();
+    version.split_once('.')?.0.parse().ok()
+}
+
 fn pixel_activation_policy(
     button: &str,
     effective_foreground: bool,
@@ -1972,8 +1984,23 @@ impl ClickTool {
                     Ok(route) => route,
                     Err(refusal) => return refusal,
                 };
-            let activation_policy =
-                pixel_activation_policy(&button_str, fg, window_id.is_some(), route);
+            // Electron 45 accepts a click posted directly to an inactive renderer.
+            // The activation and primer pair can raise its window. Older releases
+            // vary by patch level (electron/electron#54818).
+            let direct_click = route == PixelClickRoute::BackgroundPid
+                && window_id.is_some()
+                && count == 1
+                && gesture == super::pixel_route::PointerGesture::LeftClick
+                && tokio::task::spawn_blocking(move || {
+                    electron_major(pid).is_some_and(|major| major >= 45)
+                })
+                .await
+                .unwrap_or(false);
+            let activation_policy = if direct_click {
+                PixelActivationPolicy::SuppressTarget
+            } else {
+                pixel_activation_policy(&button_str, fg, window_id.is_some(), route)
+            };
 
             // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
             // A pixel click can land on a "Sign In" button that opens a sheet
@@ -2084,6 +2111,11 @@ impl ClickTool {
                     tokio::task::spawn_blocking(move || {
                         let do_click = move || -> anyhow::Result<()> {
                             let m: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
+                            if let Some(wid) = window_id.filter(|_| direct_click) {
+                                return crate::input::mouse::click_inactive_window(
+                                    pid, wid, (screen_x, screen_y), (win_local_x, win_local_y),
+                                );
+                            }
                             if let (PixelClickRoute::BackgroundAppKitActivated, Some(wid)) =
                                 (route, window_id)
                             {

@@ -431,6 +431,24 @@ pub fn click_at_xy_with_window_local(
     }
 }
 
+/// Send one click without activating the target or priming it with another click.
+pub(crate) fn click_inactive_window(
+    pid: i32,
+    wid: u32,
+    screen: (f64, f64),
+    local: (f64, f64),
+) -> anyhow::Result<()> {
+    click_at_xy_inner(
+        pid,
+        screen,
+        Some(local),
+        Some(wid),
+        1,
+        &[],
+        MousePostMode::PublicOnly,
+    )
+}
+
 /// A single left click routed like [`click_at_xy_with_window_local`] that asks
 /// `still_target` once more after the cursor primers settle, right before the
 /// target mouse-down. Returns `Ok(false)`, with no button event at the target

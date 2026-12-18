@@ -2219,6 +2219,35 @@ where
     run_mcp_runtime(crate::proxy::run_proxy(socket_path, text_only, grants))
 }
 
+/// Connect to the daemon (auto-launching signed `CuaDriver.app` on macOS) and
+/// upgrade the IPC stream to the packed/live MCP surface (`packed_mcp_stream`)
+/// so TCC attribution and ScreenCaptureKit stay inside the app bundle. Falls
+/// back to the legacy daemon proxy only if talking to a pre-upgrade daemon.
+pub fn run_packed_mcp_via_daemon_proxy<F>(
+    socket: Option<String>,
+    grants: &[String],
+    grant: crate::live::Grant,
+    on_startup: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(McpDaemonStartup, bool, &'static str),
+{
+    let socket_path = socket.unwrap_or_else(crate::serve::default_socket_path);
+    ensure_mcp_daemon(&socket_path, grants, on_startup)?;
+    run_mcp_runtime(async move {
+        match crate::live::proxy(&socket_path, grant).await? {
+            crate::live::ProxyOutcome::Completed => Ok(()),
+            crate::live::ProxyOutcome::Unsupported => {
+                eprintln!(
+                    "{}: running daemon does not support packed_mcp_stream yet; falling back to legacy MCP proxy. Restart the daemon to enable packed mode.",
+                    crate::bundle::cli_name()
+                );
+                crate::proxy::run_proxy(socket_path, false, grants).await
+            }
+        }
+    })
+}
+
 /// Use the same endpoint, grant and embedded-host rules on startup and recovery.
 pub(crate) fn ensure_mcp_daemon(
     socket_path: &str,

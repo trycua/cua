@@ -215,3 +215,118 @@ fn pid_serves_only_the_live_computer_tool() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let socket = tmp.path().join("packed-daemon.sock");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let driver = env!("CARGO_BIN_EXE_cua-driver");
+
+    let mut daemon = Command::new(driver)
+        .args([
+            "serve",
+            "--socket",
+            socket.to_str().unwrap(),
+            "--no-permissions-gate",
+            "--no-overlay",
+        ])
+        .env("HOME", &home)
+        .env("CUA_DRIVER_RS_HOME", tmp.path().join("driver-home"))
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+        .env("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn serve");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let stream = loop {
+        match UnixStream::connect(&socket) {
+            Ok(s) => break s,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                let _ = daemon.kill();
+                panic!("daemon socket never came up: {e}");
+            }
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+
+    // Upgrade the peer-authenticated daemon socket to `packed_mcp_stream`
+    // (the exact path used by default `cua-driver mcp` -> CuaDriver.app on macOS).
+    writeln!(writer, r#"{{"method":"packed_mcp_stream","args":{{}}}}"#).unwrap();
+    writer.flush().unwrap();
+    let mut ack_line = String::new();
+    reader.read_line(&mut ack_line).unwrap();
+    let ack: Value = serde_json::from_str(&ack_line).expect("ack json");
+    assert_eq!(ack["ok"], true, "{ack}");
+    assert_eq!(ack["result"]["packed_mcp_stream"], 1, "{ack}");
+
+    // Speak MCP initialize + tools/list + computer refusal over the upgraded stream.
+    let mut send_recv = |req: Value| -> Value {
+        writeln!(writer, "{req}").unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("mcp json")
+    };
+    let init = send_recv(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "daemon-packed-test", "version": "0"}}
+    }));
+    assert_eq!(init["result"]["serverInfo"]["name"], "cua-driver", "{init}");
+    let listed =
+        send_recv(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
+    let tool_names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(tool_names[..2], ["apps", "computer"], "{tool_names:?}");
+
+    let unselected = send_recv(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "computer", "arguments": {}}
+    }));
+    assert!(
+        text(&unselected).contains("No app is selected") || unselected["result"]["isError"] == true,
+        "{unselected}"
+    );
+
+    // Disconnecting the client stream must NOT shut down the shared daemon.
+    drop(writer);
+    drop(reader);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        daemon.try_wait().unwrap().is_none(),
+        "daemon exited when packed_mcp_stream client disconnected"
+    );
+
+    let stop = Command::new(driver)
+        .args(["stop", "--socket", socket.to_str().unwrap()])
+        .env("HOME", &home)
+        .env("CUA_DRIVER_RS_HOME", tmp.path().join("driver-home"))
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+        .output()
+        .expect("stop daemon");
+    assert!(stop.status.success(), "{stop:?}");
+    let _ = daemon.wait();
+}

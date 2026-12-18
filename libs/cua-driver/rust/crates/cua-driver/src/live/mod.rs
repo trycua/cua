@@ -31,9 +31,12 @@ use tokio::time::Instant;
 /// What the host granted at startup. `--pid` locks `computer` to one
 /// process. Without it the desktop surface lets `apps` choose the process.
 /// Only the host chooses delivery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Grant {
+    #[serde(default)]
     pub pid: Option<u32>,
+    #[serde(default)]
     pub foreground: bool,
 }
 
@@ -253,12 +256,15 @@ fn tooltip(data: &Value, role: &str, pid: u32, parent: u64, bounds: &Value) -> b
         })
 }
 
+const STARTUP_SETTLE_MS: [u64; 4] = [20, 40, 80, 160];
+
+#[cfg(test)]
 async fn startup_windows(
     previous: &Windows,
     mut discover: impl AsyncFnMut() -> Result<Windows>,
 ) -> Result<Windows> {
     let mut active = discover().await?;
-    for delay in [20, 40, 80, 160] {
+    for delay in STARTUP_SETTLE_MS {
         if active.keys().all(|id| previous.contains_key(id)) {
             break;
         }
@@ -362,6 +368,18 @@ impl Live {
 
     async fn windows(&self, log: &mut Journal) -> Result<Windows> {
         Ok(self.discover(log).await?.0)
+    }
+
+    async fn startup_windows(&self, log: &mut Journal) -> Result<Windows> {
+        let mut active = self.windows(log).await?;
+        for delay in STARTUP_SETTLE_MS {
+            if active.keys().all(|id| self.windows.contains_key(id)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            active = self.windows(log).await?;
+        }
+        Ok(active)
     }
 
     async fn compile(&self, view: &View, turn: &Turn) -> Result<Vec<Value>> {
@@ -668,8 +686,7 @@ impl Live {
                     // Stream startup can be much slower than a snapshot.
                     // Re-establish the observation baseline while the stream
                     // is active. Input still requires a later, separate call.
-                    let active =
-                        startup_windows(&self.windows, async || self.windows(log).await).await?;
+                    let active = self.startup_windows(log).await?;
                     next = select(&self.windows, &active, Some(id));
                     self.windows = active;
                     if next != Some(id) {
@@ -684,7 +701,7 @@ impl Live {
             }
             let result = call(&self.driver, "get_window_state", args).await?;
             let after = if started {
-                startup_windows(&self.windows, async || self.windows(log).await).await?
+                self.startup_windows(log).await?
             } else {
                 self.windows(log).await?
             };
@@ -1102,6 +1119,158 @@ async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
     let result = transport::serve(&mut live, viewer, desktop.as_ref()).await;
     live.driver.sdk.shutdown().await?;
     result
+}
+
+/// Accept a peer-authenticated daemon stream upgraded to the packed/live MCP
+/// surface. Runs inside the daemon process (preserving signed `CuaDriver.app`
+/// TCC attribution and native ScreenCaptureKit on macOS) and revokes its own
+/// camera/view on disconnect without shutting down the shared daemon.
+pub(crate) async fn accept<R, W>(
+    sdk: Arc<crate::sdk_adapter::SdkAdapter>,
+    grant: Grant,
+    reader: R,
+    mut writer: W,
+) -> Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let target = match grant.pid {
+        Some(pid) => match target::Target::bind(pid) {
+            Ok(target) => target,
+            Err(error) => {
+                let err = crate::serve::DaemonResponse::err(error.to_string(), -32602);
+                writer
+                    .write_all((serde_json::to_string(&err)? + "\n").as_bytes())
+                    .await?;
+                writer.flush().await?;
+                return Err(error);
+            }
+        },
+        None => target::Target::unbound(),
+    };
+
+    let ack = crate::serve::DaemonResponse::ok(json!({"packed_mcp_stream": 1}));
+    writer
+        .write_all((serde_json::to_string(&ack)? + "\n").as_bytes())
+        .await?;
+    writer.flush().await?;
+
+    let scoped = grant.pid.is_some();
+    let (preview, viewer) = preview::channel();
+    let mut driver = Driver {
+        sdk: sdk.driver(),
+        target: Arc::new(target),
+        foreground: grant.foreground,
+        transport: None,
+    };
+    let desktop = if scoped {
+        None
+    } else {
+        let desktop = transport::Desktop::from_adapter(sdk);
+        driver.transport = Some(desktop.transport().into());
+        Some(desktop)
+    };
+    let mut live = Live {
+        preview,
+        driver,
+        windows: Windows::new(),
+        views: 0,
+        state: if scoped { State::Idle } else { State::Stopped },
+        scoped,
+        #[cfg(feature = "experimental-realtime")]
+        push: false,
+    };
+    transport::serve_io(&mut live, viewer, desktop.as_ref(), reader, writer).await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProxyOutcome {
+    Completed,
+    Unsupported,
+}
+
+/// Upgrade a daemon IPC connection to `packed_mcp_stream` and relay stdio
+/// bidirectionally. Returns `Unsupported` if an older daemon rejects the
+/// upgrade method so callers can fall back to the legacy daemon proxy.
+pub(crate) async fn proxy(socket_path: &str, grant: Grant) -> Result<ProxyOutcome> {
+    let stream = cua_driver_core::ipc::LocalIpcStream::connect(
+        socket_path,
+        cua_driver_core::ipc::ConnectPolicy::REQUEST,
+    )
+    .await?;
+    proxy_io(stream, grant, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+pub(crate) async fn proxy_io<S, I, O>(
+    stream: S,
+    grant: Grant,
+    mut stdin: I,
+    mut stdout: O,
+) -> Result<ProxyOutcome>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    I: tokio::io::AsyncRead + Unpin,
+    O: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    let upgrade = json!({
+        "method": "packed_mcp_stream",
+        "args": grant,
+    });
+    writer
+        .write_all((serde_json::to_string(&upgrade)? + "\n").as_bytes())
+        .await?;
+    writer.flush().await?;
+
+    let mut ack_line = String::new();
+    let n = reader.read_line(&mut ack_line).await?;
+    ensure!(
+        n > 0,
+        "daemon closed connection during packed_mcp_stream handshake"
+    );
+    let ack: Value = serde_json::from_str(&ack_line)
+        .context("invalid packed_mcp_stream acknowledgement from daemon")?;
+    if ack.get("ok").and_then(Value::as_bool) != Some(true) {
+        let code = ack.get("error_code").and_then(Value::as_i64);
+        let msg = ack
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("packed_mcp_stream unavailable");
+        if code == Some(-32601) || msg.contains("Unknown method") {
+            return Ok(ProxyOutcome::Unsupported);
+        }
+        bail!("{msg}");
+    }
+
+    let to_daemon = async {
+        let result = tokio::io::copy(&mut stdin, &mut writer).await;
+        let _ = writer.shutdown().await;
+        result
+    };
+    let from_daemon = async {
+        let result = tokio::io::copy(&mut reader, &mut stdout).await;
+        let _ = stdout.flush().await;
+        result
+    };
+    let (up, down) = tokio::join!(to_daemon, from_daemon);
+    // Ignore normal EOF/broken-pipe errors when either side closes cleanly.
+    if let Err(err) = up {
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(err.into());
+        }
+    }
+    if let Err(err) = down {
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(err.into());
+        }
+    }
+    Ok(ProxyOutcome::Completed)
 }
 
 #[cfg(test)]

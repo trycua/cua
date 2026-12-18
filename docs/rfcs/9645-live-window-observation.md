@@ -185,10 +185,12 @@ new authorization for a child dialog. This is a narrower alternative worth
 testing against the process grant.
 
 The live core ships in the default build. `cua-driver mcp --pid PID` serves
-`computer` for one process. Without `--pid`, a direct runtime serves `apps`,
+`computer` for one process. Without `--pid`, bare `cua-driver mcp` serves `apps`,
 `computer` and the policy-listed `browser` and `recording` tools over the same
-registry. `--legacy-mcp` restores the full tool surface at runtime. Generated
-bindings and the service protocol do not change. Only the frame push, the
+registry across all three OSes (direct on Linux/Windows, and stream-upgraded
+inside the signed `CuaDriver.app` daemon on macOS so TCC attribution stays on
+the app bundle). `--legacy-mcp` restores the full tool surface at runtime. Generated
+bindings do not change. Only the frame push, the
 structural interrupt and direct cursor motion stay behind the
 `experimental-realtime` build feature. Consider a shared SDK interface only
 after target identity, revocation, capture cost and consent are settled.

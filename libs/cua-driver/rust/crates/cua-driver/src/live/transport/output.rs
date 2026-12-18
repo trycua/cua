@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 // A client can ask for a multi-megabyte preview and then stop reading.
@@ -50,6 +51,33 @@ impl Output {
             pending,
             drained,
         })
+    }
+
+    pub(super) fn open_async(mut writer: impl AsyncWrite + Unpin + Send + 'static) -> Self {
+        let (lines, mut rx) = mpsc::channel::<Vec<u8>>(16);
+        let (done, drained) = oneshot::channel();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let count = pending.clone();
+        tokio::spawn(async move {
+            let result: io::Result<()> = async {
+                while let Some(line) = rx.recv().await {
+                    if done.is_closed() {
+                        break;
+                    }
+                    writer.write_all(&line).await?;
+                    writer.flush().await?;
+                    count.fetch_sub(line.len(), Ordering::Release);
+                }
+                Ok(())
+            }
+            .await;
+            let _ = done.send(result);
+        });
+        Self {
+            lines,
+            pending,
+            drained,
+        }
     }
 
     pub(super) fn send(&self, reply: impl serde::Serialize) -> Result<()> {

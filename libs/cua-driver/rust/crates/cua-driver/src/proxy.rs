@@ -145,6 +145,14 @@ impl DirectTransport {
         })
     }
 
+    /// Attach a fresh transport session to an already-loaded daemon adapter.
+    pub fn from_adapter(sdk: Arc<crate::sdk_adapter::SdkAdapter>) -> Self {
+        Self {
+            sdk,
+            session: format!("mcp-{}", uuid::Uuid::new_v4()),
+        }
+    }
+
     /// The connection's transport session id.
     pub fn transport(&self) -> &str {
         &self.session

@@ -336,37 +336,39 @@ impl Camera {
         let sample = self
             .film
             .wait_for(|f| f.ended || f.sampled_at.is_some_and(|at| at >= start));
-        let fresh = tokio::time::timeout(Duration::from_millis(1500), sample)
-            .await
-            .context("verification frame timed out")?
-            .context("verification stream closed")?;
+        let (mut ended, mut fault, mut latest) = {
+            let fresh = tokio::time::timeout(Duration::from_millis(1500), sample)
+                .await
+                .context("verification frame timed out")?
+                .context("verification stream closed")?;
+            (fresh.ended, fresh.fault.clone(), fresh.latest)
+        };
         // A blinking caret may be in its opposite phase. For push clients
         // only, allow one transition back to the *exact* actor frame.
         // Never rebase onto a preview, accept a third image, or retry input.
         #[cfg(feature = "experimental-realtime")]
-        let fresh = if check == FrameCheck::WaitForAnchor
-            && !fresh.ended
-            && fresh.fault.is_none()
-            && fresh.latest != self.anchor
+        if check == FrameCheck::WaitForAnchor && !ended && fault.is_none() && latest != self.anchor
         {
-            let other = fresh.latest;
-            drop(fresh);
+            let other = latest;
             let change = self
                 .film
                 .wait_for(|f| f.ended || f.fault.is_some() || f.latest != other);
-            tokio::time::timeout(Duration::from_secs(1), change)
+            let next = tokio::time::timeout(Duration::from_secs(1), change)
                 .await
                 .context("pixels changed")?
-                .context("verification stream closed")?
-        } else {
-            fresh
-        };
-        ensure!(!fresh.ended, "verification stream ended");
-        if let Some(reason) = &fresh.fault {
+                .context("verification stream closed")?;
+            ended = next.ended;
+            fault = next.fault.clone();
+            latest = next.latest;
+        }
+        #[cfg(not(feature = "experimental-realtime"))]
+        let _ = (&mut ended, &mut fault, &mut latest);
+        ensure!(!ended, "verification stream ended");
+        if let Some(reason) = fault {
             anyhow::bail!("{reason}");
         }
         ensure!(
-            check == FrameCheck::Surface || fresh.latest == self.anchor,
+            check == FrameCheck::Surface || latest == self.anchor,
             "pixels changed"
         );
         Ok(())

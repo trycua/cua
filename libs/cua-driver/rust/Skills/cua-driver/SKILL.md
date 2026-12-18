@@ -43,7 +43,7 @@ When an MCP tool list starts with `apps` and `computer`, the server packs its to
 | `computer`             | `{}` returns a screenshot, numbered controls and a single-use `view`. Send every known action in one `{"view":N,"actions":[...]}` (up to 12); a failed check stops the batch before the next input. `{"stop":true}` stops and clears the selection. |
 | `browser`, `recording` | `{"action":"<tool>","arguments":{...}}` runs the tool of that name with its usual input; see [Browser](BROWSER.md) and [Recording](RECORDING.md).                                                         |
 
-The other tools in this pack stay callable by name on that connection, unlisted. A recording started there without a `session` label also keeps `computer`'s actions. `cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `--legacy-mcp`, `--socket`, `--text-only`, embedded hosts and macOS without `--direct` serve the full tool list that the rest of this file uses.
+The other tools in this pack stay callable by name on that connection, unlisted. A recording started there without a `session` label also keeps `computer`'s actions. `cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `--legacy-mcp`, `--socket`, `--text-only`, and embedded hosts serve the full tool list that the rest of this file uses.
 
 ## Efficient loop
 

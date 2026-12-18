@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read};
 use std::sync::Arc;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite};
 use tokio::sync::mpsc;
 
 mod output;
@@ -70,15 +71,23 @@ struct Routed {
     arguments: serde_json::Map<String, Value>,
 }
 
-enum Call<'a> {
+enum Call {
     Turn(program::Turn),
     Apps(apps::Request),
-    Forward(&'a Desktop, Request),
+    Forward(Request),
 }
 
 impl Desktop {
     pub async fn load(sdk: Arc<cua_driver_sdk::CuaDriver>) -> Result<Self> {
         let direct = crate::proxy::DirectTransport::open(sdk).await?;
+        Ok(Self::from_direct(direct))
+    }
+
+    pub fn from_adapter(sdk: Arc<crate::sdk_adapter::SdkAdapter>) -> Self {
+        Self::from_direct(crate::proxy::DirectTransport::from_adapter(sdk))
+    }
+
+    fn from_direct(direct: crate::proxy::DirectTransport) -> Self {
         // The policy-filtered legacy inventory gates every packed tool.
         let listed = direct.sdk.tools_list();
         let tools = listed["tools"].as_array().map_or(&[][..], Vec::as_slice);
@@ -107,14 +116,14 @@ impl Desktop {
             })
             .collect();
         let launch = tools.iter().any(|tool| tool["name"] == "launch_app");
-        Ok(Self {
+        Self {
             direct,
             routes,
             launch,
-        })
+        }
     }
 
-    fn route(&self, req: &Request, name: &str, args: Value) -> Result<Call<'_>, String> {
+    fn route(&self, req: &Request, name: &str, args: Value) -> Result<Call, String> {
         // The forwarded call keeps the caller's metadata, so the registry
         // admits it in the same protocol era as a legacy call.
         let meta = req.params.as_ref().and_then(|p| p.get("_meta"));
@@ -129,7 +138,7 @@ impl Desktop {
                 method: "tools/call".into(),
                 params: Some(params),
             };
-            Call::Forward(self, request)
+            Call::Forward(request)
         };
         let listed = |route: &&Route| route.name == name && !route.actions.is_empty();
         if let Some(route) = self.routes.iter().find(listed) {
@@ -210,7 +219,7 @@ fn tools(live: &Live, desktop: Option<&Desktop>) -> Value {
     tools
 }
 
-fn parse_call<'a>(req: &Request, desktop: Option<&'a Desktop>) -> Result<Call<'a>, String> {
+fn parse_call(req: &Request, desktop: Option<&Desktop>) -> Result<Call, String> {
     let call = req.tool_call().map_err(|_| "missing tool")?;
     match (call.name.as_str(), desktop) {
         ("computer", _) => serde_json::from_value(call.args)
@@ -354,16 +363,60 @@ fn read_stdin() -> mpsc::Receiver<Message> {
     rx
 }
 
+fn read_async<R: AsyncBufRead + Unpin + Send + 'static>(mut input: R) -> mpsc::Receiver<Message> {
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        loop {
+            let mut line = String::new();
+            if !matches!(
+                (&mut input).take(65537).read_line(&mut line).await,
+                Ok(1..=65536)
+            ) {
+                break;
+            }
+            if tx.send(serde_json::from_str(&line)).await.is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 pub async fn serve(
     live: &mut Live,
     viewer: preview::Viewer,
     desktop: Option<&Desktop>,
 ) -> Result<()> {
     let out = Output::open(io::stdout())?;
+    serve_with(live, viewer, desktop, read_stdin(), out).await
+}
+
+pub async fn serve_io<R, W>(
+    live: &mut Live,
+    viewer: preview::Viewer,
+    desktop: Option<&Desktop>,
+    reader: R,
+    writer: W,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let out = Output::open_async(writer);
+    serve_with(live, viewer, desktop, read_async(reader), out).await
+}
+
+async fn serve_with(
+    live: &mut Live,
+    viewer: preview::Viewer,
+    desktop: Option<&Desktop>,
+    rx: mpsc::Receiver<Message>,
+    out: Output,
+) -> Result<()> {
     let result = tokio::select! {
         biased;
         _ = out.closed() => Err(anyhow::anyhow!("live output closed")),
-        result = requests(live, viewer, &out, desktop) => result,
+        result = requests(live, viewer, &out, desktop, rx) => result,
     };
     // Revoke the camera and input grants before waiting for terminal
     // receipts. Dropping a sender cannot unblock a thread inside write().
@@ -374,14 +427,26 @@ pub async fn serve(
 
 /// Run one admitted call. A forwarded call answers for itself; the others
 /// report through the journal.
-async fn run(live: &mut Live, call: Call<'_>, log: &mut Journal) -> Option<Response> {
+async fn run(
+    live: &mut Live,
+    call: Call,
+    desktop: Option<&Desktop>,
+    log: &mut Journal,
+) -> Option<Response> {
     match call {
         Call::Turn(turn) => live.turn(turn, log).await,
         Call::Apps(request) => match live.apps(request).await {
             Ok(message) => log.push(message),
             Err(error) => log.fail(error.to_string()),
         },
-        Call::Forward(desktop, request) => return Some(desktop.forward(request).await),
+        Call::Forward(request) => {
+            return Some(
+                desktop
+                    .expect("forwarded call requires desktop surface")
+                    .forward(request)
+                    .await,
+            )
+        }
     }
     None
 }
@@ -391,8 +456,8 @@ async fn requests(
     mut viewer: preview::Viewer,
     out: &Output,
     desktop: Option<&Desktop>,
+    mut rx: mpsc::Receiver<Message>,
 ) -> Result<()> {
-    let mut rx = read_stdin();
     let tools = tools(live, desktop);
     let mut protocol = ProtocolSession::default();
     let mut observed = desktop.is_none();
@@ -507,7 +572,7 @@ async fn requests(
             }
         }
         let mut log = Journal::new(total);
-        let token = &req.params.as_ref().unwrap_or(&Value::Null)["_meta"]["progressToken"];
+        let token = req.params.as_ref().unwrap_or(&Value::Null)["_meta"]["progressToken"].clone();
         // At most one receipt per admitted action. A viewer cannot
         // back up native dispatch by requesting per-step progress.
         let (tx, mut steps) = mpsc::channel(12);
@@ -520,7 +585,7 @@ async fn requests(
         // in-flight call first, then revoke the target before writing
         // any response (even to a client that stopped reading).
         let outcome = {
-            let running = run(live, call, &mut log);
+            let running = run(live, call, desktop, &mut log);
             tokio::pin!(running);
             loop {
                 tokio::select! {
@@ -537,7 +602,7 @@ async fn requests(
                             out.send(mcp_wire::finish_response(other_era, &other.method, reply))?;
                         },
                     },
-                    Some((n, ok)) = steps.recv() => progress(out, token, n, total, ok)?,
+                    Some((n, ok)) = steps.recv() => progress(out, &token, n, total, ok)?,
                     reply = &mut running => break Ok(reply),
                     notice = viewer.notification() => out.send(notice)?,
                 }
@@ -580,7 +645,7 @@ async fn requests(
             }
         };
         while let Ok((n, ok)) = steps.try_recv() {
-            progress(out, token, n, total, ok)?;
+            progress(out, &token, n, total, ok)?;
         }
         let reply = reply.unwrap_or_else(|| Response::ok(id, log.finish(live.ready())));
         out.send(mcp_wire::finish_response(era, &req.method, reply))?;

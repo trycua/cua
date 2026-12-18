@@ -2377,9 +2377,17 @@ pub fn build_manifest() -> serde_json::Value {
             "portal_input": portal_input,
             "portal_capture": portal_capture,
         },
+        // Programmatic MCP wrappers (for example Hermes's `CuaDriverBackend`)
+        // discover their launch argv here and inspect `tools/list` for the
+        // per-action tool schemas (`click`, `get_window_state`,
+        // `bring_to_front`, `element_token`, `delivery_mode`). Pass
+        // `--legacy-mcp` so both regular (direct) and embedded (`--socket`)
+        // wrapper sessions keep receiving the full tool registry without a
+        // client patch, while LLM MCP clients (`cua-driver mcp` via
+        // `mcp-config`) get the packed `apps` + `computer` surface.
         "mcp_invocation": {
             "command": binary,
-            "args": ["mcp"]
+            "args": ["mcp", "--legacy-mcp"]
         },
         // Subcommand catalog — keep in sync with `parse_command` above.
         // `args` is a hint shape for consumers; the canonical source is
@@ -8083,7 +8091,7 @@ mod tests {
             Some(cfg!(all(target_os = "linux", feature = "portal-capture")))
         );
 
-        // mcp_invocation — { command: <bin path>, args: ["mcp"] }
+        // mcp_invocation — { command: <bin path>, args: ["mcp", "--legacy-mcp"] }
         let inv = obj
             .get("mcp_invocation")
             .and_then(|v| v.as_object())
@@ -8096,8 +8104,9 @@ mod tests {
             .get("args")
             .and_then(|v| v.as_array())
             .expect("mcp_invocation.args is an array");
-        assert_eq!(args.len(), 1);
+        assert_eq!(args.len(), 2);
         assert_eq!(args[0].as_str(), Some("mcp"));
+        assert_eq!(args[1].as_str(), Some("--legacy-mcp"));
 
         // subcommands — non-empty array with the canonical entries.
         let subs = obj

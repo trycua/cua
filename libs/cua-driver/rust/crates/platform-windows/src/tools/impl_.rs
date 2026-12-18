@@ -289,6 +289,29 @@ pub(crate) async fn refuse_if_disabled(
     (enabled == Some(false)).then(|| element_disabled_refusal(pid, tool))
 }
 
+/// Wait only for a pending Task View registration, before dispatching any
+/// input. The caller still owns the guard across the whole background action.
+pub(super) async fn background_guard(
+    window: Option<u64>,
+    protect: bool,
+) -> Result<Option<crate::input::NoActivateGuard>, ToolResult> {
+    let Some(window) = window.filter(|_| protect) else {
+        return Ok(None);
+    };
+    crate::input::NoActivateGuard::for_action(window)
+        .await
+        .map(Some)
+        .map_err(|cause| {
+            cua_driver_core::delivery::background_unavailable_result_with_suggestion(
+                format!("Background input refused: {cause}. No input was sent."),
+                "background_unavailable",
+                cause.to_string(),
+                serde_json::json!({}),
+                "Check the current window before retrying.",
+            )
+        })
+}
+
 /// The app can disable the owner during a cursor glide. UIA may still
 /// report its child enabled, and a window message can still mutate it.
 /// An admitted native control on an enabled owned dialog remains valid.

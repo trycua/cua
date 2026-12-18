@@ -96,14 +96,15 @@ impl Tool for SetValueTool {
         // the target makes that a no-op while the value is still set, so a
         // background SetValue can't steal the user's foreground. Held across the
         // whole write. (No-op for delivery_mode:"foreground".)
-        let _noact = if crate::input::delivery::DeliveryMode::from_args(&args)
-            != crate::input::delivery::DeliveryMode::Foreground
+        let _noact = match super::impl_::background_guard(
+            Some(hwnd),
+            crate::input::delivery::DeliveryMode::from_args(&args)
+                != crate::input::delivery::DeliveryMode::Foreground,
+        )
+        .await
         {
-            Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(hwnd as *mut _),
-            ))
-        } else {
-            None
+            Ok(guard) => guard,
+            Err(refusal) => return refusal,
         };
 
         // Glide the agent cursor onto the target element before writing its

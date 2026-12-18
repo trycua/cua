@@ -408,7 +408,7 @@ impl<'a> Api<'a> {
     fn new(registry: &'a ToolRegistry, session: Option<String>, deadline: Instant) -> Self {
         Self {
             registry,
-            locator: Locator::new(registry, session.clone(), deadline),
+            locator: Locator::new(registry, session.clone(), deadline.into()),
             session,
             deadline,
             images: Vec::new(),

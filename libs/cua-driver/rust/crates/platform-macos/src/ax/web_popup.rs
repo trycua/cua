@@ -23,8 +23,9 @@
 //! * a dialog (subrole `AXApplicationDialog` or `AXApplicationAlertDialog`):
 //!   ARIA `dialog`, which is how a date picker shows its calendar grid.
 //!
-//! A table or grid outside a dialog is not a popup: a data table's cells and
-//! links keep the pixel click. The page's focused element would say which
+//! A table or grid outside a dialog is not a popup. A separate exception
+//! for Chromium matches the exact center of a button or link, where the
+//! browser dispatches its press. The page's focused element would say which
 //! control opened the popup, but a background browser does not name its DOM
 //! focus in `AXFocusedUIElement`, so the path itself is the evidence.
 //!
@@ -33,7 +34,10 @@
 
 use core_foundation::base::{CFRelease, CFTypeRef};
 
-use super::bindings::{copy_action_names, copy_element_attr, copy_string_attr, AXUIElementRef};
+use super::bindings::{
+    copy_action_names, copy_bool_attr, copy_element_attr, copy_string_attr, element_screen_rect,
+    is_attribute_settable, AXUIElementRef,
+};
 use super::snapshot::RetainedElement;
 
 /// The deepest path read from the hit element up to its web area.
@@ -87,6 +91,30 @@ impl WebPath {
             path.elements.push(current);
             current = RetainedElement::retain(parent as usize);
             CFRelease(parent as CFTypeRef);
+        }
+    }
+
+    /// Chromium delivers a button or link press at the control's center.
+    /// Match only that point (including screenshot rounding) on the control
+    /// itself or its own text label. Other pixels keep their coordinates.
+    pub(crate) fn centered_control(&self, x: f64, y: f64) -> Option<(&RetainedElement, &str)> {
+        let index = usize::from(self.nodes.first()?.role == "AXStaticText");
+        let node = self.nodes.get(index)?;
+        if !node.presses || !matches!(node.role.as_str(), "AXButton" | "AXLink") {
+            return None;
+        }
+        let element = &self.elements[index];
+        let el = element.as_ptr() as AXUIElementRef;
+        // SAFETY: the path owns the element for the whole read.
+        unsafe {
+            let [left, top, width, height] = element_screen_rect(el)?;
+            (width > 2.0
+                && height > 2.0
+                && (left + width / 2.0 - x).abs() <= 1.0
+                && (top + height / 2.0 - y).abs() <= 1.0
+                && copy_bool_attr(el, "AXEnabled") == Some(true)
+                && !is_attribute_settable(el, "AXValue"))
+            .then_some((element, node.role.as_str()))
         }
     }
 

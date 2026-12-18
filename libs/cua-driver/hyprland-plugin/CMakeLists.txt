@@ -148,11 +148,11 @@ if(BUILD_TESTING)
     target_compile_options(cua_hyprland_status_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME cua_hyprland_status_test COMMAND cua_hyprland_status_test)
 
-    foreach(api_variant IN ITEMS socket1 legacy)
-        if(api_variant STREQUAL "socket1")
-            set(api_value 1)
-        else()
+    foreach(api_variant IN ITEMS socket1 legacy no_hyprlang)
+        if(api_variant STREQUAL "legacy")
             set(api_value 0)
+        else()
+            set(api_value 1)
         endif()
         add_library(cua_hyprland_plugin_api_${api_variant}_compile_test
             OBJECT src/plugin.cpp)
@@ -161,7 +161,8 @@ if(BUILD_TESTING)
         target_compile_definitions(cua_hyprland_plugin_api_${api_variant}_compile_test
             PRIVATE
             CUA_HYPRLAND_PLUGIN_VERSION="${PROJECT_VERSION}"
-            CUA_HYPRLAND_SOCKET1_API=${api_value})
+            CUA_HYPRLAND_SOCKET1_API=${api_value}
+            $<$<STREQUAL:${api_variant},no_hyprlang>:CUA_MOCK_NO_HYPRLANG=1>)
         target_compile_options(cua_hyprland_plugin_api_${api_variant}_compile_test
             PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-return-type-c-linkage)
         target_include_directories(cua_hyprland_plugin_api_${api_variant}_compile_test
@@ -218,11 +219,11 @@ if(UNIX)
         target_link_libraries(cua_hyprland_transport_test PRIVATE cua_hyprland_transport)
         add_test(NAME cua_hyprland_transport_test COMMAND cua_hyprland_transport_test)
 
-        foreach(api_variant IN ITEMS socket1 legacy)
-            if(api_variant STREQUAL "socket1")
-                set(api_value 1)
-            else()
+        foreach(api_variant IN ITEMS socket1 legacy no_hyprlang)
+            if(api_variant STREQUAL "legacy")
                 set(api_value 0)
+            else()
+                set(api_value 1)
             endif()
             add_executable(cua_hyprland_plugin_api_${api_variant}_test
                 tests/plugin_api_test.cpp
@@ -230,7 +231,8 @@ if(UNIX)
             target_compile_features(cua_hyprland_plugin_api_${api_variant}_test
                 PRIVATE cxx_std_26)
             target_compile_definitions(cua_hyprland_plugin_api_${api_variant}_test
-                PRIVATE CUA_HYPRLAND_SOCKET1_API=${api_value})
+                PRIVATE CUA_HYPRLAND_SOCKET1_API=${api_value}
+                $<$<STREQUAL:${api_variant},no_hyprlang>:CUA_MOCK_NO_HYPRLANG=1>)
             target_compile_options(cua_hyprland_plugin_api_${api_variant}_test PRIVATE
                 -Wall -Wextra -Wpedantic -Werror -Wno-return-type-c-linkage)
             target_include_directories(cua_hyprland_plugin_api_${api_variant}_test PRIVATE

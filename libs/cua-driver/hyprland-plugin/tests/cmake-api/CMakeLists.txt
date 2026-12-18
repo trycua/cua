@@ -53,7 +53,7 @@ endforeach()
 
 # The window probe follows the input manager to its namespaced header.
 cua_detect_hyprland_window_api(actual "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    "-DCUA_PROBE_window_backend=1;-DCUA_PROBE_FLAG=1" 1)
+    "-DCUA_PROBE_window_backend=1;-DCUA_PROBE_manager_namespace=1;-DCUA_PROBE_FLAG=1" 1)
 if(NOT actual STREQUAL "1")
     message(FATAL_ERROR "Expected namespaced window_backend (1), found ${actual}")
 endif()

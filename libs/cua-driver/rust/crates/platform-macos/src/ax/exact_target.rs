@@ -198,9 +198,17 @@ impl AxWindowId {
 
     #[cfg(test)]
     pub(crate) fn sheet(own: u32, root: u32) -> Self {
+        Self::nested_sheet(own, &[], root)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nested_sheet(own: u32, enclosing: &[u32], root: u32) -> Self {
+        let mut enclosing_sheets = [0; MAX_SHEET_NESTING];
+        enclosing_sheets[..enclosing.len()].copy_from_slice(enclosing);
         Self {
             own,
-            ..Self::window(root)
+            root,
+            enclosing_sheets,
         }
     }
 
@@ -209,6 +217,28 @@ impl AxWindowId {
         self.own == window_id
             || self.root == window_id
             || (window_id != 0 && self.enclosing_sheets.contains(&window_id))
+    }
+
+    /// Whether `candidate` is `target` or a sheet of this chain strictly in
+    /// front of `target`. A sheet modal over `target` stands in for it as the
+    /// front window; a sibling window, or a parent of a sheet target, never
+    /// does.
+    pub fn covers_window(self, candidate: u32, target: u32) -> bool {
+        if candidate == target {
+            return true;
+        }
+        let front_to_back = std::iter::once(self.own)
+            .chain(self.enclosing_sheets.into_iter().filter(|&id| id != 0))
+            .chain(std::iter::once(self.root));
+        for id in front_to_back {
+            if id == target {
+                return false;
+            }
+            if id == candidate {
+                return self.is(target);
+            }
+        }
+        false
     }
 }
 
@@ -1369,6 +1399,29 @@ mod tests {
             ("AXSheet", Some(0), Some(172)),
         ];
         assert_eq!(resolve(&tree, 1), Some(167));
+    }
+
+    #[test]
+    fn only_sheets_in_front_of_the_target_cover_it() {
+        // Go to Folder 180 on Open panel 172 on document window 167.
+        let tree = [
+            ("AXWindow", None, Some(167)),
+            ("AXSheet", Some(0), Some(172)),
+            ("AXSheet", Some(1), Some(180)),
+        ];
+        let go_to = ids(&tree, 2).unwrap();
+        assert_eq!(go_to, AxWindowId::nested_sheet(180, &[172], 167));
+        assert!(go_to.covers_window(180, 167));
+        assert!(go_to.covers_window(172, 167));
+        assert!(go_to.covers_window(180, 172));
+        assert!(go_to.covers_window(167, 167));
+        assert!(!go_to.covers_window(167, 172));
+        assert!(!go_to.covers_window(172, 180));
+        assert!(!go_to.covers_window(167, 180));
+        assert!(!go_to.covers_window(99, 167));
+        // A chain that does not answer to the target covers nothing for it.
+        assert!(!go_to.covers_window(180, 99));
+        assert!(!AxWindowId::window(167).covers_window(180, 167));
     }
 
     #[test]

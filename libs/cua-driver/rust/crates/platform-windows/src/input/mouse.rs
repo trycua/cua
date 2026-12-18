@@ -1300,6 +1300,23 @@ pub fn window_root_at_point(x: i32, y: i32) -> Result<u64> {
     }
 }
 
+/// The user's TrackMouseEvent hover interval. Fall back to the Windows
+/// default if the desktop setting is unavailable.
+pub fn hover_dwell() -> Duration {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETMOUSEHOVERTIME};
+    let mut ms = 0u32;
+    // SAFETY: SPI_GETMOUSEHOVERTIME writes one UINT to the supplied address.
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSEHOVERTIME,
+            0,
+            Some(std::ptr::from_mut(&mut ms).cast()),
+            Default::default(),
+        )
+    };
+    Duration::from_millis(if result.is_ok() { u64::from(ms) } else { 400 })
+}
+
 /// Move the real OS pointer to a desktop coordinate.
 pub fn move_cursor_desktop(x: i32, y: i32) -> Result<()> {
     unsafe { SetCursorPos(x, y) }

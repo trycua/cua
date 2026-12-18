@@ -234,6 +234,18 @@ fn frame_check(actions: &[program::Action], i: usize, streaming: bool) -> Option
     }
 }
 
+// SetCursorPos queues mouse movement. Give the application its normal
+// hover interval before the next step or read. An explicit final wait
+// already controls when to observe. A stream may still append more steps.
+#[cfg(target_os = "windows")]
+fn needs_hover_dwell(turn: &Turn, i: usize, foreground: bool, streaming: bool) -> bool {
+    foreground
+        && matches!(turn.actions[i], program::Action::Hover(_))
+        && (streaming
+            || i + 1 < turn.actions.len()
+            || (turn.wait_for.is_none() && turn.wait_ms == 0))
+}
+
 impl Live {
     // The Linux menu tool binds an XID and honors background delivery.
     // Other native menu routes may activate a window. Keep them out of a
@@ -712,6 +724,11 @@ impl Live {
             if !ok {
                 break;
             }
+            #[cfg(target_os = "windows")]
+            if needs_hover_dwell(turn, i, self.driver.foreground, streaming) {
+                let dwell = platform_windows::input::mouse::hover_dwell();
+                tokio::time::sleep_until((Instant::now() + dwell).min(deadline)).await;
+            }
             if action.is_text_block() {
                 // An app may still be processing queued keys after
                 // type_text returns. Do not blindly advance past that edit.
@@ -870,6 +887,25 @@ async fn session(driver: Driver) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn only_physical_hovers_without_a_following_wait_need_a_dwell() {
+        let mut turn: Turn = serde_json::from_value(json!({
+            "actions":[{"hover":[5,8]}, {"key":"tab"}, {"hover":[7,9]}]
+        }))
+        .unwrap();
+        assert!(!needs_hover_dwell(&turn, 0, false, false));
+        assert!(!needs_hover_dwell(&turn, 1, true, false));
+        assert!(needs_hover_dwell(&turn, 2, true, false));
+        turn.wait_ms = 900;
+        assert!(needs_hover_dwell(&turn, 0, true, false));
+        assert!(!needs_hover_dwell(&turn, 2, true, false));
+        turn.wait_ms = 0;
+        turn.wait_for = Some(program::WaitFor::Window);
+        assert!(!needs_hover_dwell(&turn, 2, true, false));
+        assert!(needs_hover_dwell(&turn, 2, true, true));
+    }
 
     #[test]
     fn pixel_plans_check_drift_before_input_then_only_require_safe_frames() {

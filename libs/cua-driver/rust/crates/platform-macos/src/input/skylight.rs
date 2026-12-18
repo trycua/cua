@@ -343,10 +343,65 @@ fn with_blocker_hint(message: String, blocker: Option<(u32, &str)>) -> String {
     )
 }
 
+/// Whether `title` names a window an app opens by itself on first start and
+/// that nothing is waiting on: LibreOffice's Welcome wizard, GnuCash's Tip of
+/// the Day. Escape cancels it. Other dialogs stay for the caller to answer: a
+/// Delete Contents or Save prompt is a question about the caller's own work.
+fn is_first_run_window_title(title: &str) -> bool {
+    let title = title.trim().to_lowercase();
+    title.starts_with("welcome to ") || title.contains("tip of the day")
+}
+
+/// The app's key window when it is a first-run window (see
+/// [`is_first_run_window_title`]) other than `target_wid`, as `(window id)`.
+fn first_run_blocker(pid: pid_t, target_wid: u32) -> Option<u32> {
+    let own = key_focus_of_pid(pid).window?.own;
+    if own == target_wid {
+        return None;
+    }
+    let info = crate::windows::describe_window(own)?;
+    (info.pid == pid && info.is_on_screen && is_first_run_window_title(&info.title)).then_some(own)
+}
+
+/// Close a first-run window that holds the app's key, so a key for another
+/// window of the same app can be confirmed instead of refused. The window gets
+/// the Escape key it already has focus for: no activation, no raise, no
+/// pointer. Returns whether the window is gone.
+fn dismiss_first_run_blocker(pid: pid_t, blocker: u32) -> bool {
+    if crate::input::keyboard::press_key(pid, "escape", &[]).is_err() {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while std::time::Instant::now() < deadline {
+        let gone = crate::windows::describe_window(blocker).is_none_or(|info| !info.is_on_screen);
+        if gone {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
 /// Make `target_wid` the app's key window (no activation, no raise, no
 /// pointer), confirmed by re-reading the app's focus, and return a guard that
 /// hands key back. `Err` when it cannot be confirmed.
+///
+/// A first-run window of the app (Welcome, Tip of the Day) that holds the key
+/// is closed first and the confirmation retried once, rather than refusing:
+/// the app has nothing waiting on it and every later key would be refused.
 pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
+    match enter_exact_window_key_once(pid, target_wid) {
+        Err(_)
+            if first_run_blocker(pid, target_wid)
+                .is_some_and(|b| dismiss_first_run_blocker(pid, b)) =>
+        {
+            enter_exact_window_key_once(pid, target_wid)
+        }
+        other => other,
+    }
+}
+
+fn enter_exact_window_key_once(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
     let before = key_focus_of_pid(pid);
     let previous = before.window.map(|window| window.own);
     let order_before = app_window_order(pid);
@@ -2123,6 +2178,31 @@ mod key_prime_tests {
     fn nothing_to_restore_when_only_the_target_is_left() {
         assert_eq!(restore_target(7, Some(7), &[7], &[7]), None);
         assert_eq!(restore_target(7, None, &[], &[7]), None);
+    }
+
+    /// Only an app's own first-run windows are closed for the caller. A
+    /// question about the caller's work (Delete Contents, a Save prompt) and
+    /// a document window must never be.
+    #[test]
+    fn only_first_run_windows_are_dismissed() {
+        for title in [
+            "Welcome to LibreOffice!",
+            "welcome to GnuCash",
+            "Tip of the Day",
+            "GnuCash Tip Of The Day",
+        ] {
+            assert!(super::is_first_run_window_title(title), "{title}");
+        }
+        for title in [
+            "Delete Contents",
+            "Save changes?",
+            "Welcome.ods",
+            "kestrel-wharf-reconciliation.ods",
+            "Open",
+            "",
+        ] {
+            assert!(!super::is_first_run_window_title(title), "{title}");
+        }
     }
 
     /// The Find & Replace leak: the dialog keeps key, nothing redirects. Must

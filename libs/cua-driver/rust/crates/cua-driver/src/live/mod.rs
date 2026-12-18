@@ -241,6 +241,16 @@ fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
     }
 }
 
+fn live_step(mut step: Value, pacing: Option<&str>) -> Value {
+    use cua_driver_core::post_action_wait::{accepts, POST_ACTION_WAIT_ARG};
+    if let Some((name, args)) = step.as_object_mut().and_then(|step| step.iter_mut().next()) {
+        if accepts(name) && !pacing.is_some_and(|value| value.trim().eq_ignore_ascii_case("full")) {
+            args[POST_ACTION_WAIT_ARG] = json!("none");
+        }
+    }
+    step
+}
+
 // A plan's original pixels can only be verified before its first input.
 // A leading expectation is read-only. Later points still need a fresh
 // authorized frame (including cross-process modal checks). A long edit
@@ -358,7 +368,7 @@ impl Live {
         view.check_row(index, &structured(&result)?)
     }
 
-    async fn dispatch(&self, window: u64, session: &str, step: &Value) -> Result<ToolResult> {
+    async fn dispatch(&self, window: u64, session: &str, step: Value) -> Result<ToolResult> {
         let mut args = json!({
             "pid":self.driver.target.pid,
             "window_id":window,
@@ -370,7 +380,8 @@ impl Live {
             args["path"] = menu["path"].clone();
             "invoke_menu"
         } else {
-            args["steps"] = json!([step]);
+            let pacing = std::env::var(cua_driver_core::step_pacing::BATCH_PACING_ENV).ok();
+            args["steps"] = Value::Array(vec![live_step(step, pacing.as_deref())]);
             "run_steps"
         };
         call(&self.driver, tool, args).await
@@ -769,7 +780,7 @@ impl Live {
             }
             let started = Instant::now();
             log.begin(action);
-            let dispatch = self.dispatch(view.window, action.session(), &step);
+            let dispatch = self.dispatch(view.window, action.session(), step);
             #[cfg(target_os = "windows")]
             let dispatch = platform_windows::input::mouse::ClickAnchor::scope(
                 click_anchors.get(i).copied().flatten(),
@@ -982,6 +993,23 @@ mod tests {
         turn.wait_for = Some(program::WaitFor::Window);
         assert!(!needs_hover_dwell(&turn, 2, true, false));
         assert!(needs_hover_dwell(&turn, 2, true, true));
+    }
+
+    #[test]
+    fn only_live_actions_with_a_detachable_report_can_skip_the_wait() {
+        let click = json!({"click":{"element_token":"s00000001:2"}});
+        let mut expected = click.clone();
+        if cfg!(target_os = "macos") {
+            expected["click"]["post_action_wait"] = json!("none");
+        }
+        assert_eq!(live_step(click.clone(), None), expected);
+        assert_eq!(live_step(click.clone(), Some(" FULL ")), click);
+        for step in [
+            json!({"expect":{"text":"Saved"}}),
+            json!({"move_cursor":{"x":1,"y":2}}),
+        ] {
+            assert_eq!(live_step(step.clone(), None), step);
+        }
     }
 
     #[test]

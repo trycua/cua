@@ -439,7 +439,7 @@ check(
     and closed18.get("owner_left") is True
     and closed18.get("drained") is True
     and 0 < len(landed) < len(sent18)
-    and held == landed
+    and held == got  # raw lines vs raw lines (landed is the char extract)
     and released == ["A key a"],
     (closed18, landed, sent18, held, released),
 )

@@ -82,17 +82,30 @@ fn check_surface(window: u64, data: &Value, foreground: bool) -> Result<()> {
     Ok(())
 }
 
+fn empty_tree_timeout(data: &Value) -> bool {
+    data["truncated"] == true
+        && data["truncation_reason"] == "timeout"
+        && data["element_count"] == 0
+}
+
+// The first Windows UIA call can still be loading COM or connecting to
+// the provider when the ordinary walk expires. On the single read-only
+// retry, use the SDK's suggested timeout. Never override a saved budget.
+fn retry_walk_timeout(data: &Value, saved: Option<usize>) -> Option<u64> {
+    (cfg!(target_os = "windows")
+        && saved.is_none()
+        && data["timeout_ms"] == cua_driver_core::tool_schema::TIMEOUT_MS_DEFAULT
+        && empty_tree_timeout(data))
+    .then_some(5_000)
+}
+
 // A cold provider can time out before returning even its first control.
 // Spend the existing reconciliation attempt on that gap or a failed frame,
 // never on a partial list, a valid empty tree or an ambiguous image.
 fn transient_gap(images: &[ImageContent], data: &Value) -> bool {
     match images {
         [] => data["screenshot_error"].is_string(),
-        [image] if image.data_base64.len() <= MAX_FRAME_BYTES => {
-            data["truncated"] == true
-                && data["truncation_reason"] == "timeout"
-                && data["element_count"] == 0
-        }
+        [image] if image.data_base64.len() <= MAX_FRAME_BYTES => empty_tree_timeout(data),
         _ => false,
     }
 }
@@ -476,6 +489,7 @@ impl Live {
         // AX and capture can straddle a dialog appearing. Reconcile once
         // before issuing a new view, never replay the preceding actions.
         let mut observation = None;
+        let mut walk_timeout = None;
         // A native stream this turn started. Restarting it would move the
         // windows again, so it survives one unstable observation.
         let mut started = false;
@@ -499,12 +513,11 @@ impl Live {
                     }
                 }
             }
-            let result = call(
-                &self.driver,
-                "get_window_state",
-                turn.observation(self.driver.target.pid, id),
-            )
-            .await?;
+            let mut args = turn.observation(self.driver.target.pid, id);
+            if let Some(ms) = walk_timeout {
+                args["timeout_ms"] = json!(ms);
+            }
+            let result = call(&self.driver, "get_window_state", args).await?;
             let after = self.windows(log).await?;
             if stable(&self.windows, &after, id) {
                 self.windows = after;
@@ -518,6 +531,10 @@ impl Live {
                     // Only repeat the read. The next attempt still verifies the
                     // process, window set, target bounds and stream lifetime.
                     check_surface(id, &data, self.driver.foreground)?;
+                    walk_timeout = retry_walk_timeout(
+                        &data,
+                        cua_driver_core::walk_defaults::active().timeout_ms,
+                    );
                     continue;
                 }
                 observation = Some((id, result, data));
@@ -979,13 +996,25 @@ mod tests {
         let one = std::slice::from_ref(&image);
         let mut data = json!({"truncated":true,"truncation_reason":"timeout","element_count":0});
         assert!(transient_gap(one, &data));
+        assert_eq!(retry_walk_timeout(&data, None), None);
+        data["timeout_ms"] = json!(1000);
+        assert_eq!(
+            retry_walk_timeout(&data, None),
+            cfg!(target_os = "windows").then_some(5_000)
+        );
+        assert_eq!(retry_walk_timeout(&data, Some(1000)), None);
+        data["timeout_ms"] = json!(500);
+        assert_eq!(retry_walk_timeout(&data, None), None);
+        data["timeout_ms"] = json!(1000);
         assert!(!transient_gap(&[], &data));
         assert!(!transient_gap(&[image.clone(), image.clone()], &data));
         data["element_count"] = json!(1);
         assert!(!transient_gap(one, &data));
+        assert_eq!(retry_walk_timeout(&data, None), None);
         data["element_count"] = json!(0);
         data["truncation_reason"] = json!("node_budget");
         assert!(!transient_gap(one, &data));
+        assert_eq!(retry_walk_timeout(&data, None), None);
         assert!(!transient_gap(one, &json!({"element_count":0})));
         assert!(transient_gap(
             &[],

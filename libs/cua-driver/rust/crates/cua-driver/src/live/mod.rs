@@ -270,12 +270,13 @@ fn live_step(mut step: Value, pacing: Option<&str>) -> Value {
 }
 
 fn needs_edit_review(data: &Value) -> bool {
-    let step = &data["steps"][0];
     use cua_driver_contract::ActionCommit;
-    matches!(
-        step["committed"].as_str().and_then(ActionCommit::from_wire),
-        Some(ActionCommit::Unproven | ActionCommit::NotCommitted)
-    )
+    let step = &data["steps"][0];
+    step["tool"] == "set_value"
+        && matches!(
+            step["committed"].as_str().and_then(ActionCommit::from_wire),
+            Some(ActionCommit::Unproven | ActionCommit::NotCommitted)
+        )
 }
 
 // A plan's original pixels can only be verified before its first input.
@@ -1121,14 +1122,16 @@ mod tests {
     }
 
     #[test]
-    fn only_uncertain_edit_receipts_interrupt_a_live_plan() {
-        let review =
-            |commit: &str| needs_edit_review(&json!({"ok":true,"steps":[{"committed":commit}]}));
-        assert!(review("unproven"));
-        assert!(review("not_committed"));
-        assert!(!review("committed"));
+    fn only_uncertain_replacements_interrupt_a_live_plan() {
+        let review = |tool: &str, commit: &str| {
+            needs_edit_review(&json!({"ok":true,"steps":[{"tool":tool,"committed":commit}]}))
+        };
+        assert!(review("set_value", "unproven"));
+        assert!(review("set_value", "not_committed"));
+        assert!(!review("set_value", "committed"));
+        assert!(!review("type_text", "unproven"));
         assert!(!needs_edit_review(
-            &json!({"ok":true,"steps":[{"tool":"type_text"}]})
+            &json!({"ok":true,"steps":[{"tool":"set_value"}]})
         ));
     }
 

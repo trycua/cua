@@ -150,16 +150,23 @@ class PruneMacosRunsTests(unittest.TestCase):
             ["evidence", "evidence/runner.log", "evidence/source", "result.json"],
         )
 
-    def test_dry_run_removes_nothing(self) -> None:
-        run = self.run_dir("old", old=True)
-        before = self.contents(run)
-        result = self.prune("--dry-run")
-        self.assertIn(f"would remove {run}/source.tar", result.stdout)
-        self.assertEqual(self.contents(run), before)
-
     def test_missing_store_is_not_an_error(self) -> None:
         self.runs.rmdir()
         self.assertIn("no run store", self.prune().stdout)
+
+    def test_wrapper_dry_run_preserves_the_selected_store(self) -> None:
+        run = self.run_dir("dry-run", old=True)
+        before = self.contents(run)
+        uname = Path(self.tmp.name) / "bin/uname"
+        uname.write_text("#!/bin/sh\necho Darwin\n")
+        uname.chmod(0o755)
+        result = subprocess.run(
+            [SKILL / "scripts/verify-macos.sh", "prune", "--dry-run"],
+            env={**self.env, "HOME": self.tmp.name, "CUA_LUME_E2E_RUNS": str(self.runs)},
+            text=True, capture_output=True, check=True,
+        )
+        self.assertIn(f"would remove {run}/source.tar", result.stdout)
+        self.assertEqual(self.contents(run), before)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 name: "CD: Cua Spaces build (shadow)"
 
-# Phase 1 of CUA-1991 (design: docs/design/desktop-release-build-once-promote.md,
-# trycua/cua#5704). A signed, notarized and attested build of Cua Spaces for
-# every change to the release inputs on main, kept as an Actions artifact.
+# Phase 1 of CUA-1991 (trycua/cua#5704). Build, sign, notarize and attest
+# Cua Spaces for every change to the release inputs on main. Keep the build
+# as an Actions artifact.
 # NOTHING CONSUMES IT YET: cd-cua-spaces.yml still builds and publishes the
 # release from the tag, unchanged. This workflow only measures what building
 # once per commit costs (see the cost summary at the end of each run).

@@ -98,6 +98,22 @@ KWin::Window *pointerFocus()
     return input && input->pointer() ? input->pointer()->focus() : nullptr;
 }
 
+// The drain must not block the caller past the sender's own lifetime: the
+// driver's operation deadline measured at 12.18 s (run 7, e6-cases v5)
+// bounds any outstanding send; 15 s adds margin for a slower paced one.
+static constexpr qint64 CLOSE_DRAIN_CAP_NS = qint64(15) * 1000 * 1000 * 1000;
+// A quiet window of 3x the worst inter-event gap seen during the arm,
+// floored at 3x the 120 ms delay_ms pacing granularity of the e6 sender
+// (360 ms) — measured-from-behavior, not a chosen round number.
+static constexpr qint64 DRAIN_QUIET_FLOOR_NS = qint64(360) * 1000 * 1000;
+
+static qint64 nowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 struct Arm
 {
     quint64 id = 0;
@@ -130,22 +146,6 @@ struct Arm
         return qMax(qint64(DRAIN_QUIET_FLOOR_NS), qint64(3) * maxGapNs);
     }
 };
-
-// The drain must not block the caller past the sender's own lifetime: the
-// driver's operation deadline measured at 12.18 s (run 7, e6-cases v5)
-// bounds any outstanding send; 15 s adds margin for a slower paced one.
-static constexpr qint64 CLOSE_DRAIN_CAP_NS = qint64(15) * 1000 * 1000 * 1000;
-// A quiet window of 3x the worst inter-event gap seen during the arm,
-// floored at 3x the 120 ms delay_ms pacing granularity of the e6 sender
-// (360 ms) — measured-from-behavior, not a chosen round number.
-static constexpr qint64 DRAIN_QUIET_FLOOR_NS = qint64(360) * 1000 * 1000;
-
-static qint64 nowNs()
-{
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
 
 class InputGate : public KWin::InputEventFilter
 {

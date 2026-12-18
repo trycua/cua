@@ -3035,6 +3035,15 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
                         .as_str()
                         .unwrap_or("unknown source")
                 );
+                if let Some(ttl_secs) = status["session_idle_ttl_seconds"].as_u64() {
+                    println!(
+                        "  session idle TTL: {}s ({})",
+                        ttl_secs,
+                        status["session_idle_ttl_source"]
+                            .as_str()
+                            .unwrap_or("unknown source")
+                    );
+                }
                 println!(
                     "  user policy: configured={}, active={}, valid={}",
                     status["user_policy_configured"].as_bool().unwrap_or(false),

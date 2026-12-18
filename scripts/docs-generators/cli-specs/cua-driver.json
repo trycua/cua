@@ -77,6 +77,14 @@
      "name": "grant",
      "short_name": null,
      "type": "String"
+    },
+    {
+     "default_value": "300",
+     "help": "Session and isolated browser idle TTL in seconds for direct runtimes (1..=28800; also CUA_DRIVER_SESSION_IDLE_TTL_SECS).",
+     "is_optional": true,
+     "name": "session-idle-ttl-secs",
+     "short_name": null,
+     "type": "Number"
     }
    ],
    "subcommands": []
@@ -294,6 +302,14 @@
      "name": "capability-manifest",
      "short_name": null,
      "type": "Path"
+    },
+    {
+     "default_value": "300",
+     "help": "Session and isolated browser idle TTL in seconds (1..=28800; also CUA_DRIVER_SESSION_IDLE_TTL_SECS). Capability manifest idle_timeout can only narrow this limit.",
+     "is_optional": true,
+     "name": "session-idle-ttl-secs",
+     "short_name": null,
+     "type": "Number"
     },
     {
      "default_value": null,

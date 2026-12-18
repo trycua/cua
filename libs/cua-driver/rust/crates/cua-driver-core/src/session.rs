@@ -31,6 +31,84 @@ use std::time::{Duration, Instant};
 use cua_driver_contract::CaptureScope;
 
 pub const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Upper bound on the configurable daemon/session idle TTL (8 hours, matching
+/// the absolute TTL ceiling used by existing-profile browser grants).
+pub const MAX_SESSION_IDLE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+pub const SESSION_IDLE_TTL_SECS_ENV: &str = "CUA_DRIVER_SESSION_IDLE_TTL_SECS";
+/// Legacy alias retained so existing launch scripts and test harnesses using
+/// `CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS` continue to work.
+pub const LEGACY_SESSION_IDLE_TTL_SECS_ENV: &str = "CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS";
+
+static CONFIGURED_SESSION_IDLE_TTL: OnceLock<Result<Duration, String>> = OnceLock::new();
+
+/// Validate an explicit session idle TTL against the allowed range
+/// `1..=MAX_SESSION_IDLE_TTL`.
+pub fn validate_session_idle_ttl(ttl: Duration) -> Result<Duration, String> {
+    if ttl.is_zero() || ttl > MAX_SESSION_IDLE_TTL {
+        return Err(format!(
+            "session idle TTL must be between 1 and {} seconds (got {}s)",
+            MAX_SESSION_IDLE_TTL.as_secs(),
+            ttl.as_secs()
+        ));
+    }
+    Ok(ttl)
+}
+
+/// Parse and validate a session idle TTL specified in whole seconds.
+pub fn parse_session_idle_ttl_secs(raw: &str) -> Result<Duration, String> {
+    let trimmed = raw.trim();
+    let secs = trimmed.parse::<u64>().map_err(|_| {
+        format!(
+            "invalid session idle TTL '{raw}': expected an integer number of seconds between 1 and {}",
+            MAX_SESSION_IDLE_TTL.as_secs()
+        )
+    })?;
+    validate_session_idle_ttl(Duration::from_secs(secs))
+}
+
+/// Resolve the configured session idle TTL from primary and legacy environment
+/// values, falling back to [`DEFAULT_SESSION_IDLE_TTL`] when neither is set.
+pub fn resolve_session_idle_ttl(
+    primary: Option<&str>,
+    legacy: Option<&str>,
+) -> Result<Duration, String> {
+    if let Some(raw) = primary {
+        return parse_session_idle_ttl_secs(raw);
+    }
+    if let Some(raw) = legacy {
+        return parse_session_idle_ttl_secs(raw);
+    }
+    Ok(DEFAULT_SESSION_IDLE_TTL)
+}
+
+/// Return the immutable process-wide session idle TTL. An unset value defaults
+/// to [`DEFAULT_SESSION_IDLE_TTL`] (300s).
+pub fn configured_session_idle_ttl() -> Result<Duration, String> {
+    CONFIGURED_SESSION_IDLE_TTL
+        .get_or_init(|| {
+            let primary = std::env::var(SESSION_IDLE_TTL_SECS_ENV).ok();
+            let legacy = std::env::var(LEGACY_SESSION_IDLE_TTL_SECS_ENV).ok();
+            resolve_session_idle_ttl(primary.as_deref(), legacy.as_deref())
+        })
+        .clone()
+}
+
+/// Content-free source label for the configured session idle TTL.
+pub fn configured_session_idle_ttl_source() -> &'static str {
+    if std::env::var_os(SESSION_IDLE_TTL_SECS_ENV).is_some()
+        || std::env::var_os(LEGACY_SESSION_IDLE_TTL_SECS_ENV).is_some()
+    {
+        "trusted_startup_configuration"
+    } else {
+        "built_in_default"
+    }
+}
+
+/// Effective default session idle TTL for this process: the validated
+/// configured TTL, or [`DEFAULT_SESSION_IDLE_TTL`] if unset.
+pub fn default_session_idle_ttl() -> Duration {
+    configured_session_idle_ttl().unwrap_or(DEFAULT_SESSION_IDLE_TTL)
+}
 
 type SessionEndHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 type SessionReviveHook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -4162,5 +4240,51 @@ mod tests {
         );
         assert_eq!(end_trusted_adapter_transport("default"), 0);
         end_session(&other_scoped);
+    }
+
+    #[test]
+    fn parse_and_resolve_session_idle_ttl_validates_bounds_and_precedence() {
+        assert_eq!(DEFAULT_SESSION_IDLE_TTL, Duration::from_secs(300));
+        assert_eq!(MAX_SESSION_IDLE_TTL, Duration::from_secs(28_800));
+
+        assert_eq!(
+            parse_session_idle_ttl_secs("1").unwrap(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            parse_session_idle_ttl_secs("300").unwrap(),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            parse_session_idle_ttl_secs(" 1800 ").unwrap(),
+            Duration::from_secs(1800)
+        );
+        assert_eq!(
+            parse_session_idle_ttl_secs("28800").unwrap(),
+            MAX_SESSION_IDLE_TTL
+        );
+
+        for invalid in ["0", "28801", "-1", "abc", "", "300s", "999999"] {
+            assert!(
+                parse_session_idle_ttl_secs(invalid).is_err(),
+                "expected '{invalid}' to be rejected"
+            );
+        }
+
+        assert_eq!(
+            resolve_session_idle_ttl(None, None).unwrap(),
+            DEFAULT_SESSION_IDLE_TTL
+        );
+        assert_eq!(
+            resolve_session_idle_ttl(Some("1200"), Some("600")).unwrap(),
+            Duration::from_secs(1200)
+        );
+        assert_eq!(
+            resolve_session_idle_ttl(None, Some("600")).unwrap(),
+            Duration::from_secs(600)
+        );
+        assert!(resolve_session_idle_ttl(Some("0"), Some("600")).is_err());
+        assert!(resolve_session_idle_ttl(Some("28801"), None).is_err());
+        assert!(resolve_session_idle_ttl(None, Some("0")).is_err());
     }
 }

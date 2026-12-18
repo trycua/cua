@@ -146,6 +146,12 @@ files, not the process or its open pages. Attachments to an existing profile
 or endpoint the driver did not launch, and sessions already ending, have no
 `lifecycle`.
 
+The idle limit is 300 seconds by default. Start the daemon with
+`cua-driver serve --session-idle-ttl-secs <seconds>` (or set
+`CUA_DRIVER_SESSION_IDLE_TTL_SECS`) to change it, from 1 to 28800 seconds; a
+direct `cua-driver mcp --direct` runtime takes the same flag. A capability
+manifest's `idle_timeout` can shorten this limit but never lengthen it.
+
 ## Attach to a logged-in profile
 
 Use an existing Chrome, Edge or Brave profile only when the task needs its signed-in

@@ -86,7 +86,7 @@ pub(crate) fn configured_perception_client(
 fn host_sessions_json_for_prefix(runtime_prefix: &str) -> Value {
     let sessions = cua_driver_core::session::list_session_snapshots_with_prefix(
         runtime_prefix,
-        cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL,
+        cua_driver_core::session::default_session_idle_ttl(),
     )
     .into_iter()
     .map(|session| {
@@ -1306,6 +1306,8 @@ impl CuaDriver {
     pub fn try_create_service_for_host(
         options: DriverHostOptions,
     ) -> Result<Arc<Self>, DriverError> {
+        let session_idle_ttl = cua_driver_core::session::configured_session_idle_ttl()
+            .map_err(|reason| DriverError::Configuration { reason })?;
         let mode =
             cua_driver_core::authorization::configured_permission_mode().map_err(|error| {
                 DriverError::Configuration {
@@ -1321,7 +1323,7 @@ impl CuaDriver {
                 [mode],
                 mode == cua_driver_core::authorization::PermissionMode::Unrestricted,
                 std::time::Duration::from_secs(24 * 60 * 60),
-                std::time::Duration::from_secs(60 * 60),
+                std::time::Duration::from_secs(60 * 60).max(session_idle_ttl),
             )
             .map_err(|reason| DriverError::Configuration { reason })?;
         Ok(Arc::new(Self {

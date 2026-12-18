@@ -75,11 +75,12 @@ impl SdkAdapter {
         // Only the trusted launcher selects this mode. The runtime's immutable
         // ceiling still rejects incompatible sessions.
         let public_session = format!("http-{}", uuid::Uuid::new_v4());
+        let idle_ttl_seconds = cua_driver_core::session::default_session_idle_ttl().as_secs();
         let options = TrustedSessionOptions {
             public_session: public_session.clone(),
             mode,
-            ttl_seconds: 3600,
-            idle_ttl_seconds: 300,
+            ttl_seconds: idle_ttl_seconds.max(3600),
+            idle_ttl_seconds,
             capability_manifest_path: None,
             bounded_manifest_path: None,
         };
@@ -395,7 +396,7 @@ impl SdkAdapter {
     pub fn operator_sessions_json(&self) -> Value {
         let sessions = cua_driver_core::session::list_session_snapshots_with_prefix(
             &self.runtime_prefix,
-            cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL,
+            cua_driver_core::session::default_session_idle_ttl(),
         )
         .into_iter()
         .map(|session| {

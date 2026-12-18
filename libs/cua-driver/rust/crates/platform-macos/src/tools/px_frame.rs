@@ -114,14 +114,15 @@ pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameE
         .ok_or(PxFrameError::WindowNotFound { window_id })?;
     // A window-local point is meaningful only when the current capture proves
     // the same frame and scale. Never guess 1× on capture failure.
-    let png = crate::capture::screenshot_window_bytes(window_id).map_err(|e| {
+    let image = crate::capture::screenshot_window_image(window_id).map_err(|e| {
         PxFrameError::CaptureUnavailable {
             window_id,
             reason: e.to_string(),
         }
     })?;
-    let (pw, ph) =
-        crate::capture::png_dimensions(&png).map_err(|e| PxFrameError::CaptureUnavailable {
+    let (pw, ph) = image
+        .dimensions()
+        .map_err(|e| PxFrameError::CaptureUnavailable {
             window_id,
             reason: e.to_string(),
         })?;

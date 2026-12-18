@@ -6,6 +6,7 @@ import dbus
 import json
 import os
 import sys
+import threading
 import time
 import tempfile
 
@@ -300,6 +301,88 @@ check(
     got == ["X click 1"] and st["dropped"] == 0,
     (got, st),
 )
+
+# delta-1 cases (ours, c3b barrier-before-disarm): CloseInput while armed is
+# the barrier — nothing the gated client has queued or sends afterwards may
+# reach any window; the close returns the arm's final counts; the latch ends
+# only with the closer's connection.
+activate("A")
+fresh()
+a = arm("A")
+drv.tap(30)  # passes before the close
+priv2 = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+closer2 = dbus.Interface(
+    priv2.get_object("org.cua.KWinTarget", "/org/cua/KWinTarget"),
+    "org.cua.KWinTarget",
+)
+closed = json.loads(str(closer2.CloseInput()))
+time.sleep(0.5)
+drv.tap(30)  # sent AFTER the close: the latch must hold it back
+got = log()
+check(
+    "15 close while armed: barrier holds post-close input, counts reported",
+    closed.get("closed") is True
+    and closed.get("passed", 0) >= 2  # the pre-close press+release
+    and "drained" in closed
+    and got == ["A key a"],
+    (closed, got),
+)
+priv2.close()
+time.sleep(0.5)
+fresh()
+drv.tap(30)  # latch released with the closer: ungated, focused A gets it
+got = log()
+check(
+    "16 close latch ends with the closer's connection: ungated again",
+    got == ["A key a"],
+    (got,),
+)
+
+activate("A")
+fresh()
+arm("A")
+codes = list(range(30, 39))  # 9 taps (evdev QWERTY: a s d f g h j k l), ~120 ms apart
+sent = []
+stop = threading.Event()
+
+
+def send_burst():
+    for c in codes:
+        if stop.is_set():
+            return
+        drv.tap(c)
+        sent.append(c)
+        time.sleep(0.07)
+
+
+t = threading.Thread(target=send_burst)
+t.start()
+time.sleep(0.3)  # close mid-stream
+priv3 = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+closer3 = dbus.Interface(
+    priv3.get_object("org.cua.KWinTarget", "/org/cua/KWinTarget"),
+    "org.cua.KWinTarget",
+)
+closed = json.loads(str(closer3.CloseInput()))
+t.join()
+stop.set()
+time.sleep(0.5)
+got = log()
+landed = [g.split()[-1] for g in got]
+codes_ch = {30: "a", 31: "s", 32: "d", 33: "f", 34: "g", 35: "h", 36: "j", 37: "k", 38: "l"}
+expected_prefix = [codes_ch[c] for c in sent[: len(landed)]]
+k = len(landed)
+check(
+    "17 close mid-delivery: landed keys are an ordered prefix, tail held back",
+    closed.get("closed") is True
+    and closed.get("drained") is True
+    and 0 < k < len(sent)
+    and landed == expected_prefix
+    and closed.get("dropped", 0) >= 2 * (len(sent) - k),
+    (closed, landed, sent),
+)
+priv3.close()
+time.sleep(0.3)
 print("gate suite", sum(results), "/", len(results))
 if not all(results):
     sys.exit(1)

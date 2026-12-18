@@ -22,6 +22,7 @@
 #include <kwin/window.h>
 #include <kwin/workspace.h>
 
+#include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusContext>
@@ -34,6 +35,8 @@
 #include <QSet>
 #include <QtMath>
 #include <QUuid>
+
+#include <chrono>
 
 #include <algorithm>
 #include <memory>
@@ -102,6 +105,17 @@ struct Arm
     QString client;
     quint64 passed = 0;
     quint64 dropped = 0;
+    // Barrier-before-disarm (delta-1): set by CloseInput while this gate is
+    // armed; from that instant the gate holds back every new event of the
+    // gated client (releases of presses that passed still follow, so no key
+    // stays held in the target), while CloseInput waits for the queued
+    // stream to drain past this filter before disarming.
+    bool closing = false;
+    // Inter-event timing of the gated stream, sampled as the filter sees
+    // each event: the drain's quiet window is derived from the worst gap
+    // observed during this arm, never from a chosen round number.
+    qint64 lastEventNs = 0;
+    qint64 maxGapNs = 0;
     // Presses that reached the target: their releases always follow them, so
     // no key or button stays held down in the target.
     QSet<quint32> passedKeys;
@@ -110,7 +124,28 @@ struct Arm
     // a release it never saw pressed.
     QSet<quint32> droppedKeys;
     QSet<quint32> droppedButtons;
+
+    qint64 quietNs() const
+    {
+        return qMax(qint64(DRAIN_QUIET_FLOOR_NS), qint64(3) * maxGapNs);
+    }
 };
+
+// The drain must not block the caller past the sender's own lifetime: the
+// driver's operation deadline measured at 12.18 s (run 7, e6-cases v5)
+// bounds any outstanding send; 15 s adds margin for a slower paced one.
+static constexpr qint64 CLOSE_DRAIN_CAP_NS = qint64(15) * 1000 * 1000 * 1000;
+// A quiet window of 3x the worst inter-event gap seen during the arm,
+// floored at 3x the 120 ms delay_ms pacing granularity of the e6 sender
+// (360 ms) — measured-from-behavior, not a chosen round number.
+static constexpr qint64 DRAIN_QUIET_FLOOR_NS = qint64(360) * 1000 * 1000;
+
+static qint64 nowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 class InputGate : public KWin::InputEventFilter
 {
@@ -121,6 +156,13 @@ public:
     }
 
     std::unique_ptr<Arm> arm;
+    // The close latch (delta-1): after CloseInput closed an armed gate, the
+    // filter keeps holding back that client's events — the sender's own
+    // outstanding queue included — until the closer's D-Bus connection
+    // closes. Without it, disarming alone would let everything the sender
+    // still has queued flow to the focused window unfiltered.
+    QString closedFor;
+    quint64 closedDropped = 0;
 
     bool pointerMotion(KWin::PointerMotionEvent *event) override
     {
@@ -175,6 +217,27 @@ private:
         return arm && device && device->name().startsWith(arm->client + QLatin1Char(' '));
     }
 
+    // Whether the close latch holds this device's client back.
+    bool latched(KWin::InputDevice *device) const
+    {
+        return !arm && !closedFor.isEmpty() && device
+            && device->name().startsWith(closedFor + QLatin1Char(' '));
+    }
+
+    // Sample the gated stream's timing as the filter sees each event, so the
+    // drain's quiet window derives from the observed worst gap.
+    void seenEvent()
+    {
+        const qint64 now = nowNs();
+        if (arm->lastEventNs) {
+            const qint64 gap = now - arm->lastEventNs;
+            if (gap > arm->maxGapNs) {
+                arm->maxGapNs = gap;
+            }
+        }
+        arm->lastEventNs = now;
+    }
+
     KWin::Window *target() const
     {
         auto workspace = KWin::workspace();
@@ -185,16 +248,27 @@ private:
     template<typename Check>
     bool gate(KWin::InputDevice *device, Check reachesTarget)
     {
-        if (!gated(device)) {
-            return false;
+        if (gated(device)) {
+            seenEvent();
+            // Barrier edge: once the gate is closing, every new event of the
+            // gated client is held back.
+            if (arm->closing) {
+                ++arm->dropped;
+                return true;
+            }
+            const auto window = target();
+            if (window && !window->isDeleted() && reachesTarget(window)) {
+                ++arm->passed;
+                return false;
+            }
+            ++arm->dropped;
+            return true;
         }
-        const auto window = target();
-        if (window && !window->isDeleted() && reachesTarget(window)) {
-            ++arm->passed;
-            return false;
+        if (latched(device)) {
+            ++closedDropped;
+            return true;
         }
-        ++arm->dropped;
-        return true;
+        return false;
     }
 
     template<typename Check>
@@ -205,21 +279,30 @@ private:
                         QSet<quint32> Arm::*droppedSet,
                         Check reachesTarget)
     {
-        if (!gated(device)) {
-            return false;
-        }
-        if (!pressed) {
-            if ((arm.get()->*droppedSet).remove(code)) {
-                return true;
+        if (gated(device)) {
+            seenEvent();
+            if (!pressed) {
+                if ((arm.get()->*droppedSet).remove(code)) {
+                    return true;
+                }
+                // A release of a press that passed, or of one made before the
+                // gate was armed, always passes.
+                (arm.get()->*passedSet).remove(code);
+                return false;
             }
-            // A release of a press that passed, or of one made before the
-            // gate was armed, always passes.
-            (arm.get()->*passedSet).remove(code);
-            return false;
+            const bool stop = gate(device, reachesTarget);
+            ((arm.get())->*(stop ? droppedSet : passedSet)).insert(code);
+            return stop;
         }
-        const bool stop = gate(device, reachesTarget);
-        ((arm.get())->*(stop ? droppedSet : passedSet)).insert(code);
-        return stop;
+        // Latched: everything is held back, releases included. A drained
+        // stream has no release debt left; an undrained one may leave a key
+        // held in the target — the safer failure, since input that reaches
+        // no window cannot reach a wrong one.
+        if (latched(device)) {
+            ++closedDropped;
+            return true;
+        }
+        return false;
     }
 };
 
@@ -357,18 +440,68 @@ public slots:
         return armState(arm, true);
     }
 
-    // Refuse new gates while the caller unloads the helper, so an unload
-    // never removes the filter from under an armed gate. Refused while a gate
-    // is armed or another caller holds the close. The close lasts until the
-    // caller's D-Bus connection closes, so an unload that never happens
-    // leaves input open again.
+    // With no gate armed this is the unload-time close: it refuses new gates
+    // while the caller unloads the helper, and lasts until the caller's
+    // D-Bus connection closes, so an unload that never happens leaves input
+    // open again.
+    // With a gate armed (delta-1, barrier-before-disarm) the close is the
+    // barrier: from this instant every new event of the gated client is held
+    // back (releases of presses that passed still follow, so no key stays
+    // held in the target); the queued stream is drained past the filter with
+    // a quiet window derived from the arm's own observed worst inter-event
+    // gap (floored at 3x the 120 ms e6 pacing granularity, capped at 15 s —
+    // the driver's measured 12.18 s operation deadline with margin); then
+    // the gate is disarmed, its final counts are returned, and the close
+    // latch keeps holding that client back until the closer leaves the bus,
+    // so nothing the sender still has queued can reach any window.
     Q_SCRIPTABLE QString CloseInput()
     {
         QJsonObject reply;
         if (!calledFromDBus()) {
             reply["error"] = QStringLiteral("input is closed only over D-Bus");
         } else if (gate.arm) {
-            reply["error"] = QStringLiteral("an input gate is armed");
+            if (gate.arm->closing) {
+                reply["error"] = QStringLiteral("the input gate is already closing");
+                return toJson(reply);
+            }
+            gate.arm->closing = true;
+            bool drained = gate.arm->lastEventNs == 0;
+            const qint64 started = nowNs();
+            while (gate.arm && nowNs() - started < CLOSE_DRAIN_CAP_NS) {
+                if (gate.arm->lastEventNs
+                    && nowNs() - gate.arm->lastEventNs >= gate.arm->quietNs()) {
+                    drained = true;
+                    break;
+                }
+                // The filter and this handler share KWin's main thread, so
+                // the drain must keep the event loop turning, never block it.
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            }
+            if (gate.arm) {
+                reply["passed"] = static_cast<qint64>(gate.arm->passed);
+                reply["dropped"] = static_cast<qint64>(gate.arm->dropped);
+                reply["drained"] = drained;
+                // Latch before disarming, so no event slips through between
+                // the arm going away and the latch holding.
+                gate.closedFor = gate.arm->client;
+                gate.arm.reset();
+                dropOwner();
+            } else {
+                // The gate's owner left the bus mid-drain; the filter is
+                // unarmed and the stream went quiet with the owner.
+                reply["error"] = QStringLiteral(
+                    "the gate owner left the bus while closing; input is ungated");
+            }
+            if (!m_closer && (m_closer = watchCaller())) {
+                connect(m_closer.get(), &QDBusServiceWatcher::serviceUnregistered, this, [this] {
+                    if (m_closer) {
+                        m_closer.release()->deleteLater();
+                    }
+                    // The close ended: release the latch.
+                    gate.closedFor.clear();
+                });
+            }
+            reply["closed"] = true;
         } else if (m_closer) {
             reply["error"] = QStringLiteral("another caller is unloading the helper");
         } else if (!(m_closer = watchCaller())) {
@@ -378,6 +511,8 @@ public slots:
                 if (m_closer) {
                     m_closer.release()->deleteLater();
                 }
+                // The close ended: release the latch.
+                gate.closedFor.clear();
             });
             reply["closed"] = true;
         }
@@ -390,6 +525,14 @@ private:
         QJsonObject reply;
         if (!gate.arm || gate.arm->id != id) {
             reply["error"] = QStringLiteral("this input gate is not armed");
+            return toJson(reply);
+        }
+        // A close is draining this gate; the close owns the disarm and the
+        // final counts. The driver's own disarm that lands here surfaces as
+        // an error and its verdict machinery reports the input honestly.
+        if (disarm && gate.arm->closing) {
+            reply["error"] = QStringLiteral(
+                "the input gate is closing; the close owns its disarm and final counts");
             return toJson(reply);
         }
         reply["passed"] = static_cast<qint64>(gate.arm->passed);

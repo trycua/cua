@@ -1862,10 +1862,11 @@ fn preserves_exact_existing_focus(
 #[cfg(test)]
 mod tests {
     use super::{
-        app_activation_record, focus_failure_hint_from, focus_record, foreground_turn,
-        make_key_window_record, note_post_status, preserves_exact_existing_focus,
+        app_activation_record, blank_event_record, focus_failure_hint_from, focus_record,
+        foreground_turn, make_key_window_record, note_post_status, preserves_exact_existing_focus,
         reset_windowserver_connection_invalid_for_test, sibling_holds_focus,
-        windowserver_connection_invalid, WINDOWSERVER_INVALID_CONNECTION,
+        windowserver_connection_invalid, EVENT_RECORD_BUFFER_LEN, EVENT_RECORD_LEN,
+        WINDOWSERVER_INVALID_CONNECTION,
     };
     use crate::ax::exact_target::AxWindowId;
 

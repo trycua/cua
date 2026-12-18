@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.76.8](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.7...cua-driver-rs-v0.76.8) (2026-12-18)
+
+
+### Bug Fixes
+
+* **cua-driver:** close an app's first-run window instead of refusing keys for its other windows ([#9732](https://github.com/trycua/cua/issues/9732)) ([2f2105f](https://github.com/trycua/cua/commit/2f2105f1a7be1474a1ae682d04b987cf30290f57))
+
 ## [0.76.7](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.6...cua-driver-rs-v0.76.7) (2026-12-17)
 
 

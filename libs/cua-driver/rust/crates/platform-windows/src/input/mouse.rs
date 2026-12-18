@@ -193,6 +193,12 @@ impl ClickAnchor {
         }
     }
 
+    /// Preserve this opaque expectation when moving an embedded operation
+    /// onto the SDK's executor. Tokio task locals do not cross a spawn.
+    pub fn current() -> Option<Self> {
+        CLICK_ANCHOR.try_with(|expected| *expected).ok()
+    }
+
     pub(crate) fn matches(pid: u32, window: u64, point: (i32, i32), child: u64) -> bool {
         let current = Self {
             pid,
@@ -200,9 +206,7 @@ impl ClickAnchor {
             point,
             child,
         };
-        CLICK_ANCHOR
-            .try_with(|expected| *expected == current)
-            .unwrap_or(true)
+        Self::current().is_none_or(|expected| expected == current)
     }
 }
 

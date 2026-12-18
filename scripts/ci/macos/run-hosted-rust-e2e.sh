@@ -14,7 +14,9 @@ TCC_SEEDER="${DRIVER_ROOT}/tests/runners/macos-lume/seed-tcc-guest.sh"
 LANE="${CUA_E2E_INTERNAL_LANE:-}"
 BOOTSTRAP_DIR="${REPO_ROOT}/artifacts/cua-driver/macos-hosted-bootstrap"
 BROWSER_ARTIFACT_DIR="${REPO_ROOT}/artifacts/cua-driver/macos-standalone-browser"
-# The browser lane certifies every installed product the Lume seed carries.
+# The browser lane certifies every installed product the Lume seed carries,
+# or one product when sharded via CUA_E2E_BROWSER_PRODUCT (chrome|edge|helium).
+BROWSER_PRODUCT="${CUA_E2E_BROWSER_PRODUCT:-}"
 STANDALONE_BROWSER_PRODUCTS="chrome,edge"
 # app path|code-signing identifier|vendor team, matching the driver's pid-free
 # isolated-launch attestation in platform-macos/src/browser/platform.rs.
@@ -200,6 +202,29 @@ case "${LANE}" in
     ;;
   *) fail "CUA_E2E_INTERNAL_LANE must be shared, native, capture, browser, or live" ;;
 esac
+if [[ -n "${BROWSER_PRODUCT}" ]]; then
+  [[ "${LANE}" == browser ]] \
+    || fail "CUA_E2E_BROWSER_PRODUCT is valid only for the browser lane"
+  case "${BROWSER_PRODUCT}" in
+    chrome)
+      STANDALONE_BROWSER_PRODUCTS="chrome"
+      STANDALONE_BROWSER_APPS=("/Applications/Google Chrome.app|com.google.Chrome|EQHXZ8M8AV")
+      ;;
+    edge)
+      STANDALONE_BROWSER_PRODUCTS="edge"
+      STANDALONE_BROWSER_APPS=("/Applications/Microsoft Edge.app|com.microsoft.edgemac|UBF8T346G9")
+      ;;
+    helium)
+      [[ "${CUA_E2E_INCLUDE_HELIUM:-0}" == 1 ]] \
+        || fail "CUA_E2E_BROWSER_PRODUCT=helium requires CUA_E2E_INCLUDE_HELIUM=1"
+      STANDALONE_BROWSER_PRODUCTS="helium"
+      STANDALONE_BROWSER_APPS=("/Applications/Helium.app|net.imput.helium|S4Q33XPHB4")
+      ;;
+    *)
+      fail "CUA_E2E_BROWSER_PRODUCT must be chrome, edge, or helium"
+      ;;
+  esac
+fi
 
 CURRENT_USER="$(id -un)"
 CONSOLE_USER="$(stat -f '%Su' /dev/console)"

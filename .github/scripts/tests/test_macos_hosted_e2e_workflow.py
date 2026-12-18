@@ -160,6 +160,18 @@ HOSTED_RUNNER_REFUSALS = [
         {"CUA_E2E_INTERNAL_LANE": "all"},
         "CUA_E2E_INTERNAL_LANE must be shared, native, capture, browser, or live",
     ),
+    (
+        {"CUA_E2E_INTERNAL_LANE": "shared", "CUA_E2E_BROWSER_PRODUCT": "chrome"},
+        "CUA_E2E_BROWSER_PRODUCT is valid only for the browser lane",
+    ),
+    (
+        {"CUA_E2E_INTERNAL_LANE": "browser", "CUA_E2E_BROWSER_PRODUCT": "safari"},
+        "CUA_E2E_BROWSER_PRODUCT must be chrome, edge, or helium",
+    ),
+    (
+        {"CUA_E2E_INTERNAL_LANE": "browser", "CUA_E2E_BROWSER_PRODUCT": "helium"},
+        "CUA_E2E_BROWSER_PRODUCT=helium requires CUA_E2E_INCLUDE_HELIUM=1",
+    ),
 ]
 
 
@@ -232,3 +244,18 @@ def test_hosted_macos_lanes_use_in_repo_sccache_without_pr_writes() -> None:
     assert "uses: ./.github/actions/rust-cache-save" in workflow
     assert "save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha }}" in workflow
     assert "Swatinem/rust-cache" not in workflow
+
+
+def test_hosted_macos_full_matrix_shards_browser_and_shared_lanes_in_parallel() -> None:
+    workflow = read(".github/workflows/e2e-rust-macos.yml")
+    for shard in (
+        '"name":"shared-electron-wkwebview"',
+        '"name":"shared-tauri"',
+        '"name":"native"',
+        '"name":"capture"',
+        '"name":"browser-chrome"',
+        '"name":"browser-edge"',
+        '"name":"browser-helium"',
+    ):
+        assert shard in workflow
+    assert "if: matrix.shard.browser_product == 'helium'" in workflow

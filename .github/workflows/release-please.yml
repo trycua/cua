@@ -512,6 +512,11 @@ jobs:
             git push "$REMOTE" "HEAD:refs/heads/$BOUND_BRANCH"
             HEAD_SHA=$(git rev-parse HEAD)
           fi
+          # The branch is unprotected, so a path-scoped diff cannot show a commit that
+          # touched other files. Check every commit and the whole branch, and refuse
+          # to enable auto-merge on anything the sync did not produce.
+          python3 -I .github/scripts/verify_cua_sandbox_driver_bound_branch.py \
+            --base origin/main --head "$HEAD_SHA" --expected HEAD
           PR=$(gh pr list --state open --base main --head "$BOUND_BRANCH" \
             --json number --jq '.[0].number // empty')
           if [[ -z "$PR" ]]; then

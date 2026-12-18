@@ -1,5 +1,6 @@
 """The release workflow must not enable auto-merge on a tainted driver-bound branch."""
 
+import os
 from pathlib import Path
 import subprocess
 
@@ -73,7 +74,7 @@ def test_extra_commit_outside_scope_is_refused(repo: Path, path: str, capsys) ->
     run(repo, "commit", "-q", "-m", "taint")
     assert check(repo, run(repo, "rev-parse", "HEAD"), good) == 1
     err = capsys.readouterr().err
-    assert "outside the files" in err or "only plain" in err
+    assert "exactly one" in err
 
 
 def test_tainted_commit_that_is_later_reverted_is_refused(repo: Path) -> None:
@@ -98,7 +99,7 @@ def test_in_scope_file_with_extra_content_is_refused(repo: Path, capsys) -> None
     good = sync_commit(repo, "expected")
     run(repo, "checkout", "-q", "-B", "bound", good)
     (repo / FILES[0]).write_text("bound <0.56\nmalicious\n")
-    run(repo, "commit", "-q", "-am", "tweak")
+    run(repo, "commit", "-q", "-a", "--amend", "--no-edit")
     assert check(repo, run(repo, "rev-parse", "HEAD"), good) == 1
     assert "differs from the local build" in capsys.readouterr().err
 
@@ -133,6 +134,134 @@ def test_missing_file_from_the_set_is_refused(repo: Path) -> None:
     assert check(repo, run(repo, "rev-parse", "HEAD"), good) == 1
 
 
+def bound_on(repo: Path, good: str) -> None:
+    run(repo, "checkout", "-q", "-B", "bound", good)
+
+
+def head(repo: Path) -> str:
+    return run(repo, "rev-parse", "HEAD")
+
+
+def test_mode_change_is_refused(repo: Path, capsys) -> None:
+    good = sync_commit(repo, "expected")
+    run(repo, "checkout", "-q", "-B", "bound", "main")
+    for rel in FILES:
+        (repo / rel).write_text("bound <0.56\n")
+    (repo / FILES[0]).chmod(0o755)
+    run(repo, "config", "core.fileMode", "true")
+    run(repo, "commit", "-q", "-am", "mode")
+    assert check(repo, head(repo), good) == 1
+    assert "mode" in capsys.readouterr().err
+
+
+def test_symlink_typechange_is_refused(repo: Path) -> None:
+    good = sync_commit(repo, "expected")
+    run(repo, "checkout", "-q", "-B", "bound", "main")
+    for rel in FILES[1:]:
+        (repo / rel).write_text("bound <0.56\n")
+    (repo / FILES[0]).unlink()
+    (repo / FILES[0]).symlink_to("/etc/passwd")
+    run(repo, "commit", "-q", "-am", "symlink")
+    assert check(repo, head(repo), good) == 1
+
+
+def test_deleted_file_is_refused(repo: Path) -> None:
+    good = sync_commit(repo, "expected")
+    run(repo, "checkout", "-q", "-B", "bound", "main")
+    run(repo, "rm", "-q", FILES[0])
+    run(repo, "commit", "-q", "-m", "delete")
+    assert check(repo, head(repo), good) == 1
+
+
+def test_copy_with_diff_renames_copies_is_refused(repo: Path) -> None:
+    good = sync_commit(repo, "expected")
+    run(repo, "config", "diff.renames", "copies")
+    bound_on(repo, good)
+    (repo / "copy.py").write_text("print(1)\n")
+    run(repo, "add", "-A")
+    run(repo, "commit", "-q", "-m", "copy")
+    assert check(repo, head(repo), good) == 1
+
+
+def test_extra_empty_commit_on_top_of_sync_is_refused(repo: Path, capsys) -> None:
+    good = sync_commit(repo, "expected")
+    bound_on(repo, good)
+    run(repo, "commit", "-q", "--allow-empty", "-m", "empty")
+    assert check(repo, head(repo), good) == 1
+    assert "exactly one" in capsys.readouterr().err
+
+
+def test_gitlink_is_refused_under_ignore_submodules_all(repo: Path) -> None:
+    good = sync_commit(repo, "expected")
+    run(repo, "config", "diff.ignoreSubmodules", "all")
+    bound_on(repo, good)
+    run(
+        repo, "update-index", "--add", "--cacheinfo",
+        "160000," + "1" * 40 + ",vendor/sub",
+    )
+    run(repo, "commit", "-q", "-m", "gitlink")
+    assert check(repo, head(repo), good) == 1
+
+
+def test_shallow_clone_without_merge_base_is_refused(repo: Path, tmp_path: Path, capsys) -> None:
+    old = sync_commit(repo, "bound")
+    run(repo, "checkout", "-q", "main")
+    for n in range(3):
+        (repo / "src.py").write_text(f"print({n + 10})\n")
+        run(repo, "commit", "-q", "-am", f"main {n}")
+    expected = sync_commit(repo, "expected")
+    run(repo, "checkout", "-q", "main")
+    shallow = tmp_path / "shallow"
+    run(tmp_path, "clone", "-q", "--no-local", "--depth", "1", "--no-single-branch",
+        f"file://{repo}", str(shallow))
+    run(shallow, "update-ref", "refs/remotes/b", old)
+    run(shallow, "fetch", "-q", "--depth", "1", f"file://{repo}", old)
+    assert guard.main(
+        ["--repo-root", str(shallow), "--base", "origin/main", "--head", old,
+         "--expected", expected]
+    ) == 1
+    assert "error" in capsys.readouterr().err
+
+
+def test_disjoint_history_is_refused(repo: Path, capsys) -> None:
+    good = sync_commit(repo, "expected")
+    run(repo, "checkout", "-q", "--orphan", "orphan")
+    run(repo, "commit", "-q", "-m", "orphan root")
+    for rel in FILES:
+        (repo / rel).write_text("bound <0.57\n")
+    run(repo, "commit", "-q", "-am", "sync")
+    assert check(repo, head(repo), good) == 1
+    assert "merge base" in capsys.readouterr().err
+
+
+def test_invalid_or_option_like_ref_is_refused(repo: Path) -> None:
+    good = sync_commit(repo, "expected")
+    assert check(repo, "does-not-exist", good) == 1
+    for bad in ("--output=/tmp/x", "-h"):
+        with pytest.raises(guard.GuardError):
+            guard.verify(repo, "main", bad, good)
+
+
+def test_non_utf8_path_is_refused(repo: Path) -> None:
+    good = sync_commit(repo, "expected")
+    bound_on(repo, good)
+    blob = run(repo, "hash-object", "-w", "src.py")
+    run(repo, "update-index", "--add", "--cacheinfo",
+        f"100644,{blob},{os.fsdecode(b'bad' + bytes([255]) + b'.py')}")
+    run(repo, "commit", "-q", "-m", "bad path")
+    assert check(repo, head(repo), good) == 1
+
+
+def test_workflow_hardening_contract() -> None:
+    text = WORKFLOW.read_text()
+    start = text.index("driver-bound:")
+    job = text[start:]
+    assert "fetch-depth: 0" in job[: job.index("Raise cua-sandbox")]
+    assert '--match-head-commit "$HEAD_SHA"' in job
+    assert 'headRepositoryOwner.login == "' in job and "${REPO%/*}" in job
+    assert "--disable-auto" in job
+
+
 def test_workflow_runs_the_full_branch_guard_before_auto_merge() -> None:
     text = WORKFLOW.read_text()
     guard_at = text.index("verify_cua_sandbox_driver_bound_branch.py")
@@ -142,4 +271,4 @@ def test_workflow_runs_the_full_branch_guard_before_auto_merge() -> None:
     block = text[guard_at - 40 : guard_at + 200]
     assert '--head "$HEAD_SHA"' in block and "--expected HEAD" in block
     # The path-scoped diff alone no longer decides whether auto-merge is safe.
-    assert text.count("gh pr merge") == 2
+    assert text.count("gh pr merge") == 3

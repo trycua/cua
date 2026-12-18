@@ -52,7 +52,7 @@
       "@hono/node-server": "2.1.13",
       "@modelcontextprotocol/sdk": "1.32.2",
       "ajv": "8.18.0",
-      "brace-expansion": "2.1.7",
+      "brace-expansion@>=2.0.0 <2.1.7": "2.1.7",
       "fast-uri": "3.1.9",
       "hono": "4.13.27",
       "ip-address": "10.7.7",

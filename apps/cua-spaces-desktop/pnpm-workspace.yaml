@@ -13,6 +13,8 @@ allowBuilds:
 minimumReleaseAgeExclude:
   - electron@44.9.1
   - tar@8.0.5
+  # Published 2026-12-18 with npm SLSA provenance v1; the first releases that
+  # close GHSA-3924-r96c-gp9w, so they are newer than the release-age cooldown.
   - "@isaacs/nonrecursive-glob-match@1.1.8"
   - minimatch@11.0.18
 # The UniFFI runtime lowers a TypeScript object (a callback such as
@@ -31,7 +33,7 @@ overrides:
   "undici@<7": ">=6.29.1 <7"
   "tar@<8.0.2": "8.0.5"
   # Security: these ranges have open advisories; each override points at the
-  # first fixed release.
+  # first fixed release or newer.
   "minimatch@>=7.4.0 <11.0.18": "11.0.18"
   "glob@>=9.0.0 <14.0.6": "14.0.6"
   "fast-uri@<3.1.9": "3.1.9"

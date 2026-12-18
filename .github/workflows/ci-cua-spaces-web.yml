@@ -145,9 +145,9 @@ jobs:
             apps/cua-spaces-desktop/pnpm-lock.yaml
       - name: Install (web UI, Electron shell)
         run: |
-          (cd apps/cua-spaces-web && pnpm install --ignore-workspace --frozen-lockfile)
+          (cd apps/cua-spaces-web && pnpm install --frozen-lockfile)
           # Its own pnpm-workspace.yaml (allowBuilds: Electron's download); with
-          # --ignore-workspace pnpm skips it and fails on electron-winstaller.
+          # a plain install reads it, so electron-winstaller stays a skipped build.
           (cd apps/cua-spaces-desktop && pnpm install --frozen-lockfile)
       # The Electron shell's tests load `electron`, which would download its binary there, once.
       - uses: ./.github/actions/install-electron
@@ -216,9 +216,9 @@ jobs:
             apps/cua-spaces-desktop/pnpm-lock.yaml
       - name: Install
         run: |
-          (cd apps/cua-spaces-web && pnpm install --ignore-workspace --frozen-lockfile)
+          (cd apps/cua-spaces-web && pnpm install --frozen-lockfile)
           # Its own pnpm-workspace.yaml (allowBuilds: Electron's download); with
-          # --ignore-workspace pnpm skips it and fails on electron-winstaller.
+          # a plain install reads it, so electron-winstaller stays a skipped build.
           (cd apps/cua-spaces-desktop && pnpm install --frozen-lockfile)
       - uses: ./.github/actions/install-electron
         if: matrix.host == 'electron'

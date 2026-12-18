@@ -1239,7 +1239,7 @@ jobs:
           # deleted before the artifact, so they never ship in the app.
           CUA_SOURCEMAPS: "1"
         run: |
-          pnpm install --ignore-workspace --frozen-lockfile
+          pnpm install --frozen-lockfile
           pnpm build
       - name: Resolve version
         id: version
@@ -1405,7 +1405,7 @@ jobs:
       # dependencies are installed here; only dist/ comes from electron-web.
       - name: Install the web UI dependencies
         working-directory: apps/cua-spaces-web
-        run: pnpm install --ignore-workspace --frozen-lockfile
+        run: pnpm install --frozen-lockfile
       # Both architectures are built in parallel by electron-native-mac (or
       # restored from the cache); the notch helper is quick.
       - name: Install dependencies and build the notch helper

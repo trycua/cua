@@ -47,7 +47,7 @@ const WEB_AREA_MAX_DEPTH: u32 = 10;
 const WEB_AREA_PROBE_NODES: u32 = 400;
 const WEB_AREA_SETTLE_SAMPLE_CAP: u32 = 128;
 
-type ProcessStartStamp = (u64, u64);
+pub(crate) type ProcessStartStamp = (u64, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WebContent {

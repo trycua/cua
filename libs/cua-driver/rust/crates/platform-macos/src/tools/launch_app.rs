@@ -35,6 +35,15 @@ fn def() -> &'static ToolDef {
              shared instance. Without it, single-instance apps (Calculator, many utilities) hand \
              every caller the same window, so two sessions fight over it.\n\n\
              Optional `additional_arguments`: extra argv strings appended after --args.\n\n\
+             Optional `chromium_background_flags` (default false): for a Chromium-based browser \
+             or Electron app, adds `--force-renderer-accessibility` and \
+             `--disable-backgrounding-occluded-windows` to the launch arguments so a window \
+             that opens off the current Space or occluded keeps painting and exposes its full \
+             web accessibility tree. Launch flags reach only a fresh process: when the app is \
+             already running, macOS hands the request to the running process and the flags are \
+             not applied. The response then reports `chromium_background_flags.applied: false` \
+             with `reason: \"already_running\"`; quit the app and launch it again, or use \
+             `browser_prepare` for a separate isolated profile.\n\n\
              Returns the launched app's pid, bundle_id, name, and a `windows` array \
              (same shape as `list_windows`) so callers can skip an extra round-trip before \
              `get_window_state(pid, window_id)`. `launch_state` distinguishes whether the \
@@ -72,6 +81,10 @@ fn def() -> &'static ToolDef {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Extra arguments appended after --args when launching."
+                },
+                "chromium_background_flags": {
+                    "type": "boolean",
+                    "description": "When true, add --force-renderer-accessibility and --disable-backgrounding-occluded-windows for a Chromium-based browser or Electron app, so a background or off-Space window keeps painting and exposing its web accessibility tree. Applies only when the launch starts a fresh process; an already-running app keeps the flags it started with. Default false."
                 }
             },
             "additionalProperties": false
@@ -112,7 +125,8 @@ impl Tool for LaunchAppTool {
         }
         let webkit_inspector_port = args.opt_u64("webkit_inspector_port").map(|v| v as u16);
         let creates_new_instance = args.bool_or("creates_new_application_instance", false);
-        let additional_arguments: Vec<String> = args.str_array("additional_arguments");
+        let mut additional_arguments: Vec<String> = args.str_array("additional_arguments");
+        let chromium_background_flags = args.bool_or("chromium_background_flags", false);
         if additional_arguments
             .iter()
             .any(|argument| argument == super::check_permissions::PERMISSIONS_HOST_REQUEST_ARG)
@@ -161,6 +175,14 @@ impl Tool for LaunchAppTool {
         if let Some(err) = preflight_file_urls(&urls) {
             return err;
         }
+
+        // Launch flags reach only a fresh process, so note when the launch
+        // began: a launch that resolves to a process started before it handed
+        // the request to a running app that keeps its original argv.
+        let launch_started = chromium_background_flags.then(|| {
+            add_chromium_background_flags(&mut additional_arguments);
+            now_stamp()
+        });
 
         // Build env dict for webkit inspector.
         let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -475,6 +497,27 @@ impl Tool for LaunchAppTool {
 
                 let mut summary =
                     format!("Launched {app_name} (pid {pid}) in background.{port_summary}");
+                let chromium_flags = launch_started.map(|started| {
+                    chromium_background_flags_outcome(
+                        crate::ax::enablement::process_start_stamp(pid),
+                        started,
+                    )
+                });
+                if let Some(outcome) = &chromium_flags {
+                    if outcome["applied"].is_null() {
+                        summary.push_str(
+                            "\nCould not confirm that the Chromium background flags were \
+                             applied: the launched process's start time is unreadable.",
+                        );
+                    } else if outcome["applied"] == Value::Bool(false) {
+                        summary.push_str(&format!(
+                            "\nChromium background flags were not applied: {app_name} was \
+                             already running (pid {pid}), and launch flags reach only a fresh \
+                             process. Quit it and launch it again, or use browser_prepare for \
+                             a separate isolated profile."
+                        ));
+                    }
+                }
 
                 if !windows.is_empty() {
                     summary.push_str("\n\nWindows:");
@@ -511,11 +554,80 @@ impl Tool for LaunchAppTool {
                 if let Some(suppressed) = self_activation_suppressed {
                     structured["self_activation_suppressed"] = serde_json::Value::Bool(suppressed);
                 }
+                if let Some(outcome) = chromium_flags {
+                    structured["chromium_background_flags"] = outcome;
+                }
                 ToolResult::text(summary).with_structured(structured)
             }
             Ok(Err(e)) => structured_launch_failure(&e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
+    }
+}
+
+/// Chromium switches that keep a background-launched window rendering
+/// (#7453). Off the current Space or occluded, Chromium stops painting and
+/// stops updating the web accessibility tree, so `get_window_state` sees only
+/// the browser frame. `--force-renderer-accessibility` keeps the renderer's
+/// accessibility tree on; `--disable-backgrounding-occluded-windows` keeps an
+/// occluded window from being treated as hidden.
+const CHROMIUM_BACKGROUND_FLAGS: &[&str] = &[
+    "--force-renderer-accessibility",
+    "--disable-backgrounding-occluded-windows",
+];
+
+/// Put each Chromium background flag in front of the caller's arguments,
+/// unless the caller already passed it (with or without a `=value`).
+fn add_chromium_background_flags(arguments: &mut Vec<String>) {
+    let missing: Vec<String> = CHROMIUM_BACKGROUND_FLAGS
+        .iter()
+        .filter(|flag| {
+            !arguments.iter().any(|argument| {
+                argument == *flag
+                    || argument
+                        .strip_prefix(**flag)
+                        .is_some_and(|rest| rest.starts_with('='))
+            })
+        })
+        .map(|flag| (*flag).to_owned())
+        .collect();
+    arguments.splice(0..0, missing);
+}
+
+/// Wall-clock time in the `(seconds, microseconds)` form of a process start
+/// stamp.
+fn now_stamp() -> crate::ax::enablement::ProcessStartStamp {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (now.as_secs(), u64::from(now.subsec_micros()))
+}
+
+/// Whether the requested Chromium background flags reached the launched
+/// process: they did not when that process started before the launch began,
+/// because the launch was handed to an app that was already running, and it
+/// is unknown when that process's start time cannot be read.
+fn chromium_background_flags_outcome(
+    process_started: Option<crate::ax::enablement::ProcessStartStamp>,
+    launch_started: crate::ax::enablement::ProcessStartStamp,
+) -> Value {
+    match process_started {
+        Some(started) if started < launch_started => serde_json::json!({
+            "requested": true,
+            "applied": false,
+            "reason": "already_running",
+        }),
+        Some(_) => serde_json::json!({
+            "requested": true,
+            "applied": true,
+        }),
+        // A process whose start time cannot be read gives no evidence either
+        // way, so the outcome stays unknown rather than claimed.
+        None => serde_json::json!({
+            "requested": true,
+            "applied": null,
+            "reason": "start_time_unavailable",
+        }),
     }
 }
 
@@ -752,9 +864,9 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_cua_driver_bundle_id, local_file_target, name_miss_refusal, normalize_launch_url,
-        preflight_file_urls, rank_launch_windows, response_identity, structured_launch_failure,
-        LaunchAppTool,
+        add_chromium_background_flags, chromium_background_flags_outcome, is_cua_driver_bundle_id,
+        local_file_target, name_miss_refusal, normalize_launch_url, preflight_file_urls,
+        rank_launch_windows, response_identity, structured_launch_failure, LaunchAppTool,
     };
     use cua_driver_core::app_names::NameMiss;
     use cua_driver_core::tool::Tool;
@@ -913,6 +1025,63 @@ mod tests {
         assert!(is_cua_driver_bundle_id("com.trycua.driver"));
         assert!(is_cua_driver_bundle_id("com.trycua.driver.local"));
         assert!(!is_cua_driver_bundle_id("com.trycua.harness.tauri"));
+    }
+
+    #[test]
+    fn chromium_background_flags_go_first_without_duplicating_caller_flags() {
+        let mut arguments = vec!["--new-window".to_owned(), "https://example.com".to_owned()];
+        add_chromium_background_flags(&mut arguments);
+        assert_eq!(
+            arguments,
+            [
+                "--force-renderer-accessibility",
+                "--disable-backgrounding-occluded-windows",
+                "--new-window",
+                "https://example.com",
+            ]
+        );
+
+        let mut arguments = vec![
+            "--force-renderer-accessibility=complete".to_owned(),
+            "--disable-backgrounding-occluded-windows".to_owned(),
+        ];
+        add_chromium_background_flags(&mut arguments);
+        assert_eq!(
+            arguments,
+            [
+                "--force-renderer-accessibility=complete",
+                "--disable-backgrounding-occluded-windows",
+            ]
+        );
+
+        let mut arguments = vec!["--force-renderer-accessibility-extra".to_owned()];
+        add_chromium_background_flags(&mut arguments);
+        assert_eq!(arguments.len(), 3);
+        assert_eq!(arguments[0], "--force-renderer-accessibility");
+    }
+
+    #[test]
+    fn chromium_background_flags_report_a_process_started_before_launch_as_not_applied() {
+        assert_eq!(
+            chromium_background_flags_outcome(Some((100, 5)), (100, 6)),
+            serde_json::json!({
+                "requested": true,
+                "applied": false,
+                "reason": "already_running",
+            })
+        );
+        assert_eq!(
+            chromium_background_flags_outcome(Some((100, 6)), (100, 6)),
+            serde_json::json!({ "requested": true, "applied": true })
+        );
+        assert_eq!(
+            chromium_background_flags_outcome(None, (100, 6)),
+            serde_json::json!({
+                "requested": true,
+                "applied": null,
+                "reason": "start_time_unavailable",
+            })
+        );
     }
 
     #[test]

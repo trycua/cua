@@ -243,6 +243,31 @@ pub struct View {
 }
 
 impl View {
+    // Earlier actions can repaint the window, so later clicks cannot compare
+    // the entire frame again. Keep the native targets of the points we
+    // already know when the original pixels are verified.
+    #[cfg(target_os = "windows")]
+    pub fn click_anchors(
+        &self,
+        actions: &[Action],
+    ) -> Result<Vec<Option<platform_windows::input::mouse::ClickAnchor>>> {
+        use platform_windows::input::mouse::ClickAnchor;
+        actions
+            .iter()
+            .map(|action| {
+                let point = match action {
+                    Action::Click(Control::Pixel(point))
+                    | Action::DoubleClick(Control::Pixel(point))
+                    | Action::RightClick(Control::Pixel(point)) => *point,
+                    _ => return Ok(None),
+                };
+                let (width, _) = self.frame(point)?;
+                let bounds = self.bounds.as_ref().context("missing click frame bounds")?;
+                ClickAnchor::bind(self.pid, self.window, bounds, width, point).map(Some)
+            })
+            .collect()
+    }
+
     // The actor only supplies window image pixels. Use the capture's own
     // bounds (which may exclude borders) for a host-authorized desktop move.
     fn hover(&self, [x, y]: [u32; 2], desktop: Option<&ScreenSizeOutput>) -> Result<Value> {

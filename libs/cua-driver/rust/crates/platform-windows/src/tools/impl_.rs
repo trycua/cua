@@ -226,6 +226,14 @@ pub(super) async fn prepare_pixel_click(
     tool: &str,
 ) -> Option<ToolResult> {
     let before = crate::input::mouse::child_at(hwnd, x, y);
+    if !crate::input::mouse::ClickAnchor::matches(pid, hwnd, (x, y), before) {
+        return refuse_blocked_window(pid, hwnd, None, tool).or_else(|| {
+            Some(element_not_visible(format!(
+                "The control at ({x},{y}) changed since this plan began. No click was sent. \
+                 Check the new view before retrying."
+            )))
+        });
+    }
     pin_overlay_above(key, hwnd);
     overlay_glide_to(key, f64::from(x), f64::from(y)).await;
     refuse_blocked_window(pid, hwnd, None, tool)
@@ -1803,6 +1811,40 @@ mod modal_glide_tests {
         assert!(super::refuse_changed_pixel_target(hwnd, 50, 50, before).is_none());
         unsafe { DestroyWindow(child) }.unwrap();
         assert!(recheck().is_none());
+        unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_planned_point_cannot_follow_a_replacement_before_the_glide() {
+        use crate::input::mouse::ClickAnchor;
+        let parent = window(None, WS_POPUP, 100);
+        let hwnd = parent.0 as u64;
+        let pid = std::process::id();
+        let bounds = cua_driver_contract::WindowBounds {
+            x: -2.0,
+            y: -2.0,
+            width: 150.0,
+            height: 150.0,
+        };
+        let bind = |pid| ClickAnchor::bind(pid, hwnd, &bounds, 100, [5, 5]);
+        assert_eq!(
+            bind(pid + 1).err().unwrap().to_string(),
+            "click target window changed"
+        );
+        let anchor = bind(pid).unwrap();
+        let check = || super::prepare_pixel_click(pid, hwnd, "", (5, 5), "click");
+        assert!(ClickAnchor::scope(Some(anchor), check()).await.is_none());
+        let child = window(Some(parent), WS_CHILD | WS_VISIBLE, 30);
+        let refusal = ClickAnchor::scope(Some(anchor), check())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(refusal["code"], "element_not_visible");
+        assert_eq!(refusal["effect"], "refused");
+        // A subsequent dispatch is independent of the earlier plan.
+        assert!(check().await.is_none());
+        unsafe { DestroyWindow(child) }.unwrap();
         unsafe { DestroyWindow(parent) }.unwrap();
     }
 

@@ -141,6 +141,71 @@ pub(crate) fn child_at(root: u64, x: i32, y: i32) -> u64 {
     hit.0 as u64
 }
 
+/// The recipient of a planned click on the verified window image. This is
+/// only a veto. It never selects a target or grants permission to send input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ClickAnchor {
+    pid: u32,
+    window: u64,
+    point: (i32, i32),
+    child: u64,
+}
+
+tokio::task_local! {
+    static CLICK_ANCHOR: ClickAnchor;
+}
+
+impl ClickAnchor {
+    /// Use the same crop origin and uniform screenshot scale as the SDK's
+    /// bitmap click path. Truncate the offsets before adding a signed origin.
+    pub fn bind(
+        pid: u32,
+        window: u64,
+        bounds: &cua_driver_contract::WindowBounds,
+        image_width: u64,
+        [x, y]: [u32; 2],
+    ) -> Result<Self> {
+        if pid == 0 || crate::win32::window_owner_pid(window) != Some(pid) {
+            bail!("click target window changed");
+        }
+        if image_width == 0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
+            bail!("invalid click frame");
+        }
+        let scale = bounds.width / image_width as f64;
+        let point = (
+            (bounds.x + (f64::from(x) * scale).trunc()) as i32,
+            (bounds.y + (f64::from(y) * scale).trunc()) as i32,
+        );
+        Ok(Self {
+            pid,
+            window,
+            point,
+            child: child_at(window, point.0, point.1),
+        })
+    }
+
+    /// Limit the expectation to this embedded SDK dispatch. It is never
+    /// serialized into tool arguments or shared with another caller.
+    pub async fn scope<F: std::future::Future>(anchor: Option<Self>, dispatch: F) -> F::Output {
+        match anchor {
+            Some(anchor) => CLICK_ANCHOR.scope(anchor, dispatch).await,
+            None => dispatch.await,
+        }
+    }
+
+    pub(crate) fn matches(pid: u32, window: u64, point: (i32, i32), child: u64) -> bool {
+        let current = Self {
+            pid,
+            window,
+            point,
+            child,
+        };
+        CLICK_ANCHOR
+            .try_with(|expected| *expected == current)
+            .unwrap_or(true)
+    }
+}
+
 /// Check the target's own child stack even before foreground activation.
 /// A native control may contain the hit (e.g. an edit inside a combo), but
 /// a sibling covering its old center must never receive an element click.

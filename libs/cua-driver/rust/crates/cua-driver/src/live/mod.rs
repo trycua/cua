@@ -677,6 +677,8 @@ impl Live {
             }
         }
         let mut compiled = steps.into_iter();
+        #[cfg(target_os = "windows")]
+        let mut click_anchors = Vec::new();
         for i in 0..=12 {
             let step = match compiled.next() {
                 Some(step) => step,
@@ -697,6 +699,16 @@ impl Live {
                     log.fail(format!("Stopped before action {n}: {reason}."));
                     break;
                 }
+                #[cfg(target_os = "windows")]
+                if check == FrameCheck::Anchor {
+                    match view.click_anchors(actions) {
+                        Ok(anchors) => click_anchors = anchors,
+                        Err(reason) => {
+                            log.fail(format!("Stopped before action {n}: {reason}."));
+                            break;
+                        }
+                    }
+                }
             }
             let refusal = if (i > 0 || check.is_some())
                 && !stable(&self.windows, &self.windows(log).await?, view.window)
@@ -716,7 +728,13 @@ impl Live {
             }
             let started = Instant::now();
             log.begin(action);
-            let reply = self.dispatch(view.window, action.session(), &step).await?;
+            let dispatch = self.dispatch(view.window, action.session(), &step);
+            #[cfg(target_os = "windows")]
+            let dispatch = platform_windows::input::mouse::ClickAnchor::scope(
+                click_anchors.get(i).copied().flatten(),
+                dispatch,
+            );
+            let reply = dispatch.await?;
             let data = if reply.is_error {
                 structured(&reply).unwrap_or_default()
             } else {

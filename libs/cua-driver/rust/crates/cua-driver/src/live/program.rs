@@ -520,7 +520,12 @@ pub fn inventory(delivery: &str, menus: bool, foreground: bool) -> Value {
         "expect":{"type":"string","description":"Wait for visible tree text before continuing"}
     });
     if hover_available(foreground) {
-        actions["hover"] = json!({"type":"array","minItems":2,"maxItems":2,"description":"Move the cursor to [x,y] in the window.","items":{"type":"integer"}});
+        let description = if cfg!(target_os = "macos") {
+            "Activate this window and move the pointer to [x,y]. For a native tooltip use wait_ms:2000."
+        } else {
+            "Move the cursor to [x,y] in the window."
+        };
+        actions["hover"] = json!({"type":"array","minItems":2,"maxItems":2,"description":description,"items":{"type":"integer"}});
     }
     if menus {
         actions["menu"] = json!({

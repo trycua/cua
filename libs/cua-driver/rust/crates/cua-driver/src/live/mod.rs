@@ -204,6 +204,24 @@ fn select(previous: &Windows, now: &Windows, current: Option<u64>) -> Option<u64
     }
 }
 
+#[cfg(target_os = "macos")]
+fn help_tag(data: &Value, pid: u32, parent: u64, bounds: &Value) -> bool {
+    data["pid"] == pid
+        && data["window_id"] == parent
+        && data["degraded"] != true
+        && data["elements"].as_array().is_some_and(|elements| {
+            elements.iter().any(|element| {
+                element["role"] == "AXHelpTag"
+                    && [("x", "x"), ("y", "y"), ("w", "width"), ("h", "height")]
+                        .iter()
+                        .all(|(key, dim)| {
+                            let value = element["frame"][key].as_f64();
+                            value.is_some() && value == bounds[dim].as_f64()
+                        })
+            })
+        })
+}
+
 async fn startup_windows(
     previous: &Windows,
     mut discover: impl AsyncFnMut() -> Result<Windows>,
@@ -368,6 +386,46 @@ impl Live {
         view.check_row(index, &structured(&result)?)
     }
 
+    #[cfg(target_os = "macos")]
+    async fn hover_preview(&self, parent: u64, popup: u64, now: &Windows) -> Result<Option<Value>> {
+        if self.windows.contains_key(&popup)
+            || now.len() != self.windows.len() + 1
+            || !self.windows.keys().all(|id| now.contains_key(id))
+            || self.windows[&parent]["bounds"] != now[&parent]["bounds"]
+        {
+            return Ok(None);
+        }
+        let pid = self.driver.target.pid;
+        let tree = call(
+            &self.driver,
+            "get_window_state",
+            json!({
+                "pid":pid, "window_id":parent, "session":"live-lookup",
+                "include_screenshot":false, "tree_format":"elements"
+            }),
+        )
+        .await?;
+        let bounds = &now[&popup]["bounds"];
+        if tree.is_error || !help_tag(&structured(&tree)?, pid, parent, bounds) {
+            return Ok(None);
+        }
+        let image = call(&self.driver, "get_window_state", json!({
+            "pid":pid, "window_id":popup, "session":"live-preview", "display_only":true,
+            "include_accessibility_tree":false, "include_screenshot":true,"max_image_dimension":1024
+        })).await?;
+        let data = structured(&image)?;
+        if image.is_error
+            || data["display_only"] != true
+            || data["pid"] != pid
+            || data["window_id"] != popup
+            || data["window_bounds"] != *bounds
+            || data["screenshot_frame_valid"] != true
+        {
+            return Ok(None);
+        }
+        window_image(popup, &image.images, &data, false).map(Some)
+    }
+
     async fn dispatch(&self, window: u64, session: &str, step: Value) -> Result<ToolResult> {
         let mut args = json!({
             "pid":self.driver.target.pid,
@@ -501,16 +559,31 @@ impl Live {
             (Some(_), 0) => 1500,
             (_, n) => n,
         };
+        let hover = cfg!(target_os = "macos")
+            && self.driver.foreground
+            && !log.failed
+            && matches!(turn.actions.last(), Some(program::Action::Hover(_)));
         if !log.failed
             && ms != 0
             && next == current
             && current.is_some_and(|id| stable(&self.windows, &now, id))
         {
             let end = Instant::now() + Duration::from_millis(ms);
-            now = self
-                .wait(camera.as_mut(), turn.wait_for.unwrap_or_default(), end, log)
-                .await?;
+            let until = turn.wait_for.unwrap_or(if hover {
+                program::WaitFor::Window
+            } else {
+                program::WaitFor::Change
+            });
+            now = self.wait(camera.as_mut(), until, end, log).await?;
             next = select(&self.windows, &now, current);
+        }
+        #[cfg(target_os = "macos")]
+        if let (true, Some(parent), Some(popup)) = (hover, current, next) {
+            if let Some(image) = self.hover_preview(parent, popup, &now).await? {
+                log.push("Native tooltip (read only). Use the following window view for input.");
+                log.content.push(image);
+                next = current;
+            }
         }
         self.windows = now;
         if let Some(camera) = camera {
@@ -780,6 +853,40 @@ impl Live {
             }
             let started = Instant::now();
             log.begin(action);
+            #[cfg(target_os = "macos")]
+            if self.driver.foreground && matches!(action, program::Action::Hover(_)) {
+                let result = call(
+                    &self.driver,
+                    "bring_to_front",
+                    json!({"pid":view.pid,"window_id":view.window}),
+                )
+                .await?;
+                let data = structured(&result)?;
+                if result.is_error
+                    || data["activated"] != true
+                    || data["pid"] != view.pid
+                    || data["window_id"] != view.window
+                    || data["exact_window_effect"]["verified"] != true
+                {
+                    log.fail(format!(
+                        "Action {n}: could not verify foreground window. Pointer not moved."
+                    ));
+                    log.receipt(false);
+                    break;
+                }
+                log.push(format!(
+                    "Action {n}: activated window {} for hover.",
+                    view.window
+                ));
+                camera.verify_pixels(FrameCheck::Surface).await?;
+                ensure!(
+                    stable(&self.windows, &self.windows(log).await?, view.window)
+                        && Instant::now() < deadline
+                        && !camera.ended()
+                        && camera.fault().is_none(),
+                    "window changed or expired after activation; pointer not moved"
+                );
+            }
             let dispatch = self.dispatch(view.window, action.session(), step);
             #[cfg(target_os = "windows")]
             let dispatch = platform_windows::input::mouse::ClickAnchor::scope(
@@ -993,6 +1100,27 @@ mod tests {
         turn.wait_for = Some(program::WaitFor::Window);
         assert!(!needs_hover_dwell(&turn, 2, true, false));
         assert!(needs_hover_dwell(&turn, 2, true, true));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn only_an_exact_help_tag_in_the_authorized_tree_is_a_tooltip() {
+        let bounds = json!({"x":100,"y":200,"width":160,"height":20});
+        let mut tree = json!({"pid":42,"window_id":9,"elements":[{
+            "role":"AXHelpTag","frame":{"x":100.0,"y":200.0,"w":160.0,"h":20.0}
+        }]});
+        assert!(help_tag(&tree, 42, 9, &bounds));
+        assert!(!help_tag(&tree, 43, 9, &bounds));
+        assert!(!help_tag(&tree, 42, 8, &bounds));
+        assert!(!help_tag(&tree, 42, 9, &Value::Null));
+        tree["degraded"] = json!(true);
+        assert!(!help_tag(&tree, 42, 9, &bounds));
+        tree["degraded"] = json!(false);
+        tree["elements"][0]["frame"]["x"] = json!(99);
+        assert!(!help_tag(&tree, 42, 9, &bounds));
+        tree["elements"][0]["frame"]["x"] = json!(100);
+        tree["elements"][0]["role"] = json!("AXSheet");
+        assert!(!help_tag(&tree, 42, 9, &bounds));
     }
 
     #[test]

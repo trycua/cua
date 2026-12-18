@@ -362,16 +362,12 @@ async fn a_named_target_that_appears_late_is_waited_for() {
     assert_eq!(harness.calls("click").len(), 1);
 }
 
-// The paused clock moves only when the batch sleeps, so a slow first call in
-// the process cannot push the elapsed time past the upper bound.
+// The paused clock moves only when the batch sleeps, so a slow read on a busy
+// machine cannot use up the 50 ms timeout or push the elapsed time past the bound.
 #[tokio::test(start_paused = true)]
 async fn a_target_that_appears_just_after_the_first_read_is_found_within_a_short_timeout() {
     let harness = Harness::new();
     harness.ui.lock().unwrap().screen = 1;
-    // Warm the batch path: a process's first read can outlast the 50 ms budget (#9706).
-    harness
-        .run(json!({"steps": [{"wait_for": {"app": "Demo", "text": "Step 2"}}]}))
-        .await;
     harness.ui.lock().unwrap().finish_delay_reads = 1;
     let started = tokio::time::Instant::now();
     let result = harness

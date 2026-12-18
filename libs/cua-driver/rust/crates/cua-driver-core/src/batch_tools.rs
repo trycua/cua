@@ -12,10 +12,11 @@
 //! not. The batch itself is only a thin ordered loop plus up-front validation.
 
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
+use tokio::time::Instant;
 
 use crate::{
     delivery::DeliveryMode,

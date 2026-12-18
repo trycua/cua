@@ -14,9 +14,10 @@
 //! not remember, so they never become the baseline of the caller's next
 //! `since:"latest"` diff.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
+use tokio::time::Instant;
 
 use crate::{
     protocol::{Content, ToolResult},

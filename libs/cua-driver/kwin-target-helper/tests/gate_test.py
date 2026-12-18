@@ -322,7 +322,7 @@ got = log()
 check(
     "15 close while armed: barrier holds post-close input, counts reported",
     closed.get("closed") is True
-    and closed.get("passed", 0) >= 2  # the pre-close press+release
+    and closed.get("passed", 0) >= 1  # press-count semantics: a tap counts 1 passed (releases pass silently)
     and "drained" in closed
     and got == ["A key a"],
     (closed, got),
@@ -378,7 +378,7 @@ check(
     and closed.get("drained") is True
     and 0 < k < len(sent)
     and landed == expected_prefix
-    and closed.get("dropped", 0) >= 2 * (len(sent) - k),
+    and closed.get("dropped", 0) >= len(sent) - k  # press-count semantics: held-back presses,
     (closed, landed, sent),
 )
 priv3.close()

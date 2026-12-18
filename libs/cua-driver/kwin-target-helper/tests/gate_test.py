@@ -383,6 +383,66 @@ check(
 )
 priv3.close()
 time.sleep(0.3)
+
+# delta-1.1 case (ours): the arm owner disconnects mid-closing. The close
+# owns the drain through the owner's death — counts + an honest owner_left
+# marker in the reply — and the close latch holds the gated client's
+# post-death events back until the closer's own connection ends.
+activate("A")
+fresh()
+priv4 = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+owner4 = dbus.Interface(
+    priv4.get_object("org.cua.KWinTarget", "/org/cua/KWinTarget"),
+    "org.cua.KWinTarget",
+)
+json.loads(str(owner4.ArmInput(win("A")["uuid"], "cua-driver 4242")))
+codes18 = list(range(30, 36))  # 6 taps, ~120 ms apart
+sent18 = []
+
+
+def send_burst18():
+    for c in codes18:
+        drv.tap(c)
+        sent18.append(c)
+        time.sleep(0.07)
+
+
+t18 = threading.Thread(target=send_burst18)
+t18.start()
+time.sleep(0.25)  # close mid-stream
+priv5 = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+closer5 = dbus.Interface(
+    priv5.get_object("org.cua.KWinTarget", "/org/cua/KWinTarget"),
+    "org.cua.KWinTarget",
+)
+# The owner must die WHILE CloseInput's drain owns the arm — the call
+# blocks on the server, so close the owner's connection from a timer.
+t_owner = threading.Timer(0.15, priv4.close)
+t_owner.start()
+closed18 = json.loads(str(closer5.CloseInput()))
+t_owner.join()
+t18.join()
+time.sleep(0.5)
+got = log()
+landed = [g.split()[-1] for g in got]
+drv.tap(30)  # the client outlives its arm's owner: the latch must hold it
+time.sleep(0.4)
+held = log()
+priv5.close()  # the closer leaves: the latch ends
+time.sleep(0.4)
+fresh()
+drv.tap(30)
+released = log()
+check(
+    "18 owner dies mid-closing: close owns the drain, latch holds until the closer leaves",
+    closed18.get("closed") is True
+    and closed18.get("owner_left") is True
+    and closed18.get("drained") is True
+    and 0 < len(landed) < len(sent18)
+    and held == landed
+    and released == ["A key a"],
+    (closed18, landed, sent18, held, released),
+)
 print("gate suite", sum(results), "/", len(results))
 if not all(results):
     sys.exit(1)

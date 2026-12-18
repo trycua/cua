@@ -420,9 +420,19 @@ public slots:
         arm->client = client;
         const quint64 id = arm->id;
         gate.arm = std::move(arm);
+        m_ownerLeft = false;
         connect(m_owner.get(), &QDBusServiceWatcher::serviceUnregistered, this, [this, id] {
             if (gate.arm && gate.arm->id == id) {
-                gate.arm.reset();
+                // Delta-1.1: once CloseInput has begun, the close owns the
+                // arm through the drain — the owner leaving mid-close must
+                // not ungate the client. The drain completes, the latch
+                // (closedFor) holds the client back until the closer leaves,
+                // and the close reply carries an honest owner-left marker.
+                if (gate.arm->closing) {
+                    m_ownerLeft = true;
+                } else {
+                    gate.arm.reset();
+                }
             }
             dropOwner();
         });
@@ -481,6 +491,13 @@ public slots:
                 reply["passed"] = static_cast<qint64>(gate.arm->passed);
                 reply["dropped"] = static_cast<qint64>(gate.arm->dropped);
                 reply["drained"] = drained;
+                if (m_ownerLeft) {
+                    // Delta-1.1: the arm's owner left the bus mid-close; the
+                    // close still owned the drain, so the counts are final
+                    // and the latch holds the client — but the caller
+                    // deserves the honest marker.
+                    reply["owner_left"] = true;
+                }
                 // Latch before disarming, so no event slips through between
                 // the arm going away and the latch holding.
                 gate.closedFor = gate.arm->client;
@@ -598,6 +615,9 @@ private:
     QHash<QUuid, quint64> m_tokens;
     quint64 m_nextToken = 1;
     quint64 m_nextArm = 1;
+    // Delta-1.1: set when the armed gate's owner leaves the bus while a
+    // CloseInput drain owns the arm; the close reply reports it honestly.
+    bool m_ownerLeft = false;
     // Watches the D-Bus connection that closed input to unload the helper.
     std::unique_ptr<QDBusServiceWatcher> m_closer;
     // Watches the D-Bus connection that armed the gate.

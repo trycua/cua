@@ -243,7 +243,7 @@ async def main(driver, supervised):
         with tempfile.TemporaryDirectory() as home:
             server = StdioServerParameters(
                 command=str(driver.resolve()),
-                args=["live", "--pid", str(fixture.pid)],
+                args=["mcp", "--pid", str(fixture.pid)],
                 env=dict(
                     os.environ,
                     HOME=home,

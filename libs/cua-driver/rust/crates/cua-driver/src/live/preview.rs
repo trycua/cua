@@ -41,6 +41,14 @@ pub struct Viewer {
     demand: watch::Sender<Demand>,
 }
 
+/// The preview's entry in `resources/list`.
+pub fn resource() -> Value {
+    json!({
+        "uri": URI, "name":"Live window preview",
+        "description":"Latest display-only image. Never use for input. A computer view starts capture."
+    })
+}
+
 pub fn channel() -> (Publisher, Viewer) {
     let (frames, latest) = watch::channel(None);
     let demand = watch::Sender::new(Demand::default());
@@ -79,15 +87,7 @@ impl Viewer {
     pub fn request(&mut self, req: &Request, id: Value) -> Response {
         let method = req.method.as_str();
         match method {
-            "resources/list" => {
-                return Response::ok(
-                    id,
-                    json!({"resources":[{
-                        "uri": URI, "name":"Live window preview",
-                        "description":"Latest display-only image. Never use for input. A computer view starts capture."
-                    }]}),
-                )
-            }
+            "resources/list" => return Response::ok(id, json!({"resources":[resource()]})),
             "resources/templates/list" => return Response::ok(id, json!({"resourceTemplates":[]})),
             "resources/read" | "resources/subscribe" | "resources/unsubscribe" => (),
             _ => return Response::method_not_found(id, method),

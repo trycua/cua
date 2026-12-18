@@ -65,7 +65,7 @@ jobs:
           packages: >-
             xvfb dbus-x11 at-spi2-core openbox python3-gi gir1.2-gtk-3.0 clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev libxdo-dev libssl-dev
       - name: Build cua-driver
-        run: cargo build --release --locked -p cua-driver --features experimental-live --manifest-path libs/cua-driver/rust/Cargo.toml
+        run: cargo build --release --locked -p cua-driver --manifest-path libs/cua-driver/rust/Cargo.toml
       - name: Run live smoke
         run: |
           xvfb-run -a --server-args="-screen 0 1920x1080x24" \
@@ -93,7 +93,7 @@ jobs:
           key: live-smoke
       - name: Build cua-driver
         shell: pwsh
-        run: cargo build --release --locked -p cua-driver --features experimental-live --manifest-path libs/cua-driver/rust/Cargo.toml
+        run: cargo build --release --locked -p cua-driver --manifest-path libs/cua-driver/rust/Cargo.toml
       - name: Run live smoke
         shell: pwsh
         run: python scripts/ci/cua-driver-live-smoke/smoke.py --check-live --driver libs/cua-driver/rust/target/release/cua-driver.exe --out artifacts/live-smoke/windows

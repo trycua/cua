@@ -1156,6 +1156,11 @@ fi
         )
         self.assertEqual(len(expected["baseTools"]), 62)
         self.assertEqual(
+            expected["packedTools"], ["apps", "browser", "computer", "recording"]
+        )
+        self.assertIn('args: ["mcp", "--direct", "--legacy-mcp"]', compatibility_probe)
+        self.assertIn('args: ["mcp", "--direct"]', compatibility_probe)
+        self.assertEqual(
             expected["outputSchemaCountByPlatform"],
             {"darwin": 34, "linux": 38, "win32": 34},
         )

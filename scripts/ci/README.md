@@ -308,9 +308,9 @@ exact source SHA. Probe permission checks describe only the temporary probe
 process. Dispatch only a reviewed commit SHA; the selected source is executable
 test code and the bootstrap uses the hosted runner's passwordless sudo policy.
 
-For the experimental live host only, select `mode=live` on a manual dispatch.
-It runs the same probe and signed, isolated bootstrap, builds with
-`--experimental-live`, and checks a ScreenCaptureKit preview and a live turn
+For the live host only, select `mode=live` on a manual dispatch.
+It runs the same probe and signed, isolated bootstrap of the default build, and
+checks a ScreenCaptureKit preview and a live turn
 against the AppKit fixture's own counter. Its log is under
 `macos-hosted-bootstrap/live-smoke.log`. It has its own concurrency group and
 never issues a certification. Release and ordinary PR lanes use the default

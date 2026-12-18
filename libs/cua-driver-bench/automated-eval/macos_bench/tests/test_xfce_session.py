@@ -35,17 +35,23 @@ class XfceSessionTest(unittest.TestCase):
             root = Path(work)
             driver = root / 'driver "candidate"'
             driver.symlink_to("/bin/true")
+            packing = root / "packing driver"
+            packing.write_text(
+                "#!/bin/sh\necho '  --legacy-mcp  Serve the full legacy tool surface'\n",
+                encoding="utf-8",
+            )
+            packing.chmod(0o755)
             brief = root / "brief.md"
             brief.write_text("Use the GUI.", encoding="utf-8")
 
-            def run(*args, condition="foreground"):
+            def run(*args, condition="foreground", binary=driver):
                 return subprocess.run(
                     ["bash", str(BENCH / "launch/xfce/agent.sh"), *args],
                     cwd=work,
                     env={
                         **os.environ,
                         "CDB_BRIEF_FILE": str(brief),
-                        "CDB_DRIVER_BIN": str(driver),
+                        "CDB_DRIVER_BIN": str(binary),
                         "CDB_CONDITION": condition,
                         "CLAUDE": "/bin/echo",
                     },
@@ -67,6 +73,13 @@ class XfceSessionTest(unittest.TestCase):
                     json.loads((root / "mcp.json").read_text("utf-8")),
                     {"mcpServers": {"cua": {"command": str(driver), "args": expected}}},
                 )
+            # The standard arm keeps the registry's tools on a packing driver.
+            result = run("cua-driver", binary=packing)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads((root / "mcp.json").read_text("utf-8"))["mcpServers"]["cua"]["args"],
+                ["mcp", "--legacy-mcp"],
+            )
             result = run("cua-driver-live", "mail=123,calc=456", condition="background")
             self.assertEqual(result.returncode, 0, result.stderr)
             config = json.loads((root / "mcp.json").read_text("utf-8"))

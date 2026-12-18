@@ -51,12 +51,19 @@ case "$ARM" in
     ALLOWED=$(python3 - "$driver" "$targets" "${args[@]}" <<'PY'
 import json
 import re
+import subprocess
 import sys
 
 driver, targets, *grants = sys.argv[1:]
 servers = {}
 if not targets:
-    servers["cua"] = {"command": driver, "args": ["mcp"]}
+    # The standard arm measures the registry's own tools. A driver that packs
+    # them behind apps and computer by default serves them with --legacy-mcp.
+    try:
+        usage = subprocess.run([driver, "mcp", "--help"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        usage = ""
+    servers["cua"] = {"command": driver, "args": ["mcp", *(["--legacy-mcp"] if "--legacy-mcp" in usage else [])]}
 else:
     seen = set()
     for target in targets.split(","):

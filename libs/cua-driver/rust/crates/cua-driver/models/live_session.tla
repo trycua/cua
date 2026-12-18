@@ -1,7 +1,7 @@
 \* SPDX-License-Identifier: MIT
 \* Copyright (c) 2026 Cua AI, Inc.
 ---- MODULE live_session ----
-\* The `cua-driver mcp --live` layer for one authorized process: State,
+\* The `cua-driver mcp` live layer for one authorized process: State,
 \* Live::run_turn and Live::run_plan in src/live/mod.rs, and the window
 \* watch and on-demand capture in src/live/camera.rs.
 \*

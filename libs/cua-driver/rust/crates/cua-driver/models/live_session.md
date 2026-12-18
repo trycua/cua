@@ -1,8 +1,9 @@
 # The live session
 
-`cua-driver mcp --live --pid PID [--foreground]` (built with
-`experimental-live`) serves one `computer` tool for one authorized process.
-`State`, `Live::turn`, `Live::run_turn` and `Live::run_plan` in
+`cua-driver mcp --pid PID [--foreground]` serves one `computer` tool for one
+authorized process. The desktop surface of bare `cua-driver mcp` serves the
+same tool for the process `apps` selected; `live_select.md` covers that
+switch. `State`, `Live::turn`, `Live::run_turn` and `Live::run_plan` in
 `src/live/mod.rs`, and `Camera` in `src/live/camera.rs`, own it.
 `live_session.tla` is the model, and this chart is drawn from it.
 
@@ -41,8 +42,8 @@ check or a preview client asks for. They do not change the state.
 
 ## Rules
 
-EveryState checks these on `live_session.cfg` with deadlock checking on,
-and all hold.
+EveryState and TLC check these on `live_session.cfg` with deadlock checking
+on, and all hold.
 
 | Rule | Meaning |
 |---|---|
@@ -50,7 +51,7 @@ and all hold.
 | `ReadyIsWatched` | A Ready view's watch follows its window. |
 | `StoppedIsClean` | Stopped leaves no view, watch or preview. |
 | `PreviewFollowsWatch` | A published preview belongs to the watched window. |
-| `IdentityBound` | No input reaches a process other than the one bound at startup. |
+| `IdentityBound` | No input reaches a process other than the one the session is bound to. |
 | `StructureGuarded` | No input after a window opened or closed, or the target moved. |
 | `SurfaceGuarded` | No coordinate input while a modal covers the window. |
 | `AnchorGuarded` | The first coordinate input lands on the view's pixels. |

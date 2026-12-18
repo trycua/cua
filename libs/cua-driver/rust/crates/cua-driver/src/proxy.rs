@@ -45,12 +45,8 @@ pub async fn run_direct(
     driver: Arc<cua_driver_sdk::CuaDriver>,
     text_only: bool,
 ) -> anyhow::Result<()> {
-    // Direct stdio is an action endpoint just like `serve`; enforce the same
-    // admin lock, bounded-manifest approval/expiry, and legacy-approval
-    // consistency before the first request can be read.
-    cua_driver_core::authorization::validate_startup_authorization()?;
-    validate_configured_policy()?;
-    let sdk = crate::sdk_adapter::SdkAdapter::load(driver.clone()).await?;
+    let direct = DirectTransport::open(driver).await?;
+    let sdk = direct.sdk.clone();
     if crate::mcp_envelope::configured()? {
         let result = crate::mcp_envelope::run(
             sdk.clone(),
@@ -68,20 +64,6 @@ pub async fn run_direct(
     let mut line = String::new();
     let mut session_observed = false;
     let mut protocol_session = ProtocolSession::default();
-    let transport_session = format!("mcp-{}", uuid::Uuid::new_v4());
-    struct DirectTransportCleanup {
-        sdk: Arc<crate::sdk_adapter::SdkAdapter>,
-        transport_session: String,
-    }
-    impl Drop for DirectTransportCleanup {
-        fn drop(&mut self) {
-            self.sdk.end_transport_sessions(&self.transport_session);
-        }
-    }
-    let _cleanup = DirectTransportCleanup {
-        sdk: sdk.clone(),
-        transport_session: transport_session.clone(),
-    };
 
     loop {
         line.clear();
@@ -98,7 +80,7 @@ pub async fn run_direct(
                 Response::parse_error()
             }
             Ok(request) if request.is_notification() => continue,
-            Ok(mut request) => {
+            Ok(request) => {
                 let admission = protocol_session.validate(&request).and_then(|era| {
                     if request.method == "tools/call" {
                         mcp_wire::validate_tool_call(
@@ -118,47 +100,13 @@ pub async fn run_direct(
                     writer.flush().await?;
                     continue;
                 }
-                if text_only {
-                    cua_driver_core::text_only::prepare_tool_call(&mut request, &sdk.tools_list());
-                }
-                apply_direct_session_identity(&mut request, &transport_session);
                 let initialize_metadata = (!session_observed)
                     .then(|| request.initialize_metadata())
                     .flatten();
-                let session_context = request.tool_call().ok().and_then(|call| {
-                    sdk.begin_tool_call(
-                        &call.name,
-                        &call.args,
-                        cua_driver_core::session::SessionTransport::McpStdio,
-                        cua_driver_core::session::SessionClientKind::Mcp,
-                    )
-                });
-                let timer = tool_observation_timer(
-                    &request,
-                    |name| sdk.is_known_tool(name),
-                    StdioExecutionPath::DirectDaemon,
-                );
-                let id = request.id.clone().unwrap_or(serde_json::Value::Null);
-                let mut response = cua_driver_core::server::handle_request_with_transport_session(
-                    request,
-                    id,
-                    sdk.as_ref(),
-                    &transport_session,
-                )
-                .await;
-                if text_only {
-                    cua_driver_core::text_only::strip_images(&mut response);
-                }
+                let response = direct.call(request, text_only).await;
                 if let Some(metadata) = initialize_metadata {
                     observe_proxy_session_started(metadata);
                     session_observed = true;
-                }
-                if let Some(timer) = timer {
-                    let outcome = timer.finish(&response);
-                    if let Some(context) = session_context {
-                        context.complete(&outcome);
-                    }
-                    observe_proxy_tool_completed(outcome);
                 }
                 response
             }
@@ -176,13 +124,97 @@ pub async fn run_direct(
     sdk.shutdown().await.map_err(anyhow::Error::msg)
 }
 
+/// The canonical registry behind one stdio connection. Every request gets
+/// this connection's session identity and observations. Dropping it ends
+/// the sessions the connection created.
+pub(crate) struct DirectTransport {
+    pub sdk: Arc<crate::sdk_adapter::SdkAdapter>,
+    session: String,
+}
+
+impl DirectTransport {
+    pub async fn open(driver: Arc<cua_driver_sdk::CuaDriver>) -> anyhow::Result<Self> {
+        // Direct stdio is an action endpoint just like `serve`; enforce the same
+        // admin lock, bounded-manifest approval/expiry, and legacy-approval
+        // consistency before the first request can be read.
+        cua_driver_core::authorization::validate_startup_authorization()?;
+        validate_configured_policy()?;
+        Ok(Self {
+            sdk: crate::sdk_adapter::SdkAdapter::load(driver).await?,
+            session: format!("mcp-{}", uuid::Uuid::new_v4()),
+        })
+    }
+
+    /// The connection's transport session id.
+    pub fn transport(&self) -> &str {
+        &self.session
+    }
+
+    /// Run one admitted request as a call on this connection.
+    pub async fn call(&self, mut request: Request, text_only: bool) -> Response {
+        let sdk = &self.sdk;
+        if text_only {
+            cua_driver_core::text_only::prepare_tool_call(&mut request, &sdk.tools_list());
+        }
+        apply_direct_session_identity(&mut request, &self.session);
+        let session_context = request.tool_call().ok().and_then(|call| {
+            sdk.begin_tool_call(
+                &call.name,
+                &call.args,
+                cua_driver_core::session::SessionTransport::McpStdio,
+                cua_driver_core::session::SessionClientKind::Mcp,
+            )
+        });
+        let timer = tool_observation_timer(
+            &request,
+            |name| sdk.is_known_tool(name),
+            StdioExecutionPath::DirectDaemon,
+        );
+        let id = request.id.clone().unwrap_or(serde_json::Value::Null);
+        let mut response = cua_driver_core::server::handle_request_with_transport_session(
+            request,
+            id,
+            sdk.as_ref(),
+            &self.session,
+        )
+        .await;
+        if text_only {
+            cua_driver_core::text_only::strip_images(&mut response);
+        }
+        if let Some(timer) = timer {
+            let outcome = timer.finish(&response);
+            if let Some(context) = session_context {
+                context.complete(&outcome);
+            }
+            observe_proxy_tool_completed(outcome);
+        }
+        response
+    }
+}
+
+impl Drop for DirectTransport {
+    fn drop(&mut self) {
+        self.sdk.end_transport_sessions(&self.session);
+    }
+}
+
 pub(crate) fn apply_direct_session_identity(request: &mut Request, transport_session: &str) {
-    let Some(arguments) = request
+    if let Some(arguments) = request
         .params
         .as_mut()
         .and_then(|params| params.get_mut("arguments"))
-        .and_then(serde_json::Value::as_object_mut)
-    else {
+    {
+        stamp_direct_session_identity(arguments, transport_session);
+    }
+}
+
+/// Mark tool arguments as a call on one direct stdio connection. The call
+/// acts for its own `session` label, else for the connection.
+pub(crate) fn stamp_direct_session_identity(
+    arguments: &mut serde_json::Value,
+    transport_session: &str,
+) {
+    let Some(arguments) = arguments.as_object_mut() else {
         return;
     };
     let effective = arguments

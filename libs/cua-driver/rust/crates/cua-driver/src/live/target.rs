@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Bind a live session to the process present when the host started it.
-//! An integer PID alone can be recycled during a model turn. Recheck at
-//! both ends of every SDK call, including reads on the preview worker.
+//! Bind a live session to the process present when the host started it,
+//! or when `apps` selected it. An integer PID alone can be recycled during
+//! a model turn. Recheck at both ends of every SDK call, including reads on
+//! the preview worker.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 #[cfg(target_os = "macos")]
 type Lifetime = (u64, u64);
@@ -16,32 +17,61 @@ type Lifetime = std::os::windows::io::OwnedHandle;
 
 pub struct Target {
     pub pid: u32,
-    original: Lifetime,
+    original: Option<Lifetime>,
+    // How a host recovers once this process is gone.
+    advice: &'static str,
 }
 
 impl Target {
+    /// A desktop session before `apps` selects a process. Every check fails.
+    pub fn unbound() -> Self {
+        Self {
+            pid: 0,
+            original: None,
+            advice: "",
+        }
+    }
+
+    /// The process the host named with `--pid`.
     pub fn bind(pid: u32) -> Result<Self> {
+        Self::new(pid, ". Start a new live session")
+    }
+
+    /// The process `apps` selected. The desktop session outlives it.
+    pub fn select(pid: u32) -> Result<Self> {
+        Self::new(pid, "")
+    }
+
+    fn new(pid: u32, advice: &'static str) -> Result<Self> {
         let original = lifetime(pid).context("cannot identify the authorized process")?;
-        let target = Self { pid, original };
+        let target = Self {
+            pid,
+            original: Some(original),
+            advice,
+        };
         target.verify()?;
         Ok(target)
     }
 
     pub fn verify(&self) -> Result<()> {
+        let Some(original) = &self.original else {
+            bail!("no app selected")
+        };
         ensure!(
-            self.is_current(),
-            "authorized process ended or identity unavailable. Start a new live session"
+            self.is_current(original),
+            "authorized process ended or identity unavailable{}",
+            self.advice
         );
         Ok(())
     }
 
     #[cfg(unix)]
-    fn is_current(&self) -> bool {
-        lifetime(self.pid) == Some(self.original)
+    fn is_current(&self, original: &Lifetime) -> bool {
+        lifetime(self.pid).as_ref() == Some(original)
     }
 
     #[cfg(windows)]
-    fn is_current(&self) -> bool {
+    fn is_current(&self, original: &Lifetime) -> bool {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::{
             Foundation::{HANDLE, WAIT_TIMEOUT},
@@ -50,7 +80,7 @@ impl Target {
 
         // SAFETY: the owned process handle stays open for the entire wait.
         // A signalled process has exited. Fail closed on any wait error.
-        unsafe { WaitForSingleObject(HANDLE(self.original.as_raw_handle()), 0) == WAIT_TIMEOUT }
+        unsafe { WaitForSingleObject(HANDLE(original.as_raw_handle()), 0) == WAIT_TIMEOUT }
     }
 }
 
@@ -109,6 +139,10 @@ mod tests {
         assert_eq!(
             target.verify().unwrap_err().to_string(),
             "authorized process ended or identity unavailable. Start a new live session"
+        );
+        assert_eq!(
+            Target::unbound().verify().unwrap_err().to_string(),
+            "no app selected"
         );
     }
 }

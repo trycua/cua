@@ -356,7 +356,7 @@ async def serve(binary, pid, foreground):
         if getattr(note, "method", "") == "notifications/resources/updated":
             panel.refresh.set()
 
-    args = ["live", "--pid", str(pid)]
+    args = ["mcp", "--pid", str(pid)]
     if foreground:
         args.append("--foreground")
     params = StdioServerParameters(

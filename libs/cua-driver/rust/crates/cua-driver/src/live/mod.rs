@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Live layer of `cua-driver mcp --live` for one explicitly authorized
-//! process. All desktop operations go through the native Rust SDK and its tool
-//! checks. `models/live_session.tla` checks the session states and the checks
-//! before each input.
+//! Live MCP surface: the `computer` tool for one authorized process, either
+//! locked by the host with `cua-driver mcp --pid` or selected with `apps` on
+//! the desktop surface of `cua-driver mcp`. All desktop operations go through
+//! the native Rust SDK and its tool checks. `models/live_session.tla` checks
+//! the session states and the checks before each input, and
+//! `models/live_select.tla` the app switch, stop and cancellation.
 
+mod apps;
 mod camera;
 mod context;
 mod journal;
+mod os;
 mod preview;
 mod program;
 mod source;
@@ -24,10 +28,12 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-/// The process and delivery the host granted with `--live --pid`.
+/// What the host granted at startup. `--pid` locks `computer` to one
+/// process. Without it the desktop surface lets `apps` choose the process.
+/// Only the host chooses delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grant {
-    pub pid: u32,
+    pub pid: Option<u32>,
     pub foreground: bool,
 }
 
@@ -36,16 +42,34 @@ struct Driver {
     sdk: Arc<CuaDriver>,
     target: Arc<target::Target>,
     foreground: bool,
+    /// The desktop connection's transport session. Its calls carry it, as
+    /// legacy calls on the connection do, so a recording started there
+    /// records them. A host-locked session has no other caller.
+    transport: Option<Arc<str>>,
 }
 type Windows = BTreeMap<u64, Value>;
 
+/// An SDK call outside any target, such as listing apps.
+async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResult> {
+    Ok(match &driver.transport {
+        Some(transport) => {
+            crate::proxy::stamp_direct_session_identity(&mut args, transport);
+            driver
+                .sdk
+                .call_tool_from_trusted_adapter(name, args)
+                .await?
+        }
+        None => driver.sdk.call_tool(name.into(), args.to_string()).await?,
+    })
+}
+
 async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
     driver.target.verify()?;
-    let result = driver.sdk.call_tool(name.into(), args.to_string()).await;
+    let result = invoke(driver, name, args).await;
     // On loss of identity, discard the result. A dispatched operation has
     // an unknown receipt and must never be automatically replayed.
     driver.target.verify()?;
-    Ok(result?)
+    result
 }
 
 fn structured(reply: &ToolResult) -> Result<Value> {
@@ -88,15 +112,15 @@ fn empty_tree_timeout(data: &Value) -> bool {
         && data["element_count"] == 0
 }
 
-// The first Windows UIA call can still be loading COM or connecting to
-// the provider when the ordinary walk expires. On the single read-only
-// retry, use the SDK's suggested timeout. Never override a saved budget.
-fn retry_walk_timeout(data: &Value, saved: Option<usize>) -> Option<u64> {
-    (cfg!(target_os = "windows")
-        && saved.is_none()
-        && data["timeout_ms"] == cua_driver_core::tool_schema::TIMEOUT_MS_DEFAULT
-        && empty_tree_timeout(data))
-    .then_some(5_000)
+// A cold provider can still be starting when the ordinary walk expires.
+// On the single read-only retry, use the platform's cold budget
+// (`os::COLD_TREE_RETRY_MS`). Never override a saved budget.
+fn retry_walk_timeout(data: &Value, saved: Option<usize>, cold: Option<u64>) -> Option<u64> {
+    cold.filter(|_| {
+        saved.is_none()
+            && data["timeout_ms"] == cua_driver_core::tool_schema::TIMEOUT_MS_DEFAULT
+            && empty_tree_timeout(data)
+    })
 }
 
 // A cold provider can time out before returning even its first control.
@@ -135,7 +159,8 @@ fn text(s: impl AsRef<str>) -> Value {
 
 /// One explicit session state. A view and the watch on its window exist
 /// together, and only while Ready. A turn holds both while Executing and
-/// consumes the view, whatever it asks for.
+/// consumes the view, whatever it asks for. Stopped has no usable target:
+/// final with `--pid`, until `apps` selects one on the desktop surface.
 enum State {
     Idle,
     Ready(Box<(View, Camera)>),
@@ -148,8 +173,11 @@ struct Live {
     driver: Driver,
     // The authorized windows when the last turn ended.
     windows: Windows,
+    // Never reset, so no view outlives a switch of app.
     views: u64,
     state: State,
+    // The host locked the target with --pid. Otherwise apps selects it.
+    scoped: bool,
     #[cfg(feature = "experimental-realtime")]
     push: bool,
 }
@@ -206,14 +234,15 @@ fn select(previous: &Windows, now: &Windows, current: Option<u64>) -> Option<u64
     }
 }
 
-#[cfg(target_os = "macos")]
-fn help_tag(data: &Value, pid: u32, parent: u64, bounds: &Value) -> bool {
+// A native tooltip window: the authorized parent's own tree names it with
+// the platform's tooltip role, at exactly the popup's bounds.
+fn tooltip(data: &Value, role: &str, pid: u32, parent: u64, bounds: &Value) -> bool {
     data["pid"] == pid
         && data["window_id"] == parent
         && data["degraded"] != true
         && data["elements"].as_array().is_some_and(|elements| {
             elements.iter().any(|element| {
-                element["role"] == "AXHelpTag"
+                element["role"] == role
                     && [("x", "x"), ("y", "y"), ("w", "width"), ("h", "height")]
                         .iter()
                         .all(|(key, dim)| {
@@ -300,10 +329,9 @@ fn frame_check(actions: &[program::Action], i: usize) -> Option<FrameCheck> {
     }
 }
 
-// SetCursorPos queues mouse movement. Give the application its normal
-// hover interval before the next step or read. An explicit final wait
-// already controls when to observe.
-#[cfg(target_os = "windows")]
+// Where the native move returns before the app has seen it (`os::hover_dwell`),
+// give the app its hover interval before the next step or read. An explicit
+// final wait already controls when to observe.
 fn needs_hover_dwell(turn: &Turn, i: usize, foreground: bool) -> bool {
     foreground
         && matches!(turn.actions[i], program::Action::Hover(_))
@@ -311,18 +339,10 @@ fn needs_hover_dwell(turn: &Turn, i: usize, foreground: bool) -> bool {
 }
 
 impl Live {
-    // The Linux menu tool binds an XID and honors background delivery.
-    // Other native menu routes may activate a window. Keep them out of a
-    // background session even if the model constructs the action by hand.
+    // Keep menu routes that may activate a window out of a background
+    // session, even if the model constructs the action by hand.
     fn menus(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            platform_linux::desktop::desktop() == platform_linux::desktop::Desktop::X11
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.driver.foreground
-        }
+        os::menus(self.driver.foreground)
     }
 
     fn delivery_notice(&self) -> &'static str {
@@ -394,8 +414,13 @@ impl Live {
         view.check_row(index, &structured(&result)?)
     }
 
-    #[cfg(target_os = "macos")]
-    async fn hover_preview(&self, parent: u64, popup: u64, now: &Windows) -> Result<Option<Value>> {
+    async fn hover_preview(
+        &self,
+        role: &str,
+        parent: u64,
+        popup: u64,
+        now: &Windows,
+    ) -> Result<Option<Value>> {
         if self.windows.contains_key(&popup)
             || now.len() != self.windows.len() + 1
             || !self.windows.keys().all(|id| now.contains_key(id))
@@ -414,7 +439,7 @@ impl Live {
         )
         .await?;
         let bounds = &now[&popup]["bounds"];
-        if tree.is_error || !help_tag(&structured(&tree)?, pid, parent, bounds) {
+        if tree.is_error || !tooltip(&structured(&tree)?, role, pid, parent, bounds) {
             return Ok(None);
         }
         let image = call(&self.driver, "get_window_state", json!({
@@ -462,13 +487,30 @@ impl Live {
         self.preview.latest.send_replace(None);
     }
 
+    /// Point `computer` at another process. Nothing of the old app's view,
+    /// watch or preview survives, and delivery never changes.
+    async fn bind(&mut self, pid: u32) -> Result<()> {
+        ensure!(!self.scoped, "this session is locked to its --pid process");
+        let target = Arc::new(target::Target::select(pid)?);
+        self.stop().await;
+        self.driver.target = target;
+        self.state = State::Idle;
+        Ok(())
+    }
+
     async fn turn(&mut self, turn: Turn, log: &mut Journal) {
-        if matches!(self.state, State::Stopped) {
-            return log.fail("session ended");
-        }
-        if turn.stop {
+        let stopped = matches!(self.state, State::Stopped);
+        // Only the desktop surface outlives a Stop, so only it accepts another.
+        if turn.stop && !(stopped && self.scoped) {
             self.stop().await;
             return log.push("Stopped. No actions sent. Previews discarded.");
+        }
+        if stopped {
+            return log.fail(if self.scoped {
+                "session ended"
+            } else {
+                "No app selected. Use apps to select an app."
+            });
         }
         let (view, mut camera) = match std::mem::replace(&mut self.state, State::Executing) {
             State::Ready(ready) => (Some(ready.0), Some(ready.1)),
@@ -483,7 +525,11 @@ impl Live {
                 if matches!(self.state, State::Stopped) || self.driver.target.verify().is_err() =>
             {
                 self.stop().await;
-                return log.fail(error.to_string());
+                return log.fail(if self.scoped {
+                    error.to_string()
+                } else {
+                    format!("{error}. Use apps to select an app.")
+                });
             }
             Err(error) => {
                 log.fail(format!(
@@ -550,8 +596,7 @@ impl Live {
                 Ok(steps) => match camera.as_mut().filter(|c| !c.ended()) {
                     None => log.fail("View expired before input."),
                     Some(camera) => {
-                        self.run_plan(&view, camera, &turn, steps, log)
-                            .await?;
+                        self.run_plan(&view, camera, &turn, steps, log).await?;
                         now = self.windows(log).await?;
                     }
                 },
@@ -563,17 +608,19 @@ impl Live {
             (Some(_), 0) => 1500,
             (_, n) => n,
         };
-        let hover = cfg!(target_os = "macos")
-            && self.driver.foreground
-            && !log.failed
-            && matches!(turn.actions.last(), Some(program::Action::Hover(_)));
+        // A final hover can raise a native tooltip window.
+        let tooltip_role = os::TOOLTIP_ROLE.filter(|_| {
+            self.driver.foreground
+                && !log.failed
+                && matches!(turn.actions.last(), Some(program::Action::Hover(_)))
+        });
         if !log.failed
             && ms != 0
             && next == current
             && current.is_some_and(|id| stable(&self.windows, &now, id))
         {
             let end = Instant::now() + Duration::from_millis(ms);
-            let until = turn.wait_for.unwrap_or(if hover {
+            let until = turn.wait_for.unwrap_or(if tooltip_role.is_some() {
                 program::WaitFor::Window
             } else {
                 program::WaitFor::Change
@@ -581,9 +628,8 @@ impl Live {
             now = self.wait(camera.as_mut(), until, end, log).await?;
             next = select(&self.windows, &now, current);
         }
-        #[cfg(target_os = "macos")]
-        if let (true, Some(parent), Some(popup)) = (hover, current, next) {
-            if let Some(image) = self.hover_preview(parent, popup, &now).await? {
+        if let (Some(role), Some(parent), Some(popup)) = (tooltip_role, current, next) {
+            if let Some(image) = self.hover_preview(role, parent, popup, &now).await? {
                 log.push("Native tooltip (read only). Use the following window view for input.");
                 log.content.push(image);
                 next = current;
@@ -657,6 +703,7 @@ impl Live {
                     walk_timeout = retry_walk_timeout(
                         &data,
                         cua_driver_core::walk_defaults::active().timeout_ms,
+                        os::COLD_TREE_RETRY_MS,
                     );
                     continue;
                 }
@@ -738,12 +785,6 @@ impl Live {
         for (i, step) in steps.into_iter().enumerate() {
             let action = &actions[i];
             let n = i + 1;
-            if let Some(index) = action.row().filter(|_| i > 0) {
-                if let Err(reason) = self.check_row(view, index).await {
-                    log.fail(format!("Stopped before action {n}: {reason}."));
-                    break;
-                }
-            }
             let check = frame_check(actions, i);
             #[cfg(feature = "experimental-realtime")]
             let check = if self.push {
@@ -754,33 +795,37 @@ impl Live {
             } else {
                 check
             };
-            if let Some(check) = check {
-                if let Err(reason) = camera.verify_pixels(check).await {
-                    log.fail(format!("Stopped before action {n}: {reason}."));
-                    break;
+            // Every check of models/live_session.tla before this input.
+            let refusal = 'checks: {
+                if let Some(index) = action.row().filter(|_| i > 0) {
+                    if let Err(reason) = self.check_row(view, index).await {
+                        break 'checks Some(reason.to_string());
+                    }
                 }
-                #[cfg(target_os = "windows")]
-                if check.is_anchor() {
-                    match view.click_anchors(actions) {
-                        Ok(anchors) => click_anchors = anchors,
-                        Err(reason) => {
-                            log.fail(format!("Stopped before action {n}: {reason}."));
-                            break;
+                if let Some(check) = check {
+                    if let Err(reason) = camera.verify_pixels(check).await {
+                        break 'checks Some(reason.to_string());
+                    }
+                    #[cfg(target_os = "windows")]
+                    if check.is_anchor() {
+                        match view.click_anchors(actions) {
+                            Ok(anchors) => click_anchors = anchors,
+                            Err(reason) => break 'checks Some(reason.to_string()),
                         }
                     }
                 }
-            }
-            let refusal = if (i > 0 || check.is_some())
-                && !stable(&self.windows, &self.windows(log).await?, view.window)
-            {
-                Some("window changed".to_owned())
-            } else if Instant::now() >= deadline {
-                Some("10-second plan deadline reached".to_owned())
-            } else if camera.ended() {
-                Some("window stream ended".to_owned())
-            } else {
-                // A capture after this view could not see the window.
-                camera.fault()
+                if (i > 0 || check.is_some())
+                    && !stable(&self.windows, &self.windows(log).await?, view.window)
+                {
+                    Some("window changed".to_owned())
+                } else if Instant::now() >= deadline {
+                    Some("10-second plan deadline reached".to_owned())
+                } else if camera.ended() {
+                    Some("window stream ended".to_owned())
+                } else {
+                    // A capture after this view could not see the window.
+                    camera.fault()
+                }
             };
             if let Some(reason) = refusal {
                 log.fail(format!("Stopped before action {n}: {reason}."));
@@ -788,39 +833,12 @@ impl Live {
             }
             let started = Instant::now();
             log.begin(action);
-            #[cfg(target_os = "macos")]
-            if self.driver.foreground && matches!(action, program::Action::Hover(_)) {
-                let result = call(
-                    &self.driver,
-                    "bring_to_front",
-                    json!({"pid":view.pid,"window_id":view.window}),
-                )
-                .await?;
-                let data = structured(&result)?;
-                if result.is_error
-                    || data["activated"] != true
-                    || data["pid"] != view.pid
-                    || data["window_id"] != view.window
-                    || data["exact_window_effect"]["verified"] != true
-                {
-                    log.fail(format!(
-                        "Action {n}: could not verify foreground window. Pointer not moved."
-                    ));
-                    log.receipt(false);
-                    break;
-                }
-                log.push(format!(
-                    "Action {n}: activated window {} for hover.",
-                    view.window
-                ));
-                camera.verify_pixels(FrameCheck::Surface).await?;
-                ensure!(
-                    stable(&self.windows, &self.windows(log).await?, view.window)
-                        && Instant::now() < deadline
-                        && !camera.ended()
-                        && camera.fault().is_none(),
-                    "window changed or expired after activation; pointer not moved"
-                );
+            if os::HOVER_ACTIVATES
+                && self.driver.foreground
+                && matches!(action, program::Action::Hover(_))
+                && !self.activate(view, camera, n, deadline, log).await?
+            {
+                break;
             }
             let dispatch = self.dispatch(view.window, action.session(), step);
             #[cfg(target_os = "windows")]
@@ -853,10 +871,10 @@ impl Live {
             if !ok {
                 break;
             }
-            #[cfg(target_os = "windows")]
             if needs_hover_dwell(turn, i, self.driver.foreground) {
-                let dwell = platform_windows::input::mouse::hover_dwell();
-                tokio::time::sleep_until((Instant::now() + dwell).min(deadline)).await;
+                if let Some(dwell) = os::hover_dwell() {
+                    tokio::time::sleep_until((Instant::now() + dwell).min(deadline)).await;
+                }
             }
             if n < actions.len() && needs_edit_review(&data) {
                 log.fail(format!(
@@ -879,6 +897,51 @@ impl Live {
             }
         }
         Ok(())
+    }
+
+    /// Activate the view's own window for a foreground hover
+    /// (`os::HOVER_ACTIVATES`), then verify its surface again before the
+    /// pointer moves. False when the activation is unproven.
+    async fn activate(
+        &self,
+        view: &View,
+        camera: &mut Camera,
+        n: usize,
+        deadline: Instant,
+        log: &mut Journal,
+    ) -> Result<bool> {
+        let result = call(
+            &self.driver,
+            "bring_to_front",
+            json!({"pid":view.pid,"window_id":view.window}),
+        )
+        .await?;
+        let data = structured(&result)?;
+        if result.is_error
+            || data["activated"] != true
+            || data["pid"] != view.pid
+            || data["window_id"] != view.window
+            || data["exact_window_effect"]["verified"] != true
+        {
+            log.fail(format!(
+                "Action {n}: could not verify foreground window. Pointer not moved."
+            ));
+            log.receipt(false);
+            return Ok(false);
+        }
+        log.push(format!(
+            "Action {n}: activated window {} for hover.",
+            view.window
+        ));
+        camera.verify_pixels(FrameCheck::Surface).await?;
+        ensure!(
+            stable(&self.windows, &self.windows(log).await?, view.window)
+                && Instant::now() < deadline
+                && !camera.ended()
+                && camera.fault().is_none(),
+            "window changed or expired after activation; pointer not moved"
+        );
+        Ok(true)
     }
 
     fn observe(
@@ -966,9 +1029,11 @@ async fn close(camera: &mut Option<Camera>) {
     }
 }
 
-/// Run `cua-driver mcp --live`. Returns the process exit status.
-pub(crate) fn main(grant: Grant) -> i32 {
-    let run = move || match run(grant) {
+/// Serve the live surface: `computer` for `cua-driver mcp --pid`, or the
+/// packed desktop surface of `cua-driver mcp`. `grants` are the launch-time
+/// grants of the desktop surface. Returns the process exit status.
+pub(crate) fn main(grant: Grant, grants: Vec<String>) -> i32 {
+    let run = move || match run(grant, &grants) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("cua-driver live: {error}");
@@ -990,37 +1055,51 @@ pub(crate) fn main(grant: Grant) -> i32 {
     run()
 }
 
-fn run(Grant { pid, foreground }: Grant) -> Result<()> {
+fn run(Grant { pid, foreground }: Grant, grants: &[String]) -> Result<()> {
     // Typed envelopes would bypass this transport's turn and preview rules.
     ensure!(
         !crate::mcp_envelope::configured()?,
-        "--live cannot be combined with CUA_DRIVER_MCP_ENVELOPES=1"
+        "the live computer tool cannot be combined with CUA_DRIVER_MCP_ENVELOPES=1"
     );
-    let target = Arc::new(target::Target::bind(pid)?);
-    crate::configure_startup_permission_mode(None, false, None, false, &[])?;
+    let target = match pid {
+        Some(pid) => target::Target::bind(pid)?,
+        None => target::Target::unbound(),
+    };
+    crate::configure_startup_permission_mode(None, false, None, false, grants)?;
     let driver = Driver {
         sdk: crate::direct_driver()?,
-        target,
+        target: Arc::new(target),
         foreground,
+        transport: None,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(driver))
+    rt.block_on(session(driver, pid.is_some()))
 }
 
-async fn session(driver: Driver) -> Result<()> {
+async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
     let (preview, viewer) = preview::channel();
+    // The desktop surface also routes browser, recording and the unlisted
+    // legacy tools through the canonical registry of this runtime.
+    let desktop = if scoped {
+        None
+    } else {
+        let desktop = transport::Desktop::load(driver.sdk.clone()).await?;
+        driver.transport = Some(desktop.transport().into());
+        Some(desktop)
+    };
     let mut live = Live {
         preview,
         driver,
         windows: Windows::new(),
         views: 0,
-        state: State::Idle,
+        state: if scoped { State::Idle } else { State::Stopped },
+        scoped,
         #[cfg(feature = "experimental-realtime")]
         push: false,
     };
-    let result = transport::serve(&mut live, viewer).await;
+    let result = transport::serve(&mut live, viewer, desktop.as_ref()).await;
     live.driver.sdk.shutdown().await?;
     result
 }
@@ -1029,7 +1108,6 @@ async fn session(driver: Driver) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn only_physical_hovers_without_a_following_wait_need_a_dwell() {
         let mut turn: Turn = serde_json::from_value(json!({
@@ -1062,24 +1140,27 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn only_an_exact_help_tag_in_the_authorized_tree_is_a_tooltip() {
+    fn only_an_exact_tooltip_in_the_authorized_tree_is_a_tooltip() {
         let bounds = json!({"x":100,"y":200,"width":160,"height":20});
         let mut tree = json!({"pid":42,"window_id":9,"elements":[{
             "role":"AXHelpTag","frame":{"x":100.0,"y":200.0,"w":160.0,"h":20.0}
         }]});
-        assert!(help_tag(&tree, 42, 9, &bounds));
-        assert!(!help_tag(&tree, 43, 9, &bounds));
-        assert!(!help_tag(&tree, 42, 8, &bounds));
-        assert!(!help_tag(&tree, 42, 9, &Value::Null));
+        let tag = |tree: &Value, pid, parent, bounds: &Value| {
+            tooltip(tree, "AXHelpTag", pid, parent, bounds)
+        };
+        assert!(tag(&tree, 42, 9, &bounds));
+        assert!(!tag(&tree, 43, 9, &bounds));
+        assert!(!tag(&tree, 42, 8, &bounds));
+        assert!(!tag(&tree, 42, 9, &Value::Null));
+        assert!(!tooltip(&tree, "AXSheet", 42, 9, &bounds));
         tree["degraded"] = json!(true);
-        assert!(!help_tag(&tree, 42, 9, &bounds));
+        assert!(!tag(&tree, 42, 9, &bounds));
         tree["degraded"] = json!(false);
         tree["elements"][0]["frame"]["x"] = json!(99);
-        assert!(!help_tag(&tree, 42, 9, &bounds));
+        assert!(!tag(&tree, 42, 9, &bounds));
         tree["elements"][0]["frame"]["x"] = json!(100);
         tree["elements"][0]["role"] = json!("AXSheet");
-        assert!(!help_tag(&tree, 42, 9, &bounds));
+        assert!(!tag(&tree, 42, 9, &bounds));
     }
 
     #[test]
@@ -1164,27 +1245,26 @@ mod tests {
             data_base64: "eA==".into(),
         };
         let one = std::slice::from_ref(&image);
+        let cold = Some(5_000);
         let mut data = json!({"truncated":true,"truncation_reason":"timeout","element_count":0});
         assert!(transient_gap(one, &data));
-        assert_eq!(retry_walk_timeout(&data, None), None);
+        assert_eq!(retry_walk_timeout(&data, None, cold), None);
         data["timeout_ms"] = json!(1000);
-        assert_eq!(
-            retry_walk_timeout(&data, None),
-            cfg!(target_os = "windows").then_some(5_000)
-        );
-        assert_eq!(retry_walk_timeout(&data, Some(1000)), None);
+        assert_eq!(retry_walk_timeout(&data, None, cold), cold);
+        assert_eq!(retry_walk_timeout(&data, None, None), None);
+        assert_eq!(retry_walk_timeout(&data, Some(1000), cold), None);
         data["timeout_ms"] = json!(500);
-        assert_eq!(retry_walk_timeout(&data, None), None);
+        assert_eq!(retry_walk_timeout(&data, None, cold), None);
         data["timeout_ms"] = json!(1000);
         assert!(!transient_gap(&[], &data));
         assert!(!transient_gap(&[image.clone(), image.clone()], &data));
         data["element_count"] = json!(1);
         assert!(!transient_gap(one, &data));
-        assert_eq!(retry_walk_timeout(&data, None), None);
+        assert_eq!(retry_walk_timeout(&data, None, cold), None);
         data["element_count"] = json!(0);
         data["truncation_reason"] = json!("node_budget");
         assert!(!transient_gap(one, &data));
-        assert_eq!(retry_walk_timeout(&data, None), None);
+        assert_eq!(retry_walk_timeout(&data, None, cold), None);
         assert!(!transient_gap(one, &json!({"element_count":0})));
         assert!(transient_gap(
             &[],

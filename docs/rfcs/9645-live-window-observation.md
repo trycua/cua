@@ -3,7 +3,7 @@ title: Live window observation for turn-based Cua Driver clients
 authors:
   - injaneity
 created: 2026-12-15
-last_updated: 2026-12-16
+last_updated: 2026-12-18
 status: review
 discussion: https://github.com/trycua/cua/issues/9645
 rfc_pr: https://github.com/trycua/cua/pull/9647
@@ -184,9 +184,13 @@ privacy and bandwidth budget. A strictly window-only grant would require a
 new authorization for a child dialog. This is a narrower alternative worth
 testing against the process grant.
 
-Keep the experiment behind `experimental-live`. The ordinary MCP command,
-generated bindings and service protocol need no change to opt out. Disable the
-feature at build time to roll back. Consider a shared SDK interface only
+The live core ships in the default build. `cua-driver mcp --pid PID` serves
+`computer` for one process. Without `--pid`, a direct runtime serves `apps`,
+`computer` and the policy-listed `browser` and `recording` tools over the same
+registry. `--legacy-mcp` restores the full tool surface at runtime. Generated
+bindings and the service protocol do not change. Only the frame push, the
+structural interrupt and direct cursor motion stay behind the
+`experimental-realtime` build feature. Consider a shared SDK interface only
 after target identity, revocation, capture cost and consent are settled.
 
 ## Privacy and telemetry

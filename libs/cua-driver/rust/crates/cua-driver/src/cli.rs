@@ -33,9 +33,12 @@ pub enum Command {
         grants: Vec<String>,
         /// Never return image content to this MCP client (`--text-only`).
         text_only: bool,
-        /// `--live --pid PID [--foreground]`: serve the live layer for one
-        /// authorized process instead of the ordinary tool surface.
+        /// `--pid PID [--foreground]` locks the live `computer` tool to one
+        /// process. `--live` or `--foreground` without `--pid` asks for the
+        /// packed desktop surface explicitly.
         live: Option<crate::live::Grant>,
+        /// `--legacy-mcp`: always serve the full legacy tool surface.
+        legacy: bool,
     },
     ListTools,
     Describe(String),
@@ -601,21 +604,37 @@ fn finite_tool_name_from_args(args: &[String]) -> Option<String> {
     }
 }
 
-const LIVE_USAGE: &str = "Usage: cua-driver mcp --live --pid PID [--foreground]\n       cua-driver live --pid PID [--foreground]\nLive MCP for one authorized process. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --foreground permits focus changes, real pointer movement and screen crops that can include content over the window.";
+const LIVE_USAGE: &str = "Usage: cua-driver mcp --pid PID [--foreground]\n       cua-driver live --pid PID [--foreground]\nLive MCP for one authorized process: a single computer tool. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --foreground permits focus changes, real pointer movement and screen crops that can include content over the window.";
 
-/// `cua-driver mcp --live --pid PID [--foreground] [--direct]`, or its
-/// earlier spelling `cua-driver live --pid PID [--foreground]`. None for
-/// every other command line, so `mcp` without `--live` parses as before.
-/// `Err(None)` asks for help.
+// Each of these would silently change what the live engine authorizes or
+// returns, so it is refused rather than ignored.
+fn live_refusal(flag: &str) -> String {
+    match flag {
+        "--socket" => "--socket is unavailable: live mode owns its runtime".into(),
+        "--text-only" => "--text-only is unavailable: live mode returns window images".into(),
+        other => format!("{other} is not a live option"),
+    }
+}
+
+/// `cua-driver mcp --pid PID [--foreground] [--direct]`, or the earlier
+/// spellings `mcp --live --pid PID` and `live --pid PID`. None for every
+/// command line without `--pid`, so `mcp` parses as before. `Err(None)`
+/// asks for help.
 fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<String>>> {
-    let (mcp, rest) = match args.split_first() {
-        Some((first, rest)) if first == "live" => (false, rest),
-        Some((first, rest)) if first == "mcp" && rest.iter().any(|a| a == "--live") => (true, rest),
+    let (mcp, rest): (bool, Vec<&str>) = match args.split_first() {
+        Some((first, rest)) if first == "live" => {
+            (false, rest.iter().map(String::as_str).collect())
+        }
+        _ if args.iter().any(|a| a == "--pid") => {
+            let at = args.iter().position(|a| a == "mcp")?;
+            let rest = args.iter().enumerate().filter(|(i, _)| *i != at);
+            (true, rest.map(|(_, a)| a.as_str()).collect())
+        }
         _ => return None,
     };
     let fail = |message: String| Some(Err(Some(message)));
     let (mut pid, mut foreground, mut seen) = (None, false, Vec::new());
-    let mut words = rest.iter().map(String::as_str);
+    let mut words = rest.into_iter();
     while let Some(word) = words.next() {
         if seen.contains(&word) {
             return fail(format!("{word} given twice"));
@@ -629,20 +648,53 @@ fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<Strin
                 Some(Ok(value @ 1..)) => pid = Some(value as u32),
                 _ => return fail("--pid needs a process id from 1 to 2147483647".into()),
             },
-            // These would silently change what the live layer authorizes.
-            "--socket" => {
-                return fail("--socket is unavailable: live mode owns its runtime".into())
-            }
-            "--text-only" => {
-                return fail("--text-only is unavailable: live mode returns window images".into())
-            }
-            other => return fail(format!("{other} is not a live option")),
+            other => return fail(live_refusal(other)),
         }
     }
     match pid {
-        Some(pid) => Some(Ok(crate::live::Grant { pid, foreground })),
+        Some(pid) => Some(Ok(crate::live::Grant {
+            pid: Some(pid),
+            foreground,
+        })),
         None => fail("--pid PID is required".into()),
     }
+}
+
+/// `cua-driver mcp` without `--pid`. A direct runtime serves the packed
+/// desktop surface unless `--legacy-mcp`, `--text-only` or MCP envelopes ask
+/// for the legacy one. `--live` and `--foreground` require the packed
+/// surface, so they refuse anything that would select the legacy one.
+fn mcp_command(
+    args: &[String],
+    socket: Option<String>,
+    grants: Vec<String>,
+) -> Result<Command, String> {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    // `mcp --pid` always parses as a live grant. Never drop it silently.
+    if has("--pid") {
+        return Err("--pid belongs after the mcp subcommand: cua-driver mcp --pid PID".into());
+    }
+    let foreground = has("--foreground");
+    let explicit = has("--live") || foreground;
+    if explicit {
+        if let Some(flag) = ["--legacy-mcp", "--socket", "--text-only", "--embedded"]
+            .into_iter()
+            .find(|flag| has(flag))
+        {
+            return Err(live_refusal(flag));
+        }
+    }
+    Ok(Command::Mcp {
+        socket,
+        direct: explicit || has("--direct"),
+        grants,
+        text_only: has("--text-only"),
+        live: explicit.then_some(crate::live::Grant {
+            pid: None,
+            foreground,
+        }),
+        legacy: has("--legacy-mcp"),
+    })
 }
 
 /// Parse the first non-flag positional argument from argv to determine which
@@ -660,6 +712,7 @@ pub fn parse_command() -> Command {
                     grants: Vec::new(),
                     text_only: false,
                     live: Some(grant),
+                    legacy: false,
                 }
             }
             Err(None) => {
@@ -667,7 +720,7 @@ pub fn parse_command() -> Command {
                 process::exit(0);
             }
             Err(Some(error)) => {
-                eprintln!("cua-driver mcp --live: {error}\n{LIVE_USAGE}");
+                eprintln!("cua-driver mcp --pid: {error}\n{LIVE_USAGE}");
                 process::exit(64);
             }
         }
@@ -805,6 +858,11 @@ pub fn parse_command() -> Command {
         println!("                                      Revocation is deny-only and never needs a token.");
         println!();
         println!("mcp options:");
+        println!("  On Windows and Linux, mcp serves the packed surface: apps, computer, and");
+        println!("  browser and recording when policy lists their tools.");
+        println!("  --pid <pid>             Serve only computer, locked to this process.");
+        println!("  --foreground            Let computer change focus and move the real pointer.");
+        println!("  --legacy-mcp            Serve the full legacy tool surface.");
         println!("  --direct                Own the runtime in this MCP process. On macOS this");
         println!("                          deliberately attributes TCC to the invoking host.");
         println!("                          Mutually exclusive with --socket.");
@@ -973,21 +1031,15 @@ pub fn parse_command() -> Command {
                 eprintln!("  cua-driver mcp");
                 std::process::exit(0);
             }
-            Command::Mcp {
-                socket: socket.clone(),
-                direct: args.iter().any(|a| a == "--direct"),
-                grants: grants.clone(),
-                text_only: args.iter().any(|a| a == "--text-only"),
-                live: None,
-            }
+            mcp_command(&args, socket.clone(), grants.clone()).unwrap_or_else(|error| {
+                eprintln!("cua-driver mcp: {error}");
+                process::exit(64);
+            })
         }
-        Some("mcp") => Command::Mcp {
-            socket: socket.clone(),
-            direct: args.iter().any(|a| a == "--direct"),
-            grants: grants.clone(),
-            text_only: args.iter().any(|a| a == "--text-only"),
-            live: None,
-        },
+        Some("mcp") => mcp_command(&args, socket.clone(), grants.clone()).unwrap_or_else(|error| {
+            eprintln!("cua-driver mcp: {error}");
+            process::exit(64);
+        }),
         Some("list-tools") => Command::ListTools,
         Some("connect") => Command::Connect {
             clients: flag_values(&args, "--client"),
@@ -1417,6 +1469,8 @@ const UNLISTED_OPTIONS: &[(&str, &str, bool)] = &[
     // release gate (`--socket S permissions status --json`). The status
     // command does not read it, so it is accepted and ignored.
     ("permissions", "--socket", true),
+    // Earlier spelling of the live surface, accepted silently.
+    ("mcp", "--live", false),
     // Direct MCP owns a runtime and reads these through `CursorConfig`.
     ("mcp", "--no-overlay", false),
     ("mcp", "--glide-ms", true),
@@ -2340,7 +2394,10 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--embedded", "type": "flag", "description": "Declare embedding-host mode. Without --direct, requires the host's private service through --socket instead of auto-launching the standalone app." },
                   { "name": "--text-only", "type": "flag", "description": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note." },
                   { "name": "--host-bundle-id", "type": "string", "description": "Advisory host bundle id label echoed in check_permissions output." },
-                  { "name": "--grant", "type": "repeatable-string", "description": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Supported value: existing-profile." }
+                  { "name": "--grant", "type": "repeatable-string", "description": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Supported value: existing-profile." },
+                  { "name": "--pid", "type": "string", "description": "Serve only the live computer tool, locked to this process." },
+                  { "name": "--foreground", "type": "flag", "description": "Let computer change focus, move the real pointer and capture screen crops." },
+                  { "name": "--legacy-mcp", "type": "flag", "description": "Serve the full legacy tool surface instead of the packed apps and computer surface." }
               ] },
             { "name": "serve",
               "description": "Run the long-lived daemon — backs the proxy/auto-relaunch path on macOS and the autostart Session 1+ daemon on Windows.",
@@ -5191,19 +5248,22 @@ fn cli_docs_literal() -> serde_json::Value {
             {
                 "name": "mcp",
                 "abstract": "Run the stdio MCP server.",
-                "discussion": "On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint.",
+                "discussion": "On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. It serves the packed surface: apps selects an app, computer observes and acts on it, and browser and recording appear when policy lists their tools. Unlisted legacy tool names stay callable. --pid PID serves only computer, locked to that process. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity, and serves the legacy tool surface. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint. --legacy-mcp, --socket, --text-only and embedded hosts always get the legacy tool surface.",
                 "arguments": no_args,
                 "options": [
                     {"name":"socket","short_name":null,"help":"Select an explicit daemon socket or named-pipe endpoint.","type":"String","default_value":null,"is_optional":true},
                     {"name":"host-bundle-id","short_name":null,"help":"Advisory host bundle id label echoed in check_permissions output (embedded mode).","type":"String","default_value":null,"is_optional":true},
                     {"name":"cursor-theme","short_name":null,"help":"Select an installed cursor theme id.","type":"String","default_value":"cua.default","is_optional":true},
                     {"name":"cursor-reduced-motion","short_name":null,"help":"Follow the OS setting, force still frames, or allow animation: auto, on, or off.","type":"String","default_value":"auto","is_optional":true},
-                    {"name":"grant","short_name":null,"help":"Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true}
+                    {"name":"grant","short_name":null,"help":"Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
+                    {"name":"pid","short_name":null,"help":"Serve only the live computer tool, locked to this process. Owns its runtime on every platform.","type":"Number","default_value":null,"is_optional":true}
                 ],
                 "flags": [
                     {"name":"direct","short_name":null,"help":"Own the runtime in this MCP process; mutually exclusive with --socket.","default_value":false},
                     {"name":"embedded","short_name":null,"help":"Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.","default_value":false},
-                    {"name":"text-only","short_name":null,"help":"Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.","default_value":false}
+                    {"name":"text-only","short_name":null,"help":"Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.","default_value":false},
+                    {"name":"foreground","short_name":null,"help":"Let computer change focus, move the real pointer and capture screen crops. Default delivery is background.","default_value":false},
+                    {"name":"legacy-mcp","short_name":null,"help":"Serve the full legacy tool surface instead of the packed apps and computer surface.","default_value":false}
                 ],
                 "subcommands": no_subcommands
             },
@@ -6901,22 +6961,26 @@ mod tests {
     }
 
     #[test]
-    fn live_is_an_explicit_overlay_on_mcp() {
+    fn pid_locks_mcp_to_the_live_computer_tool() {
         use crate::live::Grant;
-        // Without --live, mcp keeps its ordinary parser, checks and runtime.
+        // Without --pid (or the live spelling), mcp keeps its ordinary parser.
         for ordinary in [
             &[][..],
             &["mcp"],
             &["mcp", "--direct"],
+            &["mcp", "--live"],
+            &["mcp", "--foreground"],
             &["mcp", "--socket", "/tmp/s", "--text-only"],
-            &["mcp", "--pid", "5", "--foreground"],
             &["serve", "--live"],
             &["--embedded", "mcp", "--live"],
+            &["status", "--pid", "5"],
         ] {
             assert_eq!(parse_live(&args(ordinary)), None, "{ordinary:?}");
         }
         for (argv, pid, foreground) in [
-            (&["mcp", "--live", "--pid", "5"][..], 5, false),
+            (&["mcp", "--pid", "5"][..], 5, false),
+            // --live stays a silent alias.
+            (&["mcp", "--live", "--pid", "5"], 5, false),
             (
                 &["mcp", "--direct", "--foreground", "--live", "--pid", "7"],
                 7,
@@ -6928,43 +6992,123 @@ mod tests {
                 true,
             ),
         ] {
-            let grant = Grant { pid, foreground };
+            let grant = Grant {
+                pid: Some(pid),
+                foreground,
+            };
             assert_eq!(parse_live(&args(argv)), Some(Ok(grant)), "{argv:?}");
             assert!(is_long_lived_transport_command(&args(argv)), "{argv:?}");
         }
         assert_eq!(
-            parse_live(&args(&["mcp", "--live", "--help"])),
+            parse_live(&args(&["mcp", "--pid", "5", "--help"])),
             Some(Err(None))
         );
         let pid = "--pid needs a process id from 1 to 2147483647";
         for (argv, error) in [
-            (&["mcp", "--live"][..], "--pid PID is required"),
+            (&["live"][..], "--pid PID is required"),
             (&["live", "--pid", "0"], pid),
-            (&["mcp", "--live", "--pid", "2147483648"], pid),
+            (&["mcp", "--pid", "2147483648"], pid),
             (&["mcp", "--live", "--pid"], pid),
             (
-                &["mcp", "--live", "--pid", "5", "--socket", "/tmp/s"],
+                &["mcp", "--pid", "5", "--socket", "/tmp/s"],
                 "--socket is unavailable: live mode owns its runtime",
             ),
             (
-                &["mcp", "--text-only", "--live", "--pid", "5"],
+                &["mcp", "--text-only", "--pid", "5"],
                 "--text-only is unavailable: live mode returns window images",
             ),
             (
-                &["mcp", "--live", "--pid", "5", "--grant", "existing-profile"],
+                &["mcp", "--pid", "5", "--grant", "existing-profile"],
                 "--grant is not a live option",
+            ),
+            (
+                &["mcp", "--legacy-mcp", "--pid", "5"],
+                "--legacy-mcp is not a live option",
+            ),
+            (
+                &["--embedded", "mcp", "--pid", "5"],
+                "--embedded is not a live option",
             ),
             (
                 &["live", "--direct", "--pid", "5"],
                 "--direct is not a live option",
             ),
-            (
-                &["mcp", "--live", "--pid", "5", "--pid", "6"],
-                "--pid given twice",
-            ),
+            (&["mcp", "--pid", "5", "--pid", "6"], "--pid given twice"),
         ] {
             let error = Some(Err(Some(error.to_owned())));
             assert_eq!(parse_live(&args(argv)), error, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn unscoped_mcp_flags_choose_the_packed_or_legacy_surface() {
+        use crate::live::Grant;
+        let parse = |argv: &[&str]| {
+            let argv = args(argv);
+            mcp_command(&argv, flag_value(&argv, "--socket"), Vec::new())
+        };
+        for (argv, live, legacy, direct) in [
+            (&["mcp"][..], None, false, false),
+            (&["mcp", "--direct"], None, false, true),
+            (&["mcp", "--legacy-mcp"], None, true, false),
+            (&["mcp", "--direct", "--legacy-mcp"], None, true, true),
+            (
+                &["mcp", "--live"],
+                Some(Grant {
+                    pid: None,
+                    foreground: false,
+                }),
+                false,
+                true,
+            ),
+            (
+                &["mcp", "--foreground", "--grant", "existing-profile"],
+                Some(Grant {
+                    pid: None,
+                    foreground: true,
+                }),
+                false,
+                true,
+            ),
+        ] {
+            let Ok(Command::Mcp {
+                live: parsed,
+                legacy: is_legacy,
+                direct: is_direct,
+                ..
+            }) = parse(argv)
+            else {
+                panic!("{argv:?} did not parse as mcp");
+            };
+            assert_eq!(
+                (parsed, is_legacy, is_direct),
+                (live, legacy, direct),
+                "{argv:?}"
+            );
+        }
+        for (argv, error) in [
+            (
+                &["mcp", "--live", "--legacy-mcp"][..],
+                "--legacy-mcp is not a live option",
+            ),
+            (
+                &["mcp", "--foreground", "--socket", "/tmp/s"],
+                "--socket is unavailable: live mode owns its runtime",
+            ),
+            (
+                &["mcp", "--live", "--text-only"],
+                "--text-only is unavailable: live mode returns window images",
+            ),
+            (
+                &["mcp", "--foreground", "--embedded"],
+                "--embedded is not a live option",
+            ),
+            (
+                &["--pid", "5"],
+                "--pid belongs after the mcp subcommand: cua-driver mcp --pid PID",
+            ),
+        ] {
+            assert_eq!(parse(argv).err().as_deref(), Some(error), "{argv:?}");
         }
     }
 

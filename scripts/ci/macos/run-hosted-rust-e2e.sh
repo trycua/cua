@@ -379,11 +379,8 @@ grep -Eq "certificate (leaf|root)" "${BOOTSTRAP_DIR}/signing-probe-requirement.t
 
 mark_phase "install-local"
 echo "[INSTALL] Building and installing ${SOURCE_SHA} with a temporary certificate identity"
-install_args=(--release --require-stable-signing)
-if [[ "${LANE}" == live ]]; then
-  install_args+=(--experimental-live)
-fi
-bash "${DRIVER_ROOT}/scripts/install-local.sh" "${install_args[@]}" \
+bash "${DRIVER_ROOT}/scripts/install-local.sh" \
+  --release --require-stable-signing \
   2>&1 | tee "${BOOTSTRAP_DIR}/install-local.log"
 
 capture_command_output "${BOOTSTRAP_DIR}/codesign-requirement.txt" \

@@ -468,6 +468,21 @@ mod mcp_runtime_selection_tests {
     use super::mcp_uses_direct_runtime_for;
 
     #[test]
+    fn only_an_owned_runtime_with_images_serves_the_packed_surface() {
+        use super::mcp_serves_packed_surface as packed;
+        assert!(packed(true, false, false, false));
+        for (direct, legacy, text_only, envelopes) in [
+            // The macOS app daemon, --socket and the history preview.
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+        ] {
+            assert!(!packed(direct, legacy, text_only, envelopes));
+        }
+    }
+
+    #[test]
     fn embedded_host_without_private_endpoint_fails_closed() {
         let error = mcp_uses_direct_runtime_for(true, None, false, false, false).unwrap_err();
         assert!(error.to_string().contains("--socket"));
@@ -796,14 +811,19 @@ fn dispatch() -> i32 {
             grants,
             text_only,
             live,
+            legacy,
         } => {
-            if let Some(grant) = live {
-                return live::main(grant);
+            // A host-locked process never falls back to another surface.
+            if let Some(grant) = live.filter(|grant| grant.pid.is_some()) {
+                return live::main(grant, Vec::new());
             }
-            if let Err(e) = run_mcp(socket, direct, &grants, text_only) {
-                eprintln!("cua-driver-rs: {e}");
-                return 1;
-            }
+            return match run_mcp(socket, direct, grants, text_only, live, legacy) {
+                Ok(status) => status,
+                Err(e) => {
+                    eprintln!("cua-driver-rs: {e}");
+                    1
+                }
+            };
         }
     }
     0
@@ -826,12 +846,26 @@ fn run_private_worker(generation: String) -> i32 {
     )
 }
 
+/// The packed `apps` and `computer` surface needs a runtime this process
+/// owns and image content. Anything else keeps the legacy tool surface.
+fn mcp_serves_packed_surface(
+    direct_runtime: bool,
+    legacy: bool,
+    text_only: bool,
+    envelopes: bool,
+) -> bool {
+    direct_runtime && !legacy && !text_only && !envelopes
+}
+
+/// Returns the process exit status.
 fn run_mcp(
     socket: Option<String>,
     direct: bool,
-    grants: &[String],
+    grants: Vec<String>,
     text_only: bool,
-) -> anyhow::Result<()> {
+    live: Option<live::Grant>,
+    legacy: bool,
+) -> anyhow::Result<i32> {
     let startup_started = std::time::Instant::now();
     // Typed envelopes are answered or relayed outside the stdio loops that
     // enforce `--text-only`, so combining them could let an image through.
@@ -841,8 +875,17 @@ fn run_mcp(
     // Long-running MCP proxy — kick off the background update check
     // before connecting to or launching the daemon.
     version_check::maybe_announce_update();
-    if mcp_uses_direct_runtime(socket.as_deref(), direct)? {
-        configure_startup_permission_mode(None, false, None, false, grants)?;
+    let direct_runtime = mcp_uses_direct_runtime(socket.as_deref(), direct)?;
+    let packed = mcp_serves_packed_surface(
+        direct_runtime,
+        legacy,
+        text_only,
+        crate::mcp_envelope::configured()?,
+    );
+    if direct_runtime {
+        if !packed {
+            configure_startup_permission_mode(None, false, None, false, &grants)?;
+        }
         telemetry::capture_mcp_startup_completed(
             "sdk_owned_runtime",
             "not_applicable",
@@ -850,9 +893,18 @@ fn run_mcp(
             "none",
             startup_started.elapsed(),
         );
-        run_mcp_direct(text_only)
+        if packed || live.is_some() {
+            // `--live` and `--foreground` refuse every legacy selector at
+            // parse time, so they always reach this surface.
+            let grant = live.unwrap_or(live::Grant {
+                pid: None,
+                foreground: false,
+            });
+            return Ok(live::main(grant, grants));
+        }
+        run_mcp_direct(text_only).map(|()| 0)
     } else {
-        cli::run_mcp_via_daemon_proxy(socket, grants, text_only, |daemon, success, reason| {
+        cli::run_mcp_via_daemon_proxy(socket, &grants, text_only, |daemon, success, reason| {
             telemetry::capture_mcp_startup_completed(
                 "daemon_proxy",
                 daemon.telemetry_value(),
@@ -861,5 +913,6 @@ fn run_mcp(
                 startup_started.elapsed(),
             )
         })
+        .map(|()| 0)
     }
 }

@@ -104,6 +104,8 @@ def test_controller_registers_cua_driver_as_required_stdio_mcp() -> None:
     assert '"allowed_tools": [' in source
     assert '"launch_app"' in source
     assert 'message.get("method") == "tools/call"' in source
+    # The allowed tools are the registry's, so a packing driver serves them.
+    assert '"--legacy-mcp" in usage' in source
     assert "MCP_AUDIT_LOG_PATH" in source
     assert 'terminal_state != "CLOSED"' in source
     assert 'audit_names.count("get_window_state") < 2' in source

@@ -19,7 +19,10 @@ from mcp.client.stdio import stdio_client
 
 async def connect(stack, binary, home):
     env = dict(os.environ, HOME=home, CUA_HOME=home, DO_NOT_TRACK="1")
-    server = StdioServerParameters(command=binary, args=["mcp", "--direct"], env=env)
+    # The benchmark calls the registry's tools by name.
+    server = StdioServerParameters(
+        command=binary, args=["mcp", "--direct", "--legacy-mcp"], env=env
+    )
     channels = await stack.enter_async_context(stdio_client(server))
     client = await stack.enter_async_context(ClientSession(*channels))
     await client.initialize()

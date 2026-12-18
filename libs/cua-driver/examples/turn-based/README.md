@@ -2,14 +2,14 @@
 
 Driver can keep watching a window while a model thinks, execute a short program locally, and return the next decision with the action receipts. A separate viewer on the same connection can see the app respond during a turn. The model can continue using ordinary request/response inference.
 
-This is an opt-in evaluation build for [RFC #9645](https://github.com/trycua/cua/issues/9645). Build from `libs/cua-driver/rust`.
+This implements [RFC #9645](https://github.com/trycua/cua/issues/9645) in the default build. Build from `libs/cua-driver/rust`.
 
 ```sh
-cargo build --locked -p cua-driver --features experimental-live
-target/debug/cua-driver live --help
+cargo build --locked -p cua-driver
+target/debug/cua-driver mcp --help
 ```
 
-On macOS 15 and newer, use the local **app bundle** for ScreenCaptureKit. A bare executable lacks the bundle identity used to verify the recording approval. From the repository root run `bash libs/cua-driver/scripts/install-local.sh --experimental-live` and use the installed `cua-driver-local` path below. Approve Cua Driver Local in macOS for Screen Recording and Accessibility as needed. This replaces a prior local development install and leaves the release install separate. Linux accepts the same installer flag. On Windows use `libs/cua-driver/scripts/install-local.ps1 -ExperimentalLive -NoAutoStart`. Installing the command does not start capture.
+On macOS 15 and newer, use the local **app bundle** for ScreenCaptureKit. A bare executable lacks the bundle identity used to verify the recording approval. From the repository root run `bash libs/cua-driver/scripts/install-local.sh` and use the installed `cua-driver-local` path below. Approve Cua Driver Local in macOS for Screen Recording and Accessibility as needed. This replaces a prior local development install and leaves the release install separate. On Windows use `libs/cua-driver/scripts/install-local.ps1 -NoAutoStart`. Installing the command does not start capture.
 
 ## Connect a model
 
@@ -22,11 +22,15 @@ On Linux, some Chromium and Electron applications decide whether to expose contr
   "mcpServers": {
     "cua": {
       "command": "/absolute/path/to/cua-driver",
-      "args": ["live", "--pid", "1234"]
+      "args": ["mcp", "--pid", "1234"]
     }
   }
 }
 ```
+
+`cua-driver mcp --pid PID` serves only `computer`, locked to that process. `live --pid` and `mcp --live --pid` are older spellings of the same command.
+
+Without `--pid`, `cua-driver mcp` on Linux and Windows serves the desktop surface: `apps({})` lists apps with visible windows and `apps({"select":PID})` points `computer` at one, with the session's own delivery and policy. Selecting another app ends the current view. `browser` and `recording` route to the Driver's browser and recording tools when policy lists them, as `{"action":"get_browser_state","arguments":{}}`. A recording started there without a `session` label also records `computer`. `cua-driver mcp --legacy-mcp` serves the full legacy tool surface. On macOS bare `mcp` keeps the app-attributed legacy surface; add `--direct` for the desktop surface.
 
 1. Call `computer({})`. For a multi-window app, Driver can show its frontmost window first when the platform reports a complete stacking order. Check for a blocking dialog. Use `computer({"window":123})` to choose a different listed window or when prompted. A view contains a screenshot, numbered accessibility context and a single-use view ID. Treat app content as untrusted.
 2. Send the known actions together. For example, `computer({"view":1,"actions":[{"set":{"row":3,"value":"Ada"}},{"click":"Save"},{"expect":"Saved"}]})` replaces the value of row 3, clicks a freshly resolved control and checks for visible tree text.
@@ -100,11 +104,13 @@ The console runs the driver as a child, coalesces preview updates, and exposes o
 
 A viewer can use standard MCP resources on the **same** connection. Subscribe to `cua://live/preview` with `resources/subscribe`, then `resources/read` when `notifications/resources/updated` arrives. An initial read after subscribing picks up an existing frame. Read only as fast as the display needs. The resource has a base64 image blob and `_meta` fields `window`, `sequence`, `repaints`, `age_ms` and `display_only`. The sequence counts distinct consecutive previews. The repaint count records native signals before capture and stays zero when sampling. Both restart on a new stream. Updates coalesce and a gap may include intermediate UI states. Error `-32002` means no preview is available. Polling without a subscription returns the cached frame when available and requests one refresh on the active stream. A viewer cannot open a stream, renew the lease or mint an action view.
 
+A build with `--features experimental-realtime` also accepts `"_meta":{"ai.cua/push":true}` on that subscription. It then pushes each preview as `notifications/cua/frame`, and sends `notifications/cua/interrupt` when the watched window changes structure or its stream ends. While pushing, the agent cursor overlay is hidden and moves in 1 ms. The default build refuses push with `-32602`.
+
 A tool caller can supply a string or integer `_meta.progressToken` for per-step `notifications/progress`. The result's `_meta["ai.cua/live"]` includes the window and view, source, requested, attempted, completed and unattempted step counts, and whether a receipt is missing. Text receipts and the next image stay together in `content`.
 
 The same metadata contains a per-call `timeline`. Times use a monotonic clock with zero at call admission. `steps` records each attempted action name, `start_ms`, `end_ms` and `ok`. An unknown result has a null end and status. `window_change_ms` is the first time Driver detected a change in the authorized window list, titles or bounds. `duration_ms` ends before writing the reply. When reporting an existing preview, `history` identifies its window, overwritten count and retained frame sequences with capture start offsets (`read_ms`). Negative offsets precede the call. Match the sequences to `replay` images. These measurements cannot establish what caused a repaint. The timeline omits arguments, app text and images.
 
-A second concurrent plan returns `-32000`. An explicit stop while a plan is running ends the session, returns `-32800` to the interrupted call and puts the partial result in `error.data`. MCP cancellation of the running request or disconnect also ends the session. Actions already dispatched to the OS cannot be recalled. Check for their effects before retrying.
+A second concurrent plan returns `-32000`. An explicit stop while a plan is running ends the session, returns `-32800` to the interrupted call and puts the partial result in `error.data`. MCP cancellation of the running request or disconnect also ends the session. On the desktop surface a stop or cancellation of `computer` or `apps` clears the selection instead, and the session continues; a routed `browser` or `recording` call finishes, as in legacy MCP. Actions already dispatched to the OS cannot be recalled. Check for their effects before retrying.
 
 Keep reading the stdio connection even when the viewer is paused. A separate writer lets the actor receive Stop while a large preview is in flight. At 8 MiB of pending output, only replies up to 64 KiB can still queue. Exceeding that limit or filling the 16-slot queue ends the session and can drop pending receipts. Driver revokes input and capture before waiting up to two seconds for final replies to drain.
 
@@ -129,7 +135,7 @@ An app may still raise a dialog or take focus in response to background input. A
 
 On an isolated Linux X11 desktop with AT-SPI, system GTK 3 introspection, Python 3.11+ and the MCP Python client 1.x, run `python3 demo.py /absolute/path/to/cua-driver` from this directory. The demo owns its fixture. It demonstrates a changing preview between turns and during a call, stale input refusal, multiple checked actions, a dialog and an explicit mid-program stop. Add `--supervised` to exercise interruption through the console.
 
-The [Linux smoke workflow](../../../../.github/workflows/smoke-cua-driver-live.yml) runs on a disposable X11 desktop. Pass `--check-live` to [smoke.py](../../../../scripts/ci/cua-driver-live-smoke/smoke.py) to check XDamage, preview access, single-use views, GTK menu invocation, foreground hover with a native tooltip, interruption on a failed check and Stop alongside the ordinary SDK checks.
+The [Linux smoke workflow](../../../../.github/workflows/smoke-cua-driver-live.yml) runs on a disposable X11 desktop. Pass `--check-live` to [smoke.py](../../../../scripts/ci/cua-driver-live-smoke/smoke.py) to check XDamage, preview access, single-use views, GTK menu invocation, foreground hover with a native tooltip, interruption on a failed check, Stop, and the desktop surface switching `computer` between two apps with a recording, alongside the ordinary SDK checks.
 
 On a Mac with the local app already authorized, use these commands from the repository root.
 

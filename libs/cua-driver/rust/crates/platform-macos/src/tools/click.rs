@@ -2022,7 +2022,7 @@ impl ClickTool {
 
             // A raw click can open a menu (a popup drawn without AX, a canvas
             // context menu); keep the user's key focus if it does.
-            let _key_focus = if fg {
+            let key_focus = if fg {
                 None
             } else {
                 tokio::task::spawn_blocking(move || crate::key_focus_guard::protect(pid))
@@ -2030,6 +2030,12 @@ impl ClickTool {
                     .ok()
                     .flatten()
             };
+
+            if direct_click {
+                if let Some(lease) = key_focus.as_ref() {
+                    lease.watch_order();
+                }
+            }
 
             // The user's key window, read before the click, so the restore
             // below hands key status back to exactly that window.

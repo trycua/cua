@@ -53,6 +53,10 @@
 //! included, goes through ScreenCaptureKit with nothing excluded, the same
 //! image `screencapture -x` takes.
 
+mod frame_status;
+pub(crate) use frame_status::frame_status;
+pub mod live;
+
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 pub use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use objc2::rc::autoreleasepool;

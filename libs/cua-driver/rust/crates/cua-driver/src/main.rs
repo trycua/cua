@@ -34,6 +34,7 @@ mod duplicate_copies;
 mod env_vars;
 mod extension_manager;
 mod history_runtime;
+mod live;
 mod mcp_envelope;
 mod mcp_http;
 mod perception_cli;
@@ -379,7 +380,7 @@ fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
+fn direct_driver() -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
     // Validate immutable process policy before platform initialization. The
     // adapter repeats this check before reading stdin as defense in depth.
     cua_driver_core::authorization::validate_startup_authorization()?;
@@ -396,7 +397,11 @@ fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
         cursor.enabled = false;
         cursor
     };
-    let driver = build_driver(cursor, true)?;
+    Ok(build_driver(cursor, true)?)
+}
+
+fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
+    let driver = direct_driver()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -444,6 +449,26 @@ fn mcp_uses_direct_runtime_for(
 #[cfg(test)]
 mod mcp_runtime_selection_tests {
     use super::mcp_uses_direct_runtime_for;
+
+    #[test]
+    fn default_mcp_on_all_oses_serves_the_packed_surface_unless_opted_out() {
+        use super::mcp_serves_packed_surface as packed;
+        // Normal default `cua-driver mcp` (direct on Linux/Windows, CuaDriver.app daemon on macOS).
+        assert!(packed(None, false, false, false, false, false));
+        for (socket, embedded, legacy, text_only, envelopes, history) in [
+            // Explicit --socket, embedded host, --legacy-mcp, --text-only, envelopes, history preview.
+            (Some("service"), false, false, false, false, false),
+            (None, true, false, false, false, false),
+            (None, false, true, false, false, false),
+            (None, false, false, true, false, false),
+            (None, false, false, false, true, false),
+            (None, false, false, false, false, true),
+        ] {
+            assert!(!packed(
+                socket, embedded, legacy, text_only, envelopes, history
+            ));
+        }
+    }
 
     #[test]
     fn embedded_host_without_private_endpoint_fails_closed() {
@@ -773,11 +798,20 @@ fn dispatch() -> i32 {
             direct,
             grants,
             text_only,
+            live,
+            legacy,
         } => {
-            if let Err(e) = run_mcp(socket, direct, &grants, text_only) {
-                eprintln!("cua-driver-rs: {e}");
-                return 1;
+            // A host-locked process never falls back to another surface.
+            if let Some(grant) = live.filter(|grant| grant.pid.is_some()) {
+                return live::main(grant, Vec::new());
             }
+            return match run_mcp(socket, direct, grants, text_only, live, legacy) {
+                Ok(status) => status,
+                Err(e) => {
+                    eprintln!("cua-driver-rs: {e}");
+                    1
+                }
+            };
         }
     }
     0
@@ -800,12 +834,32 @@ fn run_private_worker(generation: String) -> i32 {
     )
 }
 
+/// The packed `apps` and `computer` surface is the default MCP surface across
+/// all three OSes: direct runtime on Linux/Windows, and stream-upgraded inside
+/// signed `CuaDriver.app` on macOS so TCC attribution and ScreenCaptureKit
+/// stay attached to the app bundle without re-prompting. Explicit legacy,
+/// embedded, `--socket`, `--text-only`, envelope, or history-preview selectors
+/// keep the full legacy tool list.
+fn mcp_serves_packed_surface(
+    socket: Option<&str>,
+    embedded: bool,
+    legacy: bool,
+    text_only: bool,
+    envelopes: bool,
+    history_preview: bool,
+) -> bool {
+    socket.is_none() && !embedded && !legacy && !text_only && !envelopes && !history_preview
+}
+
+/// Returns the process exit status.
 fn run_mcp(
     socket: Option<String>,
     direct: bool,
-    grants: &[String],
+    grants: Vec<String>,
     text_only: bool,
-) -> anyhow::Result<()> {
+    live: Option<live::Grant>,
+    legacy: bool,
+) -> anyhow::Result<i32> {
     let startup_started = std::time::Instant::now();
     // Typed envelopes are answered or relayed outside the stdio loops that
     // enforce `--text-only`, so combining them could let an image through.
@@ -815,8 +869,19 @@ fn run_mcp(
     // Long-running MCP proxy — kick off the background update check
     // before connecting to or launching the daemon.
     version_check::maybe_announce_update();
-    if mcp_uses_direct_runtime(socket.as_deref(), direct)? {
-        configure_startup_permission_mode(None, false, None, false, grants)?;
+    let direct_runtime = mcp_uses_direct_runtime(socket.as_deref(), direct)?;
+    let packed = mcp_serves_packed_surface(
+        socket.as_deref(),
+        cua_driver_core::embedded_mode(),
+        legacy,
+        text_only,
+        crate::mcp_envelope::configured()?,
+        history_runtime::preview_admitted_preference(),
+    );
+    if direct_runtime {
+        if !packed && live.is_none() {
+            configure_startup_permission_mode(None, false, None, false, &grants)?;
+        }
         telemetry::capture_mcp_startup_completed(
             "sdk_owned_runtime",
             "not_applicable",
@@ -824,9 +889,16 @@ fn run_mcp(
             "none",
             startup_started.elapsed(),
         );
-        run_mcp_direct(text_only)
-    } else {
-        cli::run_mcp_via_daemon_proxy(socket, grants, text_only, |daemon, success, reason| {
+        if packed || live.is_some() {
+            // `--live` and `--foreground` refuse every legacy selector at
+            // parse time, so they always reach this surface.
+            let grant = live.unwrap_or_default();
+            return Ok(live::main(grant, grants));
+        }
+        run_mcp_direct(text_only).map(|()| 0)
+    } else if packed || live.is_some() {
+        let grant = live.unwrap_or_default();
+        cli::run_packed_mcp_via_daemon_proxy(socket, &grants, grant, |daemon, success, reason| {
             telemetry::capture_mcp_startup_completed(
                 "daemon_proxy",
                 daemon.telemetry_value(),
@@ -835,5 +907,17 @@ fn run_mcp(
                 startup_started.elapsed(),
             )
         })
+        .map(|()| 0)
+    } else {
+        cli::run_mcp_via_daemon_proxy(socket, &grants, text_only, |daemon, success, reason| {
+            telemetry::capture_mcp_startup_completed(
+                "daemon_proxy",
+                daemon.telemetry_value(),
+                success,
+                reason,
+                startup_started.elapsed(),
+            )
+        })
+        .map(|()| 0)
     }
 }

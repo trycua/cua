@@ -147,6 +147,10 @@ impl SdkAdapter {
         }))
     }
 
+    pub fn driver(&self) -> Arc<CuaDriver> {
+        self.driver.clone()
+    }
+
     pub fn tools_list(&self) -> Value {
         let mut list = self.tools_list.clone();
         if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {

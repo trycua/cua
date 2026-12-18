@@ -933,6 +933,21 @@ async fn raw_children(
         .collect())
 }
 
+/// Hit tests descend into arbitrary containers, including a spreadsheet
+/// reached through a stale tab's bounds. The peer does all the work of
+/// GetChildren even if we time out or take only a prefix of its reply.
+/// Skip the optional sibling search unless its size is known and bounded.
+async fn hit_children(
+    conn: &atspi::zbus::Connection,
+    parent: &RawObjectRef,
+) -> Option<Vec<RawObjectRef>> {
+    let count = call(raw_child_count(conn, parent)).await?.ok()?;
+    if !(1..=CHILD_ENUMERATION_CAP as i32).contains(&count) {
+        return None;
+    }
+    call(raw_children(conn, parent)).await?.ok()
+}
+
 /// Resolve the process id behind an application accessible's D-Bus name.
 async fn pid_of(
     dbus: &atspi::zbus::fdo::DBusProxy<'_>,
@@ -2046,19 +2061,16 @@ async fn collect_visited_bounded_opts<'a>(
             .await;
         }
     });
+    let root = scoped_frame.map(|i| &seeds[i]).unwrap_or(&app_ref);
+    let settled = once_per(pid, root);
     // A walk that gave up waiting on the wake skips the settle: it would
     // poll a tree that is not on yet.
     if within_half_budget(woken.wait_for(|done| *done))
         .await
         .is_some()
     {
-        let root = match scoped_frame {
-            Some(ordinal) => seeds[ordinal].clone(),
-            None => app_ref,
-        };
-        // A settle the budget cut short is not cached, so a later walk retries it.
         let _ = within_half_budget(
-            once_per(pid, &root).get_or_try_init(|| settle_woken_chromium_tree(conn, &app, &root)),
+            settled.get_or_try_init(|| settle_woken_chromium_tree(conn, &app, root)),
         )
         .await;
     }
@@ -2624,6 +2636,18 @@ async fn collect_visited_bounded_opts<'a>(
         }
     }
 
+    // Some Chromium windows publish the page in the ordinary tree but
+    // not via Collection.GetMatches. A short walk would spend half its
+    // budget polling again on every call. Seeing a child of the document
+    // is direct evidence of publication. A different frame cannot settle
+    // this one, and a cut-short probe alone still leaves the cell empty.
+    if !settled.initialized()
+        && visited
+            .iter()
+            .any(|v| v.in_web_doc && scoped_frame.is_none_or(|frame| v.frame_ordinal == frame))
+    {
+        let _ = settled.set(());
+    }
     if truncation.is_none() && !huge_containers.is_empty() {
         for (count, at) in &huge_containers {
             dlog!(
@@ -4442,10 +4466,10 @@ const ACTIVATION_VERBS: &[&str] = &[
     "dodefault",
 ];
 
-/// Checkbox-only verbs exposed by Chromium's AT-SPI bridge. These are not
+/// Chromium exposes these on checkboxes and ARIA toggle buttons. They are not
 /// globally safe activation names: an unrelated widget may advertise a
 /// namespaced action ending in `check`, so the role gate is mandatory.
-const CHECKBOX_ACTIVATION_VERBS: &[&str] = &["check", "uncheck"];
+const CHECKABLE_ACTIVATION_VERBS: &[&str] = &["check", "uncheck"];
 
 fn normalized_action_verb(name: &str) -> String {
     name.rsplit('.')
@@ -4468,10 +4492,10 @@ fn is_activation_action(name: &str) -> bool {
     ACTIVATION_VERBS.contains(&verb.as_str())
 }
 
-fn is_checkbox_role(role: &str) -> bool {
+fn is_checkable_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
-        "check box" | "checkbox"
+        "check box" | "checkbox" | "toggle button"
     )
 }
 
@@ -4481,8 +4505,8 @@ fn is_checkbox_role(role: &str) -> bool {
 fn activation_index(role: &str, actions: &[String]) -> Option<usize> {
     actions.iter().position(|action| {
         is_activation_action(action)
-            || (is_checkbox_role(role)
-                && CHECKBOX_ACTIVATION_VERBS.contains(&normalized_action_verb(action).as_str()))
+            || (is_checkable_role(role)
+                && CHECKABLE_ACTIVATION_VERBS.contains(&normalized_action_verb(action).as_str()))
     })
 }
 
@@ -5308,6 +5332,48 @@ mod input_dispatch_tests {
             (service, client)
         });
         Some((bus, service, client))
+    }
+
+    struct Container(i32, Arc<Mutex<Vec<String>>>);
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Container {
+        #[zbus(property)]
+        fn child_count(&self) -> i32 {
+            self.0
+        }
+
+        fn get_children(&self) -> Vec<(String, zbus::zvariant::OwnedObjectPath)> {
+            self.1.lock().unwrap().push(self.0.to_string());
+            vec![(SERVICE.into(), PATH.try_into().unwrap())]
+        }
+    }
+
+    #[test]
+    fn point_lookups_never_request_every_cell_of_a_sheet() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let Some((_bus, service, client)) = fake_accessible(log.clone()) else {
+            return;
+        };
+        runtime().block_on(async {
+            for (i, count) in [1, 0, -1, super::CHILD_ENUMERATION_CAP as i32 + 1, i32::MAX]
+                .into_iter()
+                .enumerate()
+            {
+                let parent = super::RawObjectRef {
+                    name: SERVICE.into(),
+                    path: format!("{PATH}/table{i}"),
+                };
+                service
+                    .object_server()
+                    .at(parent.path.as_str(), Container(count, log.clone()))
+                    .await
+                    .unwrap();
+                let children = super::hit_children(&client, &parent).await;
+                assert_eq!(children.map(|v| v.len()), (count == 1).then_some(1));
+            }
+        });
+        assert_eq!(*log.lock().unwrap(), ["1"]);
     }
 
     fn landed(error: &anyhow::Error) -> bool {
@@ -7284,10 +7350,12 @@ pub fn is_no_value_route(error: &anyhow::Error) -> bool {
     error.to_string().starts_with(NO_VALUE_ROUTE)
 }
 
-/// A spin button / spin scale only parses its entry text on activate (Return
-/// or focus-out); after an EditableText write, fire the element's `activate`
-/// action when it exposes one so the numeric value commits. Best effort.
-async fn commit_editable_write(proxies: &atspi::proxy::proxy_ext::Proxies<'_>) {
+/// Spin controls parse their numeric entry on activation. Activating an
+/// ordinary text entry can submit its dialog or send a message.
+async fn commit_spin_edit(role: &str, proxies: &atspi::proxy::proxy_ext::Proxies<'_>) {
+    if !matches!(role, "spin button" | "spin scale") {
+        return;
+    }
     let Some(Ok(ap)) = call(proxies.action()).await else {
         return;
     };
@@ -7306,6 +7374,7 @@ async fn commit_editable_write(proxies: &atspi::proxy::proxy_ext::Proxies<'_>) {
 /// expose EditableText only while focused get an honest `NO_VALUE_ROUTE`.
 async fn set_value_on(
     acc: &AccessibleProxy<'_>,
+    role: &str,
     has_value: bool,
     value: &str,
     label: &str,
@@ -7318,7 +7387,7 @@ async fn set_value_on(
         // Replace whole contents (parity with the Windows/macOS set_value,
         // which overwrite rather than insert at the caret).
         if et.set_text_contents(value).await.unwrap_or(false) {
-            commit_editable_write(&proxies).await;
+            commit_spin_edit(role, &proxies).await;
             return Ok(());
         }
         // Some toolkits reject SetTextContents but accept an insert at the
@@ -7329,7 +7398,7 @@ async fn set_value_on(
         };
         match editable_insert_length_for(value, toolkit_of(acc)).await {
             Some(len) if et.insert_text(off, value, len).await.unwrap_or(false) => {
-                commit_editable_write(&proxies).await;
+                commit_spin_edit(role, &proxies).await;
                 return Ok(());
             }
             Some(_) => {}
@@ -7368,6 +7437,7 @@ pub fn set_value(pid: u32, idx: usize, value: &str) -> Result<()> {
             })?;
             set_value_on(
                 &target.acc,
+                &target.role,
                 target.has_value,
                 value,
                 &format!("element {idx}"),
@@ -7389,13 +7459,14 @@ pub fn set_value_ref(object_ref: &ObjectRef, value: &str) -> Result<()> {
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
-            let (acc, _) = live_accessible(conn, object_ref).await?;
+            let (acc, role) = live_accessible(conn, object_ref).await?;
             let ifaces = match call(acc.get_interfaces()).await {
                 Some(Ok(ifaces)) => ifaces,
                 _ => return Err(anyhow!("cached element interfaces unavailable")),
             };
             set_value_on(
                 &acc,
+                &role,
                 ifaces.contains(Interface::Value),
                 value,
                 "cached element",
@@ -7612,13 +7683,20 @@ pub fn select_option_ref(object_ref: &ObjectRef, value: &str) -> Result<OptionPi
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
-            let (acc, _) = live_accessible(conn, object_ref).await?;
+            let (acc, role) = live_accessible(conn, object_ref).await?;
             let ifaces = match call(acc.get_interfaces()).await {
                 Some(Ok(ifaces)) => ifaces,
                 _ => return Ok(OptionPick::Unavailable),
             };
             if !ifaces.contains(Interface::Selection) {
-                return Ok(OptionPick::Unavailable);
+                // Chromium exposes HTML options through the collapsed
+                // combo's child menu. Their exact "select" action works
+                // without opening a popup or moving keyboard focus.
+                return if chromium_combo(&acc, &role).await {
+                    activate_option(conn, object_ref, value, true).await
+                } else {
+                    Ok(OptionPick::Unavailable)
+                };
             }
             let options = list_options(conn, &raw_ref(object_ref)).await.options;
             if options.is_empty() {
@@ -7648,6 +7726,28 @@ pub fn select_option_ref(object_ref: &ObjectRef, value: &str) -> Result<OptionPi
     )
 }
 
+async fn chromium_combo(acc: &AccessibleProxy<'_>, role: &str) -> bool {
+    role.eq_ignore_ascii_case("combo box")
+        && toolkit_of(acc)
+            .await
+            .is_some_and(|s| s.eq_ignore_ascii_case("Chromium"))
+}
+
+/// Chromium advertises a literal "select" on the menu items in an
+/// HTML select. Only accept it for a matched menu option. It
+/// must not become a general-purpose click verb (e.g. text.select).
+fn option_activation_index(role: &str, actions: &[String]) -> Option<usize> {
+    activation_index(role, actions).or_else(|| {
+        if role.trim().eq_ignore_ascii_case("menu item") {
+            actions
+                .iter()
+                .position(|a| a.trim().eq_ignore_ascii_case("select"))
+        } else {
+            None
+        }
+    })
+}
+
 /// Activate the option `value` names in the open popup of a snapshot-cached
 /// combo box (its items exist and act only while it is open): the option's
 /// own click/activate action selects it and closes the popup.
@@ -7657,49 +7757,83 @@ pub fn activate_option_ref(object_ref: &ObjectRef, value: &str) -> Result<Option
         async {
             let conn = shared_connection().await?;
             live_accessible(conn, object_ref).await?;
-            let scan = list_options(conn, &raw_ref(object_ref)).await;
-            let options = scan.options;
-            if options.is_empty() {
-                return Ok(if scan.complete {
-                    OptionPick::NoOptions
-                } else {
-                    OptionPick::Unavailable
-                });
-            }
-            let names: Vec<String> = options.iter().map(|o| o.name.clone()).collect();
-            let Some(found) = match_option(&names, value) else {
-                return Ok(OptionPick::NoMatch { options: names });
-            };
-            let option = &options[found];
-            let acc = match call(accessible_for(conn, &option.oref)).await {
-                Some(Ok(acc)) => acc,
-                _ => return Err(anyhow!("option {:?} is gone", option.name)),
-            };
-            let role = call(acc.get_role_name())
-                .await
-                .and_then(|r| r.ok())
-                .unwrap_or_default();
-            let proxies = acc
-                .proxies()
-                .await
-                .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let ap = proxies
-                .action()
-                .await
-                .map_err(|e| anyhow!("option {:?} has no Action: {e}", option.name))?;
-            let actions = action_names(&ap).await;
-            let chosen = activation_index(&role, &actions).ok_or_else(|| {
-                anyhow!("option {:?} advertises no activation action", option.name)
-            })?;
-            send_pick(
-                "the option's action",
-                &option.name,
-                ap.do_action(chosen as i32),
-            )
-            .await
+            activate_option(conn, object_ref, value, false).await
         },
         || Err(anyhow!("activate option (cached element) timed out")),
     )
+}
+
+async fn activate_option(
+    conn: &AccessibilityConnection,
+    object_ref: &ObjectRef,
+    value: &str,
+    closed: bool,
+) -> Result<OptionPick> {
+    let scan = list_options(conn, &raw_ref(object_ref)).await;
+    if closed && (!scan.complete || scan.options.len() >= OPTION_SCAN_CAP) {
+        return Err(anyhow!("incomplete list of options"));
+    }
+    let options = scan.options;
+    if options.is_empty() {
+        return Ok(if scan.complete {
+            OptionPick::NoOptions
+        } else {
+            OptionPick::Unavailable
+        });
+    }
+    let names: Vec<String> = options.iter().map(|o| o.name.clone()).collect();
+    let Some(found) = match_option(&names, value) else {
+        return Ok(OptionPick::NoMatch { options: names });
+    };
+    let option = &options[found];
+    if closed
+        && names
+            .iter()
+            .filter(|name| name.trim().eq_ignore_ascii_case(option.name.trim()))
+            .count()
+            > 1
+    {
+        return Err(anyhow!("ambiguous option {value:?}"));
+    }
+    let acc = match call(accessible_for(conn, &option.oref)).await {
+        Some(Ok(acc)) => acc,
+        _ => return Err(anyhow!("option {:?} is gone", option.name)),
+    };
+    let role = call(acc.get_role_name())
+        .await
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let proxies = acc
+        .proxies()
+        .await
+        .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
+    let ap = proxies
+        .action()
+        .await
+        .map_err(|e| anyhow!("option {:?} has no Action: {e}", option.name))?;
+    let actions = action_names(&ap).await;
+    let chosen = if closed {
+        // Never use a generic click on a hidden control. Confirm the
+        // matched object still names this enabled menu item before input.
+        if !role.eq_ignore_ascii_case("menu item")
+            || !matches!(call(acc.name()).await, Some(Ok(name)) if name == option.name)
+            || !matches!(call(acc.get_state()).await, Some(Ok(state)) if is_enabled_state(&state))
+        {
+            return Err(anyhow!("option {value:?} changed or is disabled"));
+        }
+        actions
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case("select"))
+    } else {
+        option_activation_index(&role, &actions)
+    }
+    .ok_or_else(|| anyhow!("option {:?} advertises no activation action", option.name))?;
+    send_pick(
+        "the option's action",
+        &option.name,
+        ap.do_action(chosen as i32),
+    )
+    .await
 }
 
 /// Whether a snapshot-cached combo box's popup is open: any of its options
@@ -7776,12 +7910,29 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                     let terminal = is_terminal_role(&role.to_ascii_lowercase());
                     let (start, end) = text_read_range(count, terminal);
                     if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
-                        return Ok(Some(t));
+                        // Chromium can expose only the embedded menu object
+                        // here, even after a successful selection. Try
+                        // Selection below instead of reporting a mismatch.
+                        if !role.eq_ignore_ascii_case("combo box") || t != "\u{fffc}" {
+                            return Ok(Some(t));
+                        }
                     }
                 }
             }
             if ifaces.contains(Interface::Selection) {
                 return Ok(selected_child_name(conn, &proxies).await);
+            }
+            if chromium_combo(&acc, &role).await {
+                // Text is just the embedded-object marker on a select.
+                for option in list_options(conn, &raw_ref(object_ref)).await.options {
+                    let Some(Ok(item)) = call(accessible_for(conn, &option.oref)).await else {
+                        continue;
+                    };
+                    if matches!(call(item.get_state()).await, Some(Ok(state)) if state.contains(State::Selected))
+                    {
+                        return Ok(Some(option.name));
+                    }
+                }
             }
             Ok(None)
         },
@@ -10220,12 +10371,30 @@ mod coord_tests {
     }
 
     #[test]
-    fn chromium_checkbox_verbs_are_role_gated() {
+    fn only_a_matched_popup_option_can_invoke_chromiums_select_action() {
+        let actions = ["showContextMenu".to_owned(), "select".to_owned()];
+        assert_eq!(
+            super::option_activation_index("menu item", &actions),
+            Some(1)
+        );
+        assert_eq!(super::option_activation_index("text", &actions), None);
+        assert_eq!(
+            super::option_activation_index("menu item", &["text.select".into()]),
+            None
+        );
+        assert_eq!(activation_index("menu item", &actions), None);
+    }
+
+    #[test]
+    fn chromium_checkable_verbs_are_role_gated() {
         let check = vec!["check".to_owned(), "showContextMenu".to_owned()];
         let uncheck = vec!["uncheck".to_owned(), "showContextMenu".to_owned()];
 
         assert_eq!(activation_index("check box", &check), Some(0));
         assert_eq!(activation_index("checkbox", &uncheck), Some(0));
+        assert_eq!(activation_index("toggle button", &check), Some(0));
+        assert_eq!(activation_index("toggle button", &uncheck), Some(0));
+        assert_eq!(activation_index("push button", &check), None);
         assert_eq!(activation_index("text", &check), None);
         assert_eq!(activation_index("entry", &uncheck), None);
         assert!(!is_activation_action("check"));

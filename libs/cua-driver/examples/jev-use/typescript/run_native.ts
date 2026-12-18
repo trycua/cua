@@ -21,7 +21,7 @@ import {
   VisualObservationError,
   type Candidate,
 } from './core.js';
-import { driverEnvironment } from './driver_env.js';
+import { DRIVER_ARGS, driverEnvironment } from './driver_env.js';
 import { chooseBoundedWithTypeSafe, chooseMockForTask } from './jev_adapter.js';
 import { parseWindowState, type NativeObservation } from './native.js';
 import { NoProgressGuard } from './no_progress.js';
@@ -401,7 +401,7 @@ export async function runTask(args: Arguments, task: NativeTask): Promise<Outcom
   const noProgress = new NoProgressGuard(task.id);
   const transport = new StdioClientTransport({
     command: process.env.CUA_DRIVER_BIN ?? 'cua-driver',
-    args: ['mcp'],
+    args: [...DRIVER_ARGS],
     env: driverEnvironment(),
   });
   const client = new Client({ name: 'cua-driver-jev-use-native', version: '0.1.0' });

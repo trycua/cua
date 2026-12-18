@@ -139,6 +139,12 @@ fn pack() -> &'static Pack {
     })
 }
 
+/// The pack's `resources/list` entries, for a transport that also serves
+/// resources of its own.
+pub fn resources() -> Value {
+    json!(&pack().resources)
+}
+
 /// Capabilities shared by every MCP transport serving this pack.
 pub fn capabilities() -> Value {
     json!({

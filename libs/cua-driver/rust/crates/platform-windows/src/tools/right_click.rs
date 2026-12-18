@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use super::gesture_focus::GestureFocus;
 use super::impl_::{
-    bitmap_to_screen, chromium_click_short_circuit, element_target_rect, overlay_glide_to,
-    overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, screenshot_scale, winui3_background_gesture, ToolState,
+    bitmap_to_screen, chromium_click_short_circuit, element_target_rect, overlay_glide_to_target,
+    pin_overlay_above, prepare_pixel_click, resolve_cursor_key, resolve_onscreen_point_with_scroll,
+    screenshot_scale, winui3_background_gesture, ToolState,
 };
 
 // ── right_click ───────────────────────────────────────────────────────────────
@@ -169,6 +169,11 @@ impl Tool for RightClickTool {
                 ),
             )
             .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "right_click")
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -218,6 +223,11 @@ impl Tool for RightClickTool {
                 };
             }
             if delivery == DeliveryMode::Foreground {
+                if let Some(refusal) =
+                    super::impl_::refuse_covered_control(hwnd, idx, admitted.as_ref(), cx, cy)
+                {
+                    return refusal;
+                }
                 let focus = GestureFocus::capture(hwnd, pid);
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
@@ -288,8 +298,11 @@ impl Tool for RightClickTool {
             // `bitmap_to_screen` doc).
             let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
             let (sx, sy) = (sx_i as f64, sy_i as f64);
-            pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to(&cursor_key, sx, sy).await;
+            if let Some(refusal) =
+                prepare_pixel_click(pid, hwnd, &cursor_key, (sx_i, sy_i), "right_click").await
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },

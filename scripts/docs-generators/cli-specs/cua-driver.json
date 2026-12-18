@@ -4,7 +4,7 @@
   {
    "abstract": "Run the stdio MCP server.",
    "arguments": [],
-   "discussion": "On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint.",
+   "discussion": "On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. It serves the packed surface: apps selects an app, computer observes and acts on it, and browser and recording appear when policy lists their tools. Unlisted legacy tool names stay callable. --pid PID serves only computer, locked to that process. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity, and serves the legacy tool surface. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint. --legacy-mcp, --socket, --text-only and embedded hosts always get the legacy tool surface.",
    "examples": [
     {
      "command": "cua-driver mcp",
@@ -32,6 +32,18 @@
      "default_value": false,
      "help": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.",
      "name": "text-only",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Let computer change focus, move the real pointer and capture screen crops. Default delivery is background.",
+     "name": "foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Serve the full legacy tool surface instead of the packed apps and computer surface.",
+     "name": "legacy-mcp",
      "short_name": null
     }
    ],
@@ -77,6 +89,14 @@
      "name": "grant",
      "short_name": null,
      "type": "String"
+    },
+    {
+     "default_value": null,
+     "help": "Serve only the live computer tool, locked to this process. Owns its runtime on every platform.",
+     "is_optional": true,
+     "name": "pid",
+     "short_name": null,
+     "type": "Number"
     }
    ],
    "subcommands": []

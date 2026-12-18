@@ -177,7 +177,7 @@ def provider_block(url: str = "http://127.0.0.1:4000/v1") -> str:
     )
 
 
-def common_config(model: str, effort: str) -> str:
+def common_config(model: str, effort: str, *, sandbox: str = "workspace-write") -> str:
     return (
         f"model = {_q(model)}\n"
         + (
@@ -187,7 +187,7 @@ def common_config(model: str, effort: str) -> str:
         )
         + f"model_reasoning_effort = {_q(effort)}\n"
         'approval_policy = "never"\n'
-        'sandbox_mode = "workspace-write"\n'
+        f"sandbox_mode = {_q(sandbox)}\n"
         "mcp_optional_startup_grace_ms = 30000\n"
         "\n"
     )
@@ -283,14 +283,14 @@ def render_home(arm: str, home: Path, model: str, effort: str) -> dict[str, str]
     return env
 
 
-def codex_argv(workspace: Path, model: str) -> list[str]:
+def codex_argv(workspace: Path, model: str, *, sandbox: str = "workspace-write") -> list[str]:
     return [
         str(CODEX_BIN),
         "exec",
         "--json",
         "--skip-git-repo-check",
         "-s",
-        "workspace-write",
+        sandbox,
         "-C",
         str(workspace),
         "-m",

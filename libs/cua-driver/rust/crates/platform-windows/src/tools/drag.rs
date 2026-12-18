@@ -278,6 +278,9 @@ impl Tool for DragTool {
             let btn = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
             overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
+            if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -418,6 +421,9 @@ impl Tool for DragTool {
         // track the same interpolated step count and duration while the
         // posted-message drag runs.
         overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
+        if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
+            return refusal;
+        }
         crate::overlay::send_command(
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::ClickPulse {

@@ -1,5 +1,11 @@
 {
   "serverName": "cua-driver",
+  "packedTools": [
+    "apps",
+    "browser",
+    "computer",
+    "recording"
+  ],
   "outputSchemaCountByPlatform": {
     "darwin": 34,
     "linux": 38,

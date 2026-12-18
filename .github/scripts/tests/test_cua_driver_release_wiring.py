@@ -745,6 +745,9 @@ fi
         self.assertEqual(
             len(expected["baseTools"]), len(set(expected["baseTools"]))
         )
+        self.assertEqual(
+            expected["packedTools"], ["apps", "browser", "computer", "recording"]
+        )
 
     def test_installer_compatibility_runs_current_installers_on_releases(
         self,

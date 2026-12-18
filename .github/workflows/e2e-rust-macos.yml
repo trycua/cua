@@ -29,12 +29,13 @@ on:
         type: boolean
         default: false
       mode:
-        description: "Supplemental GitHub-hosted matrix or registration of a direct Lume console run"
+        description: "Hosted matrix, experimental live smoke (no certification), or direct Lume result"
         required: false
         type: choice
         default: hosted
         options:
           - hosted
+          - live
           - lume
       direct_lume_run_id:
         description: "Run ID printed by the direct Lume console harness (required for mode=lume)"
@@ -57,7 +58,7 @@ permissions:
 concurrency:
   # Separate release-gate calls from manual dispatches so a queued manual run
   # can never replace (cancel) a pending release gate for the same SHA.
-  group: e2e-rust-macos-hosted-${{ github.event_name }}-${{ inputs.source_sha }}
+  group: e2e-rust-macos-hosted-${{ github.event_name }}-${{ inputs.source_sha }}${{ inputs.mode == 'live' && '-live' || '' }}
   cancel-in-progress: false
 
 env:
@@ -148,7 +149,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: ${{ fromJSON(inputs.quick && '["shared","native"]' || '["shared","native","capture","browser"]') }}
+        lane: ${{ fromJSON(inputs.mode == 'live' && '["live"]' || inputs.quick && '["shared","native"]' || '["shared","native","capture","browser"]') }}
     env:
       CUA_E2E_SOURCE_SHA: ${{ inputs.source_sha }}
       CUA_E2E_WORKFLOW_SHA: ${{ github.sha }}
@@ -264,7 +265,7 @@ jobs:
           retention-days: 14
 
   certify:
-    if: ${{ always() && inputs.mode != 'lume' }}
+    if: ${{ always() && inputs.mode != 'lume' && inputs.mode != 'live' }}
     needs: [probe, matrix]
     name: hosted certification result
     runs-on: ubuntu-latest

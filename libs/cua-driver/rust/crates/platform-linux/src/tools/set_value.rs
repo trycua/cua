@@ -100,18 +100,24 @@ impl Tool for SetValueTool {
         // 1. Focus-free accessibility write on the exact snapshot object.
         let target = token.clone();
         let ax = spawn_blocking_bounded("set_value", foreground_budget(0), move || {
-            crate::atspi::set_value_token(pid, &target, &value_for_task)
+            crate::atspi::write_token_value(pid, &target, &value_for_task)
         })
         .await;
         let ax_error = match ax {
-            Ok(Ok(())) => {
+            Ok(Ok(option)) => {
                 let target = token.clone();
                 let readback =
                     tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&target))
                         .await
                         .ok()
                         .flatten();
-                return set_value_result(idx, &value, "ax", readback, None);
+                return set_value_result(
+                    idx,
+                    option.as_deref().unwrap_or(&value),
+                    "ax",
+                    readback,
+                    None,
+                );
             }
             Ok(Err(error)) if crate::atspi::native::is_no_value_route(&error) => error,
             Ok(Err(error)) if crate::atspi::native::is_no_such_option(&error) => {

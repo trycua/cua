@@ -102,9 +102,10 @@ impl Tool for HotkeyTool {
                 **`window_id`** (optional): explicit HWND when the pid owns more than one \
                 window; otherwise the pid's first visible window is used.\n\n\
                 Recognized modifiers: ctrl/control, shift, alt, win/windows. Non-modifier \
-                keys use the same vocabulary as `press_key` (return, tab, escape, \
-                up/down/left/right, space, delete, home, end, pageup, pagedown, f1-f12, \
-                letters, digits). Order: modifiers first, one non-modifier last.".into(),
+                keys use the same vocabulary as `press_key` (return/enter, tab, escape, \
+                backspace, up/down/left/right, space, delete, insert, home, end, pageup, \
+                pagedown, capslock, numlock, f1-f12, letters, digits). Order: modifiers \
+                first, one non-modifier last.".into(),
             input_schema: json!({
                 "type":"object","required":["keys"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),

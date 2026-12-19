@@ -108,9 +108,10 @@ impl Tool for PressKeyTool {
                 foreground delivery uses SendInput.\n\n\
                 Optional `window_id` selects a specific HWND when the pid owns more than one; \
                 without it the first visible top-level window for the pid is used.\n\n\
-                Key vocabulary: return, tab, escape, up/down/left/right, space, delete, home, \
-                end, pageup, pagedown, f1-f12, plus any letter or digit. Optional `modifiers` \
-                array takes ctrl/shift/alt/win. For true combinations (ctrl+c), `hotkey` is a \
+                Key vocabulary: return/enter, tab, escape, backspace, up/down/left/right, space, \
+                delete, insert, home, end, pageup, pagedown, capslock, numlock, f1-f12, plus any \
+                letter or digit. Optional `modifiers` array takes ctrl/shift/alt/win. For true \
+                combinations (ctrl+c), `hotkey` is a \
                 cleaner surface. A posted modifier never reaches GetKeyState, so background \
                 delivery of a key with modifiers returns background_unavailable instead of \
                 typing the bare key; retry it with delivery_mode:\"foreground\".\n\n\
@@ -125,7 +126,7 @@ impl Tool for PressKeyTool {
                     "session": cua_driver_core::tool_schema::session_schema(),
                     "scope":{"type":"string","enum":["window","desktop"],"description":"Use desktop with no pid/window_id to send the key to the current foreground application."},
                     "pid":{"type":"integer","description":"Target process ID."},
-                    "key":{"type":"string","description":"Key name (return, tab, escape, up, down, left, right, space, delete, home, end, pageup, pagedown, f1-f12, letter, digit)."},
+                    "key":{"type":"string","description":"Key name; see the Key vocabulary in the tool description."},
                     "modifiers":{"type":"array","items":{"type":"string"},"description":"Optional modifier names held while the key is pressed (ctrl/shift/alt/win)."},
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
                     "x":{"type":"number","description":"Window-local screenshot-pixel X — the element px action form: pixel-click there to focus, then send the key. Use when the key must go to a Chromium/Electron surface the UIA path can't focus. Pass with y, no element_token."},

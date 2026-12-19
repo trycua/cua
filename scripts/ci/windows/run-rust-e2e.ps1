@@ -75,11 +75,17 @@ if (Test-Path $sourceMarker) {
 if (-not [string]::IsNullOrWhiteSpace($env:CUA_E2E_SOURCE_SHA)) {
     $env:CUA_DRIVER_SOURCE_SHA = $env:CUA_E2E_SOURCE_SHA
 }
+# Only the two action hosts count toward the 80-cell floor. WebView2
+# contributes an embedded route on the Electron shard.
+$shared = $suite -in @("shared", "all")
+$runSharedChecks = $shared -and $env:CUA_E2E_SHARED_SHARD -ne "tauri"
 Remove-Item Env:CUA_E2E_EXPECTED_MIN_CELLS -ErrorAction SilentlyContinue
-if (($suite -in @("shared", "all")) -and
-    [string]::IsNullOrWhiteSpace($env:CUA_E2E_CELL_FILTER) -and
-    [string]::IsNullOrWhiteSpace($env:CUA_E2E_HARNESS_FILTER)) {
-    $env:CUA_E2E_EXPECTED_MIN_CELLS = "80"
+if ($shared -and [string]::IsNullOrWhiteSpace($env:CUA_E2E_CELL_FILTER)) {
+    if ($env:CUA_E2E_SHARED_SHARD -in @("electron", "tauri")) {
+        $env:CUA_E2E_EXPECTED_MIN_CELLS = "40"
+    } elseif ([string]::IsNullOrWhiteSpace($env:CUA_E2E_HARNESS_FILTER)) {
+        $env:CUA_E2E_EXPECTED_MIN_CELLS = "80"
+    }
 }
 
 if (-not $NoBuild) {
@@ -93,9 +99,11 @@ if (-not $NoBuild) {
     }
     if ($buildExit -ne 0) { throw "Rust driver build failed" }
     $fixtureTargets = switch ($suite) {
-        # The PR quick lane sets CUA_E2E_HARNESS_FILTER=electron: build only the
-        # harnesses it names, like the Linux runner does. Empty builds them all.
-        "shared" { @(@("electron", "tauri", "webview") | Where-Object { Test-HarnessWanted $_ }) }
+        # Preflight and the foreground sentinel always use Electron.
+        "shared" {
+            "electron"
+            @("tauri", "webview") | Where-Object { Test-HarnessWanted $_ }
+        }
         "native" { @("wpf", "winui3", "webview", "electron") }
         "capture" { @("wpf", "electron") }
         default { @("wpf", "winui3", "webview", "electron", "tauri") }
@@ -418,7 +426,7 @@ function Test-E2eRecordings {
 
 $script:FailureCount = 0
 
-if ($suite -in @("shared", "all")) {
+if ($runSharedChecks) {
     Invoke-CargoTest "protected permission prompt socket" @(
         "test", "-p", "cua-driver", "--test", "permission_prompt_authorization_test", "--",
         "--test-threads=1"
@@ -434,6 +442,9 @@ if ($suite -in @("shared", "all")) {
         "test", "-p", "cua-driver", "--test", "private_worker_test", "--",
         "--test-threads=1"
     )
+}
+
+if ($shared) {
     Invoke-CargoTest "shared behavior matrix" @(
         "test", "-p", "cua-driver-e2e", "--test", "cross_platform_behavior_test", "--",
         "--ignored", "--exact", "shared_web_action_matrix_is_state_verified",
@@ -498,7 +509,7 @@ if ($suite -in @("capture", "all")) {
     )
 }
 
-if ($suite -in @("shared", "all")) {
+if ($runSharedChecks) {
     Invoke-ComputerHistoryGate
 }
 

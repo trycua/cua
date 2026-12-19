@@ -445,7 +445,9 @@ pub fn current_position(key: &str) -> Option<(f64, f64)> {
 }
 
 /// Clicks can place the cursor without updating the move registry. Use the
-/// applied hotspot, including during a glide, when this session has a renderer.
+/// applied hotspot, including during a glide, once this session's cursor is
+/// placed. Until then use the registry: a first keyboard action records its
+/// point there before the overlay thread applies the queued snap.
 pub(crate) fn session_hotspot(key: &str, remembered: Option<(f64, f64)>) -> Option<(f64, f64)> {
     read_render(|map| session_hotspot_in(map, key, remembered)).unwrap_or(remembered)
 }
@@ -455,10 +457,11 @@ fn session_hotspot_in(
     key: &str,
     remembered: Option<(f64, f64)>,
 ) -> Option<(f64, f64)> {
-    match map.cursors.get(key) {
-        Some(state) => cursor_sample(state).map(|(x, y, _)| (x, y)),
-        None => remembered,
-    }
+    map.cursors
+        .get(key)
+        .and_then(cursor_sample)
+        .map(|(x, y, _)| (x, y))
+        .or(remembered)
 }
 
 /// Seed a brand-new (sentinel-positioned) cursor at an on-screen start point
@@ -1963,7 +1966,7 @@ mod tests {
     }
 
     #[test]
-    fn session_hotspot_distinguishes_missing_and_unplaced_cursors() {
+    fn session_hotspot_uses_the_registry_until_the_session_cursor_is_placed() {
         let mut map = empty_map();
         map.apply_msg(move_msg("default", 60.0, 50.0));
         settle(&mut map);
@@ -1971,8 +1974,11 @@ mod tests {
         let remembered = Some((14.0, 22.0));
         assert_eq!(session_hotspot_in(&map, "other", None), None);
         assert_eq!(session_hotspot_in(&map, "other", remembered), remembered);
+        // Enabling creates an unplaced entry. A keyboard action's registry
+        // point stands until the overlay thread applies its queued snap.
         map.cursor_mut("other").unwrap();
-        assert_eq!(session_hotspot_in(&map, "other", remembered), None);
+        assert_eq!(session_hotspot_in(&map, "other", None), None);
+        assert_eq!(session_hotspot_in(&map, "other", remembered), remembered);
     }
 
     #[test]

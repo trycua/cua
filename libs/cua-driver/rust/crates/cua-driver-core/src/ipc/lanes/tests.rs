@@ -24,6 +24,41 @@ async fn cancelled_partial_reads_resume_and_incomplete_commands_never_run() {
 }
 
 #[test]
+fn malformed_or_duplicate_commands_neither_initialize_nor_interrupt_the_actor() {
+    let mut commands = Commands::default();
+    let mut dispatch = |req, id| commands.admit(serde_json::from_value(req).unwrap(), id);
+    let active = json!(3);
+    for id in [
+        json!([]),
+        json!({}),
+        json!(true),
+        json!(2.5),
+        active.clone(),
+    ] {
+        for method in ["initialize", "stop"] {
+            let req = json!({"id":id,"method":method,"jsonrpc":"2.0"});
+            assert!(matches!(
+                dispatch(req, Some(&active)),
+                Err(Response {
+                    id: Value::Null,
+                    ..
+                })
+            ));
+        }
+    }
+    assert!(dispatch(json!({"id":1,"method":"initialize","jsonrpc":"1.0"}), None).is_err());
+    assert!(dispatch(json!({"id":2,"method":"ping","jsonrpc":"2.0"}), None).is_err());
+    assert!(matches!(
+        dispatch(
+            json!({"jsonrpc":"1.0","method":"notifications/cancelled",
+            "params":{"requestId":3}}),
+            Some(&active)
+        ),
+        Ok(Dispatch::Ignore)
+    ));
+}
+
+#[test]
 fn commands_distinguish_ids_stop_and_cancel_without_a_backlog() {
     let mut commands = Commands::default();
     let mut dispatch = |req, id| commands.admit(serde_json::from_value(req).unwrap(), id);

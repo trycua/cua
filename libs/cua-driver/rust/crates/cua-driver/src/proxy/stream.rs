@@ -236,12 +236,8 @@ pub(crate) async fn relay(
         if let Some(id) = &req.id {
             // Invalid envelopes get an uncorrelated null-id error. Never
             // put such an id in the table that drains on stdin EOF.
-            if req.jsonrpc != "2.0" || !cua_driver_core::mcp_wire::valid_request_id(&req) {
-                error(Response::error(
-                    Value::Null,
-                    -32600,
-                    "Invalid JSON-RPC request",
-                ))?;
+            if let Err(reply) = cua_driver_core::mcp_wire::validate_request_envelope(&req) {
+                error(reply)?;
                 continue;
             }
             // The native watch isn't an MCP capability. Keep the existing

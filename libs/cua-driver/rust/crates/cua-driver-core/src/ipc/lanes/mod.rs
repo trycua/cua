@@ -21,7 +21,7 @@ pub use ring::{Frame, FrameReader, FrameWriter, PixelFormat, TargetEpoch, CAPACI
 use super::{ConnectPolicy, LocalIpcStream};
 use crate::{
     daemon::DaemonResponse,
-    mcp_wire::{ProtocolEra, ProtocolSession},
+    mcp_wire::{validate_request_envelope, ProtocolEra, ProtocolSession},
     protocol::{Request, Response},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -190,9 +190,10 @@ pub enum Dispatch {
 
 impl Commands {
     pub fn admit(&mut self, req: Request, active: Option<&Value>) -> Result<Dispatch, Response> {
-        let Some(id) = req.id.clone() else {
+        let Some(id) = &req.id else {
             return Ok(
-                if req.method == "notifications/cancelled"
+                if req.jsonrpc == "2.0"
+                    && req.method == "notifications/cancelled"
                     && active.is_some()
                     && req.params.as_ref().and_then(|p| p.get("requestId")) == active
                 {
@@ -202,22 +203,25 @@ impl Commands {
                 },
             );
         };
-        let era = self.0.validate(&req)?;
-        if active == Some(&id) {
+        // Invalid and duplicate requests must not mutate the negotiation
+        // state, cancel a turn or make an uncorrelatable receipt.
+        validate_request_envelope(&req)?;
+        if active == Some(id) {
             return Err(Response::error(
                 Value::Null,
                 -32600,
                 "duplicate in-flight request id",
             ));
         }
+        let era = self.0.validate(&req)?;
         let stop = req.method == "stop"
             || (req.method == "tools/call"
                 && req.params.as_ref().is_some_and(|p| {
                     p["name"] == "computer" && p["arguments"] == json!({"stop":true})
                 }));
         let admitted = Admitted {
+            id: id.clone(),
             request: req,
-            id,
             era,
         };
         Ok(if stop {

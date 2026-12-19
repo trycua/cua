@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+#![cfg(target_os = "linux")]
+
 // One native consumer for both daemon builds. Verify every payload. Issue
 // commands on an independent task so a slow read never delays the next send.
 mod stats;

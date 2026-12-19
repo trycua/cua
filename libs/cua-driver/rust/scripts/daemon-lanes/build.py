@@ -7,6 +7,7 @@ import argparse
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -44,6 +45,8 @@ def instrument(src):
 
 
 def build(output, revision, probe, plain):
+    if not plain and sys.platform != "linux":
+        raise SystemExit("The replay probe and process counters require Linux and procfs.")
     output.mkdir(parents=True, exist_ok=True)
     ref = subprocess.check_output(
         ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"], cwd=ROOT, text=True

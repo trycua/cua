@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+#![cfg(target_os = "linux")]
+
 // Linked only into the disposable benchmark binaries, including the probe.
 // Count requested bytes, including the new size on realloc, not live bytes.
 use std::alloc::{GlobalAlloc, Layout, System};

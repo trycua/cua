@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+#![cfg(target_os = "linux")]
+
 // Injected only into disposable source exports. Replace capture at the
 // publisher, before coalescing, JSON conversion or handoff in either build.
 use super::{preview, Live};

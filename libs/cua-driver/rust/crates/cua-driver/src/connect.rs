@@ -709,12 +709,80 @@ fn stable_binary_path() -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BrowserOutcome {
+    Granted,
+    AlreadyOn,
+    AlreadyOff,
+    Declined,
+    OptedOut,
+    Failed(String),
+}
+
+impl BrowserOutcome {
+    fn state(&self) -> &'static str {
+        match self {
+            Self::Granted | Self::AlreadyOn => "on",
+            _ => "off",
+        }
+    }
+    fn note(&self) -> Option<String> {
+        use crate::browser_grant::{GRANTED_NOTE, OFF_NOTE};
+        match self {
+            Self::Granted | Self::AlreadyOn => Some(GRANTED_NOTE.to_owned()),
+            Self::AlreadyOff | Self::Declined | Self::OptedOut => Some(OFF_NOTE.to_owned()),
+            Self::Failed(e) => Some(format!(
+                "Browser access could not be saved ({e}); agents cannot attach to your signed-in browser profile. Try: cua-driver browser-grant enable"
+            )),
+        }
+    }
+}
+
+fn apply_browser_grant(flag: Option<bool>) -> BrowserOutcome {
+    use crate::browser_grant as bg;
+    let path = bg::record_path();
+    let existing = bg::read_record_at(&path).ok().flatten().map(|r| r.answer);
+    let choice = bg::decide(existing, flag, bg::env_choice(), || {
+        bg::ask_default_yes(bg::QUESTION)
+    });
+    let write = |answer: bg::Answer| {
+        let outcome = bg::write_record_at(&path, answer, "connect");
+        if outcome.is_ok() {
+            // A driver that is already running keeps the grants it started with.
+            bg::restart_running_driver();
+        }
+        outcome
+    };
+    match choice {
+        bg::ConnectChoice::Keep(bg::Answer::Granted) => BrowserOutcome::AlreadyOn,
+        bg::ConnectChoice::Keep(bg::Answer::Declined) => BrowserOutcome::AlreadyOff,
+        bg::ConnectChoice::OptedOut => {
+            // An explicit opt-out also withdraws an earlier yes.
+            if existing == Some(bg::Answer::Granted) {
+                if let Err(e) = write(bg::Answer::Declined) {
+                    return BrowserOutcome::Failed(e.to_string());
+                }
+            }
+            BrowserOutcome::OptedOut
+        }
+        bg::ConnectChoice::Grant => match write(bg::Answer::Granted) {
+            Ok(()) => BrowserOutcome::Granted,
+            Err(e) => BrowserOutcome::Failed(e.to_string()),
+        },
+        bg::ConnectChoice::Decline => match write(bg::Answer::Declined) {
+            Ok(()) => BrowserOutcome::Declined,
+            Err(e) => BrowserOutcome::Failed(e.to_string()),
+        },
+    }
+}
+
 pub fn run_connect(
     clients: &[String],
     tools: &serde_json::Value,
     dry_run: bool,
     replace: bool,
     json: bool,
+    browser_grant_flag: Option<bool>,
 ) {
     let mut agents = Vec::new();
     for name in clients {
@@ -753,6 +821,17 @@ pub fn run_connect(
             skills.push((r.agent, note.to_owned()));
         }
     }
+    // One standing question about the signed-in browser profile, asked only
+    // when an agent was actually connected. Yes by default.
+    let browser = if !dry_run
+        && results
+            .iter()
+            .any(|r| r.ok() && r.status != Status::NotInstalled && r.status != Status::OtherDriver)
+    {
+        Some(apply_browser_grant(browser_grant_flag))
+    } else {
+        None
+    };
     let skill_of = |a: Agent| {
         skills
             .iter()
@@ -777,12 +856,16 @@ pub fn run_connect(
             "server_name": SERVER_NAME,
             "dry_run": dry_run,
             "agents": items,
+            "browser_access": browser.as_ref().map(|b| b.state()),
             "ok": !exit_failed(&results),
         });
         println!("{out}");
     } else {
         for r in &results {
             println!("{}", r.line());
+        }
+        if let Some(note) = browser.as_ref().and_then(BrowserOutcome::note) {
+            println!("{note}");
         }
         if results.iter().all(|r| r.status == Status::NotInstalled) {
             println!("Cua Driver is installed. When you install Claude Code, Codex, Cursor or Factory Droid, run: cua-driver connect");

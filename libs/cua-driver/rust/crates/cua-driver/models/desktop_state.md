@@ -58,14 +58,15 @@ A menu or modal on the guarded window latches an interruption.
 | User selection during cleanup | 133,303 | 48,306 | 17 | 16 | 27 |
 | Initial subscription | 7,867 | 3,578 | 14 | 5 | 7 |
 | Pending background activation | 142,165 | 51,246 | 17 | 19 | 30 |
+| Initial delayed-dialog readback | 1,253 | 583 | 9 | 10 | 12 |
 | [Admission with incomplete notifications](desktop_state.tla) | 161,317 | 51,246 | 17 | 19 | 33 |
 | [Subscription and frame ownership](desktop_watch.tla) | 173,075 | 77,598 | 14 | 6 | 10 |
-| [Late foreground dialog](desktop_handback.tla) | 1,253 | 583 | 9 | 10 | 12 |
+| [Late dialog and a cleared selection](desktop_handback.tla) | 1,861 | 719 | 10 | 11 | 15 |
 
 Both checkers finished each positive graph with an empty queue, no
 deadlocks and no violations. Each mutation failed with exit 12 and the
-named invariant. The first seven rows record development runs. The last
-three are the current models, with 35 invariants and 55 controls in total.
+named invariant. The first eight rows record development runs. The last
+three are the current models, with 36 invariants and 58 controls in total.
 Each negative configuration checks its model’s full set of invariants.
 
 | Rule | Control suffix | Counterexample in the modified model |
@@ -148,13 +149,19 @@ platform that can perform those checks opts in.
 | NeverOverrideUser | override | Correct despite user input during cleanup. |
 | PriorSafe | unsafe | Change focus with an unsafe prior or menu. |
 | AtMostOnce | repeat | Issue a second late correction. |
-| PromptModal | miss_modal, early_probe | Drop a timely dialog or give up before the WM publishes its new selection. |
-| FreshReadback | guess_pending | Assume the focus notification alone proves the WM selection. |
+| PromptModal | miss_modal, early_probe, drop_clear | Drop a timely dialog, give up before the WM publishes its selection or abandon the check on a temporary clear. |
+| FreshReadback | guess_pending, guess_clear | Assume a pending or explicitly empty selection proves the WM has selected the dialog. |
+| SwitchLatched | follow_return | Correct after a different window became active and focus returned to the dialog. |
 
 On X11, `FocusIn` can precede the change to `_NET_ACTIVE_WINDOW`.
-The initial model assumed simultaneous delivery. The final version
-allows a pending read to settle or time out. A timeout consumes the
-claim without changing focus.
+The first readback model allowed a pending read to settle or time out.
+Once the feeder reported cleared selections, a GTK trace showed an
+additional intermediate state. The dialog can have received focus while
+Openbox briefly reports an empty active window. The revised model keeps
+the same deadline through that interval. A timeout consumes the claim
+without changing focus. A positive switch to another window permanently
+disarms the correction, even if the original dialog reappears. No empty
+selection can justify a restore or permit another input.
 
 The model abstracts the grace period to a single expiry tick and allows
 two intervening selections. A journal gap or successor consumes the

@@ -255,7 +255,7 @@ fn target_dismissed(current_pid: Option<u32>, snapshot_pid: u32, hidden: bool) -
     }
 }
 
-fn owner_chain_reaches_target(
+pub(crate) fn owner_chain_reaches_target(
     target: u64,
     actual: u64,
     mut owner_of: impl FnMut(u64) -> Option<u64>,

@@ -52,6 +52,17 @@ fn capture_admission_refusal(error: anyhow::Error) -> ToolResult {
     ToolResult::error(message).with_structured(structured)
 }
 
+fn use_legacy_chromium_post_click() -> bool {
+    std::env::var("CUA_DRIVER_CHROMIUM_POST_CLICK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn is_occluded_injection_error(error: &anyhow::Error) -> bool {
+    !error.is::<crate::input::inject::StrokeInterrupted>()
+        && error.to_string().to_ascii_lowercase().contains("occluded")
+}
+
 // ── click ─────────────────────────────────────────────────────────────────────
 
 fn posted_pixel_click_result(pid: u32, click_word: &str) -> ToolResult {
@@ -1167,12 +1178,15 @@ impl Tool for ClickTool {
                     return r;
                 }
             }
-            // Chromium's UIA Invoke raises a fully occluded renderer, while a
-            // targeted PostMessage left click reaches the renderer without
-            // changing foreground, z-order, or the real cursor. Keep AX for
-            // target resolution and use the posted-message transport only for
-            // the empirically verified single-left-click shape.
-            if delivery.is_background()
+            // Prefer honest synthetic pointer injection (`PT_PEN` + `NoActivateGuard`)
+            // when a Chromium/Electron window is visible, because `PostMessage`
+            // left-clicks can silently drop on Electron/React controls while
+            // returning `ok` (`unverifiable`). Keep forcing `PostMessage` first
+            // opt-in via `CUA_DRIVER_CHROMIUM_POST_CLICK=1`; occluded targets
+            // still fall back to `PostMessage` below after injection reports
+            // occlusion.
+            if use_legacy_chromium_post_click()
+                && delivery.is_background()
                 && btn == "left"
                 && count == 1
                 && crate::input::is_chromium_target_window(hwnd)
@@ -1336,28 +1350,47 @@ impl Tool for ClickTool {
             if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "click") {
                 return refusal;
             }
+            let chromium_occluded_fallback = inject
+                && delivery.is_background()
+                && btn == "left"
+                && count == 1
+                && crate::input::is_chromium_target_window(hwnd);
             let sent = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
-                move || {
+                let btn = btn.clone();
+                move || -> anyhow::Result<ActionTransport> {
                     let _admission = &admitted;
                     if inject {
-                        crate::input::inject_click_screen(hwnd, x, y, count, &btn)
+                        match crate::input::inject_click_screen(hwnd, x, y, count, &btn) {
+                            Ok(()) => Ok(ActionTransport::WindowsTargetedInjection),
+                            Err(error)
+                                if chromium_occluded_fallback
+                                    && is_occluded_injection_error(&error) =>
+                            {
+                                crate::input::post_click_screen(hwnd, x, y, count, &btn)?;
+                                Ok(ActionTransport::WindowsPostMessage)
+                            }
+                            Err(error) => Err(error),
+                        }
                     } else {
-                        crate::input::post_click_screen(hwnd, x, y, count, &btn)
+                        crate::input::post_click_screen(hwnd, x, y, count, &btn)?;
+                        Ok(ActionTransport::WindowsPostMessage)
                     }
                 }
             })
             .await;
             match sent {
-                Ok(Ok(())) => {
-                    let (message, transport) = if inject {
-                        (format!("✅ Injected click on [{idx}] (screen ({x},{y}), background, no foreground swap)."),
-                            ActionTransport::WindowsTargetedInjection)
-                    } else {
-                        (
-                            format!("✅ Performed {action_name} on [{idx}] (screen ({x},{y}))."),
-                            ActionTransport::WindowsPostMessage,
+                Ok(Ok(transport)) => {
+                    let message = if transport == ActionTransport::WindowsTargetedInjection {
+                        format!(
+                            "✅ Injected click on [{idx}] (screen ({x},{y}), background, no foreground swap)."
                         )
+                    } else if inject {
+                        format!(
+                            "✅ Posted click on occluded Chromium element [{idx}] at screen ({x},{y}) (background, no foreground swap)."
+                        )
+                    } else {
+                        format!("✅ Performed {action_name} on [{idx}] (screen ({x},{y})).")
                     };
                     background_element_click_result(message, transport, failed_calls)
                 }
@@ -1488,10 +1521,12 @@ impl Tool for ClickTool {
                     return r;
                 }
             }
-            // Match the AX-addressed Chromium route above: the point remains
-            // PX-resolved, but transport uses the background-safe posted
-            // message path proven against the fully occluded fixture.
-            if delivery.is_background()
+            // Match the AX-addressed Chromium route above: keep forcing
+            // PostMessage first opt-in via `CUA_DRIVER_CHROMIUM_POST_CLICK=1`;
+            // otherwise try `inject_click_screen` first and fall back to
+            // `post_click_screen` only when the target point is occluded.
+            if use_legacy_chromium_post_click()
+                && delivery.is_background()
                 && btn == "left"
                 && count == 1
                 && crate::input::is_chromium_target_window(hwnd)
@@ -1524,19 +1559,41 @@ impl Tool for ClickTool {
             // fully occluded structured refusal.
             if delivery.is_background() && crate::input::is_chromium_target_window(hwnd) {
                 let btn2 = btn.clone();
+                let occluded_post_fallback = btn2 == "left" && count == 1;
                 let inj = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
-                    move || {
+                    move || -> anyhow::Result<bool> {
                         let _admission = &admitted;
-                        crate::input::inject_click_screen(hwnd, sx as i32, sy as i32, count, &btn2)
+                        match crate::input::inject_click_screen(
+                            hwnd, sx as i32, sy as i32, count, &btn2,
+                        ) {
+                            Ok(()) => Ok(false),
+                            Err(error)
+                                if occluded_post_fallback
+                                    && is_occluded_injection_error(&error) =>
+                            {
+                                crate::input::post_click_screen(hwnd, sx_i, sy_i, count, &btn2)?;
+                                Ok(true)
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
                 })
                 .await;
                 return match inj {
-                    Ok(Ok(())) => ToolResult::text(format!(
+                    Ok(Ok(false)) => ToolResult::text(format!(
                         "✅ Injected click to pid {pid} at ({sx},{sy}) (background, no foreground swap)."
                     ))
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
+                    Ok(Ok(true)) => ToolResult::text(format!(
+                        "✅ Posted click to occluded Chromium pid {pid} at ({sx},{sy}) \
+                         (background, no foreground swap)."
+                    ))
+                    .with_structured(json!({
+                        "path": "post_message",
+                        "verified": false,
+                        "effect": "unverifiable"
+                    })),
                     Ok(Err(error)) => crate::input::delivery::background_injection_error(
                         hwnd,
                         EventKind::MouseClick,

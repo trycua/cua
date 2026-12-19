@@ -31,25 +31,32 @@ an unconfirmed outcome.
 
 Both EveryState 0.3.1 and Java TLC 2.19 (tla2tools 1.7.4) ran with
 deadlock detection enabled. The first run preceded the Rust implementation.
-The second added passive background ownership. The last separates an
+The second added passive background ownership. The third separates an
 in-flight programmatic redirect from a user's switch and models the Stop
-acknowledgement separately from revocation.
+acknowledgement separately from revocation. The final focus model splits
+out the recovery worker and distinguishes an unrelated event from an
+invalidation. The subscription model preceded the live wait changes.
 
 | Model | Generated | Distinct | Depth | Invariants | Mutations |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Initial | 54,622 | 24,576 | 17 | 13 | 20 |
 | Passive guard | 55,224 | 24,846 | 17 | 14 | 21 |
 | Cancellation and redirect | 63,450 | 26,674 | 17 | 15 | 23 |
+| [Target proof and worker handoff](desktop_state.tla) | 114,181 | 41,846 | 17 | 15 | 26 |
+| [Subscription and frame ownership](desktop_watch.tla) | 7,867 | 3,578 | 14 | 5 | 7 |
 
 Both checkers finished each positive graph with an empty queue, no
 deadlocks and no violations. Each mutation failed with exit 12 and the
-named invariant. The negative
-configurations run the same full invariant list as the positive one.
+named invariant. The first three rows record development runs. The last
+two are the current models, with 20 invariants and 33 controls in total.
+Each negative configuration checks its model’s full set of invariants.
 
 | Rule | Control suffix | Counterexample in the modified model |
 | --- | --- | --- |
 | MonotoneEpoch | skip_event | Publish a structural event without advancing the epoch. |
 | FreshAtSend | skip_recheck | Check, receive a structural event, then use the old ticket. |
+| FreshAtSend | reticket | Promote a geometry change without rechecking the target. |
+| FreshAtSend | launder | Let an unrelated event revive a stale proof. |
 | DamageIsNotDelivery | damage_receipt | Credit a repaint as delivery. |
 | WallBound | reset_clock | Send twice with gaps below the idle limit and stay open at the wall limit. |
 | IdleBound | heartbeat | Let two ticks elapse without sending and keep permission. |
@@ -58,6 +65,7 @@ configurations run the same full invariant list as the positive one.
 | InterruptionLatched | retry | Cancel, observe the target again and resume the interrupted program. |
 | NoLateInput | send_after_drop | Queue, cancel, then send from the surviving worker. |
 | DrainBeforeCleanup | early_cleanup | Cancel a queued worker and clean up while it is still live. |
+| DrainBeforeCleanup | forget_up | Start restoring while a recovery worker still owes a release. |
 | RestoreOwed | forget_prior | Lose the saved foreground and release without requesting its return. |
 | ProtectMenu | menu | Receive a menu event and restore over the menu. |
 | ProtectPrior | unsafe_prior | Restore a closed or blocked prior window. |
@@ -69,6 +77,23 @@ configurations run the same full invariant list as the positive one.
 | CancellationDrained | ack_busy | Acknowledge Stop while a native worker still owes cleanup. |
 | RetiredGuardIsInert | reuse_guard | Revive a passive guard that expired or was superseded. |
 
+The second model covers a subscriber racing two authorized producers that
+can reuse a window ID. A two-entry journal and up to three structural
+changes force an overflow. Its reference log is unbounded within the graph.
+The runtime keeps 128 structural events and coalesces repaint and cursor
+updates. A gap requires a fresh snapshot. A frame belongs to its producer,
+and only a new observation can replace the actor’s anchor.
+
+| Rule | Control suffix | Counterexample in the modified model |
+| --- | --- | --- |
+| NoLostWake | late_arm, drop_wake | Publish between check and park, or after park, without a wake. |
+| OrderedOrRefresh | partial, reverse | Deliver a truncated history on overflow or two events out of order. |
+| ScopedFrames | foreign_frame | Advance an authorized subscription for a different producer. |
+| StableActorAnchor | rebase | Treat a preview as the last observed view. |
+| OnlyStructureChangesEpoch | paint_epoch | Invalidate a native proof on every repaint. |
+
+## Reproduction
+
 From the repository root, with EveryState on PATH, run the following.
 The repository runner checks the TLC jar hash and the expected verdict in
 each manifest row.
@@ -77,12 +102,16 @@ each manifest row.
 set -eu
 skill=.cursor/skills/formally-verify-cua-driver
 "$skill/scripts/check-models.sh" desktop_state
+"$skill/scripts/check-models.sh" desktop_watch
 while IFS=$'\t' read -r spec cfg expected; do
-    [ "$spec" = cua-driver/desktop_state.tla ] || continue
+    case "$spec" in
+        cua-driver/desktop_state.tla|cua-driver/desktop_watch.tla) ;;
+        *) continue ;;
+    esac
     log=$(mktemp)
     rc=0
     (cd libs/cua-driver/rust/crates/cua-driver/models &&
-        everystate -workers 1 -config "$cfg" desktop_state.tla) >"$log" 2>&1 || rc=$?
+        everystate -workers 1 -config "$cfg" "$(basename "$spec")") >"$log" 2>&1 || rc=$?
     if [ "$expected" = pass ]; then
         test "$rc" = 0
         grep -F 'Model checking completed. No error has been found.' "$log"
@@ -97,13 +126,16 @@ done < "$skill/models.tsv"
 
 ## Boundary of the result
 
-The model starts after a native target proof. It covers active foreground,
+The focus model starts after native activation. It covers active foreground,
 borrowed foreground and an armed background guard on one desktop lane.
 There are up to two sends, two delivered structural events, a repaint and
 two focus replies. An unrelated reply can precede the matching one. The
 small clock uses three ticks for total time and two for idle time so that
 each limit can independently expire. These are ordering abstractions.
-Runtime deadlines use monotonic time and need real timer tests.
+The runtime uses monotonic clocks at admission and in the independent
+deadline worker. An unrelated notification can advance a current ticket.
+The separate validity bit in the model witnesses an intervening change even
+when a mutated ticket is promoted to the latest epoch.
 
 The redirect event abstracts an in-flight background action followed by
 an app switch with positive evidence of no new user input. A third-party

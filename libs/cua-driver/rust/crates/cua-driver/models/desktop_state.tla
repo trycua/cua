@@ -9,13 +9,15 @@
 EXTENDS Naturals
 CONSTANT Mutation
 VARIABLES mode, phase, worker, sends, age, idle, cause,
-          published, epoch, ticket, focus, menu, priorSafe, painted,
+          published, epoch, ticket, valid, focus, menu, priorSafe, painted,
           used, delivered, request, result
 clock == <<age, idle>>
 lane == <<mode, phase, worker, sends, clock, cause>>
 desktop == <<published, epoch, focus, menu, priorSafe, painted>>
 audit == <<used, delivered, request, result>>
-vars == <<lane, desktop, ticket, audit>>
+proof == <<ticket, valid>>
+vars == <<lane, desktop, proof, audit>>
+Busy == worker # "none"
 Open == phase \in {"Ready", "Checked", "Sent"}
 Prior == IF mode = "active" THEN "target" ELSE "prior"
 BackgroundOwner == focus \in {"target","dialog"}
@@ -26,9 +28,9 @@ Wall == 3
 Gap == 2
 Init ==
     /\ mode \in {"active", "borrowed", "background"}
-    /\ phase = "Ready" /\ worker = FALSE /\ sends = 0
+    /\ phase = "Ready" /\ worker = "none" /\ sends = 0
     /\ age = 0 /\ idle = 0 /\ cause = ""
-    /\ published = 0 /\ epoch = 0 /\ ticket = 0
+    /\ published = 0 /\ epoch = 0 /\ ticket = 0 /\ valid = TRUE
     /\ focus = IF mode = "background" THEN "prior" ELSE "target"
     /\ menu = FALSE /\ priorSafe = TRUE /\ painted = FALSE
     /\ used = "none" /\ delivered = "none" /\ request = 0 /\ result = ""
@@ -43,6 +45,12 @@ Publish(e) ==
     /\ e # "redirect" \/ mode = "background"
     /\ published' = published + 1
     /\ epoch' = IF Mutation = "skip_event" THEN epoch ELSE epoch + 1
+    \* Only an already current proof may follow an unrelated notification.
+    \* valid is an independent witness of a structural change since Check.
+    /\ valid' = (valid /\ e # "structure")
+    /\ ticket' = IF (ticket = epoch \/ Mutation = "launder")
+                    /\ (e = "unrelated" \/ (e = "structure" /\ Mutation = "reticket"))
+                 THEN epoch + 1 ELSE ticket
     /\ focus' = CASE e = "steal" -> "other"
                   [] e = "redirect" -> "redirect"
                   [] e = "modal" -> "dialog"
@@ -57,45 +65,50 @@ Publish(e) ==
                       ELSE IF e = "target" /\ cause # "" /\ Mutation = "retry"
                       THEN "Ready" ELSE phase
     /\ delivered' = IF phase = "Sent" /\ e = "modal" THEN "owned" ELSE delivered
-    /\ UNCHANGED <<mode, worker, sends, clock, ticket, painted, used, request, result>>
+    /\ UNCHANGED <<mode, worker, sends, clock, painted, used, request, result>>
 Damage ==
     /\ Open /\ ~painted /\ painted' = TRUE
     /\ delivered' = IF Mutation = "damage_receipt" THEN "paint" ELSE delivered
-    /\ UNCHANGED <<lane, published, epoch, focus, menu, priorSafe, ticket, used, request, result>>
+    /\ UNCHANGED <<lane, published, epoch, focus, menu, priorSafe, proof, used, request, result>>
 
 \* Check is a fresh native read. Queuing is deliberately separate from
 \* sending. Only a native send resets idle. Neither checks nor paints do.
 Check ==
-    /\ phase = "Ready" /\ phase' = "Checked" /\ worker' = TRUE
-    /\ ticket' = epoch
+    /\ phase = "Ready" /\ phase' = "Checked" /\ worker' = "busy"
+    /\ ticket' = epoch /\ valid' = TRUE
     /\ UNCHANGED <<mode, sends, clock, cause, desktop, audit>>
 Send ==
-    /\ phase = "Checked" \/ (phase = "Yield" /\ worker /\ Mutation = "send_after_drop")
+    /\ phase = "Checked" \/ (phase = "Yield" /\ Busy /\ Mutation = "send_after_drop")
     /\ ticket = epoch \/ Mutation = "skip_recheck"
     /\ phase' = (IF phase = "Yield" THEN "Yield" ELSE "Sent") /\ sends' = sends + 1 /\ idle' = 0
-    /\ used' = IF phase = "Yield" THEN "revoked" ELSE IF ticket # published THEN "stale" ELSE "fresh"
-    /\ UNCHANGED <<mode, worker, age, cause, desktop, ticket, delivered, request, result>>
+    /\ used' = IF phase = "Yield" THEN "revoked" ELSE IF ~valid \/ ticket # published THEN "stale" ELSE "fresh"
+    /\ UNCHANGED <<mode, worker, age, cause, desktop, proof, delivered, request, result>>
 Refuse ==
     /\ phase = "Checked" /\ ticket # epoch
     /\ phase' = "Yield" /\ cause' = "stale"
-    /\ UNCHANGED <<mode, worker, sends, clock, desktop, ticket, audit>>
+    /\ UNCHANGED <<mode, worker, sends, clock, desktop, proof, audit>>
+\* A failed key or button release can outlive its original worker. The
+\* recovery worker inherits the same drain obligation until it sends up.
+Handoff ==
+    /\ worker = "busy" /\ phase \in {"Sent","Yield"} /\ worker' = "up"
+    /\ UNCHANGED <<mode, phase, sends, clock, cause, desktop, proof, audit>>
 Drain ==
-    /\ worker /\ phase \in {"Sent","Yield"} /\ worker' = FALSE
+    /\ Busy /\ phase \in {"Sent","Yield"} /\ worker' = "none"
     /\ phase' = IF phase = "Yield" \/ sends = 2 THEN "Yield" ELSE "Ready"
-    /\ UNCHANGED <<mode, sends, clock, cause, desktop, ticket, audit>>
+    /\ UNCHANGED <<mode, sends, clock, cause, desktop, proof, audit>>
 Stop(reason) ==
     /\ Open /\ cause = "" /\ cause' = reason
     /\ phase' = IF Mutation = reason THEN phase
-                ELSE IF mode = "background" /\ reason = "end" /\ ~worker /\ sends > 0
+                ELSE IF mode = "background" /\ reason = "end" /\ ~Busy /\ sends > 0
                      THEN "Watching" ELSE "Yield"
-    /\ UNCHANGED <<mode, worker, sends, clock, desktop, ticket, audit>>
+    /\ UNCHANGED <<mode, worker, sends, clock, desktop, proof, audit>>
 \* A quiet background action can return without occupying the input lane.
 \* A new action, user intent or expiry disarms the passive reaction. An
 \* already delivered focus loss instead goes through the normal drain.
 Retire ==
     /\ phase = "Watching" /\ result' = "retired"
     /\ phase' = IF Mutation = "reuse_guard" THEN "Yield" ELSE "Done"
-    /\ UNCHANGED <<mode, worker, sends, clock, cause, desktop, ticket,
+    /\ UNCHANGED <<mode, worker, sends, clock, cause, desktop, proof,
                    used, delivered, request>>
 Tick ==
     /\ Open /\ mode = "borrowed" /\ age < Wall
@@ -103,12 +116,13 @@ Tick ==
     /\ phase' = IF (age' >= Wall /\ Mutation # "reset_clock")
                    \/ (idle' >= Gap /\ Mutation # "heartbeat")
                 THEN "Yield" ELSE phase
-    /\ UNCHANGED <<mode, worker, sends, cause, desktop, ticket, audit>>
+    /\ UNCHANGED <<mode, worker, sends, cause, desktop, proof, audit>>
 
 \* The last worker (including key-up / button-up) hands off to cleanup.
 \* In the menu case the application owns focus and the loan ends here.
 Cleanup ==
-    /\ phase = "Yield" /\ (~worker \/ Mutation = "early_cleanup")
+    /\ phase = "Yield" /\ (~Busy \/ Mutation = "early_cleanup"
+                            \/ (worker = "up" /\ Mutation = "forget_up"))
     /\ LET restore == (Owes /\ Mutation # "forget_prior")
                       \/ (menu /\ Mutation = "menu")
                       \/ (~priorSafe /\ Mutation = "unsafe_prior")
@@ -117,7 +131,7 @@ Cleanup ==
        IN /\ phase' = IF restore THEN "Restoring" ELSE "Done"
           /\ request' = epoch
           /\ result' = IF restore THEN "" ELSE "yielded"
-    /\ UNCHANGED <<mode, worker, sends, clock, cause, desktop, ticket, used, delivered>>
+    /\ UNCHANGED <<mode, worker, sends, clock, cause, desktop, proof, used, delivered>>
 \* A positive readback or matching focus notification after the request.
 \* An unrelated event may precede confirmation. Timeout is never success.
 Reply(f) ==
@@ -126,25 +140,25 @@ Reply(f) ==
     /\ phase' = IF f = Prior \/ Mutation = "wrong_event" THEN "Done" ELSE phase
     /\ result' = IF phase' = "Done" THEN "confirmed" ELSE ""
     /\ UNCHANGED <<mode, worker, sends, clock, cause, menu, priorSafe, painted,
-                   ticket, used, delivered, request>>
+                   proof, used, delivered, request>>
 Timeout ==
     /\ phase = "Restoring" /\ phase' = "Done"
     /\ result' = IF Mutation \in {"timeout_success","stale_ack"} THEN "confirmed" ELSE "timeout"
     /\ focus' = IF Mutation = "stale_ack" THEN Prior ELSE focus
     /\ UNCHANGED <<mode, worker, sends, clock, cause, published, epoch, menu, priorSafe,
-                   painted, ticket, used, delivered, request>>
+                   painted, proof, used, delivered, request>>
 \* Only a joined cancellation can give an affirmative stop receipt. The
 \* outer transport can disconnect without a receipt. A timeout is unknown.
 Acknowledge ==
     /\ cause = "cancel" /\ result # "stopped"
     /\ (phase = "Done" /\ result # "timeout")
-       \/ (Mutation = "ack_busy" /\ worker)
+       \/ (Mutation = "ack_busy" /\ Busy)
     /\ result' = "stopped"
-    /\ UNCHANGED <<lane, desktop, ticket, used, delivered, request>>
+    /\ UNCHANGED <<lane, desktop, proof, used, delivered, request>>
 Done == phase = "Done" /\ UNCHANGED vars
-Next == Check \/ Retire \/ Send \/ Refuse \/ Drain \/ Damage \/ Tick
+Next == Check \/ Retire \/ Send \/ Refuse \/ Handoff \/ Drain \/ Damage \/ Tick
         \/ Stop("cancel") \/ Stop("error") \/ Stop("end")
-        \/ (\E e \in {"steal","redirect","target","modal","menu","dismiss","closed","structure","disconnect"} : Publish(e))
+        \/ (\E e \in {"steal","redirect","target","modal","menu","dismiss","closed","structure","unrelated","disconnect"} : Publish(e))
         \/ Cleanup \/ Reply(Prior) \/ Reply("other") \/ Timeout \/ Acknowledge \/ Done
 Spec == Init /\ [][Next]_vars
 
@@ -155,12 +169,12 @@ WallBound == Open /\ mode = "borrowed" => age < Wall
 IdleBound == Open /\ mode = "borrowed" => idle < Gap
 InterruptionLatched == cause # "" => ~Open
 NoLateInput == used # "revoked"
-DrainBeforeCleanup == phase \in {"Watching","Restoring","Done"} => ~worker
+DrainBeforeCleanup == phase \in {"Watching","Restoring","Done"} => ~Busy
 RestoreOwed == result = "yielded" => ~Owes
 ProtectMenu == phase = "Restoring" => ~menu
 ProtectPrior == phase = "Restoring" => priorSafe
 MatchingConfirmation == result = "confirmed" => focus = Prior /\ epoch > request
 BackgroundGuard == phase = "Restoring" /\ request = epoch /\ mode = "background" => BackgroundOwner
 RetiredGuardIsInert == result = "retired" => phase = "Done"
-CancellationDrained == result = "stopped" => phase = "Done" /\ ~worker
+CancellationDrained == result = "stopped" => phase = "Done" /\ ~Busy
 ====

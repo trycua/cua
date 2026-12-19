@@ -431,6 +431,38 @@ pub fn click_at_xy_with_window_local(
     }
 }
 
+/// Field 58 is CGEventTimestamp. A subsecond ID dates the click to boot
+/// and can crash a Chromium renderer on same-document navigation.
+fn click_start_ns() -> anyhow::Result<i64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes to one live timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut now) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(now.tv_sec * 1_000_000_000 + now.tv_nsec)
+}
+
+/// Send one click without activating the target or priming it with another click.
+pub(crate) fn click_inactive_window(
+    pid: i32,
+    wid: u32,
+    screen: (f64, f64),
+    local: (f64, f64),
+) -> anyhow::Result<()> {
+    click_at_xy_inner(
+        pid,
+        screen,
+        Some(local),
+        Some(wid),
+        1,
+        &[],
+        MousePostMode::PublicOnly,
+    )
+}
+
 /// A single left click routed like [`click_at_xy_with_window_local`] that asks
 /// `still_target` once more after the cursor primers settle, right before the
 /// target mouse-down. Returns `Ok(false)`, with no button event at the target
@@ -499,21 +531,13 @@ fn click_at_xy_inner_if(
     still_target: &dyn Fn() -> bool,
 ) -> anyhow::Result<bool> {
     let (x, y) = screen;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let point = CGPoint::new(x, y);
     let flags = parse_modifier_flags(modifiers);
 
-    // Shared click-group ID (f58) when window_id is known: keeps all pairs
-    // in one gesture so WindowServer / Chromium coalesce them correctly.
-    let click_group_id: Option<i64> = wid.map(|_| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos() as i64
-    });
+    let click_group_id = wid.map(|_| click_start_ns()).transpose()?;
 
     super::keyboard::with_pid_modifier_keys(pid, modifiers, || {
         // Prime the target window's cursor-tracking state with a leading
@@ -634,7 +658,7 @@ pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
 ///  - f7  = 3  (NSEventSubtypeTouch)
 ///  - f40 = target pid   (Chromium synthetic-event filter)
 ///  - f51 / f91 / f92 = CGWindowID (window routing)
-///  - f58 = constant click-group ID across all events (gesture coalescing)
+///  - f58 = click start time in nanoseconds since boot
 ///  - `CGEventSetWindowLocation` per-event: the window-local point, as
 ///    WindowServer stamps a real click; the off-screen primer keeps (-1, -1)
 ///
@@ -898,19 +922,12 @@ fn post_background_click_route_plan_if(
     modifiers: &[&str],
     still_target: &dyn Fn() -> bool,
 ) -> anyhow::Result<bool> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let flags = parse_modifier_flags(modifiers);
     let window_id = wid as i64;
 
-    // All events share the same click-group ID so WindowServer / target views
-    // treat the sequence as one gesture (Swift: field 58).
-    let click_group_id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos() as i64;
+    let click_group_id = click_start_ns()?;
 
     // Stamp required fields onto a CGEvent.  All captured values are Copy so
     // this closure is Fn (callable multiple times).
@@ -929,7 +946,7 @@ fn post_background_click_route_plan_if(
             set(91, window_id); // kCGMouseEventWindowUnderMousePointer
             set(92, window_id); // kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent
         }
-        set(58, click_group_id); // click-group ID (gesture coalescing)
+        set(58, click_group_id);
         crate::input::skylight::set_window_location(
             ptr,
             step.skylight_window_location.0,

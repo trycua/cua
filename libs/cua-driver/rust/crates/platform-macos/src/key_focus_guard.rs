@@ -477,13 +477,20 @@ pub struct Lease {
     undo: UndoWatch,
 }
 
+impl Lease {
+    /// Start the existing order watch before mouse-down can lift a window.
+    pub(crate) fn watch_order(&self) {
+        watch_order_after_action(self.pid, self.front, !self.above_before, self.undo.clone());
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         revert_self_activation(self.pid, self.front, &self.undo);
         if !self.above_before && self.undo.epoch().is_current() {
             restore_front_if_raised(self.pid, self.front);
         }
-        watch_order_after_action(self.pid, self.front, !self.above_before, self.undo.clone());
+        self.watch_order();
         let mut st = lock();
         if let Some((leases, until, _)) = st.guarded.get_mut(&self.pid) {
             *leases = leases.saturating_sub(1);

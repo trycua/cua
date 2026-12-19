@@ -2217,7 +2217,7 @@ impl ToolRegistry {
                 }
             };
             if result.is_error == Some(true) && is_physical_desktop_action(tool) {
-                crate::desktop_state::DesktopWatch::current().interrupt("native action failed");
+                crate::desktop_state::Dispatch::current().interrupt("native action failed");
             }
             result
         };
@@ -2805,7 +2805,7 @@ impl ToolRegistry {
                     | "end_session"
             );
         let private_consent_turn = is_existing_profile_prepare(resolved_name, &args);
-        let dispatch = crate::desktop_state::DesktopWatch::current();
+        let dispatch = crate::desktop_state::Dispatch::current();
         let target = crate::desktop_state::Window {
             pid: args["pid"]
                 .as_u64()

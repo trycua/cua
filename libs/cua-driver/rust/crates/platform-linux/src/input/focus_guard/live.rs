@@ -6,10 +6,10 @@
 
 use super::X;
 use anyhow::{bail, ensure, Context, Result};
+use cua_driver_core::desktop_state::Repaint;
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::watch;
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::damage::{ConnectionExt as _, ReportLevel};
@@ -149,7 +149,7 @@ impl WindowWatch {
         }
     }
 
-    pub async fn run(self, paint: watch::Sender<u64>) -> Result<()> {
+    pub async fn run(self, paint: Repaint) -> Result<()> {
         let x = &self.fd.get_ref().0;
         loop {
             let event = tokio::select! {
@@ -173,7 +173,7 @@ impl WindowWatch {
                     x.conn
                         .damage_subtract(self.damage, x11rb::NONE, x11rb::NONE)?;
                     x.conn.flush()?;
-                    paint.send_modify(|n| *n += 1);
+                    paint.publish();
                 }
                 _ => {}
             }

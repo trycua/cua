@@ -243,8 +243,8 @@ impl Camera {
                                 window,
                                 sequence: film.sequence,
                                 repaints,
-                                at,
-                                image,
+                                at: at.into_std(),
+                                payload: image,
                             }));
                         }
                     });

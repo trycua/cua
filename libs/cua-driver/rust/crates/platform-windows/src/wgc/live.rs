@@ -10,9 +10,10 @@ use super::{
     HWND,
 };
 use anyhow::{ensure, Result};
+use cua_driver_core::desktop_state::Repaint;
 use std::sync::mpsc;
 use std::time::Duration;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use windows::Win32::{
     System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
     UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsIconic, IsWindowVisible},
@@ -67,7 +68,7 @@ impl Drop for Surface {
 pub fn subscribe(
     pid: u32,
     window: u64,
-    paint: watch::Sender<u64>,
+    paint: Repaint,
     _stop: mpsc::SyncSender<()>,
     ready: &oneshot::Sender<()>,
 ) -> Result<Surface> {
@@ -95,9 +96,7 @@ pub fn subscribe(
             if let Ok(frame) = pool.ok()?.TryGetNextFrame() {
                 let _ = frame.Close();
                 if matches(HWND(window as *mut _), pid) {
-                    cua_driver_core::desktop_state::desktop()
-                        .publish(cua_driver_core::desktop_state::Event::Paint(window));
-                    updates.send_modify(|n| *n += 1);
+                    updates.publish();
                 }
             }
             Ok(())

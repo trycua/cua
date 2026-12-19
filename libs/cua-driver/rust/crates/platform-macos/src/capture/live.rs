@@ -7,6 +7,7 @@
 
 use super::{build_window_capture_plan, current_window_capture_identity, lock_window_plan_cache};
 use anyhow::{ensure, Context, Result};
+use cua_driver_core::desktop_state::Repaint;
 use screencapturekit::cm::SCFrameStatus;
 use screencapturekit::prelude::{
     CMSampleBuffer, CMSampleBufferExt, CMTime, ErrorHandler, SCStream, SCStreamConfiguration,
@@ -14,7 +15,7 @@ use screencapturekit::prelude::{
 };
 use std::sync::{mpsc, Once};
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 
 pub struct Surface(SCStream);
 
@@ -37,7 +38,7 @@ impl Drop for Surface {
 pub fn subscribe(
     pid: u32,
     window: u64,
-    paint: watch::Sender<u64>,
+    paint: Repaint,
     stop: mpsc::SyncSender<()>,
     ready: &oneshot::Sender<()>,
 ) -> Result<Surface> {
@@ -48,7 +49,7 @@ pub fn subscribe(
 fn start(
     pid: u32,
     window: u32,
-    paint: watch::Sender<u64>,
+    paint: Repaint,
     stop: mpsc::SyncSender<()>,
     ready: &oneshot::Sender<()>,
 ) -> Result<SCStream> {
@@ -105,8 +106,7 @@ fn start(
                     }
                 });
                 if content {
-                    cua_driver_core::desktop_state::desktop().publish(cua_driver_core::desktop_state::Event::Paint(window.into()));
-                    paint.send_modify(|n| *n += 1);
+                    paint.publish();
                 } else if matches!(
                     status,
                     Some(SCFrameStatus::Stopped | SCFrameStatus::Suspended | SCFrameStatus::Blank)

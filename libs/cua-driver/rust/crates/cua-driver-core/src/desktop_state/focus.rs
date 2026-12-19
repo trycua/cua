@@ -115,18 +115,18 @@ impl Loan {
 }
 
 tokio::task_local! {
-    static CURRENT: DesktopWatch;
+    static CURRENT: Dispatch;
 }
 
 /// The SDK executor and native blocking workers carry this in memory. The
 /// outer request alone owns cancellation. Cloning the watch cannot extend it.
 #[derive(Clone, Default)]
-pub struct DesktopWatch {
+pub struct Dispatch {
     owner: Option<Arc<Owner>>,
     call: Option<DesktopLease>,
 }
 
-impl DesktopWatch {
+impl Dispatch {
     pub fn current() -> Self {
         let mut context = CURRENT.try_with(Clone::clone).unwrap_or_default();
         if let Some(lease) = DesktopLease::current() {
@@ -227,11 +227,11 @@ impl DesktopWatch {
 pub fn spawn_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
-    let context = DesktopWatch::current();
+    let context = Dispatch::current();
     tokio::task::spawn_blocking(move || context.run(work))
 }
 
-struct Cancel(DesktopWatch);
+struct Cancel(Dispatch);
 impl Drop for Cancel {
     fn drop(&mut self) {
         self.0.interrupt("request ended");
@@ -241,11 +241,11 @@ impl Drop for Cancel {
 /// Bind direct actions, run_steps, QuickJS and a live plan to the same
 /// request. Nested tools and SDK operations never open a second owner.
 pub async fn request<F: Future>(future: F) -> Result<F::Output> {
-    if DesktopWatch::current().owner.is_some() {
+    if Dispatch::current().owner.is_some() {
         return Ok(future.await);
     }
     let owner = Arc::new(Owner::default());
-    let context = DesktopWatch {
+    let context = Dispatch {
         owner: Some(owner.clone()),
         call: None,
     };
@@ -303,7 +303,7 @@ impl Worker {
         mode: Mode,
         restore: impl FnOnce() -> Result<()> + Send + 'static,
     ) -> Result<Self> {
-        let context = DesktopWatch::current();
+        let context = Dispatch::current();
         let single = context.owner.is_none();
         let owner = context.owner.unwrap_or_default();
         let hub = desktop();
@@ -588,14 +588,14 @@ mod tests {
             .unwrap();
             worker.checked(desktop().snapshot().epoch).unwrap();
             let before = Instant::now();
-            DesktopWatch::current().admit().unwrap();
+            Dispatch::current().admit().unwrap();
             drop(worker);
             let restored = tokio::time::timeout(Duration::from_secs(1), rx)
                 .await
                 .unwrap()
                 .unwrap();
             assert!(restored >= before + MAX_IDLE_GAP);
-            assert!(DesktopWatch::current().admit().is_err());
+            assert!(Dispatch::current().admit().is_err());
         })
         .await
         .unwrap();
@@ -610,7 +610,7 @@ mod tests {
             })
             .unwrap();
             worker.checked(desktop().snapshot().epoch).unwrap();
-            send.send((DesktopWatch::current(), worker)).ok().unwrap();
+            send.send((Dispatch::current(), worker)).ok().unwrap();
             std::future::pending::<()>().await
         }));
         let (ctx, worker) = recv.await.unwrap();
@@ -636,9 +636,9 @@ mod tests {
                 Worker::begin(TARGET, PRIOR, Mode::Active, || bail!("no matching event")).unwrap();
             worker.checked(desktop().snapshot().epoch).unwrap();
             desktop().publish(Event::Configure(TARGET));
-            assert!(DesktopWatch::current().admit().is_err());
+            assert!(Dispatch::current().admit().is_err());
             desktop().publish(Event::Focus(TARGET));
-            assert!(DesktopWatch::current().admit().is_err());
+            assert!(Dispatch::current().admit().is_err());
         })
         .await;
         assert!(result

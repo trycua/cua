@@ -8,18 +8,13 @@
 
 use cua_driver_core::protocol::{Request, Response};
 use serde_json::{json, Value};
+#[cfg(test)]
 use std::sync::Arc;
 use tokio::{sync::watch, time::Instant};
 
 const URI: &str = "cua://live/preview";
 
-pub struct Frame {
-    pub window: u64,
-    pub sequence: u64,
-    pub repaints: u64,
-    pub at: Instant,
-    pub image: Arc<Value>,
-}
+pub type Frame = cua_driver_core::desktop_state::FrameHandle<Value>;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Demand {
@@ -78,7 +73,7 @@ impl Viewer {
             if let Some(frame) = self.latest.borrow().as_ref() {
                 return json!({"jsonrpc":"2.0","method":"notifications/cua/frame",
                     "params":{"window":frame.window,"sequence":frame.sequence,
-                    "display_only":true,"image":frame.image.as_ref()}});
+                    "display_only":true,"image":frame.payload.as_ref()}});
             }
         }
         json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":URI}})
@@ -136,7 +131,7 @@ impl Viewer {
         Response::ok(
             id,
             json!({"contents":[{
-                "uri":URI, "mimeType":frame.image["mimeType"], "blob":frame.image["data"],
+                "uri":URI, "mimeType":frame.payload["mimeType"], "blob":frame.payload["data"],
                 "_meta":{"window":frame.window,"sequence":frame.sequence,"repaints":frame.repaints,
                     "age_ms":frame.at.elapsed().as_millis(),"display_only":true}
             }]}),
@@ -168,8 +163,8 @@ mod tests {
             window: 7,
             sequence: 4,
             repaints: 6,
-            at: Instant::now(),
-            image: Arc::new(json!({"data":"abc"})),
+            at: Instant::now().into_std(),
+            payload: Arc::new(json!({"data":"abc"})),
         }));
         assert_eq!(
             viewer.notification().await,
@@ -210,8 +205,8 @@ mod tests {
                 window: 13,
                 sequence: n,
                 repaints: n * 2,
-                at: Instant::now(),
-                image: Arc::new(json!({"mimeType":"image/png","data":n.to_string()})),
+                at: Instant::now().into_std(),
+                payload: Arc::new(json!({"mimeType":"image/png","data":n.to_string()})),
             }));
         }
         let notice = viewer.notification().await;

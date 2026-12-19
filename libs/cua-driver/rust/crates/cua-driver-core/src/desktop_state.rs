@@ -6,14 +6,16 @@
 //! See cua-driver/models/desktop_state.tla for the admission/cleanup boundary.
 
 mod focus;
+mod watch;
 use focus::Loan;
 pub use focus::{
-    request, spawn_blocking, DesktopWatch, Mode, Worker, MAX_BORROW_DURATION, MAX_IDLE_GAP,
+    request, spawn_blocking, Dispatch, Mode, Worker, MAX_BORROW_DURATION, MAX_IDLE_GAP,
 };
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+pub use watch::{DesktopUpdate, DesktopWatch, FrameHandle, Repaint};
 
 /// Zero denotes a field the OS could not supply (e.g. process activation
 /// before a key-window notification). Unknown fields never prove identity.
@@ -186,6 +188,32 @@ impl DesktopState {
             let sample = checked != Some(s.epoch) || Instant::now() >= deadline;
             checked = Some(s.epoch);
             (sample && matches()).then_some(())
+        })
+        .is_some()
+    }
+
+    /// Require a fresh matching notification and native readback. When
+    /// events are coalesced or unavailable only a final positive read can
+    /// establish focus. The timeout itself never establishes success.
+    pub fn confirm_focus(
+        &self,
+        before: DesktopSnapshot,
+        target: Window,
+        deadline: Instant,
+        mut read: impl FnMut() -> bool,
+    ) -> bool {
+        let mut checked = 0;
+        self.until(deadline, |now| {
+            let matched = now.focus_epoch > before.focus_epoch
+                && now.focus.is_some_and(|w| {
+                    (w.id == target.id
+                        && w.id != 0
+                        && (w.pid == 0 || target.pid == 0 || w.pid == target.pid))
+                        || (w.id == 0 && w.pid != 0 && w.pid == target.pid)
+                });
+            let sample = Instant::now() >= deadline || (matched && now.epoch != checked);
+            checked = now.epoch;
+            (sample && read()).then_some(())
         })
         .is_some()
     }

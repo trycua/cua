@@ -585,7 +585,7 @@ deeper than `~/repo/<worktree>/`. `virtualStoreDirMaxLength: 40` in
 `pnpm-workspace.yaml` keeps those paths short.
 
 ```sh
-cd ../cua-spaces-web && pnpm install --ignore-workspace && pnpm build && cd -
+cd ../cua-spaces-web && pnpm install && pnpm build && cd -
 pnpm install       # here, without --ignore-workspace (see the top of this file)
 pnpm dist:win      # dist/Cua-Spaces-Setup-<v>-x64.exe, -arm64.exe, and both in one
 pnpm dist:linux    # dist/Cua-Spaces-<v>-x86_64.AppImage, -arm64.AppImage, cua-spaces_<v>_{amd64,arm64}.deb

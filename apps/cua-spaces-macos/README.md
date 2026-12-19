@@ -375,7 +375,7 @@ The Local build shares nothing with the released app. Every name comes from
 | Updates | Sparkle | none |
 
 The script builds the web UI as the release build does (`pnpm install
---ignore-workspace --frozen-lockfile`, `pnpm build` in `apps/cua-spaces-web`;
+--frozen-lockfile`, `pnpm build` in `apps/cua-spaces-web`;
 `--skip-web-build` or `CUA_WEBUI_DIST` use a build that is already there) and
 stops, with a message, when there is none: without it the app says "The new UI
 is not in this build". Then it builds the library, the `cua` CLI and

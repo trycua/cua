@@ -75,9 +75,11 @@ pub(super) fn open(fd: &ReadHandle) -> Result<Mapping> {
     Ok(MmapOptions::new().len(SIZE).map_raw_read_only(fd)?)
 }
 
-// Send a single JSON whitespace byte with SCM_RIGHTS before the ACK. Never
-// attach an fd to a partially written line, or read past the handshake.
-pub(super) async fn send(socket: &UnixStream, handle: &ReadHandle) -> io::Result<()> {
+// Keep the marker and the complete acknowledgement in one sendmsg. On
+// Linux a byte relay's read stops at the ancillary record. A short read can
+// clear edge-triggered readiness even if a separate ACK is already queued.
+// A native client still takes only the leading space with recvmsg.
+pub(super) async fn send(socket: &UnixStream, handle: &ReadHandle, ack: &[u8]) -> io::Result<()> {
     use net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
     socket
         .async_io(Interest::WRITABLE, || {
@@ -89,8 +91,14 @@ pub(super) async fn send(socket: &UnixStream, handle: &ReadHandle) -> io::Result
             let flags = SendFlags::NOSIGNAL;
             #[cfg(not(target_os = "linux"))]
             let flags = SendFlags::empty();
-            if net::sendmsg(socket, &[IoSlice::new(b" ")], &mut control, flags)? != 1 {
-                return Err(io::ErrorKind::WriteZero.into());
+            let data = [IoSlice::new(b" "), IoSlice::new(ack)];
+            if net::sendmsg(socket, &data, &mut control, flags)? != 1 + ack.len() {
+                // A positive short write already transferred the rights.
+                // Fail the handshake without sending a second descriptor.
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short frame mapping acknowledgement",
+                ));
             }
             Ok(())
         })

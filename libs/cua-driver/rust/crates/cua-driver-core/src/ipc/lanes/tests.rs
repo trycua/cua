@@ -289,13 +289,35 @@ async fn socket_transfers_only_a_private_read_only_handle_and_keeps_buffered_rec
 
     let (a, b) = tokio::net::UnixStream::pair().unwrap();
     let frames = FrameWriter::new().unwrap();
-    os::send(&a, &frames.handle).await.unwrap();
+    os::send(&a, &frames.handle, b"{}\n").await.unwrap();
     let fd = os::receive(&b).await.unwrap().1.unwrap();
     assert!(io::fcntl_getfd(&fd).unwrap().contains(io::FdFlags::CLOEXEC));
     assert_eq!(
         fs::fcntl_getfl(&fd).unwrap() & fs::OFlags::ACCMODE,
         fs::OFlags::RDONLY
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_byte_relay_can_read_the_ack_without_a_second_wakeup() {
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, mut writer) = server.into_split();
+    let frames = FrameWriter::new().unwrap();
+    acknowledge(&mut writer, &WindowSessionId("relay".into()), &frames)
+        .await
+        .unwrap();
+    // Deliberately start reading only after sendmsg and all writes finish.
+    // A plain byte reader discards the rights. Keep the writer open and
+    // silent, as a real daemon waiting for the first command would be.
+    let mut lines = Lines::new(BufReader::new(client), MAX_COMMAND);
+    let line = tokio::time::timeout(Duration::from_secs(1), lines.next())
+        .await
+        .expect("relay stalled on the ancillary data boundary")
+        .unwrap()
+        .unwrap();
+    let ack: DaemonResponse = serde_json::from_slice(&line).unwrap();
+    assert_eq!(ack.result.unwrap()["session"], "relay");
 }
 
 #[cfg(unix)]

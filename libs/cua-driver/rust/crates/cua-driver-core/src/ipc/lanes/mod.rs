@@ -245,15 +245,17 @@ pub async fn acknowledge(
     frames: &FrameWriter,
 ) -> Result<()> {
     #[cfg(unix)]
-    os::send(writer.as_ref(), &frames.handle).await?;
-    #[cfg(unix)]
     let mapping = "scm_rights";
     #[cfg(windows)]
     let mapping = frames.handle.to_string();
     let ack = DaemonResponse::ok(json!({
         "session_begin":true, "version":VERSION, "session":session, "mapping":mapping
     }));
-    writer.write_all(&line(&ack, MAX_COMMAND)?).await?;
+    let ack = line(&ack, MAX_COMMAND)?;
+    #[cfg(unix)]
+    os::send(writer.as_ref(), &frames.handle, &ack).await?;
+    #[cfg(windows)]
+    writer.write_all(&ack).await?;
     writer.flush().await?;
     Ok(())
 }

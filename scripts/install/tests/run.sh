@@ -191,10 +191,11 @@ absent() { [ ! -e "$1" ]; }
 
 inst -- --yes --no-onboarding --verbose --prefix "$work/p1"
 check "linux x64: exits 0" [ "$status" = 0 ]
-check "linux x64: installs cua under --prefix/bin" exists "$work/p1/bin/cua"
-check "linux x64: installed cua runs and is the x64 build" sh -c "'$work/p1/bin/cua' --version | grep -q linux-x64"
-check "linux default: installs the Electron AppImage" sh -c "[ -x '$work/p1/bin/cua-spaces' ] && '$work/p1/bin/cua-spaces' | grep -q 'cua-spaces x64'"
-check "linux default: writes the desktop entry" exists "$work/p1/share/applications/cua-spaces.desktop"
+check "linux x64: installs cua-spaces under --prefix/bin" sh -c "[ -x '$work/p1/bin/cua-spaces' ] && [ ! -L '$work/p1/bin/cua-spaces' ]"
+check "linux x64: links cua -> cua-spaces under --prefix/bin" sh -c "[ -L '$work/p1/bin/cua' ] && [ \"\$(readlink '$work/p1/bin/cua')\" = cua-spaces ]"
+check "linux x64: installed cua runs and is the x64 build" sh -c "'$work/p1/bin/cua' --version | grep -q linux-x64 && '$work/p1/bin/cua-spaces' --version | grep -q linux-x64"
+check "linux default: installs the Electron AppImage as cua-spaces-app" sh -c "[ -x '$work/p1/bin/cua-spaces-app' ] && '$work/p1/bin/cua-spaces-app' | grep -q 'cua-spaces x64'"
+check "linux default: writes the desktop entry pointing at cua-spaces-app" sh -c "[ -e '$work/p1/share/applications/cua-spaces.desktop' ] && grep -qF 'Exec=\"$work/p1/bin/cua-spaces-app\" %U' '$work/p1/share/applications/cua-spaces.desktop'"
 check "linux default: no cua-driver" absent "$home/driver.log"
 check "linux x64: uses the rolling latest manifest" has_out "cua-install-latest/release-artifacts.json"
 check "non-interactive: prints next steps, no login" sh -c "grep -q 'cua auth login' '$work/out' && ! grep -q 'auth login' '$home/cua.log'"
@@ -228,33 +229,33 @@ check "CUA_INSTALL_NONINTERACTIVE=1: no note about not asking questions" sh -c "
 
 mkdir -p "$work/qemu-r1"
 inst PATH="$work/qemu-r1:$host_path" CUA_FAKE_QEMU_DIR="$work/qemu-r1" -- --yes --no-onboarding --prefix "$work/r1"
-check "VM runtime missing, setup succeeds: installs the app" sh -c "[ $status = 0 ] && grep -qx 'runtime setup qemu' '$home/cua.log' && [ -x '$work/r1/bin/cua-spaces' ]"
+check "VM runtime missing, setup succeeds: installs the app" sh -c "[ $status = 0 ] && grep -qx 'runtime setup qemu' '$home/cua.log' && [ -x '$work/r1/bin/cua-spaces-app' ]"
 inst PATH="$host_path" CUA_FAKE_RUNTIME_STATUS=1 -- --yes --no-onboarding --prefix "$work/r2"
-check "VM runtime setup fails: finishes with fix and doctor even when doctor succeeds" sh -c "[ $status = 1 ] && grep -q 'needs QEMU or Docker; install QEMU with: sudo .* install -y qemu' '$work/out' && grep -q 'runtime doctor diagnostic' '$work/out' && grep -q '^Next:' '$work/out' && [ -x '$work/r2/bin/cua-spaces' ]"
+check "VM runtime setup fails: finishes with fix and doctor even when doctor succeeds" sh -c "[ $status = 1 ] && grep -q 'needs QEMU or Docker; install QEMU with: sudo .* install -y qemu' '$work/out' && grep -q 'runtime doctor diagnostic' '$work/out' && grep -q '^Next:' '$work/out' && [ -x '$work/r2/bin/cua-spaces-app' ]"
 inst PATH="$host_path" -- --yes --no-onboarding --prefix "$work/r3"
-check "VM runtime setup leaves QEMU missing: exits with the fix" sh -c "[ $status != 0 ] && grep -q 'needs QEMU or Docker' '$work/out' && [ -x '$work/r3/bin/cua-spaces' ]"
+check "VM runtime setup leaves QEMU missing: exits with the fix" sh -c "[ $status != 0 ] && grep -q 'needs QEMU or Docker' '$work/out' && [ -x '$work/r3/bin/cua-spaces-app' ]"
 inst PATH="$host_path" -- --dry-run --no-onboarding --prefix "$work/r4"
-check "VM runtime missing, --dry-run: prints the setup only" sh -c "[ $status = 0 ] && grep -q 'dry-run. $work/r4/bin/cua runtime setup qemu' '$work/out' && [ ! -e '$work/r4' ] && [ ! -e '$home/cua.log' ]"
+check "VM runtime missing, --dry-run: prints the setup only" sh -c "[ $status = 0 ] && grep -q 'dry-run. $work/r4/bin/cua-spaces runtime setup qemu' '$work/out' && [ ! -e '$work/r4' ] && [ ! -e '$home/cua.log' ]"
 
 inst CUA_FAKE_DOCTOR_STATUS=1 -- --yes --no-onboarding --prefix "$work/r5"
-check "doctor-only failure finishes installation" sh -c "[ $status = 1 ] && grep -q 'runtime doctor diagnostic' '$work/out' && grep -q '^Next:' '$work/out' && [ -x '$work/r5/bin/cua-spaces' ]"
+check "doctor-only failure finishes installation" sh -c "[ $status = 1 ] && grep -q 'runtime doctor diagnostic' '$work/out' && grep -q '^Next:' '$work/out' && [ -x '$work/r5/bin/cua-spaces-app' ]"
 
 # ------------------------------------------------------------ selection
 
 # Cua Spaces ships for macOS and Linux; the manifest also lists Windows.
 inst -- --yes --no-onboarding --verbose --select spaces --prefix "$work/s1"
-check "--select spaces (Linux): installs the AppImage" sh -c "[ $status = 0 ] && [ -x '$work/s1/bin/cua-spaces' ] && grep -q 'cua-spaces-$version-linux-x64.AppImage' '$work/out'"
+check "--select spaces (Linux): installs the AppImage" sh -c "[ $status = 0 ] && [ -x '$work/s1/bin/cua-spaces-app' ] && grep -q 'cua-spaces-$version-linux-x64.AppImage' '$work/out'"
 check "--select spaces (Linux): desktop entry" exists "$work/s1/share/applications/cua-spaces.desktop"
-check "--select spaces (Linux): still installs the CLI" exists "$work/s1/bin/cua"
+check "--select spaces (Linux): still installs the CLI" sh -c "[ -e '$work/s1/bin/cua' ] && [ -e '$work/s1/bin/cua-spaces' ]"
 
 inst -- --no-onboarding --only spaces --prefix "$work/s2"
-check "--only spaces (Linux): installs the CLI and the app" sh -c "[ $status = 0 ] && [ -x '$work/s2/bin/cua-spaces' ] && [ -e '$work/s2/bin/cua' ]"
+check "--only spaces (Linux): installs the CLI and the app" sh -c "[ $status = 0 ] && [ -x '$work/s2/bin/cua-spaces-app' ] && [ -e '$work/s2/bin/cua' ] && [ -e '$work/s2/bin/cua-spaces' ]"
 
 inst CUA_INSTALL_ARCH=aarch64 -- --yes --no-onboarding --verbose --select spaces --prefix "$work/s2b"
-check "--select spaces (Linux arm64): installs the arm64 AppImage" sh -c "[ $status = 0 ] && grep -q 'cua-spaces-$version-linux-arm64.AppImage' '$work/out' && '$work/s2b/bin/cua-spaces' | grep -q 'cua-spaces arm64'"
+check "--select spaces (Linux arm64): installs the arm64 AppImage" sh -c "[ $status = 0 ] && grep -q 'cua-spaces-$version-linux-arm64.AppImage' '$work/out' && '$work/s2b/bin/cua-spaces-app' | grep -q 'cua-spaces arm64'"
 
 inst -- --no-onboarding --prefix "$work/s3"
-check "no tty, no --yes (Linux): installs with the defaults, no hang" sh -c "[ $status = 0 ] && [ -e '$work/s3/bin/cua' ] && [ -x '$work/s3/bin/cua-spaces' ]"
+check "no tty, no --yes (Linux): installs with the defaults, no hang" sh -c "[ $status = 0 ] && [ -e '$work/s3/bin/cua' ] && [ -e '$work/s3/bin/cua-spaces' ] && [ -x '$work/s3/bin/cua-spaces-app' ]"
 
 inst CUA_INSTALL_OS=Darwin -- --dry-run --no-onboarding --prefix "$work/s4"
 check "no tty (macOS dry run): plans the CLI and the app" sh -c "grep -q 'cua-cli-$version-darwin-x64.tar.gz' '$work/out' && grep -q 'cua-spaces-$version-darwin-universal.dmg' '$work/out'"
@@ -268,14 +269,14 @@ if command -v bash >/dev/null 2>&1; then
     check "--select cua-driver: registers the skill and MCP server" sh -c "grep -qx -- 'agents setup --cua-driver --agents all --yes --mcp-command $work/d1/bin/cua-driver' '$home/cua.log'"
     check "--select cua-driver: no host setup" sh -c "! grep -q 'host setup' '$home/cua.log'"
     check "--select cua-driver: adds the skill by default (no --no-skills)" sh -c "! grep -q -- '--no-skills' '$home/cua.log'"
-    check "--select cua-driver: does not install the Cua Spaces app" sh -c "[ ! -e '$work/d1/bin/cua-spaces' ] && ! grep -q 'Cua Spaces' '$work/out'"
+    check "--select cua-driver: does not install the Cua Spaces app" sh -c "[ ! -e '$work/d1/bin/cua-spaces-app' ] && ! grep -q 'Cua Spaces' '$work/out'"
     check "--select cua-driver: registers nothing but cua-driver" sh -c "grep -c 'agents setup' '$home/cua.log' | grep -qx 1 && ! grep -q 'auth login' '$home/cua.log'"
 
     inst -- --yes --no-onboarding --select cli --prefix "$work/d1c"
-    check "--select cli: CLI only, no app" sh -c "[ $status = 0 ] && [ -x '$work/d1c/bin/cua' ] && [ ! -e '$work/d1c/bin/cua-spaces' ]"
+    check "--select cli: CLI only, no app" sh -c "[ $status = 0 ] && [ -x '$work/d1c/bin/cua' ] && [ -x '$work/d1c/bin/cua-spaces' ] && [ ! -e '$work/d1c/bin/cua-spaces-app' ]"
 
     inst CUA_INSTALL_DRIVER_URL="$driver_url" -- --yes --no-onboarding --select cua-driver,spaces --prefix "$work/d1b"
-    check "--select cua-driver,spaces: installs both" sh -c "[ $status = 0 ] && [ -x '$work/d1b/bin/cua-spaces' ] && [ -x '$work/d1b/bin/cua-driver' ]"
+    check "--select cua-driver,spaces: installs both" sh -c "[ $status = 0 ] && [ -x '$work/d1b/bin/cua-spaces-app' ] && [ -x '$work/d1b/bin/cua-driver' ]"
 
     inst CUA_INSTALL_DRIVER_URL="$driver_url" -- --no-onboarding --select cua-driver --no-skills --prefix "$work/d1s"
     check "--no-skills: still registers the MCP server, without the skill" sh -c "[ $status = 0 ] && grep -qx -- 'agents setup --cua-driver --agents all --yes --no-skills --mcp-command $work/d1s/bin/cua-driver' '$home/cua.log'"
@@ -304,7 +305,7 @@ inst CUA_INSTALL_NONINTERACTIVE=1 -- --select host --no-onboarding --prefix "$wo
 check "CUA_INSTALL_NONINTERACTIVE + --select host: runs 'cua host setup'" sh -c "[ $status = 0 ] && grep -qx 'host setup' '$home/cua.log'"
 
 inst -- --yes --only host --prefix "$work/h2"
-check "--only host: runs 'cua host setup', no app" sh -c "[ $status = 0 ] && grep -qx 'host setup' '$home/cua.log' && [ ! -e '$work/h2/bin/cua-spaces' ]"
+check "--only host: runs 'cua host setup', no app" sh -c "[ $status = 0 ] && grep -qx 'host setup' '$home/cua.log' && [ ! -e '$work/h2/bin/cua-spaces-app' ]"
 
 inst -- --pair k7qm-4xpb-2rhd --prefix "$work/pr1"
 check "--pair: runs 'cua host setup --pair', no sign-in, no checklist" sh -c "[ $status = 0 ] && grep -qx 'host setup --pair k7qm-4xpb-2rhd' '$home/cua.log' && ! grep -q 'auth login' '$home/cua.log' && grep -q 'This machine is added' '$work/out'"
@@ -356,7 +357,7 @@ check "--select needs a value" sh -c "[ $status != 0 ] && grep -q 'needs a list'
 
 inst CUA_INSTALL_ARCH=aarch64 -- --yes --cli-only --prefix "$work/p2"
 check "arch aarch64 maps to linux-arm64" sh -c "'$work/p2/bin/cua' --version | grep -q linux-arm64"
-check "--cli-only skips the app" absent "$work/p2/bin/cua-spaces"
+check "--cli-only skips the app" absent "$work/p2/bin/cua-spaces-app"
 
 # Never a downgrade (UL2): a newer cua already installed stays; an older one
 # is upgraded; --version asks for a rollback on purpose.
@@ -379,6 +380,65 @@ fake_cua "$work/nd4" 1.2.3-dev
 inst -- --yes --cli-only --prefix "$work/nd4"
 check "a dev build installed counts as older" sh -c "[ $status = 0 ] && '$work/nd4/bin/cua' --version | grep -q 'cua $version ('"
 
+# version_gt prerelease ordering and cua >= 1.0 preservation against 0.31.28.
+vgt_script="$work/version_gt.sh"
+sed -n '/^version_gt()/,/^}/p' "$installer" >"$vgt_script"
+check "version_gt: 1.0.0-preview.1 > 0.31.28" "$sh_bin" -c ". '$vgt_script'; version_gt 1.0.0-preview.1 0.31.28"
+check "version_gt: 0.31.28 is not > 1.0.0-preview.1" "$sh_bin" -c ". '$vgt_script'; ! version_gt 0.31.28 1.0.0-preview.1"
+check "version_gt: 1.0.0 > 1.0.0-preview.1" "$sh_bin" -c ". '$vgt_script'; version_gt 1.0.0 1.0.0-preview.1"
+check "version_gt: 1.0.0-preview.2 > 1.0.0-preview.1" "$sh_bin" -c ". '$vgt_script'; version_gt 1.0.0-preview.2 1.0.0-preview.1"
+
+legacy_ver=0.31.28
+legacy_dir="$release/cua-sdk-v$legacy_ver"
+mkdir -p "$legacy_dir" "$work/stage-legacy"
+saved_version="$version"
+version="$legacy_ver"
+make_cua "$work/stage-legacy/linux-x64" linux-x64
+version="$saved_version"
+tar -czf "$legacy_dir/cua-cli-$legacy_ver-linux-x64.tar.gz" -C "$work/stage-legacy/linux-x64" cua
+cp "$tag_dir/cua-spaces-$version-linux-x64.AppImage" "$legacy_dir/cua-spaces-$legacy_ver-linux-x64.AppImage"
+python3 "$manifest_tool" --component cli --version "$legacy_ver" --dir "$legacy_dir" --out "$legacy_dir/cli.json" || exit 1
+python3 "$manifest_tool" --component app --version "$legacy_ver" --dir "$legacy_dir" --merge "$legacy_dir/cli.json" \
+    --out "$legacy_dir/release-artifacts.json" || exit 1
+
+fake_cua "$work/nd5" 1.0.0-preview.1
+inst CUA_INSTALL_MANIFEST_URL="$base/cua-sdk-v$legacy_ver/release-artifacts.json" -- --yes --cli-only --prefix "$work/nd5"
+check "0.31.28 keeps existing cua 1.0.0-preview.1 and installs cua-spaces" \
+    sh -c "[ $status = 0 ] && '$work/nd5/bin/cua' --version | grep -qx 'cua 1.0.0-preview.1' && '$work/nd5/bin/cua-spaces' --version | grep -q 'cua 0.31.28'"
+
+fake_cua "$work/nd6" 1.0.0-preview.1
+inst -- --yes --cli-only --version "$legacy_ver" --prefix "$work/nd6"
+check "--version 0.31.28 still refuses to overwrite cua 1.0.0-preview.1" \
+    sh -c "[ $status = 0 ] && '$work/nd6/bin/cua' --version | grep -qx 'cua 1.0.0-preview.1' && '$work/nd6/bin/cua-spaces' --version | grep -q 'cua 0.31.28'"
+
+# Linux AppImage AI\x02 migration: move legacy ~/.local/bin/cua-spaces AppImage
+# to cua-spaces-app before installing the CLI, and update desktop entry Exec=.
+mkdir -p "$work/mig1/bin" "$work/mig1/share/applications"
+printf '\177ELF\002\001\001\000AI\002legacy-appimage-bytes' >"$work/mig1/bin/cua-spaces"
+chmod +x "$work/mig1/bin/cua-spaces"
+cat >"$work/mig1/share/applications/cua-spaces.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Cua Spaces
+Exec="$work/mig1/bin/cua-spaces" %U
+EOF
+inst CUA_INSTALL_MANIFEST_URL="$base/cua-sdk-v$legacy_ver/release-artifacts.json" -- --yes --cli-only --prefix "$work/mig1"
+check "AppImage AI\\x02 migration: moves legacy AppImage to cua-spaces-app" \
+    sh -c "[ $status = 0 ] && [ -f '$work/mig1/bin/cua-spaces-app' ] && grep -qa 'legacy-appimage-bytes' '$work/mig1/bin/cua-spaces-app'"
+check "AppImage AI\\x02 migration: installs cua-spaces CLI in its place" \
+    sh -c "'$work/mig1/bin/cua-spaces' --version | grep -q 'cua 0.31.28'"
+check "AppImage AI\\x02 migration: updates desktop entry Exec=" \
+    grep -qF "Exec=\"$work/mig1/bin/cua-spaces-app\" %U" "$work/mig1/share/applications/cua-spaces.desktop"
+
+# Existing cua-spaces-app is preserved if a stale AI\x02 AppImage also sits at cua-spaces.
+mkdir -p "$work/mig2/bin"
+printf '\177ELF\002\001\001\000AI\002stale-appimage' >"$work/mig2/bin/cua-spaces"
+printf '#!/bin/sh\necho current-app\n' >"$work/mig2/bin/cua-spaces-app"
+chmod +x "$work/mig2/bin/cua-spaces" "$work/mig2/bin/cua-spaces-app"
+inst CUA_INSTALL_MANIFEST_URL="$base/cua-sdk-v$legacy_ver/release-artifacts.json" -- --yes --cli-only --prefix "$work/mig2"
+check "AppImage AI\\x02 migration: keeps existing cua-spaces-app intact" \
+    sh -c "[ $status = 0 ] && '$work/mig2/bin/cua-spaces-app' | grep -qx 'current-app' && '$work/mig2/bin/cua-spaces' --version | grep -q 'cua 0.31.28'"
+
 inst CUA_INSTALL_ARCH=mips -- --yes --prefix "$work/p3"
 check "unsupported arch fails" sh -c "[ $status != 0 ] && grep -q 'unsupported CPU architecture' '$work/out'"
 
@@ -396,12 +456,12 @@ check "--dry-run installs nothing" absent "$work/p4"
 
 inst -- --yes --app-only --mode host --prefix "$work/p5"
 check "--app-only (Linux): exits 0" [ "$status" = 0 ]
-check "--app-only skips the CLI" absent "$work/p5/bin/cua"
-check "--app-only (Linux): installs the app" sh -c "[ -x '$work/p5/bin/cua-spaces' ]"
+check "--app-only skips the CLI" sh -c "[ ! -e '$work/p5/bin/cua' ] && [ ! -e '$work/p5/bin/cua-spaces' ]"
+check "--app-only (Linux): installs the app" sh -c "[ -x '$work/p5/bin/cua-spaces-app' ]"
 check "--mode host (Linux): writes the install-mode file" sh -c "grep -q host '$home/.cua/spaces-install-mode'"
 
 inst -- --yes --no-onboarding --mode client --prefix "$work/p5b"
-check "--mode client (Linux): installs the CLI and the app" sh -c "[ $status = 0 ] && [ -e '$work/p5b/bin/cua' ] && [ -x '$work/p5b/bin/cua-spaces' ] && grep -q client '$home/.cua/spaces-install-mode'"
+check "--mode client (Linux): installs the CLI and the app" sh -c "[ $status = 0 ] && [ -e '$work/p5b/bin/cua' ] && [ -e '$work/p5b/bin/cua-spaces' ] && [ -x '$work/p5b/bin/cua-spaces-app' ] && grep -q client '$home/.cua/spaces-install-mode'"
 
 inst CUA_INSTALL_OS=Darwin -- --yes --dry-run --app-only --mode host --prefix "$work/p5c"
 check "--mode host (macOS dry run): plans the app and the install-mode file" sh -c "[ $status = 0 ] && grep -q 'cua-spaces-$version-darwin-universal.dmg' '$work/out' && grep -q 'spaces-install-mode (host)' '$work/out'"
@@ -541,11 +601,11 @@ check "--pair runs the CLI by absolute path even when it is not on PATH" sh -c "
 seed="$work/seed/bin"
 make_cua "$seed" linux-x64
 sed -i.bak "s/cua $version/cua 9.9.9/" "$seed/cua" && rm -f "$seed/cua.bak"
-printf '#!/bin/sh\necho existing cua-spaces\n' >"$seed/cua-spaces"
-chmod +x "$seed/cua-spaces"
+printf '#!/bin/sh\necho existing cua-spaces-app\n' >"$seed/cua-spaces-app"
+chmod +x "$seed/cua-spaces-app"
 inst PATH="$seed:$PATH" -- --pair K7QM-4XPB-2RHD
 check "--pair with Cua installed: uses it, no download" sh -c "[ $status = 0 ] && grep -q 'already installed at $seed/cua' '$work/out' && grep -qx 'host setup --pair K7QM-4XPB-2RHD' '$home/cua.log' && ! grep -q 'manifest' '$work/out' && [ ! -e '$home/.local/bin/cua' ]"
-check "--pair with the app installed: keeps it, no AppImage" sh -c "grep -q 'Cua Spaces is already installed' '$work/out' && [ ! -e '$home/.local/bin/cua-spaces' ]"
+check "--pair with the app installed: keeps it, no AppImage" sh -c "grep -q 'Cua Spaces is already installed' '$work/out' && [ ! -e '$home/.local/bin/cua-spaces-app' ]"
 # Installing anyway writes the default bin dir (/usr/local/bin as root): only as a user.
 if [ "$(id -u)" != 0 ]; then
     inst PATH="$seed:$PATH" CUA_INSTALL_REINSTALL=1 -- --pair K7QM-4XPB-2RHD
@@ -619,7 +679,7 @@ check "cosign: a main-branch app signature without a rebuild claim aborts" sh -c
 printf 'tag cua-spaces-v%s\nsha 0000000000000000000000000000000000000000\n%s  %s\n' "$version" "$appsum" "$appimage" >"$sig3/rebuild-claim.txt"
 printf '{}\n' >"$sig3/rebuild-claim.txt.sigstore.json"
 inst PATH="$work/fakebin-cosign3:$PATH" CUA_INSTALL_MANIFEST_URL="$base/sig3/release-artifacts.json" -- --yes --no-onboarding --select spaces --require-signature --prefix "$work/sg4"
-check "cosign accepts a rebuilt app: main identity, dispatch trigger and a claim for this tag" sh -c "[ $status = 0 ] && [ -x '$work/sg4/bin/cua-spaces' ] && grep -q -- '--certificate-github-workflow-trigger workflow_dispatch' '$work/cosign3.log'"
+check "cosign accepts a rebuilt app: main identity, dispatch trigger and a claim for this tag" sh -c "[ $status = 0 ] && [ -x '$work/sg4/bin/cua-spaces-app' ] && grep -q -- '--certificate-github-workflow-trigger workflow_dispatch' '$work/cosign3.log'"
 # A claim for a different tag (a build of another release) is refused.
 printf 'tag cua-spaces-v0.0.1\n%s  %s\n' "$appsum" "$appimage" >"$sig3/rebuild-claim.txt"
 inst PATH="$work/fakebin-cosign3:$PATH" CUA_INSTALL_MANIFEST_URL="$base/sig3/release-artifacts.json" -- --yes --no-onboarding --select spaces --prefix "$work/sg6"
@@ -766,22 +826,22 @@ if script --version 2>/dev/null | grep -q util-linux; then
         tty_inst '\r' --prefix "$work/t1"
         check "checklist: Cua Spaces app and Cua Driver rows, with a line on the highlighted one" sh -c "grep -q '> \\[x\\] Cua Spaces app: lets your AI agents use computers' '$work/out' && grep -q '\\[ \\] Cua Driver: lets AI agents use your apps while you keep working' '$work/out' && grep -q 'Open the app to sign in, connect your AI agents and watch them work.' '$work/out'"
         check "checklist: no CLI row, no hosting row, short keyboard help" sh -c "! grep -q 'cua CLI (required)' '$work/out' && ! grep -qi 'host this machine' '$work/out' && grep -q 'Up/down to move, space to select, Enter to install' '$work/out'"
-        check "checklist: Enter accepts the defaults (CLI and the app)" sh -c "[ $status = 0 ] && [ -e '$work/t1/bin/cua' ] && [ ! -e '$work/t1/bin/cua-driver' ] && [ -x '$work/t1/bin/cua-spaces' ]"
+        check "checklist: Enter accepts the defaults (CLI and the app)" sh -c "[ $status = 0 ] && [ -e '$work/t1/bin/cua' ] && [ -e '$work/t1/bin/cua-spaces' ] && [ ! -e '$work/t1/bin/cua-driver' ] && [ -x '$work/t1/bin/cua-spaces-app' ]"
         check "checklist: no per-item prompt afterwards" sh -c "! grep -q 'Install the command-line tools to' '$work/out'"
         tty_inst '2\r' --prefix "$work/t2"
         check "checklist: number key toggles cua-driver on" sh -c "[ $status = 0 ] && [ -e '$work/t2/bin/cua-driver' ] && grep -q 'agents setup --cua-driver' '$home/cua.log'"
         tty_inst '\033[B \r' --prefix "$work/t3"
         check "checklist: arrow down + space select cua-driver" sh -c "[ $status = 0 ] && [ -e '$work/t3/bin/cua-driver' ] && ! grep -qx 'host setup' '$home/cua.log'"
         tty_inst '1\r' --prefix "$work/t4"
-        check "checklist: 1 turns the app off; the CLI is always installed" sh -c "[ $status = 0 ] && [ -e '$work/t4/bin/cua' ] && [ ! -e '$work/t4/bin/cua-spaces' ] && [ ! -e '$work/t4/bin/cua-driver' ]"
+        check "checklist: 1 turns the app off; the CLI is always installed" sh -c "[ $status = 0 ] && [ -e '$work/t4/bin/cua' ] && [ -e '$work/t4/bin/cua-spaces' ] && [ ! -e '$work/t4/bin/cua-spaces-app' ] && [ ! -e '$work/t4/bin/cua-driver' ]"
         tty_inst '3\r' --prefix "$work/t4b"
-        check "checklist: a number past the last row does nothing" sh -c "[ $status = 0 ] && [ -x '$work/t4b/bin/cua-spaces' ] && [ ! -e '$work/t4b/bin/cua-driver' ] && ! grep -qx 'host setup' '$home/cua.log'"
+        check "checklist: a number past the last row does nothing" sh -c "[ $status = 0 ] && [ -x '$work/t4b/bin/cua-spaces-app' ] && [ ! -e '$work/t4b/bin/cua-driver' ] && ! grep -qx 'host setup' '$home/cua.log'"
         tty_inst '\r' --select cua-driver --prefix "$work/t5"
         check "checklist: --select cua-driver is preselected" sh -c "[ $status = 0 ] && [ -e '$work/t5/bin/cua-driver' ] && grep -q '\\[x\\] Cua Driver' '$work/out'"
         tty_inst '2\r' --select cua-driver --prefix "$work/t6"
         check "checklist: a preselected item can be turned off" sh -c "[ $status = 0 ] && [ -e '$work/t6/bin/cua' ] && [ ! -e '$work/t6/bin/cua-driver' ]"
         tty_inst '\r' --select spaces --prefix "$work/t7"
-        check "checklist: --select spaces on Linux: installed" sh -c "[ $status = 0 ] && grep -q 'Cua Spaces app' '$work/out' && [ -x '$work/t7/bin/cua-spaces' ] && [ -e '$work/t7/bin/cua' ]"
+        check "checklist: --select spaces on Linux: installed" sh -c "[ $status = 0 ] && grep -q 'Cua Spaces app' '$work/out' && [ -x '$work/t7/bin/cua-spaces-app' ] && [ -e '$work/t7/bin/cua' ] && [ -e '$work/t7/bin/cua-spaces' ]"
         tty_inst '' --prefix "$work/t8"
         check "checklist: no input (EOF) accepts defaults, no hang" sh -c "[ $status = 0 ] && [ -e '$work/t8/bin/cua' ]"
         tty_inst '\r' --select host --prefix "$work/t8b"

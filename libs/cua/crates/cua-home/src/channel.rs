@@ -11,7 +11,7 @@
 //! |-----------------------|-----------------------------------------------|--------------------------------------------------|
 //! | Bundle id             | `com.trycua.spaces.macos`                     | `com.trycua.spaces.macos.local`                  |
 //! | App                   | `/Applications/Cua Spaces.app`                | `~/Applications/Cua Spaces Local.app`            |
-//! | CLI                   | `~/.local/bin/cua`                            | `~/.local/bin/cua-local`                         |
+//! | CLI                   | `~/.local/bin/cua-spaces`                     | `~/.local/bin/cua-local`                         |
 //! | Cua home              | `~/.cua` (`envs/staging` below it on staging) | `~/.cua-local` (`envs/prod` below it on prod)    |
 //! | Default environment   | prod                                          | staging (`CUA_ENV=prod` opts in)                 |
 //! | Sign-in Keychain      | `ai.cua.session` (`.staging`)                 | `ai.cua.session.local` (`.staging`)              |
@@ -26,7 +26,7 @@
 //! | App data              | `~/Library/Application Support/com.trycua.spaces.macos` | `.../com.trycua.spaces.macos.local`    |
 //! | Cua Driver socket     | `~/.cua/run/cua-driver.sock`                  | `~/.cua-local/run/cua-driver.sock`               |
 //! | Cua Driver updates    | `<App data>/driver/<version>/`                | `<App data>/driver/<version>/`                   |
-//! | Agent MCP server      | `cua` (launches `cua mcp`)                    | `cua-local` (launches `cua-local mcp`)           |
+//! | Agent MCP server      | `cua` (launches `cua-spaces mcp`)             | `cua-local` (launches `cua-local mcp`)           |
 //! | Agent skills          | `cua-spaces`, `cua-volume`, ...               | `cua-spaces-local`, `cua-volume-local`, ...      |
 //!
 //! **Bundle ids.** Stable stays `com.trycua.spaces.macos`. Local is that id
@@ -524,10 +524,12 @@ impl CuaChannel {
         channel.legacy_keychain_service(env)
     }
 
-    /// The CLI's file name: `cua` or `cua-local`.
+    /// The CLI's installed file name on PATH: `cua-spaces` or `cua-local`.
+    /// The binary inside the app bundle remains `cua` to preserve macOS bundle
+    /// identity, Sparkle updates, LaunchAgents, and Keychain ACLs.
     pub fn cli_name(self) -> &'static str {
         match self {
-            Self::Stable => "cua",
+            Self::Stable => "cua-spaces",
             Self::Local => LOCAL_CLI_NAME,
         }
     }
@@ -1019,8 +1021,8 @@ mod tests {
         assert_eq!(s.app_name(), "Cua Spaces");
         assert_eq!(s.app_path(), Path::new("/Applications/Cua Spaces.app"));
         assert_eq!(s.app_support_dir_name(), "com.trycua.spaces.macos");
-        assert_eq!(s.cli_name(), "cua");
-        assert_eq!(s.cli_path(), user_home().join(".local/bin/cua"));
+        assert_eq!(s.cli_name(), "cua-spaces");
+        assert_eq!(s.cli_path(), user_home().join(".local/bin/cua-spaces"));
         assert_eq!(s.home_dir(), user_home().join(".cua"));
         assert_eq!(
             s.helper_spec_path(),
@@ -1172,10 +1174,13 @@ mod tests {
             CuaChannel::Local.skill_install_name("cua-spaces"),
             "cua-spaces-local"
         );
-        // The server is the channel's CLI, so the entry launches its own.
-        for c in CuaChannel::ALL {
-            assert_eq!(c.mcp_server_name(), c.cli_name());
-        }
+        // Stable keeps the `cua` MCP server entry name for compatibility while
+        // its installed CLI on PATH is `cua-spaces`; Local uses `cua-local` for both.
+        assert_eq!(CuaChannel::Stable.cli_name(), "cua-spaces");
+        assert_eq!(
+            CuaChannel::Local.mcp_server_name(),
+            CuaChannel::Local.cli_name()
+        );
         // Nothing the two channels register in a coding agent is shared.
         for skill in ["cua-spaces", "cua-driver", "gui-automation"] {
             assert_ne!(

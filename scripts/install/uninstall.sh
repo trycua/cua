@@ -275,15 +275,52 @@ detect_platform() {
 
 # ---------------------------------------------------------------- what is here
 
+# is_appimage FILE: succeeds when FILE carries the type-2 AppImage magic
+# bytes ("AI\x02") at offset 8.
+is_appimage() {
+    [ -f "$1" ] && [ -r "$1" ] && has od || return 1
+    case "$(od -An -N11 -tx1 "$1" 2>/dev/null | tr -d ' \t\r\n')" in
+    ????????????????414902) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+# is_linux_gui_binary FILE: succeeds when FILE is a Cua Spaces Linux GUI
+# binary (an AppImage or an Electron executable), not the CLI.
+is_linux_gui_binary() {
+    [ "$os" = linux ] || return 1
+    is_appimage "$1" && return 0
+    if [ -L "$1" ]; then
+        case "$(readlink "$1" 2>/dev/null || true)" in
+        *"/Cua Spaces/cua-spaces" | *"/Cua Spaces/cua-spaces-app") return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+# is_linux_app_bin FILE: on Linux, `cua-spaces-app` is always the AppImage,
+# while a legacy `cua-spaces` path is treated as an AppImage only when it is
+# not a cua CLI (so the `cua-spaces` CLI is handled by cli_candidates instead).
+is_linux_app_bin() {
+    case "${1##*/}" in
+    cua-spaces-app) return 0 ;;
+    cua-spaces) ! is_cua_cli "$1" ;;
+    *) return 1 ;;
+    esac
+}
+
 # is_cua_cli FILE: the file is a cua CLI that Cua put there: a link into the
-# Cua Spaces app, or a program whose `--version` says `cua X.Y.Z`. A script
-# with the same name (a pip install) is left alone.
+# Cua Spaces app (excluding the Linux Electron GUI binary), or a program whose
+# `--version` says `cua X.Y.Z`. A script with the same name (a pip install) or
+# a Linux AppImage is left alone.
 is_cua_cli() {
     if [ -L "$1" ]; then
         case "$(readlink "$1" 2>/dev/null || true)" in
+        *"/Cua Spaces/cua-spaces" | *"/Cua Spaces/cua-spaces-app") return 1 ;;
         *"Cua Spaces.app"* | *"/Cua Spaces/"*) return 0 ;;
         esac
     fi
+    is_appimage "$1" && return 1
     [ -f "$1" ] && [ -x "$1" ] || return 1
     version="$(bounded 10 "$1" --version 2>/dev/null | head -n 1 || true)"
     case "$version" in
@@ -307,8 +344,9 @@ is_cua_app() {
 
 cli_candidates() {
     {
-        [ -z "$prefix" ] || printf '%s\n' "$prefix/bin/cua"
-        printf '%s\n' "$HOME/.local/bin/cua" "$sysroot/usr/local/bin/cua"
+        [ -z "$prefix" ] || printf '%s\n' "$prefix/bin/cua" "$prefix/bin/cua-spaces"
+        printf '%s\n' "$HOME/.local/bin/cua" "$HOME/.local/bin/cua-spaces" \
+            "$sysroot/usr/local/bin/cua" "$sysroot/usr/local/bin/cua-spaces"
     } | awk '!seen[$0]++'
 }
 
@@ -322,8 +360,9 @@ app_candidates() {
         ;;
     linux)
         {
-            [ -z "$prefix" ] || printf '%s\n' "$prefix/bin/cua-spaces"
-            printf '%s\n' "$HOME/.local/bin/cua-spaces" "$sysroot/usr/local/bin/cua-spaces"
+            [ -z "$prefix" ] || printf '%s\n' "$prefix/bin/cua-spaces-app" "$prefix/bin/cua-spaces"
+            printf '%s\n' "$HOME/.local/bin/cua-spaces-app" "$sysroot/usr/local/bin/cua-spaces-app" \
+                "$HOME/.local/bin/cua-spaces" "$sysroot/usr/local/bin/cua-spaces"
         } | awk '!seen[$0]++'
         ;;
     esac
@@ -337,10 +376,13 @@ deb_installed() {
 # find_cua: the cua CLI to run the removal steps with.
 find_cua() {
     cua_bin=""
-    for candidate in "$(command -v cua 2>/dev/null || true)" "$HOME/.local/bin/cua" "$sysroot/usr/local/bin/cua" \
+    for candidate in "$(command -v cua-spaces 2>/dev/null || true)" "$HOME/.local/bin/cua-spaces" "$sysroot/usr/local/bin/cua-spaces" \
+        "$(command -v cua 2>/dev/null || true)" "$HOME/.local/bin/cua" "$sysroot/usr/local/bin/cua" \
         "$sysroot/Applications/Cua Spaces.app/Contents/MacOS/cua" "$HOME/Applications/Cua Spaces.app/Contents/MacOS/cua" \
-        "$sysroot/opt/Cua Spaces/resources/native/cua" "${prefix:+$prefix/bin/cua}" "${prefix:+$prefix/Applications/Cua Spaces.app/Contents/MacOS/cua}"; do
+        "$sysroot/opt/Cua Spaces/resources/native/cua" "${prefix:+$prefix/bin/cua-spaces}" "${prefix:+$prefix/bin/cua}" \
+        "${prefix:+$prefix/Applications/Cua Spaces.app/Contents/MacOS/cua}"; do
         [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+        is_linux_gui_binary "$candidate" && continue
         version="$(bounded 10 "$candidate" --version 2>/dev/null | head -n 1 || true)"
         case "$version" in
         "cua "[0-9]*.[0-9]*.[0-9]*)
@@ -417,7 +459,7 @@ add_found() {
 survey() {
     while IFS= read -r app; do
         [ -n "$app" ] || continue
-        if { [ -e "$app" ] || [ -L "$app" ]; } && { [ "$os" != darwin ] || is_cua_app "$app"; }; then
+        if { [ -e "$app" ] || [ -L "$app" ]; } && { { [ "$os" = darwin ] && is_cua_app "$app"; } || { [ "$os" = linux ] && is_linux_app_bin "$app"; }; }; then
             add_found "Cua Spaces app: $app"
         fi
     done <<EOF
@@ -526,8 +568,8 @@ app_patterns() {
     case "$os" in
     darwin) printf '%s\n' 'Cua Spaces\.app/Contents/MacOS/(CuaSpacesMac|Cua Spaces)( |$)' ;;
     linux)
-        printf '%s\n' "^$sysroot/opt/Cua Spaces/cua-spaces( |\$)"
-        printf '%s\n' '^/tmp/\.mount_[^/]*/cua-spaces( |$)'
+        printf '%s\n' "^$sysroot/opt/Cua Spaces/cua-spaces(-app)?( |\$)"
+        printf '%s\n' '^/tmp/\.mount_[^/]*/cua-spaces(-app)?( |$)'
         ;;
     esac
 }
@@ -870,7 +912,9 @@ EOF
         fi
         while IFS= read -r app; do
             [ -n "$app" ] || continue
-            rm_path "$app"
+            if is_linux_app_bin "$app"; then
+                rm_path "$app"
+            fi
         done <<EOF
 $(app_candidates)
 EOF

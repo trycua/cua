@@ -3996,7 +3996,7 @@ mod tests {
             h.instructions
                 .contains("Privacy & Security → Local Network")
         );
-        assert!(h.instructions.contains("`cua daemon stop`"));
+        assert!(h.instructions.contains("`cua-spaces daemon stop`"));
     }
 
     #[test]

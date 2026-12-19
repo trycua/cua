@@ -1,27 +1,90 @@
 #!/bin/sh
 # Cua Spaces .pkg postinstall: link the cua CLI bundled inside the app onto
-# PATH (/usr/local/bin/cua), and record the MDM install mode if one was baked
-# into this package. $3 is the target volume ("/" for a normal install).
+# PATH (/usr/local/bin/cua-spaces), and record the MDM install mode if one was
+# baked into this package. $3 is the target volume ("/" for a normal install).
 set -eu
 vol="${3:-/}"
 vol="${vol%/}"
 app="$vol/Applications/Cua Spaces.app"
 cli="$app/Contents/MacOS/cua"
 bindir="$vol/usr/local/bin"
+
+# Succeeds when $1 is an executable cua binary reporting semver major >= 1
+# (including prereleases such as 1.0.0-preview.1) outside Cua Spaces.app.
+is_cua_v1() {
+    [ -f "$1" ] && [ -x "$1" ] || return 1
+    if [ -L "$1" ]; then
+        case "$(readlink "$1" 2>/dev/null || true)" in
+        *"Cua Spaces.app"*) return 1 ;;
+        esac
+    fi
+    major="$("$1" --version </dev/null 2>/dev/null | sed -n '1s/^cua  *\([0-9][0-9]*\)\.[0-9][0-9]*\.[0-9][0-9]*.*/\1/p')"
+    [ -n "$major" ] && [ "$major" -ge 1 ]
+}
+
+# Succeeds when a cua >= 1.0 binary exists on PATH outside $bindir.
+has_other_cua_v1() {
+    rest="${PATH:-}"
+    while [ -n "$rest" ]; do
+        case "$rest" in
+        *:*)
+            dir="${rest%%:*}"
+            rest="${rest#*:}"
+            ;;
+        *)
+            dir="$rest"
+            rest=""
+            ;;
+        esac
+        case "$dir" in
+        /*) ;;
+        *) continue ;;
+        esac
+        dir="${dir%/}"
+        [ -n "$dir" ] || dir="/"
+        [ "$dir" != "$bindir" ] || continue
+        if [ -n "$vol" ] && [ "$dir" = /usr/local/bin ]; then
+            continue
+        fi
+        if is_cua_v1 "$dir/cua"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 if [ -x "$cli" ]; then
     mkdir -p "$bindir"
-    # Link when nothing is there or it already points into Cua Spaces; leave
-    # an unrelated cua (Homebrew, install.sh as root) alone.
+    # Always link cua-spaces when absent or already pointing into Cua Spaces;
+    # keep the bundled Contents/MacOS/cua name intact.
     link="/Applications/Cua Spaces.app/Contents/MacOS/cua"
+    if [ -L "$bindir/cua-spaces" ]; then
+        case "$(readlink "$bindir/cua-spaces")" in
+        *"Cua Spaces.app"*) ln -sfn "$link" "$bindir/cua-spaces" ;;
+        *) echo "cua-spaces: leaving the existing $bindir/cua-spaces alone" ;;
+        esac
+    elif [ -e "$bindir/cua-spaces" ]; then
+        echo "cua-spaces: leaving the existing $bindir/cua-spaces alone"
+    else
+        ln -s "$link" "$bindir/cua-spaces"
+    fi
+
+    # Never create a new /usr/local/bin/cua. On upgrade, keep an existing
+    # symlink into Cua Spaces.app unless cua >= 1.0 is elsewhere on PATH (then
+    # remove the stale symlink so it cannot shadow cua 1.0). Never touch a
+    # /usr/local/bin/cua that points elsewhere or is not a symlink.
     if [ -L "$bindir/cua" ]; then
         case "$(readlink "$bindir/cua")" in
-        *"Cua Spaces.app"*) ln -sfn "$link" "$bindir/cua" ;;
+        *"Cua Spaces.app"*)
+            if has_other_cua_v1; then
+                rm -f "$bindir/cua"
+                echo "cua-spaces: removed stale $bindir/cua symlink (cua >= 1.0 is on PATH)"
+            fi
+            ;;
         *) echo "cua-spaces: leaving the existing $bindir/cua alone" ;;
         esac
     elif [ -e "$bindir/cua" ]; then
         echo "cua-spaces: leaving the existing $bindir/cua alone"
-    else
-        ln -s "$link" "$bindir/cua"
     fi
 fi
 mode_file="$(dirname "$0")/spaces-install-mode"

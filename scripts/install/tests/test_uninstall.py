@@ -24,7 +24,7 @@ SCRIPT = HERE / "uninstall.sh"
 # Real utilities the script needs; everything else is a fake or absent.
 REAL_TOOLS = (
     "awk", "cat", "cmp", "curl", "cut", "dirname", "env", "grep", "head", "kill", "ls", "mkdir",
-    "mktemp", "printf", "readlink", "rmdir", "sed", "sort", "tr", "wc", "bash",
+    "mktemp", "od", "printf", "readlink", "rmdir", "sed", "sort", "tr", "wc", "bash",
 )
 
 FAKE_CUA = """#!/bin/sh
@@ -726,9 +726,10 @@ class UninstallLinuxTest(unittest.TestCase):
 
     def installed(self, box):
         box.cli()
-        box.put(".local/bin/cua-spaces", "appimage\n", 0o755)
-        box.put(".local/share/applications/cua-spaces.desktop", "[Desktop Entry]\nName=Cua Spaces\nExec=cua-spaces\n")
-        box.put(".config/autostart/cua-spaces.desktop", "[Desktop Entry]\nName=Cua Spaces\nExec=cua-spaces --hidden\n")
+        box.put(".local/bin/cua-spaces", FAKE_CUA, 0o755)
+        box.put(".local/bin/cua-spaces-app", "appimage\n", 0o755)
+        box.put(".local/share/applications/cua-spaces.desktop", "[Desktop Entry]\nName=Cua Spaces\nExec=cua-spaces-app\n")
+        box.put(".config/autostart/cua-spaces.desktop", "[Desktop Entry]\nName=Cua Spaces\nExec=cua-spaces-app --hidden\n")
         box.put(".config/autostart/other.desktop", "[Desktop Entry]\nName=Other\nExec=other\n")
         box.put(".config/systemd/user/cua-spacesd-host.service", "[Unit]\n")
         box.put(".config/Cua Spaces/settings.json", "{}\n")
@@ -745,7 +746,8 @@ class UninstallLinuxTest(unittest.TestCase):
                 self.installed(box)
                 result = box.run("--yes", "--prefix", str(box.home / "nowhere"))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                for gone in (".local/bin/cua", ".local/bin/cua-spaces", ".local/share/applications/cua-spaces.desktop",
+                for gone in (".local/bin/cua", ".local/bin/cua-spaces", ".local/bin/cua-spaces-app",
+                             ".local/share/applications/cua-spaces.desktop",
                              ".config/autostart/cua-spaces.desktop", ".config/systemd/user/cua-spacesd-host.service",
                              ".config/Cua Spaces", ".local/share/cua-spaces", ".cua/host", ".cua/credentials.json"):
                     self.assertFalse(box.exists(gone), gone)
@@ -754,6 +756,18 @@ class UninstallLinuxTest(unittest.TestCase):
                 self.assertEqual((box.home / ".bashrc").read_text(), "")
                 self.assertGreaterEqual(box.index("systemctl: --user disable --now cua-spacesd-host"), 0)
                 self.assertGreaterEqual(box.index("host remove --force --uninstalling"), 0)
+
+    def test_removes_legacy_appimage_at_cua_spaces(self):
+        box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Linux")
+        legacy = box.home / ".local/bin/cua-spaces"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_bytes(b"\x7fELF\x02\x01\x01\x00AI\x02payload")
+        legacy.chmod(0o755)
+        result = box.run("--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Cua Spaces app:", result.stdout)
+        self.assertNotIn("cua CLI:", result.stdout)
+        self.assertFalse(legacy.exists())
 
     def test_the_deb_is_removed_with_apt_as_root(self):
         box = Sandbox(self.tmp.name, "Linux")

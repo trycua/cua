@@ -54,19 +54,63 @@ cp "$comp/Scripts/postinstall" "$comp/Scripts/spaces-install-mode" "$work/" 2>/d
 check "scripts carry postinstall and the baked mode" sh -c "[ -x '$work/postinstall' ] && grep -qx host '$work/spaces-install-mode'"
 check "app is not relocatable" sh -c "! grep -q '<relocate>' '$comp/PackageInfo'"
 
-# postinstall against a temp volume: links the CLI and writes the mode.
+# postinstall against a temp volume: links cua-spaces and writes the mode
+# without creating /usr/local/bin/cua.
 vol="$work/vol"
 mkdir -p "$vol/Applications"
 cp -R "$app" "$vol/Applications/"
-sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
-check "postinstall links /usr/local/bin/cua into the app" \
-    [ "$(readlink "$vol/usr/local/bin/cua")" = "/Applications/Cua Spaces.app/Contents/MacOS/cua" ]
+clean_path="/usr/bin:/bin"
+PATH="$clean_path" sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
+check "postinstall links /usr/local/bin/cua-spaces into the app" \
+    [ "$(readlink "$vol/usr/local/bin/cua-spaces")" = "/Applications/Cua Spaces.app/Contents/MacOS/cua" ]
+check "postinstall does not create /usr/local/bin/cua on a fresh install" \
+    sh -c "[ ! -e '$vol/usr/local/bin/cua' ] && [ ! -L '$vol/usr/local/bin/cua' ]"
 check "postinstall writes the system install-mode file" \
     grep -qx host "$vol/Library/Application Support/Cua/spaces-install-mode"
+
+# Existing symlink into Cua Spaces.app stays when no cua >= 1.0 is on PATH.
+ln -s "/Applications/Cua Spaces.app/Contents/MacOS/cua" "$vol/usr/local/bin/cua"
+PATH="$clean_path" sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
+check "postinstall keeps existing Cua Spaces.app cua symlink without cua >= 1.0" \
+    [ "$(readlink "$vol/usr/local/bin/cua")" = "/Applications/Cua Spaces.app/Contents/MacOS/cua" ]
+
+# Existing symlink into Cua Spaces.app stays when only cua 0.x is elsewhere on PATH.
+old_bin="$work/old-bin"
+mkdir -p "$old_bin"
+printf '#!/bin/sh\necho "cua 0.31.28"\n' >"$old_bin/cua"
+chmod +x "$old_bin/cua"
+PATH="$old_bin:$clean_path" sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
+check "postinstall keeps existing Cua Spaces.app cua symlink when other cua is 0.x" \
+    [ "$(readlink "$vol/usr/local/bin/cua")" = "/Applications/Cua Spaces.app/Contents/MacOS/cua" ]
+
+# Existing symlink into Cua Spaces.app is removed when cua >= 1.0 is elsewhere on PATH.
+v1_bin="$work/v1-bin"
+mkdir -p "$v1_bin"
+printf '#!/bin/sh\necho "cua 1.0.0-preview.1"\n' >"$v1_bin/cua"
+chmod +x "$v1_bin/cua"
+PATH="$v1_bin:$clean_path" sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
+check "postinstall removes stale cua symlink when cua >= 1.0 is on PATH" \
+    sh -c "[ ! -L '$vol/usr/local/bin/cua' ] && [ ! -e '$vol/usr/local/bin/cua' ] && grep -q 'removed stale' '$work/post.log'"
+check "postinstall keeps /usr/local/bin/cua-spaces when removing stale cua symlink" \
+    [ "$(readlink "$vol/usr/local/bin/cua-spaces")" = "/Applications/Cua Spaces.app/Contents/MacOS/cua" ]
+
+# Unrelated /usr/local/bin/cua (symlink or file) is never touched even with cua >= 1.0 on PATH.
+ln -s "$v1_bin/cua" "$vol/usr/local/bin/cua"
+PATH="$v1_bin:$clean_path" sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
+check "postinstall leaves unrelated cua symlink alone" \
+    sh -c "[ \"\$(readlink '$vol/usr/local/bin/cua')\" = '$v1_bin/cua' ] && grep -q 'leaving the existing' '$work/post.log'"
 rm "$vol/usr/local/bin/cua"
 printf '#!/bin/sh\n' >"$vol/usr/local/bin/cua"
-sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
-check "postinstall leaves an unrelated cua alone" sh -c "[ ! -L '$vol/usr/local/bin/cua' ] && grep -q 'leaving the existing' '$work/post.log'"
+PATH="$v1_bin:$clean_path" sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
+check "postinstall leaves an unrelated cua file alone" \
+    sh -c "[ ! -L '$vol/usr/local/bin/cua' ] && [ -f '$vol/usr/local/bin/cua' ] && grep -q 'leaving the existing' '$work/post.log'"
+
+# Unrelated /usr/local/bin/cua-spaces is also left alone.
+rm "$vol/usr/local/bin/cua-spaces"
+printf '#!/bin/sh\n' >"$vol/usr/local/bin/cua-spaces"
+PATH="$clean_path" sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
+check "postinstall leaves an unrelated cua-spaces alone" \
+    sh -c "[ ! -L '$vol/usr/local/bin/cua-spaces' ] && grep -q 'leaving the existing .*cua-spaces' '$work/post.log'"
 
 echo
 echo "$pass passed, $fail failed"

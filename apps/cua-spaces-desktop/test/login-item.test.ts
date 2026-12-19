@@ -12,7 +12,7 @@ import { osLine } from "../src/model/updates";
 
 describe("launch at login on Linux", () => {
   const dirs: string[] = [];
-  const autostart = (exec = "/opt/Cua Spaces/cua-spaces") => {
+  const autostart = (exec = "/opt/Cua Spaces/cua-spaces-app") => {
     const d = mkdtempSync(path.join(tmpdir(), "cua-autostart-"));
     dirs.push(d);
     const opened: string[] = [];
@@ -26,9 +26,9 @@ describe("launch at login on Linux", () => {
     item.register();
     expect(item.status()).toBe("enabled");
     const text = readFileSync(item.file, "utf8");
-    expect(text).toContain('Exec="/opt/Cua Spaces/cua-spaces" --hidden');
+    expect(text).toContain('Exec="/opt/Cua Spaces/cua-spaces-app" --hidden');
     // Desktops skip the entry once the app is removed (a package leaves home folders alone).
-    expect(text).toContain("TryExec=/opt/Cua Spaces/cua-spaces\n");
+    expect(text).toContain("TryExec=/opt/Cua Spaces/cua-spaces-app\n");
     expect(text).toContain("Name=Cua Spaces");
     item.openSystemSettings();
     expect(opened).toEqual([item.dir]);
@@ -37,9 +37,9 @@ describe("launch at login on Linux", () => {
   });
 
   it("reads an entry a desktop turned off as off", () => {
-    const { item } = autostart("/usr/bin/cua-spaces");
+    const { item } = autostart("/usr/bin/cua-spaces-app");
     item.register();
-    expect(readFileSync(item.file, "utf8")).toContain("Exec=/usr/bin/cua-spaces --hidden");
+    expect(readFileSync(item.file, "utf8")).toContain("Exec=/usr/bin/cua-spaces-app --hidden");
     writeFileSync(item.file, readFileSync(item.file, "utf8").replace("X-GNOME-Autostart-enabled=true", "X-GNOME-Autostart-enabled=false"));
     expect(item.status()).toBe("notRegistered");
   });

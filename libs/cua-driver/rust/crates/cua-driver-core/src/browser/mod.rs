@@ -77,7 +77,9 @@ pub use platform::{
     PrepareAttachmentKind, PrepareOutcome, PrepareProfile, PrepareProfileMode, PrepareRequest,
     PrepareSideEffects, PrepareStrategy,
 };
-pub use refusal::{BrowserRefusal, BrowserRefusalCode};
+pub use refusal::{
+    BrowserRefusal, BrowserRefusalCode, SETUP_TAB_STRIP_LAYOUT_KEY, SIDE_TAB_STRIP_LAYOUT,
+};
 pub use setup_descriptor::{
     existing_profile_setup_descriptor, BrowserSetupDescriptor, EXISTING_PROFILE_SETUP_READY_TIMEOUT,
 };

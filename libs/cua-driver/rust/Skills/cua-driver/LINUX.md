@@ -176,7 +176,12 @@ evidence; the focus guard alone only watches the target pid.
 pair (a pointer and a keyboard) for its session. By default the pairs are
 pooled: when a session ends or stays idle, its pair is parked and kept for the
 X server's lifetime, because removing a master device crashes every running
-Qt 6.5+ client (QTBUG-146876, #7325). With `CUA_DRIVER_RS_REMOVE_MPX_MASTERS=1`
+Qt 6.5+ client (QTBUG-146876, #7325). A parked pair's cursor gets a fully
+transparent cursor on the windows under the bottom-right corner, for that
+master pointer only, so an idle pair is not drawn as a second cursor; the next
+session to take the pair clears it, recorded in the `_CUA_MPX_HIDDEN_ON`
+device property. A window mapped under the corner later shows the parked
+cursor again until the pair is next released. With `CUA_DRIVER_RS_REMOVE_MPX_MASTERS=1`
 in the environment of `cua-driver serve`, the pairs this driver takes are
 removed when released, never pooled: each session adds a fresh pair, the pair
 is removed when the session ends or stays idle (after a popup its click opened

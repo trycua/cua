@@ -66,7 +66,7 @@ def test_the_slice_is_saved_right_after_the_build_not_in_a_post_step():
     # Swatinem/rust-cache's post step cleans target/, which deleted the slice
     # before actions/cache's post-step save ran ("Path Validation Error").
     steps = yaml.safe_load((ROOT / ".github/actions/spaces-rust-slice/action.yml").read_text())["runs"]["steps"]
-    uses = [s.get("uses", "") for s in steps]
-    assert not any(u == "actions/cache@v4" for u in uses)
-    assert "actions/cache/save@v4" in uses
-    assert uses.index("actions/cache/save@v4") > max(i for i, s in enumerate(steps) if s.get("name") == "Build the slice")
+    uses = [s.get("uses", "").split("@")[0] for s in steps]
+    assert "actions/cache" not in uses
+    assert "actions/cache/save" in uses
+    assert uses.index("actions/cache/save") > max(i for i, s in enumerate(steps) if s.get("name") == "Build the slice")

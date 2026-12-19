@@ -97,10 +97,17 @@ impl DesktopState {
     }
 
     pub(crate) fn observe_target(&self, target: Window) {
-        // An unrelated read must never retarget a live action's AX feed.
-        if target.pid != 0 && self.lock().loan.is_none() {
-            self.watch(target);
+        // A read can start the first subscription but must not retarget a
+        // worker's AX feed, even between lane acquisition and Worker::begin.
+        let state = self.lock();
+        if target.pid == 0 || state.loan.is_some() {
+            return;
         }
+        let Some(_lease) = crate::tool::DesktopLease::try_claim() else {
+            return;
+        };
+        drop(state);
+        self.watch(target);
     }
 
     pub fn snapshot(&self) -> DesktopSnapshot {
@@ -243,6 +250,16 @@ impl DesktopState {
             (sample && read()).then_some(())
         })
         .is_some()
+    }
+
+    /// A reason to sample the UI again. A paint belongs to the specific
+    /// surface. A menu or new window may belong to a sibling of that surface.
+    /// Neither notification establishes that the action succeeded.
+    pub fn reaction_since(&self, before: DesktopSnapshot, target: Window, end: Instant) -> bool {
+        self.snapshot()
+            .paint
+            .is_some_and(|(id, seq)| target.id != 0 && id == target.id && seq > before.sequence)
+            || self.change_since(before.epoch, end, target.pid).is_some()
     }
 
     pub fn change_since(&self, epoch: u64, until: Instant, pid: u32) -> Option<Event> {

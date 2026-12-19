@@ -1135,10 +1135,8 @@ mod tests {
             restored: true,
             changes: vec!["focus 0x1->0x2".into()],
             grab_held_by: Some(42),
-            same_app_window: None,
-            closed_window: None,
-            modal_for: None,
             elapsed_ms: 7,
+            ..Default::default()
         };
         let json = report.to_json();
         assert_eq!(json["focus_changed"], true);
@@ -1167,17 +1165,14 @@ mod tests {
     fn same_app_dialog_is_reported_not_restored() {
         let report = FocusGuardReport {
             changed: true,
-            restored: false,
             changes: vec!["active 0x1->0x2".into()],
-            grab_held_by: None,
             same_app_window: Some(SameAppWindow {
                 window: 2,
                 title: "Brightness-Contrast".into(),
                 focused: true,
             }),
-            closed_window: None,
-            modal_for: None,
             elapsed_ms: 3,
+            ..Default::default()
         };
         let json = report.to_json();
         assert_eq!(json["focus_outcome"], "same_app_dialog");
@@ -1321,13 +1316,10 @@ mod grab_tests {
     fn a_popup_grab_is_reported_instead_of_a_failed_restore() {
         let report = FocusGuardReport {
             changed: true,
-            restored: false,
             changes: vec!["active 0x1->0x2".into()],
             grab_held_by: Some(77),
-            same_app_window: None,
-            closed_window: None,
-            modal_for: None,
             elapsed_ms: 40,
+            ..Default::default()
         };
         assert_eq!(report.outcome(), Some("grab_held"));
         assert_eq!(report.to_json()["focus_outcome"], "grab_held");

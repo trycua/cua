@@ -5169,14 +5169,7 @@ async fn after_action(before: cua_driver_core::desktop_state::DesktopSnapshot) {
     loop {
         let current = desktop().snapshot();
         let now = std::time::Instant::now();
-        if now >= end
-            || current
-                .paint
-                .is_some_and(|(w, seq)| target.id != 0 && w == target.id && seq > before.sequence)
-            || desktop()
-                .change_since(before.epoch, end, target.pid)
-                .is_some()
-        {
+        if now >= end || desktop().reaction_since(before, target, end) {
             break;
         }
         desktop().changed_since(current, end - now).await;

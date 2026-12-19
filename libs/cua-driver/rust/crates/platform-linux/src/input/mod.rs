@@ -2730,8 +2730,8 @@ const EFFECT_REGION_HALF: i32 = 120;
 /// Half-size of the central square masked out of the comparison: the agent
 /// cursor overlay pulses there and would count as a change.
 const EFFECT_MASK_HALF: i32 = 32;
-/// Wait for the application to react before comparing the region.
-const EFFECT_SETTLE: Duration = Duration::from_millis(250);
+/// Maximum readback delay for a target without a visible reaction.
+const EFFECT_LIMIT: Duration = Duration::from_millis(250);
 
 /// Raw ZPixmap bytes of a root-window region (clamped to the screen).
 fn root_region_pixels(cx: i32, cy: i32) -> Option<(Vec<u8>, usize, usize)> {
@@ -2990,6 +2990,15 @@ fn focus_state_unchanged(display: *mut x11::xlib::Display, saved: &SavedFocus) -
     ewmh_active_window(display) == saved.ewmh_active && core_focus == saved.core_focus
 }
 
+fn wait_for_pointer_effect(release: cua_driver_core::desktop_state::DesktopSnapshot) {
+    use cua_driver_core::desktop_state::{desktop, Dispatch};
+    let end = crate::interaction::operation_deadline(EFFECT_LIMIT);
+    let target = Dispatch::current().target();
+    desktop().until(end, |_| {
+        desktop().reaction_since(release, target, end).then_some(())
+    });
+}
+
 fn pointer_effect(
     display: *mut x11::xlib::Display,
     saved: &SavedFocus,
@@ -3000,7 +3009,6 @@ fn pointer_effect(
     y: i32,
 ) -> PointerEffect {
     unsafe { x11::xlib::XSync(display, 0) };
-    crate::interaction::pause(EFFECT_SETTLE);
     let after = root_region_pixels(x, y);
     let popups = new_popups(popups_before, mapped_popups(display));
     let foreign_window = foreign_window_effect(foreign_before);
@@ -3061,7 +3069,8 @@ pub fn send_virtual_pointer_click(
         );
         let before = root_region_pixels(click.x, click.y);
         let (press_ms, gap_ms) = click_cadence();
-        let train = (|| -> Result<()> {
+        let train = (|| -> Result<_> {
+            let mut release = cua_driver_core::desktop_state::desktop().snapshot();
             for i in 0..count {
                 {
                     let mut device = device.lock().unwrap();
@@ -3069,6 +3078,7 @@ pub fn send_virtual_pointer_click(
                     // A real press and release are separate evdev frames; give
                     // the toolkit a press it can see before the release lands.
                     crate::interaction::pause(Duration::from_millis(press_ms));
+                    release = cua_driver_core::desktop_state::desktop().snapshot();
                     emit_button(&mut device, click.button, false)?;
                 }
                 // Multi-click cadence: keep press→press well under the toolkit
@@ -3078,13 +3088,13 @@ pub fn send_virtual_pointer_click(
                     crate::interaction::pause(Duration::from_millis(gap_ms));
                 }
             }
-            Ok(())
+            Ok(release)
         })();
         // Never leave the button held: a stuck Button1 on the virtual master
         // sets bit 8 of the core modifier state (Orca's modifier), so every
         // later virtual-keyboard chord would open Orca's preferences.
         release_button_best_effort(&device, click.button);
-        train?;
+        wait_for_pointer_effect(train?);
         let mut effect = pointer_effect(
             display,
             &saved_focus,
@@ -3160,7 +3170,7 @@ pub fn send_virtual_pointer_drag(
         let foreign_before =
             foreign_toplevel_under(crate::x11::window_pid(drag.target_window), end.0, end.1);
         let before = root_region_pixels(end.0, end.1);
-        let gesture = (|| -> Result<()> {
+        let gesture = (|| -> Result<_> {
             {
                 let mut device = device.lock().unwrap();
                 emit_button(&mut device, drag.button, true)?;
@@ -3194,12 +3204,13 @@ pub fn send_virtual_pointer_drag(
             warp_master_pointer(display, ids, end.0, end.1)?;
             crate::interaction::pause(Duration::from_millis(20));
             let mut device = device.lock().unwrap();
+            let release = cua_driver_core::desktop_state::desktop().snapshot();
             emit_button(&mut device, drag.button, false)?;
-            Ok(())
+            Ok(release)
         })();
         // Release on every exit path (see `send_virtual_pointer_click`).
         release_button_best_effort(&device, drag.button);
-        gesture?;
+        wait_for_pointer_effect(gesture?);
         let mut effect = pointer_effect(
             display,
             &saved_focus,

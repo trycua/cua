@@ -132,6 +132,33 @@ mod tests {
     use crate::desktop_state::{desktop, Window};
 
     #[tokio::test]
+    async fn a_read_cannot_redirect_the_feeder_while_activation_is_starting() {
+        let state = DesktopState::default();
+        state.install(|_| panic!("changed an active subscription"));
+        let _call = crate::tool::DesktopCall::acquire().await.unwrap();
+        state.observe_target(Window { id: 3, pid: 4 });
+    }
+
+    #[test]
+    fn only_a_new_paint_of_this_surface_or_an_owned_change_prompts_readback() {
+        let state = DesktopState::default();
+        let target = Window { id: 8, pid: 2 };
+        state.publish(Event::Paint(8));
+        let before = state.snapshot();
+        let reaction = || state.reaction_since(before, target, std::time::Instant::now());
+        assert!(!reaction());
+        state.publish(Event::Cursor);
+        state.publish(Event::Paint(9));
+        state.publish(Event::Open(Window { id: 9, pid: 3 }));
+        assert!(!reaction());
+        state.publish(Event::Paint(8));
+        assert!(reaction());
+        let before = state.snapshot();
+        state.publish(Event::Modal(Window { id: 10, pid: 2 }));
+        assert!(state.reaction_since(before, target, std::time::Instant::now()));
+    }
+
+    #[tokio::test]
     async fn a_structural_wait_ignores_damage_and_observes_disconnect() {
         let state = DesktopState::default();
         state.publish(Event::Connected);

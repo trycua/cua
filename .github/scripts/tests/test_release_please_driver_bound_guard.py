@@ -87,12 +87,29 @@ def test_tainted_commit_that_is_later_reverted_is_refused(repo: Path) -> None:
     assert check(repo, run(repo, "rev-parse", "HEAD"), good) == 1
 
 
-def test_renamed_file_is_refused(repo: Path) -> None:
+@pytest.mark.parametrize("path", ["src.py", ".github/workflows/ci.yml"])
+@pytest.mark.parametrize("with_sync", [False, True])
+def test_single_commit_out_of_scope_file_is_refused(
+    repo: Path, path: str, with_sync: bool, capsys
+) -> None:
     good = sync_commit(repo, "expected")
-    run(repo, "checkout", "-q", "-B", "bound", good)
+    run(repo, "checkout", "-q", "-B", "bound", "main")
+    if with_sync:
+        for rel in FILES:
+            (repo / rel).write_text("bound <0.56\n")
+    (repo / path).write_text("evil\n")
+    run(repo, "commit", "-q", "-am", "taint")
+    assert check(repo, head(repo), good) == 1
+    assert f"{path} is outside the files the bound sync owns" in capsys.readouterr().err
+
+
+def test_renamed_file_is_refused(repo: Path, capsys) -> None:
+    good = sync_commit(repo, "expected")
+    run(repo, "checkout", "-q", "-B", "bound", "main")
     run(repo, "mv", "src.py", "moved.py")
     run(repo, "commit", "-q", "-m", "rename")
-    assert check(repo, run(repo, "rev-parse", "HEAD"), good) == 1
+    assert check(repo, head(repo), good) == 1
+    assert "only plain modifications are allowed" in capsys.readouterr().err
 
 
 def test_in_scope_file_with_extra_content_is_refused(repo: Path, capsys) -> None:
@@ -173,14 +190,15 @@ def test_deleted_file_is_refused(repo: Path) -> None:
     assert check(repo, head(repo), good) == 1
 
 
-def test_copy_with_diff_renames_copies_is_refused(repo: Path) -> None:
+def test_copy_with_diff_renames_copies_is_refused(repo: Path, capsys) -> None:
     good = sync_commit(repo, "expected")
     run(repo, "config", "diff.renames", "copies")
-    bound_on(repo, good)
+    run(repo, "checkout", "-q", "-B", "bound", "main")
     (repo / "copy.py").write_text("print(1)\n")
     run(repo, "add", "-A")
     run(repo, "commit", "-q", "-m", "copy")
     assert check(repo, head(repo), good) == 1
+    assert "only plain modifications are allowed" in capsys.readouterr().err
 
 
 def test_extra_empty_commit_on_top_of_sync_is_refused(repo: Path, capsys) -> None:
@@ -191,16 +209,22 @@ def test_extra_empty_commit_on_top_of_sync_is_refused(repo: Path, capsys) -> Non
     assert "exactly one" in capsys.readouterr().err
 
 
-def test_gitlink_is_refused_under_ignore_submodules_all(repo: Path) -> None:
+def test_gitlink_bump_is_refused_under_ignore_submodules_all(repo: Path, capsys) -> None:
+    # main already carries a gitlink, so the branch commit is a plain "M" on it:
+    # only the mode check (and --ignore-submodules=none) can see it.
+    run(repo, "update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",vendor/sub")
+    run(repo, "commit", "-q", "-m", "add gitlink")
     good = sync_commit(repo, "expected")
     run(repo, "config", "diff.ignoreSubmodules", "all")
-    bound_on(repo, good)
-    run(
-        repo, "update-index", "--add", "--cacheinfo",
-        "160000," + "1" * 40 + ",vendor/sub",
-    )
+    run(repo, "checkout", "-q", "-B", "bound", "main")
+    for rel in FILES:
+        (repo / rel).write_text("bound <0.56\n")
+    run(repo, "add", *FILES)
+    run(repo, "update-index", "--cacheinfo", "160000," + "2" * 40 + ",vendor/sub")
     run(repo, "commit", "-q", "-m", "gitlink")
     assert check(repo, head(repo), good) == 1
+    err = capsys.readouterr().err
+    assert "vendor/sub mode 160000 -> 160000, only regular 100644 files are allowed" in err
 
 
 def test_shallow_clone_without_merge_base_is_refused(repo: Path, tmp_path: Path, capsys) -> None:
@@ -242,14 +266,15 @@ def test_invalid_or_option_like_ref_is_refused(repo: Path) -> None:
             guard.verify(repo, "main", bad, good)
 
 
-def test_non_utf8_path_is_refused(repo: Path) -> None:
+def test_non_utf8_path_is_refused(repo: Path, capsys) -> None:
     good = sync_commit(repo, "expected")
-    bound_on(repo, good)
+    run(repo, "checkout", "-q", "-B", "bound", "main")
     blob = run(repo, "hash-object", "-w", "src.py")
     run(repo, "update-index", "--add", "--cacheinfo",
         f"100644,{blob},{os.fsdecode(b'bad' + bytes([255]) + b'.py')}")
     run(repo, "commit", "-q", "-m", "bad path")
     assert check(repo, head(repo), good) == 1
+    assert "non-UTF-8 output" in capsys.readouterr().err
 
 
 def test_workflow_hardening_contract() -> None:
@@ -258,7 +283,8 @@ def test_workflow_hardening_contract() -> None:
     job = text[start:]
     assert "fetch-depth: 0" in job[: job.index("Raise cua-sandbox")]
     assert '--match-head-commit "$HEAD_SHA"' in job
-    assert 'headRepositoryOwner.login == "' in job and "${REPO%/*}" in job
+    assert "head=${REPO%/*}:$BOUND_BRANCH" in job and "per_page=100" in job
+    assert "gh pr list" not in job[job.index("same_repo_pr()") :]
     assert "--disable-auto" in job
 
 

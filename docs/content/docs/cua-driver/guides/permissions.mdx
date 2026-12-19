@@ -149,7 +149,10 @@ resources:
   only the list of clipboard formats. Image and file writes also need the
   source file in `files.read`.
 - `desktop.display: true` allows full-display capture and screen-coordinate
-  input. Keep it `false` unless needed.
+  input. Keep it `false` unless needed. Without it, `list_windows` (without
+  `pid`) and `list_apps` still run, but return only the windows and apps that
+  match an `apps` entry, with `filtered_by_manifest: true`. A window is listed
+  only when its entry has `windows: all`.
 - `expires_after` and `idle_timeout` are optional, but required in `bounded`.
 - Version 1 and 2 manifests still load; their `ask.tools` entries are denied.
 

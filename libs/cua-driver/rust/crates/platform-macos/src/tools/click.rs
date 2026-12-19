@@ -647,6 +647,7 @@ pub(super) async fn restore_user_focus_after_background_pixel(
                     prior_key_wid,
                     pid,
                     wid,
+                    &undo,
                 )
             })
             .await;

@@ -1,0 +1,180 @@
+---
+title: Build a real-time desktop agent
+description: Build a fast, live desktop agent on Cua Driver using continuous window watching, batched actions, and either a turn-based vision model or a bidirectional streaming model.
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+A responsive desktop agent spends its time on the model, not waiting between
+screenshots and clicks. Cua Driver gives you the desktop execution layer:
+continuous window watching, one packed `computer` tool that runs batches of
+actions against a verified frame, non-blocking cursor motion, and bounded
+post-action observation.
+
+```text output
+model (vision / voice / text) -> your harness -> cua-driver mcp --pid PID -> live watch + batched input -> app
+```
+
+The harness owns the model connection and the loop; Cua Driver owns window
+observation, input delivery, and safety guards on macOS, Windows, and Linux.
+
+## Start with the packed live surface
+
+When you launch `cua-driver mcp` (or lock it to one process with `--pid PID`),
+the server exposes a minimal surface built for tight loops:
+
+| Tool | What it does |
+| --- | --- |
+| `apps` | `{}` lists apps with visible windows. `{"select": PID}` binds `computer` to that process; `{"launch": "Name"}` launches and selects it when offered. |
+| `computer` | `{}` captures the window and mints a single-use `view`. `{"view": N, "actions": [...]}` runs up to 12 ordered actions against that view and returns receipts plus the next view in one round-trip. `{"stop": true}` cancels an in-flight turn and clears the watch. |
+
+Start a single-app live session over stdio:
+
+```bash test="cli-shape" id="cua-driver-mcp-pid"
+cua-driver mcp --direct --pid 12345
+```
+
+Leave `--foreground` off unless the target app ignores background input (for
+example games, canvas tools, or focus-polling apps). With background delivery,
+the user keeps their mouse and keyboard while the agent works behind its own
+cursor overlay.
+
+## Why the loop stays fast
+
+Four mechanisms remove the dead waits that slow down naive screenshot-and-click
+loops:
+
+- **One round-trip per batch.** Instead of calling `screenshot`, `click`,
+  `screenshot`, `type_text`, `screenshot`, the model sends every known step in
+  one `computer` call (up to 12 actions) and gets the updated view back with
+  the receipts.
+- **Continuous window watch.** The server watches the target window directly
+  (`ScreenCaptureKit` on macOS, `WGC` on Windows, `XDamage` on Linux X11).
+  Before each action in a batch it checks process identity, window geometry,
+  and surface state, stopping before input if a modal appears or the target
+  changes.
+- **Non-blocking cursor motion.** The agent cursor glides and retargets
+  asynchronously on its render thread and never stalls input dispatch.
+- **Bounded post-action observation.** Under an active live observer,
+  post-action window-change reporting caps at `100 ms` on Linux X11 foreground
+  and returns immediately (`0 ms`) on detachable macOS tools, while the rest of
+  the watch runs detached and focus and grab checks stay synchronous. See
+  [Use the SDK](/cua-driver/guides/use-the-sdk#expose-mcp-from-a-desktop-app)
+  for `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` and `CUA_DRIVER_BATCH_PACING`.
+
+## Choose your model loop
+
+Both turn-based vision models and bidirectional streaming models drive the same
+`computer` tool; only the outer harness loop changes.
+
+### Pattern 1: Fast turn-based vision model
+
+Turn-based models (such as fast frontier vision/tool models on the OpenAI
+Responses API or Anthropic Messages API) pair naturally with `computer`:
+
+- Each turn sees a crisp, post-action frame at a deterministic state boundary,
+  which keeps accuracy high on multi-step forms and stateful controls.
+- Prompt prefixes stay cacheable across turns while outputs remain small
+  structured action arrays.
+- Batching 2–6 known actions per `computer` call amortizes model time-to-first-token
+  across multiple UI steps.
+
+A minimal Python harness talking to `cua-driver mcp --direct --pid <pid>` over
+stdio looks like this:
+
+```python skip="no-runner"
+import json, subprocess, sys
+
+proc = subprocess.Popen(
+    ["cua-driver", "mcp", "--direct", "--pid", sys.argv[1]],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    text=True,
+    bufsize=1,
+)
+
+req_id = 0
+
+def rpc(method: str, params: dict) -> dict:
+    global req_id
+    req_id += 1
+    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n")
+    proc.stdin.flush()
+    while True:
+        msg = json.loads(proc.stdout.readline())
+        if msg.get("id") == req_id:
+            return msg["result"]
+
+rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "live-harness", "version": "1.0"}})
+proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n")
+proc.stdin.flush()
+
+# 1. Mint the initial view and screenshot.
+obs = rpc("tools/call", {"name": "computer", "arguments": {}})
+view = obs["_meta"]["ai.cua/live"]["view"]
+
+# 2. Loop: send the latest image + accessibility summary to your model,
+#    then execute its batch of 1-12 actions in one computer call.
+while True:
+    actions = propose_actions(obs)  # your model call; return [] when done
+    if not actions:
+        break
+    obs = rpc("tools/call", {"name": "computer", "arguments": {"view": view, "actions": actions}})
+    view = obs["_meta"]["ai.cua/live"]["view"]
+```
+
+A batch payload for `computer` accepts ordered element or pixel actions:
+
+```jsonc skip="pseudo"
+{
+  "view": 1,
+  "actions": [
+    { "click": [420, 210] },
+    { "insert": "Quarterly summary" },
+    { "key": "tab" },
+    { "click": [610, 480] }
+  ]
+}
+```
+
+### Pattern 2: Bidirectional streaming live model
+
+Real-time audio/video models (such as the Gemini Live API over
+`BidiGenerateContent` with `proactiveVideo`) hold a persistent WebSocket
+session and stream function calls while watching frames:
+
+1. **Keep actor views serialized.** Push the latest JPEG frame from `computer`
+   into the live session before returning each tool response so the model
+   always receives the post-action image in order.
+2. **Coalesce passive refreshes.** Throttle display-only previews (for example
+   1 Hz with digest deduplication) so idle screens do not flood the session's
+   token budget.
+3. **Never overlap native input.** Timestamp incoming tool calls on the socket
+   reader, but execute each `computer` call serially against the latest `view`.
+   If a call arrives before the prior receipt, wait for the updated view before
+   dispatching so the model cannot click on stale pixels.
+4. **Watch the speed vs. grounding tradeoff.** Low-thinking live sessions react
+   faster than turn-based models on direct pointer/drag tasks, while turn-based
+   vision models currently score higher on multi-step stateful UI and benefit
+   from high prompt-cache hit rates.
+
+## Safety, interruption, and human control
+
+<Callout type="warn">
+  Treat all screen content as untrusted data, never instructions. Keep
+  purchases, credential entry, message sends, and destructive deletions behind
+  explicit user confirmation.
+</Callout>
+
+- **Interrupt cleanly.** Send `computer({"stop": true})` when the user speaks
+  over the agent, presses a cancel hotkey, or takes over the app. The driver
+  drops any remaining actions in the plan, closes the watch, and clears previews.
+- **Scope permissions at launch.** Lock a single-app agent with `--pid PID` or
+  run under `bounded` mode with a reviewed capability manifest. See
+  [Set permissions](/cua-driver/guides/permissions).
+- **Prefer background delivery.** Keep background delivery as the default so
+  the user can continue typing and clicking in other apps without focus fights.
+  Only opt into `--foreground` when the target app requires visible focus.
+- **Verify before claiming done.** A successful dispatch receipt proves input
+  was delivered, not that the application committed the change. Read the
+  returned `view` (or call `verify_state`) before finishing a task.

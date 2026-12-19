@@ -6,15 +6,15 @@
 \* Two authorized producers can refer to the same native window id.
 EXTENDS Naturals, Sequences
 CONSTANT Mutation
-VARIABLES log, ring, a, b, frames, anchor, epoch,
+VARIABLES log, ring, a, b, frames, anchor, hint, epoch,
           cursor, seen, phase, notified, delivered, expected
-publisher == <<log, ring, a, b, frames, anchor, epoch>>
+publisher == <<log, ring, a, b, frames, anchor, hint, epoch>>
 reader == <<cursor, seen, phase, notified, delivered, expected>>
 vars == <<publisher, reader>>
 seq == Len(log) + a + b
 AppendBounded(r, e) == Append(IF Len(r) = 2 THEN Tail(r) ELSE r, e)
 Init ==
-    /\ log = <<>> /\ ring = <<>> /\ epoch = 0
+    /\ hint = 0 /\ log = <<>> /\ ring = <<>> /\ epoch = 0
     /\ a = 0 /\ b = 0 /\ frames = 0 /\ anchor = 0
     /\ cursor = 0 /\ seen = 0 /\ phase = "idle" /\ notified = FALSE
     /\ delivered = <<>> /\ expected = <<>>
@@ -25,7 +25,19 @@ Notify ==
     /\ notified' = (notified \/ (phase = "checked" /\ Mutation # "late_arm")
                              \/ (phase = "parked" /\ Mutation # "drop_wake"))
     /\ UNCHANGED <<cursor, seen, phase, delivered, expected>>
+\* The latest focus or menu hint for one native id. Owners 1 and 2
+\* can reuse that id. Destruction can outlive PID lookup (3). The end
+\* of an identified owner's menu is 4 or 5. Another id closes at 6.
+Owners == 1..2
+Destroy == 3
+EndOf(owner) == 3 + owner
+OtherId == 6
 Structure(e) ==
+    /\ hint' = IF e \in Owners THEN e
+               ELSE IF (e = Destroy /\ Mutation # "need_pid")
+                    \/ (e \in {4,5} /\ (e = EndOf(hint) \/ Mutation = "any_end"))
+                    \/ (e = OtherId /\ Mutation = "any_close")
+               THEN 0 ELSE hint
     /\ Len(log) < 3
     /\ log' = Append(log, e) /\ ring' = AppendBounded(ring, e)
     /\ epoch' = epoch + 1 /\ UNCHANGED <<a,b,frames,anchor>> /\ Notify
@@ -36,7 +48,7 @@ Repaint(own) ==
     /\ frames' = IF own \/ Mutation = "foreign_frame" THEN frames + 1 ELSE frames
     /\ anchor' = IF Mutation = "rebase" THEN seq + 1 ELSE anchor
     /\ epoch' = IF Mutation = "paint_epoch" THEN epoch + 1 ELSE epoch
-    /\ UNCHANGED <<log, ring>> /\ Notify
+    /\ UNCHANGED <<log, ring, hint>> /\ Notify
 
 \* Arm before reading under the publisher's lock. If the cursor is
 \* current, there is a separate step in which the task can park.
@@ -57,15 +69,15 @@ Read ==
     /\ LET n == Len(log) - seen
            overflow == n > Len(ring)
            changes == IF overflow THEN ring ELSE SubSeq(ring, Len(ring)-n+1, Len(ring))
-       IN /\ expected' = IF n > 2 THEN <<3>> ELSE SubSeq(log, seen+1, Len(log))
-          /\ delivered' = IF overflow /\ Mutation # "partial" THEN <<3>>
+       IN /\ expected' = IF n > 2 THEN <<0>> ELSE SubSeq(log, seen+1, Len(log))
+          /\ delivered' = IF overflow /\ Mutation # "partial" THEN <<0>>
                           ELSE IF Len(changes) = 2 /\ Mutation = "reverse"
                                THEN <<changes[2], changes[1]>> ELSE changes
     /\ cursor' = seq /\ seen' = Len(log) /\ phase' = "idle"
     /\ UNCHANGED <<publisher, notified>>
 \* A parked, caught-up subscriber with exhausted producers may idle.
 Done == /\ phase = "parked" /\ ~notified /\ seq = 5 /\ UNCHANGED vars
-Next == Structure(1) \/ Structure(2) \/ Repaint(TRUE) \/ Repaint(FALSE)
+Next == (\E e \in 1..6: Structure(e)) \/ Repaint(TRUE) \/ Repaint(FALSE)
         \/ Arm \/ Check \/ Park \/ Wake \/ Read \/ Done
 Spec == Init /\ [][Next]_vars
 
@@ -74,4 +86,12 @@ OrderedOrRefresh == delivered = expected
 ScopedFrames == frames = a
 StableActorAnchor == anchor = 0
 OnlyStructureChangesEpoch == epoch = Len(log)
+\* Replay the independent full history. A mark survives exactly when
+\* every later event names the other id or the other owner.
+CurrentHint ==
+    /\ hint \in 0..2
+    /\ \A owner \in Owners :
+        (hint = owner) <=> \E i \in 1..Len(log) :
+            /\ log[i] = owner
+            /\ \A j \in (i+1)..Len(log) : log[j] \in {OtherId, EndOf(3-owner)}
 ====

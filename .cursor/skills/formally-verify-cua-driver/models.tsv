@@ -115,3 +115,6 @@ cua-driver/desktop_watch.tla	desktop_watch_reverse.cfg	OrderedOrRefresh
 cua-driver/desktop_watch.tla	desktop_watch_foreign_frame.cfg	ScopedFrames
 cua-driver/desktop_watch.tla	desktop_watch_rebase.cfg	StableActorAnchor
 cua-driver/desktop_watch.tla	desktop_watch_paint_epoch.cfg	OnlyStructureChangesEpoch
+cua-driver/desktop_watch.tla	desktop_watch_need_pid.cfg	CurrentHint
+cua-driver/desktop_watch.tla	desktop_watch_any_end.cfg	CurrentHint
+cua-driver/desktop_watch.tla	desktop_watch_any_close.cfg	CurrentHint

@@ -42,6 +42,8 @@ preceded the live wait changes. The sixth focus check models the
 window manager processing an activation that began before the end of
 the application's reaction interval. A separate handback model
 covers a dialog that arrives after the prior is already active again.
+A second subscription check adds destruction after PID lookup fails and
+menu end notifications from a previous owner of the same native id.
 
 | Model | Generated | Distinct | Depth | Invariants | Mutations |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -50,14 +52,15 @@ covers a dialog that arrives after the prior is already active again.
 | Cancellation and redirect | 63,450 | 26,674 | 17 | 15 | 23 |
 | Target proof and worker handoff | 114,181 | 41,846 | 17 | 15 | 26 |
 | User selection during cleanup | 133,303 | 48,306 | 17 | 16 | 27 |
+| Initial subscription | 7,867 | 3,578 | 14 | 5 | 7 |
 | [Pending background activation](desktop_state.tla) | 142,165 | 51,246 | 17 | 19 | 30 |
-| [Subscription and frame ownership](desktop_watch.tla) | 7,867 | 3,578 | 14 | 5 | 7 |
+| [Subscription and frame ownership](desktop_watch.tla) | 173,075 | 77,598 | 14 | 6 | 10 |
 | [Late foreground dialog](desktop_handback.tla) | 1,253 | 583 | 9 | 10 | 12 |
 
 Both checkers finished each positive graph with an empty queue, no
 deadlocks and no violations. Each mutation failed with exit 12 and the
-named invariant. The first five rows record development runs. The last
-three are the current models, with 34 invariants and 49 controls in total.
+named invariant. The first six rows record development runs. The last
+three are the current models, with 35 invariants and 52 controls in total.
 Each negative configuration checks its model’s full set of invariants.
 
 | Rule | Control suffix | Counterexample in the modified model |
@@ -97,6 +100,12 @@ The runtime keeps 128 structural events and coalesces repaint and cursor
 updates. A gap requires a fresh snapshot. A frame belongs to its producer,
 and only a new observation can replace the actor’s anchor.
 
+One slot represents a focus or menu hint. An independent replay of the
+full event prefix determines whether the latest owner should remain in
+that slot. A destroy naming the same id can clear it after PID lookup
+fails. A known different owner or id cannot. This is an invalidation
+rule. A partial identifier never authorizes input.
+
 | Rule | Control suffix | Counterexample in the modified model |
 | --- | --- | --- |
 | NoLostWake | late_arm, drop_wake | Publish between check and park, or after park, without a wake. |
@@ -104,6 +113,9 @@ and only a new observation can replace the actor’s anchor.
 | ScopedFrames | foreign_frame | Advance an authorized subscription for a different producer. |
 | StableActorAnchor | rebase | Treat a preview as the last observed view. |
 | OnlyStructureChangesEpoch | paint_epoch | Invalidate a native proof on every repaint. |
+| CurrentHint | need_pid | Keep stale metadata when the owner is unavailable at destruction. |
+| CurrentHint | any_end | Clear a newer menu on a late end from a different owner. |
+| CurrentHint | any_close | Clear the observed window when another window closes. |
 
 ### A modal after handback
 

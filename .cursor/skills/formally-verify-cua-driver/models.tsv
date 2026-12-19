@@ -63,3 +63,14 @@ cua-driver/observation.tla	observation_lose_scope.cfg	FastBound
 cua-driver/observation.tla	observation_no_guard.cfg	TargetGuarded
 cua-driver/observation.tla	observation_skip_focus.cfg	FocusChecked
 cua-driver/observation.tla	observation_trust_damage.cfg	DamageIsNotEvidence
+cua-driver/daemon_lanes.tla	daemon_lanes.cfg	pass
+cua-driver/daemon_lanes.tla	daemon_lanes_skip_auth.cfg	Authenticated
+cua-driver/daemon_lanes.tla	daemon_lanes_leak.cfg	Clean
+cua-driver/daemon_lanes.tla	daemon_lanes_reorder.cfg	Ordered
+cua-driver/daemon_lanes.tla	daemon_lanes_queue_stop.cfg	StopReady
+cua-driver/daemon_lanes.tla	daemon_lanes_fifo.cfg	Independent
+cua-driver/daemon_lanes.tla	daemon_lanes_late.cfg	NoLateReceipt
+cua-driver/daemon_lanes.tla	daemon_lanes_wait_reader.cfg	WriterReady
+cua-driver/daemon_lanes.tla	daemon_lanes_wrong_slot.cfg	DropOldest
+cua-driver/daemon_lanes.tla	daemon_lanes_no_recheck.cfg	Coherent
+cua-driver/daemon_lanes.tla	daemon_lanes_stuck.cfg	Progress

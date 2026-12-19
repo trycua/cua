@@ -130,7 +130,11 @@ print(report.sent)
 ```
 
 `run` refuses a plan without `approved`, and a plan with secrets without
-`acknowledgeSensitive`. Pass a `TeleportRunListener` for progress events.
+`acknowledgeSensitive`. For a Chrome profile other than `Default`, pass its
+name in `TeleportPlanOptions.profile` when planning and
+`TeleportConsent.profile` when running; `run` refuses a consent that names a
+different profile than the plan was built from. Pass a `TeleportRunListener`
+for progress events.
 `TeleportAppPicker` from `CuaSpacesTeleport` is the picker the macOS app uses.
 Drops go through `Teleport.parseDrop`, window drags through
 `Teleport.startWindowDrag` (macOS; Linux and Windows return `Unsupported`).

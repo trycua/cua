@@ -28,6 +28,12 @@ struct Ui {
     snapshot: u32,
     /// Element labels of the latest read, by element index.
     last_labels: Vec<(String, String)>,
+    /// Replaces the main window's rows when set.
+    rows: Option<Vec<(&'static str, String)>>,
+    /// Labels a `query` read never returns, as a label the filter cannot see.
+    query_blind: Vec<String>,
+    /// Labels clicked, in order.
+    clicked: Vec<String>,
     calls: Vec<(String, Value)>,
 }
 
@@ -41,6 +47,12 @@ impl Ui {
                 ("AXButton", "Discard".into(), None),
                 ("AXButton", "Keep".into(), None),
             ];
+        }
+        if let Some(rows) = &self.rows {
+            return rows
+                .iter()
+                .map(|(role, label)| (*role, label.clone(), None))
+                .collect();
         }
         match self.screen {
             0 => vec![
@@ -108,15 +120,37 @@ impl Tool for Fake {
                 ui.snapshot += 1;
                 let snapshot = ui.snapshot;
                 let rows = ui.elements(window_id);
+                // `query` keeps rows whose line contains it (case-insensitive)
+                // and `max_elements` caps those rows; without a query it caps
+                // the rows walked.
+                let query = args["query"].as_str().map(str::to_lowercase);
+                let cap = args["max_elements"].as_u64().map(|cap| cap as usize);
                 let mut markdown = String::from("- [0] AXWindow \"Demo\"\n");
                 let mut elements = Vec::new();
+                let mut kept = 0;
+                let mut truncated = false;
                 ui.last_labels.clear();
                 for (offset, (role, label, value)) in rows.iter().enumerate() {
                     let index = offset + 1;
-                    markdown.push_str(&format!("  - [{index}] {role} \"{label}\"\n"));
+                    let token = format!("s{snapshot:08x}:{index}");
+                    ui.last_labels.push((token.clone(), label.clone()));
+                    let line = format!("  - [{index}] {role} \"{label}\"\n");
+                    if let Some(query) = &query {
+                        if !line.to_lowercase().contains(query.as_str())
+                            || ui.query_blind.contains(label)
+                        {
+                            continue;
+                        }
+                    }
+                    if cap.is_some_and(|cap| kept >= cap) {
+                        truncated = true;
+                        continue;
+                    }
+                    kept += 1;
+                    markdown.push_str(&line);
                     let mut element = json!({
                         "element_index": index,
-                        "element_token": format!("s{snapshot:08x}:{index}"),
+                        "element_token": token,
                         "role": role,
                         "depth": 1,
                         "label": label,
@@ -126,11 +160,16 @@ impl Tool for Fake {
                         element["value"] = json!(value);
                     }
                     elements.push(element);
-                    ui.last_labels
-                        .push((format!("s{snapshot:08x}:{index}"), label.clone()));
                 }
-                if ui.screen == 1 && window_id == 7 {
-                    markdown.push_str("  - AXStaticText \"Step 2 of 2\"\n");
+                let step = "  - AXStaticText \"Step 2 of 2\"\n";
+                if ui.screen == 1
+                    && window_id == 7
+                    && !truncated
+                    && query
+                        .as_ref()
+                        .is_none_or(|query| step.to_lowercase().contains(query.as_str()))
+                {
+                    markdown.push_str(step);
                 }
                 ToolResult::text(markdown.clone()).with_structured(json!({
                     "pid": 42,
@@ -138,6 +177,7 @@ impl Tool for Fake {
                     "snapshot_id": format!("s{snapshot:08x}"),
                     "elements": elements,
                     "tree_markdown": markdown,
+                    "truncated": truncated,
                 }))
             }
             "click" | "set_value" => {
@@ -150,6 +190,9 @@ impl Tool for Fake {
                 let Some(label) = label else {
                     return ToolResult::error(format!("{name}: stale or unknown element_token {token}"));
                 };
+                if name == "click" {
+                    ui.clicked.push(label.clone());
+                }
                 match (name.as_str(), label.as_str()) {
                     ("set_value", "Email") => {
                         ui.email = args["value"].as_str().unwrap_or_default().to_owned()
@@ -605,4 +648,174 @@ async fn a_trailing_get_window_state_in_shorthand_is_the_observation() {
         harness.calls("get_window_state").last().unwrap()["window_id"],
         7
     );
+}
+
+/// Main-window rows: `head`, then `filler` groups, then `tail`.
+fn big_tree(
+    head: &[(&'static str, &str)],
+    filler: &str,
+    tail: &[(&'static str, &str)],
+) -> Vec<(&'static str, String)> {
+    let mut rows: Vec<(&'static str, String)> = head
+        .iter()
+        .map(|(role, label)| (*role, (*label).to_owned()))
+        .collect();
+    rows.extend((0..400).map(|i| ("AXGroup", format!("{filler} {i}"))));
+    rows.extend(
+        tail.iter()
+            .map(|(role, label)| (*role, (*label).to_owned())),
+    );
+    rows
+}
+
+fn lookup_reads(harness: &Harness) -> Vec<Value> {
+    harness
+        .calls("get_window_state")
+        .into_iter()
+        .filter(|read| read["full_output"] == true)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_role_only_lookup_reads_the_whole_tree() {
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().rows = Some(big_tree(
+        &[("AXButton", "Back")],
+        "Filler",
+        &[("AXButton", "Finish")],
+    ));
+    let result = harness
+        .run(json!({"steps": [{"click": {"app": "Demo", "role": "button"}, "timeout_ms": 0}]}))
+        .await;
+    let report = result.structured_content.clone().unwrap();
+    assert_eq!(report["steps"][0]["code"], "ambiguous", "{}", text(&result));
+    assert!(harness.ui.lock().unwrap().clicked.is_empty());
+    let reads = lookup_reads(&harness);
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert!(reads[0].get("query").is_none(), "{reads:?}");
+    assert!(reads[0].get("max_elements").is_none(), "{reads:?}");
+}
+
+#[tokio::test]
+async fn a_name_lookup_reads_matching_rows_once_when_nothing_is_cut() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [{"click": {"app": "Demo", "role": "button", "name": "Next"}}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.ui.lock().unwrap().clicked, ["Next"]);
+    let reads = lookup_reads(&harness);
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert_eq!(reads[0]["query"], "Next");
+    assert_eq!(reads[0]["max_elements"], 300);
+}
+
+#[tokio::test]
+async fn a_cut_query_read_is_decided_by_the_uncapped_read() {
+    let harness = Harness::new();
+    // "Save as" matches by substring within the first 300 matching rows;
+    // the exact "Save" is past them and wins.
+    harness.ui.lock().unwrap().rows = Some(big_tree(
+        &[("AXButton", "Save as")],
+        "Unsaved draft",
+        &[("AXButton", "Save")],
+    ));
+    let result = harness
+        .run(json!({"steps": [{"click": {"app": "Demo", "role": "button", "name": "Save"}, "timeout_ms": 0}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.ui.lock().unwrap().clicked, ["Save"]);
+    let reads = lookup_reads(&harness);
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert_eq!(reads[0]["max_elements"], 300);
+    assert_eq!(reads[1]["query"], "Save");
+    assert!(reads[1].get("max_elements").is_none(), "{reads:?}");
+}
+
+#[tokio::test]
+async fn gone_sees_an_element_past_the_query_cap() {
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().rows = Some(big_tree(&[], "Unsaved draft", &[("AXButton", "Save")]));
+    let result = harness
+        .run(json!({"steps": [
+            {"expect": {"app": "Demo", "role": "button", "name": "Save", "gone": true, "timeout_ms": 0}}
+        ]}))
+        .await;
+    let report = result.structured_content.clone().unwrap();
+    assert_eq!(
+        report["steps"][0]["code"],
+        "still_present",
+        "{}",
+        text(&result)
+    );
+}
+
+#[tokio::test]
+async fn a_final_miss_names_the_nearest_elements_from_a_plain_read() {
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().rows = Some(vec![
+        ("AXButton", "Update event".into()),
+        ("AXButton", "Cancel".into()),
+    ]);
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "button", "name": "Create event"}, "timeout_ms": 0}
+        ]}))
+        .await;
+    let message = text(&result);
+    assert!(
+        message.contains("nearest: [1] AXButton \"Update event\""),
+        "{message}"
+    );
+    let reads = lookup_reads(&harness);
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert_eq!(reads[0]["query"], "Create event");
+    assert!(reads[1].get("query").is_none(), "{reads:?}");
+}
+
+#[tokio::test]
+async fn a_label_the_query_misses_is_still_found_and_never_reads_as_gone() {
+    let harness = Harness::new();
+    {
+        let mut ui = harness.ui.lock().unwrap();
+        ui.rows = Some(vec![("AXButton", "Save".into())]);
+        ui.query_blind = vec!["Save".into()];
+    }
+    let result = harness
+        .run(json!({"steps": [
+            {"expect": {"app": "Demo", "role": "button", "name": "Save", "gone": true, "timeout_ms": 0}}
+        ]}))
+        .await;
+    let report = result.structured_content.clone().unwrap();
+    assert_eq!(
+        report["steps"][0]["code"],
+        "still_present",
+        "{}",
+        text(&result)
+    );
+
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "button", "name": "Save"}, "timeout_ms": 0}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.ui.lock().unwrap().clicked, ["Save"]);
+}
+
+#[tokio::test]
+async fn gone_from_a_query_read_is_confirmed_by_a_plain_read() {
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().rows = Some(vec![("AXButton", "Cancel".into())]);
+    let result = harness
+        .run(json!({"steps": [
+            {"expect": {"app": "Demo", "role": "button", "name": "Save", "gone": true, "timeout_ms": 0}}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let reads = lookup_reads(&harness);
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert_eq!(reads[0]["query"], "Save");
+    assert!(reads[1].get("query").is_none(), "{reads:?}");
+    assert!(reads[1].get("max_elements").is_none(), "{reads:?}");
 }

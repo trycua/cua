@@ -8,12 +8,13 @@
 //! (CUA-3434). Input that opens a menu leaves the target focused, so the menu
 //! stays open, and the result says why.
 //!
-//! The test process maps two titled toplevels: `prior`, which it activates
+//! Most cases map two titled toplevels: `prior`, which it activates
 //! first, and `target`, whose own connection counts key and button presses
 //! and, for the menu cases, maps an override-redirect popup a beat after the
 //! first press, as a toolkit menu is. The oracles are those events (fixture
 //! state) and the window manager's `_NET_ACTIVE_WINDOW` before and after the
-//! call (focus).
+//! call (focus). The Save As case starts with the target active and checks
+//! both the active window and the keyboard focus on the new dialog.
 //!
 //! #[ignore] (needs an X11 display with a window manager). Run:
 //!   cargo test -p cua-driver-e2e --test x11_foreground_restore_linux_test -- --ignored --nocapture --test-threads=1
@@ -117,18 +118,19 @@ fn map_window(
 }
 
 /// The target toplevel on its own connection: a thread counts the key and
-/// button presses it receives and, when `popup_owner` is set, maps a popup
-/// of that process after the first one: its own is a menu.
+/// button presses it receives and, for popup cases, maps a menu after the
+/// first press or a dialog after the complete chord.
 struct Target {
     window: Window,
     presses: Arc<AtomicUsize>,
-    menu: Arc<AtomicUsize>,
+    popup: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Target {
-    fn map(popup_owner: Option<u32>) -> Self {
+    fn map(expect: Expect) -> Self {
+        let popup_owner = expect.popup_owner();
         let (conn, root) = connect();
         let window = map_window(
             &conn,
@@ -140,10 +142,10 @@ impl Target {
             pid(),
         );
         let presses = Arc::new(AtomicUsize::new(0));
-        let menu = Arc::new(AtomicUsize::new(0));
+        let popup = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (presses, menu, stop) = (presses.clone(), menu.clone(), stop.clone());
+            let (presses, popup, stop) = (presses.clone(), popup.clone(), stop.clone());
             std::thread::spawn(move || {
                 let mut menu_due = None;
                 while !stop.load(Ordering::SeqCst) {
@@ -153,15 +155,33 @@ impl Target {
                             Event::ButtonPress(press) => press.event == window,
                             _ => false,
                         };
-                        if pressed && presses.fetch_add(1, Ordering::SeqCst) == 0 {
+                        if !pressed {
+                            continue;
+                        }
+                        let count = presses.fetch_add(1, Ordering::SeqCst) + 1;
+                        if count == 1 {
                             menu_due = popup_owner.map(|_| Instant::now() + MENU_DELAY);
+                        }
+                        if expect == Expect::DialogFocused && count == 3 {
+                            // Ctrl+Shift+S opens a managed window. Leave WM_TRANSIENT_FOR
+                            // unset so the guard has to recognize it by ownership.
+                            let dialog = map_window(
+                                &conn,
+                                root,
+                                "CuaForegroundSaveAs",
+                                (120, 140, 240, 160),
+                                CreateWindowAux::new(),
+                                pid(),
+                            );
+                            Desktop::connect().activate(dialog);
+                            popup.store(dialog as usize, Ordering::SeqCst);
                         }
                     }
                     if let Some(owner) =
                         popup_owner.filter(|_| menu_due.is_some_and(|due| Instant::now() >= due))
                     {
                         menu_due = None;
-                        let popup = map_window(
+                        let menu = map_window(
                             &conn,
                             root,
                             "CuaForegroundRestoreMenu",
@@ -169,7 +189,7 @@ impl Target {
                             CreateWindowAux::new().override_redirect(1),
                             owner,
                         );
-                        menu.store(popup as usize, Ordering::SeqCst);
+                        popup.store(menu as usize, Ordering::SeqCst);
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -178,7 +198,7 @@ impl Target {
         Self {
             window,
             presses,
-            menu,
+            popup,
             stop,
             thread: Some(thread),
         }
@@ -193,7 +213,7 @@ impl Target {
     }
 
     fn menu_open(&self) -> bool {
-        self.menu.load(Ordering::SeqCst) != 0
+        self.popup.load(Ordering::SeqCst) != 0
     }
 
     fn wait_menu(&self) -> bool {
@@ -301,6 +321,8 @@ enum Expect {
     Restored,
     /// The menu the input opened is up and the target kept the focus.
     MenuKeptFocus,
+    /// The already active target opened and focused a new dialog.
+    DialogFocused,
     /// Another process's popup mapped after the input, and the prior window
     /// is active again all the same.
     RestoredPastForeignPopup,
@@ -310,7 +332,7 @@ impl Expect {
     /// The pid the popup that follows the first press says it belongs to.
     fn popup_owner(self) -> Option<u32> {
         match self {
-            Self::Restored => None,
+            Self::Restored | Self::DialogFocused => None,
             Self::MenuKeptFocus => Some(pid()),
             // init: never the target's process.
             Self::RestoredPastForeignPopup => Some(1),
@@ -345,6 +367,7 @@ fn foreground_case(
     }
     let menu = match expect {
         Expect::Restored => "",
+        Expect::DialogFocused => "-dialog",
         Expect::MenuKeptFocus => "-menu",
         Expect::RestoredPastForeignPopup => "-foreign-popup",
     };
@@ -380,15 +403,19 @@ fn foreground_case(
             .expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
         let desktop = Desktop::connect();
-        let target = Target::map(expect.popup_owner());
-        let prior = map_window(
-            &desktop.conn,
-            desktop.root,
-            "CuaForegroundRestorePrior",
-            (520, 80, 360, 240),
-            CreateWindowAux::new().event_mask(EventMask::EXPOSURE),
-            pid(),
-        );
+        let target = Target::map(expect);
+        let prior = if expect == Expect::DialogFocused {
+            target.window
+        } else {
+            map_window(
+                &desktop.conn,
+                desktop.root,
+                "CuaForegroundRestorePrior",
+                (520, 80, 360, 240),
+                CreateWindowAux::new().event_mask(EventMask::EXPOSURE),
+                pid(),
+            )
+        };
         desktop.activate(prior);
         assert!(
             desktop.wait_active(prior),
@@ -419,6 +446,15 @@ fn foreground_case(
                     Some(prior),
                     "foreground {tool} left the active window on the target instead of \
                      the prior window: {}",
+                    response.text()
+                );
+            }
+            Expect::DialogFocused => {
+                let dialog = target.popup.load(Ordering::SeqCst) as Window;
+                assert_ne!(dialog, 0, "the hotkey did not open the dialog");
+                assert!(
+                    desktop.wait_active(dialog),
+                    "Save As lost active window or keyboard focus: {}",
                     response.text()
                 );
             }
@@ -496,6 +532,24 @@ fn x11_foreground_hotkey_restores_the_prior_active_window() {
         |target, _| {
             serde_json::json!({
                 "pid": pid(), "window_id": u64::from(target), "keys": ["ctrl", "a"],
+                "delivery_mode": "foreground"
+            })
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn x11_foreground_hotkey_leaves_focus_on_the_dialog_it_opened() {
+    foreground_case(
+        "hotkey",
+        Targeting::Px,
+        "hotkey",
+        3,
+        Expect::DialogFocused,
+        |target, _| {
+            serde_json::json!({
+                "pid": pid(), "window_id": u64::from(target), "keys": ["ctrl", "shift", "s"],
                 "delivery_mode": "foreground"
             })
         },

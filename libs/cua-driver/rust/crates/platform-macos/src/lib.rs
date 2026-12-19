@@ -63,6 +63,8 @@ pub mod pointer_shape_map;
 pub mod recording_hooks;
 #[cfg(target_os = "macos")]
 pub mod running_image;
+#[cfg(any(target_os = "macos", test))]
+mod scroll_wheel;
 #[cfg(target_os = "macos")]
 pub mod security_prompt;
 #[cfg(target_os = "macos")]

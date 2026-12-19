@@ -9,7 +9,8 @@ undo an input the OS already accepted.
 
 ## Reproduce
 
-From the repository root, run the manifest checker for TLC 1.7.4.
+From the repository root, run the manifest checker with the pinned
+`tla2tools.jar` v1.7.4 (TLC 2.19).
 
 ```sh
 bash .cursor/skills/formally-verify-cua-driver/scripts/check-models.sh daemon_lanes

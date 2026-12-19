@@ -19,6 +19,11 @@ ROLES = ("daemon", "proxy", "probe")
 def summary(group, runs, duration, index):
     kind, hz, pause, variant = group
     row = dict(mode=kind, hz=hz, pause_ms=pause, variant=variant, run=index)
+    failures = [r["failure"] for r in runs if "failure" in r]
+    row.update(attempts=len(runs), failed=len(failures), failure=" | ".join(failures))
+    runs = [r for r in runs if "failure" not in r]
+    if not runs:
+        return row
     for metric in METRICS:
         values = [elapsed for run in runs for elapsed in run.get(metric, [])]
         if not values:

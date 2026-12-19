@@ -218,6 +218,11 @@ def usage(file, begin, end):
 
 
 def loaded(probe, path, proxy, native, root, env, args):
+    def failed_probe(stderr):
+        # Preserve failed attempts without fabricating partial latency
+        # samples. Finish the planned pairs, then fail the overall command.
+        return {"failure": stderr.decode(errors="replace").strip() or "probe stopped early"}
+
     begin = clock() + 2_000_000_000
     end = begin + args.seconds * 1_000_000_000
     controls = []
@@ -231,6 +236,7 @@ def loaded(probe, path, proxy, native, root, env, args):
         str(args.pause_ms),
         "continuous" if args.continuous else "interrupt",
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         env=dict(env, LANE_STATS=str(root / "probe")),
     ) as client:
         deadline = begin
@@ -239,12 +245,12 @@ def loaded(probe, path, proxy, native, root, env, args):
             if clock() >= end:
                 break
             if client.poll() is not None:
-                raise RuntimeError("probe stopped early")
+                return failed_probe(client.communicate()[1])
             controls.append(mcp(proxy))
             deadline = max(deadline + 50_313_000, clock())
-        output, _ = client.communicate(timeout=15)
+        output, errors = client.communicate(timeout=15)
         if client.returncode:
-            raise RuntimeError(f"consumer exited with {client.returncode}")
+            return failed_probe(errors)
     result = json.loads(output)
     if bool(int(env["LANE_FPS"])) != bool(result["frame"]):
         raise RuntimeError("unexpected frame delivery")
@@ -369,6 +375,9 @@ def run(args):
                     )
                     results.append(dict(result, variant=label, fps=fps, round=rnd + 1))
                     args.output.write_text(json.dumps(dict(metadata, results=results)) + "\n")
+                    if "failure" in result:
+                        print(result, flush=True)
+                        continue
                     print(
                         {
                             k: (len(v), percentiles(v))
@@ -377,6 +386,8 @@ def run(args):
                         },
                         flush=True,
                     )
+        if any("failure" in result for result in results):
+            raise SystemExit("Probe failure recorded. Inspect the raw results before comparison.")
 
 
 if __name__ == "__main__":

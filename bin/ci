@@ -688,7 +688,7 @@ DOCS_GENERATOR_NEEDS: Dict[str, Tuple[Tuple[str, ...], Tuple[Tuple[str, str], ..
 # Web packages: (dir, trigger regex, None for pnpm at the package.json pin or "npm", install, [(id, title, cmd, fix)])
 WEB_PACKAGES = [
     ("apps/cua-spaces-web", r"^(apps/cua-spaces-web/|apps/cua-spaces/core-wasm/|libs/cua/crates/cua-spaces-app-core/)",
-     None, "pnpm install --ignore-workspace --frozen-lockfile", [
+     None, "pnpm install --frozen-lockfile", [
          ("typecheck", "typecheck", "pnpm typecheck", None),
          ("design-lint", "design lint (drift guard)", "pnpm exec vitest run src/lib/design-lint.test.ts", None),
          ("test", "tests and bridge contract", "pnpm test", None),
@@ -719,7 +719,7 @@ SYNC_REFS: List[Tuple[str, str, str]] = [
     ("rust-fmt", "ci-cua-sdk.yml", "-- --check"),
     ("rust-clippy", "ci-cua-sdk.yml", "--all-targets --features cua-daemon/test-fixtures,cua-media-client/media-decode,cua-spaces-cli/contrib-modal -- -D warnings"),
     ("rust-test", "ci-cua-sdk.yml", "CUA_ENV_TEST_SANDBOX: \"1\""),
-    ("web:apps/cua-spaces-web", "ci-cua-spaces-web.yml", "pnpm install --ignore-workspace --frozen-lockfile"),
+    ("web:apps/cua-spaces-web", "ci-cua-spaces-web.yml", "pnpm install --frozen-lockfile"),
     ("web:apps/cua-spaces-web", "ci-cua-spaces-web.yml", "run: pnpm typecheck"),
     ("web:apps/cua-spaces", "ci-cua-spaces.yml", "- run: pnpm typecheck"),
     ("web:libs/typescript", "ci-lint-typescript.yml", "pnpm -C libs/typescript typecheck"),

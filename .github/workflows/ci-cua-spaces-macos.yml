@@ -307,7 +307,7 @@ jobs:
           node-version: 22
       - name: Bridge contract (the Swift host's answers through the webkit adapter)
         run: |
-          (cd apps/cua-spaces-web && pnpm install --ignore-workspace --frozen-lockfile)
+          (cd apps/cua-spaces-web && pnpm install --frozen-lockfile)
           answers="$RUNNER_TEMP/bridge-answers.json"
           (cd apps/cua-spaces-macos && CUA_BRIDGE_ANSWERS="$answers" scripts/test.sh --filter BridgeContractTests)
           (cd apps/cua-spaces-web && CUA_BRIDGE_ANSWERS="$answers" npx vitest run src/bridge/__tests__/contract.test.ts)

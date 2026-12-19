@@ -799,6 +799,15 @@ fn send_click_synthesized_mods_impl(
         // coordinated move event.
         let _ = SetCursorPos(sx, sy);
 
+        // Windows can clamp a successful move if the clip changes. Check
+        // before pressing any modifiers. A displaced pointer may now belong
+        // to the user, so leave it alone when the check fails.
+        if mode == ClickMode::Window {
+            let mut placed = POINT::default();
+            let actual = GetCursorPos(&mut placed).ok().map(|()| placed);
+            verify_window_click_position(sx, sy, actual)?;
+        }
+
         // Hold modifier keys (ctrl/shift/alt/win) across the click — the macOS
         // `modifier` surface. Pressed via the system input queue so apps that
         // poll GetKeyState (WPF, Chromium) observe the held state, then released
@@ -909,6 +918,16 @@ fn send_click_synthesized_mods_impl(
         }
     }
 
+    Ok(())
+}
+
+fn verify_window_click_position(sx: i32, sy: i32, actual: Option<POINT>) -> Result<()> {
+    if !actual.is_some_and(|p| p.x == sx && p.y == sy) {
+        bail!(
+            "foreground_unavailable: could not verify cursor placement at ({sx}, {sy}); \
+             no mouse buttons or modifiers were sent"
+        );
+    }
     Ok(())
 }
 
@@ -1448,6 +1467,29 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
         return None; // timed out / hung target: fail open, post as before
     }
     classify_nc_move_resize_hit(result as isize)
+}
+
+#[cfg(test)]
+mod click_placement_tests {
+    use super::{verify_window_click_position, POINT};
+
+    #[test]
+    fn window_click_accepts_the_exact_point_on_a_secondary_display() {
+        let actual = POINT { x: -240, y: 80 };
+        assert!(verify_window_click_position(-240, 80, Some(actual)).is_ok());
+    }
+
+    #[test]
+    fn window_click_refuses_missing_or_clamped_positions_before_dispatch() {
+        for actual in [
+            None,
+            Some(POINT { x: -239, y: 80 }),
+            Some(POINT { x: -240, y: 79 }),
+        ] {
+            let error = verify_window_click_position(-240, 80, actual).unwrap_err();
+            assert!(error.to_string().starts_with("foreground_unavailable:"));
+        }
+    }
 }
 
 #[cfg(test)]

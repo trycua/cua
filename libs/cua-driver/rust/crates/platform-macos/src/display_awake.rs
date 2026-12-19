@@ -10,11 +10,11 @@
 //! an idle Mac (no one touching the keyboard or mouse) hits this as soon as
 //! the idle timer fires.
 //!
-//! Each tool call holds an IOKit `PreventUserIdleDisplaySleep` assertion (the
-//! one `caffeinate -d` and video players take) until no tool has run for the
-//! idle window. It only stops the *idle* timer: it never wakes a sleeping
-//! display, dismisses the screen saver, or gets past a lock or password, and
-//! the user can still sleep or lock the Mac by hand.
+//! Tool activity holds an IOKit `PreventUserIdleDisplaySleep` assertion (the
+//! one `caffeinate -d` and video players take) for the idle window. Passive
+//! permission checks do not renew it. It only stops the *idle* timer: it never
+//! wakes a sleeping display, dismisses the screen saver, or gets past a lock
+//! or password, and the user can still sleep or lock the Mac by hand.
 //!
 //! The idle display-sleep path dims the display first, and loginwindow can
 //! lock on that dim (`kLWLockFromDisplayDim`) without the screen saver ever

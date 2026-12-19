@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Per-call activity hook: the platform shell learns that an agent is
-//! working each time the registry dispatches a tool.
+//! Activity hook for dispatched tools. The registry skips passive permission
+//! checks, which hosts can poll without an agent working.
 //!
 //! macOS uses it to keep the display awake while an agent works, because the
 //! screen saver and display sleep put the session behind the lock screen,
@@ -20,7 +20,7 @@ pub fn set_tool_activity_fn(f: impl Fn() + Send + Sync + 'static) -> bool {
     TOOL_ACTIVITY_FN.set(Box::new(f)).is_ok()
 }
 
-/// Report one tool dispatch. Must stay cheap: it runs on every call.
+/// Report agent tool activity. Must stay cheap: this is on the dispatch path.
 pub fn note_tool_activity() {
     if let Some(f) = TOOL_ACTIVITY_FN.get() {
         f();

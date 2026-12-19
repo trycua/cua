@@ -1,0 +1,97 @@
+# Desktop epochs and borrowed focus
+
+The point of no return is the native send. A successful preflight cannot
+authorize a later send if an intervening event invalidated the target.
+Revocation is immediate. Giving focus back is a separate operation because a
+worker may still owe a button release or have input in the target's queue.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Ready
+  Ready --> Checked: validate target
+  Ready --> Revoked: stop, interruption or deadline
+  Checked --> InFlight: send at the same epoch
+  Checked --> Revoked: stale proof, stop, interruption or deadline
+  InFlight --> Ready: worker returned
+  InFlight --> Revoked: end, interruption or deadline
+  Revoked --> Restoring: drained and safe to restore
+  Revoked --> Released: drained, no safe restore due
+  Restoring --> Released: matching readback or explicit timeout
+```
+
+This projection combines reasons for revocation and omits events that stay
+within a phase, including a worker draining after cancellation. Only the
+terminal state has an explicit self-loop. A timeout releases the lane with
+an unconfirmed outcome.
+
+## Verification before implementation
+
+EveryState 0.3.1 and Java TLC 2.19 (tla2tools 1.7.4) each generated 54,622
+states, visited 24,576 distinct states and completed at depth 17 with an
+empty queue. Both checked deadlocks. All 13 invariants held. Both rejected
+each of the 20 mutations with exit 12 and the named invariant. The negative
+configurations run the same full invariant list as the positive one.
+
+| Rule | Control suffix | Counterexample in the modified model |
+| --- | --- | --- |
+| MonotoneEpoch | skip_event | Publish a structural event without advancing the epoch. |
+| FreshAtSend | skip_recheck | Check, receive a structural event, then use the old ticket. |
+| DamageIsNotDelivery | damage_receipt | Credit a repaint as delivery. |
+| WallBound | reset_clock | Send twice with gaps below the idle limit and stay open at the wall limit. |
+| IdleBound | heartbeat | Let two ticks elapse without sending and keep permission. |
+| InterruptionLatched | steal, modal, disconnect | Remain ready after the corresponding native event. |
+| InterruptionLatched | cancel, error | Remain ready when the request is cancelled or fails. |
+| InterruptionLatched | retry | Cancel, observe the target again and resume the interrupted program. |
+| NoLateInput | send_after_drop | Queue, cancel, then send from the surviving worker. |
+| DrainBeforeCleanup | early_cleanup | Cancel a queued worker and clean up while it is still live. |
+| RestoreOwed | forget_prior | Lose the saved foreground and release without requesting its return. |
+| ProtectMenu | menu | Receive a menu event and restore over the menu. |
+| ProtectPrior | unsafe_prior | Restore a closed or blocked prior window. |
+| MatchingConfirmation | wrong_event | Accept a focus notification naming a different window. |
+| MatchingConfirmation | stale_ack | Reuse a prior match from before the restore request. |
+| MatchingConfirmation | timeout_success | Report success on timeout. |
+| BackgroundGuard | foreign | A third app takes focus during background input and the guard overrides it. |
+
+From the repository root, with EveryState on PATH, run the following.
+The repository runner checks the TLC jar hash and the expected verdict in
+each manifest row.
+
+```bash
+set -eu
+skill=.cursor/skills/formally-verify-cua-driver
+"$skill/scripts/check-models.sh" desktop_state
+while IFS=$'\t' read -r spec cfg expected; do
+    [ "$spec" = cua-driver/desktop_state.tla ] || continue
+    log=$(mktemp)
+    rc=0
+    (cd libs/cua-driver/rust/crates/cua-driver/models &&
+        everystate -workers 1 -config "$cfg" desktop_state.tla) >"$log" 2>&1 || rc=$?
+    if [ "$expected" = pass ]; then
+        test "$rc" = 0
+        grep -F 'Model checking completed. No error has been found.' "$log"
+        grep -F '0 states left on queue' "$log"
+    else
+        test "$rc" = 12
+        grep -F "Error: Invariant $expected is violated." "$log"
+    fi
+    rm "$log"
+done < "$skill/models.tsv"
+```
+
+## Boundary of the result
+
+The model starts after a native target proof. It covers active foreground,
+borrowed foreground and an armed background guard on one desktop lane.
+There are up to two sends, two delivered structural events, a repaint and
+two focus replies. An unrelated reply can precede the matching one. The
+small clock uses three ticks for total time and two for idle time so that
+each limit can independently expire. These are ordering abstractions.
+Runtime deadlines use monotonic time and need real timer tests.
+
+The model assumes serialized publication and send admission, trustworthy
+native reads and an eventual opportunity to drain. It checks safety and
+deadlock freedom in this finite graph. It cannot guarantee scheduler
+latency, OS event completeness, focus restoration against a nonresponsive
+window manager, detection of a future menu, or delivery to the application.
+The live-session model covers view and PID validation. The native harness
+must check application state, timing, cleanup and attribution separately.

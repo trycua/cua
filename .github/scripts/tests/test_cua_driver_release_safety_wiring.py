@@ -104,8 +104,58 @@ def test_publishing_without_notarization_fails_before_any_build(cd: dict) -> Non
     assert guard["name"] == "Refuse to publish without macOS notarization"
     assert guard["env"] == {"CAN_PUBLISH": CAN_PUBLISH, "DO_NOTARIZE": DO_NOTARIZE}
     assert "exit 1" in guard["run"]
-    for name in ("build-linux", "build-windows", "build-macos-universal"):
+    for name in ("build-linux", "build-windows", "build-macos-arch", "build-macos-universal"):
         assert "release-attribution-preflight" in needs(cd["jobs"][name])
+
+
+def test_macos_arch_builds_feed_only_the_universal_packager(cd: dict) -> None:
+    jobs = cd["jobs"]
+    build = jobs["build-macos-arch"]
+    universal = jobs["build-macos-universal"]
+    assert build["runs-on"] == universal["runs-on"] == "macos-26"
+    assert needs(build) == {"release-attribution-preflight"}
+    assert build["strategy"]["fail-fast"] is False
+    assert build["strategy"].get("max-parallel", 2) >= 2
+    targets = {"arm64": "aarch64-apple-darwin", "x86_64": "x86_64-apple-darwin"}
+    assert build["strategy"]["matrix"] == {
+        "include": [{"arch": arch, "target": target} for arch, target in targets.items()]
+    }
+    for job in (build, universal):
+        assert "if" not in job
+        assert not job.get("continue-on-error")
+        checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+        assert checkout["with"]["ref"] == "${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}"
+    assert step(build, "Stage nightly artifact version")["if"] == "inputs.channel == 'nightly'"
+    assert build["env"]["MACOSX_DEPLOYMENT_TARGET"] == "13.0"
+    assert "--release --target ${{ matrix.target }}" in step(build, "Build (release)")["run"]
+    assert '--target "${{ matrix.target }}"' in step(build, "Build Electron-compatible Node runtime")["run"]
+
+    upload, = [s["with"] for s in build["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert upload["retention-days"] == 1
+    assert upload["if-no-files-found"] == "error"
+    # The release and archive verification jobs download every cua-driver-rs-* artifact.
+    assert not upload["name"].startswith("cua-driver-rs-")
+    binaries = {"cua-driver", "cua-cursor-theme", "libcua_driver_sdk.dylib", "cua_driver_node_runtime.node"}
+    root = "libs/cua-driver/rust/target/${{ matrix.target }}/release"
+    assert set(upload["path"].splitlines()) == {f"{root}/{binary}" for binary in binaries}
+
+    assert universal["name"] == "darwin-universal"
+    assert needs(universal) == {"release-attribution-preflight", "build-macos-arch"}
+    lipo = step(universal, "Create universal binary (lipo)")
+    before_lipo = universal["steps"][:universal["steps"].index(lipo)]
+    downloads = {
+        s["with"]["name"]: s["with"]["path"]
+        for s in before_lipo if s.get("uses", "").startswith("actions/download-artifact@")
+    }
+    assert len(downloads) == 2
+    for arch, target in targets.items():
+        name = upload["name"].replace("${{ matrix.arch }}", arch)
+        assert downloads[name] == root.replace("${{ matrix.target }}", target)
+    assert 'chmod +x "$ARM64" "$X86" "$THEME_ARM64" "$THEME_X86"' in lipo["run"].split("lipo -create")[0]
+    for binary in binaries:
+        assert f"-output release/universal/{binary}" in lipo["run"]
+    for job in ("verify-release-artifacts", "verify-macos-release-signatures", "release"):
+        assert "build-macos-universal" in needs(jobs[job])
 
 
 def test_every_publishing_path_is_a_notarized_path(cd: dict) -> None:

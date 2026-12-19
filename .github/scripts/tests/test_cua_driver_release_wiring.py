@@ -541,7 +541,7 @@ fi
         # Every candidate build checks out the tag (or the nightly source ref);
         # there is no dispatch path that retargets an older tag for publication.
         self.assertEqual(
-            workflow.count("ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}"), 6
+            workflow.count("ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}"), 7
         )
         self.assertNotIn("inputs.publish", workflow)
         self.assertNotIn("format('refs/tags/cua-driver-rs-v{0}', inputs.version)", workflow)
@@ -554,8 +554,9 @@ fi
         preflight = workflow.index("  release-attribution-preflight:")
         linux = workflow.index("  build-linux:", preflight)
         windows = workflow.index("  build-windows:", linux)
-        macos = workflow.index("  build-macos-universal:", windows)
-        release = workflow.index("  release:", macos)
+        macos_arch = workflow.index("  build-macos-arch:", windows)
+        macos = workflow.index("  build-macos-universal:", macos_arch)
+        plugin = workflow.index("  build-hyprland-plugin-source:", macos)
         preflight_block = workflow[preflight:linux]
 
         self.assertIn("name: release attribution preflight", preflight_block)
@@ -569,10 +570,14 @@ fi
         self.assertIn('--sha "$SHA"', preflight_block)
         for block in (
             workflow[linux:windows],
-            workflow[windows:macos],
-            workflow[macos:release],
+            workflow[windows:macos_arch],
+            workflow[macos_arch:macos],
         ):
             self.assertIn("needs: release-attribution-preflight", block)
+        self.assertIn(
+            "needs: [release-attribution-preflight, build-macos-arch]",
+            workflow[macos:plugin],
+        )
 
         # Keep the publication-time guard as defense in depth, and run it with
         # the same release-control tooling as the preflight so both agree.

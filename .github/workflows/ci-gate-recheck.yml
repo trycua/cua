@@ -32,6 +32,7 @@ on:
       - "CI: Check eMudhra Distrust"
       - "CI: Contributor attribution"
       - "CI: cua your-cloud providers"
+      - "CI: cua-cloud-cli"
       - "CI: cua-compat Daytona SDK conformance"
       - "CI: cua-compat E2B SDK surface and coverage"
       - "CI: cua-compat"

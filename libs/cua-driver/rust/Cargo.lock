@@ -1264,6 +1264,7 @@ dependencies = [
  "windows 0.61.3",
  "zbus",
  "zeroize",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1306,9 +1307,11 @@ dependencies = [
  "jsonschema",
  "keyring",
  "libc",
+ "memmap2",
  "regex",
  "regorus",
  "rquickjs",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml_ng",

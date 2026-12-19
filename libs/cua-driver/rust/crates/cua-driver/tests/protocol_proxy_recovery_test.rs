@@ -50,8 +50,8 @@ async fn connect(endpoint: &str) -> std::io::Result<Connection> {
     }
 }
 
-// Forward the handshake and all responses unchanged. Only a session_begin
-// connection can be cut; per-call connections and the daemon stay alive.
+// A byte relay deliberately strips ancillary data. The control session
+// must still work without access to pixels. Only cut session_begin.
 async fn forward(
     incoming: Connection,
     daemon: String,
@@ -293,6 +293,23 @@ impl Client {
             "MCP stdout must close promptly without additional responses"
         );
     }
+}
+
+#[test]
+fn uncorrelatable_request_cannot_keep_the_stdio_session_alive() {
+    let driver = cua_driver_testkit::CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"));
+    let mut client = Client::spawn(driver.daemon_socket().unwrap());
+    writeln!(
+        client.stdin.take().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":[],"method":"server/discover","params":{}})
+    )
+    .unwrap();
+    let reply = client.responses.recv_timeout(BOUND).unwrap();
+    assert_eq!(reply["error"]["code"], -32600);
+    assert_eq!(reply["id"], Value::Null);
+    assert!(client.process.exit().success());
+    client.eof();
 }
 
 async fn daemon_request(endpoint: &str, request: Value) -> Value {

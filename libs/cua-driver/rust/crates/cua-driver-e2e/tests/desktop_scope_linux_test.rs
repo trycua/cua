@@ -388,6 +388,18 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
         }
         let (x, y) = target;
         let before = marker_value(&snap, "scroll_offset=").unwrap_or(0);
+        if !platform_linux::wayland::is_wayland() {
+            let page = driver.call(
+                "scroll",
+                serde_json::json!({
+                    "session": desktop_session, "scope": "desktop", "x": x, "y": y,
+                    "direction": "down", "by": "page", "amount": 1
+                }),
+            );
+            assert!(page.is_error() && page.text().contains("unsupported on X11"));
+            let state = ax_snapshot(&mut driver, &window_session, pid, wid);
+            assert_eq!(marker_value(&state, "scroll_offset="), Some(before));
+        }
         driver.start_behavior_recording();
         let response = driver.call(
             "scroll",

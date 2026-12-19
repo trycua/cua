@@ -258,7 +258,7 @@ impl Tool for ScrollTool {
                     "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},
                     "pid":{"type":"integer","description":"Target process ID. Required unless scope is \"desktop\" or element_token is supplied (the token carries the pid)."},
                     "direction":{"type":"string","enum":["up","down","left","right"],"description":"Scroll direction."},
-                    "by":{"type":"string","enum":["line","page"],"description":"Scroll granularity. Default: line."},
+                    "by":{"type":"string","enum":["line","page"],"description":"Scroll granularity. Desktop coordinates on X11 support line only. Default: line."},
                     "amount":{"type":"integer","minimum":1,"maximum":50,"description":"Number of scroll steps. Default: 3."},
                     "window_id":{"type":"integer","description":"Window id from list_windows. Required with x/y; optional with element_token (the token carries it)."},
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
@@ -288,13 +288,15 @@ impl Tool for ScrollTool {
             let x = x.round() as i32;
             let y = y.round() as i32;
             let amount = input.amount.unwrap_or(3).clamp(1, 50) as usize;
-            let ticks = wheel_ticks(
-                amount,
-                input.by.unwrap_or(cua_driver_contract::ScrollBy::Line),
-                crate::wayland::niri::is_session(),
-            );
-            let display = direction.clone();
+            let by = input.by.unwrap_or(cua_driver_contract::ScrollBy::Line);
             let wayland = crate::wayland::is_wayland();
+            if !wayland && by == cua_driver_contract::ScrollBy::Page {
+                return ToolResult::error(
+                    "Page scrolling at desktop coordinates is unsupported on X11. Use by=\"line\" for wheel scrolling.",
+                );
+            }
+            let ticks = wheel_ticks(amount, by, crate::wayland::niri::is_session());
+            let display = direction.clone();
             let path = if wayland { "wayland_desktop" } else { "xtest" };
             let space = match desktop_input_space().await {
                 Ok(space) => space,

@@ -1575,7 +1575,7 @@
       "type": "integer"
      },
      "by": {
-      "description": "Scroll granularity. Default: line.",
+      "description": "Scroll granularity. Desktop coordinates on X11 support line only. Default: line.",
       "enum": [
        "line",
        "page"

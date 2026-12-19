@@ -4282,7 +4282,18 @@ impl Spaces {
                     .unwrap_or(cua_sandbox_core::PowerControl::Stop);
                 #[cfg(feature = "spaces-agents")]
                 crate::share::PUBLISH_CHANGED.notify_waiters();
-                Ok(SpacePower::new(&id.to_string(), control, state))
+                let mut power = SpacePower::new(&id.to_string(), control, state);
+                if state == cua_sandbox_core::PowerState::Stopped
+                    && self
+                        .info_unlabelled(&id)
+                        .is_ok_and(|info| info.kind == "container")
+                {
+                    power.message = format!(
+                        "Stopped {id}. Files in the container may not survive a restart. \
+                         Keep important files on a mounted Cua Volume."
+                    );
+                }
+                Ok(power)
             }
             // A Space in your own cloud: its sandbox stops and starts
             // there (compute billing stops; its disk stays), and its

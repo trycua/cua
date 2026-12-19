@@ -76,6 +76,13 @@ impl Tool for ParseVisualRegionsTool {
         &self.def
     }
 
+    fn list_description_note(&self) -> Option<String> {
+        // `current_blocking` re-verifies only when the install fingerprint
+        // changed, so listing stays cheap and an install shows up on the next
+        // list without a restart.
+        (!self.client.current_blocking().is_available()).then(|| NOT_INSTALLED_LIST_NOTE.to_owned())
+    }
+
     async fn protected_resource_scope(
         &self,
         _adapter_id: &str,
@@ -530,6 +537,18 @@ fn validate_worker_echo(
     Ok(())
 }
 
+/// Put in front of the tool's description while the optional extension is
+/// missing, so an agent reads it before spending turns on calls that cannot
+/// succeed. The tool stays listed and callable.
+const NOT_INSTALLED_LIST_NOTE: &str = "Not available now: the optional cua-perception extension \
+     is not installed, so every call fails with not_installed. Read controls from \
+     get_window_state elements, or use zoom, instead.";
+
+/// Recovery detail for a capture the registry no longer holds.
+const CAPTURE_EXPIRED_DETAIL: &str = "Captures are short-lived and a newer capture can replace \
+     an older one. Call get_window_state (or get_desktop_state) again and use the new \
+     capture_id right away.";
+
 fn map_capture_error(cause: CaptureLookupError) -> VisualParseError {
     let code = match cause {
         CaptureLookupError::Unknown | CaptureLookupError::TargetMismatch => {
@@ -538,12 +557,11 @@ fn map_capture_error(cause: CaptureLookupError) -> VisualParseError {
         CaptureLookupError::Expired => VisualParseErrorCode::CaptureExpired,
         CaptureLookupError::GenerationMismatch => VisualParseErrorCode::CaptureGenerationMismatch,
     };
-    error(
-        code,
-        cause.to_string(),
-        false,
-        cause.session_hint().map(str::to_owned),
-    )
+    let detail = match cause {
+        CaptureLookupError::Expired => Some(CAPTURE_EXPIRED_DETAIL.to_owned()),
+        other => other.session_hint().map(str::to_owned),
+    };
+    error(code, cause.to_string(), false, detail)
 }
 
 fn invalid_worker_artifact(cause: impl ToString) -> VisualParseError {
@@ -765,6 +783,55 @@ mod tests {
         assert_eq!(
             retired.structured_content.unwrap()["code"],
             "capture_not_found"
+        );
+    }
+
+    #[test]
+    fn tools_list_says_so_while_the_extension_is_missing_and_stops_when_it_is_installed() {
+        let service = Arc::new(CaptureService::default());
+        let binding = service.current_binding("session-a").unwrap();
+        let resolve: CaptureBindingResolver = Arc::new(move |_| Ok(binding.clone()));
+        let description = |client: PerceptionClient| {
+            let tool = ParseVisualRegionsTool::new(service.clone(), client, resolve.clone());
+            let mut registry = ToolRegistry::new();
+            registry.register(Box::new(tool));
+            registry.tools_list_live()["tools"][0]["description"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        {
+            let tool = ParseVisualRegionsTool::new(
+                service.clone(),
+                PerceptionClient::unavailable(),
+                resolve.clone(),
+            );
+            let mut registry = ToolRegistry::new();
+            registry.register(Box::new(tool));
+            let static_description = registry.tools_list()["tools"][0]["description"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                !static_description.contains("Not available now"),
+                "inspection and generated docs must not depend on what is installed"
+            );
+        }
+        let missing = description(PerceptionClient::unavailable());
+        assert!(
+            missing.starts_with("Not available now: the optional cua-perception extension"),
+            "{missing}"
+        );
+        let installed =
+            PerceptionClient::new(crate::perception_client::PerceptionWorkerConfig::new(
+                "/definitely/not/a/perception-worker",
+            ))
+            .unwrap();
+        let present = description(installed);
+        assert!(!present.contains("Not available now"), "{present}");
+        assert!(
+            missing.ends_with(&present),
+            "the original description is kept whole"
         );
     }
 

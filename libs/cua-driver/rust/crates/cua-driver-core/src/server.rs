@@ -35,7 +35,7 @@ pub trait ToolProvider: Send + Sync {
 #[async_trait::async_trait]
 impl ToolProvider for ToolRegistry {
     fn tools_list(&self) -> serde_json::Value {
-        ToolRegistry::tools_list(self)
+        ToolRegistry::tools_list_live(self)
     }
 
     fn is_known_tool(&self, name: &str) -> bool {

@@ -16,11 +16,46 @@ pub const MANAGED_POLICY_FILE_ENV: &str = "CUA_DRIVER_MANAGED_POLICY_FILE";
 #[cfg(feature = "rego")]
 const REGO_ALLOW_RULE: &str = "data.cua.policy.allow";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "outcome", content = "reason", rename_all = "lowercase")]
 pub enum PolicyDecision {
     Allow,
     Deny(String),
     Error(String),
+}
+
+/// Metadata summary returned when validating a policy file or Rego directory.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PolicySummary {
+    pub path: String,
+    pub format: String,
+    pub sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_tools: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_rules: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny_tools: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny_rules: Option<usize>,
+}
+
+/// Evaluation outcome for a single policy layer (`managed` or `user`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PolicyLayerResult {
+    pub layer: String,
+    pub summary: PolicySummary,
+    pub decision: PolicyDecision,
+    pub allowed: bool,
+}
+
+/// Offline evaluation report across one or more policy layers.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PolicyCheckReport {
+    pub tool: String,
+    pub decision: PolicyDecision,
+    pub allowed: bool,
+    pub layer_results: Vec<PolicyLayerResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +168,41 @@ impl PolicyEngine {
             Self::Disabled => false,
         }
     }
+
+    fn summary(&self, path: &Path, sha256: String) -> PolicySummary {
+        match self {
+            #[cfg(feature = "yaml")]
+            Self::Yaml(policy) => PolicySummary {
+                path: path.display().to_string(),
+                format: "yaml".to_owned(),
+                sha256,
+                allow_tools: Some(policy.allowed_tools.len()),
+                allow_rules: Some(policy.rules.len()),
+                deny_tools: Some(policy.denied_tools.len()),
+                deny_rules: Some(policy.deny_rules.len()),
+            },
+            #[cfg(feature = "rego")]
+            Self::Rego(_) => PolicySummary {
+                path: path.display().to_string(),
+                format: "rego".to_owned(),
+                sha256,
+                allow_tools: None,
+                allow_rules: None,
+                deny_tools: None,
+                deny_rules: None,
+            },
+            #[cfg(not(any(feature = "yaml", feature = "rego")))]
+            Self::Disabled => PolicySummary {
+                path: path.display().to_string(),
+                format: "disabled".to_owned(),
+                sha256,
+                allow_tools: None,
+                allow_rules: None,
+                deny_tools: None,
+                deny_rules: None,
+            },
+        }
+    }
 }
 
 fn canonical_tool_name(tool: &str) -> &str {
@@ -199,30 +269,111 @@ fn policy_sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+fn load_policy_layer_from_path(path: &Path) -> Result<ConfiguredPolicyLayer> {
+    if !path.exists() {
+        bail!(
+            "configured permission policy path does not exist: {}",
+            path.display()
+        );
+    }
+    let hash_before_load = policy_sha256(path)?;
+    let Some(engine) = PolicyEngine::load(path)? else {
+        bail!(
+            "configured permission policy path did not produce a policy engine: {}",
+            path.display()
+        );
+    };
+    let sha256 = policy_sha256(path)?;
+    if hash_before_load != sha256 {
+        bail!(
+            "configured permission policy changed while it was being loaded: {}",
+            path.display()
+        );
+    }
+    Ok(ConfiguredPolicyLayer { engine, sha256 })
+}
+
 fn load_configured_layer(env_name: &str) -> Result<Option<ConfiguredPolicyLayer>, String> {
     let Some(path_os) = std::env::var_os(env_name) else {
         return Ok(None);
     };
     let path = Path::new(&path_os);
-    if !path.exists() {
-        return Err(format!(
-            "configured permission policy path does not exist: {}",
-            path.display()
-        ));
+    load_policy_layer_from_path(path)
+        .map(Some)
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// Validate a YAML or Rego policy path without mutating process-global state.
+pub fn validate_policy_path(path: &Path) -> Result<PolicySummary> {
+    let layer = load_policy_layer_from_path(path)?;
+    Ok(layer.engine.summary(path, layer.sha256))
+}
+
+/// Load and evaluate one or two policy layers offline without mutating
+/// process-global `OnceLock` state. Managed and user layers are intersected
+/// in the exact same order as [`authorize_tool_call`].
+pub fn evaluate_policy_paths(
+    managed: Option<&Path>,
+    user: Option<&Path>,
+    tool: &str,
+    args: &Value,
+) -> Result<PolicyCheckReport> {
+    if managed.is_none() && user.is_none() {
+        bail!("at least one policy path must be provided");
     }
-    let hash_before_load = policy_sha256(path).map_err(|error| error.to_string())?;
-    let engine = PolicyEngine::load(path).map_err(|error| error.to_string())?;
-    let Some(engine) = engine else {
-        return Ok(None);
-    };
-    let sha256 = policy_sha256(path).map_err(|error| error.to_string())?;
-    if hash_before_load != sha256 {
-        return Err(format!(
-            "configured permission policy changed while it was being loaded: {}",
-            path.display()
-        ));
+
+    let mut loaded = Vec::with_capacity(2);
+    if let Some(path) = managed {
+        let layer = load_policy_layer_from_path(path).context("managed policy")?;
+        loaded.push(("managed", path, layer));
     }
-    Ok(Some(ConfiguredPolicyLayer { engine, sha256 }))
+    if let Some(path) = user {
+        let layer = load_policy_layer_from_path(path).context("user policy")?;
+        loaded.push(("user", path, layer));
+    }
+
+    let multiple_layers = loaded.len() > 1;
+    let mut layer_results = Vec::with_capacity(loaded.len());
+    let mut effective_decision = PolicyDecision::Allow;
+
+    for (layer_name, path, layer) in loaded {
+        let decision = layer.engine.evaluate(tool, args);
+        let allowed = matches!(decision, PolicyDecision::Allow);
+        if matches!(effective_decision, PolicyDecision::Allow) && !allowed {
+            effective_decision = match &decision {
+                PolicyDecision::Allow => PolicyDecision::Allow,
+                PolicyDecision::Deny(reason) => {
+                    if multiple_layers {
+                        PolicyDecision::Deny(format!("{layer_name} policy: {reason}"))
+                    } else {
+                        PolicyDecision::Deny(reason.clone())
+                    }
+                }
+                PolicyDecision::Error(message) => {
+                    if multiple_layers {
+                        PolicyDecision::Error(format!("{layer_name} policy: {message}"))
+                    } else {
+                        PolicyDecision::Error(message.clone())
+                    }
+                }
+            };
+        }
+        let summary = layer.engine.summary(path, layer.sha256);
+        layer_results.push(PolicyLayerResult {
+            layer: layer_name.to_owned(),
+            summary,
+            decision,
+            allowed,
+        });
+    }
+
+    let allowed = matches!(effective_decision, PolicyDecision::Allow);
+    Ok(PolicyCheckReport {
+        tool: canonical_tool_name(tool).to_owned(),
+        decision: effective_decision,
+        allowed,
+        layer_results,
+    })
 }
 
 /// Return the process-wide policy configured through [`POLICY_FILE_ENV`].
@@ -361,6 +512,7 @@ pub struct YamlPolicy {
     allowed_tools: Vec<String>,
     rules: Vec<YamlRule>,
     denied_tools: Vec<String>,
+    deny_rules: Vec<YamlRule>,
 }
 
 #[cfg(feature = "yaml")]
@@ -374,27 +526,41 @@ impl YamlPolicy {
 
     fn from_str(source: &str) -> Result<Self> {
         let document: RawYamlPolicy = serde_yaml_ng::from_str(source)?;
-        let (allowed_tools, raw_rules) = document.allow.into_parts();
-        let denied_tools = document.deny.into_tools();
+        let (allowed_tools, raw_allow_rules) = document.allow.into_parts();
+        let (denied_tools, raw_deny_rules) = document.deny.into_parts();
         for tool in allowed_tools.iter().chain(&denied_tools) {
             if tool.trim().is_empty() {
                 bail!("YAML tool lists cannot contain an empty tool name");
             }
         }
-        let rules = raw_rules
+        let rules = raw_allow_rules
             .into_iter()
-            .map(YamlRule::compile)
+            .map(|rule| YamlRule::compile(rule, RuleKind::Allow))
+            .collect::<Result<Vec<_>>>()?;
+        let deny_rules = raw_deny_rules
+            .into_iter()
+            .map(|rule| YamlRule::compile(rule, RuleKind::Deny))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             allowed_tools,
             rules,
             denied_tools,
+            deny_rules,
         })
     }
 
     fn evaluate(&self, tool: &str, args: &Value) -> PolicyDecision {
         if self.denied_tools.iter().any(|denied| denied == tool) {
             return PolicyDecision::Deny(format!("tool '{tool}' is explicitly denied"));
+        }
+        for rule in self.deny_rules.iter().filter(|rule| rule.tool == tool) {
+            if rule.matches(args).is_ok() {
+                return PolicyDecision::Deny(
+                    rule.reason
+                        .clone()
+                        .unwrap_or_else(|| format!("tool '{tool}' matched a YAML deny rule")),
+                );
+            }
         }
         if self.allowed_tools.iter().any(|allowed| allowed == tool) {
             return PolicyDecision::Allow;
@@ -451,7 +617,7 @@ struct RawYamlPolicy {
 #[serde(untagged)]
 enum RawAllow {
     Detailed(RawAllowDetailed),
-    Entries(Vec<RawAllowEntry>),
+    Entries(Vec<RawPolicyEntry>),
 }
 
 #[cfg(feature = "yaml")]
@@ -479,17 +645,7 @@ impl RawAllow {
     fn into_parts(self) -> (Vec<String>, Vec<RawYamlRule>) {
         match self {
             Self::Detailed(section) => (section.tools, section.rules),
-            Self::Entries(entries) => {
-                let mut tools = Vec::new();
-                let mut rules = Vec::new();
-                for entry in entries {
-                    match entry {
-                        RawAllowEntry::Tool(tool) => tools.push(tool),
-                        RawAllowEntry::Rule(rule) => rules.push(rule),
-                    }
-                }
-                (tools, rules)
-            }
+            Self::Entries(entries) => split_policy_entries(entries),
         }
     }
 }
@@ -497,9 +653,22 @@ impl RawAllow {
 #[cfg(feature = "yaml")]
 #[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]
-enum RawAllowEntry {
+enum RawPolicyEntry {
     Tool(String),
     Rule(RawYamlRule),
+}
+
+#[cfg(feature = "yaml")]
+fn split_policy_entries(entries: Vec<RawPolicyEntry>) -> (Vec<String>, Vec<RawYamlRule>) {
+    let mut tools = Vec::new();
+    let mut rules = Vec::new();
+    for entry in entries {
+        match entry {
+            RawPolicyEntry::Tool(tool) => tools.push(tool),
+            RawPolicyEntry::Rule(rule) => rules.push(rule),
+        }
+    }
+    (tools, rules)
 }
 
 #[cfg(feature = "yaml")]
@@ -507,7 +676,7 @@ enum RawAllowEntry {
 #[serde(untagged)]
 enum RawDeny {
     Detailed(RawDenyDetailed),
-    Tools(Vec<String>),
+    Entries(Vec<RawPolicyEntry>),
 }
 
 #[cfg(feature = "yaml")]
@@ -516,23 +685,35 @@ enum RawDeny {
 struct RawDenyDetailed {
     #[serde(default)]
     tools: Vec<String>,
+    #[serde(default)]
+    rules: Vec<RawYamlRule>,
 }
 
 #[cfg(feature = "yaml")]
 impl Default for RawDeny {
     fn default() -> Self {
-        Self::Detailed(RawDenyDetailed { tools: Vec::new() })
+        Self::Detailed(RawDenyDetailed {
+            tools: Vec::new(),
+            rules: Vec::new(),
+        })
     }
 }
 
 #[cfg(feature = "yaml")]
 impl RawDeny {
-    fn into_tools(self) -> Vec<String> {
+    fn into_parts(self) -> (Vec<String>, Vec<RawYamlRule>) {
         match self {
-            Self::Detailed(section) => section.tools,
-            Self::Tools(tools) => tools,
+            Self::Detailed(section) => (section.tools, section.rules),
+            Self::Entries(entries) => split_policy_entries(entries),
         }
     }
+}
+
+#[cfg(feature = "yaml")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleKind {
+    Allow,
+    Deny,
 }
 
 #[cfg(feature = "yaml")]
@@ -540,6 +721,8 @@ impl RawDeny {
 #[serde(deny_unknown_fields)]
 struct RawYamlRule {
     tool: String,
+    #[serde(default)]
+    reason: Option<String>,
     #[serde(default)]
     constraints: std::collections::BTreeMap<String, RawConstraint>,
 }
@@ -562,15 +745,30 @@ struct RawConstraint {
 #[derive(Debug, Clone)]
 struct YamlRule {
     tool: String,
+    reason: Option<String>,
     constraints: std::collections::BTreeMap<String, Constraint>,
 }
 
 #[cfg(feature = "yaml")]
 impl YamlRule {
-    fn compile(raw: RawYamlRule) -> Result<Self> {
+    fn compile(raw: RawYamlRule, kind: RuleKind) -> Result<Self> {
+        let label = match kind {
+            RuleKind::Allow => "allow",
+            RuleKind::Deny => "deny",
+        };
         if raw.tool.trim().is_empty() {
-            bail!("YAML allow rule has an empty tool name");
+            bail!("YAML {label} rule has an empty tool name");
         }
+        if kind == RuleKind::Deny && raw.constraints.is_empty() {
+            bail!(
+                "YAML deny rule for '{}' must define at least one constraint (use deny.tools to block the whole tool)",
+                raw.tool
+            );
+        }
+        let reason = raw
+            .reason
+            .map(|reason| reason.trim().to_owned())
+            .filter(|reason| !reason.is_empty());
         let constraints = raw
             .constraints
             .into_iter()
@@ -582,6 +780,7 @@ impl YamlRule {
             .collect::<Result<_>>()?;
         Ok(Self {
             tool: raw.tool,
+            reason,
             constraints,
         })
     }
@@ -1200,5 +1399,298 @@ allow if {
         let policy = yaml_policy("allow:\n  tools: [list_apps]\n");
         assert!(tool_listable_in("list_apps", [Ok(None), Ok(Some(&policy))]));
         assert!(!tool_listable_in("kill_app", [Ok(Some(&policy)), Ok(None)]));
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn yaml_deny_rules_override_allow_tools_and_allow_rules() {
+        let policy = yaml_policy(
+            r#"
+allow:
+  tools: [browser_navigate, hotkey]
+  rules:
+    - tool: launch_app
+      constraints:
+        app: { pattern: "^[A-Za-z0-9 ]+$" }
+deny:
+  rules:
+    - tool: browser_navigate
+      reason: "local file URLs are blocked"
+      constraints:
+        url: { pattern: "^file://" }
+    - tool: hotkey
+      constraints:
+        keys:
+          allowed:
+            - [cmd, q]
+            - [alt, f4]
+    - tool: launch_app
+      reason: "Terminal cannot be launched"
+      constraints:
+        app: { allowed: [Terminal] }
+"#,
+        );
+
+        assert_eq!(
+            policy.evaluate(
+                "browser_navigate",
+                &serde_json::json!({"url": "https://example.com"})
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate(
+                "browser_navigate",
+                &serde_json::json!({"url": "file:///etc/passwd"})
+            ),
+            PolicyDecision::Deny("local file URLs are blocked".to_owned())
+        );
+
+        assert_eq!(
+            policy.evaluate("hotkey", &serde_json::json!({"keys": ["cmd", "c"]})),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate("hotkey", &serde_json::json!({"keys": ["cmd", "q"]})),
+            PolicyDecision::Deny("tool 'hotkey' matched a YAML deny rule".to_owned())
+        );
+
+        assert_eq!(
+            policy.evaluate("launch_app", &serde_json::json!({"app": "Calculator"})),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate("launch_app", &serde_json::json!({"app": "Terminal"})),
+            PolicyDecision::Deny("Terminal cannot be launched".to_owned())
+        );
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn yaml_deny_entries_shorthand_and_deny_tools_precedence() {
+        let policy = yaml_policy(
+            r#"
+allow:
+  tools: [browser_navigate, shell_execute]
+deny:
+  - shell_execute
+  - tool: browser_navigate
+    reason: "metadata endpoint is blocked"
+    constraints:
+      url: { pattern: "^http://169\\.254\\.169\\.254/" }
+"#,
+        );
+
+        assert_eq!(
+            policy.evaluate("shell_execute", &serde_json::json!({})),
+            PolicyDecision::Deny("tool 'shell_execute' is explicitly denied".to_owned())
+        );
+        assert_eq!(
+            policy.evaluate(
+                "browser_navigate",
+                &serde_json::json!({"url": "http://169.254.169.254/latest/meta-data/"})
+            ),
+            PolicyDecision::Deny("metadata endpoint is blocked".to_owned())
+        );
+        assert_eq!(
+            policy.evaluate(
+                "browser_navigate",
+                &serde_json::json!({"url": "https://docs.cua.ai"})
+            ),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn yaml_deny_rule_cannot_weaken_deny_tools_and_keeps_tool_listable_when_allowed() {
+        let policy = yaml_policy(
+            r#"
+allow:
+  tools: [browser_navigate, kill_app]
+deny:
+  tools: [kill_app]
+  rules:
+    - tool: browser_navigate
+      reason: "local file URLs are blocked"
+      constraints:
+        url: { pattern: "^file://" }
+    - tool: kill_app
+      reason: "conditional deny must not weaken deny.tools"
+      constraints:
+        name: { allowed: [Finder] }
+"#,
+        );
+
+        assert!(policy.is_potentially_listable("browser_navigate"));
+        assert!(!policy.is_potentially_listable("kill_app"));
+        assert_eq!(
+            policy.evaluate("kill_app", &serde_json::json!({"name": "Notes"})),
+            PolicyDecision::Deny("tool 'kill_app' is explicitly denied".to_owned())
+        );
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn yaml_deny_rule_rejects_empty_constraints_and_unknown_fields() {
+        let empty_constraints = YamlPolicy::from_str(
+            r#"
+allow:
+  tools: [browser_navigate]
+deny:
+  rules:
+    - tool: browser_navigate
+"#,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{empty_constraints:#}").contains("must define at least one constraint"),
+            "{empty_constraints:#}"
+        );
+
+        let unknown_field = YamlPolicy::from_str(
+            r#"
+allow:
+  tools: [browser_navigate]
+deny:
+  rulez: []
+"#,
+        )
+        .unwrap_err();
+        assert!(!unknown_field.to_string().is_empty());
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn yaml_deny_rules_ignore_reserved_transport_arguments() {
+        let policy = yaml_policy(
+            r#"
+allow:
+  tools: [type_text]
+deny:
+  rules:
+    - tool: type_text
+      reason: "reserved session id should not be visible to policy rules"
+      constraints:
+        _session_id: { pattern: ".+" }
+"#,
+        );
+        assert_eq!(
+            policy.evaluate(
+                "type_text_chars",
+                &serde_json::json!({
+                    "text": "hello",
+                    "_session_id": "public-session",
+                })
+            ),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn validate_and_evaluate_policy_paths_intersect_managed_and_user_layers() {
+        let dir = tempdir().unwrap();
+        let managed = dir.path().join("managed.yaml");
+        let user = dir.path().join("user.yaml");
+        fs::write(
+            &managed,
+            r#"
+allow:
+  tools: [browser_navigate, click]
+deny:
+  rules:
+    - tool: browser_navigate
+      reason: "managed ceiling blocks file URLs"
+      constraints:
+        url: { pattern: "^file://" }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &user,
+            r#"
+allow:
+  tools: [browser_navigate, click]
+deny:
+  rules:
+    - tool: browser_navigate
+      reason: "user blocks localhost"
+      constraints:
+        url: { pattern: "^https?://localhost" }
+"#,
+        )
+        .unwrap();
+
+        let summary = validate_policy_path(&managed).unwrap();
+        assert_eq!(summary.format, "yaml");
+        assert_eq!(summary.allow_tools, Some(2));
+        assert_eq!(summary.allow_rules, Some(0));
+        assert_eq!(summary.deny_tools, Some(0));
+        assert_eq!(summary.deny_rules, Some(1));
+        assert_eq!(summary.sha256.len(), 64);
+
+        let allowed = evaluate_policy_paths(
+            Some(&managed),
+            Some(&user),
+            "browser_navigate",
+            &serde_json::json!({"url": "https://example.com"}),
+        )
+        .unwrap();
+        assert!(allowed.allowed);
+        assert_eq!(allowed.decision, PolicyDecision::Allow);
+        assert_eq!(allowed.layer_results.len(), 2);
+        assert!(allowed.layer_results.iter().all(|layer| layer.allowed));
+
+        let managed_denied = evaluate_policy_paths(
+            Some(&managed),
+            Some(&user),
+            "browser_navigate",
+            &serde_json::json!({"url": "file:///etc/hosts"}),
+        )
+        .unwrap();
+        assert!(!managed_denied.allowed);
+        assert_eq!(
+            managed_denied.decision,
+            PolicyDecision::Deny("managed policy: managed ceiling blocks file URLs".to_owned())
+        );
+        assert!(!managed_denied.layer_results[0].allowed);
+        assert!(managed_denied.layer_results[1].allowed);
+
+        let user_denied = evaluate_policy_paths(
+            Some(&managed),
+            Some(&user),
+            "browser_navigate",
+            &serde_json::json!({"url": "http://localhost:8080"}),
+        )
+        .unwrap();
+        assert!(!user_denied.allowed);
+        assert_eq!(
+            user_denied.decision,
+            PolicyDecision::Deny("user policy: user blocks localhost".to_owned())
+        );
+        assert!(user_denied.layer_results[0].allowed);
+        assert!(!user_denied.layer_results[1].allowed);
+    }
+
+    #[cfg(feature = "rego")]
+    #[test]
+    fn validate_policy_path_supports_rego() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("policy.rego");
+        fs::write(
+            &path,
+            "package cua.policy\ndefault allow = false\nallow if input.tool == \"wait\"\n",
+        )
+        .unwrap();
+        let summary = validate_policy_path(&path).unwrap();
+        assert_eq!(summary.format, "rego");
+        assert_eq!(summary.allow_tools, None);
+        assert_eq!(summary.deny_rules, None);
+
+        let report =
+            evaluate_policy_paths(None, Some(&path), "wait", &serde_json::json!({})).unwrap();
+        assert!(report.allowed);
+        assert_eq!(report.decision, PolicyDecision::Allow);
     }
 }

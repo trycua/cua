@@ -601,4 +601,66 @@ mod tests {
         let mine = of(&electron).unwrap();
         assert_eq!(stranger(&mine.executable, &mine.build_id, &own), None);
     }
+
+    /// On Linux, an AppImage copies its bundled `cua` under
+    /// `<data>/cua-spaces/daemon/<build>/cua` and deletes older builds on
+    /// update. A running daemon from the deleted build must be replaced by the
+    /// new build (even at the same `cua` version) while a relaunch at the same
+    /// build keeps its own daemon and the AppImage's Electron client accepts it.
+    #[cfg(unix)]
+    #[test]
+    fn linux_appimage_daemon_copy_replaces_deleted_build_and_keeps_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("cua-spaces/daemon/0.41.53-100-200/cua");
+        let new = dir.path().join("cua-spaces/daemon/0.41.59-101-300/cua");
+        let electron = dir.path().join("mount/cua-spaces");
+        let electron_cua = dir.path().join("mount/resources/native/cua");
+        for p in [&old, &new, &electron, &electron_cua] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"cua").unwrap();
+        }
+        let old_id = of(&old).unwrap();
+        // `appImageCua` deletes older build directories while their daemon still runs.
+        std::fs::remove_dir_all(old.parent().unwrap()).unwrap();
+
+        let own = bundled_cua_of(&new).unwrap();
+        assert_eq!(own, new.canonicalize().unwrap());
+        assert!(matches!(
+            verdict_for(
+                crate::VERSION,
+                &old_id.executable,
+                &old_id.build_id,
+                &own,
+                crate::VERSION,
+                &[]
+            ),
+            Verdict::Replace(w) if w.contains("which is gone")
+        ));
+
+        let new_id = of(&new).unwrap();
+        assert_eq!(
+            verdict_for(
+                crate::VERSION,
+                &new_id.executable,
+                &new_id.build_id,
+                &own,
+                crate::VERSION,
+                &[]
+            ),
+            Verdict::Own
+        );
+
+        let electron_own = bundled_cua_of(&electron).unwrap();
+        assert!(matches!(
+            verdict_for(
+                crate::VERSION,
+                &new_id.executable,
+                &new_id.build_id,
+                &electron_own,
+                crate::VERSION,
+                &[]
+            ),
+            Verdict::Keep(_)
+        ));
+    }
 }

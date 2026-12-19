@@ -65,7 +65,6 @@ jobs:
       matrix:
         package:
           - core
-          - agent
           - som
           - cua-e2b
 

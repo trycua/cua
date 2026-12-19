@@ -327,7 +327,7 @@ export const SANDBOX_PAGES: PageSpec[] = [
 ];
 
 const CUA_OBJECTS = ['cua.embedded', 'cua.connect', 'cua.images.Image'];
-const CUA_MODULES = ['cua', 'cua.runtime', 'cua.tools', 'cua.callbacks'];
+const CUA_MODULES = ['cua', 'cua.runtime'];
 
 // ============================================================================
 // Extraction
@@ -720,7 +720,7 @@ export function renderCuaPython(
     );
   }
   body.push('');
-  for (const name of ['cua.runtime', 'cua.tools', 'cua.callbacks']) {
+  for (const name of ['cua.runtime']) {
     const mod = modules.get(name)!;
     body.push(`### ${name}`, '');
     body.push(mdxProse(firstParagraph(mod.description ?? '')), '');

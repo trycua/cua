@@ -437,6 +437,7 @@ def pr_payload(head_repo='test/repo', head_ref='feat/x', pr_labels='', login='so
 
 def driver_bound_pr(**changes):
     return pr_payload(**{'head_ref': DRIVER_BOUND_REF, 'login': 'cua-release-bot[bot]', 'user_type': 'Bot',
+                         'changed_files': len(driver_bound_files()),
                          'title': 'fix(cua-sandbox): accept cua-driver 0.77', **changes})
 
 

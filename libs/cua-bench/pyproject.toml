@@ -45,11 +45,8 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "datasets>=3.0.0",
     # CUA SDK. No direct cua-core pin: cua-bench's telemetry uses it when
-    # present, and harnesses pinned to cua-core 0.1 (cua-computer 0.5 /
-    # cua-agent 0.7, e.g. Agents' Last Exam) must co-install. cua-agent stays
-    # unpinned for the same reason; the bundled agents need cua-agent >= 0.8.
+    # present, and harnesses pinned to cua-core 0.1 must co-install.
     "cua-sandbox>=0.8.0,<0.12.0",
-    "cua-agent",
 ]
 
 [project.optional-dependencies]
@@ -69,7 +66,6 @@ browser = []
 
 # Agent support
 agents = [
-    "cua-agent>=0.8.0",
     "anthropic>=0.26.0",
 ]
 
@@ -196,7 +192,6 @@ asyncio_mode = "auto"
 testpaths = ["cua_bench/tests"]
 
 [tool.uv.sources]
-cua-agent = { path = "../python/agent", editable = true }
 cua-sandbox = { path = "../python/cua-sandbox", editable = true }
 
 [tool.uv]

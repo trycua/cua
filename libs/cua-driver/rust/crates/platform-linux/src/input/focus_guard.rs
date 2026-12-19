@@ -140,6 +140,16 @@ impl X {
         }
     }
 
+    fn idle_time(&self) -> Option<Duration> {
+        use x11rb::protocol::screensaver::ConnectionExt as _;
+        self.conn
+            .screensaver_query_info(self.root)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|info| Duration::from_millis(info.ms_since_user_input.into()))
+    }
+
     pub(super) fn window_pid(&self, window: Window) -> Option<u32> {
         self.first(window, self.atoms.net_wm_pid, AtomEnum::CARDINAL)
     }
@@ -795,7 +805,6 @@ impl FocusSnapshot {
     // reset this clock, so require activity after the last send. A passive
     // guard must also yield when the user chose the guarded target itself.
     fn user_switched(&self, x: &X, current: Option<u32>, background: bool) -> bool {
-        use x11rb::protocol::screensaver::ConnectionExt;
         if current.is_none() || current == self.previous_owner {
             return false;
         }
@@ -807,17 +816,65 @@ impl FocusSnapshot {
             };
             last
         };
-        let elapsed = since.elapsed();
-        let idle = x
-            .conn
-            .screensaver_query_info(x.root)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .map(|info| Duration::from_millis(info.ms_since_user_input.into()));
-        user_activity_after_input(background, elapsed, idle)
+        user_activity_after_input(background, since.elapsed(), x.idle_time())
+    }
+
+    /// The prior was already returned. Only a newly active, transient
+    /// modal of this target can justify a second correction. Unavailable
+    /// idle information, a menu, a user selection or XID reuse vetoes it.
+    pub(crate) fn restore_late_dialog(
+        &self,
+        target: DesktopWindow,
+        dialog: DesktopWindow,
+    ) -> Result<()> {
+        let x = X::open()?;
+        let Some(sent) = desktop().last_foreground_input() else {
+            return Ok(());
+        };
+        let id = dialog.id as Window;
+        let pid = Some(target.pid);
+        // FocusIn may arrive before the WM has replaced the prior (or
+        // cleared) active-window property. Wait only for this selection.
+        let prior = self.previous_focus_window();
+        let selected = desktop().until(Instant::now() + RESTORE_LIMIT, |state| {
+            if state.focus != Some(dialog) {
+                return Some(false);
+            }
+            let active = x.active_window()?;
+            (Some(active) != prior).then_some(active == id)
+        });
+        if selected != Some(true)
+            || x.window_pid(id) != pid
+            || x.window_pid(target.id as Window) != pid
+            || prior.and_then(|w| x.owner_pid(w)) != self.previous_owner
+            || !x.transient_of(id, target.id as Window)
+            || !crate::x11::window_is_modal(dialog.id)
+        {
+            return Ok(());
+        }
+        let report = self.restore_when(&x, pid, false, || {
+            x.idle_time()
+                .is_some_and(|idle| !user_activity_after_input(false, sent.elapsed(), Some(idle)))
+                && x.active_window() == Some(id)
+                && desktop().snapshot().focus == Some(dialog)
+        });
+        if let Some(why) = crate::interaction::unrestored_reason(Some(&report)) {
+            anyhow::bail!("{why}");
+        }
+        Ok(())
     }
 
     fn restore_guarded(&self, x: &X, target_pid: Option<u32>, same_app: bool) -> FocusGuardReport {
+        self.restore_when(x, target_pid, same_app, || true)
+    }
+
+    fn restore_when(
+        &self,
+        x: &X,
+        target_pid: Option<u32>,
+        same_app: bool,
+        selection_still_safe: impl FnOnce() -> bool,
+    ) -> FocusGuardReport {
         let started = Instant::now();
         let mut report = FocusGuardReport::default();
         let mut changes = self.diff(x, !same_app);
@@ -937,6 +994,11 @@ impl FocusSnapshot {
         let before = desktop().snapshot();
         let expected = self.previous();
         let focus_changed = x.active_window() != self.active || x.core_focus().0 != self.core_focus;
+        if !selection_still_safe() {
+            report.user_selection = true;
+            report.elapsed_ms = started.elapsed().as_millis() as u64;
+            return report;
+        }
         if self.reassert(x, wm_only) {
             let verified = || self.diff(x, true).is_empty();
             let end = Instant::now() + RESTORE_LIMIT;

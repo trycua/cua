@@ -287,7 +287,7 @@ pub fn with_x11_foreground<T>(
         .unwrap_or_default();
     let borrowed = saved.id != 0 && saved.id != xid;
     let batched = cua_driver_core::step_pacing::in_batch();
-    let worker = Worker::begin(
+    let worker = Worker::begin_with_modal_guard(
         target,
         saved,
         if borrowed {
@@ -306,8 +306,13 @@ pub fn with_x11_foreground<T>(
                     if let Some(why) = unrestored_reason(restored.as_ref()) {
                         anyhow::bail!("{why}");
                     }
+                    if borrowed && restored.is_some_and(|r| r.restored) {
+                        return Ok(Some(Box::new(move |dialog| {
+                            saved.restore_late_dialog(target, dialog)
+                        })));
+                    }
                 }
-                Ok(())
+                Ok(None)
             }
         },
     )?;
@@ -341,7 +346,7 @@ fn kept_focus(r: &FocusGuardReport) -> bool {
 /// closed prior, on a dialog the action opened over the prior window (a
 /// modal blocks its parent, so giving the focus back cannot hold), or on
 /// the target while a menu it opened holds the grab.
-fn unrestored_reason(report: Option<&FocusGuardReport>) -> Option<String> {
+pub(crate) fn unrestored_reason(report: Option<&FocusGuardReport>) -> Option<String> {
     match report {
         None => Some("the display could not be opened".to_owned()),
         Some(r) if kept_focus(r) && r.grab_held_by.is_none() => {

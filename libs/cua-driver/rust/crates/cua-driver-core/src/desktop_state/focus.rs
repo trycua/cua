@@ -19,6 +19,9 @@ pub const MAX_IDLE_GAP: Duration = Duration::from_millis(250);
 // costs no wait or lane ownership. Both limits start at worker completion.
 const PASSIVE_GUARD: Duration = Duration::from_millis(320);
 const MAPPING_GUARD: Duration = Duration::from_millis(900);
+// After a confirmed handback a delayed transient can take focus again.
+// This observation owns no input lane. Its budget starts at the prior event.
+const HANDOFF_GRACE: Duration = Duration::from_millis(100);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,8 +35,8 @@ pub enum Mode {
 enum Phase {
     Acquiring,
     Holding,
-    // A quiet background result can return the lane while the desktop
-    // still watches for a delayed activation by this target.
+    // After a quiet background result or confirmed handback, the lane
+    // is free while we watch for a delayed activation by this target.
     Watching(Instant),
     Draining,
     Restoring,
@@ -52,9 +55,13 @@ pub enum Release {
     Request,
     Interrupted,
     LateReaction,
+    LateModal(Window),
 }
 
-type Restore = Box<dyn FnOnce(Release) -> Result<()> + Send>;
+/// A second, one-shot readback for an owned dialog after handback. Only
+/// an adapter that can check modality, parentage and user activity opts in.
+pub type OnDialog = Box<dyn FnOnce(Window) -> Result<()> + Send>;
+type Restore = Box<dyn FnOnce(Release) -> Result<Option<OnDialog>> + Send>;
 
 pub(super) struct Loan {
     owner: Arc<Owner>,
@@ -103,6 +110,44 @@ impl Loan {
         }
     }
 
+    fn watch(&mut self, end: Instant) {
+        self.phase = Phase::Watching(end);
+        self.call = None;
+        self.release = Release::LateReaction;
+    }
+
+    // Fold in notifications from the native readback through the end of
+    // its callback. Missing prior evidence or a journal gap disarms the
+    // guard. A selection in that gap must never be followed by a restore.
+    fn watch_handback(&mut self, state: &super::State, before: u64, check: OnDialog) -> bool {
+        if self.mode != Mode::Borrowed
+            || self.owner.stopped.get().is_none()
+            || self.prior.pid == 0
+            || self.prior.pid == self.target.pid
+            || state.view.epoch - before > state.changes.len() as u64
+        {
+            return false;
+        }
+        let mut events = state
+            .changes
+            .iter()
+            .skip_while(|(epoch, _, _)| *epoch <= before);
+        let Some(&(_, at, _)) = events.find(|(_, _, e)| *e == Event::Focus(self.prior)) else {
+            return false;
+        };
+        self.watch(at + HANDOFF_GRACE);
+        self.restore = Some(Box::new(move |release| {
+            if let Release::LateModal(dialog) = release {
+                check(dialog)?;
+            }
+            Ok(None)
+        }));
+        for &(epoch, _, event) in events {
+            self.observe(event, epoch);
+        }
+        true
+    }
+
     pub(super) fn observe(&mut self, event: Event, epoch: u64) {
         if matches!(self.phase, Phase::Draining | Phase::Restoring) {
             return;
@@ -113,13 +158,20 @@ impl Loan {
             let now = Instant::now();
             match event {
                 _ if now >= end => {}
-                Event::Open(w) | Event::Modal(w) if own(w) => {
+                Event::Open(w) | Event::Modal(w) if own(w) && self.mode == Mode::Background => {
                     self.phase = Phase::Watching(self.last_input + MAPPING_GUARD);
                 }
                 Event::Focus(w) if w != self.prior && w != Window::default() => {
-                    if own(w) && self.prior.pid != w.pid {
+                    let dialog = self.mode == Mode::Borrowed;
+                    if own(w)
+                        && self.prior.pid != w.pid
+                        && (!dialog || (w.id != 0 && w.id != target.id))
+                    {
                         // If a successor holds the lane, its action wins.
                         if let Some(lease) = DesktopLease::try_claim() {
+                            if dialog {
+                                self.release = Release::LateModal(w);
+                            }
                             self.call = Some(lease);
                             self.phase = Phase::Draining;
                             return;
@@ -467,6 +519,19 @@ impl Worker {
         mode: Mode,
         restore: impl FnOnce(Release) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
+        Self::begin_with_modal_guard(target, prior, mode, move |reason| {
+            restore(reason).map(|()| None)
+        })
+    }
+
+    /// Return a follow-up check only after a positive native handback.
+    /// No active loan or new input can be created by that check.
+    pub fn begin_with_modal_guard(
+        target: Window,
+        prior: Window,
+        mode: Mode,
+        restore: impl FnOnce(Release) -> Result<Option<OnDialog>> + Send + 'static,
+    ) -> Result<Self> {
         let context = Dispatch::current();
         let single = context.owner.is_none();
         let owner = context.owner.unwrap_or_default();
@@ -617,7 +682,7 @@ impl DesktopState {
         self.lock()
             .loan
             .as_ref()
-            .is_some_and(|l| l.mode == Mode::Borrowed)
+            .is_some_and(|l| l.mode == Mode::Borrowed && !matches!(l.phase, Phase::Watching(_)))
     }
 
     /// Compare a platform's idle clock against our own input when deciding
@@ -664,14 +729,15 @@ impl DesktopState {
         let mut state = self.lock();
         owner.stopped.get_or_init(|| "request ended");
         if let Some(loan) = state.loan.as_mut().filter(|l| Arc::ptr_eq(&l.owner, owner)) {
+            if matches!(loan.phase, Phase::Watching(_)) {
+                return;
+            }
             if loan.mode == Mode::Background
                 && !loan.busy
                 && loan.releases == 0
                 && loan.phase == Phase::Holding
             {
-                loan.phase = Phase::Watching(loan.last_input + PASSIVE_GUARD);
-                loan.call = None;
-                loan.release = Release::LateReaction;
+                loan.watch(loan.last_input + PASSIVE_GUARD);
             } else {
                 loan.yield_focus();
             }
@@ -719,22 +785,30 @@ impl DesktopState {
                     loan.phase = Phase::Restoring;
                     let restore = loan.restore.take();
                     let release = loan.release;
+                    let before = state.view.epoch;
                     drop(state);
                     // A native callback can itself wait on desktop events.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        restore.map_or(Ok(()), |f| f(release))
+                        restore.map_or(Ok(None), |f| f(release))
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("restore panicked")));
                     state = self.lock();
-                    let finished = state.loan.take().unwrap();
-                    if let Err(error) = result {
-                        let _ = finished.owner.failure.set(error.to_string());
-                        let _ = finished
-                            .owner
-                            .stopped
-                            .set("prior focus could not be restored");
+                    let mut finished = state.loan.take().unwrap();
+                    match result {
+                        Ok(Some(check)) => {
+                            if finished.watch_handback(&state, before, check) {
+                                state.loan = Some(finished);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let _ = finished.owner.failure.set(error.to_string());
+                            let _ = finished
+                                .owner
+                                .stopped
+                                .set("prior focus could not be restored");
+                        }
                     }
-                    drop(finished);
                     self.notify();
                     continue;
                 }
@@ -913,6 +987,47 @@ mod tests {
         hub.supersede();
         hub.publish(Event::Focus(TARGET));
         assert!(hub.lock().loan.is_none());
+    }
+
+    #[test]
+    fn handback_replays_selection_and_never_renews_from_a_later_mapping() {
+        let hub = DesktopState::default();
+        let mut held = loan(Instant::now());
+        let owner = held.owner.clone();
+        let check = || -> OnDialog { Box::new(|_| panic!("retired check ran")) };
+        hub.publish(Event::Focus(PRIOR));
+        let event_time = hub.lock().changes[0].1;
+        // An ongoing handoff between steps is not a completed request.
+        assert!(!held.watch_handback(&hub.lock(), 0, check()));
+        owner.stopped.set("borrowed focus expired").unwrap();
+        assert!(
+            !held.watch_handback(&hub.lock(), 1, check()),
+            "stale confirmation"
+        );
+        assert!(held.watch_handback(&hub.lock(), 0, check()));
+        assert!(held.call.is_none());
+        hub.lock().loan = Some(held);
+        hub.publish(Event::Open(TARGET));
+        hub.finish(&owner);
+        assert!(!hub.borrowed());
+        assert_eq!(
+            hub.lock().loan.as_ref().unwrap().phase,
+            Phase::Watching(event_time + HANDOFF_GRACE)
+        );
+
+        // A selection between readback and the callback's return retires
+        // the guard, even if an owned dialog subsequently becomes active.
+        let mut held = hub.lock().loan.take().unwrap();
+        hub.publish(Event::Focus(Window { pid: 99, id: 3 }));
+        hub.publish(Event::Focus(Window { id: 9, ..TARGET }));
+        assert!(held.watch_handback(&hub.lock(), 0, check()));
+        assert!(matches!(held.phase, Phase::Watching(end) if end <= Instant::now()));
+        assert!(held.call.is_none());
+        for _ in 0..128 {
+            hub.publish(Event::WindowList);
+        }
+        hub.publish(Event::Focus(PRIOR));
+        assert!(!held.watch_handback(&hub.lock(), 0, check()), "journal gap");
     }
 
     #[test]

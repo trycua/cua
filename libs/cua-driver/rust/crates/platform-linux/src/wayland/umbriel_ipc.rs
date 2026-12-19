@@ -737,6 +737,31 @@ mod tests {
     }
 
     #[test]
+    fn skips_windows_without_a_published_pid() {
+        // Umbriel reports `pid: -1` for an X11 client that publishes no
+        // `_NET_WM_PID`; that window alone is skipped.
+        let windows = json!([
+            {
+                "id": "df194953e4aec9a9b0418a8b2a5f9992",
+                "pid": -1,
+                "app_id": "xclock",
+                "x": 0, "y": 0, "w": 200, "h": 200,
+                "visible": true
+            },
+            {
+                "id": "c40ed41387f0e7ced340116ce3340689",
+                "pid": 101,
+                "app_id": "kitty",
+                "x": 0, "y": 0, "w": 800, "h": 600,
+                "visible": true
+            }
+        ]);
+        let parsed = parse_windows_with_outputs(windows, None).expect("parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].pid, 101);
+    }
+
+    #[test]
     fn desktop_frame_spans_powered_outputs_and_skips_standby() {
         let raw: Vec<RawOutput> = serde_json::from_value(serde_json::json!([
             {

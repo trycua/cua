@@ -33,6 +33,8 @@ pub mod diagnostics;
 pub mod dpi;
 #[cfg(target_os = "windows")]
 mod events;
+#[cfg(any(target_os = "windows", test))]
+mod focus;
 pub mod health_report;
 pub mod overlay;
 pub mod recording_hooks;

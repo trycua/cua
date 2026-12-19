@@ -125,7 +125,7 @@ mod tests {
         let error = subscribe(
             0,
             0,
-            watch::channel(0).0,
+            cua_driver_core::desktop_state::desktop().surface(0).0,
             mpsc::sync_channel(1).0,
             &oneshot::channel().0,
         )

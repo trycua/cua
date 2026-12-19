@@ -78,6 +78,25 @@ async fn call<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
     tokio::time::timeout(budget, fut).await.ok()
 }
 
+/// The AT-SPI role for `acc`, preferring the human-readable `GetRoleName`.
+///
+/// Some toolkits (AccessKit-backed ones such as GPUI apps) implement only
+/// `GetRole` and the localized role name, so `GetRoleName` fails with
+/// `UnknownMethod`. `libatspi` falls back to `GetRole` in that case; do the
+/// same instead of reporting every element as having an empty role. A node
+/// that timed out on `GetRoleName` is not asked again.
+async fn accessible_role_name(acc: &AccessibleProxy<'_>) -> Option<Result<String, zbus::Error>> {
+    match call(acc.get_role_name()).await {
+        Some(Ok(name)) if !name.is_empty() => Some(Ok(name)),
+        None => None,
+        role_name => match call(acc.get_role()).await {
+            Some(Ok(role)) => Some(Ok(role.name().to_owned())),
+            Some(Err(error)) => Some(Err(error)),
+            None => role_name,
+        },
+    }
+}
+
 /// [`call`] capped at half the remaining budget, for a step that another walk
 /// may own: waiting on it must leave this walk time to walk.
 async fn within_half_budget<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
@@ -1832,7 +1851,7 @@ async fn resolve_window_frame(
         let mut frames = Vec::new();
         for (ordinal, oref) in seeds.iter().enumerate() {
             let acc = call(accessible_for(conn, oref)).await?.ok()?;
-            let role = call(acc.get_role_name()).await?.ok()?;
+            let role = accessible_role_name(&acc).await?.ok()?;
             if !matches!(
                 role.as_str(),
                 "frame" | "window" | "dialog" | "alert" | "file chooser"
@@ -1908,7 +1927,7 @@ async fn resolve_window_frame(
         };
         // Menus, tooltips and other transients are top-level accessibles too;
         // only real windows can correspond to a managed native window id.
-        let role = match call(acc.get_role_name()).await {
+        let role = match accessible_role_name(&acc).await {
             Some(Ok(role)) => role,
             _ => continue,
         };
@@ -2272,7 +2291,7 @@ async fn collect_visited_bounded_opts<'a>(
         // actionable element, so skipping it changes nothing else. One extra
         // round-trip per toplevel, not per node.
         if depth == 0 {
-            if let Some(Ok(role)) = call(acc.get_role_name()).await {
+            if let Some(Ok(role)) = accessible_role_name(&acc).await {
                 if is_tooltip_role(&role) {
                     dlog!("skipping tooltip toplevel {}", oref.path);
                     continue;
@@ -2283,7 +2302,7 @@ async fn collect_visited_bounded_opts<'a>(
         // per-node round-trip cost (large trees like Chromium's have hundreds
         // of nodes, so sequential reads dominate the walk time).
         let (role_r, name_r, state_r, count_r) = tokio::join!(
-            call(acc.get_role_name()),
+            accessible_role_name(&acc),
             call(acc.name()),
             call(acc.get_state()),
             call(raw_child_count(zconn, &oref)),
@@ -3758,7 +3777,7 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo>
                         Some(Ok(f)) => f,
                         _ => continue,
                     };
-                    let role = call(frame.get_role_name())
+                    let role = accessible_role_name(&frame)
                         .await
                         .and_then(|r| r.ok())
                         .unwrap_or_default();
@@ -4314,7 +4333,7 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
             let Some((acc, focused_ref)) = focused_accessible_via_events(conn, pid).await else {
                 return Ok(None);
             };
-            let (role, name) = tokio::join!(call(acc.get_role_name()), call(acc.name()));
+            let (role, name) = tokio::join!(accessible_role_name(&acc), call(acc.name()));
             let (Some(Ok(role)), Some(Ok(name))) = (role, name) else {
                 return Ok(None);
             };
@@ -4334,7 +4353,7 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
                     };
                     if let Some(Ok(cell)) = call(accessible_for(conn, &raw)).await {
                         let (cell_role, cell_name) =
-                            tokio::join!(call(cell.get_role_name()), call(cell.name()));
+                            tokio::join!(accessible_role_name(&cell), call(cell.name()));
                         if let (Some(Ok(cell_role)), Some(Ok(cell_name))) = (cell_role, cell_name) {
                             if !cell_name.trim().is_empty() {
                                 return Ok(Some((cell_role, cell_name)));
@@ -4353,7 +4372,7 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
                                             call(accessible_for(conn, &raw)).await
                                         {
                                             let (cell_role, cell_name) = tokio::join!(
-                                                call(cell.get_role_name()),
+                                                accessible_role_name(&cell),
                                                 call(cell.name())
                                             );
                                             if let (Some(Ok(cell_role)), Some(Ok(cell_name))) =
@@ -4408,7 +4427,7 @@ pub fn tooltip_texts(pid: u32) -> Vec<String> {
                 let Some(Ok(acc)) = call(accessible_for(conn, &top)).await else {
                     continue;
                 };
-                let Some(Ok(role)) = call(acc.get_role_name()).await else {
+                let Some(Ok(role)) = accessible_role_name(&acc).await else {
                     continue;
                 };
                 if !is_tooltip_role(&role) {
@@ -5169,7 +5188,8 @@ async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Re
 #[cfg(test)]
 mod input_dispatch_tests {
     use super::{
-        bounded_for, do_action, run_menu_command, runtime, write_editable_text, InputMayHaveLanded,
+        accessible_role_name, bounded_for, do_action, run_menu_command, runtime,
+        write_editable_text, InputMayHaveLanded,
     };
     use std::io::BufRead;
     use std::process::{Child, Command, Stdio};
@@ -5250,6 +5270,18 @@ mod input_dispatch_tests {
         #[zbus(property)]
         fn name(&self) -> String {
             "Label".into()
+        }
+    }
+
+    /// An AccessKit-style accessible: `GetRole` is implemented, `GetRoleName`
+    /// is not.
+    const GET_ROLE_ONLY: &str = "/org/a11y/atspi/accessible/get_role_only";
+
+    struct GetRoleOnly;
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl GetRoleOnly {
+        fn get_role(&self) -> u32 {
+            atspi::Role::Button as u32
         }
     }
 
@@ -5348,7 +5380,12 @@ mod input_dispatch_tests {
                     )
                     .unwrap();
             }
-            let service = service.build().await.unwrap();
+            let service = service
+                .serve_at(GET_ROLE_ONLY, GetRoleOnly)
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
             let client = zbus::connection::Builder::address(address.as_str())
                 .unwrap()
                 .build()
@@ -5399,6 +5436,27 @@ mod input_dispatch_tests {
             }
         });
         assert_eq!(*log.lock().unwrap(), ["1"]);
+    }
+
+    #[test]
+    fn role_name_falls_back_to_get_role() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let Some((_bus, _service, client)) = fake_accessible(log) else {
+            return;
+        };
+        let role = runtime().block_on(async {
+            let acc = atspi::proxy::accessible::AccessibleProxy::builder(&client)
+                .destination(SERVICE)
+                .unwrap()
+                .path(GET_ROLE_ONLY)
+                .unwrap()
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .unwrap();
+            accessible_role_name(&acc).await
+        });
+        assert_eq!(role.unwrap().unwrap(), atspi::Role::Button.name());
     }
 
     fn landed(error: &anyhow::Error) -> bool {
@@ -5610,7 +5668,7 @@ async fn live_accessible<'a>(
         }
         None => return Err(anyhow!("cached element did not answer in time")),
     };
-    let role = match call(acc.get_role_name()).await {
+    let role = match accessible_role_name(&acc).await {
         Some(Ok(role)) => role,
         Some(Err(error)) => {
             return Err(CachedElementGone(format!("cached element is gone: {error}")).into())
@@ -6248,7 +6306,7 @@ async fn actuate_chain(
     let mut deepest_has_action = false;
     let mut passive_fallback: Option<(usize, String, String, Vec<String>)> = None;
     for (depth, node) in chain.iter().enumerate().rev() {
-        let Some(Ok(role)) = call(node.acc.get_role_name()).await else {
+        let Some(Ok(role)) = accessible_role_name(&node.acc).await else {
             continue;
         };
         let Some(Ok(ifaces)) = call(node.acc.get_interfaces()).await else {
@@ -6430,7 +6488,7 @@ async fn select_item_in_chain(
     for item_depth in (1..=from_depth.min(chain.len() - 1)).rev() {
         let item = &chain[item_depth];
         let parent = &chain[item_depth - 1];
-        let Some(Ok(item_role)) = call(item.acc.get_role_name()).await else {
+        let Some(Ok(item_role)) = accessible_role_name(&item.acc).await else {
             continue;
         };
         if !is_selectable_item_role(&item_role) {
@@ -7647,7 +7705,7 @@ async fn list_options(conn: &AccessibilityConnection, oref: &RawObjectRef) -> Op
             scan.complete = false;
             continue;
         };
-        let Some(Ok(role)) = call(acc.get_role_name()).await else {
+        let Some(Ok(role)) = accessible_role_name(&acc).await else {
             scan.complete = false;
             continue;
         };
@@ -7678,7 +7736,7 @@ async fn list_options(conn: &AccessibilityConnection, oref: &RawObjectRef) -> Op
                 scan.complete = false;
                 continue;
             };
-            let Some(Ok(item_role)) = call(item_acc.get_role_name()).await else {
+            let Some(Ok(item_role)) = accessible_role_name(&item_acc).await else {
                 scan.complete = false;
                 continue;
             };
@@ -7824,7 +7882,7 @@ async fn activate_option(
         Some(Ok(acc)) => acc,
         _ => return Err(anyhow!("option {:?} is gone", option.name)),
     };
-    let role = call(acc.get_role_name())
+    let role = accessible_role_name(&acc)
         .await
         .and_then(|r| r.ok())
         .unwrap_or_default();

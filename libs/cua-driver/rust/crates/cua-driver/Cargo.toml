@@ -59,6 +59,8 @@ cap-std = "4.0.3"
 cap-fs-ext = "4.0.3"
 rustix = { version = "1.1", features = ["fs", "process"] }
 image = { workspace = true }
+# Use image's existing decoder on a borrowed JPEG header in the frame worker.
+zune-jpeg = "0.5.5"
 # RFB client for `permissions vnc`: VNC password (DES) and Apple Remote
 # Desktop (Diffie-Hellman, MD5, AES) authentication.
 des = "0.8"

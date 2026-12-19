@@ -82,3 +82,43 @@ pub fn menus(foreground: bool) -> bool {
         foreground
     }
 }
+
+/// Report only the selected window. AX focus is scoped to this process.
+/// An unknown fact (including Wayland without a focus source) is None.
+pub fn focus(_pid: u32, window: u64) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        (!platform_linux::wayland::is_wayland())
+            .then(|| platform_linux::x11::focused_window_among(&[window]))
+            .flatten()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        platform_windows::input::mouse::foreground_window()
+            .ok()
+            .filter(|id| *id == window)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        platform_macos::ax::bindings::focused_window_id_of_pid(_pid as i32)
+            .map(|id| u64::from(id.own))
+            .filter(|id| *id == window)
+    }
+}
+
+/// The Windows SDK's owned_windows list can include another process's dialog.
+pub fn owned_by(_pid: u32, _window: u64) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetWindowThreadProcessId};
+        let mut actual = 0;
+        // SAFETY: GetWindowThreadProcessId checks the handle. The out pointer
+        // is writable and lives until this synchronous query returns.
+        unsafe {
+            GetWindowThreadProcessId(HWND(_window as *mut _), Some(&mut actual)) != 0
+                && actual == _pid
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    false
+}

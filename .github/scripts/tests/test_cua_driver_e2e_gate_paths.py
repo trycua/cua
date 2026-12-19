@@ -51,6 +51,7 @@ R = "libs/cua-driver/rust/crates/"
         R + "platform-macos/src/history.rs",
         "libs/cua-driver/rust/Cargo.lock",
         "libs/cua-driver/contract/tools.json",
+        "scripts/ci/linux/build-standalone-browser-e2e.sh",
         "scripts/ci/macos/run-rust-e2e.sh",
         "scripts/ci/lib/e2e-retry-once.sh",
         ".github/workflows/e2e-rust-linux.yml",

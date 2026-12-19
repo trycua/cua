@@ -79,7 +79,7 @@ pub fn doctor(path: Option<&std::ffi::OsStr>) -> Vec<RuntimeCheck> {
                 ),
                 (None, true) => (
                     CheckStatus::Installable,
-                    "missing; `cua runtime setup` will provision it once cua-vmm lands".to_string(),
+                    "missing; run `cua runtime setup` to provision it".to_string(),
                 ),
             };
             RuntimeCheck {

@@ -45,7 +45,24 @@ unsafe extern "C" fn changed(
         .into();
     let window = Window { pid, id };
     desktop().publish(match name.as_str() {
-        "AXFocusedWindowChanged" => Event::Focus(window),
+        // A background application can change its key window without
+        // acquiring global input. AX sometimes supplies the application
+        // object, so resolve its focused window in that case.
+        "AXFocusedWindowChanged"
+            if crate::input::skylight::front_process_pid() == Some(pid as i32) =>
+        {
+            let id = if id == 0 {
+                bindings::focused_window_id_of_pid(pid as i32).map_or(0, |w| w.own.into())
+            } else {
+                id
+            };
+            Event::Focus(Window { pid, id })
+        }
+        "AXFocusedWindowChanged"
+        | "AXApplicationActivated"
+        | "AXApplicationDeactivated"
+        | "AXMoved"
+        | "AXResized" => Event::Configure(window),
         "AXWindowCreated"
             if unsafe { bindings::copy_bool_attr(element, "AXModal") } == Some(true) =>
         {
@@ -88,6 +105,10 @@ pub(crate) fn watch(target: Window) {
                 if !app.is_null() {
                     for name in [
                         "AXFocusedWindowChanged",
+                        "AXApplicationActivated",
+                        "AXApplicationDeactivated",
+                        "AXMoved",
+                        "AXResized",
                         "AXWindowCreated",
                         "AXUIElementDestroyed",
                         "AXMenuOpened",

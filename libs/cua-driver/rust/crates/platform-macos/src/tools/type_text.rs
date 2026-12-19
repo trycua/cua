@@ -29,6 +29,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::TypeTextInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -174,7 +175,7 @@ impl Tool for TypeTextTool {
             }
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 crate::input::keyboard::type_text_global(prompt, &text, delay_ms)
             })
             .await;
@@ -354,15 +355,14 @@ impl Tool for TypeTextTool {
 
         if let (Some((element, _)), Some(wid)) = (element_guard.as_ref(), window_id) {
             let center_guard = element.clone();
-            if let Ok((Some((screen_x, screen_y)), target_rect)) =
-                tokio::task::spawn_blocking(move || unsafe {
-                    let el = center_guard.as_ptr() as AXUIElementRef;
-                    (
-                        crate::ax::bindings::element_screen_center(el),
-                        crate::ax::bindings::element_screen_rect(el),
-                    )
-                })
-                .await
+            if let Ok((Some((screen_x, screen_y)), target_rect)) = spawn_blocking(move || unsafe {
+                let el = center_guard.as_ptr() as AXUIElementRef;
+                (
+                    crate::ax::bindings::element_screen_center(el),
+                    crate::ax::bindings::element_screen_rect(el),
+                )
+            })
+            .await
             {
                 let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
                 crate::cursor::overlay::send_command(
@@ -413,7 +413,7 @@ impl Tool for TypeTextTool {
             prior_front,
             "type_text.AXSelectedText",
             || async move {
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     let _native_guard = native_guard;
                     type_text_blocking(
                         pid,
@@ -1019,7 +1019,7 @@ async fn background_keyboard_policy(
     // The exact window is made key for the key post (see
     // `super::post_keys_to_window`), so a sibling window is not ambiguous.
     let action = super::window_keyboard_action(BackgroundAction::InsertText);
-    let (facts, decision) = match tokio::task::spawn_blocking(move || {
+    let (facts, decision) = match spawn_blocking(move || {
         let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
         let mut source = super::LiveFactSource::new(pid, window_id, element_ptr);
         let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(

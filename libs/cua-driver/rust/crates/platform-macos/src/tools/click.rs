@@ -21,6 +21,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::ClickButton;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -641,7 +642,7 @@ pub(super) async fn restore_user_focus_after_background_pixel(
             previous_pid,
         );
         if key_moved && apps::frontmost_pid() == Some(previous_pid) {
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = spawn_blocking(move || {
                 crate::input::skylight::restore_focus_after_without_raise(
                     previous_pid,
                     prior_key_wid,
@@ -857,7 +858,7 @@ impl ClickTool {
             let btn = button.clone();
             let desktop_modifiers: Vec<String> = args.str_array("modifier");
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let result = spawn_blocking(move || -> anyhow::Result<()> {
                 // Desktop scope is explicitly foreground and vision-driven: post
                 // at the global HID tap so WindowServer delivers to the window
                 // actually visible at this point. PID-posting here would silently
@@ -930,7 +931,7 @@ impl ClickTool {
         let element_actions = match &element_guard {
             Some(guard) if crate::input::ax_actions::map_action(&action).is_err() => {
                 let guard = guard.clone();
-                match tokio::task::spawn_blocking(move || unsafe {
+                match spawn_blocking(move || unsafe {
                     copy_action_names(guard.as_ptr() as AXUIElementRef)
                 })
                 .await
@@ -1019,7 +1020,7 @@ impl ClickTool {
 
             let identity_guard = element_guard.clone();
             let identity_current =
-                tokio::task::spawn_blocking(move || identity_guard.observed_identity_is_current())
+                spawn_blocking(move || identity_guard.observed_identity_is_current())
                     .await
                     .unwrap_or(false);
             if !identity_current {
@@ -1047,10 +1048,9 @@ impl ClickTool {
             }
 
             let sheet_guard = element_guard.clone();
-            let admitted =
-                tokio::task::spawn_blocking(move || ensure_sheet_target(&sheet_guard).is_ok())
-                    .await
-                    .unwrap_or(false);
+            let admitted = spawn_blocking(move || ensure_sheet_target(&sheet_guard).is_ok())
+                .await
+                .unwrap_or(false);
             if !admitted {
                 return sheet_refusal();
             }
@@ -1075,7 +1075,7 @@ impl ClickTool {
             {
                 let select_guard = element_guard.clone();
                 let context = effective_action == "show_menu";
-                let refusal = tokio::task::spawn_blocking(move || {
+                let refusal = spawn_blocking(move || {
                     let element = select_guard.as_ptr() as AXUIElementRef;
                     super::menu_raise::background_menu_refusal(
                         pid,
@@ -1098,7 +1098,7 @@ impl ClickTool {
             let center_guard = element_guard.clone();
             // The element's screen rect rides along on the glide so motion
             // styles can time by target size and highlight the target.
-            let (center, target_rect) = tokio::task::spawn_blocking(move || unsafe {
+            let (center, target_rect) = spawn_blocking(move || unsafe {
                 let el = center_guard.as_ptr() as AXUIElementRef;
                 (
                     crate::ax::bindings::element_screen_center(el),
@@ -1154,7 +1154,7 @@ impl ClickTool {
                 let foreground = delivery_mode.is_foreground();
                 let middle_guard = element_guard.clone();
                 let prompt = PromptInput::from_args(&args);
-                let result = tokio::task::spawn_blocking(move || {
+                let result = spawn_blocking(move || {
                     let m: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
                     // AppKit hit-tests the window-local stamp, so an unrouted
                     // post never reaches the control (CUA-3797). Same as the
@@ -1270,7 +1270,7 @@ impl ClickTool {
             // the result by AX read-back.
             let pixel_center = if effective_action == "press" {
                 let selection_guard = element_guard.clone();
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     let ptr = selection_guard.as_ptr();
                     match crate::input::ax_actions::nearest_container_selection_state(ptr) {
                         Some(_) => nearest_selectable_container_center(ptr),
@@ -1319,7 +1319,7 @@ impl ClickTool {
             if effective_action == "press" && modifiers.is_empty() {
                 if let Some(screen_center) = center {
                     let web_guard = element_guard.clone();
-                    let hollow = tokio::task::spawn_blocking(move || {
+                    let hollow = spawn_blocking(move || {
                         let el = web_guard.as_ptr();
                         press_is_hollow(&unsafe { copy_action_names(el as AXUIElementRef) }, || {
                             super::type_text::target_in_web_area(pid, Some((el, None)), Some(wid))
@@ -1388,7 +1388,7 @@ impl ClickTool {
                 prior_front,
                 "click.AXPress",
                 || async move {
-                    tokio::task::spawn_blocking(move || {
+                    spawn_blocking(move || {
                         let element_ptr = element_guard.as_ptr();
                         if foreground {
                             let mut outcome = None;
@@ -1559,7 +1559,7 @@ impl ClickTool {
                             &self.state.config.read().unwrap(),
                         );
                         let dbg_path_c = dbg_path.clone();
-                        let dbg_result = tokio::task::spawn_blocking(move || {
+                        let dbg_result = spawn_blocking(move || {
                             let png = crate::capture::screenshot_window_bytes(wid)?;
                             let png = crate::capture::resize_png_if_needed(&png, max_dim)?;
                             crate::capture::write_crosshair_png(&png, cx, cy, &dbg_path_c)
@@ -1742,7 +1742,7 @@ impl ClickTool {
             // menu raises its window (see the element path above).
             if let Some(select_wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
                 let context = button_str == "right";
-                let refusal = tokio::task::spawn_blocking(move || unsafe {
+                let refusal = spawn_blocking(move || unsafe {
                     let element = element_at_screen_position(pid, screen_x, screen_y)?;
                     let refusal = crate::ax::exact_target::element_window_id(element)
                         .is_some_and(|window| window.is(select_wid))
@@ -1785,7 +1785,7 @@ impl ClickTool {
             }) {
                 let focus_only = action == "focus";
                 let watch_page = watches_page_after_press();
-                let ax_result = tokio::task::spawn_blocking(move || unsafe {
+                let ax_result = spawn_blocking(move || unsafe {
                     let Some(element) = element_at_screen_position(pid, screen_x, screen_y) else {
                         return Ok::<HitTestPress, anyhow::Error>(HitTestPress::Missed);
                     };
@@ -1971,7 +1971,7 @@ impl ClickTool {
             let _key_focus = if fg {
                 None
             } else {
-                tokio::task::spawn_blocking(move || crate::key_focus_guard::protect(pid))
+                spawn_blocking(move || crate::key_focus_guard::protect(pid))
                     .await
                     .ok()
                     .flatten()
@@ -1984,12 +1984,10 @@ impl ClickTool {
                     if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise
                         && prior != pid =>
                 {
-                    tokio::task::spawn_blocking(move || {
-                        crate::input::skylight::key_window_of_pid(prior)
-                    })
-                    .await
-                    .ok()
-                    .flatten()
+                    spawn_blocking(move || crate::input::skylight::key_window_of_pid(prior))
+                        .await
+                        .ok()
+                        .flatten()
                 }
                 _ => None,
             };
@@ -2004,7 +2002,7 @@ impl ClickTool {
                 == PixelActivationPolicy::AllowTargetWithoutRaise
             {
                 let wid = window_id.expect("activation policy requires window_id");
-                match tokio::task::spawn_blocking(move || {
+                match spawn_blocking(move || {
                     crate::input::mouse::prepare_background_pixel_click(pid, wid)
                 })
                 .await
@@ -2054,7 +2052,7 @@ impl ClickTool {
                 prior_front,
                 "click.pixel",
                 || async move {
-                    tokio::task::spawn_blocking(move || {
+                    spawn_blocking(move || {
                         let do_click = move || -> anyhow::Result<()> {
                             let m: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
                             if let (PixelClickRoute::BackgroundAppKitActivated, Some(wid)) =
@@ -2370,7 +2368,7 @@ async fn wait_for_web_focus(
     cap: std::time::Duration,
 ) {
     let cap = cap.max(FOCUS_REQUEST_FLOOR);
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = spawn_blocking(move || {
         let el = element.as_ptr() as AXUIElementRef;
         let start = std::time::Instant::now();
         let mut attempts = 0u32;

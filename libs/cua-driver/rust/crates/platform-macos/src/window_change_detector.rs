@@ -848,37 +848,35 @@ mod tests {
 
     /// A step of a batch returns after the shorter batch report window, and
     /// the rest of the deadline still runs detached with the lease held.
-    ///
-    /// The upper bound is a wall-clock comparison, so a loaded runner can
-    /// overshoot it once; a few attempts keep the test from flaking.
     #[test]
     fn a_batched_quiet_poll_returns_after_the_batch_report_window() {
-        use cua_driver_core::step_pacing::BATCH_REPORT_WINDOW;
+        use cua_driver_core::step_pacing::{scope, StepPacing, BATCH_REPORT_WINDOW};
         let _serial = lock(&TAIL_TEST_LOCK);
-        let mut elapsed = Duration::ZERO;
-        for _ in 0..5 {
-            focus_arbiter::end_detached();
-            let snap = WindowChangeDetector::capture_from(HashSet::from([1]), Some(7), false, None);
-            let started = Instant::now();
-            let changes = snap.detect_bounded_reporting(
-                timeout_from(Some("3000")),
-                BATCH_REPORT_WINDOW,
-                || (vec![win(1, 7, "App", "Main")], Some(7)),
-            );
-            elapsed = started.elapsed();
-            assert!(changes.polled);
-            assert!(!changes.needs_restore());
-            assert!(elapsed >= BATCH_REPORT_WINDOW, "returned after {elapsed:?}");
-            assert!(focus_arbiter::has_detached(), "the remainder runs detached");
-            if elapsed < REPORT_WINDOW {
-                break;
-            }
-        }
         focus_arbiter::end_detached();
+        assert!(BATCH_REPORT_WINDOW < REPORT_WINDOW);
+        let timeout = timeout_from(Some("3000"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let budget = runtime.block_on(scope(StepPacing::Batched, async move {
+            Dispatch::current().report_budget(timeout, REPORT_WINDOW)
+        }));
+        assert_eq!(budget, BATCH_REPORT_WINDOW);
+        let snap = WindowChangeDetector::capture_from(HashSet::from([1]), Some(7), false, None);
+        let started = Instant::now();
+        let changes = snap.detect_bounded_reporting(timeout, budget, || {
+            (vec![win(1, 7, "App", "Main")], Some(7))
+        });
+        let elapsed = started.elapsed();
+        assert!(changes.polled);
+        assert!(!changes.needs_restore());
+        assert!(elapsed >= BATCH_REPORT_WINDOW, "returned after {elapsed:?}");
         assert!(
-            elapsed < REPORT_WINDOW,
-            "a batched step waited as long as a direct call: {elapsed:?}"
+            elapsed < Duration::from_millis(1500),
+            "a batched step waited out the full deadline: {elapsed:?}"
         );
+        assert!(focus_arbiter::has_detached(), "the remainder runs detached");
+        focus_arbiter::end_detached();
     }
 
     /// An action whose own effect has settled returns before the report

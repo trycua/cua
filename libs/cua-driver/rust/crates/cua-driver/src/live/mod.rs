@@ -1040,8 +1040,12 @@ async fn close(camera: &mut Option<Camera>) {
 /// Serve the live surface: `computer` for `cua-driver mcp --pid`, or the
 /// packed desktop surface of `cua-driver mcp`. `grants` are the launch-time
 /// grants of the desktop surface. Returns the process exit status.
-pub(crate) fn main(grant: Grant, grants: Vec<String>) -> i32 {
-    let run = move || match run(grant, &grants) {
+pub(crate) fn main(
+    grant: Grant,
+    grants: Vec<String>,
+    session_idle_ttl_secs: Option<String>,
+) -> i32 {
+    let run = move || match run(grant, &grants, session_idle_ttl_secs.as_deref()) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("cua-driver live: {error}");
@@ -1063,7 +1067,11 @@ pub(crate) fn main(grant: Grant, grants: Vec<String>) -> i32 {
     run()
 }
 
-fn run(Grant { pid, foreground }: Grant, grants: &[String]) -> Result<()> {
+fn run(
+    Grant { pid, foreground }: Grant,
+    grants: &[String],
+    session_idle_ttl_secs: Option<&str>,
+) -> Result<()> {
     // Typed envelopes would bypass this transport's turn and preview rules.
     ensure!(
         !crate::mcp_envelope::configured()?,
@@ -1073,7 +1081,14 @@ fn run(Grant { pid, foreground }: Grant, grants: &[String]) -> Result<()> {
         Some(pid) => target::Target::bind(pid)?,
         None => target::Target::unbound(),
     };
-    crate::configure_startup_permission_mode(None, false, None, false, grants)?;
+    crate::configure_startup_permission_mode(
+        None,
+        false,
+        None,
+        false,
+        grants,
+        session_idle_ttl_secs,
+    )?;
     let driver = Driver {
         sdk: crate::direct_driver()?,
         target: Arc::new(target),

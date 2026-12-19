@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.77.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.77.1...cua-driver-rs-v0.77.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cua-driver:** let the display sleep after an MCP client connects or disconnects ([#9783](https://github.com/trycua/cua/issues/9783)) ([eb75eac](https://github.com/trycua/cua/commit/eb75eac9c3e21ed17f6fd1c0fe46e308a9fe24d3))
+* **cua-driver:** report the rendered Windows cursor position after clicks ([#9793](https://github.com/trycua/cua/issues/9793)) ([2eff566](https://github.com/trycua/cua/commit/2eff566f1ead6d58931e24b78fa8125be1902391))
+
 ## [0.77.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.77.0...cua-driver-rs-v0.77.1) (2026-12-19)
 
 

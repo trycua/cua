@@ -22,7 +22,7 @@ Open == phase \in {"Ready", "Checked", "Sent"}
 Prior == IF mode = "active" THEN "target" ELSE "prior"
 BackgroundOwner == focus \in {"target","dialog"}
                    \/ (focus = "redirect" /\ cause # "end")
-Owes == focus # Prior /\ priorSafe /\ ~menu
+Owes == focus # Prior /\ priorSafe /\ ~menu /\ focus # "user"
         /\ (mode # "background" \/ BackgroundOwner)
 Wall == 3
 Gap == 2
@@ -39,7 +39,8 @@ Init ==
 \* return. A modal over the *prior* blocks a restore to that prior. A switch
 \* to a third app retires the passive guard. During an in-flight request a
 \* confirmed programmatic redirect with no intervening user activity can
-\* require compensation. Unknown or active users are always "steal".
+\* require compensation. "user" is a current selection with evidence of
+\* intervening user input, including choosing the guarded target itself.
 Publish(e) ==
     /\ phase \in {"Ready","Checked","Sent","Yield","Watching"} /\ published < 2
     /\ e # "redirect" \/ mode = "background"
@@ -52,13 +53,14 @@ Publish(e) ==
                     /\ (e = "unrelated" \/ (e = "structure" /\ Mutation = "reticket"))
                  THEN epoch + 1 ELSE ticket
     /\ focus' = CASE e = "steal" -> "other"
+                  [] e = "user" -> "user"
                   [] e = "redirect" -> "redirect"
                   [] e = "modal" -> "dialog"
                   [] e = "target" -> "target"
                   [] OTHER -> focus
     /\ menu' = (e = "menu" \/ (menu /\ e # "dismiss"))
     /\ priorSafe' = (priorSafe /\ e # "closed" /\ ~(e = "modal" /\ mode = "active"))
-    /\ LET loss == e \in {"steal","redirect","modal","disconnect","menu"}
+    /\ LET loss == e \in {"steal","user","redirect","modal","disconnect","menu"}
                    \/ (e = "target" /\ mode = "background")
        IN /\ cause' = IF cause = "" /\ loss THEN e ELSE cause
           /\ phase' = IF loss /\ ((e = "menu") \/ Mutation # e) THEN "Yield"
@@ -126,6 +128,7 @@ Cleanup ==
     /\ LET restore == (Owes /\ Mutation # "forget_prior")
                       \/ (menu /\ Mutation = "menu")
                       \/ (~priorSafe /\ Mutation = "unsafe_prior")
+                      \/ (mode = "borrowed" /\ focus = "user" /\ Mutation = "overrule_user")
                       \/ (mode = "background" /\ focus = "other" /\ Mutation = "foreign")
                       \/ (focus = "redirect" /\ cause = "end" /\ Mutation = "passive_redirect")
        IN /\ phase' = IF restore THEN "Restoring" ELSE "Done"
@@ -158,7 +161,7 @@ Acknowledge ==
 Done == phase = "Done" /\ UNCHANGED vars
 Next == Check \/ Retire \/ Send \/ Refuse \/ Handoff \/ Drain \/ Damage \/ Tick
         \/ Stop("cancel") \/ Stop("error") \/ Stop("end")
-        \/ (\E e \in {"steal","redirect","target","modal","menu","dismiss","closed","structure","unrelated","disconnect"} : Publish(e))
+        \/ (\E e \in {"steal","user","redirect","target","modal","menu","dismiss","closed","structure","unrelated","disconnect"} : Publish(e))
         \/ Cleanup \/ Reply(Prior) \/ Reply("other") \/ Timeout \/ Acknowledge \/ Done
 Spec == Init /\ [][Next]_vars
 
@@ -172,6 +175,7 @@ NoLateInput == used # "revoked"
 DrainBeforeCleanup == phase \in {"Watching","Restoring","Done"} => ~Busy
 RestoreOwed == result = "yielded" => ~Owes
 ProtectMenu == phase = "Restoring" => ~menu
+RespectUser == phase = "Restoring" /\ request = epoch => focus # "user"
 ProtectPrior == phase = "Restoring" => priorSafe
 MatchingConfirmation == result = "confirmed" => focus = Prior /\ epoch > request
 BackgroundGuard == phase = "Restoring" /\ request = epoch /\ mode = "background" => BackgroundOwner

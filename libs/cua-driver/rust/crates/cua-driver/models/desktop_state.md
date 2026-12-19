@@ -33,22 +33,25 @@ Both EveryState 0.3.1 and Java TLC 2.19 (tla2tools 1.7.4) ran with
 deadlock detection enabled. The first run preceded the Rust implementation.
 The second added passive background ownership. The third separates an
 in-flight programmatic redirect from a user's switch and models the Stop
-acknowledgement separately from revocation. The final focus model splits
+acknowledgement separately from revocation. The fourth focus model splits
 out the recovery worker and distinguishes an unrelated event from an
-invalidation. The subscription model preceded the live wait changes.
+invalidation. The fifth protects a current user selection, including a
+user choosing the target of a background click. The subscription model
+preceded the live wait changes.
 
 | Model | Generated | Distinct | Depth | Invariants | Mutations |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Initial | 54,622 | 24,576 | 17 | 13 | 20 |
 | Passive guard | 55,224 | 24,846 | 17 | 14 | 21 |
 | Cancellation and redirect | 63,450 | 26,674 | 17 | 15 | 23 |
-| [Target proof and worker handoff](desktop_state.tla) | 114,181 | 41,846 | 17 | 15 | 26 |
+| Target proof and worker handoff | 114,181 | 41,846 | 17 | 15 | 26 |
+| [User selection during cleanup](desktop_state.tla) | 133,303 | 48,306 | 17 | 16 | 27 |
 | [Subscription and frame ownership](desktop_watch.tla) | 7,867 | 3,578 | 14 | 5 | 7 |
 
 Both checkers finished each positive graph with an empty queue, no
 deadlocks and no violations. Each mutation failed with exit 12 and the
-named invariant. The first three rows record development runs. The last
-two are the current models, with 20 invariants and 33 controls in total.
+named invariant. The first four rows record development runs. The last
+two are the current models, with 21 invariants and 34 controls in total.
 Each negative configuration checks its model’s full set of invariants.
 
 | Rule | Control suffix | Counterexample in the modified model |
@@ -69,6 +72,7 @@ Each negative configuration checks its model’s full set of invariants.
 | RestoreOwed | forget_prior | Lose the saved foreground and release without requesting its return. |
 | ProtectMenu | menu | Receive a menu event and restore over the menu. |
 | ProtectPrior | unsafe_prior | Restore a closed or blocked prior window. |
+| RespectUser | overrule_user | Take focus back after native user input selected another window during a loan. |
 | MatchingConfirmation | wrong_event | Accept a focus notification naming a different window. |
 | MatchingConfirmation | stale_ack | Reuse a prior match from before the restore request. |
 | MatchingConfirmation | timeout_success | Report success on timeout. |
@@ -138,8 +142,12 @@ The separate validity bit in the model witnesses an intervening change even
 when a mutated ticket is promoted to the latest epoch.
 
 The redirect event abstracts an in-flight background action followed by
-an app switch with positive evidence of no new user input. A third-party
-activation with unknown origin is a user switch. A passive guard has no
+an app switch with positive evidence of no new user input. In the background model a
+third-party activation with unknown origin is a user switch. A current
+selection with evidence of user input is protected in all modes, even
+when it has the same PID as the target. The model assumes the adapter
+can distinguish user intent from injected input. It does not verify that
+timing-based classification on X11. A passive guard has no
 authority to undo either kind of third-party activation. An affirmative
 Stop receipt requires a drained worker. A timeout can report uncertainty.
 

@@ -87,6 +87,7 @@ cua-driver/desktop_state.tla	desktop_state_wrong_event.cfg	MatchingConfirmation
 cua-driver/desktop_state.tla	desktop_state_stale_ack.cfg	MatchingConfirmation
 cua-driver/desktop_state.tla	desktop_state_timeout_success.cfg	MatchingConfirmation
 cua-driver/desktop_state.tla	desktop_state_foreign.cfg	BackgroundGuard
+cua-driver/desktop_state.tla	desktop_state_overrule_user.cfg	RespectUser
 cua-driver/desktop_state.tla	desktop_state_reuse_guard.cfg	RetiredGuardIsInert
 cua-driver/desktop_state.tla	desktop_state_ack_busy.cfg	CancellationDrained
 cua-driver/desktop_state.tla	desktop_state_passive_redirect.cfg	BackgroundGuard

@@ -162,7 +162,7 @@ impl Tool for TypeTextTool {
         // UIA/WM_CHAR path can't establish on its own, then fall through to the
         // focused-window WM_CHAR path below (which lands once focused). Reuses
         // ClickTool's exact coordinate translation + delivery_mode. Mirrors macOS.
-        {
+        let px_focus = {
             let px = args.get("x").and_then(|v| v.as_f64());
             let py = args.get("y").and_then(|v| v.as_f64());
             if let (Some(cx), Some(cy)) = (px, py) {
@@ -191,22 +191,12 @@ impl Tool for TypeTextTool {
                 {
                     return e;
                 }
-                // elem_idx stays None → the type path below writes to the now-
-                // focused element via the WM_CHAR (key_events) rung.
+                true
+            } else {
+                false
             }
-        }
-
-        // Same no-raise guard as click: a XAML/WPF ValuePattern.SetValue handler
-        // calls UIElement.Focus()→SetForegroundWindow; WS_EX_NOACTIVATE on the
-        // target makes that a no-op while the value still gets set. Safe because
-        // type_text never uses the SendInput foreground-swap path. No-op for
-        // delivery_mode:"foreground" and when no window_id was given.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
-            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(h as *mut _),
-            )),
-            _ => None,
         };
+
         let _delay_ms = cua_driver_core::type_pacing::delay_from_args(&args);
         let hwnd = match hwnd_opt {
             Some(h) => h,
@@ -230,6 +220,21 @@ impl Tool for TypeTextTool {
                 }
             }
         };
+        if elem_idx.is_none() && delivery.is_background() && !px_focus {
+            if let Some(refusal) =
+                super::impl_::refuse_if_window_unanswered(hwnd, "type_text").await
+            {
+                return refusal;
+            }
+        }
+        // SetWindowLongPtr can block on a hung app. Probe before arming this guard.
+        let _noact =
+            match super::impl_::background_guard(hwnd_opt, delivery != DeliveryMode::Foreground)
+                .await
+            {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
             pin_overlay_above(&cursor_key, hwnd);
@@ -240,6 +245,11 @@ impl Tool for TypeTextTool {
                 element_target_rect(Some(element), (0, 0)),
             )
             .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
+            {
+                return refusal;
+            }
             self.state
                 .cursor_registry
                 .update_position(&cursor_key, cx as f64, cy as f64);
@@ -395,6 +405,11 @@ impl Tool for TypeTextTool {
                 element_target_rect(Some(element), (0, 0)),
             )
             .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -416,7 +431,7 @@ impl Tool for TypeTextTool {
         //    for WPF / WinForms / UWP / XAML and many web inputs, sets the value
         //    through the accessibility channel (no keystrokes), and the `_noact`
         //    guard blocks any self-foreground — so it never raises. Auto-falls-
-        //    back to the WM_CHAR path below if the element has no ValuePattern
+        //    back to the WM_CHAR path below if the element has no writable ValuePattern
         //    (most legacy Win32 EDITs consume WM_CHAR fine without focus steal).
         if let Some(idx) = elem_idx {
             let text_for_uia = text.clone();
@@ -436,9 +451,15 @@ impl Tool for TypeTextTool {
                     };
                     let elem: IUIAutomationElement =
                         unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
-                    let result = (|| -> anyhow::Result<(String, ValueInsertion)> {
-                        let pattern = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) }?;
-                        let vp: IUIAutomationValuePattern = pattern.cast()?;
+                    let pattern = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) }
+                        .and_then(|pattern| pattern.cast::<IUIAutomationValuePattern>())
+                        .ok()
+                        // Read-only controls can still handle WM_CHAR. Skip SetValue
+                        // before dispatch only when the provider confirms read-only.
+                        .filter(|vp| {
+                            !unsafe { vp.CurrentIsReadOnly() }.is_ok_and(|flag| flag.as_bool())
+                        });
+                    let result = attempt_value_write(pattern, |vp| {
                         // Shield the SetValue against host self-foreground. A
                         // Chromium/Electron (or XAML) ValuePattern.SetValue handler
                         // calls SetForegroundWindow(self), which WS_EX_NOACTIVATE
@@ -463,18 +484,26 @@ impl Tool for TypeTextTool {
                                     .map(|(p, sel, sfx)| (p.as_str(), sel.as_str(), sfx.as_str())),
                                 &text_for_uia,
                             );
-                            vp.SetValue(&BSTR::from(insertion.value.as_str()))?;
-                            Ok((current, insertion))
+                            let status = vp.SetValue(&BSTR::from(insertion.value.as_str()));
+                            (current, insertion, status)
                         })
-                    })()
-                    .ok();
+                    });
                     std::mem::forget(elem);
                     result
                 }
             })
-            .await
-            .unwrap_or(None);
-            if let Some((before, insertion)) = set_result {
+            .await;
+            let Ok(set_result) = set_result else {
+                return ToolResult::error(
+                    "UIA write task failed. The text may have been applied. Take a fresh snapshot before retrying.",
+                );
+            };
+            if let Some(ValueWrite {
+                before,
+                insertion,
+                provider_failed,
+            }) = set_result
+            {
                 let ValueInsertion {
                     value: expected,
                     insertion_known,
@@ -515,6 +544,12 @@ impl Tool for TypeTextTool {
                 let verified = verify == "confirmed" && !ax_echo_surface;
                 let (mark, note) = if verified {
                     ("✅ Wrote", String::new())
+                } else if provider_failed {
+                    (
+                        "📨 Attempted (unverified)",
+                        " — SetValue returned an error and may have applied the text. Take a fresh snapshot before retrying."
+                            .to_string(),
+                    )
                 } else if ax_echo_surface {
                     (
                         "📨 Sent (unverified)",
@@ -551,7 +586,7 @@ impl Tool for TypeTextTool {
                     // that we refuse to trust is "unverifiable". Only the echo
                     // recommends pixel escalation.
                     let mut s = value_write_structured_result(text_len, verify, verified);
-                    if ax_echo_surface {
+                    if ax_echo_surface && !provider_failed {
                         // Electron UIA echo → the element px action is the next rung,
                         // not foreground (it's a renderer-focus problem, not an
                         // activation one).
@@ -567,7 +602,7 @@ impl Tool for TypeTextTool {
                     s
                 });
             }
-            // ValuePattern unavailable → fall through to the WM_CHAR path.
+            // ValuePattern unavailable or read-only → fall through to the WM_CHAR path.
         }
 
         // 2. No element_index on a WPF target: WM_CHAR is dropped and there's no
@@ -609,9 +644,33 @@ impl Tool for TypeTextTool {
                     Some(_) => read_cached_element_value(&admitted),
                     None => read_focused_value_uia(verify_pid),
                 };
+                // An element with its own child HWND gets the text directly:
+                // with no active window in the session the frame has no
+                // focused descendant, and text posted to it is dropped (#6104).
+                let exact = verify_idx.and_then(|_| {
+                    let element = admitted.as_ref()?;
+                    exact_background_text_target(
+                        element.native_window_handle(),
+                        hwnd,
+                        |native| {
+                            super::press_key::element_in_embedded_webview(
+                                Some(native),
+                                hwnd,
+                                crate::input::is_chromium_target_window,
+                                super::press_key::native_parent,
+                            )
+                        },
+                        |native| super::press_key::native_target_in_window(native, hwnd, pid),
+                    )
+                });
+                let post = |text: &str, delay: u64| match exact {
+                    Some(target) => crate::input::keyboard::post_type_text_to_hwnd_with_delay(
+                        target, text, delay,
+                    ),
+                    None => crate::input::post_type_text_with_delay(hwnd, text, delay),
+                };
                 let before = read(verify_idx);
-                let mut post_res =
-                    crate::input::post_type_text_with_delay(hwnd, &text_for_post, delay_ms);
+                let mut post_res = post(&text_for_post, delay_ms);
                 std::thread::sleep(std::time::Duration::from_millis(40));
                 let mut after = read(verify_idx);
                 // Read the field back, wait for it to settle, and retype only
@@ -630,8 +689,7 @@ impl Tool for TypeTextTool {
                         TailPlan::Retype(tail) => {
                             // A target that took only part of the batch gets
                             // the rest one paced key at a time.
-                            post_res = crate::input::post_type_text_with_delay(
-                                hwnd,
+                            post_res = post(
                                 &tail,
                                 delay_ms.max(cua_driver_core::type_pacing::TAIL_DELAY_MS),
                             );
@@ -719,6 +777,60 @@ impl Tool for TypeTextTool {
             Ok((Err(e), _, _, _)) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
+    }
+}
+
+/// The HWND that element-addressed background text is posted to, when the
+/// element is a native child control of the admitted window `owner`. `None`
+/// keeps the frame route: windowless elements, the frame itself, embedded
+/// WebView content (which needs its renderer's focused child), and handles
+/// outside the admitted window.
+fn exact_background_text_target(
+    native: Option<u64>,
+    owner: u64,
+    in_webview: impl Fn(u64) -> bool,
+    in_window: impl Fn(u64) -> bool,
+) -> Option<u64> {
+    native.filter(|&target| target != owner && !in_webview(target) && in_window(target))
+}
+
+#[cfg(test)]
+mod exact_text_target_tests {
+    use super::exact_background_text_target;
+
+    const OWNER: u64 = 0x100;
+    const EDIT: u64 = 0x200;
+
+    #[test]
+    fn native_child_control_receives_its_own_text() {
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| false, |h| h == EDIT),
+            Some(EDIT)
+        );
+    }
+
+    #[test]
+    fn other_elements_keep_the_frame_route() {
+        // Windowless element.
+        assert_eq!(
+            exact_background_text_target(None, OWNER, |_| false, |_| true),
+            None
+        );
+        // The element is the frame itself.
+        assert_eq!(
+            exact_background_text_target(Some(OWNER), OWNER, |_| false, |_| true),
+            None
+        );
+        // Embedded WebView content.
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| true, |_| true),
+            None
+        );
+        // A handle outside the admitted window.
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| false, |_| false),
+            None
+        );
     }
 }
 
@@ -1108,6 +1220,27 @@ mod post_message_readback_tests {
     }
 }
 
+struct ValueWrite {
+    before: String,
+    insertion: ValueInsertion,
+    provider_failed: bool,
+}
+
+// Only the absence of a writable pattern permits WM_CHAR fallback. A provider
+// can apply the write and then return a COM error, so every attempt needs a
+// fresh read-back.
+fn attempt_value_write<P, E>(
+    pattern: Option<P>,
+    dispatch: impl FnOnce(P) -> (String, ValueInsertion, Result<(), E>),
+) -> Option<ValueWrite> {
+    let (before, insertion, status) = dispatch(pattern?);
+    Some(ValueWrite {
+        before,
+        insertion,
+        provider_failed: status.is_err(),
+    })
+}
+
 /// The value a ValuePattern write sets so that `text` lands where typing
 /// would put it.
 #[derive(Debug, PartialEq, Eq)]
@@ -1203,7 +1336,7 @@ fn classify_value_write_readback(
             "insertion_point_unknown"
         }
         Some(value) if value == expected && value != before => "confirmed",
-        // SetValue returned success. Some providers publish their new Value only
+        // Even after a COM error, a provider may publish its new value only
         // after this tool call unwinds, so an old or unreadable synchronous value
         // is pending verification, not evidence that the write failed.
         _ => "pending",
@@ -1298,6 +1431,40 @@ mod value_write_readback_tests {
         classify_value_write_readback, plan_value_insertion, value_write_structured_result,
         ValueInsertion,
     };
+
+    #[test]
+    fn set_value_error_after_applying_text_still_requires_readback() {
+        let mut field = String::from("100");
+        let write = super::attempt_value_write(Some(&mut field), |field| {
+            let before = field.clone();
+            let insertion = plan_value_insertion(&before, Some(("100", "", "")), "Q");
+            field.clone_from(&insertion.value);
+            (before, insertion, Err("E_FAIL"))
+        })
+        .expect("an attempted SetValue must not fall through to WM_CHAR");
+        assert!(write.provider_failed);
+        assert_eq!(field, "100Q");
+        for (observed, expected) in [
+            (Some(field.as_str()), "confirmed"),
+            (Some("100"), "pending"),
+            (None, "pending"),
+        ] {
+            assert_eq!(
+                classify_value_write_readback(
+                    observed,
+                    &write.before,
+                    &write.insertion.value,
+                    write.insertion.insertion_known,
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn missing_value_pattern_allows_character_fallback() {
+        assert!(super::attempt_value_write::<(), ()>(None, |_| unreachable!()).is_none());
+    }
 
     // #7695: a Save dialog opens with the file name selected. Typing replaces
     // the selection; it must not be appended after the preselected name.

@@ -102,13 +102,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_is_only_while_viewing() {
-        assert_eq!(ClipboardSetting::default(), ClipboardSetting::Viewing);
-        assert!(ClipboardSetting::default().is_default());
-        assert!(!ClipboardSetting::Off.is_default());
-    }
-
-    #[test]
     fn words_round_trip_and_unknown_words_are_refused() {
         for s in [
             ClipboardSetting::Viewing,

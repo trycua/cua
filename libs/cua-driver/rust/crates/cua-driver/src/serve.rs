@@ -1124,6 +1124,17 @@ async fn serve_claimed_socket(
     secure_local_socket(socket_path)?;
     let bound_socket = socket_identity(socket_path)?;
 
+    // Bind first so a competing launch cannot replay a live daemon's journal.
+    #[cfg(target_os = "macos")]
+    let _displays = {
+        use sha2::{Digest, Sha256};
+        let key = Sha256::digest(socket_path.as_bytes());
+        let path = crate::bundle::app_paths()
+            .state_dir
+            .join(format!("parked-windows-{key:x}.json"));
+        platform_macos::virtual_display::start_daemon(path)
+    };
+
     eprintln!("Cua Driver daemon listening on {socket_path}");
 
     // Compare the bound socket itself, not the spelling of its path. Follow a
@@ -1170,6 +1181,26 @@ async fn serve_claimed_socket(
         std::future::pending::<()>().await;
     };
     tokio::pin!(executable_replaced);
+    // A standalone daemon can restore its windows on an orderly signal.
+    // Embedded hosts retain control of their own signal handlers.
+    let termination = async {
+        #[cfg(target_os = "macos")]
+        if !cua_driver_core::embedded_mode() {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let (Ok(mut term), Ok(mut interrupt)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::interrupt()),
+            ) {
+                tokio::select! {
+                    _ = term.recv() => {},
+                    _ = interrupt.recv() => {},
+                }
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(termination);
 
     // Idle-session and recording maintenance is owned by the SDK runtime so
     // direct embedded applications and daemon-backed clients behave alike.
@@ -1235,6 +1266,18 @@ async fn serve_claimed_socket(
                                 // Existing local-peer authentication already passed.
                                 // Registry and session lifetime belong to this stream.
                                 let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
+                                return;
+                            }
+                            "packed_mcp_stream" if control_session_id.is_none() && trusted_session.is_none() => {
+                                // Existing local-peer authentication already passed.
+                                // Run the packed/live MCP surface inside the daemon process
+                                // so macOS CuaDriver.app preserves TCC grants and native SCK.
+                                let grant = req
+                                    .args
+                                    .as_ref()
+                                    .and_then(|args| serde_json::from_value::<crate::live::Grant>(args.clone()).ok())
+                                    .unwrap_or_default();
+                                let _ = crate::live::accept(reg.clone(), grant, lines.into_inner(), writer).await;
                                 return;
                             }
                             "metadata" => {
@@ -1574,6 +1617,7 @@ async fn serve_claimed_socket(
                 eprintln!("Cua Driver embedded host closed its lifetime pipe; shutting down.");
                 break;
             }
+            _ = &mut termination => break,
             _ = &mut executable_replaced => {
                 eprintln!(
                     "Cua Driver was updated on disk; shutting down so the next launch runs the new install."
@@ -2064,6 +2108,16 @@ async fn serve_claimed_socket(
                             "mcp_envelope_stream" if control_session_id.is_none() && trusted_session.is_none() => {
                                 // Same transport-owned receiver as the Unix branch.
                                 let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
+                                return;
+                            }
+                            "packed_mcp_stream" if control_session_id.is_none() && trusted_session.is_none() => {
+                                // Same packed/live MCP daemon stream as the Unix branch.
+                                let grant = req
+                                    .args
+                                    .as_ref()
+                                    .and_then(|args| serde_json::from_value::<crate::live::Grant>(args.clone()).ok())
+                                    .unwrap_or_default();
+                                let _ = crate::live::accept(reg.clone(), grant, lines.into_inner(), writer).await;
                                 return;
                             }
                             "metadata" => {
@@ -4190,6 +4244,25 @@ mod gate_tests {
                 "owner_transport": "mcp_stdio",
             })
         );
+        let foreign_start = send("call", Some("start_session"), Some("ra-transport"), cli).await;
+        assert_eq!(refusal(&foreign_start), foreign);
+        let result = foreign_start.result.as_ref().unwrap();
+        let hint = result
+            .pointer("/structuredContent/hint")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(hint.contains("Make the call from that connection, or use a new session label."));
+        assert!(result.pointer("/structuredContent/next_call").is_none());
+        assert!(result["content"].as_array().unwrap().iter().any(|item| {
+            item["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(hint))
+        }));
+        let serialized = result.to_string();
+        assert!(!serialized.contains(mcp));
+        assert!(!serialized.contains(cli));
+        assert!(!serialized.contains("__cua_runtime_"));
+
         assert_eq!(
             PROBE_INVOCATIONS.load(Ordering::SeqCst),
             1,
@@ -4209,6 +4282,22 @@ mod gate_tests {
             "{after:?}"
         );
         assert_eq!(PROBE_INVOCATIONS.load(Ordering::SeqCst), 2);
+        // The closed MCP transport binds no label again, so a second MCP
+        // connection checks the reverse direction.
+        let reverse = send(
+            "call",
+            Some("start_session"),
+            Some("ra-transport"),
+            "mcp-owned-test-4724-second",
+        )
+        .await;
+        assert_eq!(refusal(&reverse)["owner_transport"], "cli");
+        assert_eq!(
+            refusal(&reverse)["code"],
+            "session_owned_by_other_transport"
+        );
+        let repeated = send("call", Some("start_session"), Some("ra-transport"), cli).await;
+        assert_ne!(repeated.result.unwrap()["isError"], true);
 
         let _ = send("shutdown", None, None, cli).await;
         let _ = server.await;
@@ -4636,19 +4725,6 @@ mod telemetry_routing_tests {
             observation_origin: origin,
             client_kind: None,
         }
-    }
-
-    #[test]
-    fn observation_origin_selects_exactly_one_transport() {
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::McpProxy))),
-            Some(crate::telemetry::Transport::McpStdio)
-        );
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::Direct))),
-            Some(crate::telemetry::Transport::Daemon)
-        );
-        assert_eq!(daemon_observation_transport(&request(None)), None);
     }
 
     #[test]

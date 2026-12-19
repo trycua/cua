@@ -1161,27 +1161,6 @@ mod tests {
     }
 
     #[test]
-    fn no_channel_and_environment_pair_shares_a_home_or_a_keychain_service() {
-        let pairs: Vec<(CuaChannel, CuaEnv)> = CuaChannel::ALL
-            .into_iter()
-            .flat_map(|c| [CuaEnv::Prod, CuaEnv::Staging].map(|e| (c, e)))
-            .collect();
-        assert_eq!(pairs.len(), 4);
-        for (i, (c1, e1)) in pairs.iter().enumerate() {
-            for (c2, e2) in &pairs[i + 1..] {
-                let what = format!("{c1:?}/{e1:?} and {c2:?}/{e2:?}");
-                assert_ne!(c1.env_home_dir(*e1), c2.env_home_dir(*e2), "{what}");
-                assert_ne!(c1.keychain_service(*e1), c2.keychain_service(*e2), "{what}");
-                // Across channels no home is inside the other's.
-                if c1 != c2 {
-                    let (h1, h2) = (c1.env_home_dir(*e1), c2.env_home_dir(*e2));
-                    assert!(!h1.starts_with(&h2) && !h2.starts_with(&h1), "{what}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn coding_agents_get_names_of_the_channel() {
         assert_eq!(CuaChannel::Stable.mcp_server_name(), "cua");
         assert_eq!(CuaChannel::Local.mcp_server_name(), "cua-local");

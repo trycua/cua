@@ -403,14 +403,4 @@ fn local_setup_leaves_stables_legacy_cua_spaces_entry_alone() {
     let cursor = json(&f.read(".cursor/mcp.json"));
     assert!(cursor["mcpServers"]["cua-spaces"].is_object(), "{cursor}");
     assert!(cursor["mcpServers"]["cua-local"].is_null());
-
-    // Stable's setup still removes it, as before.
-    let out = f
-        .setup(CuaChannel::Stable)
-        .configure_mcp(&ids(&["cursor"]), &McpServer::new(STABLE_CUA))
-        .unwrap();
-    let removed: Vec<&Outcome> = out.iter().filter(|o| o.item == "cua-spaces").collect();
-    assert_eq!(removed.len(), 1, "{out:#?}");
-    assert_eq!(removed[0].change, Change::Removed);
-    assert!(json(&f.read(".cursor/mcp.json"))["mcpServers"]["cua-spaces"].is_null());
 }

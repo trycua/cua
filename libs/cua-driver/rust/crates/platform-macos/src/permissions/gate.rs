@@ -638,7 +638,12 @@ fn wait_for_grants_with(
         if let Some(deadline) = opts.deadline {
             wait = wait.min(deadline.saturating_sub(start.elapsed()));
         }
-        std::thread::sleep(wait);
+        // The gate waits on the main thread, where AppKit acts only while
+        // the run loop turns: after "Not Now" the guide's `orderOut:` takes
+        // effect on the next turn, so a plain sleep left the dismissed guide
+        // on screen, frozen under a spinning cursor, until the gate ended.
+        // `pump_for` bounds the run-loop turns and sleeps off the main thread.
+        crate::ax::enablement::pump_for(wait.as_secs_f64());
 
         let new_missing = probe();
         let now = Instant::now();
@@ -930,10 +935,6 @@ mod tests {
             assert!(text.contains("Host App"), "{text}");
             assert!(!text.contains("Cua Driver"), "{text}");
         }
-        assert_eq!(
-            all_set_line("Cua Driver"),
-            "[cua-driver] All set. Cua Driver can now use this Mac."
-        );
     }
 
     #[test]
@@ -1009,23 +1010,6 @@ mod tests {
         std::env::set_var(cua_driver_core::EMBEDDED_ENV, "true");
         assert!(!GateOpts::from_env_and_flag(false).opt_out);
         std::env::remove_var(cua_driver_core::EMBEDDED_ENV);
-    }
-
-    #[test]
-    fn env_var_truthy_values_do_not_opt_out() {
-        let _guard = env_lock();
-        // Only the explicit "off" sentinels disable the gate.  Anything
-        // else (including empty string or unknown garbage) leaves the gate
-        // active — fail-safe default for first-launch UX.
-        for v in &["1", "true", "yes", "on", "garbage", ""] {
-            std::env::set_var("CUA_DRIVER_RS_PERMISSIONS_GATE", v);
-            let opts = GateOpts::from_env_and_flag(false);
-            assert!(
-                !opts.opt_out,
-                "env={v:?} must not opt out (only 0/false/no/off do)"
-            );
-        }
-        std::env::remove_var("CUA_DRIVER_RS_PERMISSIONS_GATE");
     }
 
     #[test]

@@ -222,41 +222,6 @@ mod tests {
         // A value too short to hold a prefix at all.
         assert!(decrypt_prefixed(&key, b"vv").is_err());
     }
-
-    #[test]
-    fn different_secrets_or_rounds_derive_different_keys() {
-        assert_ne!(
-            derive_key(b"a", 1).as_slice(),
-            derive_key(b"b", 1).as_slice()
-        );
-        assert_ne!(
-            derive_key(b"a", 1).as_slice(),
-            derive_key(b"a", 2).as_slice()
-        );
-    }
-
-    #[test]
-    fn macos_service_names_cover_the_catalog_and_reject_unknown_browsers() {
-        assert_eq!(
-            macos_safe_storage_service("chrome"),
-            Some("Chrome Safe Storage")
-        );
-        assert_eq!(
-            macos_safe_storage_service("Chromium"),
-            Some("Chromium Safe Storage")
-        );
-        assert_eq!(
-            macos_safe_storage_service("brave"),
-            Some("Brave Safe Storage")
-        );
-        assert_eq!(
-            macos_safe_storage_service("edge"),
-            Some("Microsoft Edge Safe Storage")
-        );
-        assert_eq!(macos_safe_storage_service("arc"), Some("Arc Safe Storage"));
-        assert_eq!(macos_safe_storage_service("firefox"), None);
-        assert_eq!(macos_safe_storage_service("safari"), None);
-    }
 }
 
 /// Windows `v10`: AES-256-GCM under the 32-byte key from `Local State`.

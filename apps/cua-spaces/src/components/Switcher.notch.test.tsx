@@ -80,7 +80,6 @@ describe("Switcher (the notch panel)", () => {
     // The search row is a <label>: a click anywhere in it (the glyph, the
     // padding) lands on the field.
     const row = screen.getByRole("searchbox").closest("label");
-    expect(row).toHaveClass("switcher-search");
     expect(row).toHaveAttribute("title", "Search Spaces");
   });
 

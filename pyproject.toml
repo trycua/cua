@@ -56,7 +56,7 @@ test = [
 [tool.uv]
 package = false
 constraint-dependencies = [
-    "fastmcp>=3.2.0,<3.3.0",
+    "fastmcp>=3.4.10,<4",
     "pytest>=9.0.3",
     "transformers>=5.10.1",
 ]

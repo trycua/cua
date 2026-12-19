@@ -189,6 +189,20 @@ pub fn scrub_residual_overlay(
     height: usize,
     patches: &[ResidualPatch],
 ) -> usize {
+    scrub_residual_overlay_region(rgba, 0, 0, width, height, patches)
+}
+
+/// Like [`scrub_residual_overlay`], for a sub-rectangle whose top-left corner
+/// is `(origin_x, origin_y)` in root-window coordinates (such as a window or
+/// root-region screenshot).
+pub fn scrub_residual_overlay_region(
+    rgba: &mut [u8],
+    origin_x: i32,
+    origin_y: i32,
+    width: usize,
+    height: usize,
+    patches: &[ResidualPatch],
+) -> usize {
     if rgba.len() != width.saturating_mul(height).saturating_mul(4) {
         return 0;
     }
@@ -199,12 +213,14 @@ pub fn scrub_residual_overlay(
         if patch.under.len() != expected || patch.uploaded.len() != expected {
             continue;
         }
+        let local_x = i64::from(patch.x) - i64::from(origin_x);
+        let local_y = i64::from(patch.y) - i64::from(origin_y);
         for row in 0..patch.height {
-            let Some(y) = offset(patch.y, row, height) else {
+            let Some(y) = offset_i64(local_y, row, height) else {
                 continue;
             };
             for column in 0..patch.width {
-                let Some(x) = offset(patch.x, column, width) else {
+                let Some(x) = offset_i64(local_x, column, width) else {
                     continue;
                 };
                 let source = (row * patch.width + column) * 4;
@@ -236,8 +252,8 @@ pub fn scrub_residual_overlay(
     replaced
 }
 
-fn offset(origin: i32, delta: usize, limit: usize) -> Option<usize> {
-    let value = i64::from(origin) + i64::try_from(delta).ok()?;
+fn offset_i64(origin: i64, delta: usize, limit: usize) -> Option<usize> {
+    let value = origin.checked_add(i64::try_from(delta).ok()?)?;
     usize::try_from(value).ok().filter(|value| *value < limit)
 }
 
@@ -347,6 +363,57 @@ pub fn verify_hidden_capture(
                 ),
             },
         ),
+    }
+}
+
+/// Scrub leftover non-composited overlay pixels from a captured window or
+/// region image whose top-left corner sits at `(origin_x, origin_y)` on root.
+/// Returns the image unchanged when no residual patches exist.
+#[cfg(target_os = "linux")]
+pub fn scrub_captured_image_region(
+    image: cua_driver_core::image_utils::CapturedImage,
+    origin_x: i32,
+    origin_y: i32,
+    hidden: Option<&HiddenOverlay>,
+) -> cua_driver_core::image_utils::CapturedImage {
+    use cua_driver_core::image_utils::CapturedImage;
+    let Some(hidden) = hidden.filter(|hidden| !hidden.residual.is_empty()) else {
+        return image;
+    };
+    match image {
+        CapturedImage::Rgba(mut frame) => {
+            scrub_residual_overlay_region(
+                &mut frame.rgba,
+                origin_x,
+                origin_y,
+                frame.width as usize,
+                frame.height as usize,
+                &hidden.residual,
+            );
+            CapturedImage::Rgba(frame)
+        }
+        CapturedImage::Png(png) => {
+            let Ok(decoded) = image::load_from_memory(&png) else {
+                return CapturedImage::Png(png);
+            };
+            let decoded = decoded.to_rgba8();
+            let (width, height) = decoded.dimensions();
+            let mut rgba = decoded.into_raw();
+            let replaced = scrub_residual_overlay_region(
+                &mut rgba,
+                origin_x,
+                origin_y,
+                width as usize,
+                height as usize,
+                &hidden.residual,
+            );
+            if replaced == 0 {
+                return CapturedImage::Png(png);
+            }
+            cua_driver_core::image_utils::encode_rgba_to_png(&rgba, width, height)
+                .map(CapturedImage::Png)
+                .unwrap_or(CapturedImage::Png(png))
+        }
     }
 }
 
@@ -491,6 +558,24 @@ mod tests {
         hold.answer(second, HoldAnswer::Failed("stale".into()));
         assert_eq!(hold.wait_answer(third, Duration::ZERO), None);
         assert_eq!(hold.unanswered_request(), Some(third));
+    }
+
+    #[test]
+    fn scrub_residual_overlay_region_applies_window_origin_offset() {
+        let mut capture = rgba(&[DESK, CURSOR, DESK, DESK]);
+        let patch = ResidualPatch {
+            x: 101,
+            y: 200,
+            width: 1,
+            height: 1,
+            under: bgrx(&[DESK]),
+            uploaded: bgrx(&[CURSOR]),
+        };
+        assert_eq!(
+            scrub_residual_overlay_region(&mut capture, 100, 200, 2, 2, &[patch]),
+            1
+        );
+        assert_eq!(capture, rgba(&[DESK, DESK, DESK, DESK]));
     }
 
     #[test]

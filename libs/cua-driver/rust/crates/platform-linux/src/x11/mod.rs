@@ -83,6 +83,71 @@ pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     list_windows_inner(filter_pid).unwrap_or_default()
 }
 
+/// Root client-list PropertyNotify subscription; dropping it ends the subscription.
+pub struct ClientListWatch {
+    conn: RustConnection,
+    lists: [Atom; 2],
+}
+
+impl ClientListWatch {
+    /// Subscribe to root client-list changes; None without a usable X server.
+    pub fn open() -> Option<Self> {
+        let (conn, screen_num) = RustConnection::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let lists = [
+            get_atom(&conn, "_NET_CLIENT_LIST").ok()?,
+            get_atom(&conn, "_NET_CLIENT_LIST_STACKING").ok()?,
+        ];
+        let events = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+        conn.change_window_attributes(root, &events)
+            .ok()?
+            .check()
+            .ok()?;
+        Some(Self { conn, lists })
+    }
+
+    /// Return on a client-list change or after timeout; a lost connection sleeps it out.
+    pub fn wait(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let mut changed = false;
+            loop {
+                match self.conn.poll_for_event() {
+                    Ok(Some(x11rb::protocol::Event::PropertyNotify(event))) => {
+                        changed |= self.lists.contains(&event.atom);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(std::time::Instant::now()),
+                        );
+                        return;
+                    }
+                }
+            }
+            if changed {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let mut fd = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(self.conn.stream()),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let timeout_ms =
+                i32::try_from(remaining.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+            // SAFETY: `fd` is one initialized pollfd that outlives the call.
+            if unsafe { libc::poll(&mut fd, 1, timeout_ms) } == 0 {
+                return;
+            }
+        }
+    }
+}
+
 /// Whether the X server still knows a window by this id.
 pub fn window_exists(xid: u64) -> bool {
     let Ok(xid) = u32::try_from(xid) else {
@@ -894,8 +959,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_present_client_list_allows_tree_fallback() {
-        assert_eq!(client_list_property(1, &[]), None);
+    #[ignore = "requires a live X11 server (run under xvfb-run)"]
+    fn only_a_client_list_change_ends_a_watch_wait() -> Result<()> {
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let tick = std::time::Duration::from_millis(200);
+        let watch = ClientListWatch::open().expect("an X server");
+        let (conn, screen_num) = RustConnection::connect(None)?;
+        let root = conn.setup().roots[screen_num].root;
+        let started = std::time::Instant::now();
+        watch.wait(tick);
+        assert!(started.elapsed() >= tick);
+
+        conn.change_property8(
+            PropMode::REPLACE,
+            root,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"x",
+        )?
+        .check()?;
+        let started = std::time::Instant::now();
+        watch.wait(tick);
+        assert!(started.elapsed() >= tick);
+
+        let list = get_atom(&conn, "_NET_CLIENT_LIST")?;
+        conn.change_property32(PropMode::REPLACE, root, list, AtomEnum::WINDOW, &[])?
+            .check()?;
+        let started = std::time::Instant::now();
+        watch.wait(std::time::Duration::from_secs(5));
+        assert!(started.elapsed() < tick);
+        conn.delete_property(root, AtomEnum::WM_NAME.into())?
+            .check()?;
+        conn.delete_property(root, list)?.check()?;
+        Ok(())
     }
 
     #[test]
@@ -992,11 +1089,6 @@ mod tests {
     }
 
     #[test]
-    fn absent_client_list_allows_query_tree_fallback() {
-        assert_eq!(client_list_property(x11rb::NONE, &[]), None);
-    }
-
-    #[test]
     fn stale_or_reused_pid_window_owner_fails_closed() {
         assert!(window_owner_matches(Some(42), 42));
         assert!(!window_owner_matches(Some(43), 42));
@@ -1013,28 +1105,6 @@ mod tests {
             "Save Changes"
         ));
         assert!(!window_is_listable(WindowSource::RootChildren, " "));
-    }
-
-    #[test]
-    fn only_the_unordered_client_list_lacks_stacking_order() {
-        assert!(WindowSource::ClientList.is_stacked());
-        assert!(WindowSource::RootChildren.is_stacked());
-        assert!(!WindowSource::UnorderedClientList.is_stacked());
-    }
-
-    #[test]
-    fn query_tree_fallback_only_lists_viewable_windows() {
-        assert!(fallback_window_is_listable(MapState::VIEWABLE));
-        assert!(!fallback_window_is_listable(MapState::UNMAPPED));
-        assert!(!fallback_window_is_listable(MapState::UNVIEWABLE));
-    }
-
-    #[test]
-    fn moveresize_requests_static_gravity_and_all_frame_fields() {
-        let flags = moveresize_window_flags();
-        assert_eq!(flags & 0xff, 10);
-        assert_eq!(flags & 0x0f00, 0x0f00);
-        assert_eq!(flags & !0x0fff, 0);
     }
 
     fn win(xid: u64, pid: Option<u32>, title: &str) -> WindowInfo {

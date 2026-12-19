@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_core::{
+    image_utils::{CapturedImage, ScreenshotEncoding},
     protocol::ToolResult,
     tool::{Tool, ToolDef},
     window_target::{
@@ -627,6 +628,16 @@ fn build_element_entry(
     Some(entry)
 }
 
+// Override-redirect windows include unrelated overlays, even unnamed
+// screen-sized ones. Resolve missing _NET_WM_PID via XRes before attributing
+// a popup to the app or switching to a screen capture.
+fn app_popup(popup: &crate::input::PopupWindow, pid: u32) -> bool {
+    match popup.pid {
+        Some(owner) => owner == pid,
+        None => crate::x11::window_belongs_to_pid(popup.window, pid),
+    }
+}
+
 fn window_overlays(pid: u32, xid: u64) -> WindowOverlays {
     let mut out = WindowOverlays {
         window_rect: crate::x11::window_info(xid).map(|w| (w.x, w.y, w.width, w.height)),
@@ -678,17 +689,11 @@ fn window_overlays(pid: u32, xid: u64) -> WindowOverlays {
             "owning_pid": window.pid,
         }));
     }
-    for popup in crate::input::mapped_popup_windows() {
-        if popup.window == xid || popup.pid.is_some_and(|owner| owner != pid) {
+    for mut popup in crate::input::mapped_popup_windows() {
+        if popup.window == xid || !app_popup(&popup, pid) {
             continue;
         }
-        // Desktop-wide override-redirect windows that are nobody's menu:
-        // mutter's guard window and the driver's own cursor overlay.
-        if popup.pid.is_none()
-            && (popup.title.contains("guard window") || popup.title.starts_with("Cua."))
-        {
-            continue;
-        }
+        popup.pid = Some(pid);
         covers |= over((popup.x, popup.y, popup.width, popup.height));
         out.popups.push(popup.to_json());
     }
@@ -712,14 +717,6 @@ pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
         max_elements: LINUX_DEFAULT_MAX_ELEMENTS,
         max_depth: None,
     };
-
-fn linux_snapshot_timeout_ms(timeout: Option<&Value>, has_prior_snapshot: bool) -> u64 {
-    cua_driver_core::tool_schema::resolve_timeout_ms_with_first_snapshot_grace(
-        timeout,
-        has_prior_snapshot,
-        COLD_START_WALK_TIMEOUT_MS,
-    )
-}
 
 static GWS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
@@ -776,8 +773,8 @@ impl Tool for GetWindowStateTool {
                 (Electron / large web apps produce 10k+ element trees). Markdown and \
                 structured elements are truncated identically. Default: `max_elements` 250, \
                 or the saved `get_window_state.max_elements` / `get_window_state.max_depth`.\n\n\
-                TIME BUDGET: `timeout_ms` (default 1000) bounds the whole AT-SPI \
-                walk. When omitted, a window's first snapshot gets a 2000 ms \
+                TIME BUDGET: `timeout_ms` bounds the whole AT-SPI \
+                walk. Without an explicit or saved timeout, a window's first snapshot gets a 2000 ms \
                 cold-start budget so Chromium/Electron can finish publishing its \
                 initial tree. Explicit values are always honored. Large apps \
                 (LibreOffice, GIMP, file managers) can exceed the budget; \
@@ -847,7 +844,7 @@ impl Tool for GetWindowStateTool {
                     if let Some(popup) = crate::input::mapped_popup_windows()
                         .into_iter()
                         .rev()
-                        .find(|p| p.pid == Some(pid))
+                        .find(|p| app_popup(p, pid))
                     {
                         return PidRead::Window(popup.window);
                     }
@@ -952,11 +949,13 @@ impl Tool for GetWindowStateTool {
         let walk_defaults = cua_driver_core::walk_defaults::active();
         let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
         let max_depth = view.max_depth(&args, WALK_LIMITS, walk_defaults, observation_only);
-        let timeout_ms = linux_snapshot_timeout_ms(
+        let timeout_ms = walk_defaults.resolve_timeout(
             args.get("timeout_ms"),
-            self.state
+            (!self
+                .state
                 .snapshots
-                .contains_semantic_window(pid as i32, xid),
+                .contains_semantic_window(pid as i32, xid))
+            .then_some(COLD_START_WALK_TIMEOUT_MS),
         );
         let walk_timeout = std::time::Duration::from_millis(timeout_ms);
 
@@ -991,8 +990,7 @@ impl Tool for GetWindowStateTool {
                 || crate::wayland::window_was_listed_for_pid(pid, xid)
         } else {
             crate::x11::window_belongs_to_pid(xid, pid)
-                || crate::input::popup_window_info(xid)
-                    .is_some_and(|popup| popup.pid.is_none_or(|owner| owner == pid))
+                || popup_meta.as_ref().is_some_and(|popup| popup.pid == Some(pid))
                 // A cross-process dialog/plugin window transient-for one of
                 // pid's own windows (GIMP export dialogs, LibreOffice's
                 // Document Recovery) legitimately belongs to a different pid
@@ -1079,7 +1077,7 @@ impl Tool for GetWindowStateTool {
                     None
                 };
                 let captured = if let Some((png, width, height)) = preview {
-                    Ok((png, Some((width, height))))
+                    Ok((CapturedImage::Png(png), Some((width, height))))
                 } else if overlays.covers_window {
                     overlays
                         .window_rect
@@ -1087,21 +1085,23 @@ impl Tool for GetWindowStateTool {
                         .and_then(|(x, y, w, h)| {
                             crate::capture::screenshot_root_region_png(x, y, w, h)
                         })
-                        .or_else(|_| crate::routes::routes().capture_window(xid, Some(pid)))
-                        .map(|png| (png, None))
+                        .map(CapturedImage::Png)
+                        .or_else(|_| crate::routes::routes().capture_window_image(xid, Some(pid)))
+                        .map(|image| (image, None))
                 } else {
                     crate::routes::routes()
-                        .capture_window(xid, Some(pid))
-                        .map(|png| (png, None))
+                        .capture_window_image(xid, Some(pid))
+                        .map(|image| (image, None))
                 };
                 match captured {
                     Ok((raw, original_size)) => {
                         let (orig_w, orig_h) = match original_size {
                             Some(size) => size,
-                            None => crate::capture::png_dimensions_pub(&raw)?,
+                            None => raw.dimensions()?,
                         };
-                        let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                        // X11 can resize pixels directly. Only the final PNG
+                        // is delivered and published as an action frame.
+                        let (png,w,h) = raw.encode(max_dim,ScreenshotEncoding::Png)?;
                         // An explicit per-call max_image_dimension (0 = native)
                         // is authoritative; the model-safe cap applies otherwise.
                         let cap = if explicit_max_image_dimension {

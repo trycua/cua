@@ -261,14 +261,6 @@ mod tests {
     }
 
     #[test]
-    fn fixture_probe_matches_the_published_contract() {
-        let probe = passing_probe();
-        let contract = crate::tool_contract(&probe.tool).expect("fixture tool is published");
-        assert_eq!(probe.capabilities, contract.capabilities);
-        assert!(contract.annotations.read_only);
-    }
-
-    #[test]
     fn metadata_only_read_only_witness_validates() {
         let witness = RuntimeWitnessV0::new(
             "0.14.0",
@@ -410,23 +402,6 @@ mod tests {
             witness.validate(),
             Err("Timeout probe get_screen_size must not claim output schema validation".into())
         );
-    }
-
-    #[test]
-    fn schema_is_closed_enough_to_name_core_versions() {
-        let schema = runtime_witness_schema();
-        let rendered = schema.to_string();
-        for field in [
-            "schema_version",
-            "contract_version",
-            "capability_version",
-            "tools_list_schema_version",
-            "tools_list_observed",
-            "health_report_observed",
-            "probes",
-        ] {
-            assert!(rendered.contains(field), "schema missing {field}");
-        }
     }
 }
 

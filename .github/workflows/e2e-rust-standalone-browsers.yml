@@ -180,9 +180,41 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+  build-linux:
+    name: "Linux / build"
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: libs/cua-driver/rust
+          shared-key: cua-driver-e2e-browser
+          save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+      - name: Install Linux build dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            clang pkg-config jq libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev
+            libei-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev
+            libxtst-dev libxext-dev libssl-dev
+      - name: Build the driver, test binary, report binary and Electron sentinel
+        run: scripts/ci/linux/build-standalone-browser-e2e.sh "$RUNNER_TEMP/standalone-browser-prebuilt.tar"
+      - name: Upload the prebuilt binaries for the browser jobs
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: standalone-browser-linux-prebuilt
+          path: ${{ runner.temp }}/standalone-browser-prebuilt.tar
+          if-no-files-found: error
+          retention-days: 1
+
   browser:
     name: "${{ matrix.label }} / ${{ matrix.products }}"
-    needs: source
+    needs: [source, build-linux]
     strategy:
       fail-fast: false
       matrix:
@@ -191,6 +223,17 @@ jobs:
             os: ubuntu-latest
             artifact: rust-browser-linux-x11
             products: chrome
+          # Brave is not on the hosted image; it comes from Brave's apt
+          # repository. Its existing-profile setup on Linux broke once in a
+          # way only a live Brave showed (#7716), so it gets its own lane.
+          - label: Linux X11
+            os: ubuntu-latest
+            artifact: rust-browser-linux-x11-brave
+            products: brave
+          - label: Linux X11
+            os: ubuntu-latest
+            artifact: rust-browser-linux-x11-helium
+            products: helium
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -207,20 +250,26 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-      - uses: ./.github/actions/rust-cache
+      - name: Download the prebuilt binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          workspaces: libs/cua-driver/rust
+          name: standalone-browser-linux-prebuilt
+          path: ${{ runner.temp }}
+      - name: Restore executables and Electron resources
+        run: |
+          mkdir "$RUNNER_TEMP/standalone-browser-prebuilt"
+          tar -xf "$RUNNER_TEMP/standalone-browser-prebuilt.tar" -C "$RUNNER_TEMP/standalone-browser-prebuilt"
       - name: Install Linux desktop dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            xvfb xauth dbus-x11 at-spi2-core openbox picom ffmpeg jq
+            libgtk-3-0t64 libasound2t64 libnss3 libx11-6 libxi6 libxtst6 libxext6
+            libwayland-client0 libxkbcommon0 libei1 libpipewire-0.3-0t64
+          save: ${{ matrix.products == 'chrome' }}
+      - name: Check the Chrome installation
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            xvfb dbus-x11 at-spi2-core openbox picom libgtk-3-dev clang pkg-config \
-            libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev \
-            libx11-dev libxi-dev libxtst-dev libxext-dev libssl-dev \
-            libxdo-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            librsvg2-dev ffmpeg
           google-chrome --version
           chrome_payload="$(readlink -f "$(command -v google-chrome)")"
           if [[ "$chrome_payload" != /opt/google/chrome/google-chrome ]]; then
@@ -232,14 +281,57 @@ jobs:
           # disposable hosted image to that same production trust contract.
           sudo chown root:root /opt /opt/google /opt/google/chrome "$chrome_payload"
           sudo chmod go-w /opt /opt/google /opt/google/chrome "$chrome_payload"
-      - name: Build source driver on Linux
+      - name: Add Brave's apt repository
+        if: matrix.products == 'brave'
         shell: bash
-        run: cargo build --release -p cua-driver --features portal-input --manifest-path libs/cua-driver/rust/Cargo.toml
+        run: |
+          set -euo pipefail
+          keyring=/usr/share/keyrings/brave-browser-archive-keyring.gpg
+          sudo curl -fsSL --retry 5 -o "$keyring" \
+            https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg
+          echo "deb [signed-by=$keyring] https://brave-browser-apt-release.s3.brave.com/ stable main" \
+            | sudo tee /etc/apt/sources.list.d/brave-browser-release.list
+      - name: Install Brave
+        if: matrix.products == 'brave'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: brave-browser
+      - name: Check the Brave installation
+        if: matrix.products == 'brave'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brave-browser --version
+          brave_wrapper="$(readlink -f "$(command -v brave-browser)")"
+          if [[ "$brave_wrapper" != /opt/brave.com/brave/brave-browser ]]; then
+            echo "Brave did not resolve to its apt package payload: $brave_wrapper" >&2
+            exit 1
+          fi
+          # The same root-owned, not group- or world-writable trust contract
+          # the Chrome payload is normalized to above.
+          sudo chown root:root /opt/brave.com /opt/brave.com/brave /opt/brave.com/brave/brave
+          sudo chmod go-w /opt/brave.com /opt/brave.com/brave /opt/brave.com/brave/brave
+      - name: Download pinned Helium on Linux
+        if: matrix.products == 'helium'
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 --output /tmp/helium.deb \
+            https://github.com/imputnet/helium-linux/releases/download/0.18.1.1/helium-bin_0.18.1.1-1_amd64.deb
+          echo 'c85c270cc5eca756c1a48fab2c4d414b83345c5a7e4b78601e1decdb3ed84805  /tmp/helium.deb' | sha256sum --check
+      - name: Install pinned Helium on Linux
+        if: matrix.products == 'helium'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: /tmp/helium.deb
+      - name: Check Helium package
+        if: matrix.products == 'helium'
+        shell: bash
+        run: dpkg-query -W helium-bin
       - name: Run standalone browsers on Linux X11
         shell: bash
         run: |
           export CUA_E2E_ARTIFACT_DIR="$PWD/artifacts/cua-driver/standalone-browser"
-          export CUA_E2E_SKIP_BUILD=1
+          export CUA_E2E_PREBUILT_DIR="$RUNNER_TEMP/standalone-browser-prebuilt"
           # Hosted Linux does not provide a browser sandbox suitable for the
           # isolated test profiles. This affects only disposable test browsers.
           export CUA_E2E_BROWSER_NO_SANDBOX=1

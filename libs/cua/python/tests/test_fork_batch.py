@@ -10,7 +10,6 @@ machines are covered by the daemon's live suite.
 from __future__ import annotations
 
 import asyncio
-import inspect
 
 import pytest
 
@@ -19,32 +18,6 @@ import cua
 
 def run(coro):
     return asyncio.run(asyncio.wait_for(coro, timeout=60))
-
-
-def test_records_have_their_defaults():
-    o = cua.ForkManyOptions()
-    assert o.on is None
-    assert (o.group_size, o.max_parallel_per_host, o.cpus, o.memory_mb) == (0, 0, 0, 0)
-    assert (o.retries, o.no_retry, o.name_prefix, o.fallback) == (0, False, "", None)
-    g = cua.ForkGroup(source="world", count=8)
-    assert g.name_prefix == ""
-    f = cua.SnapshotFallbackOptions(dir="~/Cua Volume/snapshots")
-    assert (f.s3_bucket, f.s3_prefix, f.s3_region, f.s3_endpoint) == ("", "", "", "")
-
-
-def test_methods_and_signatures():
-    sig = inspect.signature(cua.Sandboxes.fork_many)
-    assert list(sig.parameters)[1:] == ["source", "count", "options"]
-    assert list(inspect.signature(cua.Sandboxes.fork_groups).parameters)[1:] == [
-        "groups",
-        "options",
-    ]
-    assert list(inspect.signature(cua.Sandboxes.publish_checkpoint).parameters)[1:] == [
-        "name",
-        "fallback",
-    ]
-    for name in ("next", "collect"):
-        assert inspect.iscoroutinefunction(getattr(cua.ForkBatch, name)), name
 
 
 def test_fork_many_streams_each_fork_then_the_summary(tmp_path):

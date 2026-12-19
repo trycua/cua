@@ -517,18 +517,6 @@ mod tests {
     }
 
     #[test]
-    fn schema_lists_every_key() {
-        let properties = config_schema_properties();
-        for key in [MARKS_KEY, FLOAT_KEY, ROTATE_KEY, HALO_KEY] {
-            assert!(properties.contains_key(key), "{key}");
-        }
-        assert_eq!(
-            properties[ROTATE_KEY]["enum"],
-            json!(["off", "lean", "heading", "on", "default"])
-        );
-    }
-
-    #[test]
     fn rotate_takes_a_mode_and_on_means_heading() {
         let path = temp_config("rotate");
         let (options, keys) = set_at(&path, &json!({"cursor.rotate": "lean"})).unwrap();

@@ -66,6 +66,9 @@ pub(super) struct FixtureState {
     fail_enter_char: bool,
     /// The single-line field probe errors instead of answering.
     single_line_probe_fails: bool,
+    /// What each typing readback returns, before typing and then after
+    /// (`null`, also once these run out: no readable value).
+    typed_text_reads: std::collections::VecDeque<Value>,
     /// A synthetic `this.click()` opens a confirm() dialog: the mock emits
     /// `Page.javascriptDialogOpening` and never answers the call.
     click_opens_dialog: bool,
@@ -100,6 +103,9 @@ pub(super) struct FixtureState {
     semantic_full_dom_fails: bool,
     semantic_full_dom_times_out: bool,
     semantic_truncated_dom: bool,
+    /// Element nodes appended after the truncated branch of the depth-8
+    /// fallback document, to push the coverage scan past its node budget.
+    semantic_truncated_dom_padding: usize,
     screenshot_data: String,
     viewport_css_width: f64,
     viewport_css_height: f64,
@@ -151,6 +157,9 @@ pub(super) struct FixtureState {
     dom_click_throws: bool,
     /// A trusted `mouseReleased` changes the target's semantic readback.
     trusted_click_changes_readback: bool,
+    click_mutates_page: bool,
+    click_changes_url: bool,
+    click_watch: Option<Value>,
     dom_click_readback_available: bool,
     /// `DOM.resolveNode` answers a CDP error.
     resolve_node_fails: bool,
@@ -192,6 +201,7 @@ impl Default for FixtureState {
             completed_key_pairs: 0,
             fail_enter_char: false,
             single_line_probe_fails: false,
+            typed_text_reads: Default::default(),
             click_opens_dialog: false,
             dialog_vanished: false,
             trusted_click_opens_dialog: None,
@@ -208,6 +218,7 @@ impl Default for FixtureState {
             semantic_full_dom_fails: false,
             semantic_full_dom_times_out: false,
             semantic_truncated_dom: false,
+            semantic_truncated_dom_padding: 0,
             screenshot_data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZJrAAAAAASUVORK5CYII=".into(),
             viewport_css_width: 800.0,
             viewport_css_height: 600.0,
@@ -226,6 +237,9 @@ impl Default for FixtureState {
             dom_click_page_mutations: 0,
             dom_click_throws: false,
             trusted_click_changes_readback: false,
+            click_mutates_page: false,
+            click_changes_url: false,
+            click_watch: None,
             dom_click_readback_available: true,
             resolve_node_fails: false,
             dom_click_stall_after: None,
@@ -697,7 +711,17 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 } else if st.semantic_full_dom_fails && (depth == -1 || depth > 8) {
                     MockReply::err(-32000, "Object reference chain is too long")
                 } else if st.semantic_truncated_dom && depth == 8 {
-                    MockReply::ok(truncated_semantic_document())
+                    let mut document = truncated_semantic_document();
+                    let children = document["root"]["children"].as_array_mut().unwrap();
+                    children.extend((0..st.semantic_truncated_dom_padding).map(|id| {
+                        json!({
+                            "nodeType": 1,
+                            "nodeName": "SPAN",
+                            "backendNodeId": 100_000 + id as i64,
+                            "childNodeCount": 0,
+                        })
+                    }));
+                    MockReply::ok(document)
                 } else {
                     let mut document = if st.semantic_large_page {
                         large_semantic_document(&st.semantic_html_style)
@@ -1012,12 +1036,28 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     .as_str()
                     .unwrap()
                     .contains("activeElement"));
+                let key = &call.params["arguments"][0]["value"];
+                let baseline = call.params["arguments"][1]["value"].as_u64().unwrap() > 0;
+                if baseline {
+                    st.click_watch = Some(key.clone());
+                }
+                let watched = !baseline && st.click_watch.as_ref() == Some(key);
                 let value = json!({
-                    "innerText": format!("counter={}", st.dom_click_generation)
+                    "state": { "innerText": format!("counter={}", st.dom_click_generation) },
+                    "mutated": watched && st.click_mutates_page,
+                    "href": if !baseline && st.click_changes_url { "#next" } else { "#start" },
                 });
                 let mut reply = MockReply::ok(json!({ "result": { "value": value } }));
                 reply.delay = st.dom_click_readback_delay;
                 reply
+            }
+            "Runtime.callFunctionOn"
+                if call.params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|declaration| declaration.contains(TYPED_TEXT_READ)) =>
+            {
+                let value = st.typed_text_reads.pop_front().unwrap_or(Value::Null);
+                MockReply::ok(json!({ "result": { "value": value } }))
             }
             "Runtime.callFunctionOn"
                 if call.params["functionDeclaration"]
@@ -3923,6 +3963,27 @@ async fn semantic_snapshot_hydrates_truncated_fallback_branches() {
 }
 
 #[tokio::test]
+async fn semantic_snapshot_skips_hydration_past_the_dom_scan_budget() {
+    // The truncated HTML branch is scanned first; the padding then carries
+    // the scan to 50,002 nodes, one past the 50,000-node budget.
+    let f = fixture_with(|st| {
+        st.semantic_large_page = true;
+        st.semantic_full_dom_fails = true;
+        st.semantic_truncated_dom = true;
+        st.semantic_truncated_dom_padding = 50_000;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let snap = semantic_snapshot_with(&f, &target, &tab, json!({"query": "Reply"})).await;
+    assert_eq!(snap["status"], "ok", "{snap}");
+    assert_eq!(snap["snapshot"]["complete"], false, "{snap}");
+    assert!(recorded_calls(&f, "DOM.getDocument")
+        .iter()
+        .any(|(_, params)| params["depth"] == 8));
+    assert!(recorded_calls(&f, "DOM.describeNode").is_empty());
+}
+
+#[tokio::test]
 async fn unproven_oopif_capability_is_omitted_not_guessed() {
     let f = fixture_with(|st| st.oopif_supported = false).await;
     let (target, tab) = bind(&f).await;
@@ -4869,6 +4930,49 @@ async fn dom_event_click_remains_unverifiable_when_only_focus_changes() {
 }
 
 #[tokio::test]
+async fn click_readback_stops_at_the_first_page_mutation_and_confirms_only_the_target() {
+    for (route, target_changes, url_only, effect) in [
+        ("dom_event", false, false, "unverifiable"),
+        ("dom_event", true, false, "confirmed"),
+        ("trusted", false, false, "unverifiable"),
+        ("trusted", true, false, "confirmed"),
+        ("trusted", false, true, "unverifiable"),
+    ] {
+        let f = fixture_with(|state| {
+            state.click_mutates_page = !url_only;
+            state.click_changes_url = url_only;
+            state.dom_click_changes_readback = route == "dom_event" && target_changes;
+            state.trusted_click_changes_readback = route == "trusted" && target_changes;
+        })
+        .await;
+        let (target, tab) = bind(&f).await;
+        let snap = snapshot(&f, &target, &tab).await;
+        let main_ref = ref_of(&snap, "main", "main-btn");
+        let result = BrowserClickTool::new(f.engine.clone())
+            .invoke(json!({
+                "target_id": target, "tab_id": tab, "ref": main_ref,
+                "input_route": route, "session": SESSION,
+            }))
+            .await;
+        let public = public_action_result(&result);
+        assert_eq!(public["effect"], effect, "{route}: {public}");
+        assert_eq!(
+            public["evidence"][0]["kind"], "value_readback",
+            "{route}: {public}"
+        );
+        let reads = recorded_calls(&f, "Runtime.callFunctionOn")
+            .into_iter()
+            .filter(|(_, params)| {
+                params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|declaration| declaration.contains("ariaPressed"))
+            })
+            .count();
+        assert_eq!(reads, 2, "{route}: the baseline and one post-click read");
+    }
+}
+
+#[tokio::test]
 async fn dom_event_click_confirms_when_its_handlers_change_the_page() {
     // A button that reveals fields elsewhere keeps its own state, so only the
     // page mutations its handlers caused can confirm the click (#5253).
@@ -5223,6 +5327,63 @@ async fn typing_into_composed_shadow_input_uses_the_tab_session() {
     );
     assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
     assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+}
+
+/// Marks the typing readback among `Runtime.callFunctionOn` calls.
+const TYPED_TEXT_READ: &str = "return plain(content).includes(plain(text));";
+
+#[tokio::test]
+async fn typing_reads_the_field_back_to_set_its_effect() {
+    // The text, the reads before and after typing, the effect, and how many
+    // reads ran.
+    let cases = [
+        ("hi", vec![json!(false), json!(true)], "confirmed", 2),
+        ("hi", vec![json!(false), json!(false)], "suspected_noop", 2),
+        ("hi", vec![json!(false), Value::Null], "unverifiable", 2),
+        // A field that already held the text proves nothing afterwards.
+        ("hi", vec![json!(true)], "unverifiable", 1),
+        ("hi", vec![Value::Null], "unverifiable", 1),
+        // After Enter the page may be submitting, so nothing is read.
+        ("hi\n", vec![json!(false), json!(true)], "unverifiable", 0),
+    ];
+    for (text, reads, effect, read_count) in cases {
+        let f = fixture().await;
+        let (target, tab) = bind(&f).await;
+        let snap = snapshot(&f, &target, &tab).await;
+        let input = ref_of(&snap, "main", "Shadow Input");
+        f.state.lock().unwrap().typed_text_reads = reads.clone().into();
+
+        let result = BrowserTypeTool::new(f.engine.clone())
+            .invoke(json!({
+                "target_id": target, "tab_id": tab, "ref": input,
+                "text": text, "session": SESSION
+            }))
+            .await;
+        assert_eq!(structured(&result)["status"], "ok", "{text:?}");
+        let public = result
+            .action_record
+            .as_ref()
+            .expect("typing action record")
+            .public_result()
+            .expect("public typing result");
+        let public = serde_json::to_value(public).expect("serialize public result");
+        assert_eq!(
+            public["effect"], effect,
+            "{text:?} reads {reads:?}: {public}"
+        );
+        let readbacks = recorded_calls(&f, "Runtime.callFunctionOn")
+            .into_iter()
+            .filter(|(_, params)| {
+                params["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|d| d.contains(TYPED_TEXT_READ))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(readbacks.len(), read_count, "{text:?} reads {reads:?}");
+        assert!(readbacks
+            .iter()
+            .all(|(_, params)| params["arguments"][0]["value"] == "hi"));
+    }
 }
 
 #[tokio::test]
@@ -5682,24 +5843,6 @@ async fn dom_event_click_returns_when_its_handler_opens_a_dialog() {
 }
 
 #[tokio::test]
-async fn dom_event_click_without_a_dialog_reports_none() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let button = ref_of(&snap, "main", "main-btn");
-
-    let clicked = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": button,
-            "input_route": "dom_event", "session": SESSION
-        }))
-        .await;
-    assert_ne!(clicked.is_error, Some(true));
-    assert!(clicked.action_record.is_some());
-    assert!(recorded_calls(&f, "Page.handleJavaScriptDialog").is_empty());
-}
-
-#[tokio::test]
 async fn dom_event_click_refuses_while_a_dialog_is_already_open() {
     let f = fixture_with(|state| state.click_opens_dialog = true).await;
     let (target, tab) = bind(&f).await;
@@ -5987,6 +6130,11 @@ async fn same_bounds_peer_duplicate_selected_title_still_refuses() {
     let f = fixture_with(|st| same_bounds_peer_fixture(st, "Fixture - Chrome")).await;
     let s = bind_result(&f).await;
     assert_eq!(s["refusal"]["code"], "browser_binding_ambiguous", "{s}");
+    // The refusal names the cause so the caller can fix it (trycua/cua#8714).
+    assert_eq!(
+        s["refusal"]["detail"]["cause"], "windows_share_frame",
+        "{s}"
+    );
     assert!(!f
         .state
         .lock()

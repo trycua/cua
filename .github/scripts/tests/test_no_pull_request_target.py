@@ -12,16 +12,24 @@ ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / '.github/workflows'
 sys.path.insert(0, str(ROOT / '.github/scripts'))
 import cla_pr_report as cla  # noqa: E402
+from check_no_larger_runners import labels_for  # noqa: E402
 
 
-def triggers(path):
-    on = yaml.safe_load(path.read_text()).get(True) or {}
-    return [on] if isinstance(on, str) else list(on)
-
-
-def test_no_workflow_uses_pull_request_target():
-    offenders = [p.name for p in WORKFLOWS.glob('*.yml') if 'pull_request_target' in triggers(p)]
-    assert offenders == []
+def test_public_intake_workflows():
+    violations = []
+    for path in WORKFLOWS.glob('*.y*ml'):
+        workflow = yaml.safe_load(path.read_text())
+        on = workflow.get('on', workflow.get(True)) or {}
+        events = {on} if isinstance(on, str) else set(on)
+        if 'pull_request_target' in events:
+            violations.append(f'{path.name}: pull_request_target')
+        if not events.intersection({'issues', 'issue_comment'}):
+            continue
+        for name, job in workflow['jobs'].items():
+            labels = labels_for(workflow, job)
+            if any(label.lower() == 'self-hosted' for label in labels):
+                violations.append(f'{path.name}: direct self-hosted issue job {name}')
+    assert violations == []
 
 
 def test_privileged_cla_report_never_checks_out_pull_request_code():

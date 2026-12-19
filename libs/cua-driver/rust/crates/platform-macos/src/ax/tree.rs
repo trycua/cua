@@ -65,7 +65,9 @@ pub struct AXNode {
     /// Kept separate from `title` so `_find_calc_button("2")` can find
     /// Calculator buttons where AXTitle="" but AXDescription="2".
     pub description: Option<String>,
-    /// Raw AXPlaceholderValue, kept separate from the value it may also label.
+    /// Raw AXPlaceholderValue, the hint an empty field shows. Never the
+    /// value; shown as `placeholder="..."` in the bracketed metadata while
+    /// the field is empty.
     pub placeholder: Option<String>,
     /// Raw AXSubrole, kept separate from the element's role.
     pub subrole: Option<String>,
@@ -77,7 +79,8 @@ pub struct AXNode {
     pub element_ptr: usize,
     /// Depth in the rendered markdown tree (matches the indent level used in
     /// `tree_markdown`). Unnamed AXScrollArea/AXGroup layout wrappers collapse
-    /// so children share the parent's depth; named ones keep their own row.
+    /// so children share the parent's depth; named ones, and unnamed ones
+    /// with a custom action, keep their own row.
     pub depth: usize,
     /// `element_index` of the nearest actionable ancestor, if any. Walks the
     /// rendered tree (so it skips collapsed layout containers).
@@ -100,8 +103,9 @@ pub struct AXNode {
     pub enabled: Option<bool>,
     /// AXSelected. `None` when the app doesn't report the attribute.
     pub selected: Option<bool>,
-    /// AXURL of a link — the target a press would navigate to. Read only for
-    /// actionable `AXLink` nodes; `None` everywhere else.
+    /// AXURL: a link's navigation target, or a web area's document URL. Read
+    /// only for actionable `AXLink` and `AXWebArea` nodes; `None` everywhere
+    /// else.
     pub url: Option<String>,
     /// True when this node is an AX web-document root or descends from one.
     /// This trust marker is independent of actionable ancestry because
@@ -120,11 +124,12 @@ struct ControlState {
     url: Option<String>,
 }
 
-/// Roles whose `AXURL` names a navigation target worth surfacing. `AXWebArea`
-/// also carries `AXURL` (the document URL) but is not actionable, so it never
-/// reaches the structured `elements` array.
+/// Roles whose `AXURL` is worth surfacing: a link's navigation target, and a
+/// web area's document URL. A window's AX tree shows only its selected tab, so
+/// the document URL lets a caller holding a tab binding check that the tree it
+/// read is that tab's page.
 fn role_exposes_link_url(role: &str) -> bool {
-    role == "AXLink"
+    role == "AXLink" || role == "AXWebArea"
 }
 
 fn read_control_state_if_actionable<F>(is_actionable: bool, read: F) -> ControlState
@@ -147,8 +152,8 @@ struct IdentityAttrs {
 
 /// When an app refuses the batched read, each attribute is a synchronous AX
 /// request against the walk's time budget. Display-only rows never reach the
-/// public `elements` array, so they read AXPlaceholderValue only as the
-/// empty-AXValue fallback and skip AXSubrole.
+/// public `elements` array, so they read AXPlaceholderValue only as the hint
+/// of an empty field and skip AXSubrole.
 fn read_identity_attrs(
     is_actionable: bool,
     value_is_empty: bool,
@@ -218,6 +223,19 @@ fn role_supports_value_addressing(role: &str) -> bool {
 
 fn is_addressable(actions_present: bool, value_settable: bool) -> bool {
     actions_present || value_settable
+}
+
+/// The hint an empty field shows: AXPlaceholderValue, trimmed, only while
+/// the field has no value. It is never the value itself, so an empty field
+/// reads as empty, not as its placeholder (#3786).
+pub(crate) fn shown_placeholder(node: &AXNode) -> Option<&str> {
+    if node.value.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    node.placeholder
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
 }
 
 pub struct TreeWalkResult {
@@ -746,17 +764,24 @@ fn is_layout_container(role: &str) -> bool {
 /// that carries content (AXTitle or AXDescription, such as a "Profile" or
 /// "Billing" section, or a non-empty AXValue or AXHelp) keeps its row, so
 /// identical controls in different sections can be told apart, and its own
-/// actions (a SwiftUI row's press or custom actions) stay addressable.
+/// actions (a SwiftUI row's press or custom actions) stay addressable. An
+/// unnamed one keeps its row too when it advertises an app's custom action,
+/// so that action stays reachable by name or envelope (#7714).
+/// `has_custom_action` reads the container's action names, so it runs only
+/// for a container that is otherwise a wrapper; one with only the standard
+/// actions (press, show menu, scroll) still collapses (#6270).
 fn collapse_layout_container(
     role: &str,
     title: Option<&str>,
     description: Option<&str>,
     has_value_or_help: bool,
+    has_custom_action: impl FnOnce() -> bool,
 ) -> bool {
     is_layout_container(role)
         && title.is_none_or(|text| text.trim().is_empty())
         && description.is_none_or(|text| text.trim().is_empty())
         && !has_value_or_help
+        && !has_custom_action()
 }
 
 /// Whether a node gets a row of its own. A node with no action and nothing to
@@ -908,11 +933,20 @@ unsafe fn walk_element(
         return;
     }
 
+    // An otherwise-collapsible wrapper reads its action names first; keep
+    // them so a kept container does not read them twice.
+    let mut wrapper_actions = None;
     if collapse_layout_container(
         &role,
         title.as_deref(),
         description.as_deref(),
         value.is_some() || help.is_some(),
+        || {
+            let actions = super::actions::split(copy_action_names(element));
+            let custom = !actions.custom.is_empty();
+            wrapper_actions = Some(actions);
+            custom
+        },
     ) {
         let (children, children_timed_out) = if reads_children {
             attrs.children_of(element)
@@ -950,7 +984,7 @@ unsafe fn walk_element(
     let advertised = layout_group_actions(
         &role,
         named,
-        super::actions::split(copy_action_names(element)),
+        wrapper_actions.unwrap_or_else(|| super::actions::split(copy_action_names(element))),
     );
 
     // Some native controls expose no AX action names but do expose a writable
@@ -982,14 +1016,22 @@ unsafe fn walk_element(
         title
     };
     let identity = read_identity_attrs(is_actionable, value.is_none(), |attr| attrs.string(attr));
-    let value = value.or_else(|| identity.placeholder.clone());
+    // An empty field with a hint is still worth a row; the hint stays out of
+    // `value` (#3786).
+    let has_hint = value.is_none()
+        && identity
+            .placeholder
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
 
     let visible_title = title.as_deref().unwrap_or("").trim().to_owned();
     let visible_description = description.as_deref().unwrap_or("").trim().to_owned();
     let visible_value = value.as_deref().unwrap_or("").trim().to_owned();
 
-    let has_content =
-        !visible_title.is_empty() || !visible_description.is_empty() || !visible_value.is_empty();
+    let has_content = !visible_title.is_empty()
+        || !visible_description.is_empty()
+        || !visible_value.is_empty()
+        || has_hint;
 
     if !keeps_row(&role, is_actionable, has_content, help.is_some()) {
         let (child_depth, child_walk_depth) = if is_layout_container(&role) {
@@ -1350,6 +1392,9 @@ fn format_node_line(node: &AXNode) -> String {
         if let Some(h) = &node.help {
             attrs.push(format!("help=\"{}\"", h));
         }
+        if let Some(p) = shown_placeholder(node) {
+            attrs.push(format!("placeholder=\"{}\"", p));
+        }
         if node.enabled == Some(false) {
             attrs.push("enabled=false".to_owned());
         }
@@ -1522,40 +1567,90 @@ mod tests {
 
     #[test]
     fn named_layout_groups_keep_their_row_and_unnamed_wrappers_collapse() {
+        // A container with content keeps its row without reading actions.
+        let unread = || -> bool { panic!("read the actions of a container with content") };
         for role in ["AXGroup", "AXScrollArea"] {
             assert!(!collapse_layout_container(
                 role,
                 Some("Billing"),
                 None,
-                false
+                false,
+                unread
             ));
             assert!(!collapse_layout_container(
                 role,
                 None,
                 Some("Profile"),
-                false
+                false,
+                unread
             ));
             assert!(!collapse_layout_container(
                 role,
                 Some("  "),
                 Some("Billing"),
-                false
+                false,
+                unread
             ));
             // An unnamed group with its own value or help is content, not a
             // wrapper.
-            assert!(!collapse_layout_container(role, None, None, true));
-            assert!(collapse_layout_container(role, None, None, false));
+            assert!(!collapse_layout_container(role, None, None, true, unread));
+            assert!(collapse_layout_container(role, None, None, false, || false));
             assert!(collapse_layout_container(
                 role,
                 Some(" "),
                 Some("\n\t"),
+                false,
+                || false
+            ));
+        }
+        assert!(!collapse_layout_container(
+            "AXButton", None, None, false, unread
+        ));
+        assert!(!collapse_layout_container(
+            "AXWebArea",
+            None,
+            None,
+            false,
+            unread
+        ));
+        assert!(is_layout_container("AXGroup") && is_layout_container("AXScrollArea"));
+        assert!(!is_layout_container("AXButton"));
+    }
+
+    #[test]
+    fn an_unnamed_wrapper_with_a_custom_action_keeps_an_indexed_row() {
+        let advertised = |names: &[&str]| {
+            super::super::actions::split(names.iter().map(|n| (*n).to_owned()).collect())
+        };
+        let has_custom = |names: &[&str]| !advertised(names).custom.is_empty();
+        let archive = "Name:Archive Row\nTarget:0x0\nSelector:(null)";
+        for role in ["AXGroup", "AXScrollArea"] {
+            // Standard actions alone leave a pure layout wrapper (#6270).
+            for standard in [
+                &[][..],
+                &["AXPress", "AXShowMenu"][..],
+                &["AXScrollToVisible", "AXScrollDownByPage"][..],
+            ] {
+                assert!(collapse_layout_container(role, None, None, false, || {
+                    has_custom(standard)
+                }));
+            }
+            // An app's custom action keeps the container (#7714).
+            assert!(!collapse_layout_container(role, None, None, false, || {
+                has_custom(&[archive])
+            }));
+            let kept = layout_group_actions(role, false, advertised(&["AXShowMenu", archive]));
+            assert_eq!(kept.standard, ["AXShowMenu"]);
+            assert_eq!(kept.custom.len(), 1);
+            assert_eq!(kept.custom[0].name, "Archive Row");
+            assert_eq!(kept.custom[0].raw, archive);
+            assert!(keeps_row(
+                role,
+                is_addressable(!kept.is_empty(), false),
+                false,
                 false
             ));
         }
-        assert!(!collapse_layout_container("AXButton", None, None, false));
-        assert!(!collapse_layout_container("AXWebArea", None, None, false));
-        assert!(is_layout_container("AXGroup") && is_layout_container("AXScrollArea"));
-        assert!(!is_layout_container("AXButton"));
     }
 
     #[test]
@@ -1739,6 +1834,62 @@ mod tests {
         }
     }
 
+    fn text_field(value: Option<&str>, placeholder: Option<&str>) -> AXNode {
+        AXNode {
+            element_index: Some(3),
+            role: "AXTextField".into(),
+            title: None,
+            value: value.map(str::to_owned),
+            description: None,
+            placeholder: placeholder.map(str::to_owned),
+            subrole: None,
+            identifier: Some("txt-input".into()),
+            help: None,
+            actions: vec!["AXConfirm".into()],
+            custom_actions: vec![],
+            element_ptr: 0,
+            depth: 1,
+            parent_element_index: None,
+            frame: None,
+            value_state: None,
+            value_description: None,
+            min_value: None,
+            max_value: None,
+            enabled: Some(true),
+            selected: None,
+            url: None,
+            in_web_content: false,
+        }
+    }
+
+    #[test]
+    fn an_empty_field_shows_its_placeholder_apart_from_the_value() {
+        // #3786: the hint never stands in for the value, so an empty field
+        // reads as empty instead of as its placeholder.
+        for empty in [None, Some(""), Some(" "), Some("\n")] {
+            let field = text_field(empty, Some(" Type here…\n"));
+            assert_eq!(shown_placeholder(&field), Some("Type here…"), "{empty:?}");
+        }
+        assert_eq!(shown_placeholder(&text_field(None, Some("  "))), None);
+        assert_eq!(
+            shown_placeholder(&text_field(Some("hello"), Some("Type here…"))),
+            None,
+            "a filled field shows its value, not its hint"
+        );
+    }
+
+    #[test]
+    fn placeholder_renders_as_metadata_not_as_the_value() {
+        assert_eq!(
+            format_node_line(&text_field(None, Some("Type here…"))),
+            "- [3] AXTextField [id=txt-input placeholder=\"Type here…\" actions=[confirm]]"
+        );
+        assert_eq!(
+            format_node_line(&text_field(Some("hello"), Some("Type here…"))),
+            "- [3] AXTextField = \"hello\" [id=txt-input actions=[confirm]]"
+        );
+    }
+
     #[test]
     fn control_state_reads_are_gated_by_actionability() {
         let reads = Cell::new(0);
@@ -1773,7 +1924,7 @@ mod tests {
     }
 
     #[test]
-    fn display_only_nodes_skip_identity_reads_unless_placeholder_is_the_value() {
+    fn display_only_nodes_skip_identity_reads_unless_the_value_is_empty() {
         let (reads, identity) = identity_reads(false, false);
         assert!(reads.is_empty(), "display row with a value read {reads:?}");
         assert_eq!(identity, IdentityAttrs::default());
@@ -1829,15 +1980,10 @@ mod tests {
     }
 
     #[test]
-    fn link_url_is_read_only_for_links() {
+    fn url_is_read_only_for_links_and_web_areas() {
         assert!(role_exposes_link_url("AXLink"));
-        for role in [
-            "AXWebArea",
-            "AXButton",
-            "AXStaticText",
-            "AXImage",
-            "AXTextField",
-        ] {
+        assert!(role_exposes_link_url("AXWebArea"));
+        for role in ["AXButton", "AXStaticText", "AXImage", "AXTextField"] {
             assert!(!role_exposes_link_url(role), "{role}");
         }
     }
@@ -1956,17 +2102,6 @@ mod lean_row_tests {
         ]);
         prune_echo_text_rows(&mut lines);
         assert_eq!(lines.len(), 5);
-    }
-
-    /// A query can no longer reach a closed menu's items (reading them runs
-    /// the app's menu delegate, #9253), so the menu bar note must not offer
-    /// one: it points at invoke_menu, which opens a menu path on purpose.
-    #[test]
-    fn the_menu_bar_note_points_at_invoke_menu_not_a_query() {
-        let note = super::COLLAPSED_MENU_NOTE;
-        assert!(note.contains("invoke_menu"), "{note}");
-        assert!(note.contains("closed menus are not read"), "{note}");
-        assert!(!note.contains("query"), "{note}");
     }
 
     #[test]

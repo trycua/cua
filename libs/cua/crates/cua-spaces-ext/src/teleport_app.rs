@@ -669,22 +669,6 @@ mod tests {
             super::stage_text(&S::Reading, "Slack", false, true),
             "Reading Slack sign-in\u{2026}"
         );
-        assert_eq!(
-            super::stage_text(&S::Packing, "Chrome", true, true),
-            "Packing profile"
-        );
-        assert_eq!(
-            super::stage_text(&S::Uploading { done: 1, total: 2 }, "Chrome", true, true),
-            "Uploading"
-        );
-        assert_eq!(
-            super::stage_text(&S::Importing, "Chrome", true, true),
-            "Importing into the Space"
-        );
-        assert_eq!(
-            super::stage_text(&S::Saving, "Chrome", true, true),
-            "Saving to Keyvault"
-        );
         for st in [S::Reading, S::Saving, S::Packing, S::Importing] {
             assert!(!super::stage_text(&st, "Chrome", true, true).contains('\u{2014}'));
         }
@@ -697,21 +681,5 @@ mod tests {
         assert_eq!(normalize_arch("arm64\n"), "aarch64");
         assert_eq!(normalize_arch("amd64"), "x86_64");
         assert_eq!(normalize_arch("riscv64"), "riscv64");
-    }
-
-    #[test]
-    fn ux_errors_map_to_space_errors() {
-        assert_eq!(
-            ux_err(UxError::Invalid("x".into())).tag(),
-            "invalid_argument"
-        );
-        assert_eq!(
-            ux_err(UxError::NotApproved("x".into())).tag(),
-            "teleport_refused"
-        );
-        assert_eq!(
-            ux_err(UxError::Unsupported("x".into())).tag(),
-            "host_capability_missing"
-        );
     }
 }

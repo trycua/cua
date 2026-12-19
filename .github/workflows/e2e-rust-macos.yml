@@ -29,12 +29,13 @@ on:
         type: boolean
         default: false
       mode:
-        description: "Supplemental GitHub-hosted matrix or registration of a direct Lume console run"
+        description: "Hosted matrix, experimental live smoke (no certification), or direct Lume result"
         required: false
         type: choice
         default: hosted
         options:
           - hosted
+          - live
           - lume
       direct_lume_run_id:
         description: "Run ID printed by the direct Lume console harness (required for mode=lume)"
@@ -57,7 +58,7 @@ permissions:
 concurrency:
   # Separate release-gate calls from manual dispatches so a queued manual run
   # can never replace (cancel) a pending release gate for the same SHA.
-  group: e2e-rust-macos-hosted-${{ github.event_name }}-${{ inputs.source_sha }}
+  group: e2e-rust-macos-hosted-${{ github.event_name }}-${{ inputs.source_sha }}${{ inputs.mode == 'live' && '-live' || '' }}
   cancel-in-progress: false
 
 env:
@@ -142,24 +143,30 @@ jobs:
   matrix:
     if: inputs.mode != 'lume'
     needs: probe
-    name: hosted ${{ matrix.lane }} lane
+    name: hosted ${{ matrix.shard.name }} lane
     runs-on: macos-26
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        lane: ${{ fromJSON(inputs.quick && '["shared","native"]' || '["shared","native","capture","browser"]') }}
+        # Full certification shards the serial browser suite (chrome, edge, helium)
+        # and shared web suite (electron+wkwebview vs tauri) in parallel so a release
+        # gate does not wait 105+ minutes for one serial browser job.
+        shard: ${{ fromJSON(inputs.mode == 'live' && '[{"name":"live","lane":"live","harness_filter":"","browser_product":""}]' || inputs.quick && '[{"name":"shared","lane":"shared","harness_filter":"electron,wkwebview","browser_product":""},{"name":"native","lane":"native","harness_filter":"","browser_product":""}]' || '[{"name":"shared-electron-wkwebview","lane":"shared","harness_filter":"electron,wkwebview","browser_product":""},{"name":"shared-tauri","lane":"shared","harness_filter":"tauri","browser_product":""},{"name":"native","lane":"native","harness_filter":"","browser_product":""},{"name":"capture","lane":"capture","harness_filter":"","browser_product":""},{"name":"browser-chrome","lane":"browser","harness_filter":"","browser_product":"chrome"},{"name":"browser-edge","lane":"browser","harness_filter":"","browser_product":"edge"},{"name":"browser-helium","lane":"browser","harness_filter":"","browser_product":"helium"}]') }}
     env:
       CUA_E2E_SOURCE_SHA: ${{ inputs.source_sha }}
       CUA_E2E_WORKFLOW_SHA: ${{ github.sha }}
       CUA_E2E_REBUILD: ${{ inputs.rebuild_of_released_source && 'true' || 'false' }}
-      CUA_E2E_INTERNAL_LANE: ${{ matrix.lane }}
+      CUA_E2E_INTERNAL_LANE: ${{ matrix.shard.lane }}
+      CUA_E2E_SHARD_NAME: ${{ matrix.shard.name }}
       # The PR quick lane runs the Electron (Chromium engine) and WKWebView cells of the shared
       # lane: #8089 broke type_text into both engines and an Electron-only run cannot see
       # the WKWebView path (Electron refuses background AX type_text by design). The native lane
       # always runs whole, because launch_app, focus and installed-app tests live there
-      # (#8220 shipped broken because no PR lane ran them). Empty runs every host.
-      CUA_E2E_HARNESS_FILTER: ${{ inputs.quick && matrix.lane == 'shared' && 'electron,wkwebview' || '' }}
+      # (#8220 shipped broken because no PR lane ran them). Full runs shard shared into
+      # electron+wkwebview and tauri, and shard browser into chrome, edge, and helium.
+      CUA_E2E_HARNESS_FILTER: ${{ matrix.shard.harness_filter }}
+      CUA_E2E_BROWSER_PRODUCT: ${{ matrix.shard.browser_product }}
 
     steps:
       - name: Validate requested source SHA
@@ -198,8 +205,25 @@ jobs:
             echo "hosted macOS E2E requires a clean checkout" >&2
             exit 2
           fi
-          target_dir="${RUNNER_TEMP}/cua-driver-target-${CUA_E2E_INTERNAL_LANE}"
+          target_dir="${RUNNER_TEMP}/cua-driver-target-${CUA_E2E_SHARD_NAME}"
           echo "CARGO_TARGET_DIR=${target_dir}" >> "${GITHUB_ENV}"
+
+      # Two families by build profile: browser shards compile the standalone
+      # browser tests in release, while the shared, native, capture, and live
+      # shards compile the E2E test binaries in debug. Both also compile the
+      # release driver (install-local.sh --release). A shared family would let
+      # whichever shard saves first lock the other profile out of the day's
+      # entry. One designated shard per family saves it, only on main at the
+      # workflow's own SHA; every other shard restores only. sccache routes
+      # rustc through $RUNNER_TEMP/sccache without pre-creating CARGO_TARGET_DIR.
+      - name: Restore Rust sccache
+        id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: cua-driver-macos-e2e-${{ matrix.shard.lane == 'browser' && 'browser' || 'desktop' }}
+          save-always: "true"
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha && inputs.mode != 'live' && (matrix.shard.name == 'shared-electron-wkwebview' || matrix.shard.name == 'browser-chrome') }}
 
       - name: Install missing test dependencies
         shell: bash
@@ -223,6 +247,27 @@ jobs:
             python3 -c 'import tkinter; print("Tk", tkinter.TkVersion)'
           fi
 
+      - name: Install pinned Helium for browser compatibility
+        if: matrix.shard.browser_product == 'helium'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            arm64) architecture=arm64; digest=418e7339807161cbdac42dba70520679970576d50f5aa4f30a3f0862feb4a1d9 ;;
+            x86_64) architecture=x86_64; digest=6e358eb02828a568df70d2cd13aed4f6f7db23896c11787ac1b9c621bc5d6e34 ;;
+            *) echo "unsupported Helium architecture" >&2; exit 2 ;;
+          esac
+          image="${RUNNER_TEMP}/helium.dmg"
+          mount="${RUNNER_TEMP}/cua-helium-mount"
+          curl --fail --location --retry 3 --output "${image}" \
+            "https://github.com/imputnet/helium-macos/releases/download/0.18.1.1/helium_0.18.1.1_${architecture}-macos.dmg"
+          echo "${digest}  ${image}" | shasum -a 256 --check
+          test ! -e /Applications/Helium.app
+          hdiutil attach "${image}" -nobrowse -readonly -mountpoint "${mount}"
+          trap 'hdiutil detach "${mount}"' EXIT
+          sudo ditto "${mount}/Helium.app" /Applications/Helium.app
+          echo "CUA_E2E_INCLUDE_HELIUM=1" >> "${GITHUB_ENV}"
+
       - name: Run hosted macOS lane
         shell: bash
         run: scripts/ci/macos/run-hosted-rust-e2e.sh
@@ -236,14 +281,22 @@ jobs:
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.2
         with:
-          name: rust-macos-hosted-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: rust-macos-hosted-${{ matrix.shard.name }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/cua-driver
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
 
+      - name: Save Rust sccache
+        if: ${{ always() && steps.rust-cache.outputs.save == 'true' }}
+        uses: ./.github/actions/rust-cache-save
+        with:
+          key: ${{ steps.rust-cache.outputs.key }}
+          dir: ${{ steps.rust-cache.outputs.dir }}
+          exact-hit: ${{ steps.rust-cache.outputs.exact-hit }}
+
   certify:
-    if: ${{ always() && inputs.mode != 'lume' }}
+    if: ${{ always() && inputs.mode != 'lume' && inputs.mode != 'live' }}
     needs: [probe, matrix]
     name: hosted certification result
     runs-on: ubuntu-latest
@@ -274,7 +327,10 @@ jobs:
               github: {run_id: $run_id, run_attempt: $run_attempt,
                 workflow_ref: $workflow_ref, workflow_sha: $workflow_sha},
               jobs: {probe: $probe, matrix: $matrix},
-              lanes: ["shared", "native", "capture", "browser"],
+              lanes: (if $quick == "true" then ["shared", "native"]
+                else ["shared", "native", "capture", "browser"] end),
+              shards: (if $quick == "true" then ["shared", "native"]
+                else ["shared-electron-wkwebview", "shared-tauri", "native", "capture", "browser-chrome", "browser-edge", "browser-helium"] end),
               standalone_browser: true,
               quick: ($quick == "true"),
               passed: ($probe == "success" and $matrix == "success")}' \

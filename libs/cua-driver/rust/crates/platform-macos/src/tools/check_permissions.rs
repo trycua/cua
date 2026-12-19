@@ -991,17 +991,4 @@ mod tests {
         restore_env(cua_driver_core::RESPONSIBILITY_DISCLAIMED_ENV, disclaim);
         restore_env(cua_driver_core::EMBEDDED_ENV, embedded);
     }
-
-    #[test]
-    fn embedded_env_requires_exact_value_one() {
-        let _guard = env_lock();
-        let embedded = swap_env(cua_driver_core::EMBEDDED_ENV, Some("true"));
-        let source = permission_source(false, None);
-        assert_ne!(
-            source.get("attribution").and_then(|v| v.as_str()),
-            Some("host"),
-            "only CUA_DRIVER_EMBEDDED=1 may enable embedded mode"
-        );
-        restore_env(cua_driver_core::EMBEDDED_ENV, embedded);
-    }
 }

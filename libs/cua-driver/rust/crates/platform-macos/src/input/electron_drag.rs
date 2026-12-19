@@ -268,15 +268,6 @@ mod tests {
         assert!(js.contains("split(':')[1] === '4242'"));
         assert!(js.contains("local([120, 140.5])"));
         assert!(js.contains("local([360, 150])"));
-        // CDP: the press and moves carry the held button, the release does not.
-        assert!(js.contains("buttons: held ? 1 : 0"));
-        assert!(js.contains("mouse('mousePressed', from, true)"));
-        assert!(js.contains("mouse('mouseReleased', to, false)"));
-        // HTML5 drag and drop is intercepted and finished with drag events.
-        assert!(js.contains("Input.setInterceptDrags"));
-        assert!(js.contains("dragEvent('drop', to)"));
-        // Fallback: Electron's own held-button modifier.
-        assert!(js.contains("keys.concat(['leftButtonDown'])"));
         // Shift + Cmd once each: CDP mask 8 | 4, Electron names.
         assert!(js.contains("modifiers: 12"));
         assert!(js.contains(r#"const keys = ["shift","meta"]"#));

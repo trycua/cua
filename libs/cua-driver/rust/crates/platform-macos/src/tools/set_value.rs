@@ -690,14 +690,28 @@ fn finder_rename_result(
             } else {
                 FILE_NAME_NEEDS_RENAME
             };
-            ToolResult::error(format!(
-                "set_value refused ({code}): renaming \"{old_name}\" through \
-             Finder did not complete ({}: {}). The file keeps its name; nothing else was sent.",
-                refusal.code, refusal.reason
-            ))
-            .with_structured(serde_json::json!({
+            let (effect, message) = match refusal.code {
+                "automation_timeout" | "rename_unconfirmed" => (
+                    "indeterminate",
+                    format!(
+                        "set_value could not confirm the rename of \"{old_name}\" ({code}, {}: {}). \
+                         The rename may have reached Finder. Read the item's name in a fresh \
+                         get_window_state before renaming again.",
+                        refusal.code, refusal.reason
+                    ),
+                ),
+                _ => (
+                    "refused",
+                    format!(
+                        "set_value refused ({code}): renaming \"{old_name}\" through \
+                         Finder did not complete ({}: {}). The file keeps its name; nothing else was sent.",
+                        refusal.code, refusal.reason
+                    ),
+                ),
+            };
+            ToolResult::error(message).with_structured(serde_json::json!({
                 "code": code,
-                "effect": "refused",
+                "effect": effect,
                 "path": "apple_events",
                 "pid": pid,
                 "window_id": window_id,
@@ -3175,6 +3189,10 @@ mod tests {
     fn a_finder_rename_publishes_a_confirmed_system_api_record() {
         let record = super::rename_record();
         assert!(record.validate().is_ok());
+        let text = |result: &cua_driver_core::protocol::ToolResult| match &result.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
+            _ => String::new(),
+        };
         let path = std::path::Path::new("/tmp/a.txt");
         let ok = super::finder_rename_result(7, 42, path, "b.txt", Ok(Ok("/tmp/b.txt".into())));
         assert_eq!(ok.is_error, None);
@@ -3190,8 +3208,10 @@ mod tests {
             })),
         );
         assert_eq!(refused.is_error, Some(true));
+        assert!(text(&refused).contains("keeps its name"));
         let data = refused.structured_content.unwrap();
         assert_eq!(data["code"], "file_name_needs_rename");
+        assert_eq!(data["effect"], "refused");
         assert_eq!(data["cause"], "automation_denied");
         let refused = super::finder_rename_result(
             7,
@@ -3213,6 +3233,40 @@ mod tests {
             data["reason"],
             "Grant Finder access in System Settings > Privacy & Security > Automation"
         );
+        for (code, reason) in [
+            ("automation_timeout", "the app did not answer within 30 s"),
+            (
+                "rename_unconfirmed",
+                "Finder accepted the rename, but /tmp does not list \"b.txt\"",
+            ),
+        ] {
+            let unsure = super::finder_rename_result(
+                7,
+                42,
+                path,
+                "b.txt",
+                Ok(Err(crate::apple_events::ScriptRefusal {
+                    code,
+                    reason: reason.into(),
+                })),
+            );
+            let unsure_text = text(&unsure);
+            assert!(
+                unsure_text.contains("may have reached Finder"),
+                "{unsure_text}"
+            );
+            assert!(!unsure_text.contains("keeps its name"), "{unsure_text}");
+            assert!(!unsure_text.contains("refused"), "{unsure_text}");
+            assert!(!unsure_text.contains("did not complete"), "{unsure_text}");
+            assert!(unsure_text.contains("get_window_state"), "{unsure_text}");
+            assert_eq!(unsure.is_error, Some(true));
+            let data = unsure.structured_content.unwrap();
+            assert_eq!(data["effect"], "indeterminate");
+            assert_eq!(data["code"], "file_name_needs_rename");
+            assert_eq!(data["cause"], code);
+            assert_eq!(data["reason"], reason);
+            assert_eq!(data["path"], "apple_events");
+        }
     }
 
     #[test]

@@ -601,10 +601,16 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
                 drag.text(),
                 drag.raw
             );
+            let hint = drag.structured()["hint"]
+                .as_str()
+                .filter(|hint| !hint.trim().is_empty())
+                .expect("modified drag refusal must explain how to recover");
             assert_eq!(
                 drag.text(),
-                "modified drags are unavailable on native Wayland: \
-                 the pointer route cannot carry keyboard modifier state"
+                format!(
+                    "modified drags are unavailable on native Wayland: \
+                     the pointer route cannot carry keyboard modifier state\nNext: {hint}"
+                )
             );
             assert_eq!(drag.structured()["effect"], "refused");
             std::thread::sleep(Duration::from_millis(250));

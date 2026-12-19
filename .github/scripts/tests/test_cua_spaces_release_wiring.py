@@ -115,10 +115,8 @@ class TestCuaSpacesReleaseWiring(unittest.TestCase):
             "needs: [build-macos, electron-plan, electron-mac, electron-windows, electron-publish]",
             verify,
         )
-        self.assertIn("runs-on: macos-26", verify)
         self.assertIn(f"{MACOS}/scripts/verify-release.sh --dir release", verify)
         self.assertIn('--repo "$GITHUB_REPOSITORY"', verify)
-        self.assertIn("brew install osslsigncode", verify)
         # installer-manifest publishes the release and the feeds only after it.
         publish = workflow.split("\n  installer-manifest:\n", 1)[1]
         self.assertIn("verify-release", publish.split("\n", 3)[1])

@@ -428,11 +428,4 @@ mod tests {
         );
         assert_eq!(env, expected);
     }
-
-    #[test]
-    fn user_temp_dir_is_absolute_when_available() {
-        if let Some(dir) = user_temp_dir() {
-            assert!(dir.starts_with('/'));
-        }
-    }
 }

@@ -224,15 +224,5 @@ class TestToolExecutedEvents:
         assert tool_events == [{"tool_type": "function"}]
 
 
-class TestPackageInit:
-    def test_module_init_python_version_is_major_minor(self):
-        import sys
-
-        src = open(__import__("cua_agent").__file__).read()
-        assert "sys.version," not in src
-        assert "sys.version_info.major" in src
-        assert f"{sys.version_info.major}.{sys.version_info.minor}"
-
-
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

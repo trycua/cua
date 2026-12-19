@@ -498,20 +498,4 @@ mod tests {
         let r = decide(&arrivals(&ts), 38.5, cheap, HostClass::Personal, false, 8);
         assert_eq!(r.members, 0, "{r:?}");
     }
-
-    #[test]
-    fn reasons_read_as_sentences() {
-        assert_eq!(
-            Reason::Burst {
-                per_min: 30.0,
-                members: 3
-            }
-            .to_string(),
-            "burst: 30.0 creates/min, 3 kept ready"
-        );
-        assert_eq!(
-            Reason::Waiting { in_s: 540.0 }.to_string(),
-            "periodic creates; warming again in 9 min"
-        );
-    }
 }

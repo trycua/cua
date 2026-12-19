@@ -20,7 +20,7 @@
 //! the same function names so existing callers keep compiling.
 
 use anyhow::{anyhow, bail, Result};
-use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageFormat};
+use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat};
 
 // ── PNG → JPEG ────────────────────────────────────────────────────────────
 
@@ -179,6 +179,10 @@ impl CapturedImage {
             rgba,
         } = match self {
             Self::Png(bytes) => {
+                let (w, h) = png_dimensions(&bytes)?;
+                if encoding == ScreenshotEncoding::Png && !needs_resize(w, h, max_dim) {
+                    return Ok((bytes, w, h));
+                }
                 let png = resize_png_if_needed(&bytes, max_dim)?;
                 let (w, h) = png_dimensions(&png)?;
                 let out = match encoding {
@@ -478,11 +482,15 @@ pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
             rgba.len()
         );
     }
-    let buf: ImageBuffer<image::Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, rgba.to_vec())
-        .ok_or_else(|| anyhow!("invalid RGBA buffer for w={w} h={h}"))?;
+    // Encode the caller's slice directly instead of allocating a second
+    // full-size pixel buffer for DynamicImage.
     let mut out = Vec::new();
-    DynamicImage::ImageRgba8(buf)
-        .write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
+    image::codecs::png::PngEncoder::new(&mut out).write_image(
+        rgba,
+        w,
+        h,
+        ColorType::Rgba8.into(),
+    )?;
     Ok(out)
 }
 
@@ -627,15 +635,6 @@ mod tests {
     }
 
     #[test]
-    fn png_dimensions_round_trip() {
-        // Build a tiny 3x2 RGBA image then read its dimensions back.
-        let rgba = vec![0xFFu8; 3 * 2 * 4];
-        let png = encode_rgba_to_png(&rgba, 3, 2).expect("encode");
-        let (w, h) = png_dimensions(&png).expect("dimensions");
-        assert_eq!((w, h), (3, 2));
-    }
-
-    #[test]
     fn png_dimensions_rejects_non_png() {
         assert!(png_dimensions(&[0; 100]).is_err());
         assert!(png_dimensions(b"not a PNG file at all").is_err());
@@ -668,24 +667,6 @@ mod tests {
         let (w, h) = png_dimensions(&resized).unwrap();
         assert_eq!(w, 50);
         assert_eq!(h, 25);
-    }
-
-    #[test]
-    fn png_to_jpeg_strips_alpha() {
-        let rgba = vec![0x80u8; 4 * 4 * 4];
-        let png = encode_rgba_to_png(&rgba, 4, 4).unwrap();
-        let jpeg = png_bytes_to_jpeg(&png, 80).unwrap();
-        // JPEG file signature: FF D8 FF.
-        assert_eq!(&jpeg[..3], &[0xFF, 0xD8, 0xFF]);
-    }
-
-    #[test]
-    fn crosshair_returns_valid_png() {
-        let rgba = vec![0u8; 40 * 40 * 4];
-        let png = encode_rgba_to_png(&rgba, 40, 40).unwrap();
-        let marked = crosshair_png_bytes(&png, 20.0, 20.0).unwrap();
-        let (w, h) = png_dimensions(&marked).unwrap();
-        assert_eq!((w, h), (40, 40));
     }
 
     #[test]

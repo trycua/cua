@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Prepare a fresh GitHub-hosted macOS 26 runner and run one canonical E2E lane.
 # The shared, native, and capture lanes partition the repo-local matrix. The
-# browser lane runs the standalone installed Chrome/Edge matrix, which the Lume
-# gate runs after its repo-local matrix.
+# browser lane runs the standalone Chrome/Edge matrix plus Helium when installed
+# by the hosted workflow.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,7 +14,9 @@ TCC_SEEDER="${DRIVER_ROOT}/tests/runners/macos-lume/seed-tcc-guest.sh"
 LANE="${CUA_E2E_INTERNAL_LANE:-}"
 BOOTSTRAP_DIR="${REPO_ROOT}/artifacts/cua-driver/macos-hosted-bootstrap"
 BROWSER_ARTIFACT_DIR="${REPO_ROOT}/artifacts/cua-driver/macos-standalone-browser"
-# The browser lane certifies every installed product the Lume seed carries.
+# The browser lane certifies every installed product the Lume seed carries,
+# or one product when sharded via CUA_E2E_BROWSER_PRODUCT (chrome|edge|helium).
+BROWSER_PRODUCT="${CUA_E2E_BROWSER_PRODUCT:-}"
 STANDALONE_BROWSER_PRODUCTS="chrome,edge"
 # app path|code-signing identifier|vendor team, matching the driver's pid-free
 # isolated-launch attestation in platform-macos/src/browser/platform.rs.
@@ -22,6 +24,11 @@ STANDALONE_BROWSER_APPS=(
   "/Applications/Google Chrome.app|com.google.Chrome|EQHXZ8M8AV"
   "/Applications/Microsoft Edge.app|com.microsoft.edgemac|UBF8T346G9"
 )
+# The hosted browser lane enables Helium after installing the pinned app.
+if [[ "${CUA_E2E_INCLUDE_HELIUM:-0}" == 1 ]]; then
+  STANDALONE_BROWSER_PRODUCTS+=",helium"
+  STANDALONE_BROWSER_APPS+=("/Applications/Helium.app|net.imput.helium|S4Q33XPHB4")
+fi
 KEYCHAIN="${RUNNER_TEMP:-}/cua-driver-hosted-signing.keychain-db"
 DAEMON_SOCKET="${HOME}/Library/Caches/cua-driver-local/cua-driver-local.sock"
 SCREEN_CAPTURE_APPROVALS="${HOME}/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
@@ -189,8 +196,35 @@ fi
   || fail "SSH sessions cannot seed or certify hosted TCC state"
 case "${LANE}" in
   shared|native|capture|browser) ;;
-  *) fail "CUA_E2E_INTERNAL_LANE must be shared, native, capture, or browser" ;;
+  live)
+    [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]] \
+      || fail "live smoke requires a manual dispatch"
+    ;;
+  *) fail "CUA_E2E_INTERNAL_LANE must be shared, native, capture, browser, or live" ;;
 esac
+if [[ -n "${BROWSER_PRODUCT}" ]]; then
+  [[ "${LANE}" == browser ]] \
+    || fail "CUA_E2E_BROWSER_PRODUCT is valid only for the browser lane"
+  case "${BROWSER_PRODUCT}" in
+    chrome)
+      STANDALONE_BROWSER_PRODUCTS="chrome"
+      STANDALONE_BROWSER_APPS=("/Applications/Google Chrome.app|com.google.Chrome|EQHXZ8M8AV")
+      ;;
+    edge)
+      STANDALONE_BROWSER_PRODUCTS="edge"
+      STANDALONE_BROWSER_APPS=("/Applications/Microsoft Edge.app|com.microsoft.edgemac|UBF8T346G9")
+      ;;
+    helium)
+      [[ "${CUA_E2E_INCLUDE_HELIUM:-0}" == 1 ]] \
+        || fail "CUA_E2E_BROWSER_PRODUCT=helium requires CUA_E2E_INCLUDE_HELIUM=1"
+      STANDALONE_BROWSER_PRODUCTS="helium"
+      STANDALONE_BROWSER_APPS=("/Applications/Helium.app|net.imput.helium|S4Q33XPHB4")
+      ;;
+    *)
+      fail "CUA_E2E_BROWSER_PRODUCT must be chrome, edge, or helium"
+      ;;
+  esac
+fi
 
 CURRENT_USER="$(id -un)"
 CONSOLE_USER="$(stat -f '%Su' /dev/console)"
@@ -365,7 +399,7 @@ run_bounded 30 codesign --force --sign "${IDENTITY}" \
 codesign --verify --strict "${SIGNING_PROBE}"
 codesign -d -r- "${SIGNING_PROBE}" \
   > "${BOOTSTRAP_DIR}/signing-probe-requirement.txt" 2>&1
-grep -Fq "certificate leaf" "${BOOTSTRAP_DIR}/signing-probe-requirement.txt" \
+grep -Eq "certificate (leaf|root)" "${BOOTSTRAP_DIR}/signing-probe-requirement.txt" \
   || fail "temporary signing probe is not certificate-backed"
 
 mark_phase "install-local"
@@ -376,7 +410,7 @@ bash "${DRIVER_ROOT}/scripts/install-local.sh" \
 
 capture_command_output "${BOOTSTRAP_DIR}/codesign-requirement.txt" \
   codesign -d -r- "${LOCAL_APP}"
-grep -Fq "certificate leaf" "${BOOTSTRAP_DIR}/codesign-requirement.txt" \
+grep -Eq "certificate (leaf|root)" "${BOOTSTRAP_DIR}/codesign-requirement.txt" \
   || fail "installed app does not have a certificate-backed designated requirement"
 codesign --verify --deep --strict "${LOCAL_APP}"
 
@@ -407,6 +441,18 @@ bash "${TCC_SEEDER}" \
   --app "${LOCAL_APP}" \
   --expected-client com.trycua.driver.local \
   2>&1 | tee "${BOOTSTRAP_DIR}/seed-tcc.log"
+
+# Supporting smoke only. Keep the ordinary matrix on the default build and
+# never issue a certification artifact for the experimental command.
+if [[ "${LANE}" == live ]]; then
+  mark_phase "live-smoke"
+  bash "${DRIVER_ROOT}/tests/fixtures/build/macos.sh" --only appkit
+  python3 "${SCRIPT_DIR}/../cua-driver-live-smoke/macos.py" \
+    "${LOCAL_APP}" \
+    "${DRIVER_ROOT}/rust/test-apps/harness-appkit/CuaTestHarness.AppKit.app/Contents/MacOS/CuaTestHarness.AppKit" \
+    2>&1 | tee "${BOOTSTRAP_DIR}/live-smoke.log"
+  exit 0
+fi
 
 echo "[DAEMON] Launching the installed app in unrestricted disposable-worker mode"
 mark_phase "daemon-start"

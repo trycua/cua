@@ -26,9 +26,6 @@ from cua_bench.types import (
 )
 from cua_bench_rl.workers import worker_server
 from cua_bench_rl.workers.worker_server import (
-    ResetRequest,
-    ShutdownRequest,
-    StepRequest,
     app,
     deserialize_action,
     serialize_action,
@@ -240,50 +237,6 @@ class TestSerializeAction:
         action = DoneAction()
         result = serialize_action(action)
         assert result["type"] == "DoneAction"
-
-
-class TestRequestModels:
-    """Tests for Pydantic request models."""
-
-    def test_reset_request_defaults(self):
-        """Test ResetRequest with default values."""
-        request = ResetRequest(env_path="./task")
-        assert request.env_path == "./task"
-        assert request.task_index == 0
-        assert request.split == "train"
-        assert request.timeout == 300
-
-    def test_reset_request_custom(self):
-        """Test ResetRequest with custom values."""
-        request = ResetRequest(
-            env_path="./custom-task",
-            task_index=5,
-            split="test",
-            timeout=600,
-        )
-        assert request.env_path == "./custom-task"
-        assert request.task_index == 5
-        assert request.split == "test"
-        assert request.timeout == 600
-
-    def test_step_request(self):
-        """Test StepRequest."""
-        request = StepRequest(
-            action={"type": "ClickAction", "x": 100, "y": 200},
-            env_id=0,
-        )
-        assert request.action["type"] == "ClickAction"
-        assert request.env_id == 0
-
-    def test_shutdown_request_all(self):
-        """Test ShutdownRequest for all envs."""
-        request = ShutdownRequest()
-        assert request.env_id is None
-
-    def test_shutdown_request_specific(self):
-        """Test ShutdownRequest for specific env."""
-        request = ShutdownRequest(env_id=1)
-        assert request.env_id == 1
 
 
 class TestActionRoundTrip:

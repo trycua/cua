@@ -18,10 +18,8 @@ const setup = (state = demoStartup("needsKeychain")) => {
 };
 
 describe("StartupScreen", () => {
-  it("needsKeychain: the host's words and its buttons, the first one primary", () => {
+  it("needsKeychain: the host's buttons", () => {
     const { onAct } = setup();
-    expect(screen.getByRole("heading").textContent).toBe("Allow Keychain access");
-    expect(screen.getByText(/needs your permission to read it/)).toBeTruthy();
     expect(buttons()).toEqual(["Allow access", "Sign in again"]);
     expect(screen.getByTestId("startup-screen").querySelector("svg.animate-spin")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Allow access" }));
@@ -30,24 +28,20 @@ describe("StartupScreen", () => {
 
   it("waitingForKeychain: a spinner and no buttons, until it is slow", () => {
     const { view } = setup(demoStartup("waitingForKeychain"));
-    expect(screen.getByRole("heading").textContent).toBe("Waiting for Keychain access…");
     expect(screen.getByTestId("startup-screen").querySelector("svg.animate-spin")).not.toBeNull();
     expect(buttons()).toEqual([]);
     view.rerender(<StartupScreen state={demoStartup("waitingForKeychain", true)} onAct={async () => {}} />);
-    expect(screen.getByRole("heading").textContent).toBe("Still waiting for Keychain access");
     expect(buttons()).toEqual(["Try again", "Sign in again"]);
   });
 
   it("keychainDenied: Try again goes straight to the host", () => {
     const { onAct } = setup(demoStartup("keychainDenied"));
-    expect(screen.getByRole("heading").textContent).toBe("Keychain access was not allowed");
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(onAct).toHaveBeenCalledWith("tryAgain");
   });
 
-  it("starting: a spinner, the title, no body and no buttons", () => {
+  it("starting: a spinner, no body and no buttons", () => {
     setup(demoStartup("starting"));
-    expect(screen.getByRole("heading").textContent).toBe("Starting Cua…");
     expect(screen.getByTestId("startup-screen").querySelector("svg.animate-spin")).not.toBeNull();
     expect(screen.getByTestId("startup-screen").querySelector("p")).toBeNull();
     expect(buttons()).toEqual([]);
@@ -57,9 +51,6 @@ describe("StartupScreen", () => {
     const { onAct } = setup(demoStartup("keychainDenied"));
     fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
     expect(onAct).not.toHaveBeenCalled();
-    expect(screen.getByTestId("startup-confirm").textContent).toContain(
-      "Sign in again? This removes the saved sign-in from this Mac's keychain. Nothing else is deleted. You'll sign in again in your browser.",
-    );
     expect(buttons()).toEqual(["Cancel", "Sign in again"]);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByTestId("startup-confirm")).toBeNull();

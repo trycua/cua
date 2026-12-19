@@ -242,6 +242,13 @@ pub fn walk_tree_bounded(
     )
 }
 
+/// A window can expose just one button, or only static text. The indexed
+/// node count excludes display rows, including the window itself. Any row
+/// below a top-level window proves the bridge has already published children.
+fn root_only(tree: &native::WalkedTree) -> bool {
+    tree.nodes.len() <= 1 && tree.rows.iter().all(|(depth, _)| *depth == 0)
+}
+
 /// [`walk_tree_bounded`] with an explicit wall-clock budget for the WHOLE
 /// operation: the cold-registry retry loop, the tree walk and the bounds
 /// phase all share `timeout`. A walk that runs out of budget returns the
@@ -281,16 +288,12 @@ pub fn walk_tree_bounded_within(
             remaining,
         ) {
             Ok(Some(walked)) => {
-                // `nodes.len() <= 1` == only the root window resolved: the
-                // cold-registry symptom. Accept any real tree immediately; only
-                // keep waiting on the degenerate case, and accept it anyway on the
-                // final attempt rather than discarding a (minimal) valid result.
-                // A truncated walk is never the cold-registry symptom — retrying
-                // it would only burn the budget again.
+                // Only retry a possible cold bridge. Keep partial results
+                // and honor the original budget even for a root-only walk.
                 let is_last = attempt == MAX_ATTEMPTS - 1
                     || timeout.saturating_sub(started.elapsed()) <= RETRY_BACKOFF;
                 if !walked.markdown.is_empty()
-                    && (walked.nodes.len() > 1 || walked.truncation.is_some() || is_last)
+                    && (!root_only(&walked) || walked.truncation.is_some() || is_last)
                 {
                     return AtspiTreeResult::from_walked(walked, query, max_elements);
                 }
@@ -637,9 +640,9 @@ pub fn set_value(pid: u32, idx: usize, value: &str) -> Result<()> {
 /// A combo box or list without an editable value: pick the option `value`
 /// names through the element's `Selection`. `None` when it lists no
 /// selectable options (the caller keeps its no-value-route error).
-fn select_option(object_ref: &native::ObjectRef, value: &str) -> Option<Result<()>> {
+fn select_option(object_ref: &native::ObjectRef, value: &str) -> Option<Result<String>> {
     match native::select_option_ref(object_ref, value) {
-        Ok(native::OptionPick::Picked { .. }) => Some(Ok(())),
+        Ok(native::OptionPick::Picked { name }) => Some(Ok(name)),
         Ok(native::OptionPick::NoMatch { options }) => Some(Err(no_such_option(value, &options))),
         Ok(native::OptionPick::NoOptions | native::OptionPick::Unavailable) => None,
         Err(error) => Some(Err(error)),
@@ -815,17 +818,28 @@ pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()>
 /// [`native::NO_VALUE_ROUTE`] mean the element has no accessibility write
 /// route at all.
 pub fn set_value_token(pid: u32, token: &TokenElement, value: &str) -> Result<()> {
+    write_token_value(pid, token, value).map(drop)
+}
+
+/// Return the exact option label when a selection was made. The match
+/// can ignore case and surrounding space, but its readback must compare
+/// against the option that was actually chosen. Plain edits stay exact.
+pub(crate) fn write_token_value(
+    pid: u32,
+    token: &TokenElement,
+    value: &str,
+) -> Result<Option<String>> {
     token
         .act(
             |object| match native::set_value_ref(object, value) {
                 // A missing value route is the element's own answer, not a
                 // failure to reach it, so it is never re-resolved.
                 Err(error) if native::is_no_value_route(&error) => {
-                    Ok(select_option(object, value).unwrap_or(Err(error)))
+                    Ok(select_option(object, value).unwrap_or(Err(error)).map(Some))
                 }
-                done => done.map(Ok),
+                done => done.map(|()| Ok(None)),
             },
-            |idx| Ok(native::set_value(pid, idx, value)),
+            |idx| Ok(native::set_value(pid, idx, value).map(|()| None)),
         )
         .and_then(|done| done)
 }
@@ -1079,6 +1093,17 @@ mod budget_tests {
     }
 
     #[test]
+    fn cold_bridge_retry_uses_rendered_depth_including_display_only_rows() {
+        let mut tree = walked(None);
+        tree.nodes.remove(0); // The window is a display row, not an action.
+        assert!(!root_only(&tree));
+        tree.nodes.clear();
+        assert!(!root_only(&tree));
+        tree.rows.truncate(1);
+        assert!(root_only(&tree));
+    }
+
+    #[test]
     fn suppressed_frames_are_reported_separately_from_incomplete_bounds() {
         let mut tree = walked(None);
         tree.bounds_complete = true;
@@ -1274,7 +1299,7 @@ mod token_dispatch_tests {
 
 #[cfg(test)]
 mod bridge_disabled_reason_tests {
-    use super::{bridge_disabled_reason, empty_walk_reason, no_windows_message};
+    use super::{bridge_disabled_reason, empty_walk_reason};
     use std::process::{Child, Command, Stdio};
 
     const REASON: &str = "atspi_bridge_disabled: the target runs with NO_AT_BRIDGE=1, which \
@@ -1338,18 +1363,6 @@ mod bridge_disabled_reason_tests {
         assert_eq!(
             empty_walk_reason(Some("no bus".to_owned()), off.0.id()).as_deref(),
             Some("atspi_walk_failed: no bus")
-        );
-    }
-
-    #[test]
-    fn no_windows_keeps_its_advice_with_or_without_a_note() {
-        assert_eq!(
-            no_windows_message(7, None),
-            "No windows found for pid 7. Provide window_id."
-        );
-        assert_eq!(
-            no_windows_message(7, Some("why".to_owned())),
-            "No windows found for pid 7. Provide window_id. why"
         );
     }
 

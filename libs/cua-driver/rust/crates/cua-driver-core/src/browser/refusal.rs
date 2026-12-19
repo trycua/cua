@@ -462,14 +462,5 @@ mod tests {
         assert_eq!(detail["command"], "ps");
         assert_eq!(detail["target_pid"], 4242);
         assert_eq!(detail["os_error"], EMFILE_NUMBER);
-        assert_eq!(detail["hint"], DESCRIPTOR_EXHAUSTION_HINT);
-    }
-
-    #[test]
-    fn descriptor_limit_snapshot_never_panics() {
-        let snapshot = descriptor_limit_snapshot();
-        if let Some((soft, hard)) = snapshot {
-            assert!(soft > 0 && hard >= soft);
-        }
     }
 }

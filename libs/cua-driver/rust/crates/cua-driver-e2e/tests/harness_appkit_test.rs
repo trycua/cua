@@ -639,7 +639,10 @@ fn harness_appkit_foreground_single_click_has_one_ordered_native_pair() {
         );
         std::thread::sleep(Duration::from_millis(750));
         let events = read_events();
-        let received = &events[1..];
+        let received: Vec<&serde_json::Value> = events[1..]
+            .iter()
+            .filter(|event| event["kind"] != "moved")
+            .collect();
         assert_eq!(
         received.len(),
         2,
@@ -649,7 +652,22 @@ fn harness_appkit_foreground_single_click_has_one_ordered_native_pair() {
         assert_eq!(received[1]["kind"], "up");
         let expected_x = initial[0]["width"].as_f64().unwrap() / 2.0;
         let expected_y = initial[0]["height"].as_f64().unwrap() / 2.0;
-        for event in received {
+        // A view that arms a control on pointer movement must see the pointer
+        // arrive at the target before the press, as with a physical mouse.
+        let down_index = events
+            .iter()
+            .position(|event| event["kind"] == "down")
+            .expect("down event");
+        assert!(
+            events[1..down_index]
+                .iter()
+                .any(|event| event["kind"] == "moved"
+                    && event["window_id"].as_u64() == Some(wid)
+                    && (event["x"].as_f64().unwrap() - expected_x).abs() <= 1.0
+                    && (event["y"].as_f64().unwrap() - expected_y).abs() <= 1.0),
+            "the pointer must move to the target before the press: {events:?}"
+        );
+        for event in &received {
             assert_eq!(event["window_id"].as_u64(), Some(wid));
             assert_eq!(event["click_count"], 1);
             assert!(
@@ -748,7 +766,10 @@ fn harness_appkit_middle_click_px_background_reaches_exact_window() {
                 }
                 std::thread::sleep(Duration::from_millis(750));
                 let events = read_events();
-                let received = &events[1..];
+                let received: Vec<&serde_json::Value> = events[1..]
+                    .iter()
+                    .filter(|event| event["kind"] != "moved")
+                    .collect();
                 assert_eq!(
                     received.len(),
                     2,
@@ -758,7 +779,7 @@ fn harness_appkit_middle_click_px_background_reaches_exact_window() {
                 assert_eq!(received[1]["kind"], "middle_up");
                 let expected_x = initial[0]["width"].as_f64().unwrap() / 2.0;
                 let expected_y = initial[0]["height"].as_f64().unwrap() / 2.0;
-                for event in received {
+                for event in &received {
                     assert_eq!(event["window_id"].as_u64(), Some(wid));
                     assert!((event["x"].as_f64().unwrap() - expected_x).abs() <= 1.0);
                     assert!((event["y"].as_f64().unwrap() - expected_y).abs() <= 1.0);
@@ -1654,6 +1675,87 @@ fn harness_appkit_custom_actions_are_published_and_dispatch_by_name_or_envelope(
                 assert!(
                     !after.tree_text().contains("group_pressed=1"),
                     "custom action pressed instead"
+                );
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_appkit_unlabeled_group_custom_action_is_published_and_dispatches() {
+    run_background_case(
+        "unlabeled_group_custom_action",
+        DriverRoute::MacosAxAction,
+        |pid, wid, driver| {
+            for (use_raw, count) in [(false, 1), (true, 2)] {
+                let before = driver.call(
+                    "get_window_state",
+                    serde_json::json!({
+                        "pid": pid, "window_id": wid,
+                        "include_screenshot": false, "tree_format": "both"
+                    }),
+                );
+                assert!(!before.is_error(), "snapshot: {}", before.text());
+                let data = before.structured();
+                let element = data["elements"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|element| {
+                        element["custom_actions"].as_array().is_some_and(|actions| {
+                            actions.iter().any(|action| action["name"] == "Archive Row")
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "the unlabeled group's custom action was not published:\n{}",
+                            before.tree_text()
+                        )
+                    });
+                assert_eq!(element["role"], "AXGroup", "{element}");
+                assert!(
+                    element.get("title").is_none_or(|title| title.is_null())
+                        && element
+                            .get("description")
+                            .is_none_or(|description| description.is_null()),
+                    "the fixture group is not unlabeled: {element}"
+                );
+                assert_eq!(
+                    element["element_token"],
+                    element_token_by_id(&before, "grp-unlabeled-action").as_str(),
+                    "the custom action is not on the unlabeled group"
+                );
+                let action = element["custom_actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|action| action["name"] == "Archive Row")
+                    .unwrap();
+                assert!(action["raw"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Name:Archive Row\n"));
+                assert!(before
+                    .tree_text()
+                    .contains("custom_actions=[\"Archive Row\"]"));
+                let clicked = driver.call(
+                    "click",
+                    serde_json::json!({
+                        "pid": pid, "window_id": wid,
+                        "element_token": element["element_token"],
+                        "action": action[if use_raw { "raw" } else { "name" }]
+                    }),
+                );
+                assert!(!clicked.is_error(), "custom action: {}", clicked.text());
+                std::thread::sleep(Duration::from_millis(300));
+                let after = snapshot_elements(driver, pid, wid);
+                assert!(
+                    after
+                        .tree_text()
+                        .contains(&format!("unlabeled_custom={count}")),
+                    "{}",
+                    after.tree_text()
                 );
             }
         },

@@ -67,6 +67,7 @@ stdenv.mkDerivation {
     runHook preInstallCheck
     export XDG_RUNTIME_DIR=$(mktemp -d) WLR_BACKENDS=headless WLR_RENDERER=pixman \
       WLR_LIBINPUT_NO_DEVICES=1 WAYLAND_DISPLAY=wayland-0
+    export CUA_INJECT_SOCKET=$XDG_RUNTIME_DIR/cua-inject.sock
     $out/bin/cua-compositor > compositor.log 2>&1 &
     compositor=$!
     for _ in $(seq 100); do
@@ -74,6 +75,13 @@ stdenv.mkDerivation {
       sleep 0.1
     done
     wayland-info > globals.txt || true
+    # Desktop click and wheel with no window open must be delivered, not
+    # refused with no-surface-at-point.
+    python3 empty_desktop_check.py "$CUA_INJECT_SOCKET" || {
+      kill $compositor
+      cat compositor.log >&2
+      exit 1
+    }
     kill $compositor
     for global in zwlr_layer_shell_v1 zwlr_screencopy_manager_v1 zwlr_foreign_toplevel_manager_v1; do
       grep -q "'$global'" globals.txt || {

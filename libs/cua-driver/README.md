@@ -1,6 +1,6 @@
 # Cua Driver
 
-Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS apps without stealing focus.
+Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS, Windows, and Linux apps without stealing focus.
 
 See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the modern
 stdio profile, legacy compatibility, bundled skill resources, and HTTP limits.
@@ -87,9 +87,7 @@ window titles, or URLs.
 
 See [Try the Computer History macOS
 preview](docs/computer-history-preview.md) for installation, lifecycle,
-inspection, deletion, and stable-channel return instructions. The [architecture
-and staged plan](docs/computer-history-architecture.md) defines the format,
-security boundary, release gates, and later NVIDIA OpenShell integration.
+inspection, deletion, and stable-channel return instructions.
 
 ## Permission modes
 
@@ -215,7 +213,6 @@ Contributor documentation:
 - `docs/action-support.md` is the empirical platform behavior ledger.
 - `docs/test-harnesses-guide.md` explains fixture and runner ownership.
 - `docs/linux-desktop-validation.md` covers representative Linux sessions.
-- `docs/linux-support-completion-plan.md` preserves the historical Linux plan.
 
 ## Claude Code registration
 
@@ -248,6 +245,13 @@ from `zoom` or `get_desktop_state`) with a text note. Text, `snapshot_id`, and
 `element_token` values are unchanged, so the model works from the
 accessibility tree. `--text-only` cannot be combined with
 `CUA_DRIVER_MCP_ENVELOPES=1`.
+
+If the daemon stops or restarts, the standard stdio proxy keeps the MCP
+connection open. The next tool list or tool call reconnects using the same
+startup rules, including automatic launch of the installed app on standalone
+macOS. If reconnection fails, the request returns an error and a later request
+can try again. The proxy never replays an interrupted call. Refresh window
+state before using snapshot IDs or element tokens after a restart.
 
 ## macOS process identity and permissions
 

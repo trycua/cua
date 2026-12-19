@@ -224,6 +224,35 @@ fn discovery_is_cached_and_sees_a_new_provider_without_a_restart() {
     assert_eq!(reg.providers().len(), 1);
 }
 
+/// A provider installed within the file system's timestamp granularity of
+/// the last scan leaves the directory's modification time unchanged; the
+/// next discovery still finds it (#8025).
+#[test]
+fn discovery_sees_a_provider_installed_in_the_same_clock_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = Registry::with_dirs(vec![dir.path().to_path_buf()]);
+    let before = std::fs::metadata(dir.path()).unwrap().modified().unwrap();
+    assert!(reg.providers().is_empty());
+
+    Fixture::install(dir.path(), "acme", manifest("acme"));
+    // What a coarse file system clock does: the install lands in the tick
+    // the scan saw.
+    std::fs::File::open(dir.path())
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(dir.path()).unwrap().modified().unwrap(),
+        before
+    );
+    let names: Vec<String> = reg
+        .providers()
+        .iter()
+        .map(|p| p.name().to_string())
+        .collect();
+    assert_eq!(names, ["acme"]);
+}
+
 #[test]
 fn an_earlier_directory_wins_a_name() {
     let first = tempfile::tempdir().unwrap();

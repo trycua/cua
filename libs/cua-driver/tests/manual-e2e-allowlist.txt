@@ -18,6 +18,7 @@ hyprland_foreground_test::foreground_drag_focus_loss_does_not_release_into_same_
 hyprland_element_reveal_test::background_element_click_reveals_cursor_at_element_output_coordinates | Manual native-Hyprland gate: needs a live Hyprland compositor, the GTK3 harness and a single output; a background element click reveals the agent cursor at the element's output coordinates, not window-local ones (#3554)
 hyprland_native_observation_test::native_window_capture_and_background_ax_keep_exact_identity | Manual native-Hyprland gate: needs a live Hyprland compositor; exact-identity capture and owner-mismatch refusals
 hyprland_overlay_focus_test::native_overlay_never_maps_an_active_hyprland_client | Manual native-Hyprland gate: needs a live Hyprland compositor; the layer-shell cursor overlay maps once per output and never takes focus or switches workspace
+hyprland_user_admission_test::a_user_listed_qt6_app_takes_background_text_without_moving_focus | Manual native-Hyprland gate: needs a live Hyprland compositor with the production Cua plugin and PyQt6; a Qt 6 app listed in hyprland-apps.txt takes background type_text with admission "user" and the user's window keeps focus (#7870)
 kwin_native_capture_test::same_pid_same_title_windows_capture_exact_surfaces_without_a_helper | Manual native-KWin capture gate: needs a KWin Wayland session and Python GTK3; opens two fullscreen color fixtures to prove same-PID/title and occluded-window identity, and that raw input refuses
 
 # KWin has no automated lane. Run it in a disposable KWin session, in each layout it should hold for.
@@ -33,8 +34,6 @@ standalone_browser_behavior_test::standalone_browser_reduced_motion_policy | Man
 protocol_media_test::zoom_from_zoom_click_round_trip | Sends real input to a live desktop window; kept off plain cargo test by #4100 for manual disposable-desktop runs
 protocol_media_test::recording_screenshot_capture | Sends real input to a live desktop window; kept off plain cargo test by #4100 for manual disposable-desktop runs
 protocol_media_test::click_debug_image_out | Sends real input to a live desktop window; kept off plain cargo test by #4100 for manual disposable-desktop runs
-protocol_tools_call_test::type_text_chars_tool | Sends real input to a live desktop window; kept off plain cargo test by #4100 for manual disposable-desktop runs
-protocol_tools_call_test::get_accessibility_tree | Reads the real running apps and windows through a source-built daemon; manual disposable-desktop run only
 protocol_tools_call_test::list_windows_structured_content | Lists every real window through a source-built daemon; manual disposable-desktop run only
 protocol_tools_call_test::get_screen_size_and_cursor_position | Reads the real display and cursor through a source-built daemon; manual disposable-desktop run only
 protocol_tools_call_test::get_window_state_returns_both_with_opt_out | Walks and captures a real window, which needs Accessibility and Screen Recording for the ad-hoc source build; manual disposable-desktop run only

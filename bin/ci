@@ -885,7 +885,13 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
                       ci=(("ci-cua-spaces-macos.yml", "node libs/spaces-app-swift/scripts/generate-bindings.mjs --check --skip-build"),)))
 
     # Self-tests for this tool and the CI helper scripts.
-    if changes.touches(r"^(bin/ci$|scripts/ci/|scripts/spdx-headers\.py$|\.github/workflows/|.*\.sh$)"):
+    if changes.touches(
+        r"^(bin/ci$|scripts/ci/|scripts/spdx-headers\.py$|\.github/workflows/|.*\.sh$|"
+        r"CLAUDE\.md$|libs/cua-driver/rust/.*\.rs$|libs/(cua|cua-spacesd|cua-driver)/(.*/)?Cargo\.toml$|"
+        r"libs/cua-driver/rust/crates/[^/]+/models/|"
+        r"libs/cua-spacesd/crates/cua-spacesd-desktop/tests/no_native_input\.rs$|"
+        r"(libs/cua/)?skills/gui-automation/|\.cursor/skills/(formally-verify-cua-driver|verify-cua-spaces)/)"
+    ):
         add(Check("bin-ci-tests", "bin/ci tests and workflow sync", "python3 -m unittest discover -s scripts/ci/tests -q && python3 bin/ci --verify-sync",
                   ci=(("ci-test-scripts.yml", "python3 -m unittest discover -s scripts/ci/tests"),)))
     if changes.touches(r"^libs/cua-driver/examples/action-read-overlap/"):

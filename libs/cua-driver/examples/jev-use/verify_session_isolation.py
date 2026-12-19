@@ -20,7 +20,7 @@ from typing import Any
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE / "python"))
 
-from driver_env import driver_environment
+from driver_env import DRIVER_ARGS, driver_environment
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from run import Driver, select_tab_id, wait_for_window
@@ -206,7 +206,7 @@ async def run(output: Path) -> dict[str, Any]:
     }
     params = StdioServerParameters(
         command=os.getenv("CUA_DRIVER_BIN", "cua-driver"),
-        args=["mcp"],
+        args=DRIVER_ARGS,
         env=driver_environment(),
     )
 

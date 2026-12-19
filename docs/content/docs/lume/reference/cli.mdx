@@ -153,6 +153,7 @@ lume run [OPTIONS] <name>
 | <span id="lume-run--network"></span>`--network` |  | string |  | Network override for this run: nat, bridged, or bridged:&lt;interface&gt; (default: the VM's configured mode). |
 | <span id="lume-run--audio-device"></span>`--audio-device` |  | `host` \| `null-output` \| `none` | `host` | Sound device for the guest. host uses the host's audio input and output; null-output is an output-only device that discards the sound, so guest apps can play audio while nothing reaches the host speakers and there is no microphone; none attaches no sound device. |
 | <span id="lume-run--time-vsock"></span>`--time-vsock` |  | integer |  | Serve the host's UTC time to the guest on this vsock port, for guests with no clock to read at boot. Each connection receives one line, time-v1 &lt;seconds&gt; &lt;nanoseconds&gt;. Off by default. |
+| <span id="lume-run--vsock-unix"></span>`--vsock-unix` |  | string |  | Carry guest vsock connections on PORT to the host Unix stream socket at PATH, as PORT=PATH. Repeatable. Each connection opens a new connection to PATH; PATH must be an absolute path to a socket (symbolic links are refused). At most 8 connections per port at a time. |
 | <span id="lume-run--no-display"></span>`--no-display` | `-d` | boolean | `false` | Compatibility alias for --display none. |
 | <span id="lume-run--detach"></span>`--detach` |  | boolean | `false` | Run the VM in the background and return immediately. |
 | <span id="lume-run--clipboard"></span>`--clipboard` |  | boolean | `false` | Sync the clipboard both ways over SSH. Automatic with the native macOS display. |
@@ -178,6 +179,9 @@ lume run my-vm --display none --audio-device null-output
 
 # Serve the host's time to the guest on vsock port 5000
 lume run my-vm --time-vsock 5000
+
+# Carry guest vsock port 6000 to a host Unix socket
+lume run my-vm --vsock-unix 6000=/tmp/app.sock
 ```
 
 ### `lume attach`

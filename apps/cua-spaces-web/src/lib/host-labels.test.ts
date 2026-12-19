@@ -3,17 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import {
-  creatingLine,
-  leavesLine,
-  globalShortcutLine,
-  hostOs,
-  keyvaultUnlockWay,
-  osOfPlatform,
-  showsMacShellSettings,
-  thisComputerLabel,
-  thisComputerText,
-} from "./host-labels";
+import { creatingLine, leavesLine, globalShortcutLine, hostOs, osOfPlatform, showsMacShellSettings, thisComputerLabel, thisComputerText } from "./host-labels";
 
 describe("host labels", () => {
   it("names the local machine after its system", () => {
@@ -64,11 +54,5 @@ describe("host labels", () => {
     expect(globalShortcutLine({ label: "\u2318\u21e7Space", registered: false })).toBe(
       "Another app is using \u2318\u21e7Space, so it does nothing here. Free it in that app, then open Settings again.",
     );
-  });
-
-  it("says what keeps the Keyvault's key on each system", () => {
-    expect(keyvaultUnlockWay("darwin")).toBe("Touch ID");
-    expect(keyvaultUnlockWay("win32")).toBe("Windows Hello");
-    expect(keyvaultUnlockWay("linux")).toBe("the system keyring");
   });
 });

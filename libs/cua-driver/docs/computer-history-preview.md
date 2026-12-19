@@ -236,8 +236,7 @@ you accept permanent data loss, `cua-driver history delete --yes` destroys the
 namespace key and removes the corrupt encrypted store so capture can start
 fresh.
 
-## Architecture and format
+## Format
 
-See [Computer History for Cua Driver](computer-history-architecture.md) for the
-staged architecture, security limits, storage profile, launch gates, and later
-NVIDIA OpenShell integration plan.
+See the [event schema](computer-history-event-v0.schema.json) and
+[storage profile](computer-history-profile-v1.cddl).

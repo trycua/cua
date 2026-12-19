@@ -103,7 +103,7 @@ fn is_chromium_family(pid: i32) -> bool {
 
 /// Kernel start time of a process: `(pbi_start_tvsec, pbi_start_tvusec)`.
 /// `None` when the process is gone or proc info is unreadable.
-fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
+pub fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
     // SAFETY: proc_pidinfo writes at most `size` bytes into `info` and returns
     // the number of bytes filled (<= size) or <= 0 on failure.
     unsafe {
@@ -266,7 +266,9 @@ unsafe fn probe_web_content(app_element: AXUIElementRef) -> WebContent {
     }
 }
 
-fn pump_for(seconds: f64) {
+/// Wait `seconds`, turning the main run loop a bounded number of times so
+/// AppKit can act, then sleeping out the rest. Off the main thread it sleeps.
+pub(crate) fn pump_for(seconds: f64) {
     pump_bounded(seconds, |remaining| {
         crate::permissions::panel::pump_run_loop_briefly(remaining)
     });

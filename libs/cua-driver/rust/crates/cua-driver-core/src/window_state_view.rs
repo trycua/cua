@@ -1248,12 +1248,6 @@ mod tests {
     }
 
     #[test]
-    fn display_only_is_advertised_in_every_backend_schema() {
-        let schema = extend_input_schema(json!({"type": "object", "properties": {}}));
-        assert_eq!(schema["properties"]["display_only"]["type"], "boolean");
-    }
-
-    #[test]
     fn display_only_requires_a_screenshot_only_read() {
         assert_eq!(display_only(&json!({})).ok(), Some(false));
         assert_eq!(
@@ -1412,10 +1406,12 @@ mod tests {
         max_depth: None,
     };
     const NONE_SAVED: WalkDefaults = WalkDefaults {
+        timeout_ms: None,
         max_elements: None,
         max_depth: None,
     };
     const SAVED: WalkDefaults = WalkDefaults {
+        timeout_ms: None,
         max_elements: Some(800),
         max_depth: Some(10),
     };

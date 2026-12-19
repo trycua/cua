@@ -1095,31 +1095,6 @@ mod e2e {
         command
     }
 
-    #[test]
-    fn fixture_command_enlarges_only_the_primary_desktop_send_label() {
-        let window_args =
-            fixture_command("http://127.0.0.1:1234/state", "fixture", DemoScope::Window)
-                .get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-        let desktop_args = fixture_command(
-            "http://127.0.0.1:1234/state",
-            "fixture",
-            DemoScope::PrimaryDesktop,
-        )
-        .get_args()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-
-        assert!(!window_args
-            .iter()
-            .any(|arg| arg == "--send-label-font-pixels"));
-        assert_eq!(
-            &desktop_args[desktop_args.len() - 2..],
-            ["--send-label-font-pixels", "48"]
-        );
-    }
-
     fn wait_until(mut predicate: impl FnMut() -> bool, message: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !predicate() {

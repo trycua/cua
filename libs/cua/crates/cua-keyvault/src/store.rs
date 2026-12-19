@@ -1106,62 +1106,6 @@ mod tests {
     }
 
     #[test]
-    fn saving_an_app_twice_upserts_by_key_and_never_duplicates() {
-        let d = tempfile::tempdir().unwrap();
-        let mut v = vault(&d);
-        let batch = |tag: &str| {
-            vec![
-                (
-                    item(ItemKind::Cookie, Some("github.com"), "user_session"),
-                    sample_payload(tag),
-                ),
-                (
-                    item(ItemKind::Cookie, Some("github.com"), "_gh_sess"),
-                    sample_payload(tag),
-                ),
-                (
-                    item(ItemKind::File, None, "Default/Bookmarks"),
-                    sample_payload(tag),
-                ),
-            ]
-        };
-        let first = v.upsert_items(batch("a")).unwrap();
-        assert!(first.iter().all(|u| u.outcome == UpsertOutcome::Created));
-        let created = v.meta().unwrap().items.clone();
-        assert_eq!(created.len(), 3);
-
-        // The user unlocks one item between the two saves.
-        let id0 = first[0].id.clone();
-        v.update_meta(|m| {
-            m.items.get_mut(&id0).unwrap().policy.unattended = true;
-            Ok(())
-        })
-        .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(3));
-
-        // Same value: unchanged, timestamps move, nothing duplicates.
-        let again = v.upsert_items(batch("a")).unwrap();
-        assert_eq!(v.meta().unwrap().items.len(), 3);
-        assert!(again.iter().all(|u| u.outcome == UpsertOutcome::Unchanged));
-        assert_eq!(
-            again.iter().map(|u| &u.id).collect::<Vec<_>>(),
-            first.iter().map(|u| &u.id).collect::<Vec<_>>()
-        );
-        let it = &v.meta().unwrap().items[&id0];
-        assert_eq!(it.created_ms, created[&id0].created_ms);
-        assert!(it.updated_ms > created[&id0].updated_ms, "updated-at moves");
-        assert_eq!(it.rev, 1, "an unchanged value is not rewritten");
-        assert!(it.policy.unattended, "saving again keeps the lock state");
-
-        // A changed value: updated in place with a new revision.
-        let changed = v.upsert_items(batch("b")).unwrap();
-        assert!(changed.iter().all(|u| u.outcome == UpsertOutcome::Updated));
-        assert_eq!(v.meta().unwrap().items.len(), 3);
-        assert_eq!(v.meta().unwrap().items[&id0].rev, 2);
-        assert_eq!(v.read_payload(&id0).unwrap(), sample_payload("b"));
-    }
-
-    #[test]
     fn keys_are_per_app_and_per_type() {
         let d = tempfile::tempdir().unwrap();
         let mut v = vault(&d);

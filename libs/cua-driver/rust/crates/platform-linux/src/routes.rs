@@ -12,6 +12,7 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::desktop::{Compositor, Desktop};
+use cua_driver_core::image_utils::CapturedImage;
 
 /// What one route made of a call.
 pub(crate) enum Outcome<T> {
@@ -51,9 +52,12 @@ pub(crate) fn first_route<R: Copy, T>(
 pub(crate) trait LinuxCapture {
     /// The whole desktop as PNG bytes.
     fn capture_display(&self) -> anyhow::Result<Vec<u8>>;
-    /// One window as PNG bytes. On Wayland, `pid` lets a compositor tie the
+    /// One window. On Wayland, `pid` lets a compositor tie the
     /// capture to the process that owns `xid`.
-    fn capture_window(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>>;
+    fn capture_window_image(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<CapturedImage>;
+    fn capture_window(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
+        self.capture_window_image(xid, pid)?.into_png()
+    }
 }
 
 /// Keyboard input into the focused surface. The caller has already
@@ -366,7 +370,7 @@ impl LinuxCapture for LinuxRoutes {
         first_route("display capture", &self.display_capture, DisplayRoute::run)
     }
 
-    fn capture_window(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
+    fn capture_window_image(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<CapturedImage> {
         first_route("window capture", &self.window_capture, |route| {
             route.run(xid, pid)
         })

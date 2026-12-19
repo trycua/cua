@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -113,13 +114,51 @@ impl LaunchReply {
     }
 }
 
-/// Run the launch from a clean copy of the driver executable and return the
-/// launched app's pid.
+/// Whether this process answers [`LAUNCH_HELPER_ARG`]. Only an executable whose `main` calls
+/// [`run_launch_helper_if_requested`] does (the `cua-driver` binary); a host that embeds the driver through the SDK
+/// (a Python or Node process, or a Rust application) is some other executable that would reject the argument or start a
+/// second copy of itself (#9614).
+static HOST_ANSWERS_HELPER: AtomicBool = AtomicBool::new(false);
+
+/// How `launch` makes the LaunchServices call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchPlan {
+    /// From a clean copy of this executable, so the app sees only the launch environment.
+    CleanHelper,
+    /// From this process, because this executable cannot be the helper. LaunchServices then gives the app this
+    /// process's environment with the launch environment merged over it, as before the helper existed.
+    InProcess,
+}
+
+pub(crate) fn launch_plan(host_answers_helper: bool) -> LaunchPlan {
+    if host_answers_helper {
+        LaunchPlan::CleanHelper
+    } else {
+        LaunchPlan::InProcess
+    }
+}
+
+/// Run the launch and return the launched app's pid: from a clean copy of the driver executable when this process is
+/// the driver, otherwise from this process.
 pub(crate) fn launch(request: &LaunchRequest) -> Result<i32, LaunchError> {
-    let helper = std::env::current_exe().map_err(|error| {
-        LaunchError::Helper(format!("cannot locate the driver executable: {error}"))
-    })?;
-    launch_with_helper(&helper, &[LAUNCH_HELPER_ARG], request)
+    match launch_plan(HOST_ANSWERS_HELPER.load(Ordering::Relaxed)) {
+        LaunchPlan::CleanHelper => {
+            let helper = std::env::current_exe().map_err(|error| {
+                LaunchError::Helper(format!("cannot locate the driver executable: {error}"))
+            })?;
+            launch_with_helper(&helper, &[LAUNCH_HELPER_ARG], request)
+        }
+        LaunchPlan::InProcess => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "this host is not the cua-driver executable, so launch_app starts apps from the host process: \
+                     they also inherit the host's own environment variables"
+                );
+            });
+            super::nsworkspace::open_in_this_process(request)
+        }
+    }
 }
 
 /// The command that starts the helper: `helper args...` with the driver's
@@ -229,6 +268,8 @@ fn parse_reply(stdout: &str) -> Option<LaunchReply> {
 /// Entry point of the helper. Returns `None` unless this process was started
 /// as the launch helper, so the driver's `main` can call it first.
 pub fn run_launch_helper_if_requested() -> Option<i32> {
+    // The caller is an executable that handles the helper argument: launches may start a copy of it.
+    HOST_ANSWERS_HELPER.store(true, Ordering::Relaxed);
     if !std::env::args_os()
         .skip(1)
         .any(|arg| arg == LAUNCH_HELPER_ARG)
@@ -281,6 +322,21 @@ pub(crate) fn read_request(input: &mut impl std::io::Read) -> Result<LaunchReque
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_host_that_is_not_the_driver_launches_in_process() {
+        // A host that embeds the driver never calls the entry point, so the helper argument would reach some other
+        // executable (#9614).
+        assert_eq!(launch_plan(false), LaunchPlan::InProcess);
+        assert_eq!(launch_plan(true), LaunchPlan::CleanHelper);
+    }
+
+    #[test]
+    fn calling_the_entry_point_marks_the_host_as_able_to_be_the_helper() {
+        // No helper argument in a test process: the call returns None but records that the host handles the argument.
+        assert_eq!(run_launch_helper_if_requested(), None);
+        assert!(HOST_ANSWERS_HELPER.load(Ordering::Relaxed));
+    }
 
     /// Variables a driver may hold that no launched app may ever see.
     const SECRETS: &[(&str, &str)] = &[
@@ -688,10 +744,5 @@ mod tests {
         assert_eq!(fixed["PATH"], super::super::launch_env::STANDARD_PATH);
         assert_eq!(fixed["CALLER_REQUESTED"], "kept");
         assert_eq!(fixed["PROBE_OUT"], fixed_out.to_str().unwrap());
-    }
-
-    #[test]
-    fn helper_flag_is_not_requested_in_a_normal_process() {
-        assert_eq!(run_launch_helper_if_requested(), None);
     }
 }

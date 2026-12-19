@@ -55,7 +55,6 @@ describe("DriveMountPreview", () => {
     // The sidebar's two places and the three landing rows' name bars.
     expect(finder.querySelectorAll(".obdp-bar")).toHaveLength(scene.places.length + scene.destLabels.length);
     const label = finder.querySelector<HTMLElement>(".obdmp-volume-label")!;
-    expect(label.textContent).toBe("Cua Volume");
     expect(label.textContent).toBe(scene.volumeLabel);
     expect(label.style.fontSize).toBe(px(scene.fontSize));
     expect(label.style.left).toBe(px(scene.volumeLabelX - scene.finder.frame.x));

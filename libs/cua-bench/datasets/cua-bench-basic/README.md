@@ -39,7 +39,6 @@ Each task folder contains:
 - `main.py` - Task configuration, setup, evaluation, and solution
 - `gui/index.html` - UI interface with Tailwind styling
 - `pyproject.toml` - Project metadata and dependencies
-- `CLAUDE.md` - cua-bench scaffolding documentation
 
 ## Running Tasks
 

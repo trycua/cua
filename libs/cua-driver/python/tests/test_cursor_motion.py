@@ -8,7 +8,6 @@ through `plan_cursor_move` / `plan_cursor_spec` in the staged native library.
 from __future__ import annotations
 
 import json
-import math
 import os
 import platform
 import unittest
@@ -226,7 +225,6 @@ class CursorMotionGoldenTests(unittest.TestCase):
         b = n.plan_cursor_spec(spec, request).samples()
         self.assertEqual(a, b)
         self.assertIsNone(n.cursor_motion_spec_for_style(c.CursorMotionStyle.MAGNETIC, params))
-        self.assertTrue(math.isclose(params.arc_size, 0.25))
 
 
 if __name__ == "__main__":

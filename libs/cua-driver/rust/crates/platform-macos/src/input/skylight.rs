@@ -199,12 +199,16 @@ impl Drop for WindowKeyScope {
         if self.primed == KeyPrime::AlreadyKey {
             return;
         }
-        let Some(previous) = restore_target(
-            self.target,
-            self.previous,
-            &self.order_before,
-            &app_window_order(self.pid),
-        ) else {
+        let mut visible = app_window_order(self.pid);
+        // A sharing indicator belongs to the captured app. Handing it key
+        // status can bring the document forward after a background edit.
+        if visible.iter().any(|&id| id != self.target) {
+            let indicators = crate::windows::window_sharing_indicator_ids();
+            visible.retain(|id| !indicators.contains(id));
+        }
+        let Some(previous) =
+            restore_target(self.target, self.previous, &self.order_before, &visible)
+        else {
             return;
         };
         match self.primed {

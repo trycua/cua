@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Local daemon protocol v1. A single ordered JSON stream carries commands,
+//! correlated replies and desktop events. The only platform-specific step
+//! is conveying the session's read-only frame mapping during session_begin.
+//! No new endpoint, network credential or capture authority.
+
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod os;
+mod ring;
+
+#[cfg(windows)]
+pub use os::process_user_sid;
+pub use ring::{Frame, FrameReader, FrameWriter, PixelFormat, TargetEpoch, CAPACITY, SLOTS};
+
+use super::{ConnectPolicy, LocalIpcStream};
+use crate::{
+    daemon::DaemonResponse,
+    mcp_wire::{ProtocolEra, ProtocolSession},
+    protocol::{Request, Response},
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+
+pub const VERSION: u32 = 1;
+pub const MAX_COMMAND: usize = 1024 * 1024;
+pub const MAX_REPLY: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Surface {
+    Tools { text_only: bool },
+    Live { pid: Option<u32>, foreground: bool },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    pub version: u32,
+    pub surface: Surface,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WindowSessionId(pub String);
+
+/// Fields are scoped to this connection's selected target. Events cannot
+/// be submitted as input, extend a watch, or select a different target.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Message {
+    Reply(Value),
+    Notice(Value),
+    Focus {
+        epoch: TargetEpoch,
+        window: Option<u64>,
+    },
+    Windows {
+        epoch: TargetEpoch,
+        modals: Vec<u64>,
+        popups: Vec<u64>,
+    },
+    Interrupted {
+        epoch: TargetEpoch,
+        reason: String,
+    },
+    Frame {
+        #[serde(flatten)]
+        frame: Frame,
+        #[serde(rename = "w_id")]
+        window: u64,
+        #[serde(rename = "p")]
+        sample: u64,
+    },
+}
+
+/// Sequence numbers cover both receipts and events, in emission order.
+/// A single writer assigns them after coalescing display-only frames.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Record {
+    #[serde(rename = "q")]
+    pub seq: u64,
+    #[serde(flatten)]
+    pub message: Message,
+}
+
+#[derive(Default)]
+pub struct Sequence(u64);
+
+impl Sequence {
+    pub fn encode(&mut self, message: Message) -> Result<Vec<u8>> {
+        let seq = self
+            .0
+            .checked_add(1)
+            .context("control sequence exhausted")?;
+        let bytes = line(&Record { seq, message }, MAX_REPLY)?;
+        self.0 = seq;
+        Ok(bytes)
+    }
+
+    pub fn decode(&mut self, bytes: &[u8]) -> Result<Record> {
+        let record: Record = serde_json::from_slice(bytes)?;
+        ensure!(
+            self.0.checked_add(1) == Some(record.seq),
+            "out-of-order daemon record"
+        );
+        self.0 = record.seq;
+        Ok(record)
+    }
+}
+
+pub fn line(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
+    let mut buf = serde_json::to_vec(value)?;
+    ensure!(buf.len() < limit, "control line too long");
+    buf.push(b'\n');
+    Ok(buf)
+}
+
+/// Bounded and cancellation-safe, including when a select branch wins
+/// between two partial reads. A truncated command must never execute.
+pub struct Lines<R> {
+    reader: R,
+    partial: Vec<u8>,
+    limit: usize,
+}
+
+impl<R: AsyncBufRead + Unpin> Lines<R> {
+    pub fn new(reader: R, limit: usize) -> Self {
+        Self {
+            reader,
+            partial: Vec::new(),
+            limit,
+        }
+    }
+
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        let room = self.limit - self.partial.len();
+        let n = (&mut self.reader)
+            .take(room as u64)
+            .read_until(b'\n', &mut self.partial)
+            .await?;
+        if n == 0 && self.partial.is_empty() {
+            return Ok(None);
+        }
+        ensure!(
+            self.partial.last() == Some(&b'\n'),
+            "truncated or oversized control line"
+        );
+        Ok(Some(std::mem::take(&mut self.partial)))
+    }
+}
+
+/// One mutating operation owns the actor. Other IDs may use metadata and
+/// pings while it runs. No backlog of admitted mutations can hide Stop.
+/// The caller drops the interrupted future before sending its receipt.
+#[derive(Default)]
+pub struct Commands(ProtocolSession);
+
+pub struct Admitted {
+    pub request: Request,
+    pub id: Value,
+    pub era: ProtocolEra,
+}
+
+pub enum Dispatch {
+    Ignore,
+    Cancel,
+    Stop(Admitted),
+    Request(Admitted),
+}
+
+impl Commands {
+    pub fn admit(&mut self, req: Request, active: Option<&Value>) -> Result<Dispatch, Response> {
+        let Some(id) = req.id.clone() else {
+            return Ok(
+                if req.method == "notifications/cancelled"
+                    && active.is_some()
+                    && req.params.as_ref().and_then(|p| p.get("requestId")) == active
+                {
+                    Dispatch::Cancel
+                } else {
+                    Dispatch::Ignore
+                },
+            );
+        };
+        let era = self.0.validate(&req)?;
+        if active == Some(&id) {
+            return Err(Response::error(
+                Value::Null,
+                -32600,
+                "duplicate in-flight request id",
+            ));
+        }
+        let stop = req.method == "stop"
+            || (req.method == "tools/call"
+                && req.params.as_ref().is_some_and(|p| {
+                    p["name"] == "computer" && p["arguments"] == json!({"stop":true})
+                }));
+        let admitted = Admitted {
+            request: req,
+            id,
+            era,
+        };
+        Ok(if stop {
+            Dispatch::Stop(admitted)
+        } else {
+            Dispatch::Request(admitted)
+        })
+    }
+}
+
+#[cfg(unix)]
+pub type ServerWriter = tokio::net::unix::OwnedWriteHalf;
+#[cfg(windows)]
+pub type ServerWriter = tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeServer>;
+
+/// Call only after OS peer authentication and grant validation. The
+/// transport identity is minted by the daemon, never by a command.
+pub async fn acknowledge(
+    writer: &mut ServerWriter,
+    session: &WindowSessionId,
+    frames: &FrameWriter,
+) -> Result<()> {
+    #[cfg(unix)]
+    os::send(writer.as_ref(), &frames.handle).await?;
+    #[cfg(unix)]
+    let mapping = "scm_rights";
+    #[cfg(windows)]
+    let mapping = frames.handle.to_string();
+    let ack = DaemonResponse::ok(json!({
+        "session_begin":true, "version":VERSION, "session":session, "mapping":mapping
+    }));
+    writer.write_all(&line(&ack, MAX_COMMAND)?).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// A native consumer can drive commands and read pushes independently.
+/// A compatibility byte relay may strip ancillary data. Control still
+/// works, but such a client cannot read an image.
+pub struct Client {
+    pub session: WindowSessionId,
+    pub frames: Option<FrameReader>,
+    pub writer: tokio::io::WriteHalf<LocalIpcStream>,
+    pub reader: Receiver<BufReader<tokio::io::ReadHalf<LocalIpcStream>>>,
+}
+
+pub struct Receiver<R> {
+    lines: Lines<R>,
+    sequence: Sequence,
+}
+
+impl<R: AsyncBufRead + Unpin> Receiver<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            lines: Lines::new(reader, MAX_REPLY),
+            sequence: Sequence::default(),
+        }
+    }
+
+    pub async fn receive(&mut self) -> Result<Option<Record>> {
+        self.lines
+            .next()
+            .await?
+            .map(|bytes| self.sequence.decode(&bytes))
+            .transpose()
+    }
+}
+
+impl Client {
+    /// None only for an older daemon's positive, unversioned session ack.
+    /// Never downgrade on an auth error, a malformed ack or a partial call.
+    pub async fn connect(path: &str, surface: Surface) -> Result<Option<Self>> {
+        let stream = LocalIpcStream::connect(path, ConnectPolicy::STARTUP).await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            Self::open(stream, surface),
+        )
+        .await
+        .context("daemon session acknowledgement timed out")?
+    }
+
+    async fn open(mut stream: LocalIpcStream, surface: Surface) -> Result<Option<Self>> {
+        let begin = json!({"method":"session_begin","args":Hello{version:VERSION, surface}});
+        send(&mut stream, &begin).await?;
+        #[cfg(unix)]
+        let (first, handle) = os::receive(&stream.0).await?;
+        let (reader, writer) = tokio::io::split(stream);
+        let mut reader = Receiver::new(BufReader::new(reader));
+        #[cfg(unix)]
+        reader.lines.partial.push(first);
+        let ack = reader
+            .lines
+            .next()
+            .await?
+            .context("daemon closed during session setup")?;
+        let ack: DaemonResponse = serde_json::from_slice(&ack)?;
+        if !ack.ok {
+            bail!(
+                "{}",
+                ack.error.as_deref().unwrap_or("daemon rejected session")
+            );
+        }
+        let result = ack.result.context("missing session acknowledgement")?;
+        ensure!(
+            result["session_begin"] == true,
+            "invalid session acknowledgement"
+        );
+        if result.get("version").is_none() {
+            return Ok(None);
+        }
+        ensure!(result["version"] == VERSION, "incompatible daemon protocol");
+        let session: WindowSessionId = serde_json::from_value(result["session"].clone())?;
+        ensure!(!session.0.is_empty(), "missing session id");
+        #[cfg(unix)]
+        ensure!(result["mapping"] == "scm_rights", "invalid frame handoff");
+        #[cfg(windows)]
+        let handle = Some(uuid::Uuid::parse_str(
+            result["mapping"]
+                .as_str()
+                .context("missing frame mapping")?,
+        )?);
+        let frames = handle.as_ref().map(FrameReader::open).transpose()?;
+        Ok(Some(Self {
+            session,
+            frames,
+            reader,
+            writer,
+        }))
+    }
+}
+
+pub async fn send(writer: &mut (impl AsyncWrite + Unpin), command: &impl Serialize) -> Result<()> {
+    writer.write_all(&line(command, MAX_COMMAND)?).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

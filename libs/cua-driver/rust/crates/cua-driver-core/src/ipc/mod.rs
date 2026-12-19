@@ -12,6 +12,7 @@
 
 #[cfg(windows)]
 mod windows;
+pub mod lanes;
 
 use std::pin::Pin;
 use std::task::{Context, Poll};

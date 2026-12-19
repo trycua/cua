@@ -52,3 +52,14 @@ cua-driver/live_stream.tla	live_stream_miss.cfg	StructuralOnly
 cua-driver/live_stream.tla	live_stream_modal.cfg	NoLateInput
 cua-driver/live_stream.tla	live_stream_spam.cfg	ChangedOnly
 cua-driver/live_stream.tla	live_stream_stale.cfg	FreshAnchor
+cua-driver/observation.tla	observation.cfg	pass
+cua-driver/observation.tla	observation_always_batch.cfg	DirectPreserved
+cua-driver/observation.tla	observation_credit_late.cfg	NoLateCredit
+cua-driver/observation.tla	observation_ignore_full.cfg	FullPreserved
+cua-driver/observation.tla	observation_ignore_grab.cfg	DeliveryBound
+cua-driver/observation.tla	observation_ignore_timeout.cfg	HostDeadline
+cua-driver/observation.tla	observation_lose_late.cfg	LateReported
+cua-driver/observation.tla	observation_lose_scope.cfg	FastBound
+cua-driver/observation.tla	observation_no_guard.cfg	TargetGuarded
+cua-driver/observation.tla	observation_skip_focus.cfg	FocusChecked
+cua-driver/observation.tla	observation_trust_damage.cfg	DamageIsNotEvidence

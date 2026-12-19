@@ -387,12 +387,21 @@ impl Window {
 const FAST_LOCATE_MAX_ELEMENTS: usize = 300;
 
 /// A case-insensitive `query` every element `spec` can match contains: its
-/// `name` or `text`. None for a role-only spec, since roles fold across
-/// platforms.
+/// `name`, or its `text` when no `role` is named (a check with a role holds
+/// on the role and name alone). None for a role-only spec, since roles fold
+/// across platforms, and for static text, whose rows a query read can omit
+/// when they echo their parent.
 fn query_hint(spec: &ElementSpec) -> Option<&str> {
+    if spec
+        .role
+        .as_deref()
+        .is_some_and(|role| role_family(role) == "statictext")
+    {
+        return None;
+    }
     spec.name
         .as_deref()
-        .or(spec.text.as_deref())
+        .or(spec.text.as_deref().filter(|_| spec.role.is_none()))
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }

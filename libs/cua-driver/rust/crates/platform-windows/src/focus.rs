@@ -39,13 +39,28 @@ impl GestureFocus {
     }
 }
 
+// A user may select the background target itself while a delayed
+// activation is in flight. Only compare a per-session time stamp. Unknown
+// activity cannot authorize changing focus on a passive reaction.
+#[cfg(target_os = "windows")]
+fn last_input() -> Option<u32> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetLastInputInfo(&mut info) }
+        .as_bool()
+        .then_some(info.dwTime)
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn begin(
     target: windows::Win32::Foundation::HWND,
     previous: windows::Win32::Foundation::HWND,
     activate: bool,
 ) -> anyhow::Result<cua_driver_core::desktop_state::Worker> {
-    use cua_driver_core::desktop_state::{desktop, Mode, Window, Worker};
+    use cua_driver_core::desktop_state::{desktop, Mode, Release, Window, Worker};
     use std::time::{Duration, Instant};
     use windows::Win32::{
         Foundation::HWND,
@@ -73,7 +88,8 @@ pub(crate) fn begin(
         target: target.id,
         pid: target.pid,
     };
-    Worker::begin(target, prior, mode, move |_| {
+    let activity = (!activate).then(last_input).flatten();
+    Worker::begin(target, prior, mode, move |release| {
         // No HWND alone authorizes a restore after reuse. Leave an owned
         // popup, a disabled parent or a third party's activation untouched.
         let prior_hwnd = HWND(prior.id as *mut _);
@@ -96,6 +112,8 @@ pub(crate) fn begin(
             if tid == 0
                 || GetGUIThreadInfo(tid, &mut info).is_err()
                 || (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)).0 != 0
+                || (release == Release::LateReaction
+                    && (activity.is_none() || last_input() != activity))
                 || GetForegroundWindow() != current
             {
                 return Ok(());

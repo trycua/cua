@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 
 pub const MAX_BORROW_DURATION: Duration = Duration::from_secs(2);
 pub const MAX_IDLE_GAP: Duration = Duration::from_millis(250);
+// A background click can ask the WM for activation near the end of
+// its 220 ms reaction interval. Allow another 100 ms for delivery. This
+// costs no wait or lane ownership. Both limits start at worker completion.
+const PASSIVE_GUARD: Duration = Duration::from_millis(320);
+const MAPPING_GUARD: Duration = Duration::from_millis(900);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,7 +114,7 @@ impl Loan {
             match event {
                 _ if now >= end => {}
                 Event::Open(w) | Event::Modal(w) if own(w) => {
-                    self.phase = Phase::Watching(self.last_input + Duration::from_millis(900));
+                    self.phase = Phase::Watching(self.last_input + MAPPING_GUARD);
                 }
                 Event::Focus(w) if w != self.prior && w != Window::default() => {
                     if own(w) && self.prior.pid != w.pid {
@@ -664,7 +669,7 @@ impl DesktopState {
                 && loan.releases == 0
                 && loan.phase == Phase::Holding
             {
-                loan.phase = Phase::Watching(loan.last_input + Duration::from_millis(220));
+                loan.phase = Phase::Watching(loan.last_input + PASSIVE_GUARD);
                 loan.call = None;
                 loan.release = Release::LateReaction;
             } else {
@@ -884,6 +889,13 @@ mod tests {
         let owner = passive.owner.clone();
         hub.lock().loan = Some(passive);
         hub.finish(&owner);
+        // A request queued at 200 ms and delivered at 260 ms must
+        // still be covered. No further input is authorized.
+        assert_eq!(
+            hub.lock().loan.as_ref().unwrap().phase,
+            Phase::Watching(start + Duration::from_millis(320))
+        );
+        assert!(owner.stopped.get().is_some());
         hub.publish(Event::Open(TARGET));
         assert_eq!(
             hub.lock().loan.as_ref().unwrap().phase,

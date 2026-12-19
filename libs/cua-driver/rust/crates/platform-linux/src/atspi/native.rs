@@ -5248,7 +5248,7 @@ mod input_dispatch_tests {
 
     /// An AccessKit-style accessible: `GetRole` is implemented, `GetRoleName`
     /// is not.
-    const GET_ROLE_ONLY: &str = "/org/a11y/atspi/accessible/get-role-only";
+    const GET_ROLE_ONLY: &str = "/org/a11y/atspi/accessible/get_role_only";
 
     struct GetRoleOnly;
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]

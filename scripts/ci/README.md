@@ -316,8 +316,12 @@ against the AppKit fixture's own counter. Its log is under
 never issues a certification. Release and ordinary PR lanes use the default
 build and their existing selection.
 
-After that prerequisite passes, four fresh hosted runners execute the shared,
-native, capture, and browser lanes through `macos/run-hosted-rust-e2e.sh`. Each
+After that prerequisite passes, seven fresh hosted runners execute the shared,
+native, capture, and browser lanes in parallel shards through
+`macos/run-hosted-rust-e2e.sh`: shared runs as Electron plus WKWebView and as
+Tauri, and browser runs once each for Chrome, Edge, and Helium. Each shared
+shard keeps the full lane's floor of 40 certified cells per harness host, so the
+two together still certify at least 120. Each
 runner refuses unexpected hosts or pre-existing app state, creates a temporary
 certificate-backed identity and Keychain, installs the exact source as
 `CuaDriverLocal.app`, seeds only its Accessibility and Screen Capture TCC rows,

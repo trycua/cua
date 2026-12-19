@@ -1427,6 +1427,27 @@ fn sway_clients(
     Some((owned, target))
 }
 
+fn umbriel_clients(
+    windows: &[crate::wayland::umbriel_ipc::Window],
+    pid: u32,
+    id: u64,
+) -> Option<OwnedClients> {
+    let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
+    let target = owned.iter().position(|window| window.id == id)?;
+    let owned = owned
+        .iter()
+        .map(|window| {
+            (
+                window.title.clone(),
+                window.width,
+                window.height,
+                is_chromium_web_app_id(&window.app_id),
+            )
+        })
+        .collect();
+    Some((owned, target))
+}
+
 /// [`correlate_hyprland_frame`] for niri and Sway, which also keeps the
 /// single-root shortcut, but only while the compositor shows the process
 /// exactly one window: the requested one.
@@ -1764,6 +1785,10 @@ async fn resolve_window_frame(
     } else {
         crate::wayland::sway_ipc::list_windows()
             .and_then(|windows| sway_clients(&windows, pid, xid))
+            .or_else(|| {
+                crate::wayland::umbriel_ipc::list_windows()
+                    .and_then(|windows| umbriel_clients(&windows, pid, xid))
+            })
     };
     let on_sway = sway.is_some();
     if hyprland || niri || on_sway {
@@ -8363,6 +8388,7 @@ fn authoritative_wayland_origin(pid: u32, xid: u64, title: Option<&str>) -> Opti
     }
     crate::wayland::inject_accessibility_offset(pid)
         .or_else(|| crate::wayland::sway_ipc::window_origin_for_pid(pid))
+        .or_else(|| crate::wayland::umbriel_ipc::window_origin_for_pid(pid))
         .or_else(|| {
             (xid != 0)
                 .then(|| crate::wayland::sway_ipc::window_for_id(xid))
@@ -8371,16 +8397,26 @@ fn authoritative_wayland_origin(pid: u32, xid: u64, title: Option<&str>) -> Opti
         })
         .or_else(|| {
             (xid != 0)
+                .then(|| crate::wayland::umbriel_ipc::window_for_id(xid))
+                .flatten()
+                .map(|window| (window.x, window.y))
+        })
+        .or_else(|| {
+            (xid != 0)
                 .then(|| {
-                    crate::wayland::sway_ipc::list_windows().and_then(|_| {
-                        crate::wayland::window_geometry(xid)
-                            .map(|(window_x, window_y, _, _)| (window_x, window_y))
-                    })
+                    crate::wayland::sway_ipc::list_windows()
+                        .map(|_| ())
+                        .or_else(|| crate::wayland::umbriel_ipc::list_windows().map(|_| ()))
+                        .and_then(|()| {
+                            crate::wayland::window_geometry(xid)
+                                .map(|(window_x, window_y, _, _)| (window_x, window_y))
+                        })
                 })
                 .flatten()
         })
         .or_else(|| crate::wayland::shell_helper::window_origin(pid, xid))
         .or_else(|| title.and_then(crate::wayland::sway_ipc::window_origin_for_title))
+        .or_else(|| title.and_then(crate::wayland::umbriel_ipc::window_origin_for_title))
 }
 
 fn prefer_authoritative_wayland_origin(

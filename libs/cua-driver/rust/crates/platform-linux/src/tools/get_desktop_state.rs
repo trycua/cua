@@ -70,6 +70,10 @@ impl Tool for GetDesktopStateTool {
             let niri_frame = (crate::wayland::is_wayland() && crate::wayland::niri::is_session())
                 .then(|| crate::wayland::niri::desktop_snapshot().map(|snapshot| snapshot.frame))
                 .transpose()?;
+            let umbriel_frame = (crate::wayland::is_wayland()
+                && crate::wayland::umbriel_ipc::is_session())
+            .then(|| crate::wayland::umbriel_ipc::desktop_snapshot().map(|snapshot| snapshot.frame))
+            .transpose()?;
             // KWin and Mutter: the logical frame, read before the capture and
             // compared after it. Their capture is that frame at the largest
             // output scale, or already logical.
@@ -84,13 +88,17 @@ impl Tool for GetDesktopStateTool {
                     |hidden| {
                         // A multi-monitor layout is composed from the frame
                         // read above, so the image is exactly that frame.
-                        let (png, coverage) = match (&hyprland_plan, &niri_frame) {
-                            (Some(plan), _) if plan.composite => (
+                        let (png, coverage) = match (&hyprland_plan, &niri_frame, &umbriel_frame) {
+                            (Some(plan), _, _) if plan.composite => (
                                 crate::wayland::hyprland::compose_desktop_capture(&plan.frame)?,
                                 crate::capture::DisplayCoverage::Screen,
                             ),
-                            (_, Some(frame)) if frame.outputs.len() > 1 => (
+                            (_, Some(frame), _) if frame.outputs.len() > 1 => (
                                 crate::wayland::niri::compose_desktop_capture(frame)?,
+                                crate::capture::DisplayCoverage::Screen,
+                            ),
+                            (_, _, Some(frame)) => (
+                                crate::wayland::umbriel_ipc::compose_desktop_capture(frame)?,
                                 crate::capture::DisplayCoverage::Screen,
                             ),
                             _ => crate::capture::screenshot_display_bytes_with_coverage()?,
@@ -116,6 +124,8 @@ impl Tool for GetDesktopStateTool {
             } else if let Some(frame) = logical_frame {
                 (frame.width, frame.height)
             } else if let Some(frame) = &niri_frame {
+                (frame.width, frame.height)
+            } else if let Some(frame) = &umbriel_frame {
                 (frame.width, frame.height)
             } else if crate::wayland::is_wayland() {
                 crate::capture_action_frame::desktop_action_dimensions((native_w, native_h))?
@@ -170,6 +180,12 @@ impl Tool for GetDesktopStateTool {
                 anyhow::ensure!(
                     crate::wayland::niri::desktop_snapshot()?.frame == *frame,
                     "the niri output layout changed during get_desktop_state; call it again"
+                );
+                frame.rebase_windows(&mut windows);
+            } else if let Some(frame) = &umbriel_frame {
+                anyhow::ensure!(
+                    crate::wayland::umbriel_ipc::desktop_snapshot()?.frame == *frame,
+                    "the Umbriel output layout changed during get_desktop_state; call it again"
                 );
                 frame.rebase_windows(&mut windows);
             } else if let Some((compositor, frame)) = &logical_layout {

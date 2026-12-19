@@ -23,7 +23,8 @@ fn def() -> &'static ToolDef {
         name: "zoom".into(),
         description: "Capture a cropped JPEG of a window region (x1,y1)–(x2,y2) in screenshot \
             pixel coordinates, with 20% padding added on each side. The output image is at most \
-            500 px wide. Corners, not a size: x1,y1 is the top-left and x2,y2 the bottom-right (x,y,width,height is also accepted and converted).\n\n\
+            500 px wide, and optional `max_image_dimension` also caps its long edge (0 = no extra cap). \
+            Corners, not a size: x1,y1 is the top-left and x2,y2 the bottom-right (x,y,width,height is also accepted and converted).\n\n\
             After a zoom, pass `from_zoom=true` to click/type_text to auto-translate coordinates \
             back to full-window space. Coordinate actions return `screenshot_context_missing` \
             when no current snapshot contains a screenshot owned by this session. \
@@ -38,7 +39,8 @@ fn def() -> &'static ToolDef {
                 "x1": { "type": "number", "description": "Left edge of region in screenshot pixels." },
                 "y1": { "type": "number", "description": "Top edge of region in screenshot pixels." },
                 "x2": { "type": "number", "description": "Right edge of region in screenshot pixels." },
-                "y2": { "type": "number", "description": "Bottom edge of region in screenshot pixels." }
+                "y2": { "type": "number", "description": "Bottom edge of region in screenshot pixels." },
+                "max_image_dimension": cua_driver_core::tool_schema::zoom_max_image_dimension_schema()
             },
             "additionalProperties": false
         }),
@@ -80,6 +82,11 @@ impl Tool for ZoomTool {
                 None => return ToolResult::error("pid must be a 32-bit integer"),
             },
         };
+        let max_image_dimension =
+            match cua_driver_core::tool_args::parse_optional_max_image_dimension("zoom", &args) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
         let session_id = args.opt_str("_session_id");
         let (pid, screenshot) = match self.state.snapshots.screenshot_context_for_zoom(
             requested_pid,
@@ -119,7 +126,15 @@ impl Tool for ZoomTool {
         let state = self.state.clone();
         let result = tokio::task::spawn_blocking(move || {
             let png_bytes = crate::capture::screenshot_window_bytes(window_id)?;
-            cursor_overlay::capture_utils::crop_png_to_jpeg(&png_bytes, x1, y1, x2, y2, 500)
+            cursor_overlay::capture_utils::crop_png_to_jpeg_with_max_dim(
+                &png_bytes,
+                x1,
+                y1,
+                x2,
+                y2,
+                500,
+                max_image_dimension,
+            )
         })
         .await;
 
@@ -133,7 +148,8 @@ impl Tool for ZoomTool {
                         screenshot,
                         origin_x: crop.origin_x,
                         origin_y: crop.origin_y,
-                        scale_inv: crop.scale_inv,
+                        scale_inv_x: crop.scale_inv_x,
+                        scale_inv_y: crop.scale_inv_y,
                     },
                 ) {
                     return refusal;
@@ -175,5 +191,43 @@ mod tests {
         let required = def().input_schema["required"].as_array().unwrap();
         assert!(!required.iter().any(|field| field == "pid"));
         assert!(def().input_schema["properties"].get("pid").is_some());
+    }
+
+    #[test]
+    fn schema_exposes_optional_max_image_dimension() {
+        let required = def().input_schema["required"].as_array().unwrap();
+        assert!(!required.iter().any(|field| field == "max_image_dimension"));
+        let prop = &def().input_schema["properties"]["max_image_dimension"];
+        assert_eq!(prop["type"], "integer");
+        assert_eq!(prop["minimum"], 0);
+    }
+
+    #[tokio::test]
+    async fn invoke_rejects_invalid_max_image_dimension_before_snapshot_lookup() {
+        use cua_driver_core::tool::Tool;
+        let tool = super::ZoomTool {
+            state: std::sync::Arc::new(super::ToolState::default()),
+        };
+        for invalid in [
+            serde_json::json!(-1),
+            serde_json::json!("1568"),
+            serde_json::json!(1.5),
+        ] {
+            let res = tool
+                .invoke(serde_json::json!({
+                    "window_id": 1,
+                    "x1": 0,
+                    "y1": 0,
+                    "x2": 100,
+                    "y2": 100,
+                    "max_image_dimension": invalid,
+                }))
+                .await;
+            assert_eq!(res.is_error, Some(true));
+            assert_eq!(
+                res.structured_content.as_ref().unwrap()["code"],
+                "invalid_arguments"
+            );
+        }
     }
 }

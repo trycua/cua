@@ -83,10 +83,12 @@ async fn call<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
 /// Some toolkits (AccessKit-backed ones such as GPUI apps) implement only
 /// `GetRole` and the localized role name, so `GetRoleName` fails with
 /// `UnknownMethod`. `libatspi` falls back to `GetRole` in that case; do the
-/// same instead of reporting every element as having an empty role.
+/// same instead of reporting every element as having an empty role. A node
+/// that timed out on `GetRoleName` is not asked again.
 async fn accessible_role_name(acc: &AccessibleProxy<'_>) -> Option<Result<String, zbus::Error>> {
     match call(acc.get_role_name()).await {
         Some(Ok(name)) if !name.is_empty() => Some(Ok(name)),
+        None => None,
         role_name => match call(acc.get_role()).await {
             Some(Ok(role)) => Some(Ok(role.name().to_owned())),
             Some(Err(error)) => Some(Err(error)),

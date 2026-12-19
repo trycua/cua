@@ -1,0 +1,29 @@
+---
+title: aimlapi.com
+description: Use models served by aimlapi.com with Cua Driver through an OpenAI-compatible harness, or with the Cua Agent SDK through LiteLLM.
+icon: Layers
+---
+
+aimlapi.com serves Anthropic, Google, OpenAI, Qwen, GLM, and other model families from one OpenAI-compatible endpoint at `https://api.aimlapi.com/v1`. Point a harness at that endpoint, then connect the same harness to Cua Driver over MCP.
+
+| Start here when… | Recommended path |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| You use an OpenAI-compatible harness | Follow aimlapi.com's [quickstart](https://docs.aimlapi.com/quickstart/setting-up) to set the base URL and key, then [add Cua Driver over MCP](/cua-driver/guides/connect-your-agent#register-the-mcp-server) |
+| You use Codex | Configure Codex against the OpenAI-compatible endpoint, then [connect Codex to Cua Driver](/cua-driver/guides/codex) |
+| You already use the Cua Agent SDK | Pass a LiteLLM model string prefixed with `aiml/`, as shown below |
+
+Cua Driver supplies desktop state and actions. The harness owns the model connection, reasoning loop, and tool selection.
+
+## Cua Agent SDK
+
+The [deprecated `cua-agent` Python package](/cua-sdk/guides/cua-cloud-ended#deprecated-packages) can reach aimlapi.com through LiteLLM's `aiml` provider. It reads `AIML_API_KEY` and defaults to `https://api.aimlapi.com/v1`. Pass your existing computer tool as `computer` in the example below.
+
+```python skip="legacy-frozen"
+from cua_agent import ComputerAgent
+
+agent = ComputerAgent(model="aiml/alibaba/qwen3-vl-plus", tools=[computer])
+```
+
+`ComputerAgent` selects its agent loop by matching a regular expression against the whole model string, including the provider prefix. An id such as `aiml/anthropic/claude-sonnet-4.5` therefore selects the Anthropic hosted-tools loop, which expects the hosted `computer_20250124` tool. A chat-completions endpoint cannot run that hosted tool. Prefer an id that reaches a chat-completions loop, such as `aiml/alibaba/qwen3-vl-plus`, `aiml/z-ai/glm-4.5v`, or `aiml/openai/gpt-4o-mini`. The Qwen loop for `qwen3-vl-plus` uses the same generic VLM implementation as `gpt-4o-mini`. Both require the `qwen` extra (`pip install 'cua-agent[qwen]'`).
+
+Model ids change; check [aimlapi.com's model catalog](https://docs.aimlapi.com/api-overview/model-database/text-models) or `GET https://api.aimlapi.com/v1/models` for the current list. The catalog is served without authentication, so a successful request to it does not confirm that a key is valid.

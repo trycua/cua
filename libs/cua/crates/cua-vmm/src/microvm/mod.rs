@@ -3179,6 +3179,9 @@ impl Runtime for MicroVmRuntime {
         {
             crate::egress::check(self.cfg.vmm.backend(), &spec.egress)?;
         }
+        if self.cfg.vmm == Vmm::Firecracker {
+            crate::network::vm_localhost_ports(spec.network.as_ref()).map_err(VmmError::from)?;
+        }
         reject_gpu(self.cfg.vmm.backend(), spec, &[])?;
         if spec.arch.is_some_and(|a| a != Arch::host()) {
             return Err(VmmError::invalid(format!(
@@ -3648,6 +3651,9 @@ impl Runtime for MicroVmRuntime {
         settings: &crate::network::NetworkSettings,
     ) -> Result<crate::network::Applied> {
         settings.validate()?;
+        if self.cfg.vmm == Vmm::Firecracker {
+            crate::network::vm_localhost_ports(Some(settings)).map_err(VmmError::from)?;
+        }
         let lock = self.lock_for(name);
         let _g = lock.lock().await;
         let mut st = self.load(name)?;
@@ -4504,6 +4510,68 @@ mod tests {
         rt.reap_standbys().await;
         assert!(matches!(rt.load("sb-1"), Err(VmmError::NotFound(_))));
         assert!(rt.load("plain").is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn firecracker_refuses_all_localhost_ports_on_start_and_set_network() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = MicroVmRuntime::new(MicroVmConfig {
+            root: d.path().to_path_buf(),
+            vmm: Vmm::Firecracker,
+            ..Default::default()
+        });
+        let mut all_lh =
+            crate::network::NetworkSettings::preset(crate::network::NetworkPreset::Localhost);
+        all_lh.all_localhost_ports = true;
+
+        // `start` rejects `localhost:all` before creating any instance on disk.
+        let mut spec = StartSpec::new("vm-bad", ImageSource::oci("x"));
+        spec.network = Some(all_lh.clone());
+        let err = rt.start(&spec).await.unwrap_err().to_string();
+        assert!(err.contains("not all of them"), "{err}");
+        assert!(matches!(rt.load("vm-bad"), Err(VmmError::NotFound(_))));
+
+        // `set_network` rejects `localhost:all` without corrupting saved state.
+        let meta = SnapshotMeta {
+            name: "ck".into(),
+            source: None,
+            image: "img".into(),
+            base: "abc".into(),
+            base_format: BaseFormat::Ext4Dax,
+            cpus: 1,
+            memory_mb: 512,
+            disk_gb: 1,
+            ports: vec![],
+            boot: BootConfig::default(),
+            probes: vec![],
+            restrict_network: false,
+            egress: None,
+            network: Some(crate::network::NetworkSettings::internet()),
+            memory: false,
+            created_at: 0,
+            pinned: false,
+        };
+        let st = rt.new_state("vm1", &meta);
+        rt.save(&st).unwrap();
+
+        let err = rt
+            .set_network("vm1", &all_lh)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not all of them"), "{err}");
+        assert_eq!(
+            rt.load("vm1").unwrap().network,
+            Some(crate::network::NetworkSettings::internet())
+        );
+
+        // Explicit localhost ports remain allowed.
+        let mut explicit =
+            crate::network::NetworkSettings::preset(crate::network::NetworkPreset::Localhost);
+        explicit.localhost_ports = vec![5432];
+        assert!(rt.set_network("vm1", &explicit).await.is_ok());
+        assert_eq!(rt.load("vm1").unwrap().network, Some(explicit));
     }
 
     #[test]

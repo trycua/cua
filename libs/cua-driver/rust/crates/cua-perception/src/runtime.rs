@@ -295,36 +295,27 @@ fn recognize_line(
         return read(width);
     }
 
-    // A 320 px canvas gives the release model only 40 CTC steps.
-    let scaled = u64::from(crop.width()) * u64::from(height);
-    let canvas = u64::from(crop.height()) * u64::from(width);
-    let multiple = scaled.div_ceil(canvas).min(4) as u32;
-    let wider = (width * multiple).min(1280);
-    if wider <= width {
+    // The recognizer takes a dynamic width, so size the canvas to the crop's
+    // aspect ratio instead of squeezing the crop into the manifest canvas.
+    // Squeezing merges or drops characters on long lines, and a CTC decode of
+    // squeezed text can still look confident while being wrong.
+    let natural = (u64::from(crop.width()) * u64::from(height) / u64::from(crop.height().max(1)))
+        .min(u64::from(u32::MAX)) as u32;
+    let maximum = width.saturating_mul(4).min(1280).max(width);
+    let target = natural.clamp(width, maximum);
+    if target == width {
         return read(width);
     }
 
-    // Avoid squeezing very long lines into less than half their natural width.
-    let wide_first = multiple > 2;
-    let (first, second) = if wide_first {
-        (wider, width)
-    } else {
-        (width, wider)
-    };
-    let initial = read(first)?;
+    let initial = read(target)?;
     if initial.1 >= 0.98 && !initial.0.trim().is_empty() {
         return Ok(initial);
     }
-    let fallback = read(second)?;
-    let (original, wide) = if wide_first {
-        (fallback, initial)
+    let fallback = read(width)?;
+    if initial.1 > fallback.1 && !initial.0.trim().is_empty() {
+        Ok(initial)
     } else {
-        (initial, fallback)
-    };
-    if wide.1 > original.1 && !wide.0.trim().is_empty() {
-        Ok(wide)
-    } else {
-        Ok(original)
+        Ok(fallback)
     }
 }
 
@@ -611,7 +602,7 @@ mod tests {
         for (width, dynamic, expected) in [
             (320, true, 320),
             (800, false, 320),
-            (800, true, 960),
+            (800, true, 800),
             (8192, true, 1280),
         ] {
             let crop = RgbImage::new(width, 48);
@@ -640,7 +631,21 @@ mod tests {
         })
         .unwrap();
         assert_eq!(text, "100000");
-        assert_eq!(widths, [960]);
+        assert_eq!(widths, [800]);
+    }
+
+    #[test]
+    fn dynamic_width_follows_the_crop_aspect_ratio() {
+        for (crop_width, expected) in [(96, 320), (480, 480), (1920, 1280)] {
+            let crop = RgbImage::new(crop_width, 48);
+            let mut widths = Vec::new();
+            recognize_line(&crop, 320, 48, true, |tensor| {
+                widths.push(tensor.shape[3]);
+                Ok((String::new(), 0.0))
+            })
+            .unwrap();
+            assert_eq!(widths[0], expected, "crop width {crop_width}");
+        }
     }
 
     #[test]

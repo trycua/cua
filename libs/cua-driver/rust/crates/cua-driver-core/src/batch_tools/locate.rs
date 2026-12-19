@@ -382,11 +382,27 @@ impl Window {
     }
 }
 
+/// Fast-path element cap for `Locator` lookups before expanding to unbounded
+/// full-tree walks on a truncated miss.
+const FAST_LOCATE_MAX_ELEMENTS: usize = 300;
+
+/// Derive a sound case-insensitive `query` filter for `get_window_state` from
+/// an `ElementSpec`. Only uses `name` or `text` (never role-only specs, because
+/// `role_family()` folds cross-platform aliases).
+fn query_hint(spec: &ElementSpec) -> Option<&str> {
+    spec.name
+        .as_deref()
+        .or(spec.text.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// One accessibility read of a window.
 pub(crate) struct Read {
     pub window: Window,
     pub elements: Vec<Value>,
     pub markdown: String,
+    pub truncated: bool,
 }
 
 /// An element found by description.
@@ -699,6 +715,19 @@ impl<'a> Locator<'a> {
     /// One fresh accessibility read. It refreshes the window's element
     /// tokens, so the tokens it returns are the ones to act with.
     pub async fn read(&self, window: &Window) -> Result<Read, Miss> {
+        self.read_with(window, None, None).await
+    }
+
+    /// Targeted accessibility read used by `find_once` / `check_once`. Keeps
+    /// `full_output: true` so `since:"latest"` memory is untouched while
+    /// passing optional `query` and `max_elements` bounds to avoid 5,000-node
+    /// brute walks on large Electron / Chromium / web trees.
+    async fn read_with(
+        &self,
+        window: &Window,
+        query: Option<&str>,
+        max_elements: Option<usize>,
+    ) -> Result<Read, Miss> {
         if let Some(max_elements) = self.baseline_max_elements {
             let first = self
                 .baselined
@@ -720,18 +749,28 @@ impl<'a> Locator<'a> {
                     .await;
             }
         }
+        let mut args = json!({
+            "pid": window.pid,
+            "window_id": window.window_id,
+            "full_output": true,
+            "include_screenshot": false,
+        });
+        if let Some(obj) = args.as_object_mut() {
+            if let Some(q) = query {
+                obj.insert("query".to_owned(), Value::String(q.to_owned()));
+            }
+            if let Some(cap) = max_elements {
+                obj.insert("max_elements".to_owned(), json!(cap));
+            }
+        }
         let mut state = self
-            .call(
-                "get_window_state",
-                json!({
-                    "pid": window.pid,
-                    "window_id": window.window_id,
-                    "full_output": true,
-                    "include_screenshot": false,
-                }),
-            )
+            .call("get_window_state", args)
             .await
             .map_err(|error| Miss::new("read_failed", error).in_window(window))?;
+        let truncated = state
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         // Full trees can contain thousands of rows. Move the two fields
         // the locator consumes instead of cloning the entire projection.
         let elements = match state.get_mut("elements").map(Value::take) {
@@ -746,6 +785,7 @@ impl<'a> Locator<'a> {
             window: window.clone(),
             elements,
             markdown,
+            truncated,
         })
     }
 
@@ -791,9 +831,17 @@ impl<'a> Locator<'a> {
     async fn find_once(&self, spec: &WindowSpec, element: &ElementSpec) -> Result<Found, Miss> {
         let windows = self.search_windows(spec).await?;
         let mut best_miss: Option<(usize, Miss)> = None;
+        let q = query_hint(element);
         for window in &windows {
-            let read = self.read(window).await?;
-            match pick(&read, element) {
+            let mut read = self
+                .read_with(window, q, Some(FAST_LOCATE_MAX_ELEMENTS))
+                .await?;
+            let mut picked = pick(&read, element);
+            if matches!(&picked, Err(miss) if miss.code == "not_found") && read.truncated {
+                read = self.read_with(window, q, None).await?;
+                picked = pick(&read, element);
+            }
+            match picked {
                 Ok(found) => return Ok(found),
                 Err(miss) if miss.code == "ambiguous" || miss.code == "not_addressable" => {
                     return Err(miss.in_window(window))
@@ -839,15 +887,28 @@ impl<'a> Locator<'a> {
             Err(miss) => return Err(miss),
         };
         let mut best_miss: Option<(usize, Miss)> = None;
+        let q = query_hint(&check.element);
+        let fast_cap = if check.gone && q.is_none() {
+            None
+        } else {
+            Some(FAST_LOCATE_MAX_ELEMENTS)
+        };
         for window in &windows {
-            let read = match self.read(window).await {
+            let mut read = match self.read_with(window, q, fast_cap).await {
                 Ok(read) => read,
                 // A window that closed between the lookup and the read has
                 // no elements left.
                 Err(_) if check.gone => continue,
                 Err(miss) => return Err(miss),
             };
-            match evaluate(check, &read) {
+            let mut evaluated = evaluate(check, &read);
+            if !check.gone && evaluated.is_err() && read.truncated {
+                if let Ok(expanded) = self.read_with(window, q, None).await {
+                    read = expanded;
+                    evaluated = evaluate(check, &read);
+                }
+            }
+            match evaluated {
                 Ok(observed) if !check.gone => {
                     return Ok(Checked {
                         window: Some(window.clone()),
@@ -1659,6 +1720,7 @@ mod tests {
             },
             elements,
             markdown: markdown.to_owned(),
+            truncated: false,
         }
     }
 

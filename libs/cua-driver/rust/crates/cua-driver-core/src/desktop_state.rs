@@ -32,6 +32,8 @@ pub enum Event {
     Open(Window),
     Close(Window),
     Configure(Window),
+    /// The native window inventory or its stacking order changed.
+    WindowList,
     Modal(Window),
     Menu(Window, bool),
     Paint(u64),
@@ -51,6 +53,7 @@ pub struct DesktopSnapshot {
     pub sequence: u64,
     pub focus: Option<Window>,
     pub focus_epoch: u64,
+    pub windows_epoch: u64,
     pub menu: Option<Window>,
     pub paint: Option<(u64, u64)>,
 }
@@ -121,6 +124,16 @@ impl DesktopState {
             _ => {
                 view.epoch += 1;
                 let epoch = view.epoch;
+                if matches!(
+                    event,
+                    Event::WindowList
+                        | Event::Open(_)
+                        | Event::Close(_)
+                        | Event::Modal(_)
+                        | Event::Disconnected
+                ) {
+                    view.windows_epoch = epoch;
+                }
                 match event {
                     Event::Focus(window) => {
                         view.focus = Some(window);

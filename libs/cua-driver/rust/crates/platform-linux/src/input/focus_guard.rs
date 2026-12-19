@@ -54,33 +54,44 @@ const RESTORE_LIMIT: Duration = Duration::from_millis(100);
 /// Bound on the ancestor / transient walk when attributing a window to a pid.
 const OWNER_WALK_LIMIT: usize = 16;
 
-struct Atoms {
-    net_active_window: u32,
+pub(super) struct Atoms {
+    pub(super) net_active_window: u32,
     net_client_list_stacking: u32,
-    net_wm_pid: u32,
+    pub(super) net_wm_pid: u32,
     net_wm_name: u32,
     utf8_string: u32,
 }
 
-struct X {
-    conn: RustConnection,
-    root: Window,
-    atoms: Atoms,
+pub(super) struct X {
+    pub(super) conn: RustConnection,
+    pub(super) root: Window,
+    pub(super) atoms: Atoms,
 }
 
 impl X {
     fn open() -> Result<Self> {
+        Self::connect(false)
+    }
+
+    pub(super) fn connect(fenced: bool) -> Result<Self> {
         let (conn, screen) = RustConnection::connect(None)
             .map_err(|e| anyhow!("focus guard: cannot open DISPLAY: {e}"))?;
+        if fenced {
+            super::action::fence(conn.stream())?;
+        }
         let root = conn.setup().roots[screen].root;
-        let intern =
-            |name: &[u8]| -> Result<u32> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
+        // Resolve independent atoms in one round trip.
+        let active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?;
+        let stack = conn.intern_atom(false, b"_NET_CLIENT_LIST_STACKING")?;
+        let pid = conn.intern_atom(false, b"_NET_WM_PID")?;
+        let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
+        let utf8 = conn.intern_atom(false, b"UTF8_STRING")?;
         let atoms = Atoms {
-            net_active_window: intern(b"_NET_ACTIVE_WINDOW")?,
-            net_client_list_stacking: intern(b"_NET_CLIENT_LIST_STACKING")?,
-            net_wm_pid: intern(b"_NET_WM_PID")?,
-            net_wm_name: intern(b"_NET_WM_NAME")?,
-            utf8_string: intern(b"UTF8_STRING")?,
+            net_active_window: active.reply()?.atom,
+            net_client_list_stacking: stack.reply()?.atom,
+            net_wm_pid: pid.reply()?.atom,
+            net_wm_name: name.reply()?.atom,
+            utf8_string: utf8.reply()?.atom,
         };
         Ok(Self { conn, root, atoms })
     }
@@ -94,11 +105,19 @@ impl X {
             .unwrap_or_default()
     }
 
-    fn active_window(&self) -> Option<Window> {
-        self.window_property(self.root, self.atoms.net_active_window, 1)
-            .first()
-            .copied()
-            .filter(|w| *w != 0)
+    pub(super) fn first(&self, window: Window, atom: u32, kind: AtomEnum) -> Option<u32> {
+        let reply = self
+            .conn
+            .get_property(false, window, atom, kind, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        let value = reply.value32()?.next();
+        value.filter(|v| *v != 0)
+    }
+
+    pub(super) fn active_window(&self) -> Option<Window> {
+        self.first(self.root, self.atoms.net_active_window, AtomEnum::WINDOW)
     }
 
     fn client_list(&self) -> Vec<Window> {
@@ -109,7 +128,7 @@ impl X {
         self.client_list().last().copied().filter(|w| *w != 0)
     }
 
-    fn core_focus(&self) -> (Window, InputFocus) {
+    pub(super) fn core_focus(&self) -> (Window, InputFocus) {
         match self
             .conn
             .get_input_focus()
@@ -121,11 +140,8 @@ impl X {
         }
     }
 
-    fn window_pid(&self, window: Window) -> Option<u32> {
-        self.window_property(window, self.atoms.net_wm_pid, 1)
-            .first()
-            .copied()
-            .filter(|p| *p != 0)
+    pub(super) fn window_pid(&self, window: Window) -> Option<u32> {
+        self.first(window, self.atoms.net_wm_pid, AtomEnum::CARDINAL)
     }
 
     fn transient_for(&self, window: Window) -> Option<Window> {
@@ -194,7 +210,7 @@ impl X {
         None
     }
 
-    fn window_title(&self, window: Window) -> String {
+    pub(super) fn window_title(&self, window: Window) -> String {
         let read = |atom: u32, ty: u32| -> Option<String> {
             let reply = self
                 .conn
@@ -238,10 +254,10 @@ impl X {
 
     /// Mapped override-redirect children of the root: menus, combo popups,
     /// tooltips. Requests are pipelined so a busy desktop costs one round trip.
-    fn mapped_popups(&self) -> HashSet<Window> {
+    pub(super) fn mapped_popups(&self) -> Vec<Window> {
         let tree = match self.conn.query_tree(self.root).map(|c| c.reply()) {
             Ok(Ok(tree)) => tree,
-            _ => return HashSet::new(),
+            _ => return Vec::new(),
         };
         let cookies: Vec<_> = tree
             .children
@@ -613,7 +629,7 @@ impl FocusSnapshot {
             revert_to,
             active,
             stacking_top: x.stacking_top(),
-            popups: x.mapped_popups(),
+            popups: x.mapped_popups().into_iter().collect(),
             clients: x.client_list().into_iter().collect(),
             previous_owner,
         })
@@ -714,8 +730,8 @@ impl FocusSnapshot {
         let foreign =
             |w: Window| owner.is_some() && x.window_pid(w).is_some_and(|p| Some(p) != owner);
         x.mapped_popups()
-            .difference(&self.popups)
-            .copied()
+            .into_iter()
+            .filter(|w| !self.popups.contains(w))
             .filter(|w| !crate::overlay::is_x11_overlay_window(*w) && !x.passive_popup(*w))
             .filter(|w| !foreign(*w))
             .collect()

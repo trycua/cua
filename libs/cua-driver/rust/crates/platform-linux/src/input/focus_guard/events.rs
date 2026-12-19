@@ -159,10 +159,11 @@ impl Source {
                 XEvent::PropertyNotify(e) if e.window == self.x.root => {
                     if e.atom == self.list {
                         self.refresh()?;
+                        desktop().publish(Event::WindowList);
                     } else if e.atom == self.x.atoms.net_active_window {
                         self.focus();
                     } else if e.atom == self.x.atoms.net_client_list_stacking {
-                        desktop().publish(Event::Configure(Window::default()));
+                        desktop().publish(Event::WindowList);
                     }
                     continue;
                 }

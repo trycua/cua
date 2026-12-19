@@ -83,67 +83,30 @@ pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     list_windows_inner(filter_pid).unwrap_or_default()
 }
 
-/// Root client-list PropertyNotify subscription; dropping it ends the subscription.
-pub struct ClientListWatch {
-    conn: RustConnection,
-    lists: [Atom; 2],
-}
+/// Launchers share the same native subscription as input. Only window
+/// inventory changes (not cursor movement or title edits) end the wait.
+pub struct ClientListWatch(std::sync::atomic::AtomicU64);
 
 impl ClientListWatch {
-    /// Subscribe to root client-list changes; None without a usable X server.
     pub fn open() -> Option<Self> {
-        let (conn, screen_num) = RustConnection::connect(None).ok()?;
-        let root = conn.setup().roots.get(screen_num)?.root;
-        let lists = [
-            get_atom(&conn, "_NET_CLIENT_LIST").ok()?,
-            get_atom(&conn, "_NET_CLIENT_LIST_STACKING").ok()?,
-        ];
-        let events = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
-        conn.change_window_attributes(root, &events)
-            .ok()?
-            .check()
-            .ok()?;
-        Some(Self { conn, lists })
+        crate::input::focus_guard::events::start().ok()?;
+        Some(Self(
+            cua_driver_core::desktop_state::desktop()
+                .snapshot()
+                .windows_epoch
+                .into(),
+        ))
     }
 
-    /// Return on a client-list change or after timeout; a lost connection sleeps it out.
     pub fn wait(&self, timeout: std::time::Duration) {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let mut changed = false;
-            loop {
-                match self.conn.poll_for_event() {
-                    Ok(Some(x11rb::protocol::Event::PropertyNotify(event))) => {
-                        changed |= self.lists.contains(&event.atom);
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(_) => {
-                        std::thread::sleep(
-                            deadline.saturating_duration_since(std::time::Instant::now()),
-                        );
-                        return;
-                    }
-                }
-            }
-            if changed {
-                return;
-            }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return;
-            }
-            let mut fd = libc::pollfd {
-                fd: std::os::fd::AsRawFd::as_raw_fd(self.conn.stream()),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let timeout_ms =
-                i32::try_from(remaining.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
-            // SAFETY: `fd` is one initialized pollfd that outlives the call.
-            if unsafe { libc::poll(&mut fd, 1, timeout_ms) } == 0 {
-                return;
-            }
+        use std::sync::atomic::Ordering;
+        let seen = self.0.load(Ordering::Relaxed);
+        if let Some(epoch) = cua_driver_core::desktop_state::desktop()
+            .until(std::time::Instant::now() + timeout, |s| {
+                (s.windows_epoch > seen).then_some(s.windows_epoch)
+            })
+        {
+            self.0.fetch_max(epoch, Ordering::Relaxed);
         }
     }
 }
@@ -183,13 +146,18 @@ fn window_owner_matches(owner: Option<u32>, requested_pid: u32) -> bool {
 
 fn list_windows_inner(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
     let (conn, screen_num) = RustConnection::connect(None)?;
-    let screen = &conn.setup().roots[screen_num];
-    let root = screen.root;
+    list_windows_on(&conn, conn.setup().roots[screen_num].root, filter_pid)
+}
 
+pub(crate) fn list_windows_on(
+    conn: &RustConnection,
+    root: Window,
+    filter_pid: Option<u32>,
+) -> Result<Vec<WindowInfo>> {
     // Prefer _NET_CLIENT_LIST_STACKING; an unordered client list reports null z_index.
-    let (windows, source) = get_window_list(&conn, root)?;
+    let (windows, source) = get_window_list(conn, root)?;
 
-    let owners = OwnerResolver::new(&conn);
+    let owners = OwnerResolver::new(conn);
     let mut result = Vec::new();
     for xid in windows {
         let pid = owners.owner_pid(xid);
@@ -199,11 +167,11 @@ fn list_windows_inner(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
             }
         }
 
-        let title = get_window_title(&conn, xid).unwrap_or_default();
+        let title = get_window_title(conn, xid).unwrap_or_default();
         if !window_is_listable(source, &title) {
             continue;
         }
-        let app_name = get_window_class(&conn, xid)
+        let app_name = get_window_class(conn, xid)
             .map(|(instance, class)| if class.is_empty() { instance } else { class })
             .unwrap_or_default();
         let is_on_screen = conn

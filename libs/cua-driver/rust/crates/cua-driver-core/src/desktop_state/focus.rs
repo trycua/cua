@@ -184,11 +184,14 @@ impl Loan {
             }
             return;
         }
+        // A missing PID cannot hide a menu or modal on the guarded
+        // native id. This test can only veto input, never grant it.
+        let affects_target = |w: Window| own(w) || (w.id != 0 && w.id == target.id);
         let unchanged = self.ticket + 1 == epoch;
         match event {
             Event::Disconnected => self.revoke("desktop event stream disconnected"),
-            Event::Modal(w) if own(w) => self.revoke("target opened a modal window"),
-            Event::Menu(w, true) if own(w) => self.revoke("target opened a menu"),
+            Event::Modal(w) if affects_target(w) => self.revoke("target opened a modal window"),
+            Event::Menu(w, true) if affects_target(w) => self.revoke("target opened a menu"),
             Event::Close(w) if w.id == target.id => self.revoke("target closed"),
             Event::Focus(w) if w != Window::default() => {
                 let expected = if self.mode == Mode::Background {
@@ -206,9 +209,13 @@ impl Loan {
                     self.ticket = epoch;
                 }
             }
-            // A changed surface needs another native proof before input.
+            // A cleared selection, an unassigned modal/menu or a changed
+            // surface needs another native proof before input. A later
+            // focus notification cannot repair this ticket.
+            Event::Focus(_) => {}
+            Event::Modal(w) | Event::Menu(w, true) if w.pid == 0 => {}
             Event::Configure(w) if w.id == target.id => {}
-            Event::Open(w) if own(w) => {}
+            Event::Open(w) if affects_target(w) => {}
             _ if unchanged => self.ticket = epoch,
             _ => {}
         }
@@ -880,7 +887,9 @@ mod tests {
         for event in [
             Event::Focus(PRIOR),
             Event::Modal(TARGET),
+            Event::Modal(Window { pid: 0, ..TARGET }),
             Event::Menu(TARGET, true),
+            Event::Menu(Window { pid: 0, ..TARGET }, true),
             Event::Disconnected,
             Event::Close(TARGET),
         ] {
@@ -906,6 +915,21 @@ mod tests {
         let state = hub.lock();
         assert_eq!(state.view.epoch, 2);
         assert_eq!(state.loan.as_ref().unwrap().ticket, 0);
+    }
+
+    #[test]
+    fn a_cleared_selection_or_unknown_menu_needs_new_native_proof() {
+        for change in [
+            Event::Focus(Window::default()),
+            Event::Modal(Window::default()),
+            Event::Menu(Window::default(), true),
+        ] {
+            let mut held = loan(Instant::now());
+            held.observe(change, 1);
+            held.observe(Event::Focus(TARGET), 2);
+            assert_eq!(held.ticket, 0, "{change:?}");
+            assert_eq!(held.phase, Phase::Holding);
+        }
     }
 
     #[test]

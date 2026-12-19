@@ -406,13 +406,15 @@ async fn a_named_target_that_appears_late_is_waited_for() {
 }
 
 #[tokio::test]
-async fn short_wait_rechecks_a_transition_but_zero_timeout_reads_once() {
+async fn short_wait_rechecks_a_transition_but_zero_timeout_does_not_poll() {
     for timeout in [0, 90] {
         let harness = Harness::new();
         {
             let mut ui = harness.ui.lock().unwrap();
             ui.screen = 1;
-            ui.finish_delay_reads = 1;
+            // A zero timeout's one query read and its final plain read both
+            // miss; the short wait finds it on its second query read.
+            ui.finish_delay_reads = if timeout == 0 { 2 } else { 1 };
         }
         let result = harness
             .run(json!({"steps": [
@@ -422,7 +424,10 @@ async fn short_wait_rechecks_a_transition_but_zero_timeout_reads_once() {
         let report = result.structured_content.unwrap();
         if timeout == 0 {
             assert_eq!(report["steps"][0]["code"], "not_found");
-            assert_eq!(harness.calls("get_window_state").len(), 1);
+            let reads = harness.calls("get_window_state");
+            assert_eq!(reads.len(), 2, "{reads:?}");
+            assert_eq!(reads[0]["query"], "Finish");
+            assert!(reads[1].get("query").is_none(), "{reads:?}");
         } else {
             assert_eq!(report["steps"][0]["wait_for"]["ok"], true);
             assert_eq!(harness.calls("get_window_state").len(), 2);

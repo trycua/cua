@@ -12,7 +12,8 @@
 //!
 //! Lookup reads ask for `full_output`, which the `since` snapshot memory does
 //! not remember, so they never become the baseline of the caller's next
-//! `since:"latest"` diff.
+//! `since:"latest"` diff. A lookup by `name` or `text` first reads only the
+//! rows matching it (see [`Lookup`]); a role-only lookup reads the whole tree.
 
 use std::time::{Duration, Instant};
 
@@ -382,19 +383,34 @@ impl Window {
     }
 }
 
-/// Fast-path element cap for `Locator` lookups before expanding to unbounded
-/// full-tree walks on a truncated miss.
+/// Matching rows a [`Lookup::Query`] read asks for first.
 const FAST_LOCATE_MAX_ELEMENTS: usize = 300;
 
-/// Derive a sound case-insensitive `query` filter for `get_window_state` from
-/// an `ElementSpec`. Only uses `name` or `text` (never role-only specs, because
-/// `role_family()` folds cross-platform aliases).
+/// A case-insensitive `query` every element `spec` can match contains: its
+/// `name` or `text`. None for a role-only spec, since roles fold across
+/// platforms.
 fn query_hint(spec: &ElementSpec) -> Option<&str> {
     spec.name
         .as_deref()
         .or(spec.text.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+/// How a lookup reads a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup<'q> {
+    /// The whole tree.
+    Plain,
+    /// Rows matching the query, at most [`FAST_LOCATE_MAX_ELEMENTS`] of them;
+    /// when that read is cut, all of them.
+    Query(&'q str),
+}
+
+impl<'q> Lookup<'q> {
+    fn for_spec(spec: &'q ElementSpec) -> Self {
+        query_hint(spec).map_or(Self::Plain, Self::Query)
+    }
 }
 
 /// One accessibility read of a window.
@@ -718,10 +734,27 @@ impl<'a> Locator<'a> {
         self.read_with(window, None, None).await
     }
 
-    /// Targeted accessibility read used by `find_once` / `check_once`. Keeps
-    /// `full_output: true` so `since:"latest"` memory is untouched while
-    /// passing optional `query` and `max_elements` bounds to avoid 5,000-node
-    /// brute walks on large Electron / Chromium / web trees.
+    /// A lookup read of `window`. A cut [`Lookup::Query`] read is
+    /// discarded for an uncapped one, since a prefix of the matches can
+    /// pick a different element than all of them.
+    async fn read_for(&self, window: &Window, lookup: Lookup<'_>) -> Result<Read, Miss> {
+        match lookup {
+            Lookup::Plain => self.read(window).await,
+            Lookup::Query(query) => {
+                let read = self
+                    .read_with(window, Some(query), Some(FAST_LOCATE_MAX_ELEMENTS))
+                    .await?;
+                if read.truncated {
+                    self.read_with(window, Some(query), None).await
+                } else {
+                    Ok(read)
+                }
+            }
+        }
+    }
+
+    /// One `full_output` read, optionally filtered by `query` and capped at
+    /// `max_elements`.
     async fn read_with(
         &self,
         window: &Window,
@@ -798,10 +831,11 @@ impl<'a> Locator<'a> {
     ) -> Result<Found, Miss> {
         let started = Instant::now();
         let deadline = (started + timeout).min(self.deadline);
+        let lookup = Lookup::for_spec(element);
         let mut misses = 0;
         loop {
             let read_started = Instant::now();
-            let attempt = self.find_once(window, element).await;
+            let attempt = self.find_once(window, element, lookup).await;
             match attempt {
                 Ok(found) => return Ok(found),
                 Err(miss) if !miss.worth_waiting() => return Err(miss),
@@ -812,6 +846,15 @@ impl<'a> Locator<'a> {
                         now - read_started,
                         deadline.saturating_duration_since(now),
                     ) else {
+                        // A last unfiltered pass, so a label the query
+                        // cannot see is still found and the miss names
+                        // the nearest elements of the whole tree.
+                        if lookup != Lookup::Plain && Instant::now() < self.deadline {
+                            match self.find_once(window, element, Lookup::Plain).await {
+                                Ok(found) => return Ok(found),
+                                Err(plain) => miss = plain,
+                            }
+                        }
                         let waited = started.elapsed().as_millis();
                         if waited > 0 {
                             miss.message = format!("{} (waited {waited} ms)", miss.message);
@@ -828,20 +871,17 @@ impl<'a> Locator<'a> {
     /// One pass over the windows `spec` names: the first window holding a
     /// unique match wins. When none does, the miss comes from the window
     /// with the most elements, whose nearest matches are the useful ones.
-    async fn find_once(&self, spec: &WindowSpec, element: &ElementSpec) -> Result<Found, Miss> {
+    async fn find_once(
+        &self,
+        spec: &WindowSpec,
+        element: &ElementSpec,
+        lookup: Lookup<'_>,
+    ) -> Result<Found, Miss> {
         let windows = self.search_windows(spec).await?;
         let mut best_miss: Option<(usize, Miss)> = None;
-        let q = query_hint(element);
         for window in &windows {
-            let mut read = self
-                .read_with(window, q, Some(FAST_LOCATE_MAX_ELEMENTS))
-                .await?;
-            let mut picked = pick(&read, element);
-            if matches!(&picked, Err(miss) if miss.code == "not_found") && read.truncated {
-                read = self.read_with(window, q, None).await?;
-                picked = pick(&read, element);
-            }
-            match picked {
+            let read = self.read_for(window, lookup).await?;
+            match pick(&read, element) {
                 Ok(found) => return Ok(found),
                 Err(miss) if miss.code == "ambiguous" || miss.code == "not_addressable" => {
                     return Err(miss.in_window(window))
@@ -867,11 +907,14 @@ impl<'a> Locator<'a> {
 
     /// One pass of a check over the windows it names. A presence check
     /// holds when any window satisfies it; `gone` holds when none shows it.
+    /// A window whose query read lacks the element is read again in full
+    /// before it counts as clear.
     async fn check_once(
         &self,
         check: &Check,
         spec: &WindowSpec,
         started: Instant,
+        lookup: Lookup<'_>,
     ) -> Result<Checked, Miss> {
         let windows = match self.search_windows(spec).await {
             Ok(windows) => windows,
@@ -887,14 +930,8 @@ impl<'a> Locator<'a> {
             Err(miss) => return Err(miss),
         };
         let mut best_miss: Option<(usize, Miss)> = None;
-        let q = query_hint(&check.element);
-        let fast_cap = if check.gone && q.is_none() {
-            None
-        } else {
-            Some(FAST_LOCATE_MAX_ELEMENTS)
-        };
         for window in &windows {
-            let mut read = match self.read_with(window, q, fast_cap).await {
+            let mut read = match self.read_for(window, lookup).await {
                 Ok(read) => read,
                 // A window that closed between the lookup and the read has
                 // no elements left.
@@ -902,11 +939,12 @@ impl<'a> Locator<'a> {
                 Err(miss) => return Err(miss),
             };
             let mut evaluated = evaluate(check, &read);
-            if !check.gone && evaluated.is_err() && read.truncated {
-                if let Ok(expanded) = self.read_with(window, q, None).await {
-                    read = expanded;
-                    evaluated = evaluate(check, &read);
-                }
+            if check.gone && evaluated.is_ok() && lookup != Lookup::Plain {
+                read = match self.read(window).await {
+                    Ok(read) => read,
+                    Err(_) => continue,
+                };
+                evaluated = evaluate(check, &read);
             }
             match evaluated {
                 Ok(observed) if !check.gone => {
@@ -954,10 +992,11 @@ impl<'a> Locator<'a> {
         };
         let started = Instant::now();
         let deadline = (started + check.timeout).min(self.deadline);
+        let lookup = Lookup::for_spec(&check.element);
         let mut misses = 0;
         loop {
             let read_started = Instant::now();
-            let outcome = self.check_once(check, &window_spec, started).await;
+            let outcome = self.check_once(check, &window_spec, started, lookup).await;
             match outcome {
                 Ok(checked) => return Ok(checked),
                 Err(miss) if !miss.worth_waiting() => return Err(miss),
@@ -968,6 +1007,16 @@ impl<'a> Locator<'a> {
                         now - read_started,
                         deadline.saturating_duration_since(now),
                     ) else {
+                        // A last unfiltered pass, as in `find`.
+                        if lookup != Lookup::Plain && Instant::now() < self.deadline {
+                            match self
+                                .check_once(check, &window_spec, started, Lookup::Plain)
+                                .await
+                            {
+                                Ok(checked) => return Ok(checked),
+                                Err(plain) => miss = plain,
+                            }
+                        }
                         miss.message = format!(
                             "{} (checked for {} ms)",
                             miss.message,

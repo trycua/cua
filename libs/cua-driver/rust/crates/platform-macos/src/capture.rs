@@ -560,16 +560,43 @@ fn build_window_capture_plan(
         );
     }
 
-    // Desktop-independent window filter (captures only the specified window):
-    // https://developer.apple.com/documentation/screencapturekit/sccontentfilter/init(desktopindependentwindow:)
-    let filter = SCContentFilter::create().with_window(&window).build();
+    // A desktop-independent window filter (`init(desktopIndependentWindow:)`)
+    // composites the parent window and shrinks it into the child's bounds when
+    // targeting an attached macOS sheet or Chromium/Electron modal child
+    // window (trycua/cua#9254), leaving pixel coordinates off target and
+    // padding the rest of the frame with transparency/black. When the window
+    // is on screen and fits within a single display, capture only that window
+    // through a display filter cropped to its display-local frame; fall back
+    // to the desktop-independent filter when it is off screen or straddles
+    // displays.
+    let display_crop = window
+        .is_on_screen()
+        .then(|| {
+            content.displays().into_iter().find_map(|display| {
+                source_rect_on_display(frame, display.frame()).map(|rect| (display, rect))
+            })
+        })
+        .flatten();
+
+    let (filter, source_rect) = match &display_crop {
+        Some((display, rect)) => (
+            SCContentFilter::create()
+                .with_display(display)
+                .with_including_windows(&[&window])
+                .build(),
+            Some(*rect),
+        ),
+        None => (SCContentFilter::create().with_window(&window).build(), None),
+    };
 
     // Pixel output size = content_rect * point_pixel_scale (macOS 14+ filter info).
+    // For a display-cropped window filter, `filter.content_rect()` spans the
+    // whole display rather than the cropped window, so use the window's frame.
     // https://docs.rs/screencapturekit/6.0.1/screencapturekit/
     let scale = f64::from(filter.point_pixel_scale());
     let (width_pts, height_pts) = {
         let rect = filter.content_rect();
-        if content_rect_usable(rect) {
+        if source_rect.is_none() && content_rect_usable(rect) {
             (rect.size.width, rect.size.height)
         } else {
             (frame.size.width, frame.size.height)
@@ -579,13 +606,36 @@ fn build_window_capture_plan(
     let out_w = rounded_pixel_dim(width_pts * scale, "width")?;
     let out_h = rounded_pixel_dim(height_pts * scale, "height")?;
 
-    let config = window_capture_config(out_w, out_h);
+    let config = window_capture_config_for_rect(out_w, out_h, source_rect);
 
     Ok(std::sync::Arc::new(WindowCapturePlan {
         filter,
         config,
         identity: expected_identity,
     }))
+}
+
+/// `frame` in `display`'s own coordinates, or `None` unless the display
+/// holds all of it.
+fn source_rect_on_display(
+    frame: screencapturekit::cg::CGRect,
+    display: screencapturekit::cg::CGRect,
+) -> Option<screencapturekit::cg::CGRect> {
+    if !content_rect_usable(frame) || !content_rect_usable(display) {
+        return None;
+    }
+    let inside = frame.origin.x >= display.origin.x
+        && frame.origin.y >= display.origin.y
+        && frame.origin.x + frame.size.width <= display.origin.x + display.size.width
+        && frame.origin.y + frame.size.height <= display.origin.y + display.size.height;
+    inside.then(|| {
+        screencapturekit::cg::CGRect::new(
+            frame.origin.x - display.origin.x,
+            frame.origin.y - display.origin.y,
+            frame.size.width,
+            frame.size.height,
+        )
+    })
 }
 
 /// Output configuration for a single-window capture.
@@ -606,6 +656,18 @@ fn window_capture_config(
         .with_width(out_w)
         .with_height(out_h)
         .with_shows_cursor(false)
+}
+
+fn window_capture_config_for_rect(
+    out_w: u32,
+    out_h: u32,
+    source_rect: Option<screencapturekit::cg::CGRect>,
+) -> screencapturekit::prelude::SCStreamConfiguration {
+    let config = window_capture_config(out_w, out_h);
+    match source_rect {
+        Some(rect) => config.with_source_rect(rect),
+        None => config,
+    }
 }
 
 /// Single-frame capture from an existing plan, kept as raw RGBA pixels.
@@ -1464,6 +1526,53 @@ mod tests {
 
     fn png(bytes: Vec<u8>) -> CapturedImage {
         CapturedImage::Png(bytes)
+    }
+
+    /// Regression for trycua/cua#9254: display-local crop coordinates must
+    /// translate secondary-display origins and reject straddling or degenerate
+    /// frames so those fall back to the desktop-independent window filter.
+    #[test]
+    fn source_rect_on_display_translates_contained_frames_and_rejects_straddling() {
+        use screencapturekit::cg::CGRect;
+        let secondary = CGRect::new(-1920.0, 0.0, 1920.0, 1080.0);
+        let dialog = CGRect::new(-1650.0, 179.0, 448.0, 144.0);
+        let rect = source_rect_on_display(dialog, secondary).expect("dialog inside display");
+        assert_eq!(
+            (
+                rect.origin.x,
+                rect.origin.y,
+                rect.size.width,
+                rect.size.height
+            ),
+            (270.0, 179.0, 448.0, 144.0)
+        );
+
+        let straddling = CGRect::new(-100.0, 179.0, 448.0, 144.0);
+        assert!(source_rect_on_display(straddling, secondary).is_none());
+
+        let zero_sized = CGRect::new(10.0, 10.0, 0.0, 144.0);
+        assert!(
+            source_rect_on_display(zero_sized, CGRect::new(0.0, 0.0, 1728.0, 1117.0)).is_none()
+        );
+    }
+
+    #[test]
+    fn window_capture_config_for_rect_sets_source_rect_without_cursor() {
+        use screencapturekit::cg::CGRect;
+        let crop = CGRect::new(408.0, 163.0, 448.0, 144.0);
+        let config = window_capture_config_for_rect(896, 288, Some(crop));
+        assert!(!config.shows_cursor());
+        assert_eq!((config.width(), config.height()), (896, 288));
+        let actual = config.source_rect();
+        assert_eq!(
+            (
+                actual.origin.x,
+                actual.origin.y,
+                actual.size.width,
+                actual.size.height
+            ),
+            (408.0, 163.0, 448.0, 144.0)
+        );
     }
 
     /// Regression for trycua/cua#5476: with the pointer outside the window,

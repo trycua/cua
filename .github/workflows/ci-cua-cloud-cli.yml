@@ -1,0 +1,70 @@
+name: "CI: cua-cloud-cli"
+
+on:
+  pull_request:
+    paths:
+      - "libs/cua-cloud-cli/**"
+      - ".github/workflows/ci-cua-cloud-cli.yml"
+  merge_group:
+  push:
+    branches: [main]
+    paths:
+      - "libs/cua-cloud-cli/**"
+      - ".github/workflows/ci-cua-cloud-cli.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CUA_TELEMETRY: "0"
+  DO_NOT_TRACK: "1"
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_BUILD_JOBS: "4"
+
+concurrency:
+  group: ci-cua-cloud-cli-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quick:
+    name: quick
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    uses: ./.github/workflows/ci-quick.yml
+
+  rust:
+    name: Rust (${{ matrix.os }})
+    needs: quick
+    if: ${{ !failure() && !cancelled() && (needs.quick.outputs.skip != 'true') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26, windows-latest]
+    defaults:
+      run:
+        working-directory: libs/cua-cloud-cli
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy, rustfmt
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: libs/cua-cloud-cli
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-targets

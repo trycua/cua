@@ -2852,7 +2852,11 @@ impl ToolRegistry {
         if has_adapter(crate::security_prompt::ADAPTER_ID) {
             crate::security_prompt::PromptInput::for_mode(context.mode()).stamp(&mut args);
         }
-        crate::tool_activity::note_tool_activity();
+        // Ending a session is cleanup, not agent work. `cua-driver mcp` ends one
+        // on every connect, when its compatibility check closes.
+        if resolved_name != "end_session" {
+            crate::tool_activity::note_tool_activity();
+        }
         let invoke = async {
             let invoke = tool.invoke(args.clone());
             if cua_driver_contract::is_desktop_action_result_tool(resolved_name) {

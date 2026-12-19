@@ -195,7 +195,9 @@ impl LateReports {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace(pending)
-            .filter(|previous| previous.owner.as_deref() == owner && previous.pid == pid)
+            .filter(|previous| {
+                previous.owner.as_deref() == owner && previous.pid.is_some() && previous.pid == pid
+            })
             .and_then(|previous| previous.change.get().cloned())
             .filter(|(at, _)| at.elapsed() <= Duration::from_secs(10));
         let mut result = REPORTER.scope(reporter, action).await;
@@ -472,5 +474,18 @@ mod tests {
                 .await;
             assert!(matches!(&next.content[0], Content::Text {text, ..} if text == "next"));
         }
+        // Unknown target PIDs must never cross-match (None == None).
+        let mut unknown_tail = LateReporter::default();
+        reports
+            .observe(Some("caller"), None, async {
+                unknown_tail = LateReporter::current();
+                ToolResult::text("sent")
+            })
+            .await;
+        unknown_tail.record("appeared: other app dialog".into());
+        let unrelated = reports
+            .observe(Some("caller"), None, async { ToolResult::text("sent") })
+            .await;
+        assert!(matches!(&unrelated.content[0], Content::Text { text, .. } if text == "sent"));
     }
 }

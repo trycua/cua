@@ -87,3 +87,11 @@ cua-driver/desktop_state.tla	desktop_state_foreign.cfg	BackgroundGuard
 cua-driver/desktop_state.tla	desktop_state_reuse_guard.cfg	RetiredGuardIsInert
 cua-driver/desktop_state.tla	desktop_state_ack_busy.cfg	CancellationDrained
 cua-driver/desktop_state.tla	desktop_state_passive_redirect.cfg	BackgroundGuard
+cua-driver/desktop_watch.tla	desktop_watch.cfg	pass
+cua-driver/desktop_watch.tla	desktop_watch_late_arm.cfg	NoLostWake
+cua-driver/desktop_watch.tla	desktop_watch_drop_wake.cfg	NoLostWake
+cua-driver/desktop_watch.tla	desktop_watch_partial.cfg	OrderedOrRefresh
+cua-driver/desktop_watch.tla	desktop_watch_reverse.cfg	OrderedOrRefresh
+cua-driver/desktop_watch.tla	desktop_watch_foreign_frame.cfg	ScopedFrames
+cua-driver/desktop_watch.tla	desktop_watch_rebase.cfg	StableActorAnchor
+cua-driver/desktop_watch.tla	desktop_watch_paint_epoch.cfg	OnlyStructureChangesEpoch

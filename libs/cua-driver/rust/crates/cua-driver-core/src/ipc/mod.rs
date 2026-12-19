@@ -6,13 +6,12 @@
 //! [`LocalIpcClient`] is the one synchronous client: the daemon request path
 //! and the SDK's trusted service session both send newline-delimited JSON
 //! through it, with the same connect retry, poll slices and deadline on every
-//! OS. [`LocalIpcStream`] is the async connection the MCP proxy and the MCP
-//! envelope relay hold open. Framing beyond one line per message, and the
-//! request protocol itself, belong to the callers.
+//! OS. [`LocalIpcStream`] is the async connection for [`lanes`] and the
+//! separately negotiated MCP envelope relay.
 
+pub mod lanes;
 #[cfg(windows)]
 mod windows;
-pub mod lanes;
 
 use std::pin::Pin;
 use std::task::{Context, Poll};

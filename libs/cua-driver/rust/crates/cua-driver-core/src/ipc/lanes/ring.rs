@@ -29,11 +29,12 @@ pub struct TargetEpoch(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[repr(u32)]
 pub enum PixelFormat {
-    Bgra,
-    Jpeg,
-    Png,
-    H264,
+    Bgra = 0,
+    Jpeg = 1,
+    Png = 2,
+    H264 = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

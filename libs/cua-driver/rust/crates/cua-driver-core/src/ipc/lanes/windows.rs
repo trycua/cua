@@ -163,3 +163,18 @@ pub(super) fn open(id: &ReadHandle) -> Result<Mapping> {
     };
     Mapping::map(handle, FILE_MAP_READ)
 }
+
+#[cfg(test)]
+#[test]
+fn reader_can_open_only_read_access_and_last_drop_deletes_the_mapping() {
+    let (producer, id) = create().unwrap();
+    let reader = open(&id).unwrap();
+    let name = name(&id);
+    // SAFETY: the local name is NUL-terminated for the duration of the call.
+    let write = unsafe { OpenFileMappingW(FILE_MAP_WRITE.0, false, PCWSTR(name.as_ptr())) };
+    assert!(write.is_err(), "subsequent open requested write access");
+    drop(producer);
+    assert!(open(&id).is_ok());
+    drop(reader);
+    assert!(open(&id).is_err());
+}

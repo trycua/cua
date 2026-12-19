@@ -46,7 +46,7 @@ fn invalid_params(req: &Request, message: &str) -> Response {
     Response::error(req.id.clone().unwrap_or(Value::Null), -32602, message)
 }
 
-fn valid_request_id(req: &Request) -> bool {
+pub fn valid_request_id(req: &Request) -> bool {
     req.id
         .as_ref()
         .is_some_and(|id| id.is_string() || id.as_i64().is_some() || id.as_u64().is_some())

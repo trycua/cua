@@ -62,8 +62,8 @@ Interrupt == /\ Open /\ 1 \in pending /\ ~stopped
              /\ pending' = IF Mutation = "late" THEN pending ELSE pending \ {1}
              /\ UNCHANGED <<life,finished,events,producer,consumer>>
 
-\* Generation 0 here means unpublished / being overwritten. The production
-\* counter also distinguishes the busy generations. No generation reuse.
+\* Generation 0 means unpublished / being overwritten. The producer
+\* never reuses a published (nonzero) generation.
 NextSlot == IF Mutation = "wrong_slot" /\ seq = 2 THEN 2 ELSE Slot(seq + 1)
 Begin == /\ Open /\ seq < 3 /\ writing = 0
          /\ Mutation # "wait_reader" \/ reading = 0 \/ Slot(want) # NextSlot

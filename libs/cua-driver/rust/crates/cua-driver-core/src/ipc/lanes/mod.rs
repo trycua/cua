@@ -38,8 +38,15 @@ pub const MAX_REPLY: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Surface {
-    Tools { text_only: bool },
-    Live { pid: Option<u32>, foreground: bool },
+    /// A direct CLI call. No proxy approval or caller-provided transport id.
+    Cli,
+    Tools {
+        text_only: bool,
+    },
+    Live {
+        pid: Option<u32>,
+        foreground: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

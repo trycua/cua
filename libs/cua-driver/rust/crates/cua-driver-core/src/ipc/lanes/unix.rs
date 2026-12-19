@@ -126,7 +126,7 @@ pub(super) async fn receive(socket: &UnixStream) -> io::Result<(u8, Option<ReadH
                     for fd in fds {
                         #[cfg(not(target_os = "linux"))]
                         rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
-                        if byte != [b' '] || received.replace(fd).is_some() {
+                        if byte[0] != b' ' || received.replace(fd).is_some() {
                             return Err(io::ErrorKind::InvalidData.into());
                         }
                     }

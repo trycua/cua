@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.78](https://github.com/trycua/cua/compare/cua-spaces-v0.41.77...cua-spaces-v0.41.78) (2026-12-19)
+
+
+### Bug Fixes
+
+* **deps:** remediate open High/Critical Dependabot alerts (litellm, dhcp) and clear Medium Python lockfile alerts [CUA-5212] ([#9759](https://github.com/trycua/cua/issues/9759)) ([cbc91d3](https://github.com/trycua/cua/commit/cbc91d3ab2a93b615a37df27f266eb955e5ba1df))
+
 ## [0.41.77](https://github.com/trycua/cua/compare/cua-spaces-v0.41.76...cua-spaces-v0.41.77) (2026-12-18)
 
 

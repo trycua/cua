@@ -281,6 +281,14 @@ impl Camera {
             || self.lease.borrow().elapsed() >= IDLE
     }
 
+    /// Stream exit and lease expiry both publish the terminal film state.
+    /// A worker panic closes the sender, which also ends this wait.
+    pub async fn wait_for_end(&self) {
+        if !self.ended() {
+            let _ = self.film.clone().wait_for(|film| film.ended).await;
+        }
+    }
+
     /// Bind a new view's frame. True for the first view of this watch.
     pub fn renew(&mut self, frame: &Value) -> bool {
         self.view_sequence = self.film.borrow().sequence;

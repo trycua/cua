@@ -91,6 +91,7 @@ pub(crate) fn watch(_: Window) {
                     )
                 });
                 if hooks.iter().all(|hook| !hook.0.is_null()) && ready.send(()).is_ok() {
+                    desktop().publish(Event::Connected);
                     let mut message = MSG::default();
                     while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                         let _ = DispatchMessageW(&message);

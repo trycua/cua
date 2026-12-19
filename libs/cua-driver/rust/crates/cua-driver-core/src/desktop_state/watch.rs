@@ -6,7 +6,7 @@
 
 use super::{DesktopSnapshot, DesktopState, Event};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// A producer-owned immutable frame. Clones pin the same allocation (or
@@ -69,6 +69,19 @@ impl DesktopWatch<'_> {
         self.cursor
     }
 
+    /// A structural wait ignores cursor and paint traffic. On a desktop
+    /// without native notifications, the caller supplies its fallback
+    /// interval. The deadline is fixed before waiting, even under repaint.
+    pub async fn structure_changed(&mut self, fallback: Duration) {
+        let before = self.cursor;
+        let change = async { while self.changed().await.snapshot.epoch == before.epoch {} };
+        if before.connected {
+            change.await;
+        } else {
+            let _ = tokio::time::timeout(fallback, change).await;
+        }
+    }
+
     /// Cancel-safe. A subscriber never holds up the native event producer.
     pub async fn changed(&mut self) -> DesktopUpdate {
         loop {
@@ -117,6 +130,27 @@ impl Repaint {
 mod tests {
     use super::*;
     use crate::desktop_state::{desktop, Window};
+
+    #[tokio::test]
+    async fn a_structural_wait_ignores_damage_and_observes_disconnect() {
+        let state = DesktopState::default();
+        state.publish(Event::Connected);
+        let mut watch = state.subscribe();
+        state.publish(Event::Paint(7));
+        state.publish(Event::Cursor);
+        let wait = watch.structure_changed(Duration::ZERO);
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("paint or fallback woke a connected watch"),
+            _ = tokio::task::yield_now() => {}
+        }
+        state.publish(Event::Disconnected);
+        wait.await;
+        assert!(!state.snapshot().connected);
+        let mut offline = state.subscribe();
+        offline.structure_changed(Duration::ZERO).await;
+    }
 
     #[tokio::test]
     async fn subscriptions_recover_after_overflow_and_coalesce_paint() {

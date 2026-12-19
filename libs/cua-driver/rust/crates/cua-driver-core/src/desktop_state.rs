@@ -36,6 +36,7 @@ pub enum Event {
     Menu(Window, bool),
     Paint(u64),
     Cursor,
+    Connected,
     Disconnected,
 }
 
@@ -43,6 +44,9 @@ pub enum Event {
 /// repaint and cursor wakes. Only the former can invalidate a native proof.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DesktopSnapshot {
+    /// Native structural notifications are available. Without them an
+    /// explicit wait still needs its bounded native readback.
+    pub connected: bool,
     pub epoch: u64,
     pub sequence: u64,
     pub focus: Option<Window>,
@@ -78,7 +82,7 @@ impl DesktopState {
     }
 
     /// Registry construction only installs the hook. Start native services
-    /// on the first authorized action, without prompting on discovery.
+    /// at the first authorized view or action, never on discovery.
     pub fn install(&self, feed: fn(Window)) {
         let _ = self.feeder.set(feed);
     }
@@ -86,6 +90,13 @@ impl DesktopState {
     pub(crate) fn watch(&self, target: Window) {
         if let Some(feed) = self.feeder.get() {
             feed(target);
+        }
+    }
+
+    pub(crate) fn observe_target(&self, target: Window) {
+        // An unrelated read must never retarget a live action's AX feed.
+        if target.pid != 0 && self.lock().loan.is_none() {
+            self.watch(target);
         }
     }
 
@@ -125,7 +136,9 @@ impl DesktopState {
                             view.focus = None;
                         }
                     }
+                    Event::Connected => view.connected = true,
                     Event::Disconnected => {
+                        view.connected = false;
                         view.focus = None;
                         view.menu = None;
                         view.paint = None;

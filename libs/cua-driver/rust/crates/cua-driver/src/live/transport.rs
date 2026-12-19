@@ -462,11 +462,7 @@ async fn requests(
     let mut protocol = ProtocolSession::default();
     let mut observed = desktop.is_none();
     #[cfg(feature = "experimental-realtime")]
-    let mut guard = {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(80));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval
-    };
+    let mut guard = cua_driver_core::desktop_state::desktop().subscribe();
     #[cfg(feature = "experimental-realtime")]
     let mut warned = None;
     loop {
@@ -483,7 +479,14 @@ async fn requests(
         #[cfg(feature = "experimental-realtime")]
         let message = tokio::select! {
             message = incoming => message?,
-            _ = guard.tick(), if check => {
+            _ = async {
+                if let Some((_, camera)) = live.ready() {
+                    tokio::select! {
+                        _ = guard.structure_changed(std::time::Duration::from_millis(80)) => {}
+                        _ = camera.wait_for_end() => {}
+                    }
+                }
+            }, if check => {
                 let Some((view, camera)) = live.ready() else { continue };
                 let windows = live.windows(&mut Journal::new(0)).await;
                 let reason = if !windows.is_ok_and(|w| super::stable(&live.windows, &w, view.window)) {

@@ -153,6 +153,7 @@ impl Source {
     }
 
     fn run(mut self) -> Result<()> {
+        desktop().publish(Event::Connected);
         loop {
             let event = match self.x.conn.wait_for_event()? {
                 XEvent::PropertyNotify(e) if e.window == self.x.root => {

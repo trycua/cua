@@ -103,6 +103,7 @@ pub(crate) fn watch(target: Window) {
                 }
                 let app = bindings::AXUIElementCreateApplication(pid as i32);
                 if !app.is_null() {
+                    let mut subscribed = true;
                     for name in [
                         "AXFocusedWindowChanged",
                         "AXApplicationActivated",
@@ -114,18 +115,24 @@ pub(crate) fn watch(target: Window) {
                         "AXMenuOpened",
                         "AXMenuClosed",
                     ] {
-                        AXObserverAddNotification(
+                        let status = AXObserverAddNotification(
                             observer,
                             app,
                             CFString::new(name).as_concrete_TypeRef(),
                             pid as usize as *mut c_void,
                         );
+                        if matches!(
+                            name,
+                            "AXWindowCreated" | "AXUIElementDestroyed" | "AXFocusedWindowChanged"
+                        ) {
+                            subscribed &= status == 0;
+                        }
                     }
                     let source =
                         CFRunLoopSource::wrap_under_get_rule(AXObserverGetRunLoopSource(observer));
                     let run_loop = CFRunLoop::get_current();
                     run_loop.add_source(&source, kCFRunLoopDefaultMode);
-                    if ready.send(run_loop.clone()).is_ok() {
+                    if ready.send((run_loop.clone(), subscribed)).is_ok() {
                         CFRunLoop::run_current();
                     }
                     run_loop.remove_source(&source, kCFRunLoopDefaultMode);
@@ -134,8 +141,14 @@ pub(crate) fn watch(target: Window) {
                 CFRelease(observer);
             }
         });
-    *current = started
-        .recv_timeout(Duration::from_millis(250))
-        .ok()
-        .map(|rl| (pid, rl));
+    let source = started.recv_timeout(Duration::from_millis(250)).ok();
+    let subscribed = source.as_ref().is_some_and(|(_, ready)| *ready);
+    *current = source.map(|(rl, _)| (pid, rl));
+    if subscribed != desktop().snapshot().connected {
+        desktop().publish(if subscribed {
+            Event::Connected
+        } else {
+            Event::Disconnected
+        });
+    }
 }

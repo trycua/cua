@@ -2929,6 +2929,8 @@ impl ToolRegistry {
         let invoke = async {
             if is_physical_desktop_action(resolved_name) {
                 crate::desktop_state::desktop().watch(target);
+            } else if resolved_name == "get_window_state" {
+                crate::desktop_state::desktop().observe_target(target);
             }
             dispatch
                 .for_target(target)

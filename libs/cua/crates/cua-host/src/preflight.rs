@@ -308,7 +308,7 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("no GUI"), "{msg}");
         assert!(msg.contains("Automatic login"), "{msg}");
-        assert!(msg.contains("cua host setup"), "{msg}");
+        assert!(msg.contains("cua-spaces host setup"), "{msg}");
         assert_eq!(
             *probe.want_uid.lock().unwrap_or_else(|e| e.into_inner()),
             Some(current_uid()),

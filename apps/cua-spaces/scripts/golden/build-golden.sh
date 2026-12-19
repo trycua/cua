@@ -131,7 +131,7 @@ step "Unity CLI on the GUI PATH"  "bash $REMOTE_SRC/install-unity-cli.sh"
 # is what launches Blender on demand and feeds it that starter (write-agent-mcp.sh
 # writes the spec), now that nothing launches applications at boot.
 step "Per-boot prepare + agent launcher" \
-  "install -m 755 $REMOTE_SRC/prepare-space.sh $REMOTE_SRC/write-agent-mcp.sh $REMOTE_SRC/run-agent.sh $REMOTE_SRC/seed-tcc.sh $REMOTE_SRC/unity-hub-markers.sh $REMOTE_SRC/permission-approver.py ~/.cua/ && install -m 644 $REMOTE_SRC/blender-mcp-start.py ~/.cua/ && install -m 755 $REMOTE_SRC/mcp-lazy-app.py ~/.cua/ && echo installed"
+  "install -m 755 $REMOTE_SRC/prepare-space.sh $REMOTE_SRC/write-agent-mcp.sh $REMOTE_SRC/run-agent.sh $REMOTE_SRC/seed-tcc.sh $REMOTE_SRC/browser-first-run.sh $REMOTE_SRC/unity-hub-markers.sh $REMOTE_SRC/permission-approver.py ~/.cua/ && install -m 644 $REMOTE_SRC/blender-mcp-start.py ~/.cua/ && install -m 755 $REMOTE_SRC/mcp-lazy-app.py ~/.cua/ && echo installed"
 
 # Disarm MiniBuddy. Must come after every step that can make macOS update
 # itself, and before sanitize. Without it every clone boots into the post-update

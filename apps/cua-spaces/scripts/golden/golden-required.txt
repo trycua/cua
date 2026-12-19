@@ -50,6 +50,7 @@
 ~/.cua/write-agent-mcp.sh
 ~/.cua/run-agent.sh
 ~/.cua/seed-tcc.sh
+~/.cua/browser-first-run.sh
 ~/.cua/unity-hub-markers.sh
 ~/.cua/permission-approver.py
 ~/.cua/blender-mcp-start.py

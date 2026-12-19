@@ -9,8 +9,8 @@
 //! the caller's own key ([`crate::SpaceCreate::create_id`]). It also keeps a
 //! journal, `<home>/creating/<stem>.json` (0600: it holds the Space's token
 //! until the registry does), recording what the create made so far
-//! ([`Made`]: an instance, a cloud claim, a relay machine, a Space on a
-//! host).
+//! ([`Made`]: a local instance, a cloud sandbox, a relay machine, a Space on
+//! a host).
 //!
 //! [`Spaces::cancel_create`] finds the create:
 //!
@@ -46,6 +46,20 @@ pub enum Made {
         /// Sandbox name.
         name: String,
         /// Nothing had that name before.
+        fresh: bool,
+    },
+    /// A sandbox the create makes in the user's own cloud (`--on aws`),
+    /// recorded before the provider is called: a cancel (or a client that
+    /// died) reconciles the provider's own record of it. `fresh`: nothing
+    /// in that cloud had the name before, so a sandbox under it is this
+    /// create's to end.
+    CloudSandbox {
+        /// The cloud it is in (`aws`, `gcp`, ...).
+        provider: String,
+        /// The sandbox's name there.
+        name: String,
+        /// Nothing in that cloud had that name before.
+        #[serde(default)]
         fresh: bool,
     },
     /// A relay machine the create registered.
@@ -465,10 +479,11 @@ impl Spaces {
     ///
     /// The work in flight stops (an image download, a boot, a claim, a
     /// relay registration) and what the create made is removed: its VM or
-    /// container and their disks, its cloud claim, its relay machine, its
-    /// Space on a host, its journal. Nothing that existed before is
-    /// touched. Image layers that finished downloading stay cached, so the
-    /// next create resumes. Returns once the clean-up is done.
+    /// container and their disks, its sandbox in your own cloud, its relay
+    /// machine, its Space on a host, its journal. Nothing that existed
+    /// before is touched. Image layers that finished downloading stay
+    /// cached, so the next create resumes. Returns once the clean-up is
+    /// done.
     ///
     /// Idempotent: a second call, or a call after the create ended,
     /// returns [`CancelState::NotCreating`] (or
@@ -564,6 +579,55 @@ impl Spaces {
         let mut local = false;
         for made in j.made.iter().rev() {
             match made {
+                Made::CloudSandbox {
+                    provider,
+                    name,
+                    fresh,
+                } => {
+                    if !fresh {
+                        // The cloud already had a sandbox under that name:
+                        // the provider's undo reconciles by name, so it
+                        // would end another sandbox or its record instead
+                        // of this create's.
+                        done.push(format!("left {name} as it was (it existed before)"));
+                        continue;
+                    }
+                    let sbx = &self.inner.sandboxes;
+                    // Reconcile the provider's own record of the instance,
+                    // then its sandbox state, if the sandbox layer saved one.
+                    // `started` keeps a sandbox of the same name that existed
+                    // before this create out of reach: a Space of the same
+                    // name in another cloud, or on this machine, is not this
+                    // create's to remove.
+                    let removed = match sbx.contrib_provider(provider) {
+                        Ok(p) => {
+                            match cua_sandbox_core::Provider::abort_create_since(
+                                p.as_ref(),
+                                name,
+                                j.started,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    let saved = sbx
+                                        .state()
+                                        .load(name)
+                                        .is_some_and(|s| s.runtime_type() == provider);
+                                    if saved && let Err(e) = sbx.state().delete(name) {
+                                        failed.push(format!("{name}: its sandbox state: {e}"));
+                                    }
+                                    Ok("removed its cloud instance".to_string())
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match removed {
+                        Ok(what) => done.push(what),
+                        Err(e) => failed.push(format!("cloud instance {name}: {e}")),
+                    }
+                }
                 Made::LocalSandbox { name, fresh } => {
                     local = true;
                     if !fresh {
@@ -673,6 +737,24 @@ mod tests {
             serde_json::from_str(r#"{"name":"a","token":"t","pid":1,"spacesd":true,"started":5}"#)
                 .unwrap();
         assert_eq!((j.kind.as_str(), j.made.len()), ("local", 0));
+    }
+
+    #[test]
+    fn a_journal_records_a_cloud_sandbox_it_was_making() {
+        // Written by a cloud create before the provider is called: a dead
+        // process' journal must still name what to reconcile and terminate.
+        let j: Journal = serde_json::from_str(
+            r#"{"name":"a","pid":1,"kind":"host","id":"","made":[{"type":"cloud_sandbox","provider":"aws","name":"a","fresh":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            j.made,
+            vec![Made::CloudSandbox {
+                provider: "aws".into(),
+                name: "a".into(),
+                fresh: true,
+            }]
+        );
     }
 
     #[test]

@@ -105,6 +105,8 @@ cua-driver/desktop_handback.tla	desktop_handback_override.cfg	NeverOverrideUser
 cua-driver/desktop_handback.tla	desktop_handback_unsafe.cfg	PriorSafe
 cua-driver/desktop_handback.tla	desktop_handback_repeat.cfg	AtMostOnce
 cua-driver/desktop_handback.tla	desktop_handback_miss_modal.cfg	PromptModal
+cua-driver/desktop_handback.tla	desktop_handback_early_probe.cfg	PromptModal
+cua-driver/desktop_handback.tla	desktop_handback_guess_pending.cfg	FreshReadback
 cua-driver/desktop_watch.tla	desktop_watch.cfg	pass
 cua-driver/desktop_watch.tla	desktop_watch_late_arm.cfg	NoLostWake
 cua-driver/desktop_watch.tla	desktop_watch_drop_wake.cfg	NoLostWake

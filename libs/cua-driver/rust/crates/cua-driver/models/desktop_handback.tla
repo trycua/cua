@@ -7,13 +7,13 @@
 \* native readback. A feeder can race the return of the cleanup callback.
 EXTENDS Naturals, Sequences
 CONSTANT Mutation
-VARIABLES phase, confirmed, history, age, held, current, user, safe, attempts, fault
-vars == <<phase, confirmed, history, age, held, current, user, safe, attempts, fault>>
+VARIABLES phase, confirmed, history, age, held, current, user, safe, attempts, fault, settled
+vars == <<phase, confirmed, history, age, held, current, user, safe, attempts, fault, settled>>
 Observe == phase \in {"Returning","Watching"}
 Init ==
     /\ phase = "Returning" /\ confirmed \in BOOLEAN /\ age = 0
     /\ history = <<>> /\ held = TRUE /\ current = "prior"
-    /\ user = FALSE /\ safe = TRUE /\ attempts = 0 /\ fault = ""
+    /\ user = FALSE /\ safe = TRUE /\ attempts = 0 /\ fault = "" /\ settled = TRUE
 Focus == {"dialog","sibling","target","other","successor","gap"}
 \* Only the first selection after the prior matters. A foreground notice
 \* naming a sibling can request a read, never supply proof of a modal.
@@ -29,18 +29,19 @@ Arm ==
                   [] OTHER -> Disposition(history)
        IN /\ phase' = p
           /\ held' = (p = "Claimed" \/ (p = "Watching" /\ Mutation = "pin"))
-    /\ UNCHANGED <<confirmed, history, age, current, user, safe, attempts, fault>>
+    /\ UNCHANGED <<confirmed, history, age, current, user, safe, attempts, fault, settled>>
 Feed(f) ==
     /\ Observe /\ Len(history) < 2
     /\ history' = Append(history,f) /\ current' = f
     /\ phase' = IF phase = "Returning" THEN phase ELSE Disposition(<<f>>)
     /\ held' = (phase' \in {"Returning","Claimed"})
+    /\ settled' = (f # "dialog")
     /\ UNCHANGED <<confirmed, age, user, safe, attempts, fault>>
 Expire ==
     /\ Observe /\ age = 0 /\ age' = 1
     /\ phase' = IF phase = "Returning" \/ Mutation = "extend" THEN phase ELSE "Done"
     /\ held' = (phase = "Returning")
-    /\ UNCHANGED <<confirmed, history, current, user, safe, attempts, fault>>
+    /\ UNCHANGED <<confirmed, history, current, user, safe, attempts, fault, settled>>
 \* User activity, a blocked prior, a menu or a change of the selected
 \* window can race the callback after it claims the lane.
 Recheck(f) ==
@@ -48,11 +49,23 @@ Recheck(f) ==
     /\ user' = (user \/ f = "user")
     /\ safe' = (safe /\ f # "unsafe")
     /\ current' = IF f = "switch" THEN "other" ELSE current
-    /\ UNCHANGED <<phase, confirmed, history, age, held, attempts, fault>>
+    /\ UNCHANGED <<phase, confirmed, history, age, held, attempts, fault, settled>>
+\* X11 can deliver FocusIn before the WM updates _NET_ACTIVE_WINDOW.
+\* A claim has one bounded readback deadline. A timeout retires it.
+Settle ==
+    /\ phase = "Claimed" /\ ~settled
+    /\ settled' = TRUE
+    /\ UNCHANGED <<phase, confirmed, history, age, held, current, user, safe, attempts, fault>>
+ReadTimeout ==
+    /\ phase = "Claimed" /\ ~settled
+    /\ phase' = "Done" /\ age' = 1 /\ held' = FALSE
+    /\ UNCHANGED <<confirmed, history, current, user, safe, attempts, fault, settled>>
 Correct ==
+    /\ (settled \/ Mutation \in {"early_probe","guess_pending"})
     /\ phase = "Claimed"
     /\ LET modal == current = "dialog" /\ history[1] = "dialog"
-           ok == (modal \/ Mutation = "any_sibling")
+           ok == (settled \/ Mutation = "guess_pending")
+                 /\ (modal \/ Mutation = "any_sibling")
                  /\ (~user \/ Mutation = "override")
                  /\ (safe \/ Mutation = "unsafe")
        IN /\ attempts' = IF ok /\ Mutation # "miss_modal" THEN attempts + 1 ELSE attempts
@@ -63,10 +76,11 @@ Correct ==
                          [] OTHER -> fault
           /\ phase' = IF Mutation = "repeat" /\ ok /\ attempts = 0 THEN "Claimed" ELSE "Done"
           /\ held' = (phase' = "Claimed")
-    /\ UNCHANGED <<confirmed, history, age, current, user, safe>>
+    /\ UNCHANGED <<confirmed, history, age, current, user, safe, settled>>
 Done == phase = "Done" /\ UNCHANGED vars
 Next == Arm \/ Expire \/ (\E f \in Focus: Feed(f))
-        \/ (\E f \in {"user","unsafe","switch"}: Recheck(f)) \/ Correct \/ Done
+        \/ (\E f \in {"user","unsafe","switch"}: Recheck(f))
+        \/ Settle \/ ReadTimeout \/ Correct \/ Done
 Spec == Init /\ [][Next]_vars
 ConfirmedFirst == phase \in {"Watching","Claimed"} => confirmed
 ReplayedOrRetired == phase = "Watching" => Len(history) = 0
@@ -76,6 +90,7 @@ OnlyOwnedModal == fault # "identity"
 NeverOverrideUser == fault # "user"
 PriorSafe == fault # "unsafe"
 AtMostOnce == attempts <= 1
+FreshReadback == attempts > 0 => settled
 PromptModal == (phase = "Done" /\ confirmed /\ age = 0 /\ Len(history) > 0
                /\ history[1] = "dialog" /\ current = "dialog" /\ ~user /\ safe)
                => attempts > 0

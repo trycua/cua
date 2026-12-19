@@ -15,6 +15,7 @@ stateDiagram-v2
   InFlight --> Ready: worker returned
   InFlight --> Revoked: end, interruption or deadline
   Ready --> Watching: quiet background return
+  Restoring --> Watching: verified handback with late dialog check
   Watching --> Released: superseded or expired
   Watching --> Revoked: delayed activation
   Revoked --> Restoring: drained and safe to restore
@@ -51,12 +52,12 @@ covers a dialog that arrives after the prior is already active again.
 | User selection during cleanup | 133,303 | 48,306 | 17 | 16 | 27 |
 | [Pending background activation](desktop_state.tla) | 142,165 | 51,246 | 17 | 19 | 30 |
 | [Subscription and frame ownership](desktop_watch.tla) | 7,867 | 3,578 | 14 | 5 | 7 |
-| [Late foreground dialog](desktop_handback.tla) | 1,112 | 538 | 8 | 9 | 10 |
+| [Late foreground dialog](desktop_handback.tla) | 1,253 | 583 | 9 | 10 | 12 |
 
 Both checkers finished each positive graph with an empty queue, no
 deadlocks and no violations. Each mutation failed with exit 12 and the
 named invariant. The first five rows record development runs. The last
-three are the current models, with 33 invariants and 47 controls in total.
+three are the current models, with 34 invariants and 49 controls in total.
 Each negative configuration checks its model’s full set of invariants.
 
 | Rule | Control suffix | Counterexample in the modified model |
@@ -128,7 +129,13 @@ platform that can perform those checks opts in.
 | NeverOverrideUser | override | Correct despite user input during cleanup. |
 | PriorSafe | unsafe | Change focus with an unsafe prior or menu. |
 | AtMostOnce | repeat | Issue a second late correction. |
-| PromptModal | miss_modal | Drop a timely dialog despite all checks succeeding. |
+| PromptModal | miss_modal, early_probe | Drop a timely dialog or give up before the WM publishes its new selection. |
+| FreshReadback | guess_pending | Assume the focus notification alone proves the WM selection. |
+
+On X11, `FocusIn` can precede the change to `_NET_ACTIVE_WINDOW`.
+The initial model assumed simultaneous delivery. The final version
+allows a pending read to settle or time out. A timeout consumes the
+claim without changing focus.
 
 The model abstracts the grace period to a single expiry tick and allows
 two intervening selections. A journal gap or successor consumes the

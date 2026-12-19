@@ -430,6 +430,9 @@ pub struct FocusGuardReport {
     /// is blocked by the dialog, so the focus was left on it. The dialog is
     /// `same_app_window`.
     pub modal_for: Option<u64>,
+    /// The guard deliberately left focus within the target app. A new window
+    /// observed before an attempted restore alone does not imply this.
+    pub kept_same_app_dialog: bool,
     /// Milliseconds spent watching and restoring after delivery.
     pub elapsed_ms: u64,
 }
@@ -681,8 +684,8 @@ impl FocusSnapshot {
     }
 
     /// The foreground transaction's restore: `target_pid` attributes a new
-    /// popup's grab, but the same-app rule is off, since a foreground action
-    /// gives the focus back even to a prior window of the target's process.
+    /// popup's grab and a newly focused window. Switching between existing
+    /// windows of the same process still requires restoring the prior one.
     /// A menu the input opened may map a beat after `delivered`, so the
     /// restore waits for one until [`SETTLE_WATCH`] after it: restoring
     /// first would close it. `None` when the display could not be opened to
@@ -796,10 +799,12 @@ impl FocusSnapshot {
         // the dialog took it (a click that opens a modal): restoring would
         // re-activate the blocked parent, which the WM hands back to the
         // dialog, so the restore can never hold.
-        let modal_for = self.previous_focus_window().filter(|prior| {
-            focus_window
-                .is_some_and(|w| self.new_clients(&x).contains(&w) && x.transient_of(w, *prior))
-        });
+        // Re-read the client list after the menu watch. A dialog can take
+        // focus before its WM_TRANSIENT_FOR relationship is visible.
+        let fresh_focus = focus_window.filter(|w| self.new_clients(&x).contains(w));
+        let modal_for = self
+            .previous_focus_window()
+            .filter(|prior| fresh_focus.is_some_and(|w| x.transient_of(w, *prior)));
         let new_owner = focus_window.and_then(|w| x.owner_pid(w));
         // Only the WM's active-window record moved: the core focus and the
         // stacking top are as saved. The same-app rule does not apply, since
@@ -811,7 +816,7 @@ impl FocusSnapshot {
         match guard_restore(
             closed.is_some(),
             modal_for.is_some(),
-            target_pid.filter(|_| same_app),
+            target_pid.filter(|_| same_app || fresh_focus.is_some()),
             self.previous_owner,
             new_owner.filter(|_| !wm_only),
             report.grab_held_by.is_some(),
@@ -838,6 +843,7 @@ impl FocusSnapshot {
                 return Some(report);
             }
             GuardRestore::SameAppDialog => {
+                report.kept_same_app_dialog = true;
                 let window = focus_window.unwrap_or(0);
                 report.same_app_window = Some(SameAppWindow {
                     window: u64::from(window),
@@ -1003,6 +1009,7 @@ mod tests {
             same_app_window: None,
             closed_window: None,
             modal_for: None,
+            kept_same_app_dialog: false,
             elapsed_ms: 7,
         };
         let json = report.to_json();
@@ -1042,6 +1049,7 @@ mod tests {
             }),
             closed_window: None,
             modal_for: None,
+            kept_same_app_dialog: false,
             elapsed_ms: 3,
         };
         let json = report.to_json();
@@ -1192,6 +1200,7 @@ mod grab_tests {
             same_app_window: None,
             closed_window: None,
             modal_for: None,
+            kept_same_app_dialog: false,
             elapsed_ms: 40,
         };
         assert_eq!(report.outcome(), Some("grab_held"));

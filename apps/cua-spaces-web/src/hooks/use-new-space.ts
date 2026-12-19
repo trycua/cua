@@ -5,6 +5,7 @@ import { useNavigate } from "@tanstack/react-router";
 
 import { createFailedText, useBridge, useNewSpaceWizard, useSpaces } from "@/bridge";
 import { toast, toastError } from "@/components/ui/toast";
+import { t } from "@/i18n";
 
 /** The creates' toasts: one that worked closes the failure before it. */
 const CREATE = "create";
@@ -20,8 +21,8 @@ export function useNewSpace(): () => void {
   return () => {
     if (wizard.offered) return wizard.show();
     void createSpace()
-      .then((s) => toast(`${s.name} is ready`, { type: "success", group: CREATE }))
-      .catch(toastError("Couldn't create the Space", CREATE));
+      .then((s) => toast(t("new_space.toast.ready", { name: s.name }), { type: "success", group: CREATE }))
+      .catch(toastError(t("new_space.toast.create_failed"), CREATE));
   };
 }
 
@@ -44,7 +45,7 @@ export function useCreateFromWizard(): () => void {
     if (openDesktop) void navigate({ to: "/spaces/$spaceId", params: { spaceId: created.pendingId } });
     else void navigate({ to: "/spaces" });
     created.done
-      .then((s) => toast(`${s.name} is ready`, { type: "success", group: CREATE }))
+      .then((s) => toast(t("new_space.toast.ready", { name: s.name }), { type: "success", group: CREATE }))
       .catch((e: unknown) => {
         const message = e instanceof Error ? e.message : String(e);
         // A cancelled create just goes away.

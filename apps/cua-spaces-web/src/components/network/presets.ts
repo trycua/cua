@@ -4,6 +4,7 @@
 // The words and rules of the Network sheet.
 
 import type { ClipboardMode, NetworkPreset, SpaceNetwork, SpaceTopology, VolumeScope } from "@/bridge/contracts/network";
+import { t } from "@/i18n";
 
 export interface PresetInfo {
   id: NetworkPreset;
@@ -49,66 +50,191 @@ export function exceeds(p: NetworkPreset, ceiling: NetworkPreset): boolean {
 export const EXTRAS: { id: keyof Extras; title: string; description: string; warning: string }[] = [
   {
     id: "localhost",
-    title: "Services on this computer",
-    description: "Lets the Space use services running on this computer, like a database or dev server.",
-    warning: "Only for code you trust. Programs in this Space could read or change data in those services.",
+    get title() {
+      return t("network.extra.localhost.title");
+    },
+    get description() {
+      return t("network.extra.localhost.description");
+    },
+    get warning() {
+      return t("network.extra.localhost.warning");
+    },
   },
   {
     id: "lan",
-    title: "Other devices on my network",
-    description: "Lets the Space reach printers, routers, NAS and other computers on your network.",
-    warning: "Only for code you trust. Programs in this Space could reach every computer on your network.",
+    get title() {
+      return t("network.extra.lan.title");
+    },
+    get description() {
+      return t("network.extra.lan.description");
+    },
+    get warning() {
+      return t("network.extra.lan.warning");
+    },
   },
 ];
 
 export const PRESETS: PresetInfo[] = [
   {
     id: "internet",
-    title: "Internet only",
-    short: "Internet only",
-    description: "Reaches the internet and its own child Spaces. Can't reach this computer, your local network or other Spaces.",
+    get title() {
+      return t("network.preset.internet.title");
+    },
+    get short() {
+      return t("network.preset.internet.short");
+    },
+    get description() {
+      return t("network.preset.internet.description");
+    },
   },
-  { id: "none", title: "No network", short: "No network", description: "No connections in or out. Cua can still show and control the Space." },
+  {
+    id: "none",
+    get title() {
+      return t("network.preset.none.title");
+    },
+    get short() {
+      return t("network.preset.none.short");
+    },
+    get description() {
+      return t("network.preset.none.description");
+    },
+  },
   {
     id: "localhost",
-    title: "Allow this computer's localhost",
-    short: "This computer's localhost",
-    description: "Lets the Space use services running on this computer, like a database or dev server.",
-    warning: "Only for code you trust. Programs in this Space could read or change data in those services.",
+    get title() {
+      return t("network.preset.localhost.title");
+    },
+    get short() {
+      return t("network.preset.localhost.short");
+    },
+    get description() {
+      return t("network.preset.localhost.description");
+    },
+    get warning() {
+      return t("network.preset.localhost.warning");
+    },
   },
   {
     id: "lan",
-    title: "Allow my local network",
-    short: "Local network",
-    description: "Lets the Space reach printers, routers, NAS and other computers on your network.",
-    warning: "Only for code you trust. Programs in this Space could reach every computer on your network.",
+    get title() {
+      return t("network.preset.lan.title");
+    },
+    get short() {
+      return t("network.preset.lan.short");
+    },
+    get description() {
+      return t("network.preset.lan.description");
+    },
+    get warning() {
+      return t("network.preset.lan.warning");
+    },
   },
   {
     id: "localhost+lan",
-    title: "Allow this computer's localhost and my local network",
-    short: "Localhost and local network",
-    description: "Lets the Space use services on this computer and reach the other devices on your network.",
-    warning: "Only for code you trust. Programs in this Space could use services on this computer and reach every computer on your network.",
+    get title() {
+      return t("network.preset.localhost_lan.title");
+    },
+    get short() {
+      return t("network.preset.localhost_lan.short");
+    },
+    get description() {
+      return t("network.preset.localhost_lan.description");
+    },
+    get warning() {
+      return t("network.preset.localhost_lan.warning");
+    },
   },
-  { id: "custom", title: "Custom", short: "Custom", description: "Choose domains and address ranges." },
+  {
+    id: "custom",
+    get title() {
+      return t("network.preset.custom.title");
+    },
+    get short() {
+      return t("network.preset.custom.short");
+    },
+    get description() {
+      return t("network.preset.custom.description");
+    },
+  },
 ];
 
-export const presetInfo = (id: NetworkPreset) => PRESETS.find((p) => p.id === id)!;
+export function extrasList(translate: typeof t = t): { id: keyof Extras; title: string; description: string; warning: string }[] {
+  return [
+    {
+      id: "localhost",
+      title: translate("network.extra.localhost.title"),
+      description: translate("network.extra.localhost.description"),
+      warning: translate("network.extra.localhost.warning"),
+    },
+    {
+      id: "lan",
+      title: translate("network.extra.lan.title"),
+      description: translate("network.extra.lan.description"),
+      warning: translate("network.extra.lan.warning"),
+    },
+  ];
+}
+
+export function presetsList(translate: typeof t = t): PresetInfo[] {
+  return [
+    {
+      id: "internet",
+      title: translate("network.preset.internet.title"),
+      short: translate("network.preset.internet.short"),
+      description: translate("network.preset.internet.description"),
+    },
+    {
+      id: "none",
+      title: translate("network.preset.none.title"),
+      short: translate("network.preset.none.short"),
+      description: translate("network.preset.none.description"),
+    },
+    {
+      id: "localhost",
+      title: translate("network.preset.localhost.title"),
+      short: translate("network.preset.localhost.short"),
+      description: translate("network.preset.localhost.description"),
+      warning: translate("network.preset.localhost.warning"),
+    },
+    {
+      id: "lan",
+      title: translate("network.preset.lan.title"),
+      short: translate("network.preset.lan.short"),
+      description: translate("network.preset.lan.description"),
+      warning: translate("network.preset.lan.warning"),
+    },
+    {
+      id: "localhost+lan",
+      title: translate("network.preset.localhost_lan.title"),
+      short: translate("network.preset.localhost_lan.short"),
+      description: translate("network.preset.localhost_lan.description"),
+      warning: translate("network.preset.localhost_lan.warning"),
+    },
+    {
+      id: "custom",
+      title: translate("network.preset.custom.title"),
+      short: translate("network.preset.custom.short"),
+      description: translate("network.preset.custom.description"),
+    },
+  ];
+}
+
+export const presetInfo = (id: NetworkPreset, translate: typeof t = t) => presetsList(translate).find((p) => p.id === id)!;
 
 /** "Internet only", "Internet and this computer's services", "No network", "Custom". */
-export function networkSummary(n: SpaceNetwork): string {
+export function networkSummary(n: SpaceNetwork, translate: typeof t = t): string {
   const e = extrasOf(n.preset);
-  if (e.localhost && e.lan) return "Internet, this computer's services and your local network";
-  if (e.localhost) return "Internet and this computer's services";
-  if (e.lan) return "Internet and your local network";
-  if (n.preset === "internet") return "Internet only";
-  return presetInfo(n.preset).short;
+  if (e.localhost && e.lan) return translate("network.summary.internet_localhost_lan");
+  if (e.localhost) return translate("network.summary.internet_localhost");
+  if (e.lan) return translate("network.summary.internet_lan");
+  if (n.preset === "internet") return translate("network.summary.internet_only");
+  return presetInfo(n.preset, translate).short;
 }
 
 /** "Its own network", "This computer", a Space's name, or the proxy's address. */
-export function exitLabel(via: string | undefined, members: SpaceTopology["members"] = []): string {
-  if (!via || via === "internet") return "Its own network";
-  if (via === "this-machine") return "This computer";
+export function exitLabel(via: string | undefined, members: SpaceTopology["members"] = [], translate: typeof t = t): string {
+  if (!via || via === "internet") return translate("network.exit.own_network");
+  if (via === "this-machine") return translate("network.exit.this_computer");
   if (via.startsWith("space:")) {
     const id = via.slice("space:".length);
     return members.find((m) => m.id === id || m.name === id)?.name.split(".")[0] ?? id.slice(id.lastIndexOf(":") + 1);
@@ -118,40 +244,71 @@ export function exitLabel(via: string | undefined, members: SpaceTopology["membe
 }
 
 /** What an exit means, under the choice. */
-export function exitDescription(via: string | undefined): string {
-  if (!via || via === "internet") return "Internet traffic leaves through the Space's own network.";
-  if (via === "this-machine") return "Internet traffic leaves through this computer's network, as if from this computer. The Space's rules still apply first.";
-  if (via.startsWith("space:")) return "Internet traffic leaves through that Space, under that Space's rules too.";
-  return "Internet traffic goes through this SOCKS5 proxy.";
+export function exitDescription(via: string | undefined, translate: typeof t = t): string {
+  if (!via || via === "internet") return translate("network.exit.description_own");
+  if (via === "this-machine") return translate("network.exit.description_this_computer");
+  if (via.startsWith("space:")) return translate("network.exit.description_space");
+  return translate("network.exit.description_proxy");
 }
 
 /** A SOCKS5 proxy address the host takes. */
 export const validProxy = (s: string) => /^socks5h?:\/\/([^@/\s]+@)?[a-z0-9.-]+(:\d{1,5})$/i.test(s.trim());
 
+export function volumeText(scope: VolumeScope, translate: typeof t = t): string {
+  return {
+    "own-folder": translate("network.volume.own_folder"),
+    granted: translate("network.volume.granted"),
+    all: translate("network.volume.all"),
+    off: translate("network.volume.off"),
+  }[scope];
+}
+
+export function clipboardText(mode: ClipboardMode, translate: typeof t = t): string {
+  return {
+    viewing: translate("network.clipboard.viewing"),
+    ask: translate("network.clipboard.ask"),
+    off: translate("network.clipboard.off"),
+  }[mode];
+}
+
 export const VOLUME_TEXT: Record<VolumeScope, string> = {
-  "own-folder": "Its own folder only",
-  granted: "Its folder and folders you allow",
-  all: "The whole Volume",
-  off: "Off",
+  get "own-folder"() {
+    return volumeText("own-folder");
+  },
+  get granted() {
+    return volumeText("granted");
+  },
+  get all() {
+    return volumeText("all");
+  },
+  get off() {
+    return volumeText("off");
+  },
 };
 
 export const CLIPBOARD_TEXT: Record<ClipboardMode, string> = {
-  viewing: "Only while you're viewing",
-  ask: "Ask each time",
-  off: "Off",
+  get viewing() {
+    return clipboardText("viewing");
+  },
+  get ask() {
+    return clipboardText("ask");
+  },
+  get off() {
+    return clipboardText("off");
+  },
 };
 
 /** What the platform blocks whatever the settings say, by address. */
-const ALWAYS: [RegExp, string][] = [
-  [/^169\.254\.169\.254$|^fd00:ec2::254$|^metadata(\.google\.internal)?$/i, "cloud metadata"],
-  [/^169\.254\./, "link-local addresses"],
-  [/(^|\.)cua\.(ai|internal)$/i, "Cua's own services"],
+const ALWAYS: [RegExp, (translate: typeof t) => string][] = [
+  [/^169\.254\.169\.254$|^fd00:ec2::254$|^metadata(\.google\.internal)?$/i, (tr) => tr("network.always_blocked.cloud_metadata")],
+  [/^169\.254\./, (tr) => tr("network.always_blocked.link_local")],
+  [/(^|\.)cua\.(ai|internal)$/i, (tr) => tr("network.always_blocked.cua_services")],
 ];
 
 /** Why an entry can't be allowed ("cloud metadata"), or null. */
-export function alwaysBlocked(entry: string): string | null {
+export function alwaysBlocked(entry: string, translate: typeof t = t): string | null {
   const host = entry.trim().replace(/\/\d+$/, "");
-  return ALWAYS.find(([re]) => re.test(host))?.[1] ?? null;
+  return ALWAYS.find(([re]) => re.test(host))?.[1](translate) ?? null;
 }
 
 /** A domain, `*.domain`, an IPv4 address or an IPv4 CIDR. */

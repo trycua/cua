@@ -17,6 +17,7 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useBridge, useMachines, type ThreadItem } from "@/bridge";
 import { toastError } from "@/components/ui/toast";
 import type { Roster } from "@/components/space-thread/roster";
+import { t } from "@/i18n";
 
 import { allowListAll, allowMachine, grantsFor, homeGrantsArg } from "./grants";
 import { isHomeSpaceId } from "./home-space";
@@ -73,7 +74,9 @@ export function useAbilityAnswer(
         }
         // The running home's grants change now: this machine's daemon reads them each time the home asks.
         if (home && req.ability !== "spaces.spawn") {
-          await data?.call("spaces.setAccess", { spaceId, home: homeGrantsArg(grantsFor(agent), machines) }).catch(toastError("Couldn't let it through yet"));
+          await data
+            ?.call("spaces.setAccess", { spaceId, home: homeGrantsArg(grantsFor(agent), machines) })
+            .catch(toastError(t("thread.ability.allow_failed")));
         }
       }
       asked.current.add(approval);

@@ -5,6 +5,7 @@ import { ChevronRightIcon, GitBranchIcon } from "lucide-react";
 import { useState } from "react";
 
 import type { CardFileRow, ExportCardView, Square } from "@/bridge";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 /**
@@ -64,6 +65,7 @@ function FileLine({ f }: { f: CardFileRow }) {
 }
 
 export function ExportCard({ view }: { view: ExportCardView }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   return (
     <div data-export-card="" className="mt-0.5 space-y-1 text-[12.5px]">
@@ -102,7 +104,7 @@ export function ExportCard({ view }: { view: ExportCardView }) {
       {open ? (
         <div data-card-changes="" className="space-y-3 pt-1">
           {view.files.length ? (
-            <section aria-label="Files changed">
+            <section aria-label={t("thread.export.files_changed")}>
               <ul>
                 {view.files.map((f) => (
                   <FileLine key={`${f.dir}${f.name}`} f={f} />
@@ -112,7 +114,7 @@ export function ExportCard({ view }: { view: ExportCardView }) {
             </section>
           ) : null}
           {view.commits.length ? (
-            <section aria-label="Commits">
+            <section aria-label={t("thread.export.commits")}>
               <p className="text-[11.5px] text-muted-foreground">{view.commitsHeading}</p>
               <ul className="mt-0.5 space-y-0.5">
                 {view.commits.map((c) => (
@@ -129,7 +131,7 @@ export function ExportCard({ view }: { view: ExportCardView }) {
             </section>
           ) : null}
           {view.pr ? (
-            <section aria-label="Pull request" data-pr="" className="rounded-lg bg-background/60 px-2.5 py-2">
+            <section aria-label={t("thread.export.pull_request")} data-pr="" className="rounded-lg bg-background/60 px-2.5 py-2">
               <p className="flex items-center gap-2">
                 <span className="min-w-0 flex-1 truncate font-medium">{view.pr.title}</span>
                 <span

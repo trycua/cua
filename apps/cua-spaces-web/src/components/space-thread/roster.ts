@@ -20,6 +20,7 @@ import {
   type ThreadEntry,
   type ThreadRole,
 } from "@/bridge";
+import { t } from "@/i18n";
 import type { MentionCandidate } from "@/lib/mentions";
 
 export interface RosterAgent {
@@ -106,29 +107,40 @@ export function personLabel(who: string): string {
   return capital(local.split(/[._+-]/)[0] || local);
 }
 
-const AGENT_CAPTION: Record<string, string> = { working: "Working", waiting: "Waiting", paused: "Paused", failed: "Failed" };
-
 /** What the chip says: what it is doing, but never "Starting" or "Installing" while a turn is under way (it reads as
  * stuck; the thread's live row carries the steps). */
-export function agentCaption(status: string, activity: string | null | undefined): string | null {
-  if (status === "working" && activity && /^(starting|installing|connecting|preparing)\b/i.test(activity.trim())) return "Working";
-  return activity ?? AGENT_CAPTION[status] ?? null;
+export function agentCaption(status: string, activity: string | null | undefined, translate: typeof t = t): string | null {
+  if (status === "working" && activity && /^(starting|installing|connecting|preparing)\b/i.test(activity.trim()))
+    return translate("thread.roster.status_working");
+  if (activity != null) return activity;
+  switch (status) {
+    case "working":
+      return translate("thread.roster.status_working");
+    case "waiting":
+      return translate("thread.roster.status_waiting");
+    case "paused":
+      return translate("thread.roster.status_paused");
+    case "failed":
+      return translate("thread.roster.status_failed");
+    default:
+      return null;
+  }
 }
 
 /** Where an agent posts from, under its name when it isn't busy: its computer, or the Space it runs in. */
-export function postsFrom(identity: MemberIdentity): string {
+export function postsFrom(identity: MemberIdentity, translate: typeof t = t): string {
   if (identity.device) return identity.device.name;
-  return identity.origin === "space" ? "Runs in this Space" : "Connected";
+  return identity.origin === "space" ? translate("thread.roster.runs_in_space") : translate("thread.roster.connected");
 }
 
 /** How long since a connected agent last asked its inbox before it reads as one that only runs when someone messages it. */
 const LOOP_QUIET_MS = 2 * 60_000;
 
 /** The line under an idle agent's name: a connected one that is not watching the thread (a CLI session that runs only when prompted) says it waits for you; others say where they post from. */
-export function idleCaption(identity: MemberIdentity, nowMs = Date.now()): string {
+export function idleCaption(identity: MemberIdentity, nowMs = Date.now(), translate: typeof t = t): string {
   if (identity.origin === "external" && identity.state === "active" && (identity.lastSeenMs == null || nowMs - identity.lastSeenMs > LOOP_QUIET_MS))
-    return "Waits for you to message it";
-  return postsFrom(identity);
+    return translate("thread.roster.waits_for_message");
+  return postsFrom(identity, translate);
 }
 
 /** The agents whose name another agent here also uses (by handle). The daemon's `collides` counts too. */
@@ -151,7 +163,9 @@ export function buildRoster(input: {
   role?: ThreadRole | null;
   /** Whose Space it is, when it was shared with you: only the owner sees the share list, so a guest learns the owner from here. */
   owner?: { name: string; email?: string | null } | null;
+  t?: typeof t;
 }): Roster {
+  const translate = input.t ?? t;
   const agents: RosterAgent[] = input.members.map((m) => ({
     kind: "agent",
     id: `agent:${m.name}`,
@@ -162,7 +176,7 @@ export function buildRoster(input: {
     harness: m.identity?.harness.id || m.harness,
     status: m.status,
     // What it says it is doing (`task #12: …`, `2 open tasks`), else the state in a word, else where it posts from.
-    caption: agentCaption(m.status, m.activity) ?? (m.identity ? idleCaption(m.identity) : null),
+    caption: agentCaption(m.status, m.activity, translate) ?? (m.identity ? idleCaption(m.identity, Date.now(), translate) : null),
     dim: m.status === "asleep" || m.status === "paused",
     sessions: m.sessions,
     rights: m.rights ?? DEFAULT_AGENT_RIGHTS,
@@ -187,7 +201,7 @@ export function buildRoster(input: {
   const posted = new Map<string, ThreadAuthor>();
   for (const e of input.entries) if (e.author.kind === "person") posted.set(e.author.id, e.author);
   const mine = input.me ? posted.get(input.me) : undefined;
-  const myLabel = mine?.name || (input.identity ? personLabel(input.identity) : "You");
+  const myLabel = mine?.name || (input.identity ? personLabel(input.identity) : translate("thread.roster.you"));
   add({ kind: "person", id: input.me ?? "me", label: myLabel, me: true }, input.me ?? "me", myLabel.toLowerCase());
   if (input.owner) {
     const label = input.owner.name || personLabel(input.owner.email ?? "");
@@ -229,7 +243,7 @@ export function buildRoster(input: {
         const collides = m ? m.collides : !!identity && (identity.collides || labels.has(label.trim().toLowerCase()));
         return { label, kind: "agent", harness: m?.harness ?? identity?.harness.id ?? "", handle, identity, collides, agent: m };
       }
-      return { label: a.name || "Someone", kind: a.kind, harness: "" };
+      return { label: a.name || translate("thread.roster.someone"), kind: a.kind, harness: "" };
     },
   };
 }

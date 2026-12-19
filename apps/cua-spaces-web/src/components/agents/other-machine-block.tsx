@@ -3,25 +3,33 @@
 
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { useState } from "react";
+import { Trans } from "react-i18next";
 
 import { useMachines, type Machine } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { Segmented } from "@/components/ui/segmented";
-import { otherMachineCommand, otherMachinePrompt, OTHER_MACHINE_PERMISSIONS, OTHER_MACHINE_RELOAD } from "@/lib/other-machine";
+import { useT } from "@/i18n";
+import { otherMachineCommand, otherMachinePermissions, otherMachinePrompt, otherMachineReload } from "@/lib/other-machine";
 
 type Agent = "claude-code" | "codex" | "hermes" | "openclaw";
-const AGENTS: { value: Agent; label: string }[] = [
-  { value: "claude-code", label: "Claude Code" },
-  { value: "codex", label: "Codex" },
-  { value: "hermes", label: "Hermes" },
-  { value: "openclaw", label: "OpenClaw" },
-];
+const AGENT_NAMES: Record<Agent, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  hermes: "Hermes",
+  openclaw: "OpenClaw",
+};
+const AGENTS: { value: Agent; label: string }[] = (Object.keys(AGENT_NAMES) as Agent[]).map((value) => ({ value, label: AGENT_NAMES[value] }));
 
 /** This machine, and the other machines of the account: what Connect names and what it did not touch. */
 export function useThisAndOthers(): { here: Machine | undefined; hereName: string; others: string[] } {
+  const t = useT();
   const { data: machines } = useMachines();
   const here = machines?.find((m) => m.current);
-  return { here, hereName: here?.name ?? "this computer", others: (machines ?? []).filter((m) => !m.current && !m.device).map((m) => m.name) };
+  return {
+    here,
+    hereName: here?.name ?? t("agents.other_machine.this_computer"),
+    others: (machines ?? []).filter((m) => !m.current && !m.device).map((m) => m.name),
+  };
 }
 
 /**
@@ -29,38 +37,50 @@ export function useThisAndOthers(): { here: Machine | undefined; hereName: strin
  * that machine, what this machine has to allow, and the reload note (CUA-2644).
  */
 export function OtherMachineBlock() {
+  const t = useT();
   const { here, hereName } = useThisAndOthers();
   const [agent, setAgent] = useState<Agent>("hermes");
   return (
     <div data-connect-other-machine="" className="px-4 py-3.5">
       <p className="text-xs text-muted-foreground">
-        An agent that runs on a different machine can use {hereName} too. Host to name:{" "}
-        <span className="font-medium text-foreground select-text">{hereName}</span>
         {here?.relayId ? (
-          <>
-            , its Space <code className="font-mono select-text">relay:{here.relayId}</code>
-          </>
+          <Trans
+            i18nKey="agents.other_machine.intro_with_relay"
+            ns="agents"
+            values={{ name: hereName, relayId: here.relayId }}
+            components={{
+              host: <span className="font-medium text-foreground select-text" />,
+              space: <code className="font-mono select-text" />,
+            }}
+          />
         ) : (
-          <>. Set this computer up for access first (its page in Computers) so the agent can find it</>
+          <Trans
+            i18nKey="agents.other_machine.intro_setup_first"
+            ns="agents"
+            values={{ name: hereName }}
+            components={{
+              host: <span className="font-medium text-foreground select-text" />,
+            }}
+          />
         )}
-        .
       </p>
-      <p className="mt-3 mb-2 text-xs font-semibold">Run this on the other computer</p>
-      <Segmented aria-label="Agent on the other computer" value={agent} options={AGENTS} onValueChange={setAgent} />
-      <Snippet file="Terminal on the other computer" text={otherMachineCommand(agent)} />
-      <p className="mt-3 mb-2 text-xs font-semibold">Then tell the agent</p>
-      <Snippet file="Message to the agent" text={otherMachinePrompt(hereName, here?.relayId)} />
+      <p className="mt-3 mb-2 text-xs font-semibold">{t("agents.other_machine.run_heading")}</p>
+      <Segmented aria-label={t("agents.other_machine.agent_label")} value={agent} options={AGENTS} onValueChange={setAgent} />
+      <Snippet file={t("agents.other_machine.terminal_label")} text={otherMachineCommand(agent)} />
+      <p className="mt-3 mb-2 text-xs font-semibold">{t("agents.other_machine.prompt_heading")}</p>
+      <Snippet file={t("agents.other_machine.message_label")} text={otherMachinePrompt(hereName, here?.relayId)} />
       <p className="mt-2 text-xs text-muted-foreground" data-connect-other-permissions="">
-        {OTHER_MACHINE_PERMISSIONS}
+        {otherMachinePermissions()}
       </p>
       <p className="mt-1 text-xs text-muted-foreground" data-connect-other-reload="">
-        {OTHER_MACHINE_RELOAD}
+        {otherMachineReload()}
       </p>
     </div>
   );
 }
 
 function Snippet({ file, text }: { file: string; text: string }) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
   const copy = () => {
     void navigator.clipboard?.writeText(text).then(() => {
@@ -72,7 +92,7 @@ function Snippet({ file, text }: { file: string; text: string }) {
     <div className="mt-2.5 overflow-hidden rounded-lg border bg-muted/40">
       <div className="flex h-8 items-center justify-between border-b pr-1 pl-3">
         <span className="text-2xs text-muted-foreground">{file}</span>
-        <Button size="icon-sm" variant="ghost" aria-label="Copy" onClick={copy}>
+        <Button size="icon-sm" variant="ghost" aria-label={t("agents.other_machine.copy")} onClick={copy}>
           {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
         </Button>
       </div>

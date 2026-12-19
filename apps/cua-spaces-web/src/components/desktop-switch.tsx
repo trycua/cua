@@ -8,6 +8,7 @@ import { useMachines, useSession, useThisMachine, type MachinesViewToggle } from
 import { SettingRow } from "@/components/ui/grouped";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
+import { useT } from "@/i18n";
 import { useHiddenDesktops } from "@/lib/hidden-desktops";
 import { THIS_COMPUTER } from "@/lib/machines";
 
@@ -19,6 +20,7 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
  * brings a hidden desktop row back. Before this Mac is set up, it opens the setup on its page.
  */
 export function useDesktopSwitch(): { toggle: MachinesViewToggle | undefined; busy: boolean; flip: () => void } {
+  const t = useT();
   const { view } = useMachines();
   const { data: session } = useSession();
   const host = useThisMachine(session?.identity ?? null);
@@ -40,7 +42,7 @@ export function useDesktopSwitch(): { toggle: MachinesViewToggle | undefined; bu
         for (const a of toggle.actions) await host.run(a);
         if (turningOn) desktops.show("this-mac");
       } catch (e) {
-        toast(`Couldn't change ${toggle.label}`, { description: errorText(e), type: "error" });
+        toast(t("common.desktop_switch.change_failed", { label: toggle.label }), { description: errorText(e), type: "error" });
       } finally {
         setBusy(false);
       }

@@ -6,6 +6,7 @@ import { useEffect, useRef } from "react";
 import type { KvAccessCommand, KvListView, KvPage } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { GroupedSection } from "@/components/ui/grouped";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 /**
@@ -38,6 +39,7 @@ export function CategoryPane({
   onRun: (command: KvAccessCommand) => void;
   onDismiss: (imports: string[]) => void;
 }) {
+  const t = useT();
   const focused = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (focus) focused.current?.scrollIntoView?.({ block: "center" });
@@ -49,9 +51,7 @@ export function CategoryPane({
           {list.pending.map((p) => (
             <Row key={p.id} data-waiting={p.id} title={p.claims.join("\n")}>
               <span className="min-w-0 flex-1">
-                <span className="block truncate">
-                  {p.caller} ({p.badge.text})
-                </span>
+                <span className="block truncate">{t("keyvault.category.pending_caller", { caller: p.caller, badge: p.badge.text })}</span>
                 <span className="block truncate text-xs text-muted-foreground">{p.summary}</span>
                 <span className="block truncate text-xs text-muted-foreground">{p.wants}</span>
               </span>
@@ -84,8 +84,8 @@ export function CategoryPane({
                 </span>
                 {/* Hides the notch's indicator only; Wipe removes the access. */}
                 {a.imports.length > 0 && !hidden ? (
-                  <Button size="sm" variant="ghost" title="Hide from the notch. Access stays until you wipe it." onClick={() => onDismiss(a.imports)}>
-                    Dismiss
+                  <Button size="sm" variant="ghost" title={t("keyvault.category.dismiss_help")} onClick={() => onDismiss(a.imports)}>
+                    {t("keyvault.category.dismiss")}
                   </Button>
                 ) : null}
                 <Button size="sm" variant="secondary" disabled={busy} onClick={() => onRun(a.command as KvAccessCommand)}>
@@ -111,7 +111,11 @@ export function CategoryPane({
           {page.logStatus ? <p className="px-1 text-xs text-muted-foreground">{page.logStatus}</p> : null}
         </>
       ) : null}
-      {list.emptyText ? <p className="px-1 text-[13px] text-muted-foreground" data-category-empty>{list.emptyText}</p> : null}
+      {list.emptyText ? (
+        <p className="px-1 text-[13px] text-muted-foreground" data-category-empty>
+          {list.emptyText}
+        </p>
+      ) : null}
     </div>
   );
 }

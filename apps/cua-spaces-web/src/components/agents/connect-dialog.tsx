@@ -3,12 +3,14 @@
 
 import { CheckIcon, ChevronRightIcon, CopyIcon } from "lucide-react";
 import { useEffect, useState } from "react";
+import { Trans } from "react-i18next";
 
 import { isUnsupported, useAgents, type AgentSetupRow } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { Segmented } from "@/components/ui/segmented";
 import { toast } from "@/components/ui/toast";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 import { OtherMachineBlock, useThisAndOthers } from "./other-machine-block";
@@ -26,32 +28,33 @@ import { OtherMachineBlock, useThisAndOthers } from "./other-machine-block";
 
 type Manual = "claude-code" | "codex" | "hermes" | "openclaw";
 
-const MANUAL: Record<Manual, { label: string; file: string; snippet: string }> = {
+const MANUAL: Record<Manual, { name: string; file: string | null; snippet: string }> = {
   "claude-code": {
-    label: "Claude Code",
-    file: "Terminal (writes ~/.claude.json)",
+    name: "Claude Code",
+    file: null,
     snippet: "claude mcp add --scope user cua -- cua mcp",
   },
   codex: {
-    label: "Codex",
+    name: "Codex",
     file: "~/.codex/config.toml",
     snippet: '[mcp_servers.cua]\ncommand = "cua"\nargs = ["mcp"]',
   },
   hermes: {
-    label: "Hermes",
+    name: "Hermes",
     file: "~/.hermes/config.yaml",
     snippet: "mcp_servers:\n  cua:\n    command: cua\n    args: [mcp]",
   },
   openclaw: {
-    label: "OpenClaw",
+    name: "OpenClaw",
     file: "~/.openclaw/openclaw.json",
     snippet: '{\n  "mcp": {\n    "servers": {\n      "cua": { "command": "cua", "args": ["mcp"] }\n    }\n  }\n}',
   },
 };
 
-const MANUAL_OPTIONS = (Object.keys(MANUAL) as Manual[]).map((value) => ({ value, label: MANUAL[value].label }));
+const MANUAL_OPTIONS = (Object.keys(MANUAL) as Manual[]).map((value) => ({ value, label: MANUAL[value].name }));
 
 export function ConnectAgentDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  const t = useT();
   const { agentSetup, configureAgents } = useAgents();
   // Which machine this edits, and the others: Connect never reaches them.
   const { here, hereName, others } = useThisAndOthers();
@@ -88,9 +91,9 @@ export function ConnectAgentDialog({ open, onOpenChange }: { open: boolean; onOp
       .then((r) => {
         setRows(r);
         setDoneOn(hereName);
-        toast(`Agents set up on ${hereName}`, { description: "Restart an agent that is already open so it loads the server." });
+        toast(t("agents.connect.setup_done_toast", { computer: hereName }), { description: t("agents.connect.setup_done_description") });
       })
-      .catch((e: unknown) => toast("Couldn't set up agents", { description: e instanceof Error ? e.message : String(e) }))
+      .catch((e: unknown) => toast(t("agents.connect.setup_failed_toast"), { description: e instanceof Error ? e.message : String(e) }))
       .finally(() => setBusy(false));
   };
 
@@ -98,31 +101,32 @@ export function ConnectAgentDialog({ open, onOpenChange }: { open: boolean; onOp
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="top-[8vh] w-[min(600px,calc(100vw-2rem))] bg-popover">
         <div className="max-h-[84vh] overflow-y-auto px-6 pt-5 pb-6">
-          <DialogTitle className="text-[15px] font-semibold">Connect an agent</DialogTitle>
+          <DialogTitle className="text-[15px] font-semibold">{t("agents.connect.title")}</DialogTitle>
           <DialogDescription className="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
-            Coding agents reach Cua through the cua MCP server (<code className="font-mono text-xs">cua mcp</code>) and the cua skills. Connected agents can
-            make and use Spaces. Their runs show up here.
+            <Trans i18nKey="agents.connect.description" ns="agents" components={{ cmd: <code className="font-mono text-xs" /> }} />
           </DialogDescription>
 
           <section className="mt-5">
             <div className="mb-2 flex items-center justify-between gap-3">
               <h3 className="text-xs font-semibold" data-connect-here="">
-                On {hereName}
-                {here ? <span className="ml-1.5 font-normal text-muted-foreground">this computer</span> : null}
+                {t("agents.connect.on_computer", { computer: hereName })}
+                {here ? <span className="ml-1.5 font-normal text-muted-foreground">{t("agents.connect.this_computer")}</span> : null}
               </h3>
               {rows && rows.length > 0 ? (
                 <Button size="sm" variant={pending.length ? "default" : "outline"} disabled={busy || pending.length === 0} onClick={setUpAll}>
-                  {busy ? "Setting up…" : pending.length ? `Set up ${pending.length === 1 ? "1 agent" : `${pending.length} agents`}` : "All set up"}
+                  {busy
+                    ? t("agents.connect.setting_up")
+                    : pending.length
+                      ? t("agents.connect.set_up_count", { count: pending.length })
+                      : t("agents.connect.all_set_up")}
                 </Button>
               ) : null}
             </div>
             <div className="overflow-hidden rounded-lg border">
               {rows === null ? (
-                <p className="px-3 py-3 text-xs text-muted-foreground">Looking for agents…</p>
+                <p className="px-3 py-3 text-xs text-muted-foreground">{t("agents.connect.looking_for_agents")}</p>
               ) : rows.length === 0 ? (
-                <p className="px-3 py-3 text-xs text-muted-foreground">
-                  {detectError ?? "This app can't look for agents here. Run cua agents setup in a terminal, or add it by hand under Advanced below."}
-                </p>
+                <p className="px-3 py-3 text-xs text-muted-foreground">{detectError ?? t("agents.connect.cannot_detect")}</p>
               ) : (
                 <ul className="divide-y">
                   {rows.map((r) => (
@@ -133,23 +137,25 @@ export function ConnectAgentDialog({ open, onOpenChange }: { open: boolean; onOp
             </div>
             {doneOn ? (
               <p className="mt-2 text-xs" data-connect-done="">
-                Set up on {doneOn}.{" "}
+                {t("agents.connect.done_on", { computer: doneOn })}{" "}
                 {others.length > 0 ? (
                   <span className="text-muted-foreground" data-connect-others="">
-                    Not touched: {others.join(", ")}. An agent on {others.length === 1 ? "that computer" : "one of those computers"} needs its own setup (see On
-                    another computer below).
+                    {t("agents.connect.done_others", { count: others.length, others: others.join(t("agents.connect.list_separator")) })}
                   </span>
                 ) : null}
               </p>
             ) : null}
             <p className="mt-2 text-xs text-muted-foreground">
-              Setting up edits each agent's own config and keeps everything else in it. <code className="font-mono">cua agents setup</code> in a terminal does
-              the same, and <code className="font-mono">cua agents remove</code> undoes it.
+              <Trans
+                i18nKey="agents.connect.setup_note"
+                ns="agents"
+                components={{ setup: <code className="font-mono" />, remove: <code className="font-mono" /> }}
+              />
             </p>
           </section>
 
           <section className="mt-6">
-            <h3 className="mb-1 text-xs font-semibold">On another computer</h3>
+            <h3 className="mb-1 text-xs font-semibold">{t("agents.connect.other_computer_heading")}</h3>
             <div className="-mx-4">
               <OtherMachineBlock />
             </div>
@@ -157,19 +163,19 @@ export function ConnectAgentDialog({ open, onOpenChange }: { open: boolean; onOp
 
           <details className="group mt-6" data-connect-advanced="">
             <summary className="flex cursor-default list-none items-center gap-1 text-[13px] text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground [&::-webkit-details-marker]:hidden">
-              <ChevronRightIcon className="size-3.5 transition-transform group-open:rotate-90" aria-hidden /> Advanced
+              <ChevronRightIcon className="size-3.5 transition-transform group-open:rotate-90" aria-hidden /> {t("agents.connect.advanced")}
             </summary>
-            <h3 className="mt-3 mb-2 text-xs font-semibold">Add it by hand</h3>
-            <Segmented aria-label="Agent" value={manual} options={MANUAL_OPTIONS} onValueChange={setManual} />
-            <Snippet file={MANUAL[manual].file} text={MANUAL[manual].snippet} />
+            <h3 className="mt-3 mb-2 text-xs font-semibold">{t("agents.connect.add_by_hand")}</h3>
+            <Segmented aria-label={t("agents.connect.agent_label")} value={manual} options={MANUAL_OPTIONS} onValueChange={setManual} />
+            <Snippet file={MANUAL[manual].file ?? t("agents.connect.manual_terminal_claude")} text={MANUAL[manual].snippet} />
             <p className="mt-2 text-xs text-muted-foreground">
-              Use the full path to <code className="font-mono">cua</code> if the agent runs without your shell's PATH, as apps opened from the Dock do.
+              <Trans i18nKey="agents.connect.full_path_note" ns="agents" components={{ cmd: <code className="font-mono" /> }} />
             </p>
           </details>
 
           <div className="mt-6 flex justify-end">
             <Button variant="outline" onClick={() => onOpenChange(false)}>
-              Done
+              {t("agents.connect.done")}
             </Button>
           </div>
         </div>
@@ -179,6 +185,7 @@ export function ConnectAgentDialog({ open, onOpenChange }: { open: boolean; onOp
 }
 
 function SetupRow({ row }: { row: AgentSetupRow }) {
+  const t = useT();
   return (
     <li className="flex items-center gap-3 px-3 py-2">
       <div className="min-w-0 flex-1">
@@ -186,13 +193,14 @@ function SetupRow({ row }: { row: AgentSetupRow }) {
       </div>
       <span className={cn("inline-flex shrink-0 items-center gap-1 text-xs", row.configured ? "text-foreground" : "text-muted-foreground")}>
         {row.configured ? <CheckIcon className="size-3.5 text-success" aria-hidden /> : null}
-        {row.configured ? "Set up" : !row.installed ? "Not installed" : "Not set up"}
+        {row.configured ? t("agents.connect.status_set_up") : !row.installed ? t("agents.connect.status_not_installed") : t("agents.connect.status_not_set_up")}
       </span>
     </li>
   );
 }
 
 function Snippet({ file, text }: { file: string; text: string }) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
   const copy = () => {
     void navigator.clipboard?.writeText(text).then(() => {
@@ -204,7 +212,7 @@ function Snippet({ file, text }: { file: string; text: string }) {
     <div className="mt-2.5 overflow-hidden rounded-lg border bg-muted/40">
       <div className="flex h-8 items-center justify-between border-b pr-1 pl-3">
         <span className="font-mono text-2xs text-muted-foreground">{file}</span>
-        <Button size="icon-sm" variant="ghost" aria-label="Copy" onClick={copy}>
+        <Button size="icon-sm" variant="ghost" aria-label={t("agents.connect.copy")} onClick={copy}>
           {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
         </Button>
       </div>

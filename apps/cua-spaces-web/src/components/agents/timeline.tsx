@@ -8,6 +8,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentTimeline, TranscriptItem } from "@/bridge";
 import { Markdown } from "@/components/markdown";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 /**
@@ -39,6 +40,7 @@ export function Timeline({
   /** Below the last row: what the run is doing now. */
   footer?: React.ReactNode;
 }) {
+  const t = useT();
   const listRef = useRef<LegendListRef>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const [following, setFollowing] = useState(true);
@@ -152,14 +154,14 @@ export function Timeline({
         className="h-full overscroll-y-contain [overflow-anchor:none]"
         ListHeaderComponent={<div className="h-6" />}
         ListFooterComponent={listFooter}
-        aria-label="Run timeline"
+        aria-label={t("agents.timeline.aria_label")}
         tabIndex={0}
       />
       {!following ? (
         <div className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center">
           <Button size="sm" variant="outline" className="pointer-events-auto rounded-full shadow-sm" onClick={jumpToEnd}>
             <ArrowDownIcon className="size-3.5" />
-            {live ? "Follow the run" : "Jump to latest"}
+            {live ? t("agents.timeline.follow_run") : t("agents.timeline.jump_latest")}
           </Button>
         </div>
       ) : null}

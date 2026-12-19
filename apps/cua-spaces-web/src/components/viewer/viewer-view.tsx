@@ -12,6 +12,7 @@ import { isWebkitResponse } from "@/bridge/webkit-protocol";
 import { pipBadge } from "@/components/pip/pip-view";
 import { Button } from "@/components/ui/button";
 import { useVideoSlot } from "@/components/video/use-video-slot";
+import { t as tr, useT } from "@/i18n";
 import { useThemeSync } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 
@@ -45,8 +46,8 @@ export type ViewerSource = { kind: "desktop" } | { kind: "window"; window: Remot
 export const DESKTOP_ROW = "desktop";
 
 /** The picker's label for a source (`StreamSource.label`). */
-export function sourceLabel(source: ViewerSource): string {
-  if (source.kind === "desktop") return "Full desktop";
+export function sourceLabel(source: ViewerSource, t: typeof tr = tr): string {
+  if (source.kind === "desktop") return t("space_detail.viewer.full_desktop");
   return windowLabel(source.window);
 }
 
@@ -86,6 +87,7 @@ interface WindowsAnswer {
 }
 
 export function ViewerView({ params }: { params: ViewerParams }) {
+  const t = useT();
   const ref = useRef<HTMLDivElement | null>(null);
   const [source, setSource] = useState<ViewerSource>({ kind: "desktop" });
   const [windows, setWindows] = useState<RemoteWindow[] | null>(null);
@@ -111,8 +113,8 @@ export function ViewerView({ params }: { params: ViewerParams }) {
   // The toolbar follows the app's appearance; the stream is on black.
   useThemeSync();
   useEffect(() => {
-    document.title = params.spaceName || params.spaceId || "Cua Spaces";
-  }, [params.spaceName, params.spaceId]);
+    document.title = params.spaceName || params.spaceId || t("common.app_name");
+  }, [params.spaceName, params.spaceId, t]);
 
   // The Space's windows and the open panels, now and every few seconds.
   const refresh = useCallback(async () => {
@@ -163,7 +165,7 @@ export function ViewerView({ params }: { params: ViewerParams }) {
       .then(setOpen)
       .catch(() => {});
 
-  const badge = poppedOut ? null : pipBadge(slot ? slot.phase : null, slot?.reason);
+  const badge = poppedOut ? null : pipBadge(slot ? slot.phase : null, slot?.reason, t);
 
   return (
     <div data-viewer={params.spaceId} className="flex h-screen w-screen flex-col overflow-hidden bg-black select-none">
@@ -173,29 +175,22 @@ export function ViewerView({ params }: { params: ViewerParams }) {
         <span data-viewer-size className="font-mono text-[11px] text-muted-foreground tabular-nums">
           {dimensionsLabel(size.width, size.height)}
         </span>
-        <Button
-          variant="secondary"
-          size="sm"
-          data-viewer-pip=""
-          aria-pressed={poppedOut}
-          title="Detach this stream into a floating always-on-top window. The session keeps running."
-          onClick={togglePip}
-        >
+        <Button variant="secondary" size="sm" data-viewer-pip="" aria-pressed={poppedOut} title={t("space_detail.viewer.pop_out_help")} onClick={togglePip}>
           {poppedOut ? <AppWindowIcon /> : <PictureInPicture2Icon />}
-          {poppedOut ? "Pop in" : "Pop out"}
+          {poppedOut ? t("space_detail.viewer.pop_in") : t("space_detail.viewer.pop_out")}
         </Button>
       </div>
       <div className="relative min-h-0 flex-1 text-white">
         {poppedOut ? (
           <div data-viewer-popped-out className="absolute inset-0 flex flex-col items-center justify-center gap-2">
             <PictureInPicture2Icon className="size-7 text-white/50" />
-            <p className="text-xs text-white/60">Playing in a floating window</p>
+            <p className="text-xs text-white/60">{t("space_detail.viewer.playing_floating")}</p>
             <button
               type="button"
               onClick={togglePip}
               className="h-6 cursor-default rounded-lg bg-white/10 px-2.5 text-xs text-white/90 outline-none hover:bg-white/15"
             >
-              Bring it back
+              {t("space_detail.viewer.bring_back")}
             </button>
           </div>
         ) : (
@@ -210,7 +205,7 @@ export function ViewerView({ params }: { params: ViewerParams }) {
             {badge.text}
             {slot?.phase === "failed" ? (
               <button type="button" className="ml-1 underline underline-offset-2" onClick={() => setAttempt((a) => a + 1)}>
-                Try again
+                {t("space_detail.viewer.try_again")}
               </button>
             ) : null}
           </div>
@@ -232,6 +227,7 @@ function SourcePicker({
   onChoose: (s: ViewerSource) => void;
   onRefresh: () => void;
 }) {
+  const t = useT();
   const item = "flex cursor-default items-center gap-2 rounded-lg px-2 py-1 text-[13px] outline-none data-highlighted:bg-brand data-highlighted:text-white";
   const Icon = source.kind === "desktop" ? MonitorIcon : AppWindowIcon;
   return (
@@ -241,14 +237,14 @@ function SourcePicker({
         className="inline-flex h-7 max-w-80 min-w-0 cursor-default items-center gap-1.5 rounded-lg px-1.5 text-[13px] outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/60"
       >
         <Icon className="size-3.5 shrink-0" />
-        <span className="truncate">{sourceLabel(source)}</span>
+        <span className="truncate">{sourceLabel(source, t)}</span>
         <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
       </MenuPrimitive.Trigger>
       <MenuPrimitive.Portal>
         <MenuPrimitive.Positioner sideOffset={4} align="start" className="z-50 outline-none">
           <MenuPrimitive.Popup className="glass max-w-96 min-w-44 rounded-lg p-1 text-popover-foreground shadow-float outline-none">
             <MenuPrimitive.Item className={item} onClick={() => onChoose({ kind: "desktop" })}>
-              <MonitorIcon className="size-3.5" /> Full desktop
+              <MonitorIcon className="size-3.5" /> {t("space_detail.viewer.full_desktop")}
             </MenuPrimitive.Item>
             {windows && windows.length > 0 ? (
               <>
@@ -262,7 +258,7 @@ function SourcePicker({
             ) : null}
             <MenuPrimitive.Separator className="mx-1 my-1 h-px bg-border" />
             <MenuPrimitive.Item className={item} onClick={onRefresh}>
-              Refresh windows
+              {t("space_detail.viewer.refresh_windows")}
             </MenuPrimitive.Item>
           </MenuPrimitive.Popup>
         </MenuPrimitive.Positioner>

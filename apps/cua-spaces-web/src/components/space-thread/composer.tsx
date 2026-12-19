@@ -5,6 +5,7 @@ import { SendHorizontalIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import { useImperativeHandle, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 
 import { activeMention, insertMention, matchMentions, mentionedHandles, mentionSegments, startsWithMention, type MentionCandidate } from "@/lib/mentions";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 import { MemberAvatar } from "./avatar";
@@ -65,6 +66,7 @@ export function Composer({
   addressee?: ComposerAddressee;
   composerRef?: Ref<ComposerHandle>;
 }) {
+  const t = useT();
   const off = disabled || !!disabledReason;
   const [text, setText] = useState("");
   const [caret, setCaret] = useState(0);
@@ -129,11 +131,11 @@ export function Composer({
   const chips = addressee && !mentionedHandles(text, addressee.agentHandles).some((h) => addressee.agentHandles.has(h)) ? addressee.handles : [];
 
   const send = () => {
-    const t = text.trim();
-    if (!t || sending || off) return;
+    const trimmed = text.trim();
+    if (!trimmed || sending || off) return;
     setSending(true);
     setError(null);
-    onSend(t).then(
+    onSend(trimmed).then(
       () => {
         setText("");
         setCaret(0);
@@ -188,7 +190,7 @@ export function Composer({
       {open ? (
         <div
           role="listbox"
-          aria-label="Mention"
+          aria-label={t("thread.composer.mention_list")}
           data-mention-picker=""
           className="absolute bottom-full left-0 z-20 mb-2 w-72 overflow-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-float"
         >
@@ -225,7 +227,7 @@ export function Composer({
           {chips.length && addressee ? (
             <div
               role="group"
-              aria-label={`Talking to ${chips.map(addressee.label).join(", ")}`}
+              aria-label={t("thread.composer.talking_to", { names: chips.map(addressee.label).join(t("thread.composer.name_sep")) })}
               data-addressee=""
               className="flex flex-wrap items-center gap-1.5 pt-1"
             >
@@ -239,11 +241,11 @@ export function Composer({
                     className={cn("inline-flex h-6 max-w-full items-center gap-1 rounded-lg bg-background pr-0.5 pl-2 text-xs text-foreground")}
                   >
                     {problem ? <TriangleAlertIcon aria-hidden className="size-3 shrink-0 text-warning" /> : null}
-                    <span className="min-w-0 truncate">{problem ?? `Talking to ${addressee.label(h)}`}</span>
+                    <span className="min-w-0 truncate">{problem ?? t("thread.composer.talking_to", { names: addressee.label(h) })}</span>
                     <button
                       type="button"
                       data-addressee-remove={h}
-                      aria-label={`Stop talking to ${addressee.label(h)}`}
+                      aria-label={t("thread.composer.stop_talking_to", { name: addressee.label(h) })}
                       onClick={() => {
                         addressee.onRemove(h);
                         area.current?.focus();
@@ -316,7 +318,7 @@ export function Composer({
       <button
         type="button"
         data-send=""
-        aria-label="Send"
+        aria-label={t("thread.composer.send")}
         disabled={!text.trim() || sending || off}
         onClick={send}
         className="mb-0.5 inline-flex size-7 shrink-0 cursor-default items-center justify-center rounded-lg text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 disabled:opacity-40 enabled:bg-primary enabled:text-primary-foreground enabled:hover:bg-primary/90"

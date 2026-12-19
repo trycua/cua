@@ -1,0 +1,14 @@
+{
+  "notifications.page.title": "Notifications",
+  "notifications.page.delete_all": "Delete all",
+  "notifications.page.unsupported": "Notifications are not available in this app yet.",
+  "notifications.page.read_failed": "Couldn't read notifications",
+  "notifications.page.mark_all_failed": "Couldn't mark them read",
+  "notifications.page.delete_one_failed": "Couldn't delete the notification",
+  "notifications.page.delete_all_failed": "Couldn't delete the notifications",
+  "notifications.delete_all.title": "{count, plural, one {Delete this notification?} other {Delete all # notifications?}}",
+  "notifications.delete_all.description": "They are removed for good, everywhere you read them.",
+  "notifications.delete_all.confirm": "{count, plural, one {Delete} other {Delete all}}",
+  "notifications.row.delete": "Delete notification",
+  "notifications.row.open_space": "Open Space"
+}

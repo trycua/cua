@@ -8,11 +8,35 @@
  */
 
 import { DEFAULT_AGENT_RIGHTS, type AgentRight, type AgentRights, type RightHolders, type ThreadRole } from "@/bridge";
+import { t } from "@/i18n";
+
+export function rightRows(translate: typeof t = t): readonly { right: AgentRight; label: string }[] {
+  return [
+    { right: "task", label: translate("thread.rights.can_task") },
+    { right: "control", label: translate("thread.rights.can_stop") },
+    { right: "approve", label: translate("thread.rights.can_approve") },
+  ];
+}
 
 export const RIGHT_ROWS: readonly { right: AgentRight; label: string }[] = [
-  { right: "task", label: "Can task" },
-  { right: "control", label: "Can stop" },
-  { right: "approve", label: "Can approve" },
+  {
+    right: "task",
+    get label() {
+      return t("thread.rights.can_task");
+    },
+  },
+  {
+    right: "control",
+    get label() {
+      return t("thread.rights.can_stop");
+    },
+  },
+  {
+    right: "approve",
+    get label() {
+      return t("thread.rights.can_approve");
+    },
+  },
 ];
 
 export type HolderChoice = "owner" | "admins" | "members" | "named";
@@ -21,19 +45,23 @@ export type HolderChoice = "owner" | "admins" | "members" | "named";
 export const holderChoice = (h: RightHolders): HolderChoice => (Array.isArray(h) ? "named" : h);
 
 /** `Owner`, `Admins`, `Members`, or `2 people` for named accounts. */
-export function holdersLabel(h: RightHolders): string {
-  if (Array.isArray(h)) return h.length === 1 ? "1 person" : `${h.length} people`;
-  return h === "owner" ? "Owner" : h === "admins" ? "Admins" : "Members";
+export function holdersLabel(h: RightHolders, translate: typeof t = t): string {
+  if (Array.isArray(h)) return translate("thread.rights.people_count", { count: h.length });
+  return h === "owner" ? translate("thread.rights.owner") : h === "admins" ? translate("thread.rights.admins") : translate("thread.rights.members");
 }
 
 /** Who an open approval waits for, when you can't answer it. */
-export function waitingFor(h: RightHolders): string {
-  if (Array.isArray(h)) return "Waiting for an approver";
-  return h === "owner" ? "Waiting for the owner" : h === "admins" ? "Waiting for the owner or an admin" : "Waiting for a member";
+export function waitingFor(h: RightHolders, translate: typeof t = t): string {
+  if (Array.isArray(h)) return translate("thread.rights.waiting_approver");
+  return h === "owner"
+    ? translate("thread.rights.waiting_owner")
+    : h === "admins"
+      ? translate("thread.rights.waiting_owner_or_admin")
+      : translate("thread.rights.waiting_member");
 }
 
 /** What a guest's composer says. */
-export const GUEST_COMPOSER = "View only. You can read this thread but not post.";
+export const guestComposer = (translate: typeof t = t): string => translate("thread.rights.guest_composer");
 
 /** Two holders of a right are the same: one group, or the same accounts. */
 export function sameHolders(a: RightHolders, b: RightHolders): boolean {

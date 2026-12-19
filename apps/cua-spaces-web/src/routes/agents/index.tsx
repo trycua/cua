@@ -7,6 +7,7 @@ import { useEffect, useState } from "react";
 import { chatKey, useAgentChats, useFeatureRecorded, type AgentChat, useKeysRecheck, useSession } from "@/bridge";
 import { AgentDmView, AgentList, AgentPage, AgentsUnset } from "@/components/agents/agent-chat";
 import { useAgentAttempts, useAttemptAction, useAttemptRemoval } from "@/hooks/use-agent-attempts";
+import { useT } from "@/i18n";
 
 /** Which agent's DM is open (each agent in each Space is its own entry), or `new`: none, the box to start one. */
 interface ChatSearch {
@@ -41,6 +42,7 @@ function useNow(ms = 30_000): number {
  * routines and runs are one click away ("Show all").
  */
 function AgentsChatPage() {
+  const t = useT();
   useFeatureRecorded("agents_page_open");
   // Opening the Agents page asks the providers whether the saved sign-ins and keys still work.
   useKeysRecheck();
@@ -87,7 +89,7 @@ function AgentsChatPage() {
       ) : search.new || chats.every((c) => c.kind !== "agent") ? (
         <AgentsUnset />
       ) : (
-        <div className="flex flex-1 items-center justify-center text-[13px] text-muted-foreground">That agent isn't in any of your Spaces now.</div>
+        <div className="flex flex-1 items-center justify-center text-[13px] text-muted-foreground">{t("agents.chat.not_in_spaces")}</div>
       )}
     </div>
   );

@@ -1,0 +1,14 @@
+{
+  "notifications.page.title": "通知",
+  "notifications.page.delete_all": "全部删除",
+  "notifications.page.unsupported": "此应用暂不支持通知功能。",
+  "notifications.page.read_failed": "无法读取通知",
+  "notifications.page.mark_all_failed": "无法将通知标记为已读",
+  "notifications.page.delete_one_failed": "无法删除该通知",
+  "notifications.page.delete_all_failed": "无法删除通知",
+  "notifications.delete_all.title": "{count, plural, =1 {删除这条通知？} other {删除全部 # 条通知？}}",
+  "notifications.delete_all.description": "删除后无法恢复，在所有查看位置都会同步移除。",
+  "notifications.delete_all.confirm": "{count, plural, =1 {删除} other {全部删除}}",
+  "notifications.row.delete": "删除通知",
+  "notifications.row.open_space": "打开 Space"
+}

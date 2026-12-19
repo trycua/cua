@@ -9,6 +9,7 @@ import { Dialog, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { GroupedSection, SettingRow } from "@/components/ui/grouped";
 import { Segmented } from "@/components/ui/segmented";
 import { Select } from "@/components/ui/select";
+import { useT } from "@/i18n";
 
 import { useNetworkPreview } from "./use-network";
 
@@ -22,6 +23,7 @@ type Duration = "off" | "hour" | "running";
  * is given until Allow.
  */
 export function VolumeGrantDialog({ spaceId, spaceName }: { spaceId: string; spaceName: string }) {
+  const t = useT();
   const store = useNetworkPreview();
   const req = store?.volumeRequest(spaceId);
   const [access, setAccess] = useState<Access>("read");
@@ -33,47 +35,45 @@ export function VolumeGrantDialog({ spaceId, spaceName }: { spaceId: string; spa
     <Dialog open onOpenChange={(open) => !open && answer()}>
       <DialogPopup data-volume-grant="" className="w-[min(520px,calc(100vw-2rem))]">
         <div className="px-5 pt-5 pb-4">
-          <DialogTitle className="text-[15px] font-semibold">Give {spaceName} access to a folder?</DialogTitle>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {req.who} in {spaceName} asks to read {req.path}.
-          </p>
+          <DialogTitle className="text-[15px] font-semibold">{t("network.volume_grant.title", { spaceName })}</DialogTitle>
+          <p className="mt-1 text-xs text-muted-foreground">{t("network.volume_grant.description", { who: req.who, spaceName, path: req.path })}</p>
           <GroupedSection className="mt-4">
             <SettingRow
-              label="Folder"
+              label={t("network.volume_grant.folder")}
               control={
                 <span data-volume-grant-path="" className="inline-flex h-6 items-center gap-1 rounded-lg bg-muted px-2 text-xs">
                   <FolderIcon className="size-3.5 text-muted-foreground" />
-                  Volume
+                  {t("network.security.volume")}
                   <ChevronRightIcon className="size-3 text-muted-foreground" />
                   <span className="font-medium">{[first, ...rest].join("/")}</span>
                 </span>
               }
             />
             <SettingRow
-              label="Access"
+              label={t("network.volume_grant.access")}
               control={
                 <Segmented
-                  aria-label="Access"
+                  aria-label={t("network.volume_grant.access")}
                   value={access}
                   options={[
-                    { value: "read", label: "Read only (recommended)" },
-                    { value: "write", label: "Read and write" },
+                    { value: "read", label: t("network.volume_grant.read_only") },
+                    { value: "write", label: t("network.volume_grant.read_write") },
                   ]}
                   onValueChange={setAccess}
                 />
               }
             />
             <SettingRow
-              label="Duration"
+              label={t("network.volume_grant.duration")}
               control={
                 <Select
-                  aria-label="Duration"
+                  aria-label={t("network.volume_grant.duration")}
                   className="min-w-44"
                   value={duration}
                   options={[
-                    { value: "off", label: "Until I turn it off" },
-                    { value: "hour", label: "1 hour" },
-                    { value: "running", label: "While the Space runs" },
+                    { value: "off", label: t("network.volume_grant.until_off") },
+                    { value: "hour", label: t("network.volume_grant.one_hour") },
+                    { value: "running", label: t("network.volume_grant.while_running") },
                   ]}
                   onValueChange={setDuration}
                 />
@@ -82,12 +82,12 @@ export function VolumeGrantDialog({ spaceId, spaceName }: { spaceId: string; spa
           </GroupedSection>
         </div>
         <div /* design-ok: full-width dialog footer */ className="flex items-center gap-2 border-t bg-muted/60 px-5 py-3">
-          <span className="flex-1 text-xs text-muted-foreground">You can see and revoke this in the Space's details.</span>
+          <span className="flex-1 text-xs text-muted-foreground">{t("network.volume_grant.footer_hint")}</span>
           <Button variant="secondary" data-volume-grant-deny="" onClick={answer}>
-            Deny
+            {t("network.volume_grant.deny")}
           </Button>
           <Button data-volume-grant-allow="" onClick={answer}>
-            Allow
+            {t("network.volume_grant.allow")}
           </Button>
         </div>
       </DialogPopup>

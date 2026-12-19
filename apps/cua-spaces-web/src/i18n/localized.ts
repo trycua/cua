@@ -9,28 +9,17 @@
  */
 export const LOCALIZED: readonly string[] = [
   "i18n",
-  // Shell: sidebar, top bar, menus, command palette.
-  "components/shell",
-  "components/ui/menu.tsx",
-  "routes/__root.tsx",
+  "components",
+  "routes",
+  "hooks/use-connected-apps.ts",
+  "hooks/use-new-space.ts",
+  "lib/agent-home/answer.ts",
+  "lib/agent-home/requests.ts",
+  "lib/app-permissions.ts",
   "lib/commands.ts",
-  // Home.
-  "components/ask-first",
-  "components/home",
+  "lib/first-run-new.ts",
+  "lib/host-labels.ts",
   "lib/pool.ts",
-  "routes/home",
-  // Computers.
-  "components/spaces",
-  "components/computers",
-  "components/machines",
-  "components/add-computer-sheet.tsx",
-  "components/this-machine.tsx",
-  "components/this-mac-nudges.tsx",
-  "routes/spaces",
-  // Settings.
-  "components/settings",
-  "components/settings-group.tsx",
-  "components/cli-hint.tsx",
-  "routes/settings",
   "lib/settings-copy.ts",
+  "lib/utils.ts",
 ];

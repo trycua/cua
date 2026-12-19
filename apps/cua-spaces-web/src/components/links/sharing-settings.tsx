@@ -12,37 +12,41 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { toastError } from "@/components/ui/toast";
+import { t as tr, useT } from "@/i18n";
 
-const LANDING: { value: ShareLanding; label: string }[] = [
-  { value: "auto", label: "Automatic" },
-  { value: "only_my_cloud", label: "Only my cloud" },
-  { value: "allow_relay", label: "Allow Cua relay" },
+const landingOptions = (t: typeof tr): { value: ShareLanding; label: string }[] => [
+  { value: "auto", label: t("sharing.settings.landing_auto") },
+  { value: "only_my_cloud", label: t("sharing.settings.landing_only_my_cloud") },
+  { value: "allow_relay", label: t("sharing.settings.landing_allow_relay") },
 ];
 
-const LANDING_HELP: Record<ShareLanding, string> = {
-  auto: "The Space's own computer in your cloud, then a small server in your cloud, then Cua.",
-  only_my_cloud: "Shares never go through Cua. Without a cloud of yours, a share waits.",
-  allow_relay: "Cua carries a share unless the Space already runs in your cloud.",
-};
+const landingHelp = (t: typeof tr, landing: ShareLanding): string =>
+  landing === "auto"
+    ? t("sharing.settings.landing_auto_help")
+    : landing === "only_my_cloud"
+      ? t("sharing.settings.landing_only_my_cloud_help")
+      : t("sharing.settings.landing_allow_relay_help");
 
 /** MiB a day: Off, 1, 2, 5 or 10 GB. */
-const CAPS = [
-  { value: 0, label: "Off" },
-  { value: 1024, label: "1 GB" },
-  { value: 2048, label: "2 GB" },
-  { value: 5120, label: "5 GB" },
-  { value: 10240, label: "10 GB" },
+const capOptions = (t: typeof tr) => [
+  { value: 0, label: t("sharing.settings.cap_off") },
+  { value: 1024, label: t("sharing.settings.cap_gb", { count: 1 }) },
+  { value: 2048, label: t("sharing.settings.cap_gb", { count: 2 }) },
+  { value: 5120, label: t("sharing.settings.cap_gb", { count: 5 }) },
+  { value: 10240, label: t("sharing.settings.cap_gb", { count: 10 }) },
 ];
 
-const WHO = [
-  { value: "anyone", label: "Anyone" },
-  { value: "only", label: "Only these addresses" },
+const whoOptions = (t: typeof tr) => [
+  { value: "anyone", label: t("sharing.settings.who_anyone") },
+  { value: "only", label: t("sharing.settings.who_only") },
 ];
 
 /** "1.4 GB of 2 GB used today" or, with no cap, "1.4 GB used today". */
-export function usedWords(usedBytes: number, capMib: number): string {
-  const cap = CAPS.find((c) => c.value === capMib)?.label ?? `${capMib} MB`;
-  return capMib === 0 ? `${dataWords(usedBytes)} used today` : `${dataWords(usedBytes)} of ${cap} used today`;
+export function usedWords(usedBytes: number, capMib: number, t: typeof tr = tr): string {
+  const cap = capOptions(t).find((c) => c.value === capMib)?.label ?? t("sharing.settings.cap_mb", { count: capMib });
+  return capMib === 0
+    ? t("sharing.settings.used_today", { used: dataWords(usedBytes) })
+    : t("sharing.settings.used_of_cap_today", { used: dataWords(usedBytes), cap });
 }
 
 /**
@@ -51,6 +55,7 @@ export function usedWords(usedBytes: number, capMib: number): string {
  * the share server in your cloud when there is one.
  */
 export function SharingSettings() {
+  const t = useT();
   const on = useExperiments().data?.experiments.tcpShares === true;
   const { settings, unsupported, save, removeEdge } = useShareSettings({ load: on });
   const [addresses, setAddresses] = useState("");
@@ -63,37 +68,45 @@ export function SharingSettings() {
   }, [saved]);
   if (!on || unsupported || !settings) return null;
 
-  const change = (patch: Parameters<typeof save>[0]) => void save(patch).catch(toastError("Could not change the setting"));
+  const change = (patch: Parameters<typeof save>[0]) => void save(patch).catch(toastError(t("sharing.settings.change_failed")));
   const list = parseAllow(addresses);
   const problem = list.length === 0 ? null : allowProblem(list);
+  const edgeCloud = settings.edgeCloud ?? t("sharing.settings.your_cloud");
 
   return (
-    <SettingsGroup title="Sharing" data-sharing-settings="">
+    <SettingsGroup title={t("sharing.settings.title")} data-sharing-settings="">
       <SettingsRow
-        label="Where shares go"
-        description={LANDING_HELP[settings.landing]}
+        label={t("sharing.settings.where_shares_go")}
+        description={landingHelp(t, settings.landing)}
         control={
           <Select
-            aria-label="Where shares go"
+            aria-label={t("sharing.settings.where_shares_go")}
             value={settings.landing}
-            options={LANDING}
+            options={landingOptions(t)}
             onValueChange={(landing) => change({ landing, relayFallback: landing !== "only_my_cloud" })}
           />
         }
       />
       <SettingsRow
-        label="Daily data cap"
-        description={<span data-sharing-used="">{usedWords(settings.usedToday, settings.dailyCapMib)}</span>}
-        control={<Select aria-label="Daily data cap" value={settings.dailyCapMib} options={CAPS} onValueChange={(dailyCapMib) => change({ dailyCapMib })} />}
+        label={t("sharing.settings.daily_cap")}
+        description={<span data-sharing-used="">{usedWords(settings.usedToday, settings.dailyCapMib, t)}</span>}
+        control={
+          <Select
+            aria-label={t("sharing.settings.daily_cap")}
+            value={settings.dailyCapMib}
+            options={capOptions(t)}
+            onValueChange={(dailyCapMib) => change({ dailyCapMib })}
+          />
+        }
       />
       <SettingsRow
-        label="Who can connect by default"
-        description={problem ?? (only ? "Separate addresses with commas." : undefined)}
+        label={t("sharing.settings.who_can_connect")}
+        description={problem ?? (only ? t("sharing.settings.separate_addresses") : undefined)}
         control={
           <div className="flex items-center gap-2">
             {only ? (
               <Input
-                aria-label="Addresses"
+                aria-label={t("sharing.settings.addresses_label")}
                 placeholder="203.0.113.0/24"
                 className="w-48"
                 value={addresses}
@@ -103,10 +116,10 @@ export function SharingSettings() {
               />
             ) : null}
             <Select
-              aria-label="Who can connect by default"
+              aria-label={t("sharing.settings.who_can_connect")}
               className="min-w-40"
               value={only ? "only" : "anyone"}
-              options={WHO}
+              options={whoOptions(t)}
               onValueChange={(v) => {
                 setOnly(v === "only");
                 if (v === "anyone") {
@@ -119,11 +132,11 @@ export function SharingSettings() {
         }
       />
       <SettingsRow
-        label="Ask before an agent shares"
-        description="An agent in a Space asks you before its share goes public."
+        label={t("sharing.settings.ask_before_agent_shares")}
+        description={t("sharing.settings.ask_before_agent_shares_help")}
         control={
           <Switch
-            aria-label="Ask before an agent shares"
+            aria-label={t("sharing.settings.ask_before_agent_shares")}
             checked={settings.approveAgentShares}
             onCheckedChange={(approveAgentShares) => change({ approveAgentShares })}
             data-sharing-ask=""
@@ -132,16 +145,21 @@ export function SharingSettings() {
       />
       {settings.edgeHost ? (
         <SettingsRow
-          label="Share server"
+          label={t("sharing.settings.share_server")}
           description={
             <span data-sharing-edge="">
-              {settings.edgeHost} in {settings.edgeCloud ?? "your cloud"}
-              {settings.edgeMonthlyUsd != null ? `, about $${Math.round(settings.edgeMonthlyUsd)} a month` : ""}
+              {settings.edgeMonthlyUsd != null
+                ? t("sharing.settings.edge_description_cost", {
+                    host: settings.edgeHost,
+                    cloud: edgeCloud,
+                    usd: Math.round(settings.edgeMonthlyUsd),
+                  })
+                : t("sharing.settings.edge_description", { host: settings.edgeHost, cloud: edgeCloud })}
             </span>
           }
           control={
             <Button size="sm" variant="outline" onClick={() => setConfirm(true)} data-sharing-edge-remove="">
-              Remove
+              {t("sharing.settings.remove")}
             </Button>
           }
         />
@@ -149,13 +167,13 @@ export function SharingSettings() {
       <ConfirmDialog
         open={confirm}
         onOpenChange={setConfirm}
-        title="Remove the share server?"
-        description="Shares through it stop now. The next one that needs a server asks you again."
-        confirmLabel="Remove"
+        title={t("sharing.settings.remove_edge_title")}
+        description={t("sharing.settings.remove_edge_description")}
+        confirmLabel={t("sharing.settings.remove")}
         destructive
         onConfirm={() => {
           setConfirm(false);
-          void removeEdge().catch(toastError("Could not remove the share server"));
+          void removeEdge().catch(toastError(t("sharing.settings.remove_edge_failed")));
         }}
       />
     </SettingsGroup>

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+import { t } from "@/i18n";
+
 /** The card for an export the host asks about, or null for any other approval. */
 export function exportAskText(action: string, details: string): { title: string; detail: string; allow: string; account: string | null } | null {
   if (!action.startsWith("export:")) return null;
-  const known: Record<string, { title: string; allow: string }> = {
-    "export:repo.push": { title: "Push to GitHub", allow: "Push and open" },
-  };
-  const k = known[action] ?? { title: "Send out of this Space", allow: "Allow" };
+  const k =
+    action === "export:repo.push"
+      ? { title: t("thread.export.push_github_title"), allow: t("thread.export.push_github_allow") }
+      : { title: t("thread.export.send_out_title"), allow: t("thread.export.send_out_allow") };
   return { ...k, detail: details.trim(), account: exportAccount(details) };
 }
 

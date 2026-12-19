@@ -11,6 +11,7 @@
  */
 
 import type { ThreadEntry } from "@/bridge/ops/thread";
+import { t } from "@/i18n";
 
 import type { AbilityId, AgentGrants } from "./abilities";
 import { abilityOfAction } from "./prompt";
@@ -53,17 +54,17 @@ export function askText(req: AbilityRequest, machineName: string | null): { titl
   switch (req.ability) {
     case "spaces.list":
       return {
-        title: "Let this agent see all your Spaces?",
-        detail: "Until you say yes it only sees the Spaces you @mention. It can look at them, not change them.",
-        allow: "Allow",
+        title: t("thread.ability.spaces_list_title"),
+        detail: t("thread.ability.spaces_list_detail"),
+        allow: t("thread.ability.allow"),
       };
     case "machines.use":
       return {
-        title: machineName ? `Let this agent use ${machineName}?` : "Let this agent use this computer?",
-        detail: req.detail || "It will put work on that computer.",
-        allow: "Allow",
+        title: machineName ? t("thread.ability.machines_use_title_named", { machineName }) : t("thread.ability.machines_use_title_this"),
+        detail: req.detail || t("thread.ability.machines_use_detail"),
+        allow: t("thread.ability.allow"),
       };
     default:
-      return { title: "Let this agent make a Space?", detail: req.detail, allow: "Allow" };
+      return { title: t("thread.ability.spaces_spawn_title"), detail: req.detail, allow: t("thread.ability.allow") };
   }
 }

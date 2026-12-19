@@ -7,6 +7,7 @@ import type { CreateReport, ReportPart } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "@/components/ui/dialog";
+import { useT } from "@/i18n";
 
 /** The tallest a part grows before it scrolls (matches `max-h-60`). */
 const TEXT_MAX_PX = 240;
@@ -49,6 +50,7 @@ export function DiagnosticReportDialog({
   report: CreateReport | null;
   onSend: (subject: string, parts: ReportPart[]) => Promise<void>;
 }) {
+  const t = useT();
   const [parts, setParts] = useState<(ReportPart & { kept: boolean })[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -82,13 +84,17 @@ export function DiagnosticReportDialog({
     <Dialog open={open} onOpenChange={(next) => (busy ? undefined : onOpenChange(next))}>
       <DialogPopup className="top-[8vh] w-[min(600px,calc(100vw-2rem))]" data-diagnostic-report="">
         <div className="px-6 pt-5 pb-4">
-          <DialogTitle className="text-[15px] font-semibold">{report?.title ?? "Send a diagnostic report"}</DialogTitle>
+          <DialogTitle className="text-[15px] font-semibold">{report?.title ?? t("common.diagnostic_report.title")}</DialogTitle>
           <DialogDescription className="mt-1 text-[13px] text-muted-foreground">{report?.intro}</DialogDescription>
           <div className="mt-4 flex max-h-[55vh] flex-col gap-4 overflow-y-auto">
             {parts.map((p) => (
               <div key={p.id} data-report-part={p.id}>
                 <label className="flex items-center gap-2 text-[13px] font-medium">
-                  <Checkbox checked={p.kept} onCheckedChange={(v) => edit(p.id, { kept: Boolean(v) })} aria-label={`Include ${p.label}`} />
+                  <Checkbox
+                    checked={p.kept}
+                    onCheckedChange={(v) => edit(p.id, { kept: Boolean(v) })}
+                    aria-label={t("common.diagnostic_report.include_part", { label: p.label })}
+                  />
                   {p.label}
                 </label>
                 <FitTextarea
@@ -109,10 +115,10 @@ export function DiagnosticReportDialog({
           ) : null}
           <div className="mt-4 flex justify-end gap-2">
             <Button variant="secondary" disabled={busy} onClick={() => onOpenChange(false)}>
-              Cancel
+              {t("common.diagnostic_report.cancel")}
             </Button>
             <Button data-report-send="" disabled={busy || !report || kept.length === 0} onClick={() => void send()}>
-              {report?.sendLabel ?? "Open email"}
+              {report?.sendLabel ?? t("common.diagnostic_report.open_email")}
             </Button>
           </div>
         </div>

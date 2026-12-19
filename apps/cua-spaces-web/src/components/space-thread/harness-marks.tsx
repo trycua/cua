@@ -12,6 +12,7 @@
 import { BotIcon } from "lucide-react";
 
 import { APP_MARKS } from "@/components/agents/harness-mark";
+import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 import { agentHue } from "./avatar";
@@ -43,7 +44,14 @@ export const HARNESSES: readonly HarnessInfo[] = [
   { id: "claude-code", name: "Claude Code", maker: "Anthropic", mark: official("claude-code"), aliases: ["claude"] },
   { id: "codex", name: "Codex CLI", maker: "OpenAI", mark: official("codex"), aliases: ["openai-codex"] },
   { id: "cursor", name: "Cursor", maker: "Anysphere", mark: official("cursor"), aliases: ["cursor-agent", "cursor-cli"] },
-  { id: "openclaw", name: "OpenClaw", maker: "Open source", mark: official("openclaw") },
+  {
+    id: "openclaw",
+    name: "OpenClaw",
+    get maker() {
+      return t("thread.harness.open_source");
+    },
+    mark: official("openclaw"),
+  },
   { id: "t3code", name: "T3 Code", maker: "T3 Tools", mark: official("t3code"), aliases: ["t3", "t3-code"] },
 ];
 

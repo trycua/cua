@@ -7,6 +7,7 @@ import { createContext, useContext, useEffect, useState } from "react";
 import { computerSignInAgentOf, connectPlan, useAgentKeys, useBridge, type ThreadFailure } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { useConnectors } from "@/hooks/use-connectors";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 import { ComputerSignIn } from "./computer-sign-in";
@@ -82,6 +83,7 @@ function ConnectActions({
   onRetry?: (text: string) => Promise<void>;
   computer?: FailureComputer;
 }) {
+  const t = useT();
   const c = useConnectors();
   const { core } = useBridge();
   // The agent was refused its credential: Settings reads the saved list again, which says it needs a reconnect.
@@ -95,7 +97,8 @@ function ConnectActions({
   const providerRow = provider ? [...(c.view?.providers ?? []), ...(c.view?.moreProviders ?? [])].find((p) => p.id === provider) : undefined;
   const connected = row?.state === "connected" && providerRow?.state !== "not-connected";
   // The same word as the Connections row: Reconnect when the saved sign-in or key ran out or was refused.
-  const label = row?.button?.label === "Reconnect" || providerRow?.status === "Needs reconnect" ? "Reconnect" : "Connect";
+  const needsReconnect = row?.button?.label === "Reconnect" || providerRow?.status === "Needs reconnect";
+  const label = needsReconnect ? t("thread.failure.reconnect") : t("thread.failure.connect");
   // The same sheet as Settings, on the provider that refused it: an app with a sign-in of its own
   // (Claude Code, Codex) goes through its own Connect; any other app opens the provider's sheet.
   const connect = () => {
@@ -132,13 +135,14 @@ function ConnectActions({
 
 /** Sends the same message again, once. */
 function RetryButton({ taskText, onRetry, enabled }: { taskText: string | null; onRetry?: (text: string) => Promise<void>; enabled: boolean }) {
+  const t = useT();
   const [state, setState] = useState<"idle" | "sending" | "sent">("idle");
   const [error, setError] = useState<string | null>(null);
   if (!onRetry || !taskText) return null;
   if (state === "sent")
     return (
       <span data-failure-retried="" className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-        <CheckIcon className="size-3.5 text-success" /> Sent again
+        <CheckIcon className="size-3.5 text-success" /> {t("thread.failure.sent_again")}
       </span>
     );
   return (
@@ -160,7 +164,7 @@ function RetryButton({ taskText, onRetry, enabled }: { taskText: string | null; 
           );
         }}
       >
-        {state === "sending" ? <Loader2Icon className="animate-spin" /> : <RotateCcwIcon />} Retry
+        {state === "sending" ? <Loader2Icon className="animate-spin" /> : <RotateCcwIcon />} {t("thread.failure.retry")}
       </Button>
       {error ? <span className="text-xs text-destructive">{error}</span> : null}
     </>
@@ -169,6 +173,7 @@ function RetryButton({ taskText, onRetry, enabled }: { taskText: string | null; 
 
 /** "Show details": the complete error, selectable, with Copy. */
 export function FailureDetails({ message }: { message: string }) {
+  const t = useT();
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   if (!message) return null;
@@ -182,7 +187,7 @@ export function FailureDetails({ message }: { message: string }) {
         className="flex cursor-default items-center gap-1 rounded-lg px-1 py-0.5 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"
       >
         <ChevronRightIcon className={cn("size-3 transition-transform", open && "rotate-90")} />
-        {open ? "Hide details" : "Show details"}
+        {open ? t("thread.failure.hide_details") : t("thread.failure.show_details")}
       </button>
       {open ? (
         <div data-failure-details-open="" className="basis-full rounded-lg bg-muted/60 px-3 py-2">
@@ -200,7 +205,7 @@ export function FailureDetails({ message }: { message: string }) {
               setTimeout(() => setCopied(false), 1200);
             }}
           >
-            {copied ? <CheckIcon /> : <CopyIcon />} {copied ? "Copied" : "Copy"}
+            {copied ? <CheckIcon /> : <CopyIcon />} {copied ? t("thread.failure.copied") : t("thread.failure.copy")}
           </Button>
         </div>
       ) : null}

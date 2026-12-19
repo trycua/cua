@@ -20,7 +20,7 @@ import { ConfirmDialog } from "@/components/ui/alert-dialog";
 import { Menu } from "@/components/ui/menu";
 import { SectionHeading } from "@/components/space-thread/section-heading";
 import { toastError } from "@/components/ui/toast";
-import { plural } from "@/lib/plural";
+import { t as tr, useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { parentIdOf } from "@/lib/space-tree";
 import { useSpaceLayoutStore } from "@/stores/space-layout";
@@ -43,15 +43,20 @@ export function descendantCount(spaces: readonly Space[], parentId: string, tree
 }
 
 /** The confirm's words for deleting `kids` (and what is under them). */
-export function deleteAllText(parentName: string, kids: readonly Pick<Space, "name">[], total: number): { title: string; description: string } {
+export function deleteAllText(
+  parentName: string,
+  kids: readonly Pick<Space, "name">[],
+  total: number,
+  t: typeof tr = tr,
+): { title: string; description: string } {
   const names = kids.map((k) => k.name).join(", ");
   const deeper = total - kids.length;
   return {
-    title: `Delete all ${plural(kids.length, "child Space")} of ${parentName}?`,
+    title: t("space_detail.children.delete_all_title", { count: kids.length, parent: parentName }),
     description:
-      `${names} ${kids.length === 1 ? "is" : "are"} deleted for good, with ${kids.length === 1 ? "its" : "their"} files and apps.` +
-      (deeper > 0 ? ` ${plural(deeper, "Space")} made under ${kids.length === 1 ? "it" : "them"} go too.` : "") +
-      ` ${parentName} stays.`,
+      deeper > 0
+        ? t("space_detail.children.delete_all_description_deeper", { count: kids.length, names, deeper, parent: parentName })
+        : t("space_detail.children.delete_all_description", { count: kids.length, names, parent: parentName }),
   };
 }
 
@@ -59,16 +64,19 @@ export function deleteAllText(parentName: string, kids: readonly Pick<Space, "na
  * What stopping or deleting a Space does to its children, to add to that confirm: deleting takes every Space under it
  * (named, with how many are deeper); stopping leaves them running. Empty when it has none.
  */
-export function childrenEffect(kind: "stop" | "delete", kids: readonly Pick<Space, "name">[], total: number): string {
+export function childrenEffect(kind: "stop" | "delete", kids: readonly Pick<Space, "name">[], total: number, t: typeof tr = tr): string {
   if (!kids.length) return "";
   const names = kids.map((k) => k.name).join(", ");
-  if (kind === "stop")
-    return ` Its ${plural(kids.length, "child Space")} (${names}) keep${kids.length === 1 ? "s" : ""} running. Stop ${kids.length === 1 ? "it" : "them"} from the Child Spaces list if you want.`;
+  const prefix = (text: string) => (/^[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(text) ? text : ` ${text}`);
+  if (kind === "stop") return prefix(t("space_detail.children.effect_stop", { count: kids.length, names }));
   const deeper = total - kids.length;
-  return ` Its ${plural(kids.length, "child Space")} (${names}) ${kids.length === 1 ? "is" : "are"} deleted with it${deeper > 0 ? `, and so ${deeper === 1 ? "is the 1 Space" : `are the ${deeper} Spaces`} made under ${kids.length === 1 ? "it" : "them"}` : ""}.`;
+  return deeper > 0
+    ? prefix(t("space_detail.children.effect_delete_deeper", { count: kids.length, names, deeper }))
+    : prefix(t("space_detail.children.effect_delete", { count: kids.length, names }));
 }
 
 export function ChildSpacesSection({ spaceId, spaceName }: { spaceId: string; spaceName: string }) {
+  const t = useT();
   const tree = useChildren();
   const { data, startSpace, stopSpace, deleteSpaces } = useSpaces();
   const all = data ?? [];
@@ -79,13 +87,14 @@ export function ChildSpacesSection({ spaceId, spaceName }: { spaceId: string; sp
   if (!kids.length) return null;
   const budget = tree?.budget(spaceId) ?? null;
   const one = confirm && confirm !== "all" ? kids.find((k) => k.id === confirm) : null;
-  const text = confirm === "all" ? deleteAllText(spaceName, kids, total) : one ? deleteAllText(spaceName, [one], 1 + descendantCount(all, one.id, tree)) : null;
-  const remove = (ids: string[]) => void deleteSpaces(ids).catch(toastError("Couldn't delete the child Spaces"));
+  const text =
+    confirm === "all" ? deleteAllText(spaceName, kids, total, t) : one ? deleteAllText(spaceName, [one], 1 + descendantCount(all, one.id, tree), t) : null;
+  const remove = (ids: string[]) => void deleteSpaces(ids).catch(toastError(t("space_detail.children.delete_failed")));
   return (
     <section className={cn("px-3", !folded && "pb-2")} data-child-spaces="">
       <div className={cn("-mx-3 flex h-8 items-center hover:bg-accent", !folded && "mb-1")}>
         <SectionHeading id="children" folded={folded} bodyId="section-children" inRow>
-          Child Spaces
+          {t("space_detail.children.heading")}
         </SectionHeading>
       </div>
       <div id="section-children" hidden={folded}>
@@ -115,7 +124,7 @@ export function ChildSpacesSection({ spaceId, spaceName }: { spaceId: string; sp
                       trigger={
                         <button
                           type="button"
-                          aria-label={`${k.name} actions`}
+                          aria-label={t("space_detail.children.actions_label", { name: k.name })}
                           className="inline-flex size-6 cursor-default items-center justify-center rounded-lg text-muted-foreground outline-none hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"
                         >
                           <MoreHorizontalIcon className="size-3.5" />
@@ -123,9 +132,15 @@ export function ChildSpacesSection({ spaceId, spaceName }: { spaceId: string; sp
                       }
                       items={[
                         off
-                          ? { label: "Start", onSelect: () => void startSpace(k.id).catch(toastError(`Couldn't start ${k.name}`)) }
-                          : { label: "Stop", onSelect: () => void stopSpace(k.id).catch(toastError(`Couldn't stop ${k.name}`)) },
-                        { label: "Delete", destructive: true, onSelect: () => setConfirm(k.id) },
+                          ? {
+                              label: t("space_detail.children.start"),
+                              onSelect: () => void startSpace(k.id).catch(toastError(t("space_detail.children.start_failed", { name: k.name }))),
+                            }
+                          : {
+                              label: t("space_detail.children.stop"),
+                              onSelect: () => void stopSpace(k.id).catch(toastError(t("space_detail.children.stop_failed", { name: k.name }))),
+                            },
+                        { label: t("space_detail.children.delete"), destructive: true, onSelect: () => setConfirm(k.id) },
                       ]}
                     />
                   </span>
@@ -136,7 +151,7 @@ export function ChildSpacesSection({ spaceId, spaceName }: { spaceId: string; sp
         </ul>
         {budget ? (
           <p data-child-budget="" className="mt-1 px-2 text-[11px] text-muted-foreground">
-            {budget.spaces} of {budget.maxSpaces} Spaces in this tree&rsquo;s budget
+            {t("space_detail.children.budget", { used: budget.spaces, max: budget.maxSpaces })}
           </p>
         ) : null}
       </div>
@@ -146,7 +161,7 @@ export function ChildSpacesSection({ spaceId, spaceName }: { spaceId: string; sp
           onOpenChange={(o) => !o && setConfirm(null)}
           title={text.title}
           description={text.description}
-          confirmLabel="Delete"
+          confirmLabel={t("space_detail.children.delete")}
           destructive
           cancelFirst
           onConfirm={() => remove(confirm === "all" ? kids.map((k) => k.id) : [confirm!])}

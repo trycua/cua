@@ -5,6 +5,7 @@ import { Link } from "@tanstack/react-router";
 
 import { CuaKey } from "@/components/cua-key";
 import { Button } from "@/components/ui/button";
+import { useT } from "@/i18n";
 import type { Meter } from "@/lib/resources";
 import { cn } from "@/lib/utils";
 
@@ -39,10 +40,16 @@ export function MeterRow({ meter }: { meter: Meter }) {
 
 /** Three short meters in a row, value over bar, for a Space's tile. */
 export function CompactMeters({ meters, className }: { meters: Meter[]; className?: string }) {
+  const t = useT();
   return (
     <div data-space-meters="" className={cn("grid grid-cols-3 gap-2.5", className)}>
       {meters.map((m) => (
-        <div key={m.label} data-meter={m.label} title={`${m.label}: ${m.help ?? m.value}`} className="min-w-0">
+        <div
+          key={m.label}
+          data-meter={m.label}
+          title={t("space_detail.resources.meter_title", { label: m.label, value: m.help ?? m.value })}
+          className="min-w-0"
+        >
           <div className="truncate text-2xs text-muted-foreground tabular-nums">{m.value}</div>
           <Bar fill={m.fill} tone={m.tone} className="mt-1" />
         </div>
@@ -65,6 +72,7 @@ export function LowDiskWarning({
   compact?: boolean;
   className?: string;
 }) {
+  const t = useT();
   return (
     <div
       role="status"
@@ -77,7 +85,7 @@ export function LowDiskWarning({
         {compact ? null : <p className="mt-0.5 text-xs text-muted-foreground">{warning.detail}</p>}
       </div>
       <Button size="sm" variant="secondary" data-see-space-use="" render={<Link to="/spaces" />}>
-        See what’s using space
+        {t("space_detail.resources.see_space_use")}
       </Button>
     </div>
   );

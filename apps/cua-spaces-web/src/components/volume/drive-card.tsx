@@ -10,6 +10,7 @@ import { GroupedSection } from "@/components/ui/grouped";
 import { Input } from "@/components/ui/input";
 import { Segmented } from "@/components/ui/segmented";
 import { Switch } from "@/components/ui/switch";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { DriveMountPreview } from "./previews";
 
@@ -131,6 +132,7 @@ function StorageRow({
   onPress: (id: string) => void;
   onOpen: (url: string) => void;
 }) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
   const common = { "data-row-id": row.id, "data-row-kind": row.kind, title: row.help ?? undefined };
   switch (row.kind) {
@@ -197,7 +199,7 @@ function StorageRow({
                   );
                 }}
               >
-                {copied ? "Copied" : row.button}
+                {copied ? t("volume.storage.copied") : row.button}
               </Button>
             ) : null}
           </div>

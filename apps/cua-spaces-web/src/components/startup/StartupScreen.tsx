@@ -7,15 +7,10 @@ import { useState } from "react";
 import type { StartupAction, StartupState } from "@/bridge";
 import { CuaLogo } from "@/components/cua-logo";
 import { Button } from "@/components/ui/button";
+import { t as tr, useT } from "@/i18n";
 
-const LABELS: Record<StartupAction, string> = {
-  allowAccess: "Allow access",
-  tryAgain: "Try again",
-  signInAgain: "Sign in again",
-};
-
-const CONFIRM_SIGN_IN_AGAIN =
-  "Sign in again? This removes the saved sign-in from this Mac's keychain. Nothing else is deleted. You'll sign in again in your browser.";
+const actionLabel = (t: typeof tr, action: StartupAction): string =>
+  action === "allowAccess" ? t("common.startup.allow_access") : action === "tryAgain" ? t("common.startup.try_again") : t("common.startup.sign_in_again");
 
 /**
  * The whole window while the native app is still starting: the host's
@@ -23,6 +18,7 @@ const CONFIRM_SIGN_IN_AGAIN =
  * asks first, here, before it goes to the host.
  */
 export function StartupScreen({ state, onAct }: { state: StartupState; onAct: (action: StartupAction) => Promise<void> }) {
+  const t = useT();
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const waiting = state.phase === "starting" || state.phase === "waitingForKeychain";
@@ -53,13 +49,13 @@ export function StartupScreen({ state, onAct }: { state: StartupState; onAct: (a
           </div>
           {confirming ? (
             <div className="mt-8 flex flex-col items-center gap-4" data-testid="startup-confirm">
-              <p className="text-[13px] text-pretty">{CONFIRM_SIGN_IN_AGAIN}</p>
+              <p className="text-[13px] text-pretty">{t("common.startup.confirm_sign_in_again")}</p>
               <div className="flex gap-2">
                 <Button variant="outline" disabled={busy} onClick={() => setConfirming(false)}>
-                  Cancel
+                  {t("common.startup.cancel")}
                 </Button>
                 <Button autoFocus disabled={busy} onClick={() => void run("signInAgain")}>
-                  Sign in again
+                  {t("common.startup.sign_in_again")}
                 </Button>
               </div>
             </div>
@@ -67,7 +63,7 @@ export function StartupScreen({ state, onAct }: { state: StartupState; onAct: (a
             <div className="mt-8 flex gap-2">
               {state.actions.map((action, i) => (
                 <Button key={action} variant={i === 0 ? "default" : "outline"} autoFocus={i === 0} disabled={busy} onClick={() => press(action)}>
-                  {LABELS[action]}
+                  {actionLabel(t, action)}
                 </Button>
               ))}
             </div>

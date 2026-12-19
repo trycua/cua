@@ -2,11 +2,13 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import type { SpaceOs } from "@/bridge";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { OsIcon } from "./os-icon";
 
 /** A graphics card with two fans: the mark of a GPU job's row, drawn like the other sidebar icons (24 px grid, `currentColor`, sized by the caller). */
 export function GpuIcon({ className }: { className?: string }) {
+  const t = useT();
   return (
     <svg
       viewBox="0 0 24 24"
@@ -16,7 +18,7 @@ export function GpuIcon({ className }: { className?: string }) {
       strokeLinecap="round"
       strokeLinejoin="round"
       role="img"
-      aria-label="GPU"
+      aria-label={t("common.icon.gpu")}
       data-gpu-icon=""
       className={cn("size-4", className)}
     >

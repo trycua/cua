@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 
 import { isUnsupported, useBridge, type AgentSetupRow, type DataAdapter } from "@/bridge";
 import { toast, toastError } from "@/components/ui/toast";
+import { t } from "@/i18n";
 import { failureText as failureOf, planSync, readState, withSwitch, writeState, type ConnectedAppsState } from "@/lib/connected-apps";
 
 /* ---- What Cua remembers: one local key, shared by Settings, onboarding and the sync ---- */
@@ -125,15 +126,15 @@ export function useConnectedApps(): ConnectedApps {
         }
         setConnectedAppsState(withSwitch(connectedAppsState(), row.agent, on));
         if (!on) {
-          toast(`${row.name} turned off`, {
-            description: `Cua took itself out of ${row.name}'s settings. Restart ${row.name} to finish. Its past runs stay on the Agents page.`,
+          toast(t("agents.connected_apps.turned_off", { name: row.name }), {
+            description: t("agents.connected_apps.turned_off_description", { name: row.name }),
             fromCua: true,
             group: `app:${row.agent}`,
-            action: { label: "Undo", onClick: () => void toggle(row, true) },
+            action: { label: t("agents.connected_apps.undo"), onClick: () => void toggle(row, true) },
           });
         }
       } catch (e) {
-        toastError(`Couldn't change ${row.name}`)(e);
+        toastError(t("agents.connected_apps.change_failed", { name: row.name }))(e);
       } finally {
         setPending((p) => p.filter((a) => a !== row.agent));
       }
@@ -173,15 +174,17 @@ export function useAgentSync(): void {
         for (const id of plan.setUp) {
           const row = after.find((r) => r.agent === id);
           if (!row?.configured) continue;
-          toast(`${row.name} can now use Cua`, {
-            description: `Cua added itself to ${row.name}'s settings. Restart ${row.name} to use it.`,
+          toast(t("agents.connected_apps.can_use", { name: row.name }), {
+            description: t("agents.connected_apps.can_use_description", { name: row.name }),
             fromCua: true,
             group: `app:${id}`,
             action: {
-              label: "Undo",
+              label: t("agents.connected_apps.undo"),
               onClick: () => {
                 setConnectedAppsState(withSwitch(connectedAppsState(), id, false));
-                void data.call("agents.disconnect", { agents: [id], signIn: false }).catch(toastError(`Couldn't undo ${row.name}`));
+                void data
+                  .call("agents.disconnect", { agents: [id], signIn: false })
+                  .catch(toastError(t("agents.connected_apps.undo_failed", { name: row.name })));
               },
             },
           });

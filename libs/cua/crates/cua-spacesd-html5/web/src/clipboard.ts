@@ -192,9 +192,10 @@ export class ClipboardSync {
     }
   }
 
-  /** Put `content` on the guest clipboard (skips a no-op). */
+  /** Put `content` on the guest clipboard before releasing a paste. */
   async setGuest(content: ClipContent): Promise<void> {
-    if (sameContent(content, this.lastGuest)) return;
+    // A guest copy can change the clipboard between polls. Cached content
+    // cannot prove this write is a no-op, especially for an explicit paste.
     if (content.text && new TextEncoder().encode(content.text).byteLength > MAX_TEXT_BYTES) {
       this.options.onError?.("clipboard text over 1 MiB was not sent");
       delete content.text;

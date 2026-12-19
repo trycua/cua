@@ -1367,6 +1367,22 @@
       "created_at": "2026-12-18T13:25:21Z",
       "repoId": 925270205,
       "pullRequestNo": 9719
+    },
+    {
+      "name": "mioakiyama0809-coder",
+      "id": 236654373,
+      "comment_id": 7857469080,
+      "created_at": "2026-12-19T00:33:39Z",
+      "repoId": 925270205,
+      "pullRequestNo": 9688
+    },
+    {
+      "name": "mioakiyama0809-coder",
+      "id": 236654373,
+      "comment_id": 7857505496,
+      "created_at": "2026-12-19T00:35:29Z",
+      "repoId": 925270205,
+      "pullRequestNo": 9688
     }
   ]
 }

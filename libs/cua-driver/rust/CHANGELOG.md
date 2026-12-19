@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.77.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.77.0...cua-driver-rs-v0.77.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cua-driver:** stop background actions from closing macOS Electron apps ([#9792](https://github.com/trycua/cua/issues/9792)) ([2ccb46b](https://github.com/trycua/cua/commit/2ccb46b4acd91ca42ed809191d7228e456fa2819))
+
+
+### Performance Improvements
+
+* **cua-driver:** unify post-action observation across batches and live sessions, and add real-time agent docs ([#9785](https://github.com/trycua/cua/issues/9785)) ([6c50fff](https://github.com/trycua/cua/commit/6c50ffff18552610b693ec8f59d7173642fa7ab8))
+
 ## [0.77.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.76.8...cua-driver-rs-v0.77.0) (2026-12-18)
 
 

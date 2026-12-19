@@ -475,6 +475,8 @@ pub struct FocusGuardReport {
     pub changed: bool,
     /// They were moved back (verified stable) before the tool returned.
     pub restored: bool,
+    /// The user selected the current foreground during delivery.
+    pub user_selection: bool,
     /// Human-readable list of what moved (`focus 0x..->0x..`, ...).
     pub changes: Vec<String>,
     /// A new override-redirect popup (menu, combo list) appeared, so its
@@ -504,7 +506,9 @@ impl FocusGuardReport {
         if !self.changed {
             return None;
         }
-        Some(if self.closed_window.is_some() {
+        Some(if self.user_selection {
+            "user_selection"
+        } else if self.closed_window.is_some() {
             "window_closed"
         } else if self.modal_for.is_some() {
             "modal_dialog"
@@ -592,6 +596,9 @@ impl FocusGuardReport {
     pub fn summary(&self) -> String {
         let mut s = String::new();
         match (&self.same_app_window, self.changed) {
+            _ if self.user_selection => s.push_str(
+                " User input changed focus. The selection was left in place (focus_outcome=user_selection)."
+            ),
             _ if self.closed_window.is_some() => s.push_str(&format!(
                 " The window that held the focus ({}) was closed by this action \
                  (focus_outcome=window_closed); the focus moved to {}.",
@@ -641,6 +648,16 @@ impl FocusGuardReport {
             ));
         }
         s
+    }
+}
+
+fn user_activity_after_input(background: bool, elapsed: Duration, idle: Option<Duration>) -> bool {
+    match idle {
+        None => background,
+        Some(idle) if background => idle <= elapsed + Duration::from_millis(2),
+        // Server time is quantized to milliseconds and XTest can remain in
+        // flight after admission. Do not attribute our own tap to the user.
+        Some(idle) => idle + Duration::from_millis(10) < elapsed,
     }
 }
 
@@ -773,22 +790,31 @@ impl FocusSnapshot {
             .collect()
     }
 
-    // A background app can activate a *different* app. Only undo this
-    // while still in the request and with a positive idle reading. No
-    // keycodes, pointer positions or user input history are collected.
-    fn user_switched(&self, x: &X, target: Option<u32>, current: Option<u32>) -> bool {
+    // XScreenSaver reports elapsed time only. No keycodes, coordinates or
+    // user history are collected. In the foreground our own XTest events
+    // reset this clock, so require activity after the last send. A passive
+    // guard must also yield when the user chose the guarded target itself.
+    fn user_switched(&self, x: &X, current: Option<u32>, background: bool) -> bool {
         use x11rb::protocol::screensaver::ConnectionExt;
-        if current.is_none() || current == target || current == self.previous_owner {
+        if current.is_none() || current == self.previous_owner {
             return false;
         }
-        x.conn
+        let since = if background {
+            self.captured
+        } else {
+            let Some(last) = desktop().last_foreground_input() else {
+                return false;
+            };
+            last
+        };
+        let elapsed = since.elapsed();
+        let idle = x
+            .conn
             .screensaver_query_info(x.root)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
-            .is_none_or(|info| {
-                Duration::from_millis(info.ms_since_user_input.into())
-                    <= self.captured.elapsed() + Duration::from_millis(2)
-            })
+            .map(|info| Duration::from_millis(info.ms_since_user_input.into()));
+        user_activity_after_input(background, elapsed, idle)
     }
 
     fn restore_guarded(&self, x: &X, target_pid: Option<u32>, same_app: bool) -> FocusGuardReport {
@@ -853,7 +879,8 @@ impl FocusSnapshot {
             && x.core_focus().0 == self.core_focus
             && x.stacking_top() == self.stacking_top
             && x.active_window() != self.active;
-        if same_app && !wm_only && self.user_switched(x, target_pid, new_owner) {
+        if !wm_only && self.user_switched(x, new_owner, same_app) {
+            report.user_selection = true;
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             return report;
         }
@@ -1030,10 +1057,11 @@ pub fn guarded<T>(
             if current != saved.previous_owner
                 && (release != Release::LateReaction
                     || (current.is_some() && current == target_pid))
-                && !saved.user_switched(&x, target_pid, current)
+                && !saved.user_switched(&x, current, true)
             {
                 let report = saved.restore_guarded(&x, target_pid, true);
                 if report.changed
+                    && !report.user_selection
                     && !report.restored
                     && report.grab_held_by.is_none()
                     && report.closed_window.is_none()
@@ -1081,6 +1109,24 @@ fn restore_after<S, T, R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_input_takes_precedence_over_compensation() {
+        let ms = Duration::from_millis;
+        assert!(user_activity_after_input(true, ms(80), Some(ms(1))));
+        assert!(user_activity_after_input(false, ms(80), Some(ms(1))));
+        assert!(!user_activity_after_input(false, ms(80), Some(ms(78))));
+        assert!(!user_activity_after_input(true, ms(80), Some(ms(190))));
+        assert!(user_activity_after_input(true, ms(80), None));
+        let report = FocusGuardReport {
+            changed: true,
+            user_selection: true,
+            ..Default::default()
+        };
+        assert_eq!(report.outcome(), Some("user_selection"));
+        assert!(report.summary().contains("left in place"));
+        assert_eq!(report.to_json()["focus_restored"], false);
+    }
 
     #[test]
     fn report_json_and_summary_name_what_moved() {

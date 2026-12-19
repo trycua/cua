@@ -260,7 +260,7 @@ pub fn with_x11_foreground<T>(
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, ForegroundReport)> {
     use crate::input::{focus_guard::FocusSnapshot, foreground};
-    use cua_driver_core::desktop_state::{Dispatch, Mode, Window, Worker};
+    use cua_driver_core::desktop_state::{Dispatch, Mode, Release, Window, Worker};
     let _transaction = (mode == RestoreMode::RestorePrevious)
         .then(hold_transaction)
         .transpose()?;
@@ -297,9 +297,9 @@ pub fn with_x11_foreground<T>(
         },
         {
             let prior = prior.clone();
-            move |_| {
+            move |release| {
                 if let Some(saved) = prior.filter(|p| p.previous_focus_window().is_some()) {
-                    if borrowed && batched {
+                    if borrowed && (batched || release == Release::Interrupted) {
                         saved.menu_after(xid as u32, target_pid);
                     }
                     let restored = saved.restore_after_foreground(target_pid);
@@ -329,7 +329,11 @@ pub fn with_x11_foreground<T>(
 /// The focus moved and was not given back, though the prior window still
 /// exists and the action did not open a dialog over it.
 fn kept_focus(r: &FocusGuardReport) -> bool {
-    r.changed && !r.restored && r.closed_window.is_none() && r.modal_for.is_none()
+    r.changed
+        && !r.restored
+        && !r.user_selection
+        && r.closed_window.is_none()
+        && r.modal_for.is_none()
 }
 
 /// Why an X11 foreground restore failed, or `None` when the focus is where

@@ -615,6 +615,17 @@ impl DesktopState {
             .is_some_and(|l| l.mode == Mode::Borrowed)
     }
 
+    /// Compare a platform's idle clock against our own input when deciding
+    /// whether a foreground selection belongs to the user during cleanup.
+    /// Includes active guards, whose cleanup can also race an app switch.
+    pub fn last_foreground_input(&self) -> Option<Instant> {
+        self.lock()
+            .loan
+            .as_ref()
+            .filter(|l| l.mode != Mode::Background)
+            .map(|l| l.last_input)
+    }
+
     /// Final native popup checks share the loan's input clock. A toolkit
     /// guard cannot start another interval after a slow worker or extend
     /// either hard deadline. Only the current worker or its restore callback

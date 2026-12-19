@@ -658,7 +658,9 @@ fn send_click_synthesized_mods_impl(
     modifiers: &[&str],
     mode: ClickMode,
 ) -> Result<()> {
-    let activate = mode != ClickMode::NonActivating;
+    // Desktop clicks let Windows route the screen point without changing focus first.
+    let activate = mode == ClickMode::Window;
+    let restack = mode == ClickMode::NonActivating;
     let target = HWND(target as *mut _);
     if target.0.is_null() {
         bail!("invalid target hwnd");
@@ -781,8 +783,8 @@ fn send_click_synthesized_mods_impl(
         } else {
             None
         };
-        let noactivate = (!activate).then(|| crate::input::NoActivateGuard::arm(target));
-        if !activate {
+        let noactivate = restack.then(|| crate::input::NoActivateGuard::arm(target));
+        if restack {
             let _ = SetWindowPos(
                 target,
                 Some(HWND_TOPMOST),
@@ -850,7 +852,7 @@ fn send_click_synthesized_mods_impl(
         } else {
             40
         }));
-        if !was_topmost && !activate {
+        if !was_topmost && restack {
             let _ = SetWindowPos(
                 target,
                 Some(HWND_NOTOPMOST),
@@ -861,7 +863,7 @@ fn send_click_synthesized_mods_impl(
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
             );
         }
-        if !activate {
+        if restack {
             if !prev_fg.0.is_null() && prev_fg != target {
                 let _ = SetWindowPos(
                     prev_fg,

@@ -766,21 +766,10 @@ fn system_powershell_path() -> Result<PathBuf, BrowserRefusal> {
 }
 
 async fn browser_command_line(pid: u32) -> Result<String, BrowserRefusal> {
-    let powershell = system_powershell_path()?;
     let script = format!(
         "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction Stop).CommandLine"
     );
-    let output = tokio::process::Command::new(powershell)
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &script,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
+    let output = browser_command_line_powershell_command(&script)?
         .output()
         .await
         .map_err(|error| {
@@ -805,6 +794,25 @@ async fn browser_command_line(pid: u32) -> Result<String, BrowserRefusal> {
     Ok(command_line)
 }
 
+fn browser_command_line_powershell_command(
+    script: &str,
+) -> Result<tokio::process::Command, BrowserRefusal> {
+    let mut command = tokio::process::Command::new(system_powershell_path()?);
+    command
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        // Cancelling the owning browser request must not strand its CIM child.
+        .kill_on_drop(true);
+    Ok(command)
+}
 async fn active_port_endpoint(
     pid: u32,
     product: BrowserProduct,
@@ -2679,6 +2687,60 @@ impl BrowserPlatform for WindowsBrowserPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cim_command_preserves_normal_output() {
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            browser_command_line_powershell_command("Write-Output 'fixture'")
+                .unwrap()
+                .output(),
+        )
+        .await
+        .expect("fixture deadline")
+        .expect("fixture output");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "fixture");
+    }
+
+    #[tokio::test]
+    async fn cim_command_cancellation_terminates_owned_child() {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
+
+        struct TestHandle(windows::Win32::Foundation::HANDLE);
+        impl Drop for TestHandle {
+            fn drop(&mut self) {
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+
+        let mut command =
+            browser_command_line_powershell_command("Start-Sleep -Seconds 8").unwrap();
+        command.stdout(Stdio::null());
+        let child = command.spawn().expect("spawn isolated child");
+        let pid = child.id().expect("child PID");
+        let handle = TestHandle(
+            unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+                .expect("open exact child process"),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), child.wait_with_output())
+                .await
+                .is_err(),
+            "child must still be running at the caller deadline"
+        );
+        let after_kill = unsafe { WaitForSingleObject(handle.0, 3_000) };
+        if after_kill != WAIT_OBJECT_0 {
+            // Even a failing probe waits for its own finite child to exit.
+            let _ = unsafe { WaitForSingleObject(handle.0, 20_000) };
+        }
+        assert_eq!(
+            after_kill, WAIT_OBJECT_0,
+            "cancellation must terminate the exact owned child before its natural exit"
+        );
+    }
+
     use windows::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE_LISTEN;
 
     fn display(left: i32, top: i32, right: i32, bottom: i32, scale: f64) -> PhysicalDisplay {

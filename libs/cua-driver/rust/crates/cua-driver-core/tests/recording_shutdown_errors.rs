@@ -86,6 +86,28 @@ async fn stop_recording_waits_for_a_slow_clean_encoder_shutdown() {
     assert!(state["last_error"].is_null(), "{state}");
 }
 
+/// #6210: the encoder runs through start's 1.5 s startup probe, so the
+/// reported duration counts from its spawn, not from the end of the probe.
+#[tokio::test]
+async fn stop_recording_duration_includes_the_ffmpeg_startup_probe() {
+    if std::env::var_os(CHILD_MODE).is_none() {
+        run_in_child_process(
+            "stop_recording_duration_includes_the_ffmpeg_startup_probe",
+            "success",
+        );
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (response, _) = record_with_encoder(directory.path()).await;
+    assert_ne!(response["isError"], true, "{response}");
+    let session: Value =
+        serde_json::from_slice(&std::fs::read(directory.path().join("session.json")).unwrap())
+            .unwrap();
+    assert_eq!(session["video"]["finalized"], true, "{session}");
+    let duration_ms = session["video"]["duration_ms"].as_u64().unwrap();
+    assert!(duration_ms >= 1000, "duration_ms {duration_ms}");
+}
+
 /// #3713: Chocolatey's ffmpeg.exe is a shim around the real encoder. Killing
 /// only the shim at the deadline left the encoder running, still writing the
 /// file the caller had just been told failed.

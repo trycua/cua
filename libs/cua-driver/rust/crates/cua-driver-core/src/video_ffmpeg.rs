@@ -100,6 +100,7 @@ impl FfmpegVideoBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
+        let started_at = Instant::now();
         let mut child = ManagedChild::builder()
             .kill_with_owner()
             .reap_on_drop()
@@ -146,7 +147,7 @@ impl FfmpegVideoBackend {
         Ok(FfmpegVideoBackend {
             child,
             output_path,
-            started_at: Instant::now(),
+            started_at,
             stderr_thread,
         })
     }

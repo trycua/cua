@@ -76,7 +76,7 @@ Questions read from the terminal, never from the script on stdin, so they work u
 
 | | CLI | App |
 |---|---|---|
-| macOS | `~/.local/bin/cua-spaces` (with a `cua` symlink unless `cua >= 1.0` or a newer `cua` is installed; `/usr/local/bin` as root) | `/Applications` if writable, else `~/Applications` (from the .dmg; the SwiftUI app, macOS 26 or later, skipped on older macOS) |
+| macOS | `~/.local/bin/cua-spaces` (with a `cua` symlink unless `cua 1.0+` or a newer `cua` is installed; `/usr/local/bin` as root) | `/Applications` if writable, else `~/Applications` (from the .dmg; the SwiftUI app, macOS 26 or later, skipped on older macOS) |
 | Linux | same as macOS | The Electron app: on Debian/Ubuntu (x64, arm64) the .deb via apt-get when run as root or with passwordless sudo; otherwise the AppImage at `~/.local/bin/cua-spaces-app` (migrating an existing AppImage from `~/.local/bin/cua-spaces`) plus a desktop entry |
 | Windows | `%LOCALAPPDATA%\Programs\cua\bin\cua.exe` | The Electron app's NSIS `setup.exe` for the machine's architecture (sha256 and cosign checked, plus a mandatory Authenticode signature check for signer Cua AI, Inc.), run silently (`/S /MODE=`); a silent MSI (`CUA_SPACES_MODE=`) only if a release has one |
 
@@ -86,7 +86,7 @@ On Linux and macOS, when the bin dir is not on PATH, install.sh in a terminal as
 
 `--pair` (`-Pair`) on a computer that already has Cua reuses what is there: a `cua` that knows `host setup --pair` (on PATH, in `~/.local/bin`, or inside the Cua Spaces app) and, on macOS and Linux, the installed app. It then downloads nothing and does not read the release manifest. `--prefix`, `--version` and `CUA_INSTALL_REINSTALL=1` install anyway; an older `cua` without `--pair` is replaced as before.
 
-MDM on macOS: `apps/cua-spaces/scripts/build-pkg.sh` builds a `.pkg` (signed with `--sign`, install mode baked with `--mode`) that installs the app and links `/usr/local/bin/cua-spaces` to the CLI bundled inside it (without creating `/usr/local/bin/cua`, and removing a stale `/usr/local/bin/cua -> Cua Spaces.app` symlink when `cua >= 1.0` is elsewhere on PATH). The macOS app is the SwiftUI app (`apps/cua-spaces-macos`, `scripts/build-release.sh`), which carries the CLI as `Contents/MacOS/cua`; the Linux and Windows Electron app (`apps/cua-spaces-desktop`) bundles it itself, and the Tauri bundles (disabled) carry it as a sidecar (`apps/cua-spaces/scripts/prepare-cli-sidecar.sh` + `src-tauri/tauri.sidecar.conf.json`).
+MDM on macOS: `apps/cua-spaces/scripts/build-pkg.sh` builds a `.pkg` (signed with `--sign`, install mode baked with `--mode`) that installs the app and links `/usr/local/bin/cua-spaces` to the CLI bundled inside it (without creating `/usr/local/bin/cua`, and removing a stale `/usr/local/bin/cua -> Cua Spaces.app` symlink when `cua 1.0+` is elsewhere on PATH). The macOS app is the SwiftUI app (`apps/cua-spaces-macos`, `scripts/build-release.sh`), which carries the CLI as `Contents/MacOS/cua`; the Linux and Windows Electron app (`apps/cua-spaces-desktop`) bundles it itself, and the Tauri bundles (disabled) carry it as a sidecar (`apps/cua-spaces/scripts/prepare-cli-sidecar.sh` + `src-tauri/tauri.sidecar.conf.json`).
 
 ## Uninstall
 

@@ -326,7 +326,7 @@ is_spaces_cua_link() {
 # is_cua_cli FILE: the file is a Cua Spaces CLI that Cua put there: a link into
 # the Cua Spaces app or to cua-spaces (excluding the Linux Electron GUI binary),
 # or a program whose `--version` says `cua X.Y.Z` (restricted to `0.x` when the
-# basename is `cua` so standalone `cua >= 1.0` binaries are preserved). A script
+# basename is `cua` so standalone `cua 1.0+` binaries are preserved). A script
 # with the same name (a pip install) or a Linux AppImage is left alone.
 is_cua_cli() {
     is_spaces_cua_link "$1" && return 0
@@ -395,7 +395,7 @@ deb_installed() {
 }
 
 # find_cua: the Cua Spaces CLI to run the removal steps with. Never picks a
-# standalone `cua >= 1.0` binary (outside Cua Spaces.app / cua-spaces links).
+# standalone `cua 1.0+` binary (outside Cua Spaces.app / cua-spaces links).
 find_cua() {
     cua_bin=""
     for candidate in "$(command -v cua-spaces 2>/dev/null || true)" "$HOME/.local/bin/cua-spaces" "$sysroot/usr/local/bin/cua-spaces" \

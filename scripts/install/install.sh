@@ -1317,7 +1317,7 @@ install_cli() {
         have_cua="$("$cua_link" --version 2>/dev/null </dev/null | sed -n '1s/^cua  *\([^ ]*\).*/\1/p')"
     fi
     install_spaces=1
-    # Never overwrite cua >= 1.0 with a 0.x release, and never downgrade without
+    # Never overwrite cua 1.0+ with a 0.x release, and never downgrade without
     # --version (--version rolls back 0.x/1.x within the same line on purpose).
     if [ -x "$target" ] && ! is_appimage "$target"; then
         have="$("$target" --version 2>/dev/null </dev/null | sed -n '1s/^cua  *\([^ ]*\).*/\1/p')"

@@ -120,7 +120,7 @@ is_cua_v1() {
     [ -n "$major" ] && [ "$major" -ge 1 ]
 }
 
-# Succeeds when directory $1 (already scoped to $vol) has a cua >= 1.0 binary
+# Succeeds when directory $1 (already scoped to $vol) has a cua 1.0+ binary
 # outside $bindir. Tracks visited directories in $seen_dirs to avoid duplicates.
 check_cua_dir() {
     check_dir="${1%/}"
@@ -133,7 +133,7 @@ check_cua_dir() {
     is_cua_v1 "${check_dir%/}/cua"
 }
 
-# Succeeds when a cua >= 1.0 binary exists on the target volume in a known bin
+# Succeeds when a cua 1.0+ binary exists on the target volume in a known bin
 # prefix or on PATH outside $bindir.
 has_other_cua_v1() {
     nl='
@@ -190,7 +190,7 @@ if [ -x "$cli" ]; then
     fi
 
     # Never create a new /usr/local/bin/cua. On upgrade, keep an existing
-    # symlink into Cua Spaces.app unless cua >= 1.0 is elsewhere on PATH (then
+    # symlink into Cua Spaces.app unless cua 1.0+ is elsewhere on PATH (then
     # remove the stale symlink so it cannot shadow cua 1.0). Never touch a
     # /usr/local/bin/cua that points elsewhere or is not a symlink.
     if [ -L "$bindir/cua" ]; then
@@ -198,7 +198,7 @@ if [ -x "$cli" ]; then
         *"Cua Spaces.app"*)
             if has_other_cua_v1; then
                 rm -f "$bindir/cua"
-                echo "cua-spaces: removed stale $bindir/cua symlink (cua >= 1.0 is on PATH)"
+                echo "cua-spaces: removed stale $bindir/cua symlink (cua 1.0+ is on PATH)"
             fi
             ;;
         *) echo "cua-spaces: leaving the existing $bindir/cua alone" ;;

@@ -87,18 +87,29 @@ export CUA_E2E_UNRESTRICTED_GUI=1
 # This runner contract requires a real or virtual desktop. Make GUI-dependent
 # lifecycle proofs fail instead of silently returning without evidence.
 export CUA_REQUIRE_GUI=1
+# Full hosted runs split the 80-cell minimum across two action hosts.
+# Run the host-independent checks once, including on single-job diagnostics.
+RUN_SHARED_CHECKS=0
 unset CUA_E2E_EXPECTED_MIN_CELLS
-if [[ ("${SUITE}" == shared || "${SUITE}" == all) \
-  && -z "${CUA_E2E_CELL_FILTER:-}" \
-  && -z "${CUA_E2E_HARNESS_FILTER:-}" ]]; then
-  export CUA_E2E_EXPECTED_MIN_CELLS=80
+if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
+  if [[ "${CUA_E2E_SHARED_SHARD:-}" != tauri ]]; then
+    RUN_SHARED_CHECKS=1
+  fi
+  if [[ -z "${CUA_E2E_CELL_FILTER:-}" ]]; then
+    if [[ -z "${CUA_E2E_HARNESS_FILTER:-}" ]]; then
+      export CUA_E2E_EXPECTED_MIN_CELLS=80
+    elif [[ "${CUA_E2E_SHARED_SHARD:-}" == electron || "${CUA_E2E_SHARED_SHARD:-}" == tauri ]]; then
+      export CUA_E2E_EXPECTED_MIN_CELLS=40
+    fi
+  fi
 fi
 export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
 SOURCE_MARKER="${REPO_ROOT}/.cua-e2e-source-sha"
 if [[ -f "${SOURCE_MARKER}" ]]; then
   export CUA_E2E_SOURCE_MARKER="${CUA_E2E_SOURCE_MARKER:-${SOURCE_MARKER}}"
   if [[ -z "${CUA_E2E_SOURCE_SHA:-}" ]]; then
-    export CUA_E2E_SOURCE_SHA="$(tr -d '[:space:]' < "${SOURCE_MARKER}")"
+    export CUA_E2E_SOURCE_SHA
+    CUA_E2E_SOURCE_SHA="$(tr -d '[:space:]' < "${SOURCE_MARKER}")"
   fi
 fi
 if [[ -n "${CUA_E2E_SOURCE_SHA:-}" ]]; then
@@ -139,7 +150,13 @@ if [[ "${BUILD_FIXTURES}" == 1 ]]; then
     "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
     --manifest-path "${RUST_ROOT}/Cargo.toml"
   case "${SUITE}" in
-    shared) FIXTURE_TARGETS="${CUA_E2E_HARNESS_FILTER:-electron,tauri}" ;;
+    shared)
+      # Preflight and the foreground sentinel always use Electron.
+      FIXTURE_TARGETS="${CUA_E2E_HARNESS_FILTER:-electron,tauri}"
+      if [[ ",${FIXTURE_TARGETS}," != *,electron,* ]]; then
+        FIXTURE_TARGETS="electron,${FIXTURE_TARGETS}"
+      fi
+      ;;
     native)
       if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
         FIXTURE_TARGETS="electron,gtk3,wayland-presentation"
@@ -303,7 +320,7 @@ run_computer_history_gate() {
   set -e
 }
 
-if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
+if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
   run_test protected-permission-prompt-socket \
     cargo test -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test permission_prompt_authorization_test -- --test-threads=1
@@ -330,6 +347,8 @@ if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
       --test cross_platform_behavior_test -- \
       --ignored --exact embedded_browser_routes_are_exact_or_refused \
       --nocapture --test-threads=1
+fi
+if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
   run_test chromium-tree-wake \
     cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test chromium_tree_wake_linux_test -- \
@@ -526,7 +545,7 @@ if [[ "${SUITE}" == s1-perception ]]; then
       --ignored --nocapture --test-threads=1
 fi
 
-if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
+if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
   run_computer_history_gate
 fi
 
@@ -545,7 +564,7 @@ done < <(find "${RECORDING_ROOT}" -type f -name recording.mp4 -print0)
 OWNED_VIDEOS="$(mktemp)"
 jq -r 'select(.evidence.video != null) | .evidence.video' "${RESULTS_FILE}" > "${OWNED_VIDEOS}"
 while IFS= read -r -d '' video; do
-  relative="${video#${ARTIFACT_DIR}/}"
+  relative="${video#"${ARTIFACT_DIR}"/}"
   if [[ "${relative}" == recordings/environment-preflight-*/recording.mp4 ]]; then
     continue
   fi

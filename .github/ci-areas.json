@@ -126,6 +126,17 @@
     "smoke-cua-driver-live.yml"
    ]
   },
+  "cloud-cli": {
+   "paths": [
+    "libs/cua-cloud-cli/**"
+   ],
+   "workflows": [
+    "ci-check-docs-links.yml",
+    "ci-cua-cloud-cli.yml",
+    "ci-test-scripts.yml",
+    "license-check.yml"
+   ]
+  },
   "cua": {
    "paths": [
     "libs/cua/**",

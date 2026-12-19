@@ -124,3 +124,14 @@ cua-driver/desktop_watch.tla	desktop_watch_paint_epoch.cfg	OnlyStructureChangesE
 cua-driver/desktop_watch.tla	desktop_watch_need_pid.cfg	CurrentHint
 cua-driver/desktop_watch.tla	desktop_watch_any_end.cfg	CurrentHint
 cua-driver/desktop_watch.tla	desktop_watch_any_close.cfg	CurrentHint
+cua-driver/daemon_lanes.tla	daemon_lanes.cfg	pass
+cua-driver/daemon_lanes.tla	daemon_lanes_skip_auth.cfg	Authenticated
+cua-driver/daemon_lanes.tla	daemon_lanes_leak.cfg	Clean
+cua-driver/daemon_lanes.tla	daemon_lanes_reorder.cfg	Ordered
+cua-driver/daemon_lanes.tla	daemon_lanes_queue_stop.cfg	StopReady
+cua-driver/daemon_lanes.tla	daemon_lanes_fifo.cfg	Independent
+cua-driver/daemon_lanes.tla	daemon_lanes_late.cfg	NoLateReceipt
+cua-driver/daemon_lanes.tla	daemon_lanes_wait_reader.cfg	WriterReady
+cua-driver/daemon_lanes.tla	daemon_lanes_wrong_slot.cfg	DropOldest
+cua-driver/daemon_lanes.tla	daemon_lanes_no_recheck.cfg	Coherent
+cua-driver/daemon_lanes.tla	daemon_lanes_stuck.cfg	Progress

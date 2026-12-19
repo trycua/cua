@@ -19,6 +19,9 @@ mod source;
 mod target;
 mod transport;
 
+use cua_driver_core::ipc::lanes::{self, Surface};
+pub(crate) use transport::to_stdio;
+
 use anyhow::{bail, ensure, Context, Result};
 use camera::{Camera, FrameCheck};
 use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
@@ -54,15 +57,15 @@ type Windows = BTreeMap<u64, Value>;
 
 /// An SDK call outside any target, such as listing apps.
 async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResult> {
+    // SDK futures contain the platform dispatch tree. Keep it out of the
+    // enclosing turn, watch and select futures on the daemon worker stack.
+    // The actor still owns the call and drops it synchronously on Stop.
     Ok(match &driver.transport {
         Some(transport) => {
             crate::proxy::stamp_direct_session_identity(&mut args, transport);
-            driver
-                .sdk
-                .call_tool_from_trusted_adapter(name, args)
-                .await?
+            Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
         }
-        None => driver.sdk.call_tool(name.into(), args.to_string()).await?,
+        None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
     })
 }
 
@@ -84,20 +87,22 @@ fn structured(reply: &ToolResult) -> Result<Value> {
     )?)
 }
 
-fn check_surface(window: u64, data: &Value, foreground: bool) -> Result<()> {
-    // A parent explicitly selected behind a modal must not yield an
-    // actionable view, even when the dialog does not overlap its pixels.
-    let blocked_owner = data["window_enabled"] == false
+fn modal_blocks(window: u64, data: &Value) -> bool {
+    (data["window_enabled"] == false
         && data["owned_windows"]
             .as_array()
-            .is_some_and(|w| !w.is_empty());
+            .is_some_and(|w| !w.is_empty()))
+        || data["dialogs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|d| d["modal"] == true && d["transient_for"] == window)
+}
+
+fn check_surface(window: u64, data: &Value, foreground: bool) -> Result<()> {
+    // Never issue an actionable view of a parent blocked by a modal.
     ensure!(
-        !blocked_owner
-            && !data["dialogs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|dialog| dialog["modal"] == true && dialog["transient_for"] == window),
+        !modal_blocks(window, data),
         "a modal dialog blocks this window"
     );
     // A screen crop can show the app's popups, but also unrelated pixels
@@ -494,6 +499,7 @@ impl Live {
         self.windows.clear();
         // A Stop that interrupted a turn dropped its watch without waiting.
         self.preview.latest.send_replace(None);
+        self.preview.state.send_replace(None);
     }
 
     /// Point `computer` at another process. Nothing of the old app's view,
@@ -1098,8 +1104,22 @@ fn run(Grant { pid, foreground }: Grant, grants: &[String]) -> Result<()> {
     rt.block_on(session(driver, pid.is_some()))
 }
 
-async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
+fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
     let (preview, viewer) = preview::channel();
+    let live = Live {
+        preview,
+        driver,
+        windows: Windows::new(),
+        views: 0,
+        state: if scoped { State::Idle } else { State::Stopped },
+        scoped,
+        #[cfg(feature = "experimental-realtime")]
+        push: false,
+    };
+    (live, viewer)
+}
+
+async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
     // The desktop surface also routes browser, recording and the unlisted
     // legacy tools through the canonical registry of this runtime.
     let desktop = if scoped {
@@ -1109,84 +1129,81 @@ async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
         driver.transport = Some(desktop.transport().into());
         Some(desktop)
     };
-    let mut live = Live {
-        preview,
-        driver,
-        windows: Windows::new(),
-        views: 0,
-        state: if scoped { State::Idle } else { State::Stopped },
-        scoped,
-        #[cfg(feature = "experimental-realtime")]
-        push: false,
-    };
+    let (mut live, viewer) = new_session(driver, scoped);
     let result = transport::serve(&mut live, viewer, desktop.as_ref()).await;
     live.driver.sdk.shutdown().await?;
     result
 }
 
-/// Accept a peer-authenticated daemon stream upgraded to the packed/live MCP
-/// surface. Runs inside the daemon process (preserving signed `CuaDriver.app`
-/// TCC attribution and native ScreenCaptureKit on macOS) and revokes its own
-/// camera/view on disconnect without shutting down the shared daemon.
-pub(crate) async fn accept<R, W>(
+/// Both surfaces share the daemon's existing runtime and peer checks. Bind
+/// the grant before acknowledging or conveying a read-only frame handle.
+pub(crate) async fn accept<R>(
     sdk: Arc<crate::sdk_adapter::SdkAdapter>,
-    grant: Grant,
+    surface: Surface,
     reader: R,
-    mut writer: W,
+    mut writer: lanes::ServerWriter,
+    versioned: bool,
 ) -> Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
-    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    use tokio::io::AsyncWriteExt;
-
-    let target = match grant.pid {
+    use crate::serve::DaemonResponse;
+    let (pid, foreground) = match surface {
+        Surface::Live { pid, foreground } => (pid, foreground),
+        Surface::Tools { .. } | Surface::Cli => (None, false),
+    };
+    let target = match pid {
         Some(pid) => match target::Target::bind(pid) {
             Ok(target) => target,
             Err(error) => {
-                let err = crate::serve::DaemonResponse::err(error.to_string(), -32602);
-                writer
-                    .write_all((serde_json::to_string(&err)? + "\n").as_bytes())
-                    .await?;
-                writer.flush().await?;
+                lanes::send(&mut writer, &DaemonResponse::err(error.to_string(), -32602)).await?;
                 return Err(error);
             }
         },
         None => target::Target::unbound(),
     };
-
-    let ack = crate::serve::DaemonResponse::ok(json!({"packed_mcp_stream": 1}));
-    writer
-        .write_all((serde_json::to_string(&ack)? + "\n").as_bytes())
-        .await?;
-    writer.flush().await?;
-
-    let scoped = grant.pid.is_some();
-    let (preview, viewer) = preview::channel();
-    let mut driver = Driver {
-        sdk: sdk.driver(),
-        target: Arc::new(target),
-        foreground: grant.foreground,
-        transport: None,
+    let scoped = pid.is_some();
+    let driver = sdk.driver();
+    let desktop = match surface {
+        Surface::Tools { text_only } => Some(transport::Desktop::registry(
+            sdk,
+            crate::proxy::Registry::Mcp { text_only },
+        )),
+        Surface::Cli => Some(transport::Desktop::registry(
+            sdk,
+            crate::proxy::Registry::Cli,
+        )),
+        Surface::Live { .. } if scoped => None,
+        Surface::Live { .. } => Some(transport::Desktop::from_adapter(sdk)),
     };
-    let desktop = if scoped {
-        None
+    let transport = desktop.as_ref().map(|d| d.transport().to_owned());
+    let session = lanes::WindowSessionId(
+        transport
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+    );
+    let _lease =
+        matches!(surface, Surface::Tools { .. }).then(|| crate::serve::bind_proxy(&session.0));
+    let frames = if versioned {
+        let frames = lanes::FrameWriter::new()?;
+        lanes::acknowledge(&mut writer, &session, &frames).await?;
+        Some(frames)
     } else {
-        let desktop = transport::Desktop::from_adapter(sdk);
-        driver.transport = Some(desktop.transport().into());
-        Some(desktop)
+        lanes::send(
+            &mut writer,
+            &DaemonResponse::ok(json!({"packed_mcp_stream": 1})),
+        )
+        .await?;
+        None
     };
-    let mut live = Live {
-        preview,
-        driver,
-        windows: Windows::new(),
-        views: 0,
-        state: if scoped { State::Idle } else { State::Stopped },
-        scoped,
-        #[cfg(feature = "experimental-realtime")]
-        push: false,
+    let driver = Driver {
+        sdk: driver,
+        target: Arc::new(target),
+        foreground,
+        transport: transport.map(Into::into),
     };
-    transport::serve_io(&mut live, viewer, desktop.as_ref(), reader, writer).await
+    let (mut live, viewer) = new_session(driver, scoped);
+    transport::serve_io(&mut live, viewer, desktop.as_ref(), reader, writer, frames).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1195,16 +1212,28 @@ pub(crate) enum ProxyOutcome {
     Unsupported,
 }
 
-/// Upgrade a daemon IPC connection to `packed_mcp_stream` and relay stdio
-/// bidirectionally. Returns `Unsupported` if an older daemon rejects the
-/// upgrade method so callers can fall back to the legacy daemon proxy.
+/// Both MCP surfaces use the same v1 stdio adapter. Only a confirmed
+/// unversioned daemon can enter the released packed handshake below.
 pub(crate) async fn proxy(socket_path: &str, grant: Grant) -> Result<ProxyOutcome> {
+    let surface = Surface::Live {
+        pid: grant.pid,
+        foreground: grant.foreground,
+    };
+    if let Some(client) = lanes::Client::connect(socket_path, surface).await? {
+        crate::proxy::stream::relay(socket_path, surface, client, &[]).await?;
+        return Ok(ProxyOutcome::Completed);
+    }
     let stream = cua_driver_core::ipc::LocalIpcStream::connect(
         socket_path,
         cua_driver_core::ipc::ConnectPolicy::REQUEST,
     )
     .await?;
-    proxy_io(stream, grant, tokio::io::stdin(), tokio::io::stdout()).await
+    let outcome = proxy_io(stream, grant, tokio::io::stdin(), tokio::io::stdout()).await?;
+    ensure!(
+        outcome != ProxyOutcome::Unsupported || grant == Grant::default(),
+        "cannot preserve the live grant on this daemon, please restart it"
+    );
+    Ok(outcome)
 }
 
 pub(crate) async fn proxy_io<S, I, O>(

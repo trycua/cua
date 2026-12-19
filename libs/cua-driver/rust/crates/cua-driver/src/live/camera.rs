@@ -76,6 +76,7 @@ struct Feed(preview::Publisher);
 impl Drop for Feed {
     fn drop(&mut self) {
         self.0.latest.send_replace(None);
+        self.0.state.send_replace(None);
     }
 }
 
@@ -227,7 +228,9 @@ impl Camera {
                     let repaints = *changes.borrow_and_update();
                     let at = Instant::now();
                     last = Some(at);
-                    let frame = match preview(&driver, window).await {
+                    let frame = match capture_frame(|| read_preview(&driver, window, Some(&feed.0)))
+                        .await
+                    {
                         Ok(frame) => frame,
                         // A lost process ends the watch. Anything else is
                         // reported to the next check and retried on demand.
@@ -436,11 +439,16 @@ where
     read().await?.context("preview unavailable")
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub async fn preview(driver: &Driver, window: u64) -> Result<Value> {
-    capture_frame(|| read_preview(driver, window)).await
+    capture_frame(|| read_preview(driver, window, None)).await
 }
 
-async fn read_preview(driver: &Driver, window: u64) -> Result<Option<Value>> {
+async fn read_preview(
+    driver: &Driver,
+    window: u64,
+    watch: Option<&preview::Publisher>,
+) -> Result<Option<Value>> {
     let result = call(
         driver,
         "get_window_state",
@@ -452,6 +460,9 @@ async fn read_preview(driver: &Driver, window: u64) -> Result<Option<Value>> {
     .await?;
     let data = structured(&result)?;
     ensure!(data["display_only"] == true, "preview unavailable");
+    if let Some(watch) = watch.filter(|_| !result.is_error) {
+        watch.observe(driver, window, &data).await;
+    }
     if result.images.is_empty() && !data["screenshot_error"].is_null() {
         super::check_surface(window, &data, driver.foreground)?;
         return Ok(None);

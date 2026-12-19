@@ -1,34 +1,41 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Stdio transport of the live MCP surface. It speaks the same MCP wire
-//! as the legacy server (`mcp_wire`), but reads requests while a call runs
-//! so Stop, cancellation and previews never wait for the actor. There is
-//! never a backlog of accepted calls.
+//! Shared request actor for daemon sessions and direct live MCP. Read
+//! commands during an action so Stop, cancellation and previews do not
+//! queue behind it. Only the compatibility edges emit raw MCP.
 //!
 //! With `--pid` it serves only `computer`, and a Stop, cancellation or
 //! disconnect ends the session. The desktop surface adds `apps`, and routes
 //! `browser`, `recording` and the unlisted legacy tool names to the
 //! canonical registry of the same runtime. There a Stop or cancellation
 //! interrupts `computer` or `apps` and clears the selection, and the session
-//! continues. A forwarded call is a legacy call: as in legacy MCP, it
-//! finishes even when cancelled or disconnected.
+//! continues. A v1 connection also supports a tools-only surface. It uses
+//! the daemon's ordinary call boundary, with no live selection or routers.
 
 use super::{apps, preview, program, text, Journal, Live};
+use crate::proxy::Registry;
 use anyhow::Result;
 use cua_driver_core::{
-    mcp_skills,
-    mcp_wire::{self, ProtocolEra, ProtocolSession},
+    ipc::lanes::{
+        Admitted, Commands, Dispatch, FrameWriter, Lines, Message as Event, TargetEpoch,
+        MAX_COMMAND,
+    },
+    mcp_skills, mcp_wire,
     protocol::{initialize_result, Request, Response},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read};
 use std::sync::Arc;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::sync::mpsc;
 
+mod media;
 mod output;
+#[cfg(test)]
+mod tests;
+pub(crate) use media::to_stdio;
 use output::Output;
 
 type Message = serde_json::Result<Request>;
@@ -58,9 +65,12 @@ const ROUTES: &[(&str, &[&str], &str)] = &[
 
 /// The registry side of the desktop surface.
 pub struct Desktop {
-    direct: crate::proxy::DirectTransport,
+    direct: Arc<crate::proxy::DirectTransport>,
     routes: Vec<Route>,
     launch: bool,
+    // Some for the full registry. Packed sessions are the only ones
+    // that expose the live actor, preview and selection tools.
+    registry: Option<Registry>,
 }
 
 #[derive(Deserialize)]
@@ -87,9 +97,18 @@ impl Desktop {
         Self::from_direct(crate::proxy::DirectTransport::from_adapter(sdk))
     }
 
+    pub fn registry(sdk: Arc<crate::sdk_adapter::SdkAdapter>, registry: Registry) -> Self {
+        Self {
+            direct: Arc::new(crate::proxy::DirectTransport::from_adapter(sdk)),
+            registry: Some(registry),
+            routes: vec![],
+            launch: false,
+        }
+    }
+
     fn from_direct(direct: crate::proxy::DirectTransport) -> Self {
         // The policy-filtered legacy inventory gates every packed tool.
-        let listed = direct.sdk.tools_list();
+        let listed = direct.sdk.inventory();
         let tools = listed["tools"].as_array().map_or(&[][..], Vec::as_slice);
         let routes = ROUTES
             .iter()
@@ -117,9 +136,10 @@ impl Desktop {
             .collect();
         let launch = tools.iter().any(|tool| tool["name"] == "launch_app");
         Self {
-            direct,
+            direct: Arc::new(direct),
             routes,
             launch,
+            registry: None,
         }
     }
 
@@ -157,7 +177,34 @@ impl Desktop {
     }
 
     async fn forward(&self, request: Request) -> Response {
-        self.direct.call(request, false).await
+        let id = request.id.clone().unwrap_or_default();
+        let lifecycle = request
+            .params
+            .as_ref()
+            .and_then(|p| p["name"].as_str())
+            .is_some_and(crate::serve::is_session_lifecycle_tool);
+        // Poll the platform registry on its own task. Some backends do
+        // synchronous work before yielding, and their deep call stacks
+        // must not include the entire live actor and connection dispatcher.
+        let direct = self.direct.clone();
+        let registry = self.registry;
+        let task = tokio::spawn(async move {
+            match registry {
+                Some(registry) => direct.daemon_call(request, registry).await,
+                None => direct.call(request, false).await,
+            }
+        });
+        // A partially committed session transition must finish its
+        // tombstone bookkeeping. Other calls abort at the next yield.
+        struct Cancel(tokio::task::AbortHandle);
+        impl Drop for Cancel {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _cancel = (!lifecycle).then(|| Cancel(task.abort_handle()));
+        task.await
+            .unwrap_or_else(|_| Response::error(id, -32603, "tool worker stopped"))
     }
 
     /// The connection's transport session, carried by every call on it.
@@ -199,6 +246,9 @@ fn router(name: &str, summary: &str, members: &[&Value]) -> Value {
 }
 
 fn tools(live: &Live, desktop: Option<&Desktop>) -> Value {
+    if desktop.is_some_and(|d| d.registry.is_some()) {
+        return Value::Null; // Borrow the SDK inventory on demand.
+    }
     let mut tools = program::inventory(
         live.delivery_notice(),
         live.menus(),
@@ -234,44 +284,29 @@ fn parse_call(req: &Request, desktop: Option<&Desktop>) -> Result<Call, String> 
 }
 
 fn progress(out: &Output, token: &Value, step: usize, total: usize, ok: bool) -> Result<()> {
-    out.send(
+    out.event(Event::Notice(
         json!({"jsonrpc":"2.0","method":"notifications/progress","params":{
             "progressToken":token, "progress":step, "total":total,
             "message":if ok {"Step returned OK"} else {"Step failed"}
         }}),
-    )
+    ))
 }
 
-fn cancels(req: &Request, id: &Value) -> bool {
-    req.method == "notifications/cancelled"
-        && req.params.as_ref().and_then(|p| p.get("requestId")) == Some(id)
-}
-
-fn stop_request(req: &Request) -> bool {
-    req.method == "tools/call"
-        && req
-            .tool_call()
-            .is_ok_and(|c| c.name == "computer" && c.args == json!({"stop":true}))
-}
-
-/// Answer parse and protocol errors here. Notifications have no reply.
 fn admit(
     out: &Output,
-    protocol: &mut ProtocolSession,
+    commands: &mut Commands,
     message: Message,
-) -> Result<Option<(Request, Value, ProtocolEra)>> {
+    active: Option<&Value>,
+) -> Result<Dispatch> {
     let Ok(req) = message else {
         out.send(Response::parse_error())?;
-        return Ok(None);
+        return Ok(Dispatch::Ignore);
     };
-    let Some(id) = req.id.clone() else {
-        return Ok(None);
-    };
-    match protocol.validate(&req) {
-        Ok(era) => Ok(Some((req, id, era))),
+    match commands.admit(req, active) {
+        Ok(dispatch) => Ok(dispatch),
         Err(reply) => {
             out.send(reply)?;
-            Ok(None)
+            Ok(Dispatch::Ignore)
         }
     }
 }
@@ -296,9 +331,25 @@ fn answer(
     id: Value,
     viewer: &mut preview::Viewer,
     tools: &Value,
-    desktop: bool,
+    desktop: Option<&Desktop>,
     busy: bool,
+    era: mcp_wire::ProtocolEra,
 ) -> Response {
+    if let Some(d) = desktop.filter(|d| d.registry.is_some()) {
+        return mcp_wire::handle_metadata_request(req, id.clone()).unwrap_or_else(|| {
+            match req.method.as_str() {
+                "tools/list" => Response::ok(id, d.direct.sdk.tools_list()),
+                "initialize" if era == mcp_wire::ProtocolEra::Legacy => {
+                    Response::ok(id, initialize_result())
+                }
+                "tools/call" if busy => {
+                    Response::error(id, -32000, "A call is in progress. No actions queued.")
+                }
+                method => Response::method_not_found(id, method),
+            }
+        });
+    }
+    let desktop = desktop.is_some();
     if desktop && skill_request(req) {
         if let Some(reply) = mcp_skills::handle(req, id.clone()) {
             return reply;
@@ -317,6 +368,7 @@ fn answer(
             );
             Response::ok(id, json!({"resources":resources}))
         }
+        "desktop/watch" | "desktop/unwatch" => viewer.request(req, id),
         method if method.starts_with("resources/") => viewer.request(req, id),
         "tools/list" => Response::ok(id, tools.clone()),
         _ if busy => Response::error(id, -32000, "A turn is in progress. No actions queued."),
@@ -363,18 +415,19 @@ fn read_stdin() -> mpsc::Receiver<Message> {
     rx
 }
 
-fn read_async<R: AsyncBufRead + Unpin + Send + 'static>(mut input: R) -> mpsc::Receiver<Message> {
+fn read_async<R: AsyncBufRead + Unpin + Send + 'static>(
+    input: R,
+    limit: usize,
+) -> mpsc::Receiver<Message> {
     let (tx, rx) = mpsc::channel(1);
     tokio::spawn(async move {
+        let mut input = Lines::new(input, limit);
         loop {
-            let mut line = String::new();
-            if !matches!(
-                (&mut input).take(65537).read_line(&mut line).await,
-                Ok(1..=65536)
-            ) {
-                break;
-            }
-            if tx.send(serde_json::from_str(&line)).await.is_err() {
+            let line = tokio::select! {
+                _ = tx.closed() => break,
+                read = input.next() => match read { Ok(Some(line)) => line, _ => break },
+            };
+            if tx.send(serde_json::from_slice(&line)).await.is_err() {
                 break;
             }
         }
@@ -393,17 +446,24 @@ pub async fn serve(
 
 pub async fn serve_io<R, W>(
     live: &mut Live,
-    viewer: preview::Viewer,
+    mut viewer: preview::Viewer,
     desktop: Option<&Desktop>,
     reader: R,
     writer: W,
+    frames: Option<FrameWriter>,
 ) -> Result<()>
 where
     R: AsyncBufRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let out = Output::open_async(writer);
-    serve_with(live, viewer, desktop, read_async(reader), out).await
+    viewer.native = frames.is_some();
+    let limit = if desktop.is_some_and(|d| d.registry.is_some()) {
+        MAX_COMMAND
+    } else {
+        65536
+    };
+    let out = Output::open_async(writer, frames);
+    serve_with(live, viewer, desktop, read_async(reader, limit), out).await
 }
 
 async fn serve_with(
@@ -416,7 +476,9 @@ async fn serve_with(
     let result = tokio::select! {
         biased;
         _ = out.closed() => Err(anyhow::anyhow!("live output closed")),
-        result = requests(live, viewer, &out, desktop, rx) => result,
+        // One allocation per session keeps the whole actor out of the
+        // listener's future, including both arms of the upgrade handshake.
+        result = Box::pin(requests(live, viewer, &out, desktop, rx)) => result,
     };
     // Revoke the camera and input grants before waiting for terminal
     // receipts. Dropping a sender cannot unblock a thread inside write().
@@ -459,25 +521,33 @@ async fn requests(
     mut rx: mpsc::Receiver<Message>,
 ) -> Result<()> {
     let tools = tools(live, desktop);
-    let mut protocol = ProtocolSession::default();
-    let mut observed = desktop.is_none();
-    #[cfg(feature = "experimental-realtime")]
+    let mut protocol = Commands::default();
+    let registry = desktop.filter(|d| d.registry.is_some());
+    let mut observed =
+        desktop.is_none() || registry.is_some_and(|d| matches!(d.registry, Some(Registry::Cli)));
     let mut guard = cua_driver_core::desktop_state::desktop().subscribe();
-    #[cfg(feature = "experimental-realtime")]
+    let metadata = |req: &Request, id, viewer: &mut preview::Viewer, busy, era| {
+        let streaming = viewer.streaming();
+        let reply = answer(req, id, viewer, &tools, desktop, busy, era);
+        if streaming && !viewer.streaming() {
+            out.clear_preview();
+        }
+        out.send(mcp_wire::finish_response(era, &req.method, reply))
+    };
     let mut warned = None;
     loop {
-        #[cfg(feature = "experimental-realtime")]
-        let check = viewer.push && live.ready().is_some_and(|(v, _)| Some(v.id) != warned);
+        let check = viewer.streaming() && live.ready().is_some_and(|(v, _)| Some(v.id) != warned);
         let incoming = async {
             loop {
                 tokio::select! {
+                    biased;
                     message = rx.recv() => return Ok::<_, anyhow::Error>(message),
-                    notice = viewer.notification() => out.send(notice)?,
+                    notice = viewer.notification() => out.update(notice)?,
                 }
             }
         };
-        #[cfg(feature = "experimental-realtime")]
         let message = tokio::select! {
+            biased;
             message = incoming => message?,
             _ = async {
                 if let Some((_, camera)) = live.ready() {
@@ -497,19 +567,34 @@ async fn requests(
                     continue;
                 };
                 warned = Some(view.id);
-                out.send(json!({"jsonrpc":"2.0","method":"notifications/cua/interrupt",
-                    "params":{"view":view.id,"reason":reason}}))?;
+                out.event(Event::Interrupted { epoch: TargetEpoch(view.id), reason: reason.into() })?;
                 continue;
             }
         };
-        #[cfg(not(feature = "experimental-realtime"))]
-        let message = incoming.await?;
         let Some(message) = message else {
             return Ok(());
         };
-        let Some((req, id, era)) = admit(out, &mut protocol, message)? else {
-            continue;
+        let Admitted {
+            request: req,
+            id,
+            era,
+        } = match admit(out, &mut protocol, message, None)? {
+            Dispatch::Request(call) | Dispatch::Stop(call) => call,
+            _ => continue,
         };
+        if req.method == "stop" {
+            live.stop().await;
+            out.epoch(0);
+            out.send(mcp_wire::finish_response(
+                era,
+                &req.method,
+                Response::ok(id, json!({"stopped":true})),
+            ))?;
+            if live.scoped {
+                return Ok(());
+            }
+            continue;
+        }
         if req.method != "tools/call" {
             if !observed {
                 if let Some(metadata) = req.initialize_metadata() {
@@ -517,100 +602,120 @@ async fn requests(
                     observed = true;
                 }
             }
-            let reply = answer(&req, id, &mut viewer, &tools, desktop.is_some(), false);
-            out.send(mcp_wire::finish_response(era, &req.method, reply))?;
+            metadata(&req, id, &mut viewer, false, era)?;
             continue;
         }
-        let call = match parse_call(&req, desktop) {
-            Ok(call) => call,
-            Err(message) => {
-                let reply = Response::error(id, -32602, message);
-                out.send(mcp_wire::finish_response(era, &req.method, reply))?;
+        // An interrupted worker can still be unwinding a native call.
+        // The single worker holds the only additional transport reference.
+        if desktop.is_some_and(|d| Arc::strong_count(&d.direct) > 1) {
+            out.send(Response::error(
+                id,
+                -32000,
+                "Previous call still stopping. No actions queued.",
+            ))?;
+            continue;
+        }
+        let token = req.params.as_ref().unwrap_or(&Value::Null)["_meta"]["progressToken"].clone();
+        let method = req.method.clone();
+        let streaming = req
+            .params
+            .as_ref()
+            .is_some_and(|p| p["_meta"]["ai.cua/stream"] == true);
+        let call = if let Some(d) = registry {
+            if let Err(reply) =
+                mcp_wire::validate_tool_call(&req, id.clone(), era, d.direct.sdk.inventory())
+            {
+                out.send(reply)?;
                 continue;
+            }
+            Call::Forward(req)
+        } else {
+            match parse_call(&req, desktop) {
+                Ok(call) => call,
+                Err(message) => {
+                    let reply = Response::error(id, -32602, message);
+                    out.send(mcp_wire::finish_response(era, &req.method, reply))?;
+                    continue;
+                }
             }
         };
         let total = match &call {
             Call::Turn(turn) => turn.actions.len(),
             _ => 0,
         };
-        if matches!(call, Call::Turn(_)) {
-            let streaming = req
-                .params
-                .as_ref()
-                .is_some_and(|p| p["_meta"]["ai.cua/stream"] == true);
-            if streaming {
-                let reply = Response::error(
-                    id,
-                    -32602,
-                    if cfg!(feature = "experimental-realtime") {
-                        "ai.cua/stream removed; send a complete action batch"
-                    } else {
-                        "ai.cua/stream requires the experimental-realtime feature"
-                    },
-                );
-                out.send(mcp_wire::finish_response(era, &req.method, reply))?;
-                continue;
-            }
-            #[cfg(feature = "experimental-realtime")]
-            if live.push != viewer.push && !matches!(&call, Call::Turn(turn) if turn.stop) {
-                for session in ["live-actor", "live-lookup"] {
-                    // Native input can reveal a hidden cursor again. Keep that
-                    // move within one render tick too. Zero restores automatic timing.
-                    for (tool, args) in [
-                        (
-                            "set_agent_cursor_enabled",
-                            json!({"session":session,"enabled":!viewer.push}),
-                        ),
-                        (
-                            "set_agent_cursor_motion",
-                            json!({"session":session,"glide_duration_ms":if viewer.push {1} else {0}}),
-                        ),
-                    ] {
-                        // Cursor settings belong to the session, not the app.
-                        let result = super::invoke(&live.driver, tool, args).await?;
-                        anyhow::ensure!(!result.is_error, "cannot configure cursor overlay");
-                    }
-                }
-                live.push = viewer.push;
-            }
+        if matches!(call, Call::Turn(_)) && streaming {
+            let reply = Response::error(
+                id,
+                -32602,
+                if cfg!(feature = "experimental-realtime") {
+                    "ai.cua/stream removed; send a complete action batch"
+                } else {
+                    "ai.cua/stream requires the experimental-realtime feature"
+                },
+            );
+            out.send(mcp_wire::finish_response(era, &method, reply))?;
+            continue;
         }
         let mut log = Journal::new(total);
-        let token = req.params.as_ref().unwrap_or(&Value::Null)["_meta"]["progressToken"].clone();
+        #[cfg(feature = "experimental-realtime")]
+        let push = viewer.push;
         // At most one receipt per admitted action. A viewer cannot
         // back up native dispatch by requesting per-step progress.
         let (tx, mut steps) = mpsc::channel(12);
         if token.is_string() || token.is_i64() || token.is_u64() {
             log.progress = Some(tx);
         }
-        let interruptible = !matches!(call, Call::Forward(..));
-        let mut closed = false;
         // Keep the journal outside the future. On stop, drop the
         // in-flight call first, then revoke the target before writing
         // any response (even to a client that stopped reading).
+        let mut closed = false;
         let outcome = {
-            let running = run(live, call, desktop, &mut log);
+            let running = async {
+                #[cfg(feature = "experimental-realtime")]
+                if live.push != push && matches!(&call, Call::Turn(turn) if !turn.stop) {
+                    for session in ["live-actor", "live-lookup"] {
+                        // Native input can reveal a hidden cursor again. Keep that
+                        // move within one render tick too. Zero restores automatic timing.
+                        for (tool, args) in [
+                            (
+                                "set_agent_cursor_enabled",
+                                json!({"session":session,"enabled":!push}),
+                            ),
+                            (
+                                "set_agent_cursor_motion",
+                                json!({"session":session,"glide_duration_ms":if push {1} else {0}}),
+                            ),
+                        ] {
+                            // Cursor settings belong to the session, not the app.
+                            let result = super::invoke(&live.driver, tool, args).await?;
+                            anyhow::ensure!(!result.is_error, "cannot configure cursor overlay");
+                        }
+                    }
+                    live.push = push;
+                }
+                Ok::<_, anyhow::Error>(run(live, call, desktop, &mut log).await)
+            };
             tokio::pin!(running);
             loop {
                 tokio::select! {
                     biased;
-                    message = rx.recv(), if !closed => match message {
-                        None if interruptible => {
+                    message = rx.recv() => {
+                        let Some(message) = message else {
                             closed = true;
                             break Err(None);
+                        };
+                        match admit(out, &mut protocol, message, Some(&id))? {
+                            Dispatch::Cancel => break Err(None),
+                            Dispatch::Stop(stop) => break Err(Some(stop)),
+                            Dispatch::Request(other) => {
+                                metadata(&other.request, other.id, &mut viewer, true, other.era)?;
+                            }
+                            Dispatch::Ignore => {}
                         }
-                        None => closed = true,
-                        Some(Ok(other)) if cancels(&other, &id) => if interruptible {
-                            break Err(None);
-                        },
-                        Some(Ok(other)) if interruptible && stop_request(&other) => break Err(Some(other)),
-                        Some(message) => if let Some((other, other_id, other_era)) = admit(out, &mut protocol, message)? {
-                            let reply = answer(&other, other_id, &mut viewer, &tools, desktop.is_some(), true);
-                            out.send(mcp_wire::finish_response(other_era, &other.method, reply))?;
-                        },
                     },
                     Some((n, ok)) = steps.recv() => progress(out, &token, n, total, ok)?,
-                    reply = &mut running => break Ok(reply),
-                    notice = viewer.notification() => out.send(notice)?,
+                    reply = &mut running => break Ok(reply?),
+                    notice = viewer.notification() => out.update(notice)?,
                 }
             }
         };
@@ -627,6 +732,7 @@ async fn requests(
                     log.fail(error.to_string());
                     tracing::warn!(%error, "desktop cleanup after cancellation");
                 }
+                out.epoch(0);
                 // A cancelled call gets no reply.
                 if let Some(stop) = stop {
                     log.content.retain(|item| item["type"] == "text");
@@ -634,7 +740,7 @@ async fn requests(
                     let receipt = log.finish(None);
                     out.send(mcp_wire::finish_response(
                         era,
-                        &req.method,
+                        &method,
                         Response::error_with_data(
                             id,
                             -32800,
@@ -642,21 +748,28 @@ async fn requests(
                             Some(receipt),
                         ),
                     ))?;
-                    // The Stop is answered in its own protocol era.
-                    if let Some((stop, stop_id, stop_era)) = admit(out, &mut protocol, Ok(stop))? {
-                        let message = if desktop.is_some() {
-                            "Stopped. Use apps to select an app."
-                        } else {
-                            "Stopped live session."
-                        };
-                        let reply = match cleanup {
-                            Ok(()) => Response::ok(stop_id, json!({"content":[text(message)]})),
-                            Err(error) => Response::error(stop_id, -32000, error.to_string()),
-                        };
-                        out.send(mcp_wire::finish_response(stop_era, &stop.method, reply))?;
-                    }
+                    // Already admitted once, in its own protocol era.
+                    let message = if desktop.is_some() {
+                        "Stopped. Use apps to select an app."
+                    } else {
+                        "Stopped live session."
+                    };
+                    let payload = if stop.request.method == "stop" {
+                        json!({"stopped":true})
+                    } else {
+                        json!({"content":[text(message)]})
+                    };
+                    let reply = match cleanup {
+                        Ok(()) => Response::ok(stop.id, payload),
+                        Err(error) => Response::error(stop.id, -32000, error.to_string()),
+                    };
+                    out.send(mcp_wire::finish_response(
+                        stop.era,
+                        &stop.request.method,
+                        reply,
+                    ))?;
                 }
-                if closed || desktop.is_none() {
+                if closed || live.scoped || desktop.is_none() {
                     return Ok(());
                 }
                 continue;
@@ -665,10 +778,8 @@ async fn requests(
         while let Ok((n, ok)) = steps.try_recv() {
             progress(out, &token, n, total, ok)?;
         }
+        out.epoch(live.ready().map_or(0, |(v, _)| v.id));
         let reply = reply.unwrap_or_else(|| Response::ok(id, log.finish(live.ready())));
-        out.send(mcp_wire::finish_response(era, &req.method, reply))?;
-        if closed {
-            return Ok(());
-        }
+        out.send(mcp_wire::finish_response(era, &method, reply))?;
     }
 }

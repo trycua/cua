@@ -20,14 +20,6 @@ def test_sandbox_falls_back_to_the_native_handle_without_the_extra():
     assert cua.Image is Image
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("cua_agent") is not None, reason="cua-agent is installed"
-)
-def test_agent_names_point_at_the_agent_extra():
-    with pytest.raises(ImportError, match=r"cua\[agent\]"):
-        cua.ComputerAgent  # noqa: B018
-
-
 def test_unknown_names_still_raise_attribute_error():
     with pytest.raises(AttributeError):
         cua.definitely_not_a_name  # noqa: B018

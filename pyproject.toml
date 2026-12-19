@@ -17,7 +17,6 @@ repository = "https://github.com/trycua/cua"
 [dependency-groups]
 dev = [
     "cua-core",
-    "cua-agent",
     "black>=23.0.0",
     "ipykernel>=6.29.5",
     "jedi>=0.19.2",
@@ -63,14 +62,12 @@ constraint-dependencies = [
 
 [tool.uv.workspace]
 members = [
-    "libs/python/agent",
     "libs/python/core",
     "libs/python/som",
     "libs/python/bench-ui",
 ]
 
 [tool.uv.sources]
-cua-agent = { workspace = true }
 cua-core = { workspace = true }
 cua-som = { workspace = true }
 cua-bench-ui = { workspace = true }

@@ -149,6 +149,22 @@ impl Loan {
     }
 
     pub(super) fn observe(&mut self, event: Event, epoch: u64) {
+        // The first dialog can still be waiting for native readback.
+        // Preserve a switch even if it is over by the next snapshot.
+        if let Release::LateModal(dialog) = self.release {
+            let retire = match event {
+                Event::Focus(w) => w != Window::default() && w != dialog,
+                Event::Close(w) => [self.prior, self.target, dialog]
+                    .iter()
+                    .any(|id| id.matches_notice(w)),
+                Event::Disconnected | Event::Menu(_, true) => true,
+                _ => false,
+            };
+            if retire {
+                self.release = Release::Interrupted;
+            }
+            return;
+        }
         if matches!(self.phase, Phase::Draining | Phase::Restoring) {
             return;
         }
@@ -685,6 +701,16 @@ impl Drop for Worker {
 }
 
 impl DesktopState {
+    /// Status of a single post-handback correction. An empty selection
+    /// requires another notification. A switch retires the claim for good.
+    pub fn late_dialog_selected(&self, dialog: Window) -> Option<bool> {
+        let state = self.lock();
+        if state.loan.as_ref().map(|l| l.release) != Some(Release::LateModal(dialog)) {
+            return Some(false);
+        }
+        state.view.focus.map(|focused| focused == dialog)
+    }
+
     pub fn borrowed(&self) -> bool {
         self.lock()
             .loan
@@ -1052,6 +1078,46 @@ mod tests {
         }
         hub.publish(Event::Focus(PRIOR));
         assert!(!held.watch_handback(&hub.lock(), 0, check()), "journal gap");
+    }
+
+    #[test]
+    fn a_cleared_selection_can_settle_but_cannot_confirm_a_late_dialog() {
+        let hub = DesktopState::default();
+        let dialog = Window { id: 9, ..TARGET };
+        let mut held = loan(Instant::now());
+        held.phase = Phase::Restoring;
+        held.release = Release::LateModal(dialog);
+        hub.lock().loan = Some(held);
+        hub.publish(Event::Focus(dialog));
+        hub.publish(Event::Focus(Window::default()));
+        hub.publish(Event::WindowList);
+        assert_eq!(hub.late_dialog_selected(dialog), None);
+        hub.publish(Event::Focus(dialog));
+        assert_eq!(hub.late_dialog_selected(dialog), Some(true));
+    }
+
+    #[test]
+    fn a_retired_correction_stays_retired_on_return_to_the_same_dialog() {
+        let hub = DesktopState::default();
+        let dialog = Window { id: 9, ..TARGET };
+        for event in [
+            Event::Focus(PRIOR),
+            Event::Focus(Window { pid: 99, id: 3 }),
+            Event::Close(Window { pid: 0, ..dialog }),
+            Event::Close(TARGET),
+            Event::Close(PRIOR),
+            Event::Menu(TARGET, true),
+            Event::Disconnected,
+        ] {
+            let mut held = loan(Instant::now());
+            held.phase = Phase::Restoring;
+            held.release = Release::LateModal(dialog);
+            hub.lock().loan = Some(held);
+            hub.publish(Event::Focus(dialog));
+            hub.publish(event);
+            hub.publish(Event::Focus(dialog));
+            assert_eq!(hub.late_dialog_selected(dialog), Some(false), "{event:?}");
+        }
     }
 
     #[test]

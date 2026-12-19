@@ -864,8 +864,8 @@ impl FocusSnapshot {
         // FocusIn may arrive before the WM has replaced the prior (or
         // cleared) active-window property. Wait only for this selection.
         let prior = self.previous_focus_window();
-        let selected = desktop().until(Instant::now() + RESTORE_LIMIT, |state| {
-            if state.focus != Some(dialog) {
+        let selected = desktop().until(Instant::now() + RESTORE_LIMIT, |_| {
+            if !desktop().late_dialog_selected(dialog)? {
                 return Some(false);
             }
             let active = x.active_window()?;
@@ -884,7 +884,7 @@ impl FocusSnapshot {
             x.idle_time()
                 .is_some_and(|idle| !user_activity_after_input(false, sent.elapsed(), Some(idle)))
                 && x.active_window() == Some(id)
-                && desktop().snapshot().focus == Some(dialog)
+                && desktop().late_dialog_selected(dialog) == Some(true)
         });
         if let Some(why) = crate::interaction::unrestored_reason(Some(&report)) {
             anyhow::bail!("{why}");

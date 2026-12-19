@@ -722,17 +722,15 @@ pub fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// Run a console command and decode its pipes with [`console_text`], since
+/// Windows console tools such as `whoami` write in the console code page.
 fn run(cmd: &mut Command) -> Result<String> {
     no_window(cmd);
     let shown = format!("{cmd:?}");
     let out = cmd
         .output()
         .map_err(|e| Error::Service(format!("{shown}: {e}")))?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let text = format!("{}{}", console_text(&out.stdout), console_text(&out.stderr));
     if out.status.success() {
         Ok(text)
     } else {
@@ -1356,9 +1354,9 @@ fn task_xml(name: &str) -> Option<String> {
     out.status.success().then(|| console_text(&out.stdout))
 }
 
-/// What `schtasks` and `reg` print into a pipe: UTF-8 when it is, else the
-/// console (OEM) code page, so a user folder with letters outside ASCII
-/// (`C:\Users\José`) still matches [`ServiceNames::owns`].
+/// What Windows console tools print into a pipe: UTF-8 when it is, else the
+/// console (OEM) code page, so names with letters outside ASCII still match
+/// [`ServiceNames::owns`] and logon-task accounts.
 fn console_text(bytes: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
@@ -2489,6 +2487,28 @@ mod tests {
         assert_eq!(super::account_name("", "PC", "Ada"), "PC\\Ada");
         assert_eq!(super::account_name("garbage", "", "Ada"), "Ada");
         assert_eq!(super::account_name("", "", ""), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_decodes_console_output_before_using_it() {
+        use std::io::Write;
+        use std::process::Command;
+
+        // Bytes a console tool writes in a non-UTF-8 OEM code page.
+        let bytes = [0xD6_u8, 0xD0, 0x0D, 0x0A];
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+
+        let file_name = file.path().file_name().unwrap();
+        let mut command = Command::new("cmd");
+        command
+            .current_dir(file.path().parent().unwrap())
+            .args(["/C", "type"])
+            .arg(file_name);
+        let text = super::run(&mut command).unwrap();
+
+        assert_eq!(text, super::console_text(&bytes));
     }
 
     /// A scripted `launchctl`: `loaded` says whether `print` succeeds (by

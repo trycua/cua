@@ -290,7 +290,7 @@ enum Command {
     /// The cua daemon.
     #[command(subcommand)]
     Daemon(DaemonCmd),
-    /// Local runtimes (cua-vmm).
+    /// Local sandbox runtimes.
     #[command(subcommand)]
     Runtime(RuntimeCmd),
     /// Run another provider's SDK unchanged on Cua Spaces: a local gateway

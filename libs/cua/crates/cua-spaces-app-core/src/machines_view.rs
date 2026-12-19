@@ -414,6 +414,12 @@ fn spaces_on<'a>(spaces: &'a [Space], row: &MachinePageRow) -> Vec<&'a Space> {
         .filter(|s| {
             if row.current {
                 s.provider == Some(SpaceProvider::Local) && s.id != crate::host::THIS_MACHINE_ID
+            } else if row.via == "direct" {
+                // A host added by address has no machine id in `host`: the
+                // Spaces it provides name its own record.
+                row.space_id
+                    .as_deref()
+                    .is_some_and(|id| s.host.as_deref() == Some(id))
             } else {
                 s.host.as_deref() == Some(row.id.as_str())
             }
@@ -603,13 +609,23 @@ pub fn view(input: &MachinesViewInput) -> MachinesView {
                 share: host.is_some_and(|s| live(s) && s.share_desktop),
             }
         } else {
+            // A host added by address says what it offers with its spacesd
+            // features; a relay machine is read as before (an older daemon
+            // reporting no features counts as sharing).
+            let direct = row.via == "direct";
+            let says = |f: &str| own_space.is_some_and(|s| crate::spaces::has_feature(s, f));
             Switches {
                 provide: !row.device_only
-                    && relay
-                        .and_then(|r| r.provides_spaces)
-                        .unwrap_or(!on.is_empty()),
-                share: own_space
-                    .is_some_and(|s| crate::spaces::sidebar::shares_desktop(s) != Some(false)),
+                    && (direct && says(crate::spaces::sidebar::HOST_SPACES_FEATURE)
+                        || relay
+                            .and_then(|r| r.provides_spaces)
+                            .unwrap_or(!on.is_empty())),
+                share: if direct {
+                    says(crate::spaces::feature::DESKTOP_STREAM)
+                } else {
+                    own_space
+                        .is_some_and(|s| crate::spaces::sidebar::shares_desktop(s) != Some(false))
+                },
             }
         };
         let live = row.online && !stopped && !svc_down;
@@ -878,6 +894,10 @@ pub fn view(input: &MachinesViewInput) -> MachinesView {
                 device: row.device.clone(),
                 confirm: remove_confirm(&name, false, true),
             })
+        } else if row.via == "direct" {
+            // A host added by address is forgotten where it was added (the
+            // Spaces list): the relay has no machine of that id to remove.
+            None
         } else {
             // The relay takes a machine off only while it is not
             // connected: one that is online would register again.
@@ -1271,6 +1291,41 @@ mod tests {
         assert_eq!(all.label, "Remove old computers");
         assert_eq!(all.removes[0].machine.as_deref(), Some("old1"));
         assert_eq!(all.removes[0].device.as_deref(), Some("dev_old1"));
+    }
+
+    /// Issue #8548: a host added by address (`cua spaces add <addr>
+    /// --host`) is a computer on the page: it provides the Spaces it names,
+    /// shares no desktop of its own, and New Space here opens on it.
+    #[test]
+    fn a_host_added_by_address_is_a_computer_that_provides_spaces() {
+        let mut input = mockup();
+        input.page.spaces.extend([
+            space(serde_json::json!({
+                "id": "direct:10.0.0.7:3211", "name": "box-linux", "os": "linux",
+                "status": "running", "provider": "direct",
+                "sdk": {"features": ["host_spaces"], "spacesdVersion": "0.17.2", "reachable": true}
+            })),
+            space(serde_json::json!({
+                "id": "direct:10.0.0.7:4100", "name": "dev", "status": "suspended",
+                "provider": "direct", "host": "direct:10.0.0.7:3211", "hostName": "box-linux"
+            })),
+        ]);
+        let v = view(&input);
+        let m = by_id(&v, "box-linux");
+        assert_eq!(
+            (m.name.as_str(), m.line.as_str(), m.online),
+            ("box-linux", "1 Space", true)
+        );
+        // Its own record is not a desktop it shares.
+        assert_eq!(m.desktop, None);
+        assert_eq!(m.spaces.len(), 1);
+        // It provides Spaces: New Space here opens on it.
+        assert_eq!(m.new_space.on, "host:box-linux");
+        assert!(m.new_space.enabled);
+        // The relay has no entry for it: it is forgotten in the Spaces
+        // list, where it was added, not removed from the account.
+        assert_eq!(m.remove, None);
+        assert_eq!(v.summary, "6 computers, 4 online");
     }
 
     fn with_devices() -> MachinesViewInput {

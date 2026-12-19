@@ -10474,7 +10474,8 @@ pub struct AppMachinePageRow {
     pub online: bool,
     /// `macos`, `linux`, `windows`, or empty when unknown.
     pub os: String,
-    /// `local` (this machine) or `relay`.
+    /// `local` (this machine), `relay` (a machine on the relay), or
+    /// `direct` (a machine added by its address, `cua spaces add --host`).
     pub via: String,
     /// The machine this app runs on.
     pub current: bool,
@@ -10483,9 +10484,9 @@ pub struct AppMachinePageRow {
     /// A device that is none of the machines: listed, never a "Run on"
     /// choice, and it has no Spaces or desktop of its own here.
     pub device_only: bool,
-    /// The Spaces list's row that is this machine's own desktop
-    /// (`this-mac`, `relay:<machine>`), when there is one: the classic
-    /// UI's detail for it.
+    /// The Spaces list's record this row is about (`this-mac`,
+    /// `relay:<machine>`, or the `direct:<addr>:<port>` of a host added by
+    /// address), when there is one: the classic UI's detail for it.
     pub space_id: Option<String>,
     /// Online, but its owner stopped sharing it.
     pub stopped_sharing: bool,

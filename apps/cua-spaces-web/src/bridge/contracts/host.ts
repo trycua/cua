@@ -169,13 +169,15 @@ export interface MachinePageRow {
   online: boolean;
   /** `macos`, `linux`, `windows`, or empty when unknown. */
   os: string;
-  via: "local" | "relay";
+  via: "local" | "relay" | "direct";
   current: boolean;
   /** The device listed in this row. */
   device: string | null;
   /** A device that is none of the machines. */
   deviceOnly: boolean;
-  /** The Spaces list's row that is this machine's own desktop. */
+  /** The Spaces list's record this row is about (`this-mac`,
+   * `relay:<machine>`, or a host added by address's
+   * `direct:<addr>:<port>`). */
   spaceId: string | null;
   /** Online, but its owner stopped sharing it. */
   stoppedSharing: boolean;

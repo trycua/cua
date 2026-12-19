@@ -180,9 +180,16 @@ pub fn is_daemon_listening(socket_path: &str) -> bool {
 #[cfg(target_os = "windows")]
 pub fn named_pipe_exists(socket_path: &str) -> bool {
     const ERROR_FILE_NOT_FOUND: i32 = 2;
+    // WaitNamedPipeW reports ERROR_BAD_PATHNAME for a name that is not a pipe
+    // at all (a filesystem path, for example). That path holds no endpoint,
+    // just as a missing pipe does; only other errors may mean a pipe exists.
+    const ERROR_BAD_PATHNAME: i32 = 161;
     match crate::ipc::wait_named_pipe(socket_path) {
         Ok(()) => true,
-        Err(error) => error.raw_os_error() != Some(ERROR_FILE_NOT_FOUND),
+        Err(error) => !matches!(
+            error.raw_os_error(),
+            Some(ERROR_FILE_NOT_FOUND) | Some(ERROR_BAD_PATHNAME)
+        ),
     }
 }
 
@@ -495,5 +502,15 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         served.await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_filesystem_path_is_not_an_existing_pipe() {
+        // WaitNamedPipeW answers ERROR_BAD_PATHNAME here; that is an absent
+        // endpoint, not a pipe that status or a launch must respect.
+        assert!(!super::named_pipe_exists(r"C:\cua-driver-not-a-pipe.sock"));
+        let absent = format!(r"\\.\pipe\cua-driver-absent-{}", std::process::id());
+        assert!(!super::named_pipe_exists(&absent));
     }
 }

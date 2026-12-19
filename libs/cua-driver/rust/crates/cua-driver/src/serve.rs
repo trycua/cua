@@ -711,6 +711,19 @@ fn claim_socket(socket_path: &str) -> anyhow::Result<Option<std::fs::File>> {
     }
     #[cfg(target_os = "windows")]
     {
+        // A Windows endpoint is a named pipe. A filesystem path can never be
+        // created as one, and probing it used to report a phantom daemon, so
+        // refuse it here with the shape that does work.
+        if !socket_path
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\.\pipe\"))
+        {
+            anyhow::bail!(
+                "Windows daemon endpoints are named pipes, not filesystem paths: \
+                 {socket_path:?}. Pass --socket with a pipe name such as \
+                 `\\\\.\\pipe\\cua-driver-<name>`."
+            );
+        }
         // Standalone pipes accept extra instances under one name, so a second
         // launch that passes the liveness probe would serve beside this one
         // and overwrite its pid file. Embedded daemons reserve their
@@ -3300,6 +3313,13 @@ mod daemon_ownership_tests {
         std::fs::write(pid_file, std::process::id().to_string()).unwrap();
         super::remove_owned_pid_file(pid_file);
         assert!(!std::path::Path::new(pid_file).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_filesystem_socket_path_is_refused_before_it_is_probed() {
+        let error = super::claim_socket(r"C:\cua-driver-not-a-pipe.sock").unwrap_err();
+        assert!(error.to_string().contains("named pipes"), "{error}");
     }
 }
 

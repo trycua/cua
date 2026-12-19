@@ -134,6 +134,9 @@ pub fn install_plan() -> Option<InstallPlan> {
     }
 }
 
+/// How many bytes of the installer's output `run_install` returns.
+const OUTPUT_TAIL_BYTES: usize = 3000;
+
 /// Run an install plan. Returns `(command_succeeded, combined_output_tail)`.
 pub fn run_install(plan: &InstallPlan) -> anyhow::Result<(bool, String)> {
     let out = Command::new(&plan.argv[0])
@@ -143,10 +146,41 @@ pub fn run_install(plan: &InstallPlan) -> anyhow::Result<(bool, String)> {
     let mut buf = String::new();
     buf.push_str(&String::from_utf8_lossy(&out.stdout));
     buf.push_str(&String::from_utf8_lossy(&out.stderr));
-    let tail = if buf.len() > 3000 {
-        format!("…{}", &buf[buf.len() - 3000..])
-    } else {
-        buf
-    };
-    Ok((out.status.success(), tail))
+    Ok((out.status.success(), output_tail(buf)))
+}
+
+/// The end of `output`, at most `OUTPUT_TAIL_BYTES` long. Package managers
+/// print non-ASCII text (progress bars, localized messages), so the tail
+/// starts at the first character boundary at or after the byte limit.
+fn output_tail(output: String) -> String {
+    if output.len() <= OUTPUT_TAIL_BYTES {
+        return output;
+    }
+    let mut start = output.len() - OUTPUT_TAIL_BYTES;
+    while !output.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &output[start..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_tail_starts_on_a_character_boundary() {
+        let short = "ffmpeg is already the newest version".to_string();
+        assert_eq!(output_tail(short.clone()), short);
+
+        let ascii = "x".repeat(OUTPUT_TAIL_BYTES + 5);
+        assert_eq!(
+            output_tail(ascii),
+            format!("…{}", "x".repeat(OUTPUT_TAIL_BYTES))
+        );
+
+        // A winget progress bar: each block is three bytes, so the byte limit
+        // falls inside one.
+        let progress = format!("{}\n", "█".repeat(1001));
+        assert_eq!(output_tail(progress), format!("…{}\n", "█".repeat(999)));
+    }
 }

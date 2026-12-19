@@ -406,6 +406,7 @@ esac
 """
 HEAD_SHA = 'deadbeefcafe' + '0' * 28
 DRIVER_BOUND_REF = 'automation/cua-sandbox-driver-bound'
+POST_PUBLISH_INSTALLER_REF = 'post-publish-installer-50370010127-1'
 
 
 def driver_bound_files():
@@ -413,6 +414,13 @@ def driver_bound_files():
     sys.path.insert(0, str(ROOT / '.github/scripts'))
     import sync_cua_sandbox_driver_bound as sync
     return [{'filename': name, 'status': 'modified'} for name in sync.FILES]
+
+
+def post_publish_installer_files():
+    import sys
+    sys.path.insert(0, str(ROOT / '.github/scripts'))
+    import release_attribution
+    return [{'filename': name, 'status': 'modified'} for name in sorted(release_attribution.INSTALLER_BOOKKEEPING_PATHS)]
 
 
 def pr_payload(head_repo='test/repo', head_ref='feat/x', pr_labels='', login='someone', user_type='User',
@@ -430,6 +438,12 @@ def pr_payload(head_repo='test/repo', head_ref='feat/x', pr_labels='', login='so
 def driver_bound_pr(**changes):
     return pr_payload(**{'head_ref': DRIVER_BOUND_REF, 'login': 'cua-release-bot[bot]', 'user_type': 'Bot',
                          'title': 'fix(cua-sandbox): accept cua-driver 0.77', **changes})
+
+
+def post_publish_installer_pr(**changes):
+    return pr_payload(**{'head_ref': POST_PUBLISH_INSTALLER_REF, 'login': 'cua-release-bot[bot]', 'user_type': 'Bot',
+                         'changed_files': 3,
+                         'title': 'chore(cua-driver): advance published installer version to 0.77.0', **changes})
 
 
 def run_local_ci(head_repo='test/repo', state='', require='true', head_ref='feat/x', pr_labels='', pr=None,
@@ -482,21 +496,30 @@ def test_every_pull_request_needs_a_sign_off_whoever_opens_it():
     for word in ('trailer', 'agent/', '.user', '.title', '.body'):
         assert word not in LOCAL_CI_FAST
         assert word not in LOCAL_CI_WAIT
-    # The one exception for a branch of this repository, the release App's driver-bound pull request,
-    # is decided only by the helper read from the base commit, so a pull request cannot widen it. The
-    # gate falls back to the local-ci status when the helper says anything else or fails.
+    # Automated release-workflow exceptions for branches of this repository (the release App's
+    # driver-bound and post-publish installer pull requests) are decided only by helpers read from
+    # the base commit, so a pull request cannot widen them. The gate falls back to the local-ci
+    # status when a helper says anything else or fails.
     assert 'python3 -I base/.github/scripts/ci_gate_driver_bound.py' in LOCAL_CI_FAST
-    assert '|| verdict=local' in LOCAL_CI_FAST
+    assert 'python3 -I base/.github/scripts/ci_gate_post_publish_installer.py' in LOCAL_CI_FAST
+    assert LOCAL_CI_FAST.count('|| verdict=local') == 2
     assert LOCAL_CI_FAST.count('kind=driver-bound') == 1
     assert LOCAL_CI_FAST.index('kind=driver-bound') > LOCAL_CI_FAST.index('if [[ "$verdict" == driver-bound ]]')
+    assert LOCAL_CI_FAST.count('kind=post-publish-installer') == 1
+    assert LOCAL_CI_FAST.index('kind=post-publish-installer') > LOCAL_CI_FAST.index('if [[ "$verdict" == post-publish-installer ]]')
     sparse = STEPS['Check out the selector from the base commit']['with']['sparse-checkout'].split()
-    assert {'/.github/scripts/ci_gate_driver_bound.py', '/.github/scripts/sync_cua_sandbox_driver_bound.py'} <= set(sparse)
-    helper = (ROOT / '.github/scripts/ci_gate_driver_bound.py').read_text()
-    for field in ('labels', '"title"', '"body"', 'trailer', 'commit"'):
-        assert field not in helper, field
-    # A whole-name match: one opener (the release App), one branch, one base.
-    assert 'OPENER = "cua-release-bot[bot]"' in helper
-    assert 'pr.get("draft") is not False' in helper
+    assert {
+        '/.github/scripts/ci_gate_driver_bound.py',
+        '/.github/scripts/ci_gate_post_publish_installer.py',
+        '/.github/scripts/release_attribution.py',
+        '/.github/scripts/sync_cua_sandbox_driver_bound.py',
+    } <= set(sparse)
+    for helper_name in ('ci_gate_driver_bound.py', 'ci_gate_post_publish_installer.py'):
+        helper = (ROOT / '.github/scripts' / helper_name).read_text()
+        for field in ('labels', '"title"', '"body"', 'trailer', 'commit"'):
+            assert field not in helper, (helper_name, field)
+        assert 'OPENER = "cua-release-bot[bot]"' in helper
+        assert 'pr.get("draft") is not False' in helper
 
 
 RP_REF = 'release-please--branches--main--components--cua-spaces'
@@ -596,6 +619,32 @@ def test_a_driver_bound_check_that_errors_needs_the_local_ci_status(tmp_path):
     needs_local_ci(pr=driver_bound_pr(), files_fail=True)
     # A base commit without the helper (before it existed, or a broken checkout).
     needs_local_ci(pr=driver_bound_pr(), base=tmp_path)
+
+
+def test_automated_post_publish_installer_branch_uses_quick_run_sign_off():
+    missing = run_local_ci(pr=post_publish_installer_pr(), files=post_publish_installer_files())
+    assert missing.returncode == 1 and missing.kind == 'post-publish-installer', missing.stderr
+    assert 'no successful run on this head commit of the automated post-publish installer pull request' in missing.stdout
+    assert 'first-time contributor' not in missing.stdout
+    assert set(missing.source) == {'quick-run'}
+    assert run_local_ci(pr=post_publish_installer_pr(), files=post_publish_installer_files(), state='failure').returncode == 1
+    ok = run_local_ci(pr=post_publish_installer_pr(), files=post_publish_installer_files(), state='success')
+    assert ok.returncode == 0 and ok.kind == 'post-publish-installer'
+    queued = run_local_ci(pr=post_publish_installer_pr(), files=post_publish_installer_files(), state='success',
+                          pr_head_sha='', queue_ref='refs/heads/gh-readonly-queue/main/pr-7-0123abcd')
+    assert queued.returncode == 0 and queued.kind == 'post-publish-installer', queued.stderr
+
+
+def test_tampered_or_errored_post_publish_installer_pull_request_needs_local_ci(tmp_path):
+    files = post_publish_installer_files()
+    needs_local_ci(pr=post_publish_installer_pr(head_ref='post-publish-installer-abc-1'), files=files)
+    needs_local_ci(pr=post_publish_installer_pr(login='someone', user_type='User'), files=files)
+    needs_local_ci(pr=post_publish_installer_pr(draft=True), files=files)
+    needs_local_ci(pr=post_publish_installer_pr(changed_files=4),
+                   files=files + [{'filename': 'bin/ci', 'status': 'modified'}])
+    needs_local_ci(pr=post_publish_installer_pr(changed_files=2), files=files[:-1])
+    needs_local_ci(pr=post_publish_installer_pr(), files=files, files_fail=True)
+    needs_local_ci(pr=post_publish_installer_pr(), files=files, base=tmp_path)
 
 
 @pytest.mark.parametrize('head_ref', [DRIVER_BOUND_REF, 'test/repo', 'feat/x'])

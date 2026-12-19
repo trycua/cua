@@ -61,14 +61,14 @@ pub(super) struct Atoms {
     net_wm_name: u32,
 }
 
-pub(super) struct X {
-    pub(super) conn: RustConnection,
-    pub(super) root: Window,
+pub(crate) struct X {
+    pub(crate) conn: RustConnection,
+    pub(crate) root: Window,
     pub(super) atoms: Atoms,
 }
 
 impl X {
-    pub(super) fn open() -> Result<Self> {
+    pub(crate) fn open() -> Result<Self> {
         Self::connect(false)
     }
 
@@ -309,7 +309,7 @@ impl X {
             .collect()
     }
 
-    pub(super) fn popup_windows(&self) -> Vec<super::PopupWindow> {
+    pub(crate) fn popup_windows(&self) -> Vec<super::PopupWindow> {
         self.mapped_popups()
             .into_iter()
             .filter_map(|w| self.describe_popup(w))

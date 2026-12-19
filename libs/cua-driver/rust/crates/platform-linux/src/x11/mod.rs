@@ -131,13 +131,12 @@ pub fn window_exists(xid: u64) -> bool {
 /// PID after the original application exits. The XID owner binds the two parts
 /// of a `get_window_state` target and fails closed when either is stale.
 pub fn window_belongs_to_pid(xid: u64, pid: u32) -> bool {
-    let Ok(xid) = u32::try_from(xid) else {
-        return false;
-    };
-    let Ok((conn, _)) = RustConnection::connect(None) else {
-        return false;
-    };
-    window_owner_matches(OwnerResolver::new(&conn).owner_pid(xid), pid)
+    RustConnection::connect(None).is_ok_and(|(conn, _)| window_belongs_to_pid_on(&conn, xid, pid))
+}
+
+pub(crate) fn window_belongs_to_pid_on(conn: &RustConnection, xid: u64, pid: u32) -> bool {
+    u32::try_from(xid)
+        .is_ok_and(|id| window_owner_matches(OwnerResolver::new(conn).owner_pid(id), pid))
 }
 
 fn window_owner_matches(owner: Option<u32>, requested_pid: u32) -> bool {
@@ -157,17 +156,36 @@ pub(crate) fn list_windows_on(
     // Prefer _NET_CLIENT_LIST_STACKING; an unordered client list reports null z_index.
     let (windows, source) = get_window_list(conn, root)?;
 
+    // Resolve these atoms once per inventory. Queue all ownership reads
+    // before waiting, without looking up titles on filtered-out windows.
+    let pid = conn.intern_atom(false, b"_NET_WM_PID")?;
+    let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
+    let utf8 = conn.intern_atom(false, b"UTF8_STRING")?;
+    let pid = pid.reply()?.atom;
+    let titles = (name.reply()?.atom, utf8.reply()?.atom);
     let owners = OwnerResolver::new(conn);
+    let pending: Vec<_> = windows
+        .into_iter()
+        .map(|w| {
+            (
+                w,
+                conn.get_property(false, w, pid, AtomEnum::CARDINAL, 0, 1),
+            )
+        })
+        .collect();
     let mut result = Vec::new();
-    for xid in windows {
-        let pid = owners.owner_pid(xid);
+    for (xid, pending_pid) in pending {
+        let pid = pending_pid
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| owners.resolve(xid, r));
         if let Some(fp) = filter_pid {
             if pid != Some(fp) {
                 continue;
             }
         }
 
-        let title = get_window_title(conn, xid).unwrap_or_default();
+        let title = window_title_on(conn, xid, titles).unwrap_or_default();
         if !window_is_listable(source, &title) {
             continue;
         }
@@ -523,13 +541,15 @@ fn transient_for_on(conn: &RustConnection, root: Window, xid: Window) -> Option<
 
 /// Read one inventory for a surface observation. Resolve cross-process
 /// transients on the same connection, keeping the existing owner-chain rule.
-pub(crate) fn observation_windows(pid: u32) -> Result<Vec<WindowInfo>> {
-    let (conn, screen) = RustConnection::connect(None)?;
-    let root = conn.setup().roots[screen].root;
-    let all = list_windows_on(&conn, root, None)?;
+pub(crate) fn observation_windows(
+    conn: &RustConnection,
+    root: Window,
+    pid: u32,
+) -> Result<Vec<WindowInfo>> {
+    let all = list_windows_on(conn, root, None)?;
     let mut windows: Vec<_> = all.iter().filter(|w| w.pid == Some(pid)).cloned().collect();
     windows.extend(list_cross_pid_transient_windows_with(pid, all, |id| {
-        transient_for_on(&conn, root, u32::try_from(id).ok()?)
+        transient_for_on(conn, root, u32::try_from(id).ok()?)
     }));
     Ok(windows)
 }
@@ -754,11 +774,16 @@ pub fn window_pid(xid: u64) -> Option<u32> {
 }
 
 pub(crate) fn get_window_pid(conn: &RustConnection, window: Window) -> Result<Option<u32>> {
+    Ok(pid_property(conn, window)?
+        .value32()
+        .and_then(|mut i| i.next()))
+}
+
+fn pid_property(conn: &RustConnection, window: Window) -> Result<GetPropertyReply> {
     let atom = get_atom(conn, "_NET_WM_PID")?;
-    let reply = conn
+    Ok(conn
         .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)?
-        .reply()?;
-    Ok(reply.value32().and_then(|mut i| i.next()))
+        .reply()?)
 }
 
 /// Why an X11 toplevel can be listed with no owner pid.
@@ -787,11 +812,16 @@ impl<'c> OwnerResolver<'c> {
     }
 
     fn owner_pid(&self, window: Window) -> Option<u32> {
-        match get_window_pid(self.conn, window) {
-            Ok(Some(pid)) => Some(pid),
-            Ok(None) => self.xres_pid(window),
-            Err(_) => None,
-        }
+        self.resolve(window, pid_property(self.conn, window).ok()?)
+    }
+
+    // Only a successful property reply can fall through to XRes. A lookup
+    // error (e.g. BadWindow) must leave the owner unknown.
+    fn resolve(&self, window: Window, reply: GetPropertyReply) -> Option<u32> {
+        reply
+            .value32()
+            .and_then(|mut i| i.next())
+            .or_else(|| self.xres_pid(window))
     }
 
     fn xres_pid(&self, window: Window) -> Option<u32> {
@@ -874,17 +904,22 @@ fn get_client_machine(conn: &RustConnection, window: Window) -> Result<Option<St
 }
 
 pub(crate) fn get_window_title(conn: &RustConnection, window: Window) -> Result<String> {
-    // Try _NET_WM_NAME (UTF-8) first.
-    if let Ok(atom) = get_atom(conn, "_NET_WM_NAME") {
-        if let Ok(utf8_atom) = get_atom(conn, "UTF8_STRING") {
-            if let Ok(reply) = conn
-                .get_property(false, window, atom, utf8_atom, 0, 1024)?
-                .reply()
-            {
-                if !reply.value.is_empty() {
-                    return Ok(String::from_utf8_lossy(&reply.value).into_owned());
-                }
-            }
+    let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
+    let utf8 = conn.intern_atom(false, b"UTF8_STRING")?;
+    window_title_on(conn, window, (name.reply()?.atom, utf8.reply()?.atom))
+}
+
+fn window_title_on(
+    conn: &RustConnection,
+    window: Window,
+    (name, utf8): (Atom, Atom),
+) -> Result<String> {
+    if let Ok(reply) = conn
+        .get_property(false, window, name, utf8, 0, 1024)?
+        .reply()
+    {
+        if !reply.value.is_empty() {
+            return Ok(String::from_utf8_lossy(&reply.value).into_owned());
         }
     }
     // Fallback: WM_NAME (latin-1 / ASCII).

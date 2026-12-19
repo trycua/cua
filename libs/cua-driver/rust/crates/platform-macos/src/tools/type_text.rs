@@ -1167,6 +1167,25 @@ fn ax_insert_progress(
     typed_progress(before, after, text, None)
 }
 
+/// Read-back verification for the `AXSelectedText` write. An insert at an
+/// empty selection that leaves the value exactly as it was inserted nothing,
+/// even when the value already contains the text: Chromium contenteditables
+/// accept the write without applying it, and a field that already held the
+/// piece elsewhere would otherwise read as complete and skip the key rung.
+/// A non-empty selection replaced by equal text is a legitimate no-op, so it
+/// keeps the substring verdict, as does an unreadable selection.
+fn ax_insert_progress(
+    before: Option<&str>,
+    after: Option<&str>,
+    text: &str,
+    selection_was_empty: bool,
+) -> TypedProgress {
+    if selection_was_empty && !text.is_empty() && before.is_some() && before == after {
+        return TypedProgress::Unchanged;
+    }
+    typed_progress(before, after, text)
+}
+
 /// Read the focused/target field's `AXValue`, for before/after read-back.
 /// Re-fetches the focused element each call when no explicit element is given
 /// (cheap, and focus is stable across our own keystrokes).

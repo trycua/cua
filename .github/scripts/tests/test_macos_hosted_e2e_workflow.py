@@ -223,3 +223,12 @@ def test_hosted_macos_probe_is_manual_exact_sha_and_least_privilege() -> None:
         revision = line.split("@", 1)[1].split()[0]
         assert len(revision) == 40
         assert all(character in "0123456789abcdef" for character in revision)
+
+
+def test_hosted_macos_lanes_use_in_repo_sccache_without_pr_writes() -> None:
+    workflow = read(".github/workflows/e2e-rust-macos.yml")
+    assert "uses: ./.github/actions/rust-cache" in workflow
+    assert "shared-key: cua-driver-macos-e2e" in workflow
+    assert "uses: ./.github/actions/rust-cache-save" in workflow
+    assert "save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha }}" in workflow
+    assert "Swatinem/rust-cache" not in workflow

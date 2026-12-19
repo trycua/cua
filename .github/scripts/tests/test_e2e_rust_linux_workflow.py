@@ -425,15 +425,10 @@ def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> Non
 
     # `needs.source.outputs.sha == github.sha` must survive: a dispatch can
     # certify an older SHA, and that run must not seed main's scope with it.
-    swatinem = workflow.split("- uses: Swatinem/rust-cache", 1)[1].split("- uses:", 1)[0]
-    assert (
-        "save-if: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')"
-        " && needs.source.outputs.sha == github.sha }}" in swatinem
-    )
-
+    assert "Swatinem/rust-cache" not in workflow
     assert (
         workflow.count(
             "save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}"
         )
-        == 4
+        == 5
     )

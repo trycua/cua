@@ -314,23 +314,32 @@ Python exposes the same objects:
 
 - **Bound the post-action window wait.** After each input action the driver
   watches the window list to report a menu, dialog, or new window the action
-  opened. For an action that opens nothing, the wait lasts 1000 ms on macOS and
-  800 ms for Linux X11 foreground delivery. Set
-  `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` (0 to 10000; `0` skips it) and
-  `CUA_DRIVER_WINDOW_CHANGE_POLL_MS` (5 to 1000) in the daemon's launch
-  environment to shorten it; `EmbeddedCuaDriverHost` admits both in its
-  `environment` option. On macOS the wait also holds the focus-restore
-  lease, so a shorter wait shortens that protection. Windows ignores both.
+  opened. Without an override, the full watch lasts up to 1000 ms on macOS
+  (with a 300 ms synchronous report window on direct calls) and 800 ms for
+  Linux X11 foreground delivery. Set `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`
+  (0 to 10000; `0` skips it) and `CUA_DRIVER_WINDOW_CHANGE_POLL_MS` (5 to 1000;
+  default 25 on macOS, 50 on Linux X11) in the daemon's launch environment to
+  bound it; `EmbeddedCuaDriverHost` admits both in its `environment` option. On
+  macOS the watch also holds the focus-restore lease, so a shorter timeout
+  shortens that protection. Windows ignores both.
 
-- **Keep the full window-change observation inside batches.** Cursor overlay
-  motion runs asynchronously and adapts its trajectory duration to the
-  interaction cadence, so it never stalls input dispatch. For post-action
-  window-change reporting, a non-final step of `run_steps` or `run_script`
-  waits at most 100 ms before returning (the watch keeps running detached),
-  while the last step and direct calls keep the full wait. Set
-  `CUA_DRIVER_BATCH_PACING=full` in the daemon's launch environment to give
-  every step the full window-change observation wait;
-  `EmbeddedCuaDriverHost` admits it.
+- **Control post-action observation inside batches and live sessions.** Cursor
+  overlay motion runs asynchronously and adapts its trajectory duration to the
+  interaction cadence, so it never stalls input dispatch. Post-action
+  window-change reporting shares one policy across direct calls, batches,
+  scripts, and live sessions:
+  - **Direct call or final `run_steps` step:** up to 800 ms on Linux X11
+    foreground, 300 ms on macOS.
+  - **Intermediate `run_steps` or `run_script` step:** up to 100 ms on both
+    Linux X11 and macOS; the remaining watch runs detached and a recent late
+    change is noted on the next successful desktop action for the same caller
+    and process (informational only; it never upgrades delivery evidence).
+  - **Active live observer (`apps` + `computer` / `--pid`):** up to 100 ms on
+    Linux X11 foreground, or immediate (`0` ms) on macOS tools that support
+    `post_action_wait` (otherwise up to 100 ms).
+  Set `CUA_DRIVER_BATCH_PACING=full` in the daemon's launch environment to
+  restore the direct report budget for every step across batches, scripts, and
+  live sessions; `EmbeddedCuaDriverHost` admits it.
 
 - **Shorten macOS keystroke pacing.** The macOS adapter waits 8 ms between
   synthesized key events. Set `CUA_DRIVER_KEY_GAP_MS` (2 to 100) in the same

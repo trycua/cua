@@ -442,8 +442,10 @@ cua-driver get_agent_cursor_state '{"session":"research"}'
 `set_agent_cursor_enabled` hides or shows it; `set_agent_cursor_motion` tunes
 movement: `style` picks the trajectory (`signature_arc` by default, or
 `spring_settle`, `magnetic`, `comet_swoop`, `adaptive`, `classic`), `timing`
-picks `native`, `fitts`, or `fixed`, and `effects` turns the trail, glow,
-magnet, ripple, and squish on or off. The shell shortcut is
+picks `steady` (default), `relaxed`, `calm`, `native`, `fitts`, `deliberate`, or
+`fixed`, and `effects` turns the trail, glow, magnet, ripple, and squish on or
+off. Cursor motion runs asynchronously and retargets smoothly without stalling
+input dispatch. The shell shortcut is
 `cua-driver cursor motion --session research --style comet_swoop`. Labels longer than 28 characters are shortened.
 
 A custom theme is a dotLottie archive with a `cua/theme.json` manifest

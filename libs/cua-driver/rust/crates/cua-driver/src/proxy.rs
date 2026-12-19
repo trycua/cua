@@ -233,9 +233,9 @@ impl DirectTransport {
         )
         .await;
         if cli {
-            if !named {
-                self.sdk.end_transport_sessions(owner);
-            }
+            // DirectTransport::drop owns anonymous cleanup. An ordinary
+            // CLI exits after its receipt, but a persistent caller can use
+            // more than one command without hitting its own tombstone.
             return if result.ok {
                 Response::ok(id, result.result.unwrap_or_default())
             } else {

@@ -111,6 +111,82 @@ async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
     );
 }
 
+#[tokio::test]
+async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
+    let directory = tempfile::tempdir().unwrap();
+    let policy = directory.path().join("policy.yaml");
+    let manifest = directory.path().join("capabilities.yaml");
+    std::fs::write(
+        &policy,
+        "allow:\n  tools: [get_config, get_screen_size]\ndeny:\n  tools: [list_apps]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &manifest,
+        "version: 3\nallow:\n  tools: [get_config, list_apps]\ndeny:\n  tools: [get_screen_size]\n",
+    )
+    .unwrap();
+    let driver = CliDriver::with_daemon_env(&[
+        ("CUA_DRIVER_POLICY_FILE", policy.to_str().unwrap()),
+        ("CUA_DRIVER_PERMISSION_MODE", "standard"),
+        (
+            "CUA_DRIVER_CAPABILITY_MANIFEST_FILE",
+            manifest.to_str().unwrap(),
+        ),
+        ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
+    ]);
+    let path = driver.daemon_socket().expect("policy daemon");
+    for surface in [
+        Surface::Tools { text_only: false },
+        Surface::Live {
+            pid: None,
+            foreground: false,
+        },
+        Surface::Cli,
+    ] {
+        let mut client = Client::connect(path, surface).await.unwrap().unwrap();
+        lanes::send(&mut client.writer, &request(1, "initialize"))
+            .await
+            .unwrap();
+        assert!(reply(&mut client, 1).await["result"].is_object());
+        if matches!(surface, Surface::Tools { .. }) {
+            lanes::send(&mut client.writer, &request(2, "tools/list"))
+                .await
+                .unwrap();
+            let list = reply(&mut client, 2).await;
+            let tools = list["result"]["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|tool| tool["name"] == "get_config"));
+            assert!(!tools.iter().any(|tool| tool["name"] == "list_apps"));
+        }
+        for (id, name) in [
+            (3, "get_config"),
+            (4, "list_apps"),
+            (5, "get_screen_size"),
+            (6, "get_config"),
+        ] {
+            let mut command = request(id, "tools/call");
+            command["params"] = json!({"name":name,"arguments":{
+                "_session_id":"forged", "_transport_session_id":"forged"
+            }});
+            lanes::send(&mut client.writer, &command).await.unwrap();
+            let receipt = reply(&mut client, id).await;
+            let refused = receipt.get("error").is_some() || receipt["result"]["isError"] == true;
+            assert_eq!(
+                refused,
+                name != "get_config",
+                "{surface:?} {name}: {receipt}"
+            );
+            if refused {
+                let reason = receipt.to_string().to_lowercase();
+                assert!(
+                    reason.contains("denied") || reason.contains("denies"),
+                    "{surface:?} {name}: {receipt}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn disconnect_releases_the_daemon_mapping_before_the_next_call() {

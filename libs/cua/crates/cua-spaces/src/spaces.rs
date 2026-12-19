@@ -949,6 +949,23 @@ impl Spaces {
                 if let Ok(Some(sandbox)) = self.inner.sandboxes.by_relay_machine(&m.id) {
                     (info.power, info.power_state) = self.sandbox_power(&sandbox);
                 }
+            } else if self
+                .inner
+                .sandboxes
+                .pending_cloud_of_relay_machine(&m.id)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        machine = %m.id,
+                        error = %e,
+                        "cannot read cloud records; listing this Space as elsewhere"
+                    );
+                    None
+                })
+                .is_some()
+            {
+                // A create recorded before the cloud call and killed before
+                // its sandbox state was saved: this home still owns it.
+                info.cloud_delete = crate::cloud::DELETE_HERE.into();
             } else if !info.cloud.is_empty() {
                 // One another device of the account created (its relay
                 // metadata): that device deletes it, when it can be asked.
@@ -3859,6 +3876,29 @@ impl Spaces {
                 // that device deletes it (asked through the relay), or the
                 // refusal says where.
                 if let Some(m) = row.as_ref().filter(|m| crate::cloud::is_cloud_machine(m)) {
+                    // A create killed before the cloud call returned left a
+                    // pending record but no sandbox state. This home owns the
+                    // instance: terminate it here instead of pointing at itself.
+                    if let Some(rec) = self
+                        .inner
+                        .sandboxes
+                        .pending_cloud_of_relay_machine(machine_id)?
+                    {
+                        let provider = self.inner.sandboxes.contrib_provider(&rec.provider)?;
+                        provider.delete(&rec.id).await?;
+                        if let Err(e) = self.inner.registry.remove(&id.to_string()) {
+                            tracing::warn!(
+                                space = %id,
+                                error = %e,
+                                "could not forget the deleted Space's record"
+                            );
+                        }
+                        self.relay_forget(machine_id);
+                        return Ok(format!(
+                            "Deleted {id} (terminated its pending {} instance here).",
+                            rec.provider
+                        ));
+                    }
                     let message = self.delete_cloud_elsewhere(m).await?;
                     let _ = self.inner.registry.remove(&id.to_string());
                     self.relay_forget(machine_id);

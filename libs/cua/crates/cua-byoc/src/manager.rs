@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use cua_sandbox_core::Error;
 use cua_sandbox_core::byoc::{
     AddHost, CloudAuditEntry, CloudConnected, CloudCostReport, CloudDisconnected, CloudHost,
-    CloudManager, CloudProvider, CloudStatusReport, CloudSweepItem, CloudSweepReport, CloudTarget,
-    CloudTestReport, HostTypeOffer,
+    CloudManager, CloudProvider, CloudResource, CloudStatusReport, CloudSweepItem,
+    CloudSweepReport, CloudTarget, CloudTestReport, HostTypeOffer,
 };
 
 use crate::api::{CloudApi, Result};
@@ -571,6 +571,22 @@ impl CloudManager for Clouds {
             providers,
             resources,
         })
+    }
+
+    fn pending_of_relay_machine(&self, machine: &str) -> Result<Option<CloudResource>> {
+        if machine.is_empty() {
+            return Ok(None);
+        }
+        let owner = self.store.owner_id().map_err(Error::Io)?;
+        let records = self.store.resources().map_err(Error::Io)?;
+        Ok(records
+            .into_iter()
+            .find(|r| {
+                r.machine == machine
+                    && matches!(r.resource_type.as_str(), "instance" | "sandbox")
+                    && model::is_ours(&r.tags, &owner)
+            })
+            .map(|r| r.wire(model::now())))
     }
 
     async fn test(&self, target: &CloudTarget) -> Result<CloudTestReport> {

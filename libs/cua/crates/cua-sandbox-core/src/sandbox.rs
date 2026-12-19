@@ -800,6 +800,20 @@ impl Sandboxes {
         })
     }
 
+    /// A pending cloud record of this home naming `machine`, when the
+    /// create died before its sandbox state could be saved. Its provider
+    /// and cloud id are enough for Spaces to show and terminate it here.
+    /// A build without the cloud service simply has no such records.
+    pub fn pending_cloud_of_relay_machine(
+        &self,
+        machine: &str,
+    ) -> Result<Option<crate::byoc::CloudResource>> {
+        match self.inner.clouds.as_ref() {
+            Some(clouds) => clouds.pending_of_relay_machine(machine),
+            None => Ok(None),
+        }
+    }
+
     /// The name of the persisted provider sandbox (`aws`, `gcp`, `hetzner`, `modal`)
     /// that joined the relay as `machine`, if any.
     pub fn by_relay_machine(&self, machine: &str) -> Result<Option<String>> {

@@ -8,10 +8,10 @@
 \* runs. Expiry revokes permission immediately. Physical cleanup must drain.
 EXTENDS Naturals
 CONSTANT Mutation
-VARIABLES mode, phase, worker, sends, age, idle, cause,
+VARIABLES mode, phase, worker, sends, age, idle, reaction, cause,
           published, epoch, ticket, valid, focus, menu, priorSafe, painted,
           used, delivered, request, result
-clock == <<age, idle>>
+clock == <<age, idle, reaction>>
 lane == <<mode, phase, worker, sends, clock, cause>>
 desktop == <<published, epoch, focus, menu, priorSafe, painted>>
 audit == <<used, delivered, request, result>>
@@ -26,10 +26,17 @@ Owes == focus # Prior /\ priorSafe /\ ~menu /\ focus # "user"
         /\ (mode # "background" \/ BackgroundOwner)
 Wall == 3
 Gap == 2
+\* Ordered cut points on a separate clock starting at quiet background
+\* completion. The activation request can still be in the window manager's
+\* queue when the app's reaction interval ends. No input lane is held.
+Quiet == 2
+Transit == 3
+Mapping == 4
+GuardEnd == IF reaction = "mapping" THEN Mapping ELSE Transit
 Init ==
     /\ mode \in {"active", "borrowed", "background"}
     /\ phase = "Ready" /\ worker = "none" /\ sends = 0
-    /\ age = 0 /\ idle = 0 /\ cause = ""
+    /\ age = 0 /\ idle = 0 /\ reaction = "none" /\ cause = ""
     /\ published = 0 /\ epoch = 0 /\ ticket = 0 /\ valid = TRUE
     /\ focus = IF mode = "background" THEN "prior" ELSE "target"
     /\ menu = FALSE /\ priorSafe = TRUE /\ painted = FALSE
@@ -84,7 +91,7 @@ Send ==
     /\ ticket = epoch \/ Mutation = "skip_recheck"
     /\ phase' = (IF phase = "Yield" THEN "Yield" ELSE "Sent") /\ sends' = sends + 1 /\ idle' = 0
     /\ used' = IF phase = "Yield" THEN "revoked" ELSE IF ~valid \/ ticket # published THEN "stale" ELSE "fresh"
-    /\ UNCHANGED <<mode, worker, age, cause, desktop, proof, delivered, request, result>>
+    /\ UNCHANGED <<mode, worker, age, reaction, cause, desktop, proof, delivered, request, result>>
 Refuse ==
     /\ phase = "Checked" /\ ticket # epoch
     /\ phase' = "Yield" /\ cause' = "stale"
@@ -105,8 +112,26 @@ Stop(reason) ==
                      THEN "Watching" ELSE "Yield"
     /\ UNCHANGED <<mode, worker, sends, clock, desktop, proof, audit>>
 \* A quiet background action can return without occupying the input lane.
-\* A new action, user intent or expiry disarms the passive reaction. An
-\* already delivered focus loss instead goes through the normal drain.
+\* Queueing activation is private to the app and supplies no focus proof.
+\* A witnessed window creation can extend the interval exactly once. It
+\* stays anchored to completion, even if the callback is itself delayed.
+React(kind) ==
+    /\ phase = "Watching"
+    /\ IF kind = "queued" THEN reaction = "none" /\ age < Quiet
+                           ELSE reaction # "mapping"
+    /\ reaction' = kind
+    /\ UNCHANGED <<mode, phase, worker, sends, age, idle, cause, desktop, proof, audit>>
+WatchTick ==
+    /\ phase = "Watching" /\ age' = age + 1
+    /\ LET deadline == CASE Mutation = "no_transit" /\ reaction = "queued" -> Quiet
+                         [] Mutation = "no_mapping" -> Transit
+                         [] Mutation = "renew_watch" -> GuardEnd + 1
+                         [] OTHER -> GuardEnd
+       IN /\ phase' = IF age' >= deadline THEN "Done" ELSE phase
+          /\ result' = IF phase' = "Done" THEN "expired" ELSE result
+    /\ UNCHANGED <<mode, worker, sends, idle, reaction, cause, desktop, proof,
+                   used, delivered, request>>
+\* Supersession by a new action cancels any unspent time.
 Retire ==
     /\ phase = "Watching" /\ result' = "retired"
     /\ phase' = IF Mutation = "reuse_guard" THEN "Yield" ELSE "Done"
@@ -118,7 +143,7 @@ Tick ==
     /\ phase' = IF (age' >= Wall /\ Mutation # "reset_clock")
                    \/ (idle' >= Gap /\ Mutation # "heartbeat")
                 THEN "Yield" ELSE phase
-    /\ UNCHANGED <<mode, worker, sends, cause, desktop, proof, audit>>
+    /\ UNCHANGED <<mode, worker, sends, reaction, cause, desktop, proof, audit>>
 
 \* The last worker (including key-up / button-up) hands off to cleanup.
 \* In the menu case the application owns focus and the loan ends here.
@@ -159,7 +184,7 @@ Acknowledge ==
     /\ result' = "stopped"
     /\ UNCHANGED <<lane, desktop, proof, used, delivered, request>>
 Done == phase = "Done" /\ UNCHANGED vars
-Next == Check \/ Retire \/ Send \/ Refuse \/ Handoff \/ Drain \/ Damage \/ Tick
+Next == Check \/ React("queued") \/ React("mapping") \/ WatchTick \/ Retire \/ Send \/ Refuse \/ Handoff \/ Drain \/ Damage \/ Tick
         \/ Stop("cancel") \/ Stop("error") \/ Stop("end")
         \/ (\E e \in {"steal","user","redirect","target","modal","menu","dismiss","closed","structure","unrelated","disconnect"} : Publish(e))
         \/ Cleanup \/ Reply(Prior) \/ Reply("other") \/ Timeout \/ Acknowledge \/ Done
@@ -179,6 +204,9 @@ RespectUser == phase = "Restoring" /\ request = epoch => focus # "user"
 ProtectPrior == phase = "Restoring" => priorSafe
 MatchingConfirmation == result = "confirmed" => focus = Prior /\ epoch > request
 BackgroundGuard == phase = "Restoring" /\ request = epoch /\ mode = "background" => BackgroundOwner
-RetiredGuardIsInert == result = "retired" => phase = "Done"
+RetiredGuardIsInert == result \in {"retired","expired"} => phase = "Done"
+InFlightActivation == result = "expired" /\ reaction = "queued" => age >= Transit
+MappingWindow == result = "expired" /\ reaction = "mapping" => age >= Mapping
+PassiveBound == phase = "Watching" => age < GuardEnd
 CancellationDrained == result = "stopped" => phase = "Done" /\ ~Busy
 ====

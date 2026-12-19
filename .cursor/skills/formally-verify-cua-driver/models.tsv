@@ -91,6 +91,9 @@ cua-driver/desktop_state.tla	desktop_state_overrule_user.cfg	RespectUser
 cua-driver/desktop_state.tla	desktop_state_reuse_guard.cfg	RetiredGuardIsInert
 cua-driver/desktop_state.tla	desktop_state_ack_busy.cfg	CancellationDrained
 cua-driver/desktop_state.tla	desktop_state_passive_redirect.cfg	BackgroundGuard
+cua-driver/desktop_state.tla	desktop_state_no_transit.cfg	InFlightActivation
+cua-driver/desktop_state.tla	desktop_state_no_mapping.cfg	MappingWindow
+cua-driver/desktop_state.tla	desktop_state_renew_watch.cfg	PassiveBound
 cua-driver/desktop_watch.tla	desktop_watch.cfg	pass
 cua-driver/desktop_watch.tla	desktop_watch_late_arm.cfg	NoLostWake
 cua-driver/desktop_watch.tla	desktop_watch_drop_wake.cfg	NoLostWake

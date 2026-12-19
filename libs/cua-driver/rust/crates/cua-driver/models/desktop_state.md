@@ -37,7 +37,9 @@ acknowledgement separately from revocation. The fourth focus model splits
 out the recovery worker and distinguishes an unrelated event from an
 invalidation. The fifth protects a current user selection, including a
 user choosing the target of a background click. The subscription model
-preceded the live wait changes.
+preceded the live wait changes. The sixth focus check models the
+window manager processing an activation that began before the end of
+the application's reaction interval.
 
 | Model | Generated | Distinct | Depth | Invariants | Mutations |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -45,13 +47,14 @@ preceded the live wait changes.
 | Passive guard | 55,224 | 24,846 | 17 | 14 | 21 |
 | Cancellation and redirect | 63,450 | 26,674 | 17 | 15 | 23 |
 | Target proof and worker handoff | 114,181 | 41,846 | 17 | 15 | 26 |
-| [User selection during cleanup](desktop_state.tla) | 133,303 | 48,306 | 17 | 16 | 27 |
+| User selection during cleanup | 133,303 | 48,306 | 17 | 16 | 27 |
+| [Pending background activation](desktop_state.tla) | 142,165 | 51,246 | 17 | 19 | 30 |
 | [Subscription and frame ownership](desktop_watch.tla) | 7,867 | 3,578 | 14 | 5 | 7 |
 
 Both checkers finished each positive graph with an empty queue, no
 deadlocks and no violations. Each mutation failed with exit 12 and the
-named invariant. The first four rows record development runs. The last
-two are the current models, with 21 invariants and 34 controls in total.
+named invariant. The first five rows record development runs. The last
+two are the current models, with 24 invariants and 37 controls in total.
 Each negative configuration checks its model’s full set of invariants.
 
 | Rule | Control suffix | Counterexample in the modified model |
@@ -80,6 +83,9 @@ Each negative configuration checks its model’s full set of invariants.
 | BackgroundGuard | passive_redirect | After the caller returns, the passive guard follows a redirect into another app. |
 | CancellationDrained | ack_busy | Acknowledge Stop while a native worker still owes cleanup. |
 | RetiredGuardIsInert | reuse_guard | Revive a passive guard that expired or was superseded. |
+| InFlightActivation | no_transit | Expire while the window manager is still processing a timely request. |
+| MappingWindow | no_mapping | Forget the longer deadline for a window still being mapped. |
+| PassiveBound | renew_watch | Stay armed past the final passive deadline. |
 
 The second model covers a subscriber racing two authorized producers that
 can reuse a window ID. A two-entry journal and up to three structural
@@ -140,6 +146,18 @@ The runtime uses monotonic clocks at admission and in the independent
 deadline worker. An unrelated notification can advance a current ticket.
 The separate validity bit in the model witnesses an intervening change even
 when a mutated ticket is promoted to the latest epoch.
+
+A separate clock for passive background cleanup has three cut points.
+The application can queue an activation through the reaction interval
+(220 ms). The window manager has another 100 ms to deliver it. A new
+target window observed during the guard can extend the total to 900 ms.
+These are absolute bounds from the last worker's completion. They add
+no synchronous wait. A successor can retire the guard at any point.
+Queueing is an environment action. The driver cannot tell an empty queue
+from a busy one and must allow the transit interval in both cases.
+Neither queueing nor expiry supplies evidence of activation. A delivered
+event and a fresh owner check are still necessary. Delays beyond the
+assumed intervals are outside the coverage guarantee.
 
 The redirect event abstracts an in-flight background action followed by
 an app switch with positive evidence of no new user input. In the background model a

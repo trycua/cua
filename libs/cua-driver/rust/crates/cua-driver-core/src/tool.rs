@@ -1452,6 +1452,7 @@ impl TrustedInvocationEvidence {
 
 /// Thread-safe collection of all registered tools.
 pub struct ToolRegistry {
+    late_reports: crate::window_observation::LateReports,
     tools: HashMap<String, Box<dyn Tool>>,
     /// Ordered list of tool names for `tools/list`.
     order: Vec<String>,
@@ -1619,6 +1620,7 @@ impl ToolRegistry {
             token_window_resolver: None,
             window_identity_resolver: None,
             app_identities: Arc::new(Mutex::new(HashMap::new())),
+            late_reports: Default::default(),
         }
     }
 
@@ -2196,11 +2198,8 @@ impl ToolRegistry {
             "type_text_chars" => "type_text",
             other => renamed_tool(other).unwrap_or(other),
         };
-        let wait = if crate::post_action_wait::accepts(tool) {
-            crate::post_action_wait::from_args(tool, &args)
-        } else {
-            Ok(crate::post_action_wait::PostActionWait::Default)
-        };
+        let wait =
+            crate::window_observation::ObservationContext::current().action_wait(tool, &args);
         let delta_target = (!in_batch && crate::fast_path::wire::returns_delta(tool))
             .then(|| crate::fast_path::wire::delta_target(&args, &self.guard_store))
             .flatten();
@@ -2854,7 +2853,16 @@ impl ToolRegistry {
             crate::security_prompt::PromptInput::for_mode(context.mode()).stamp(&mut args);
         }
         crate::tool_activity::note_tool_activity();
-        let invoke = tool.invoke(args.clone());
+        let invoke = async {
+            let invoke = tool.invoke(args.clone());
+            if cua_driver_contract::is_desktop_action_result_tool(resolved_name) {
+                self.late_reports
+                    .observe(identity.owner(), args["pid"].as_u64(), invoke)
+                    .await
+            } else {
+                invoke.await
+            }
+        };
         let mut result =
             crate::recording::scope_dispatch_click_capture(pending_turn.as_ref(), async {
                 match (&input_admission.desktop, lane_refusal) {

@@ -296,16 +296,6 @@ fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
     }
 }
 
-fn live_step(mut step: Value, pacing: Option<&str>) -> Value {
-    use cua_driver_core::post_action_wait::{accepts, POST_ACTION_WAIT_ARG};
-    if let Some((name, args)) = step.as_object_mut().and_then(|step| step.iter_mut().next()) {
-        if accepts(name) && !pacing.is_some_and(|value| value.trim().eq_ignore_ascii_case("full")) {
-            args[POST_ACTION_WAIT_ARG] = json!("none");
-        }
-    }
-    step
-}
-
 fn needs_edit_review(data: &Value) -> bool {
     use cua_driver_contract::ActionCommit;
     let step = &data["steps"][0];
@@ -489,8 +479,9 @@ impl Live {
             args["path"] = menu["path"].clone();
             "invoke_menu"
         } else {
-            let pacing = std::env::var(cua_driver_core::step_pacing::BATCH_PACING_ENV).ok();
-            args["steps"] = Value::Array(vec![live_step(step, pacing.as_deref())]);
+            // Keep each action on the standard executor. Between actions
+            // the camera must revalidate the consumed view.
+            args["steps"] = Value::Array(vec![step]);
             "run_steps"
         };
         call(&self.driver, tool, args).await
@@ -863,7 +854,7 @@ impl Live {
                 click_anchors.get(i).copied().flatten(),
                 dispatch,
             );
-            let reply = dispatch.await?;
+            let reply = cua_driver_core::window_observation::with_observer(dispatch).await?;
             let data = if reply.is_error {
                 structured(&reply).unwrap_or_default()
             } else {
@@ -1330,23 +1321,6 @@ mod tests {
         tree["elements"][0]["frame"]["x"] = json!(100);
         tree["elements"][0]["role"] = json!("AXSheet");
         assert!(!tag(&tree, 42, 9, &bounds));
-    }
-
-    #[test]
-    fn only_live_actions_with_a_detachable_report_can_skip_the_wait() {
-        let click = json!({"click":{"element_token":"s00000001:2"}});
-        let mut expected = click.clone();
-        if cfg!(target_os = "macos") {
-            expected["click"]["post_action_wait"] = json!("none");
-        }
-        assert_eq!(live_step(click.clone(), None), expected);
-        assert_eq!(live_step(click.clone(), Some(" FULL ")), click);
-        for step in [
-            json!({"expect":{"text":"Saved"}}),
-            json!({"move_cursor":{"x":1,"y":2}}),
-        ] {
-            assert_eq!(live_step(step.clone(), None), step);
-        }
     }
 
     #[test]

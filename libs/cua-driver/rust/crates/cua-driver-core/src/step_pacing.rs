@@ -11,13 +11,15 @@
 //! or new window an action opened, `run_steps` and `run_script` mark non-final
 //! steps with [`StepPacing::Batched`] so platform adapters shorten that
 //! observation window (see [`BATCH_REPORT_WINDOW`]). The window watch keeps
-//! running detached, and a direct call or the last step of a batch keeps the
-//! full observation window.
+//! running detached. Without a continuous observer, direct calls and the
+//! last step of a known batch keep the full report window. The shared
+//! [observation context](crate::window_observation) owns both scopes.
 //!
 //! The marker is a task-local set by the batch executors. Callers cannot set it
 //! through arguments, and a daemon operator can turn the window-watch
 //! shortening off with [`BATCH_PACING_ENV`]. See `Skills/cua-driver/EMBEDDING.md`.
 
+use crate::window_observation::ObservationContext;
 use std::future::Future;
 use std::time::Duration;
 
@@ -45,31 +47,37 @@ pub enum StepPacing {
     Batched,
 }
 
-tokio::task_local! {
-    static CURRENT: StepPacing;
+impl StepPacing {
+    pub(crate) fn report_window(self, direct: Duration) -> Duration {
+        match self {
+            Self::Single => direct,
+            Self::Batched => direct.min(BATCH_REPORT_WINDOW),
+        }
+    }
 }
 
 /// Run `future` with `pacing` as the pacing of every action it dispatches.
 pub async fn scope<F: Future>(pacing: StepPacing, future: F) -> F::Output {
-    CURRENT.scope(pacing, future).await
+    let mut context = ObservationContext::current();
+    context.step = Some(pacing);
+    context.scope(future).await
 }
 
 /// Whether the action being dispatched is a step of a `run_steps` batch or a
 /// `run_script` program, as opposed to a call the agent made directly.
 pub fn in_batch() -> bool {
-    CURRENT.try_with(|_| ()).is_ok()
+    ObservationContext::current().step.is_some()
 }
 
 /// The pacing of the action being dispatched. [`StepPacing::Single`] outside a
-/// batch, and whenever the operator set [`BATCH_PACING_ENV`] to `full`.
+/// batch or active observer, and whenever the operator set [`BATCH_PACING_ENV`] to `full`.
 pub fn current() -> StepPacing {
-    let pacing = CURRENT.try_with(|pacing| *pacing).unwrap_or_default();
-    resolve(pacing, std::env::var(BATCH_PACING_ENV).ok().as_deref())
+    ObservationContext::current().pacing(std::env::var(BATCH_PACING_ENV).ok().as_deref())
 }
 
 /// Apply the operator switch to a step's pacing. Pure, so tests do not touch
 /// the process environment.
-fn resolve(pacing: StepPacing, env: Option<&str>) -> StepPacing {
+pub(crate) fn resolve(pacing: StepPacing, env: Option<&str>) -> StepPacing {
     match env {
         Some(value) if value.trim().eq_ignore_ascii_case("full") => StepPacing::Single,
         _ => pacing,
@@ -85,10 +93,7 @@ pub fn glide_wait_limit(_direct: Duration) -> Duration {
 /// How long the step's result waits for a window change, given the report
 /// window of a direct call.
 pub fn report_window(direct: Duration) -> Duration {
-    match current() {
-        StepPacing::Single => direct,
-        StepPacing::Batched => direct.min(BATCH_REPORT_WINDOW),
-    }
+    current().report_window(direct)
 }
 
 #[cfg(test)]

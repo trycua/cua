@@ -23,6 +23,7 @@
 //! platforms the argument is not advertised, and the closed action schemas
 //! refuse it as an unknown argument.
 
+use crate::window_observation::ObservationContext;
 use std::future::Future;
 
 use serde_json::{json, Value};
@@ -57,19 +58,17 @@ pub enum PostActionWait {
     None,
 }
 
-tokio::task_local! {
-    static CURRENT: PostActionWait;
-}
-
 /// Run `future` with `wait` as the choice of every action it dispatches.
 pub async fn scope<F: Future>(wait: PostActionWait, future: F) -> F::Output {
-    CURRENT.scope(wait, future).await
+    let mut context = ObservationContext::current();
+    context.wait = wait;
+    context.scope(future).await
 }
 
 /// The choice for the action being dispatched; [`PostActionWait::Default`]
 /// outside a [`scope`].
 pub fn current() -> PostActionWait {
-    CURRENT.try_with(|wait| *wait).unwrap_or_default()
+    ObservationContext::current().wait
 }
 
 /// Whether `tool` accepts [`POST_ACTION_WAIT_ARG`] on this platform. Only

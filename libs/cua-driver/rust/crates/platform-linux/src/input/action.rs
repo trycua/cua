@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use cua_driver_core::tool::DesktopLease;
+use cua_driver_core::window_observation::{LateReporter, ObservationContext};
 
 /// One tool call: its deadline, whether its caller stopped waiting, and
 /// the desktop lease of the task that started it.
@@ -34,6 +35,9 @@ pub struct Action {
     /// one under way after shutting the fenced sockets under `phase`.
     sending: Mutex<()>,
     _lease: Option<DesktopLease>,
+    // Capture once on the dispatch task. Nested workers share this action.
+    pub(super) observation: ObservationContext,
+    pub(super) late: LateReporter,
 }
 
 enum ActionPhase {
@@ -56,6 +60,8 @@ impl Action {
             phase: Mutex::new(ActionPhase::Active(Vec::new())),
             sending: Mutex::new(()),
             _lease: DesktopLease::current(),
+            observation: ObservationContext::current(),
+            late: LateReporter::current(),
         })
     }
 
@@ -205,6 +211,29 @@ pub async fn spawn_blocking_bounded<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn x11_workers_keep_the_observer_and_step_role() {
+        use cua_driver_core::step_pacing::{scope, StepPacing, BATCH_REPORT_WINDOW};
+        use cua_driver_core::window_observation::{with_observer, WindowObservationBounds};
+        let worker = || async {
+            spawn_blocking_bounded("observe", Duration::from_secs(3), || {
+                let bounds = WindowObservationBounds {
+                    timeout: Duration::from_millis(800),
+                    poll: Duration::from_millis(50),
+                };
+                Ok(current().unwrap().observation.plan(bounds, bounds.timeout))
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let watched = with_observer(scope(StepPacing::Single, worker())).await;
+        assert_eq!(watched.report, BATCH_REPORT_WINDOW);
+        assert_eq!(watched.bounds.timeout, Duration::from_millis(800));
+        assert_eq!(scope(StepPacing::Batched, worker()).await, watched);
+        assert_eq!(worker().await.report, Duration::from_millis(800));
+    }
 
     #[test]
     fn an_abandoned_or_expired_action_admits_nothing() {

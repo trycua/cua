@@ -23,7 +23,9 @@
 
 use crate::interaction::operation_deadline;
 use anyhow::{anyhow, Result};
-use cua_driver_core::window_observation::WindowObservationBounds;
+use cua_driver_core::window_observation::{
+    LateReporter, ObservationContext, WindowObservationBounds,
+};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
@@ -345,6 +347,27 @@ fn wait_for_window_change(
     }
 }
 
+/// Read only. Never move the action, desktop lease or focus guard into the
+/// detached tail. A later sample cannot confirm delivery of either input.
+fn watch_late(
+    before: &[WindowEntry],
+    poll: Duration,
+    deadline: Instant,
+    active: impl Fn() -> bool,
+    mut read: impl FnMut() -> Vec<WindowEntry>,
+) -> Option<String> {
+    while active() && Instant::now() < deadline {
+        std::thread::sleep(remaining(deadline).min(poll));
+        if !active() {
+            break;
+        }
+        if let Some(change) = describe_window_change(before, &read()) {
+            return Some(change.summary);
+        }
+    }
+    None
+}
+
 /// Extract the structured code prefix from a foreground error message.
 pub fn error_code(error: &anyhow::Error) -> Option<&'static str> {
     let text = error.to_string();
@@ -378,12 +401,21 @@ fn run_with_deadline<T: Send + 'static>(
     deadline: Instant,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
+    run_until_report(deadline, move |tx| {
+        let _ = tx.send(f());
+    })
+}
+
+/// The observation worker can keep reading after sending its one report.
+/// The caller still has the same hard deadline if a socket stalls.
+fn run_until_report<T: Send + 'static>(
+    deadline: Instant,
+    worker: impl FnOnce(mpsc::Sender<T>) + Send + 'static,
+) -> Option<T> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("cua-x11-foreground".into())
-        .spawn(move || {
-            let _ = tx.send(f());
-        })
+        .spawn(move || worker(tx))
         .ok()?;
     rx.recv_timeout(remaining(deadline)).ok()
 }
@@ -1076,15 +1108,32 @@ impl Activated {
         // landed elsewhere moves focus out of it. The window set is polled
         // rather than read after a fixed settle: it returns on the first change.
         let bounds = window_change_bounds();
-        let observed = operation_deadline(bounds.timeout);
-        let (windows_after, window_change) = run_with_deadline(
+        let (context, late) = super::action::current().map_or_else(
+            || (ObservationContext::current(), LateReporter::current()),
+            |action| (action.observation, action.late.clone()),
+        );
+        let plan = context.plan(bounds, bounds.timeout);
+        let deadline = operation_deadline(bounds.timeout);
+        let observed = operation_deadline(plan.report).min(deadline);
+        let (windows_after, window_change) = run_until_report(
             operation_deadline(
-                bounds.timeout
-                    + bounds.poll
-                    + WINDOW_CHANGE_TITLE_GRACE
-                    + Duration::from_millis(1500),
+                plan.report + bounds.poll + WINDOW_CHANGE_TITLE_GRACE + Duration::from_millis(1500),
             ),
-            move || wait_for_window_change(target_pid, &windows_before, bounds, observed),
+            move |tx| {
+                let result = wait_for_window_change(target_pid, &windows_before, bounds, observed);
+                let quiet = result.1.is_none();
+                if tx.send(result).is_ok() && quiet && observed < deadline {
+                    if let Some(note) = watch_late(
+                        &windows_before,
+                        bounds.poll,
+                        deadline,
+                        || late.active(),
+                        || pid_window_set(target_pid),
+                    ) {
+                        late.record(note);
+                    }
+                }
+            },
         )
         .unwrap_or((Vec::new(), None));
         let focus_retry = operation_deadline(FOCUS_RETRY);
@@ -1176,6 +1225,20 @@ mod tests {
         });
         assert!(result.is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_detached_worker_returns_its_report_before_the_tail_finishes() {
+        let (release, wait) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let report = run_until_report(Instant::now() + Duration::from_secs(2), move |tx| {
+            tx.send("quiet").unwrap();
+            wait.recv().unwrap();
+            finished.send("dialog").unwrap();
+        });
+        assert_eq!(report, Some("quiet"));
+        release.send(()).unwrap();
+        assert_eq!(done.recv_timeout(Duration::from_secs(2)), Ok("dialog"));
     }
 
     #[test]
@@ -1325,6 +1388,33 @@ mod tests {
             description: description.to_string(),
             owned,
         }
+    }
+
+    #[test]
+    fn late_watch_ignores_redraws_and_stops_when_superseded() {
+        let before = [entry(1, "editor", true)];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut samples = [
+            vec![entry(1, "editor updated", true)],
+            vec![entry(2, "dialog", true)],
+        ]
+        .into_iter();
+        let note = watch_late(
+            &before,
+            Duration::ZERO,
+            deadline,
+            || true,
+            || samples.next().unwrap(),
+        );
+        assert_eq!(note.as_deref(), Some("appeared: dialog; closed: editor"));
+        let stopped = watch_late(
+            &before,
+            Duration::ZERO,
+            deadline,
+            || false,
+            || panic!("superseded watch read another action's windows"),
+        );
+        assert!(stopped.is_none());
     }
 
     #[test]

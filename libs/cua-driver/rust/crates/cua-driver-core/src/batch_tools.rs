@@ -681,10 +681,8 @@ impl Plan {
                     json!({}),
                 )
             } else {
-                // Every step but the last is followed by another, so it does
-                // not hold up the batch for the cursor glide or the full
-                // window-change report. The last step keeps them: it reports
-                // what the batch left open.
+                // Mark position only. A continuous observer survives the
+                // final step, including a one-element batch.
                 let pacing = if index + 1 < total {
                     crate::step_pacing::StepPacing::Batched
                 } else {

@@ -39,7 +39,8 @@ invalidation. The fifth protects a current user selection, including a
 user choosing the target of a background click. The subscription model
 preceded the live wait changes. The sixth focus check models the
 window manager processing an activation that began before the end of
-the application's reaction interval.
+the application's reaction interval. A separate handback model
+covers a dialog that arrives after the prior is already active again.
 
 | Model | Generated | Distinct | Depth | Invariants | Mutations |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -50,11 +51,12 @@ the application's reaction interval.
 | User selection during cleanup | 133,303 | 48,306 | 17 | 16 | 27 |
 | [Pending background activation](desktop_state.tla) | 142,165 | 51,246 | 17 | 19 | 30 |
 | [Subscription and frame ownership](desktop_watch.tla) | 7,867 | 3,578 | 14 | 5 | 7 |
+| [Late foreground dialog](desktop_handback.tla) | 1,112 | 538 | 8 | 9 | 10 |
 
 Both checkers finished each positive graph with an empty queue, no
 deadlocks and no violations. Each mutation failed with exit 12 and the
 named invariant. The first five rows record development runs. The last
-two are the current models, with 24 invariants and 37 controls in total.
+three are the current models, with 33 invariants and 47 controls in total.
 Each negative configuration checks its model’s full set of invariants.
 
 | Rule | Control suffix | Counterexample in the modified model |
@@ -102,6 +104,39 @@ and only a new observation can replace the actor’s anchor.
 | StableActorAnchor | rebase | Treat a preview as the last observed view. |
 | OnlyStructureChangesEpoch | paint_epoch | Invalidate a native proof on every repaint. |
 
+### A modal after handback
+
+A delayed GTK dialog took focus about 9 ms after Openbox had already
+returned it to the prior app. A separate fixture delayed the dialog by
+285 ms after the click and reproduced the failure for both a direct
+action and an idle script. The handback model starts at readback, with
+a confirmed or unconfirmed prior. A focus notification can arrive
+between readback and the end of the cleanup callback. A confirmed
+handback can leave an observation for 100 ms from the prior event.
+The first new selection either consumes or retires that observation.
+A fresh native check still has to prove the current dialog, ownership,
+absence of intervening user input and safety of the prior. Only the
+platform that can perform those checks opts in.
+
+| Rule | Control suffix | Counterexample in the modified model |
+| --- | --- | --- |
+| ConfirmedFirst | unconfirmed | Start watching without a confirmed prior. |
+| ReplayedOrRetired | miss_race, follow | Miss a selection during cleanup or follow another application. |
+| PassiveDoesNotHold | pin | Keep the input lane while waiting. |
+| AbsoluteExpiry | extend | Remain armed after the deadline. |
+| OnlyOwnedModal | any_sibling | Compensate for an ordinary sibling or a different window. |
+| NeverOverrideUser | override | Correct despite user input during cleanup. |
+| PriorSafe | unsafe | Change focus with an unsafe prior or menu. |
+| AtMostOnce | repeat | Issue a second late correction. |
+| PromptModal | miss_modal | Drop a timely dialog despite all checks succeeding. |
+
+The model abstracts the grace period to a single expiry tick and allows
+two intervening selections. A journal gap or successor consumes the
+observation. An attempt records the restore request, independent of
+whether the compositor subsequently confirms it. The original model
+covers confirmation and the timeout outcome. This model cannot prove
+that the platform exposes every transient or identifies input correctly.
+
 ## Reproduction
 
 From the repository root, with EveryState on PATH, run the following.
@@ -113,9 +148,10 @@ set -eu
 skill=.cursor/skills/formally-verify-cua-driver
 "$skill/scripts/check-models.sh" desktop_state
 "$skill/scripts/check-models.sh" desktop_watch
+"$skill/scripts/check-models.sh" desktop_handback
 while IFS=$'\t' read -r spec cfg expected; do
     case "$spec" in
-        cua-driver/desktop_state.tla|cua-driver/desktop_watch.tla) ;;
+        cua-driver/desktop_state.tla|cua-driver/desktop_watch.tla|cua-driver/desktop_handback.tla) ;;
         *) continue ;;
     esac
     log=$(mktemp)

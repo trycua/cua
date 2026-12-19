@@ -94,6 +94,17 @@ cua-driver/desktop_state.tla	desktop_state_passive_redirect.cfg	BackgroundGuard
 cua-driver/desktop_state.tla	desktop_state_no_transit.cfg	InFlightActivation
 cua-driver/desktop_state.tla	desktop_state_no_mapping.cfg	MappingWindow
 cua-driver/desktop_state.tla	desktop_state_renew_watch.cfg	PassiveBound
+cua-driver/desktop_handback.tla	desktop_handback.cfg	pass
+cua-driver/desktop_handback.tla	desktop_handback_unconfirmed.cfg	ConfirmedFirst
+cua-driver/desktop_handback.tla	desktop_handback_miss_race.cfg	ReplayedOrRetired
+cua-driver/desktop_handback.tla	desktop_handback_follow.cfg	ReplayedOrRetired
+cua-driver/desktop_handback.tla	desktop_handback_pin.cfg	PassiveDoesNotHold
+cua-driver/desktop_handback.tla	desktop_handback_extend.cfg	AbsoluteExpiry
+cua-driver/desktop_handback.tla	desktop_handback_any_sibling.cfg	OnlyOwnedModal
+cua-driver/desktop_handback.tla	desktop_handback_override.cfg	NeverOverrideUser
+cua-driver/desktop_handback.tla	desktop_handback_unsafe.cfg	PriorSafe
+cua-driver/desktop_handback.tla	desktop_handback_repeat.cfg	AtMostOnce
+cua-driver/desktop_handback.tla	desktop_handback_miss_modal.cfg	PromptModal
 cua-driver/desktop_watch.tla	desktop_watch.cfg	pass
 cua-driver/desktop_watch.tla	desktop_watch_late_arm.cfg	NoLostWake
 cua-driver/desktop_watch.tla	desktop_watch_drop_wake.cfg	NoLostWake

@@ -77,23 +77,64 @@ def uds(path):
     return stream
 
 
+def direct_mcp(driver, env):
+    return start(
+        driver,
+        "mcp",
+        "--direct",
+        "--legacy-mcp",
+        "--no-overlay",
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+
+
+def counters(file):
+    samples = [[int(x) for x in row.split()] for row in file.read_text().splitlines()]
+    return [sample for sample in samples if len(sample) == 6]
+
+
+def metered_calls(proc, files, count):
+    # Bracket the *entire* batch with samples taken while the process is
+    # idle on each side. No estimates based on partial request counts.
+    for _ in range(50):
+        mcp(proc)
+    ready = clock()
+    time.sleep(0.25)
+    begin = clock()
+    timings = []
+    for i in range(count):
+        time.sleep(max(0, (begin + i * 5_000_000 - clock()) / 1e9))
+        timings.append(mcp(proc))
+    end = clock()
+    time.sleep(0.25)
+    stats = {}
+    for file in files:
+        samples = counters(file)
+        first = max((row for row in samples if ready < row[0] < begin), default=None)
+        last = min((row for row in samples if row[0] > end), default=None)
+        if first is None or last is None:
+            raise RuntimeError(f"no idle samples bracketing the {file.name} batch")
+        stats[file.name] = [first, last]
+    return timings, stats
+
+
+def admission(proxy, driver, root, env, count):
+    # Run each path alone. Count both processes for the socket-backed path.
+    socket_calls, service = metered_calls(proxy, [root / "daemon", root / "proxy"], count)
+    with direct_mcp(driver, dict(env, LANE_STATS=str(root / "direct"))) as direct:
+        mcp(direct, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}})
+        calls, sdk = metered_calls(direct, [root / "direct"], count)
+    return {"mcp": socket_calls, "direct": calls, "counters": {"mcp": service, "direct": sdk}}
+
+
 def idle(path, proxy, native, driver, env, args):
     result = {"uds": [], "mcp": [], "ping": [], "direct": [], "cli": []}
     with contextlib.ExitStack() as stack:
         # Same SDK-owned stdio call, with neither socket nor packed tools.
         # This was the path that cloned the inventory twice on main.
-        direct = stack.enter_context(
-            start(
-                driver,
-                "mcp",
-                "--direct",
-                "--legacy-mcp",
-                "--no-overlay",
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-            )
-        )
+        direct = stack.enter_context(direct_mcp(driver, env))
         mcp(direct, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}})
         if native:
             stream = stack.enter_context(uds(path))
@@ -162,8 +203,7 @@ def idle(path, proxy, native, driver, env, args):
 
 
 def usage(file, begin, end):
-    samples = [[int(x) for x in row.split()] for row in file.read_text().splitlines()]
-    samples = [s for s in samples if len(s) == 6 and begin <= s[0] < end]
+    samples = [s for s in counters(file) if begin <= s[0] < end]
     first, last = samples[0], samples[-1]
     seconds = (last[0] - first[0]) / 1e9
     if seconds < (end - begin) / 1e9 - 0.5:
@@ -283,6 +323,8 @@ def measure(driver, native, fps, args, jpeg):
             mcp(proxy)
         if args.idle:
             return idle(path, proxy, native, driver, env, args)
+        if args.admission:
+            return admission(proxy, driver, root, env, args.samples)
         return loaded(args.probe, path, proxy, native, root, env, args)
 
 
@@ -294,25 +336,26 @@ def percentiles(ns):
 def run(args):
     with tempfile.TemporaryDirectory(prefix="jpeg-") as d:
         jpeg = Path(d) / "source.jpg"
-        if not args.idle:
+        if args.probe:
             subprocess.run([args.probe, "jpeg", jpeg, args.fixture], check=True)
-        rates = [0] if args.idle else args.rates
+        rates = args.rates if args.probe else [0]
+        fixture = args.fixture if args.probe else ("idle" if args.idle else "admission")
         metadata = {
             "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "rates": rates,
             "continuous": args.continuous,
-            "fixture": "idle" if args.idle else args.fixture,
+            "fixture": fixture,
             "rounds": args.rounds,
             "pause_ms": args.pause_ms,
             "host": platform.platform(),
-            "duration": args.seconds,
+            "duration": args.seconds if args.probe else 0,
             "idle": args.idle,
             "jpeg_bytes": jpeg.stat().st_size if jpeg.exists() else 0,
             "sha256": [
                 hashlib.sha256(p.read_bytes()).hexdigest() for p in (args.main, args.candidate)
             ],
         }
-        if not args.idle:
+        if args.probe:
             metadata["probe_sha256"] = hashlib.sha256(args.probe.read_bytes()).hexdigest()
             metadata["jpeg_sha256"] = hashlib.sha256(jpeg.read_bytes()).hexdigest()
         results = []
@@ -344,6 +387,7 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--probe", type=Path)
     group.add_argument("--idle", action="store_true")
+    group.add_argument("--admission", action="store_true", help="meter instrumented control calls")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--samples", type=int, default=2000)
     parser.add_argument("--cli-samples", type=int, default=100)
@@ -361,4 +405,6 @@ if __name__ == "__main__":
         parser.error("expected at least 1 round, 2 seconds and 1 sample")
     if not 0 <= args.pause_ms <= 400 or min(args.rates) < 0:
         parser.error("pause must be 0–400 ms and frame rates must be nonnegative")
+    if not args.probe and (args.continuous or args.pause_ms):
+        parser.error("continuous and pause require video replay")
     run(args)

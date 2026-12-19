@@ -28,6 +28,16 @@ def summary(group, runs, duration, index):
             row[f"{metric}_p{p}_us"] = value
     if kind == "idle":
         return row
+    if kind == "admission":
+        for path in ("direct", "mcp"):
+            for i, key, scale in ((1, "cpu_us", 1000), (3, "allocs", 1), (4, "bytes", 1)):
+                total = sum(
+                    last[i] - first[i]
+                    for run in runs
+                    for first, last in run["counters"][path].values()
+                )
+                row[f"{path}_{key}_per_call"] = round(total / row[f"{path}_n"] / scale, 2)
+        return row
 
     row.update(
         seconds=duration * len(runs),

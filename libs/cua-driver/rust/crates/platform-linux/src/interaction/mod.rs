@@ -112,7 +112,9 @@ pub fn with_target_foreground<T>(
     mode: RestoreMode,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    use crate::wayland::{bind_foreground_target, kwin_helper, niri, shell_helper, sway_ipc};
+    use crate::wayland::{
+        bind_foreground_target, kwin_helper, niri, shell_helper, sway_ipc, umbriel_ipc,
+    };
     if let RestoreMode::LeaveFocused = mode {
         admit_lock(
             policy::Scope::TargetBoundInput,
@@ -165,6 +167,29 @@ pub fn with_target_foreground<T>(
             body,
             |(), prior, cleanup| {
                 prior.map_or(Ok(()), |(pid, prior)| sway_ipc::focus(pid, prior, cleanup))
+            },
+        );
+    }
+    if let Some(window) = umbriel_ipc::window_for_id(window_id) {
+        policy::identity(
+            &(pid, window_id),
+            &facts::Fact::Known(Some((window.pid, window.id))),
+        )?;
+        return transaction(
+            &mut (),
+            |()| {
+                let prior = umbriel_ipc::focused(confirm())?;
+                if policy::focused(&(pid, window_id), &facts::Fact::Known(prior)) {
+                    return Ok(None);
+                }
+                Ok(Some(prior))
+            },
+            |(), _| umbriel_ipc::focus(pid, window_id, confirm()),
+            body,
+            |(), prior, cleanup| {
+                prior.map_or(Ok(()), |(pid, prior)| {
+                    umbriel_ipc::focus(pid, prior, cleanup)
+                })
             },
         );
     }

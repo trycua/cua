@@ -17,6 +17,49 @@ fn png() -> String {
 }
 
 #[tokio::test]
+async fn encoded_frames_keep_their_dimensions_and_exact_bytes_across_sizes() {
+    let ring = FrameWriter::new().unwrap();
+    let frames = ring.reader().unwrap();
+    let (reader, writer) = tokio::io::duplex(1024);
+    let out = Output::open_async(writer, Some(ring));
+    let mut input = Receiver::new(BufReader::new(reader));
+    let mut copy = Vec::new();
+    for (width, height) in [(128, 128), (5, 9), (321, 100)] {
+        let mut jpeg = vec![];
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(
+                &vec![173; (width * height * 3) as usize],
+                width,
+                height,
+                ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        out.update(preview::Update::Preview(Some(preview::Frame {
+            window: 9,
+            sequence: width.into(),
+            at: tokio::time::Instant::now(),
+            repaints: 0,
+            image: Arc::new(
+                json!({"type":"image","mimeType":"image/jpeg","data":STANDARD.encode(&jpeg)}),
+            ),
+        })))
+        .unwrap();
+        let record = tokio::time::timeout(Duration::from_secs(2), input.receive())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Event::Frame { frame, .. } = record.message else {
+            panic!("expected JPEG")
+        };
+        assert_eq!((frame.width, frame.height), (width, height));
+        assert!(frames.copy_into(frame, &mut copy).unwrap());
+        assert_eq!(copy, jpeg);
+    }
+    out.finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn only_descriptors_cross_the_socket_and_mcp_round_trips_exactly() {
     let data = png();
     let image = json!({"type":"image","mimeType":"image/png","data":data});

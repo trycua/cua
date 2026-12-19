@@ -1264,6 +1264,7 @@ dependencies = [
  "windows 0.61.3",
  "zbus",
  "zeroize",
+ "zune-jpeg",
 ]
 
 [[package]]

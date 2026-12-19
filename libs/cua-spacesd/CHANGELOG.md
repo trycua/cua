@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.5...cua-spacesd-v0.20.0) (2026-12-19)
+
+
+### Features
+
+* **cua-driver:** unify local daemon transport with two-lane control stream and shared-memory frame ring ([#9829](https://github.com/trycua/cua/issues/9829)) ([00a34d0](https://github.com/trycua/cua/commit/00a34d0baf6a56c460b29d846f3fdcb7a6a5f2c5))
+
 ## [0.19.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.4...cua-spacesd-v0.19.5) (2026-12-12)
 
 

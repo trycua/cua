@@ -467,6 +467,70 @@ run_inst CUA_CLOUD_INSTALL_MANIFEST_URL="file://$evil/cloud-cli-manifest.json" \
     -- --prefix "$work/p-evil"
 check "archive path traversal: refused" sh -c "[ $status != 0 ] && grep -q 'unsafe path entry' '$work/out' && [ ! -e '$work/p-evil/cua' ]"
 
+# Archive symlink-escape rejection (nothing written outside temp dir).
+escape_dir="$work/escape-target"
+sym="$release_root/sym"
+mkdir -p "$escape_dir" "$sym"
+python3 - "$sym/cua-cloud-$ver1-linux-x64.tar.gz" "$escape_dir" <<'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    link = tarfile.TarInfo("sub")
+    link.type = tarfile.SYMTYPE
+    link.linkname = sys.argv[2]
+    tf.addfile(link)
+    data = b"pwned"
+    info = tarfile.TarInfo("sub/pwned.txt")
+    info.size = len(data)
+    tf.addfile(info, io.BytesIO(data))
+PY
+(cd "$sym" && if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "cua-cloud-$ver1-linux-x64.tar.gz" >SHA256SUMS
+else
+    shasum -a 256 "cua-cloud-$ver1-linux-x64.tar.gz" >SHA256SUMS
+fi)
+write_manifest "$ver1" "$sym" "" "$sym/cloud-cli-manifest.json"
+run_inst CUA_CLOUD_INSTALL_MANIFEST_URL="file://$sym/cloud-cli-manifest.json" \
+    -- --prefix "$work/p-sym"
+check "archive symlink escape: refused before extracting" sh -c "[ $status != 0 ] && grep -q 'unsupported entry type' '$work/out' && [ ! -e '$escape_dir/pwned.txt' ] && [ ! -e '$work/p-sym/cua' ]"
+
+# Archive hardlink rejection.
+hard="$release_root/hard"
+mkdir -p "$hard"
+python3 - "$hard/cua-cloud-$ver1-linux-x64.tar.gz" <<'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    data = b"#!/bin/sh\n"
+    info = tarfile.TarInfo("other")
+    info.mode = 0o755
+    info.size = len(data)
+    tf.addfile(info, io.BytesIO(data))
+    link = tarfile.TarInfo("cua")
+    link.type = tarfile.LNKTYPE
+    link.linkname = "other"
+    tf.addfile(link)
+PY
+(cd "$hard" && if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "cua-cloud-$ver1-linux-x64.tar.gz" >SHA256SUMS
+else
+    shasum -a 256 "cua-cloud-$ver1-linux-x64.tar.gz" >SHA256SUMS
+fi)
+write_manifest "$ver1" "$hard" "" "$hard/cloud-cli-manifest.json"
+run_inst CUA_CLOUD_INSTALL_MANIFEST_URL="file://$hard/cloud-cli-manifest.json" \
+    -- --prefix "$work/p-hard"
+check "archive hardlink: refused" sh -c "[ $status != 0 ] && grep -q 'unsupported entry type' '$work/out' && [ ! -e '$work/p-hard/cua' ]"
+
+# Manifest artifact name validation (reject leading hyphen, dot, backslash, or invalid chars).
+badname_dir="$release_root/badname"
+mkdir -p "$badname_dir"
+for bad_name in "-evil.tar.gz" ".hidden.tar.gz" 'a\\b.tar.gz' "bad;name.tar.gz"; do
+    cat >"$badname_dir/cloud-cli-manifest.json" <<EOF
+{"schema":1,"artifacts":[{"component":"cloud-cli","platform":"linux-x64","kind":"tar.gz","version":"$ver1","name":"$bad_name","url":"cua-cloud-$ver1-linux-x64.tar.gz","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}
+EOF
+    run_inst CUA_CLOUD_INSTALL_MANIFEST_URL="file://$badname_dir/cloud-cli-manifest.json" \
+        -- --prefix "$work/p-badname"
+    check "manifest name '$bad_name': refused" sh -c "[ $status != 0 ] && grep -q 'bad artifact name in manifest' '$work/out' && [ ! -e '$work/p-badname/cua' ]"
+done
+
 # --dry-run and --help.
 make_stub_cua "$work/p-dry/cua" "0.31.28"
 run_inst -- --dry-run --prefix "$work/p-dry"

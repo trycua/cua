@@ -82,12 +82,14 @@ jobs:
               print(tomllib.load(fh)["package"]["version"])
           PY
           )"
-          if [[ "$GITHUB_REF" == refs/tags/cua-cloud-v* ]]; then
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/cua-cloud-v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
             PUBLISH=true
           else
             if [ -n "$INPUT_TAG" ]; then
               TAG="$INPUT_TAG"
+            elif [[ "$GITHUB_REF" == refs/tags/cua-cloud-v* ]]; then
+              TAG="${GITHUB_REF#refs/tags/}"
             else
               TAG="cua-cloud-v${CARGO_VERSION}"
             fi
@@ -194,8 +196,8 @@ jobs:
       - name: Ensure Rust target is installed
         run: |
           set -euo pipefail
-          rustup target add "${{ matrix.target }}"
-          rustup target list --installed | grep -Fx "${{ matrix.target }}"
+          rustup target add --toolchain 1.97.1 "${{ matrix.target }}"
+          rustup target list --toolchain 1.97.1 --installed | grep -Fx "${{ matrix.target }}"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -469,7 +471,7 @@ jobs:
           set -euo pipefail
           rolling_tag="cua-cloud-preview-latest"
           if ! gh release view "$rolling_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$rolling_tag" --repo "$GITHUB_REPOSITORY" --prerelease --verify-tag \
+            gh release create "$rolling_tag" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false --verify-tag \
               --title "Cua Cloud CLI preview feed (rolling)" \
               --notes "Rolling preview manifest (cloud-cli-manifest.json) and installers for the Cua Cloud CLI." || {
               echo "::error::could not create the rolling $rolling_tag release; push the $rolling_tag tag once, then re-run this job"

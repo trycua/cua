@@ -76,9 +76,16 @@ class CloudInstallTests(unittest.TestCase):
             "CUA_CLOUD_INSTALL_NO_RUN",
             "Set-StrictMode -Version 3",
             "Tls12",
+            "if (-not $ManifestUrl -or $ManifestUrl -notlike 'file://*')",
+            "[Net.ServicePointManager]::SecurityProtocol = $tls",
             "cd-cua-cloud-cli.yml@refs/tags/cua-cloud-v",
         ):
             self.assertIn(needle, text, f"missing expected contract {needle!r} in cloud-install.ps1")
+        self.assertNotIn(
+            "SecurityProtocol -bor",
+            text,
+            "cloud-install.ps1 must set SecurityProtocol explicitly without retaining legacy TLS flags",
+        )
         self.assertNotIn("'Machine'", text, "cloud-install.ps1 must not touch system PATH")
         self.assertNotIn('"Machine"', text, "cloud-install.ps1 must not touch system PATH")
 
@@ -101,6 +108,9 @@ class CloudInstallTests(unittest.TestCase):
 
         self.assertIn("--prerelease", wf_text)
         self.assertIn("--latest=false", wf_text)
+        self.assertIn("--prerelease --latest=false --verify-tag", wf_text)
+        self.assertIn('if [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/cua-cloud-v* ]]; then', wf_text)
+        self.assertIn("rustup target add --toolchain 1.97.1", wf_text)
         self.assertIn("pin_latest_release.py", wf_text)
         self.assertIn("cua-cloud-preview-latest", wf_text)
         self.assertIn("cloud-cli-manifest.json", wf_text)

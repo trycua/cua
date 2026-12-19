@@ -109,7 +109,7 @@ function Assert-CloudDownloadUrl([string]$Url, [string]$ManifestUrl = '') {
     if ($uri.Scheme -eq 'https') { return }
     if ($uri.Scheme -eq 'http' -and $uri.IsLoopback) { return }
     if ($uri.Scheme -eq 'file') {
-        if ($ManifestUrl -and $ManifestUrl -notlike 'file://*') {
+        if (-not $ManifestUrl -or $ManifestUrl -notlike 'file://*') {
             Stop-CloudInstall "refusing a file:// URL from a remote manifest: $Url"
         }
         return
@@ -125,7 +125,11 @@ function Get-CloudRemoteFile([string]$Url, [string]$Dest, [string]$ManifestUrl =
     }
     $final = $null
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $tls = [Net.SecurityProtocolType]::Tls12
+        if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains 'Tls13') {
+            $tls = $tls -bor [Net.SecurityProtocolType]::Tls13
+        }
+        [Net.ServicePointManager]::SecurityProtocol = $tls
         $resp = Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing -PassThru
         $br = $resp.BaseResponse
         if ($br.PSObject.Properties['ResponseUri']) { $final = $br.ResponseUri }

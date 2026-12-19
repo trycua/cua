@@ -336,6 +336,11 @@ check_archive_entries() { # tarball
     if printf '%s\n' "$entries" | grep -Eq '(^/|^\.\.$|^\.\./|/\.\./|/\.\.$)'; then
         die "refusing archive ${1##*/} with unsafe path entry"
     fi
+    listing="$(tar -tvzf "$1" 2>/dev/null)" || die "could not inspect archive ${1##*/}"
+    [ -n "$listing" ] || die "archive ${1##*/} is empty"
+    if printf '%s\n' "$listing" | grep -Evq '^[-d]'; then
+        die "refusing archive ${1##*/} with unsupported entry type"
+    fi
 }
 
 read_cua_version() { # path
@@ -466,7 +471,7 @@ main() {
     [ -n "$name" ] && [ -n "$raw_url" ] && [ -n "$manifest_sum" ] && [ -n "$entry_version" ] ||
         die "incomplete manifest entry for $platform"
     case "$name" in
-    */* | .* | *..* | "") die "bad artifact name in manifest: $name" ;;
+    "" | .* | -* | */* | *..* | *[!A-Za-z0-9._-]*) die "bad artifact name in manifest: $name" ;;
     esac
     case "$entry_version" in
     *[!0-9A-Za-z.+-]*) die "bad version in manifest: $entry_version" ;;

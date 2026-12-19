@@ -88,11 +88,10 @@ impl Mounted {
     /// [`DETACH_TIMEOUT`] each: a stalled sync never holds up an unmount.
     async fn detach(self) {
         let pending = self.vfs().pending().len();
-        if tokio::time::timeout(DETACH_TIMEOUT, self.attachment.detach())
-            .await
-            .is_err()
-        {
-            tracing::warn!("Cua Volume: the guest did not unmount in time");
+        match tokio::time::timeout(DETACH_TIMEOUT, self.attachment.detach()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "Cua Volume: guest detach failed"),
+            Err(_) => tracing::warn!("Cua Volume: the guest did not unmount in time"),
         }
         let landed = match Arc::try_unwrap(self.servers) {
             Ok(s) => tokio::time::timeout(DETACH_TIMEOUT, s.stop()).await.is_ok(),

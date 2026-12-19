@@ -22,6 +22,17 @@ pub mod mouse;
 pub mod pointer_toolkit;
 pub mod skylight;
 
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop admitting new key-down events while allowing already-posted keys to be released.
+pub fn request_shutdown() {
+    SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub use ax_actions::perform_ax_action;
 pub use interactive::{
     GesturePhase, InteractiveDeliveryMode, InteractiveInputBatch, InteractiveInputConfig,

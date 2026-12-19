@@ -67,8 +67,11 @@ def _save_credentials(*, api_key: str) -> None:
     cua_dir.mkdir(parents=True, exist_ok=True)
     credentials = cua_dir / "credentials"
     credentials.write_text(f"api_key={api_key}\n")
-    # Restrict permissions on Unix
+    # Restrict permissions on Unix. A credential whose mode cannot be
+    # restricted must not be left behind readable: drop it and let the
+    # caller see the failure instead of reporting success.
     try:
         credentials.chmod(0o600)
     except OSError:
-        pass
+        credentials.unlink(missing_ok=True)
+        raise

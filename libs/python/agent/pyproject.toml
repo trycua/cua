@@ -83,7 +83,7 @@ cli = [
 ]
 hud = [
     "hud-python==0.4.52",
-    "fastmcp>=3.2.0,<3.3.0",
+    "fastmcp>=3.4.10,<4",
 ]
 gemini = [
     "google-genai>=1.41.0",

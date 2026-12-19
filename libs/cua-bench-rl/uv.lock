@@ -500,7 +500,7 @@ requires-dist = [
     { name = "cua-sandbox", marker = "extra == 'computer'", editable = "../python/cua-sandbox" },
     { name = "einops", marker = "extra == 'all'" },
     { name = "einops", marker = "extra == 'internvl-hf'" },
-    { name = "fastmcp", marker = "extra == 'hud'", specifier = ">=3.2.0,<3.3.0" },
+    { name = "fastmcp", marker = "extra == 'hud'", specifier = ">=3.4.10,<4" },
     { name = "google-genai", marker = "extra == 'all'", specifier = ">=1.41.0" },
     { name = "google-genai", marker = "extra == 'cloud'", specifier = ">=1.41.0" },
     { name = "google-genai", marker = "extra == 'gemini'", specifier = ">=1.41.0" },

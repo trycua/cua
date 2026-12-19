@@ -667,9 +667,60 @@ desktop_entries_dir() {
     fi
 }
 
+# rewrite_desktop_entry FILE OLD_APP NEW_APP: update Exec= and TryExec= lines
+# in a Linux desktop or autostart entry from OLD_APP to NEW_APP (quoted or
+# unquoted), leaving the file untouched when no line matches.
+rewrite_desktop_entry() {
+    desktop_file="$1"
+    from_app="$2"
+    to_app="$3"
+    [ -f "$desktop_file" ] && [ ! -L "$desktop_file" ] || return 0
+    rw_rc=0
+    CUA_FROM="$from_app" CUA_TO="$to_app" awk '
+        BEGIN {
+            from = ENVIRON["CUA_FROM"]
+            to = ENVIRON["CUA_TO"]
+        }
+        function rewrite_key(line, key,    rest, qfrom, after, nextc) {
+            if (index(line, key) != 1) return line
+            rest = substr(line, length(key) + 1)
+            qfrom = "\"" from "\""
+            if (index(rest, qfrom) == 1) {
+                after = substr(rest, length(qfrom) + 1)
+                nextc = substr(after, 1, 1)
+                if (after == "" || nextc == " " || nextc == "\t" || nextc == "\r") {
+                    changed = 1
+                    return key "\"" to "\"" after
+                }
+            }
+            if (index(rest, from) == 1) {
+                after = substr(rest, length(from) + 1)
+                nextc = substr(after, 1, 1)
+                if (after == "" || nextc == " " || nextc == "\t" || nextc == "\r") {
+                    changed = 1
+                    return key to after
+                }
+            }
+            return line
+        }
+        {
+            if (index($0, "Exec=") == 1) $0 = rewrite_key($0, "Exec=")
+            else if (index($0, "TryExec=") == 1) $0 = rewrite_key($0, "TryExec=")
+            print
+        }
+        END { exit(changed ? 0 : 2) }
+    ' "$desktop_file" >"$desktop_file.tmp.$$" || rw_rc=$?
+    if [ "$rw_rc" -eq 0 ]; then
+        mv -f "$desktop_file.tmp.$$" "$desktop_file"
+    else
+        rm -f "$desktop_file.tmp.$$"
+    fi
+}
+
 # migrate_appimage BINDIR [DESKTOP_DIR]: move a legacy Linux AppImage at
 # BINDIR/cua-spaces (type-2 magic "AI\x02" at offset 8) to cua-spaces-app
-# so it does not collide with the cua-spaces CLI.
+# so it does not collide with the cua-spaces CLI, and update application and
+# autostart desktop entries pointing at the old path.
 migrate_appimage() {
     old_app="$1/cua-spaces"
     new_app="$1/cua-spaces-app"
@@ -690,13 +741,12 @@ migrate_appimage() {
         rm -f "$old_app"
         info "removed legacy AppImage at $old_app ($new_app already exists)"
     fi
-    if [ -n "${2:-}" ] && [ -f "$2/cua-spaces.desktop" ]; then
-        old_desktop="$2/cua-spaces.desktop"
-        if grep -qF "Exec=\"$old_app\"" "$old_desktop" 2>/dev/null; then
-            awk -v from="Exec=\"$old_app\"" -v to="Exec=\"$new_app\"" '
-                { i = index($0, from); if (i > 0) $0 = substr($0, 1, i - 1) to substr($0, i + length(from)); print }
-            ' "$old_desktop" >"$old_desktop.tmp.$$" && mv -f "$old_desktop.tmp.$$" "$old_desktop"
-        fi
+    if [ -n "${2:-}" ]; then
+        rewrite_desktop_entry "$2/cua-spaces.desktop" "$old_app" "$new_app"
+    fi
+    autostart_dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+    if [ "$autostart_dir" != "${2:-}" ]; then
+        rewrite_desktop_entry "$autostart_dir/cua-spaces.desktop" "$old_app" "$new_app"
     fi
 }
 

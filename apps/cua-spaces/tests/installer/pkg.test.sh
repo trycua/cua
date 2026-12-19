@@ -75,24 +75,75 @@ check "postinstall keeps existing Cua Spaces.app cua symlink without cua >= 1.0"
     [ "$(readlink "$vol/usr/local/bin/cua")" = "/Applications/Cua Spaces.app/Contents/MacOS/cua" ]
 
 # Existing symlink into Cua Spaces.app stays when only cua 0.x is elsewhere on PATH.
-old_bin="$work/old-bin"
+old_bin="$vol/old-bin"
 mkdir -p "$old_bin"
 printf '#!/bin/sh\necho "cua 0.31.28"\n' >"$old_bin/cua"
 chmod +x "$old_bin/cua"
-PATH="$old_bin:$clean_path" sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
+PATH="/old-bin:$clean_path" sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
 check "postinstall keeps existing Cua Spaces.app cua symlink when other cua is 0.x" \
     [ "$(readlink "$vol/usr/local/bin/cua")" = "/Applications/Cua Spaces.app/Contents/MacOS/cua" ]
 
 # Existing symlink into Cua Spaces.app is removed when cua >= 1.0 is elsewhere on PATH.
-v1_bin="$work/v1-bin"
+v1_bin="$vol/v1-bin"
 mkdir -p "$v1_bin"
 printf '#!/bin/sh\necho "cua 1.0.0-preview.1"\n' >"$v1_bin/cua"
 chmod +x "$v1_bin/cua"
-PATH="$v1_bin:$clean_path" sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
+PATH="/v1-bin:$clean_path" sh "$work/postinstall" "$pkg" "/" "$vol" >"$work/post.log" 2>&1
 check "postinstall removes stale cua symlink when cua >= 1.0 is on PATH" \
     sh -c "[ ! -L '$vol/usr/local/bin/cua' ] && [ ! -e '$vol/usr/local/bin/cua' ] && grep -q 'removed stale' '$work/post.log'"
 check "postinstall keeps /usr/local/bin/cua-spaces when removing stale cua symlink" \
     [ "$(readlink "$vol/usr/local/bin/cua-spaces")" = "/Applications/Cua Spaces.app/Contents/MacOS/cua" ]
+
+# /opt/homebrew/bin/cua is detected even when PATH is minimal (/bin:/usr/bin).
+brew_vol="$work/brew-vol"
+mkdir -p "$brew_vol/Applications" "$brew_vol/usr/local/bin" "$brew_vol/opt/homebrew/bin"
+cp -R "$app" "$brew_vol/Applications/"
+ln -s "/Applications/Cua Spaces.app/Contents/MacOS/cua" "$brew_vol/usr/local/bin/cua"
+printf '#!/bin/sh\necho "cua 0.31.28"\n' >"$brew_vol/opt/homebrew/bin/cua"
+chmod +x "$brew_vol/opt/homebrew/bin/cua"
+PATH="/bin:/usr/bin" sh "$work/postinstall" "$pkg" "/" "$brew_vol" >"$work/post.log" 2>&1
+check "postinstall keeps stale cua symlink when /opt/homebrew/bin/cua is 0.x" \
+    [ "$(readlink "$brew_vol/usr/local/bin/cua")" = "/Applications/Cua Spaces.app/Contents/MacOS/cua" ]
+printf '#!/bin/sh\necho "cua 1.0.0"\n' >"$brew_vol/opt/homebrew/bin/cua"
+chmod +x "$brew_vol/opt/homebrew/bin/cua"
+PATH="/bin:/usr/bin" sh "$work/postinstall" "$pkg" "/" "$brew_vol" >"$work/post.log" 2>&1
+check "postinstall removes stale cua symlink when /opt/homebrew/bin/cua is >= 1.0 with minimal PATH" \
+    sh -c "[ ! -L '$brew_vol/usr/local/bin/cua' ] && [ ! -e '$brew_vol/usr/local/bin/cua' ] && [ \"\$(readlink '$brew_vol/usr/local/bin/cua-spaces')\" = '/Applications/Cua Spaces.app/Contents/MacOS/cua' ]"
+
+# Alternate target volume: host-only PATH entries outside $vol are ignored,
+# while binaries under $vol (even when $vol has a space) are detected.
+host_only="$work/host-only"
+mkdir -p "$host_only"
+printf '#!/bin/sh\necho "cua 1.0.0"\n' >"$host_only/cua"
+chmod +x "$host_only/cua"
+alt_vol="$work/alt vol"
+mkdir -p "$alt_vol/Applications" "$alt_vol/usr/local/bin"
+cp -R "$app" "$alt_vol/Applications/"
+ln -s "/Applications/Cua Spaces.app/Contents/MacOS/cua" "$alt_vol/usr/local/bin/cua"
+PATH="$host_only:/bin:/usr/bin" sh "$work/postinstall" "$pkg" "/" "$alt_vol" >"$work/post.log" 2>&1
+check "postinstall ignores cua >= 1.0 outside alternate target volume" \
+    [ "$(readlink "$alt_vol/usr/local/bin/cua")" = "/Applications/Cua Spaces.app/Contents/MacOS/cua" ]
+mkdir -p "$alt_vol/custom/bin"
+printf '#!/bin/sh\necho "cua 1.0.0"\n' >"$alt_vol/custom/bin/cua"
+chmod +x "$alt_vol/custom/bin/cua"
+PATH="/custom/bin:/bin:/usr/bin" sh "$work/postinstall" "$pkg" "/" "$alt_vol" >"$work/post.log" 2>&1
+check "postinstall resolves PATH entries relative to alternate target volume" \
+    sh -c "[ ! -L '$alt_vol/usr/local/bin/cua' ] && [ ! -e '$alt_vol/usr/local/bin/cua' ]"
+
+# Hanging binary does not block postinstall and leaves the existing symlink alone.
+hang_vol="$work/hang-vol"
+mkdir -p "$hang_vol/Applications" "$hang_vol/usr/local/bin" "$hang_vol/opt/homebrew/bin"
+cp -R "$app" "$hang_vol/Applications/"
+ln -s "/Applications/Cua Spaces.app/Contents/MacOS/cua" "$hang_vol/usr/local/bin/cua"
+printf '#!/bin/sh\nexec sleep 30\n' >"$hang_vol/opt/homebrew/bin/cua"
+chmod +x "$hang_vol/opt/homebrew/bin/cua"
+t_start="$(date +%s)"
+PATH="/bin:/usr/bin" sh "$work/postinstall" "$pkg" "/" "$hang_vol" >"$work/post.log" 2>&1
+hang_rc=$?
+t_end="$(date +%s)"
+hang_elapsed=$((t_end - t_start))
+check "postinstall bounds hanging cua --version probe and keeps symlink" \
+    sh -c "[ '$hang_rc' = 0 ] && [ '$hang_elapsed' -lt 10 ] && [ \"\$(readlink '$hang_vol/usr/local/bin/cua')\" = '/Applications/Cua Spaces.app/Contents/MacOS/cua' ]"
 
 # Unrelated /usr/local/bin/cua (symlink or file) is never touched even with cua >= 1.0 on PATH.
 ln -s "$v1_bin/cua" "$vol/usr/local/bin/cua"

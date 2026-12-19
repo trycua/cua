@@ -30,7 +30,7 @@ REAL_TOOLS = (
 FAKE_CUA = """#!/bin/sh
 printf 'cua[%s]: %s\\n' "${CUA_HOME:-}" "$*" >>"$FAKE_CALLS"
 case "$*" in
-"--version") echo "cua 1.2.3 (test)" ;;
+"--version") echo "cua 0.31.28 (test)" ;;
 "sandbox ls --local --no-size")
     if [ -f "$FAKE_SPACES" ]; then cat "$FAKE_SPACES"; else echo "No sandboxes found."; fi
     ;;
@@ -546,6 +546,76 @@ class UninstallMacTest(unittest.TestCase):
         self.assertTrue(box.exists(".local/bin/cua"))
         self.assertFalse(box.exists(".cua/config.toml"))
 
+    def test_standalone_cua_v1_is_preserved_and_not_invoked_for_teardown(self):
+        for ver in ("1.0.0-preview.1", "1.0.0"):
+            with self.subTest(version=ver):
+                box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Darwin")
+                v1_calls = box.root / "v1-calls.log"
+                v1_calls.write_text("")
+                v1_body = (
+                    "#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >>{shlex.quote(str(v1_calls))}\n'
+                    f'if [ "${{1:-}}" = --version ]; then echo "cua {ver}"; exit 0; fi\n'
+                    "exit 0\n"
+                )
+                # Replace the default 0.x fake on PATH with standalone cua >= 1.0 as well.
+                write_executable(box.bin / "cua", v1_body)
+                cua_path = box.put(".local/bin/cua", v1_body, 0o755)
+                box.put(".cua/config.toml", "x\n")
+                box.put(".cua/host/config.json", "{}\n")
+                result = box.run("--yes")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(cua_path.exists())
+                self.assertEqual(cua_path.read_text(), v1_body)
+                self.assertFalse(box.exists(".cua/config.toml"))
+                self.assertFalse(box.exists(".cua/host"))
+                # Only --version probing is permitted; no Spaces teardown commands run.
+                invoked = [line for line in v1_calls.read_text().splitlines() if line]
+                self.assertTrue(all(line == "--version" for line in invoked), invoked)
+
+    def test_standalone_cua_v1_is_preserved_while_cua_spaces_is_used_and_removed(self):
+        box = self.box()
+        v1_calls = box.root / "v1-calls.log"
+        v1_calls.write_text("")
+        v1_body = (
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >>{shlex.quote(str(v1_calls))}\n'
+            'if [ "${1:-}" = --version ]; then echo "cua 1.0.0-preview.1"; exit 0; fi\n'
+            "exit 0\n"
+        )
+        write_executable(box.bin / "cua", v1_body)
+        cua_path = box.put(".local/bin/cua", v1_body, 0o755)
+        spaces_path = box.put(".local/bin/cua-spaces", FAKE_CUA, 0o755)
+        box.put(".cua/host/config.json", "{}\n")
+        result = box.run("--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(cua_path.exists())
+        self.assertEqual(cua_path.read_text(), v1_body)
+        self.assertFalse(spaces_path.exists())
+        self.assertGreaterEqual(box.index("host remove --force --uninstalling"), 0, box.call_log())
+        invoked = [line for line in v1_calls.read_text().splitlines() if line]
+        self.assertTrue(all(line == "--version" for line in invoked), invoked)
+
+    def test_cua_symlink_to_cua_spaces_is_removed_even_when_dangling(self):
+        # Live relative symlink `cua -> cua-spaces`.
+        box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Darwin")
+        spaces = box.put(".local/bin/cua-spaces", FAKE_CUA, 0o755)
+        link = box.home / ".local/bin/cua"
+        link.symlink_to("cua-spaces")
+        result = box.run("--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(link.is_symlink())
+        self.assertFalse(spaces.exists())
+
+        # Dangling relative symlink `cua -> cua-spaces` with nothing else installed.
+        box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Darwin")
+        (box.home / ".local/bin").mkdir(parents=True)
+        dangling = box.home / ".local/bin/cua"
+        dangling.symlink_to("cua-spaces")
+        result = box.run("--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(dangling.is_symlink())
+
     def test_the_path_line_stays_while_cua_driver_lives_in_the_same_folder(self):
         box = self.box()
         box.cli()
@@ -768,6 +838,66 @@ class UninstallLinuxTest(unittest.TestCase):
         self.assertIn("Cua Spaces app:", result.stdout)
         self.assertNotIn("cua CLI:", result.stdout)
         self.assertFalse(legacy.exists())
+
+    def test_unrelated_cua_spaces_is_not_executed_by_app_check_or_deleted(self):
+        # Executable unrelated script: is_linux_app_bin must neither execute nor
+        # match it, and uninstall.sh must leave it untouched without running teardown.
+        box = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Linux")
+        marker = box.root / "executed.marker"
+        calls = box.root / "unrelated.calls"
+        script_body = (
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >>{shlex.quote(str(calls))}\n'
+            f'if [ "${{1:-}}" != --version ]; then : >{shlex.quote(str(marker))}; fi\n'
+            'echo "unrelated-tool 2.0"\n'
+        )
+        unrelated = box.put(".local/bin/cua-spaces", script_body, 0o755)
+        # Verify is_linux_app_bin directly does not invoke the script at all.
+        helper = box.root / "check_app_bin.sh"
+        src = SCRIPT.read_text(encoding="utf-8")
+        lines = src.splitlines()
+        extracted = []
+        for fn in ("has()", "is_appimage()", "is_linux_app_bin()"):
+            start = next(i for i, line in enumerate(lines) if line.startswith(fn))
+            if "}" in lines[start]:
+                extracted.append(lines[start])
+                continue
+            end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+            extracted.extend(lines[start:end + 1])
+        helper.write_text("\n".join(extracted) + "\n", encoding="utf-8")
+        probe = subprocess.run(
+            ["/bin/sh", "-c", f'. {shlex.quote(str(helper))}; is_linux_app_bin {shlex.quote(str(unrelated))}'],
+            env=box.env, text=True, capture_output=True, check=False,
+        )
+        self.assertNotEqual(probe.returncode, 0)
+        self.assertFalse(calls.exists(), "is_linux_app_bin must not execute cua-spaces")
+
+        box.put(".cua/config.toml", "x\n")
+        result = box.run("--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(unrelated.exists())
+        self.assertEqual(unrelated.read_text(), script_body)
+        self.assertFalse(marker.exists())
+        self.assertNotIn("Cua Spaces app:", result.stdout)
+        self.assertFalse(box.exists(".cua/config.toml"))
+
+        # Broken symlink and non-executable file at ~/.local/bin/cua-spaces are
+        # neither executed nor deleted.
+        for kind in ("broken_symlink", "non_executable"):
+            with self.subTest(kind=kind):
+                box2 = Sandbox(tempfile.mkdtemp(dir=self.tmp.name), "Linux")
+                target = box2.home / ".local/bin/cua-spaces"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "broken_symlink":
+                    target.symlink_to("/nonexistent/unrelated-tool")
+                else:
+                    target.write_text("#!/bin/sh\nexit 0\n")
+                    target.chmod(0o644)
+                box2.put(".cua/config.toml", "x\n")
+                res = box2.run("--yes")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertTrue(box2.exists(".local/bin/cua-spaces"))
+                self.assertNotIn("Cua Spaces app:", res.stdout)
 
     def test_the_deb_is_removed_with_apt_as_root(self):
         box = Sandbox(self.tmp.name, "Linux")

@@ -412,23 +412,36 @@ check "--version 0.31.28 still refuses to overwrite cua 1.0.0-preview.1" \
     sh -c "[ $status = 0 ] && '$work/nd6/bin/cua' --version | grep -qx 'cua 1.0.0-preview.1' && '$work/nd6/bin/cua-spaces' --version | grep -q 'cua 0.31.28'"
 
 # Linux AppImage AI\x02 migration: move legacy ~/.local/bin/cua-spaces AppImage
-# to cua-spaces-app before installing the CLI, and update desktop entry Exec=.
-mkdir -p "$work/mig1/bin" "$work/mig1/share/applications"
+# to cua-spaces-app before installing the CLI, and update application and
+# autostart desktop entries (Exec= and TryExec=).
+mkdir -p "$work/mig1/bin" "$work/mig1/share/applications" "$work/mig1-cfg/autostart"
 printf '\177ELF\002\001\001\000AI\002legacy-appimage-bytes' >"$work/mig1/bin/cua-spaces"
 chmod +x "$work/mig1/bin/cua-spaces"
 cat >"$work/mig1/share/applications/cua-spaces.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Cua Spaces
+TryExec=$work/mig1/bin/cua-spaces
 Exec="$work/mig1/bin/cua-spaces" %U
+Icon=cua-spaces
 EOF
-inst CUA_INSTALL_MANIFEST_URL="$base/cua-sdk-v$legacy_ver/release-artifacts.json" -- --yes --cli-only --prefix "$work/mig1"
+cat >"$work/mig1-cfg/autostart/cua-spaces.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Cua Spaces
+TryExec=$work/mig1/bin/cua-spaces
+Exec=$work/mig1/bin/cua-spaces --hidden
+Icon=cua-spaces
+EOF
+inst CUA_INSTALL_MANIFEST_URL="$base/cua-sdk-v$legacy_ver/release-artifacts.json" XDG_CONFIG_HOME="$work/mig1-cfg" -- --yes --cli-only --prefix "$work/mig1"
 check "AppImage AI\\x02 migration: moves legacy AppImage to cua-spaces-app" \
     sh -c "[ $status = 0 ] && [ -f '$work/mig1/bin/cua-spaces-app' ] && grep -qa 'legacy-appimage-bytes' '$work/mig1/bin/cua-spaces-app'"
 check "AppImage AI\\x02 migration: installs cua-spaces CLI in its place" \
     sh -c "'$work/mig1/bin/cua-spaces' --version | grep -q 'cua 0.31.28'"
-check "AppImage AI\\x02 migration: updates desktop entry Exec=" \
-    grep -qF "Exec=\"$work/mig1/bin/cua-spaces-app\" %U" "$work/mig1/share/applications/cua-spaces.desktop"
+check "AppImage AI\\x02 migration: updates desktop entry Exec= and TryExec=" \
+    sh -c "grep -qF 'Exec=\"$work/mig1/bin/cua-spaces-app\" %U' '$work/mig1/share/applications/cua-spaces.desktop' && grep -qF 'TryExec=$work/mig1/bin/cua-spaces-app' '$work/mig1/share/applications/cua-spaces.desktop' && grep -qF 'Icon=cua-spaces' '$work/mig1/share/applications/cua-spaces.desktop'"
+check "AppImage AI\\x02 migration: updates autostart entry Exec= and TryExec=" \
+    sh -c "grep -qF 'Exec=$work/mig1/bin/cua-spaces-app --hidden' '$work/mig1-cfg/autostart/cua-spaces.desktop' && grep -qF 'TryExec=$work/mig1/bin/cua-spaces-app' '$work/mig1-cfg/autostart/cua-spaces.desktop' && grep -qF 'Icon=cua-spaces' '$work/mig1-cfg/autostart/cua-spaces.desktop'"
 
 # Existing cua-spaces-app is preserved if a stale AI\x02 AppImage also sits at cua-spaces.
 mkdir -p "$work/mig2/bin"

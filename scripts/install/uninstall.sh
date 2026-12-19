@@ -299,30 +299,51 @@ is_linux_gui_binary() {
 }
 
 # is_linux_app_bin FILE: on Linux, `cua-spaces-app` is always the AppImage,
-# while a legacy `cua-spaces` path is treated as an AppImage only when it is
-# not a cua CLI (so the `cua-spaces` CLI is handled by cli_candidates instead).
+# while a legacy `cua-spaces` path is treated as an AppImage only when it
+# carries the type-2 AppImage magic bytes (so unrelated files, broken symlinks
+# and the `cua-spaces` CLI are never executed or deleted as an AppImage).
 is_linux_app_bin() {
     case "${1##*/}" in
     cua-spaces-app) return 0 ;;
-    cua-spaces) ! is_cua_cli "$1" ;;
+    cua-spaces) is_appimage "$1" ;;
     *) return 1 ;;
     esac
 }
 
-# is_cua_cli FILE: the file is a cua CLI that Cua put there: a link into the
-# Cua Spaces app (excluding the Linux Electron GUI binary), or a program whose
-# `--version` says `cua X.Y.Z`. A script with the same name (a pip install) or
-# a Linux AppImage is left alone.
+# is_spaces_cua_link FILE: succeeds when FILE is a symlink pointing to the
+# Cua Spaces CLI (excluding Linux Electron GUI executables). Matches dangling
+# symlinks as well so stale links are still cleaned up.
+is_spaces_cua_link() {
+    [ -L "$1" ] || return 1
+    case "$(readlink "$1" 2>/dev/null || true)" in
+    *"/Cua Spaces/cua-spaces" | *"/Cua Spaces/cua-spaces-app") return 1 ;;
+    *"Cua Spaces.app"* | *"/Cua Spaces/"*) return 0 ;;
+    cua-spaces | */cua-spaces) [ "${1##*/}" = cua ] ;;
+    *) return 1 ;;
+    esac
+}
+
+# is_cua_cli FILE: the file is a Cua Spaces CLI that Cua put there: a link into
+# the Cua Spaces app or to cua-spaces (excluding the Linux Electron GUI binary),
+# or a program whose `--version` says `cua X.Y.Z` (restricted to `0.x` when the
+# basename is `cua` so standalone `cua >= 1.0` binaries are preserved). A script
+# with the same name (a pip install) or a Linux AppImage is left alone.
 is_cua_cli() {
+    is_spaces_cua_link "$1" && return 0
     if [ -L "$1" ]; then
         case "$(readlink "$1" 2>/dev/null || true)" in
         *"/Cua Spaces/cua-spaces" | *"/Cua Spaces/cua-spaces-app") return 1 ;;
-        *"Cua Spaces.app"* | *"/Cua Spaces/"*) return 0 ;;
         esac
     fi
     is_appimage "$1" && return 1
     [ -f "$1" ] && [ -x "$1" ] || return 1
     version="$(bounded 10 "$1" --version 2>/dev/null | head -n 1 || true)"
+    if [ "${1##*/}" = cua ]; then
+        case "$version" in
+        "cua "0.[0-9]*.[0-9]*) return 0 ;;
+        *) return 1 ;;
+        esac
+    fi
     case "$version" in
     "cua "[0-9]*.[0-9]*.[0-9]*) return 0 ;;
     *) return 1 ;;
@@ -373,7 +394,8 @@ deb_installed() {
         dpkg-query -W -f='${Status}' cua-spaces 2>/dev/null | grep -q 'install ok installed'
 }
 
-# find_cua: the cua CLI to run the removal steps with.
+# find_cua: the Cua Spaces CLI to run the removal steps with. Never picks a
+# standalone `cua >= 1.0` binary (outside Cua Spaces.app / cua-spaces links).
 find_cua() {
     cua_bin=""
     for candidate in "$(command -v cua-spaces 2>/dev/null || true)" "$HOME/.local/bin/cua-spaces" "$sysroot/usr/local/bin/cua-spaces" \
@@ -381,15 +403,31 @@ find_cua() {
         "$sysroot/Applications/Cua Spaces.app/Contents/MacOS/cua" "$HOME/Applications/Cua Spaces.app/Contents/MacOS/cua" \
         "$sysroot/opt/Cua Spaces/resources/native/cua" "${prefix:+$prefix/bin/cua-spaces}" "${prefix:+$prefix/bin/cua}" \
         "${prefix:+$prefix/Applications/Cua Spaces.app/Contents/MacOS/cua}"; do
-        [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+        [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ] || continue
         is_linux_gui_binary "$candidate" && continue
         version="$(bounded 10 "$candidate" --version 2>/dev/null | head -n 1 || true)"
-        case "$version" in
-        "cua "[0-9]*.[0-9]*.[0-9]*)
-            cua_bin="$candidate"
-            return 0
-            ;;
-        esac
+        is_standalone_cua=0
+        if [ "${candidate##*/}" = cua ]; then
+            case "$candidate" in
+            *"Cua Spaces.app"* | *"/Cua Spaces/"*) ;;
+            *) is_spaces_cua_link "$candidate" || is_standalone_cua=1 ;;
+            esac
+        fi
+        if [ "$is_standalone_cua" = 1 ]; then
+            case "$version" in
+            "cua "0.[0-9]*.[0-9]*)
+                cua_bin="$candidate"
+                return 0
+                ;;
+            esac
+        else
+            case "$version" in
+            "cua "[0-9]*.[0-9]*.[0-9]*)
+                cua_bin="$candidate"
+                return 0
+                ;;
+            esac
+        fi
     done
     return 0
 }

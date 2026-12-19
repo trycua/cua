@@ -334,9 +334,77 @@ pub fn scroll_wheel_desktop(
     delta_x_per_tick: i32,
     ticks: usize,
 ) -> anyhow::Result<()> {
+    crate::security_prompt::refuse_point(prompt, x, y)?;
+    post_hid_wheel(x, y, delta_y_per_tick, delta_x_per_tick, ticks)
+}
+
+/// Window-targeted HID scroll. Restore the pointer inside the foreground
+/// activation, including on errors after the initial warp.
+pub fn scroll_wheel_desktop_preserving_cursor(
+    prompt: PromptInput,
+    x: f64,
+    y: f64,
+    delta_y_per_tick: i32,
+    delta_x_per_tick: i32,
+    ticks: usize,
+) -> anyhow::Result<()> {
+    crate::security_prompt::refuse_point(prompt, x, y)?;
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let prior = CGEvent::new(source)
+        .map_err(|_| anyhow::anyhow!("CGEvent::new failed"))?
+        .location();
+    let result = post_hid_wheel(x, y, delta_y_per_tick, delta_x_per_tick, ticks);
+    let restored = warp_cursor(prior);
+    unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
+    result?;
+    restored.map_err(|error| anyhow::anyhow!("could not restore cursor after scroll: {error:?}"))
+}
+
+fn natural_scrolling() -> Option<bool> {
+    use core_foundation::{
+        base::{Boolean, TCFType},
+        string::{CFString, CFStringRef},
+    };
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFPreferencesAnyApplication: CFStringRef;
+        fn CFPreferencesGetAppBooleanValue(
+            key: CFStringRef,
+            application_id: CFStringRef,
+            valid: *mut Boolean,
+        ) -> Boolean;
+    }
+
+    let key = CFString::new("com.apple.swipescrolldirection");
+    let mut valid = 0;
+    // SAFETY: the key and validity flag live through the call, and the
+    // global application domain is a CoreFoundation constant.
+    let enabled = unsafe {
+        CFPreferencesGetAppBooleanValue(
+            key.as_concrete_TypeRef(),
+            kCFPreferencesAnyApplication,
+            &mut valid,
+        )
+    };
+    (valid != 0).then_some(enabled != 0)
+}
+
+fn post_hid_wheel(
+    x: f64,
+    y: f64,
+    delta_y_per_tick: i32,
+    delta_x_per_tick: i32,
+    ticks: usize,
+) -> anyhow::Result<()> {
     use core_graphics::event::ScrollEventUnit;
 
-    crate::security_prompt::refuse_point(prompt, x, y)?;
+    let (wheel_y, wheel_x) = crate::scroll_wheel::hid_pixel_delta(
+        delta_y_per_tick,
+        delta_x_per_tick,
+        natural_scrolling(),
+    );
     move_cursor_desktop(x, y)?;
     std::thread::sleep(std::time::Duration::from_millis(40));
     for _ in 0..ticks.max(1) {
@@ -345,8 +413,6 @@ pub fn scroll_wheel_desktop(
         // PIXEL units, a null source, and scales each logical wheel notch to ten
         // pixels. Keep that exact controller convention instead of attaching
         // synthetic source state unrelated to the physical pointer we warped.
-        let wheel_y = (delta_y_per_tick / 12).clamp(-100, 100);
-        let wheel_x = (delta_x_per_tick / 12).clamp(-100, 100);
         let event_ref = unsafe {
             CGEventCreateScrollWheelEvent2(
                 std::ptr::null_mut(),
@@ -1977,8 +2043,7 @@ fn post_mouse_moved_primer(
 /// Sign convention (macOS): a POSITIVE `delta_y_per_tick` scrolls the content
 /// toward the top (reveals content ABOVE); NEGATIVE reveals content BELOW.
 /// POSITIVE `delta_x_per_tick` reveals content to the LEFT; NEGATIVE to the
-/// RIGHT. The direction→delta mapping lives in the `scroll` tool; this primitive
-/// stays sign-agnostic (if a live target scrolls inverted, flip there).
+/// RIGHT. Direct PID posts bypass WindowServer's HID Natural Scrolling transform.
 ///
 /// `ticks` discrete wheel events are posted (one per notch), mirroring the
 /// keystroke path's `amount` repetitions, each separated by a short gap so the
@@ -2938,13 +3003,23 @@ mod tests {
         assert_eq!(capture.locations().last(), Some(&(100.0, 0.0)));
     }
 
-    /// Every global-HID pointer primitive checks for a security prompt before
-    /// its first warp or event. Removing one of those checks fails here.
     #[test]
-    fn hid_pointer_primitives_send_nothing_onto_a_security_prompt() {
-        use crate::security_prompt::{fixture::PromptShown, PromptProtected};
-        type Primitive = fn(PromptInput) -> anyhow::Result<()>;
-        let primitives: [(&str, Primitive); 7] = [
+    fn foreground_wheel_posts_hid_ticks_and_restores_the_pointer() {
+        let capture = Capture::start(true);
+        scroll_wheel_desktop_preserving_cursor(PromptInput::Allow, 5.0, 6.0, -120, 0, 2).unwrap();
+        assert_eq!(capture.warps(), 2);
+        let posted = capture.posted();
+        assert!(posted.iter().all(|p| p.route == PostRoute::Hid));
+        assert_eq!(
+            posted.iter().map(|p| p.event.as_str()).collect::<Vec<_>>(),
+            ["MouseMoved", "MouseMoved", "ScrollWheel", "ScrollWheel"]
+        );
+    }
+
+    type PointerPrimitive = fn(PromptInput) -> anyhow::Result<()>;
+
+    fn hid_pointer_primitives() -> [(&'static str, PointerPrimitive); 8] {
+        [
             ("click_at_xy_desktop", |prompt| {
                 click_at_xy_desktop(prompt, 5.0, 5.0, 1, "left")
             }),
@@ -2969,6 +3044,9 @@ mod tests {
             }),
             ("scroll_wheel_desktop", |prompt| {
                 scroll_wheel_desktop(prompt, 5.0, 5.0, -12, 0, 1)
+            }),
+            ("scroll_wheel_desktop_preserving_cursor", |prompt| {
+                scroll_wheel_desktop_preserving_cursor(prompt, 5.0, 5.0, -12, 0, 1)
             }),
             ("drag_at_xy_foreground_observed", |prompt| {
                 drag_at_xy_foreground_observed(
@@ -3003,9 +3081,16 @@ mod tests {
                     |_, _| {},
                 )
             }),
-        ];
+        ]
+    }
+
+    /// Every global-HID pointer primitive checks for a security prompt before
+    /// its first warp or event. Removing one of those checks fails here.
+    #[test]
+    fn hid_pointer_primitives_send_nothing_onto_a_security_prompt() {
+        use crate::security_prompt::{fixture::PromptShown, PromptProtected};
         let _prompt = PromptShown::start();
-        for (name, primitive) in primitives {
+        for (name, primitive) in hid_pointer_primitives() {
             let capture = Capture::start(true);
             let error = primitive(PromptInput::Refuse).expect_err(name);
             assert_eq!(
@@ -3017,9 +3102,13 @@ mod tests {
             );
             assert!(capture.posted().is_empty(), "{name} posted onto the prompt");
             assert_eq!(capture.warps(), 0, "{name} moved the cursor");
-            drop(capture);
+        }
+    }
 
-            // Unrestricted mode lifts the refusal: the same call goes out.
+    #[test]
+    fn unrestricted_pointer_primitives_post_to_hid_on_a_security_prompt() {
+        let _prompt = crate::security_prompt::fixture::PromptShown::start();
+        for (name, primitive) in hid_pointer_primitives() {
             let capture = Capture::start(true);
             primitive(PromptInput::Allow).unwrap_or_else(|error| panic!("{name}: {error}"));
             assert!(

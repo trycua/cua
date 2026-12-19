@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use core_foundation::base::{CFRelease, CFTypeRef};
-use cua_driver_contract::{ScrollBy, ScrollDirection, ScrollInput};
+use cua_driver_contract::{ScrollBy, ScrollInput};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -18,15 +18,10 @@ use crate::ax::bindings::{
     AXUIElementRef,
 };
 use crate::focus_guard;
+use crate::scroll_wheel::{wheel_delta, wheel_route, wheel_step, WheelRoute};
 use crate::window_change_detector::WindowChangeDetector;
 
 use super::ToolState;
-
-/// Per-notch pixel step for the wheel path. `page` rolls a screenful-ish chunk,
-/// `line` a few text lines — tuned to feel like a real wheel notch. Runtime
-/// tuning deferred (host is screen-recording); centralized here for one-line edits.
-const WHEEL_STEP_LINE_PX: i32 = 120;
-const WHEEL_STEP_PAGE_PX: i32 = 600;
 
 /// Resolved pixel-wheel target in screen space, plus optional window-local
 /// stamp + window id for backgrounded delivery.
@@ -153,17 +148,7 @@ impl Tool for ScrollTool {
             let direction = input.direction.as_str();
             let by = input.by.unwrap_or(ScrollBy::Line).as_str();
             let amount = clamp_amount(input.amount.unwrap_or(3));
-            let step = if input.by == Some(ScrollBy::Page) {
-                WHEEL_STEP_PAGE_PX
-            } else {
-                WHEEL_STEP_LINE_PX
-            };
-            let (delta_y, delta_x) = match input.direction {
-                ScrollDirection::Down => (-step, 0),
-                ScrollDirection::Up => (step, 0),
-                ScrollDirection::Right => (0, -step),
-                ScrollDirection::Left => (0, step),
-            };
+            let (delta_y, delta_x) = wheel_delta(direction, wheel_step(by));
             let (x, y) = super::desktop_screenshot_point(x, y);
             if let Some(refusal) =
                 super::desktop_pointer_guard::check("scroll", &args, vec![(x, y)]).await
@@ -343,21 +328,8 @@ impl Tool for ScrollTool {
             .opt_f64("y")
             .or_else(|| args.opt_i64("y").map(|v| v as f64));
 
-        // Per-notch step + direction→delta mapping (sign convention lives
-        // here; the mouse primitive stays sign-agnostic). macOS: +y reveals
-        // content ABOVE, -y reveals BELOW; +x reveals LEFT, -x reveals RIGHT.
-        let step = if by == "page" {
-            WHEEL_STEP_PAGE_PX
-        } else {
-            WHEEL_STEP_LINE_PX
-        };
-        let (delta_y, delta_x): (i32, i32) = match direction.as_str() {
-            "down" => (-step, 0),
-            "up" => (step, 0),
-            "right" => (0, -step),
-            "left" => (0, step),
-            _ => (-step, 0),
-        };
+        let step = wheel_step(&by);
+        let (delta_y, delta_x) = wheel_delta(&direction, step);
 
         // Resolve a screen-space wheel target, if a target was supplied.
         let wheel_target: Option<WheelTarget> = if let Some(element_ptr) = pre_focus_ptr {
@@ -571,7 +543,12 @@ impl Tool for ScrollTool {
 
             // The cursor glide takes time; if the owner moved the browser out of
             // the front meanwhile, the wheel would now be dropped.
-            if use_ax_scroll || (chromium_browser && !wheel_reaches_window(pid, target.wid)) {
+            let route = wheel_route(
+                delivery_mode,
+                target.wid,
+                use_ax_scroll || (chromium_browser && !wheel_reaches_window(pid, target.wid)),
+            );
+            if route == WheelRoute::BackgroundReveal {
                 return background_reveal_scroll(
                     pid,
                     window_id,
@@ -594,38 +571,36 @@ impl Tool for ScrollTool {
                 wid,
                 ..
             } = target;
-            let amount_ticks = amount;
-            let fg = delivery_mode.is_foreground() && wid.is_some();
+            let prompt = cua_driver_core::security_prompt::PromptInput::from_args(&args);
             let result = focus_guard::with_focus_suppressed(
                 Some(pid),
                 prior_front,
                 "scroll.CGScrollWheel",
                 || async move {
                     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                        let do_it = move || -> anyhow::Result<()> {
-                            crate::input::mouse::scroll_wheel_at_xy(
+                        if let WheelRoute::ForegroundHid(w) = route {
+                            // Best-effort foreground assist can run without activation.
+                            // A global wheel must first prove the exact window has focus.
+                            return crate::input::skylight::with_foreground_hid_activation(
                                 pid,
-                                screen_x,
-                                screen_y,
-                                win_local,
-                                wid,
-                                delta_y,
-                                delta_x,
-                                amount_ticks,
-                            )
-                        };
-                        // Foreground rung: brief front → wheel → restore prior frontmost.
-                        match (fg, wid) {
-                            (true, Some(w)) => {
-                                crate::input::skylight::with_foreground_assist(
-                                    pid as libc::pid_t,
-                                    w,
-                                    do_it,
-                                )?;
-                                Ok(())
-                            }
-                            _ => do_it(),
+                                w,
+                                || {
+                                    let under = super::desktop_pointer_guard::window_under_point(
+                                        screen_x, screen_y,
+                                    );
+                                    anyhow::ensure!(
+                                        under.is_some_and(|u| u.pid == pid && u.window_id == w),
+                                        "scroll point is no longer over window {w}"
+                                    );
+                                    crate::input::mouse::scroll_wheel_desktop_preserving_cursor(
+                                        prompt, screen_x, screen_y, delta_y, delta_x, amount,
+                                    )
+                                },
+                            );
                         }
+                        crate::input::mouse::scroll_wheel_at_xy(
+                            pid, screen_x, screen_y, win_local, wid, delta_y, delta_x, amount,
+                        )
                     })
                     .await
                 },
@@ -633,22 +608,22 @@ impl Tool for ScrollTool {
             .await;
 
             let changes = super::finish_window_observation(snapshot).await;
-            let mode_label = if fg {
-                " (delivery_mode:foreground)"
+            let (path, delivery) = if matches!(route, WheelRoute::ForegroundHid(_)) {
+                ("cgevent_fg", "foreground HID pixel wheel")
             } else {
-                ""
+                ("cgevent", "background CGEvent wheel")
             };
             return match result {
                 Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Sent {direction} scroll by {by} × {amount} via pixel wheel at \
-                     ({screen_x:.0}, {screen_y:.0}){mode_label} (background CGEvent; not \
-                     driver-verified — confirm via screenshot).{}",
+                    "✅ Sent {direction} scroll by {by} × {amount} via {delivery} at \
+                     ({screen_x:.0}, {screen_y:.0}) (not driver-verified — confirm via screenshot).{}",
                     changes.result_suffix()
                 ))
                 .with_structured(serde_json::json!({
-                    "path": if fg { "cgevent_fg" } else { "cgevent" }, "verified": false, "effect": "unverifiable"
+                    "path": path, "verified": false, "effect": "unverifiable"
                 })),
-                Ok(Err(e)) => ToolResult::error(format!("Wheel scroll failed: {e}")),
+                Ok(Err(e)) => crate::security_prompt::tool_result(&e)
+                    .unwrap_or_else(|| ToolResult::error(format!("Wheel scroll failed: {e}"))),
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
         }

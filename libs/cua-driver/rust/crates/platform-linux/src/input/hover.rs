@@ -110,9 +110,6 @@ fn core_pointer_position(display: *mut x11::xlib::Display) -> Option<(i32, i32)>
 
 /// Take (or reuse) the session's hover master pair. No uinput slave.
 fn ensure_hover_master(key: &str) -> Result<MasterPointerIds> {
-    if let Some(ids) = mpx_pointers().lock().unwrap().get(key).copied() {
-        return Ok(ids);
-    }
     let display = open_display()?;
     let result = (|| {
         let mut major = 2;
@@ -120,6 +117,9 @@ fn ensure_hover_master(key: &str) -> Result<MasterPointerIds> {
         let rc = unsafe { x11::xinput2::XIQueryVersion(display, &mut major, &mut minor) };
         if rc != 0 {
             bail!("XInput 2.3 is not available (XIQueryVersion status {rc})");
+        }
+        if let Some(ids) = cached_master_pair(display, key)? {
+            return Ok(ids);
         }
         let base = master_pointer_name(key);
         let pair = if MasterMode::current().takes_from_pool() {

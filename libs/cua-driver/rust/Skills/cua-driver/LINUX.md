@@ -176,20 +176,20 @@ evidence; the focus guard alone only watches the target pid.
 pair (a pointer and a keyboard) for its session. By default the pairs are
 pooled: when a session ends or stays idle, its pair is parked and kept for the
 X server's lifetime, because removing a master device crashes every running
-Qt 6.5+ client (QTBUG-146876, #7325). With `CUA_DRIVER_RS_REMOVE_MPX_MASTERS=1`
-in the environment of `cua-driver serve`, the pairs this driver takes are
-removed when released, never pooled: each session adds a fresh pair, the pair
-is removed when the session ends or stays idle (after a popup its click opened
-has closed), and startup removes the pairs left by a driver that is gone. Only
-the value `1` turns it on, and it is read once per process; a daemon started
-without it keeps the pooling. Choose it when a master keyboard left on the
-server costs more than the Qt crash: Chrome on X11 drops core keyboard input,
-the user's typing included, while an extra master keyboard exists. The flag
-does not shorten that time: a session's pair, and with it the Chrome loss,
-exists for the session's whole life, so a client that ends its input session
-right after each action keeps it short, and one that leaves sessions open keeps
-the pair up to the 30-minute idle timeout. That timeout also removes a pair
-whose click opened a popup that is still mapped, as before #7358.
+Qt 6.5+ client (QTBUG-146876, #7325).
+
+Older Chromium and Electron clients on X11 can ignore the user's keyboard
+while an extra master keyboard exists (#7930). On a display where you can
+accept the Qt crash risk, start `cua-driver serve` with
+`CUA_DRIVER_RS_REMOVE_MPX_MASTERS=1`. Only `1` enables removal, and the
+driver reads it once per process. Each background action takes a fresh pair
+and removes it before returning, even if the session stays open. A click
+that opens a popup keeps the pair until the popup closes or the idle
+deadline expires. Startup also removes pairs left by a provably dead owner.
+
+Removal causes repeated device hotplug, which can crash LibreOffice VCL.
+It can also dismiss a hover effect after the driver captures it. Prefer
+foreground input on a mixed desktop where removing masters is unsafe.
 
 ## Hover in the background (X11)
 

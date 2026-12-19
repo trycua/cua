@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! One AX subscription for the authorized native target. NSWorkspace handles
+//! process changes, including activation of an unrelated application. No
+//! window contents leave the observer.
+
+use crate::ax::bindings::{self, AXUIElementRef};
+use core_foundation::{
+    base::{CFRelease, CFTypeRef, TCFType},
+    runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopSource, CFRunLoopSourceRef},
+    string::{CFString, CFStringRef},
+};
+use cua_driver_core::desktop_state::{desktop, Event, Window};
+use std::{
+    ffi::c_void,
+    sync::{mpsc, Mutex},
+    time::Duration,
+};
+
+type Callback = unsafe extern "C" fn(CFTypeRef, AXUIElementRef, CFStringRef, *mut c_void);
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXObserverCreate(pid: i32, callback: Callback, observer: *mut CFTypeRef) -> i32;
+    fn AXObserverAddNotification(
+        observer: CFTypeRef,
+        app: AXUIElementRef,
+        name: CFStringRef,
+        context: *mut c_void,
+    ) -> i32;
+    fn AXObserverGetRunLoopSource(observer: CFTypeRef) -> CFRunLoopSourceRef;
+}
+
+unsafe extern "C" fn changed(
+    _: CFTypeRef,
+    element: AXUIElementRef,
+    name: CFStringRef,
+    data: *mut c_void,
+) {
+    // The refcon is the pid value, never a pointer to a request.
+    let pid = data as usize as u32;
+    let name = unsafe { CFString::wrap_under_get_rule(name) }.to_string();
+    let id = unsafe { bindings::ax_get_window_id(element) }
+        .unwrap_or_default()
+        .into();
+    let window = Window { pid, id };
+    desktop().publish(match name.as_str() {
+        "AXFocusedWindowChanged" => Event::Focus(window),
+        "AXWindowCreated"
+            if unsafe { bindings::copy_bool_attr(element, "AXModal") } == Some(true) =>
+        {
+            Event::Modal(window)
+        }
+        "AXWindowCreated" => Event::Open(window),
+        "AXUIElementDestroyed" => Event::Close(window),
+        "AXMenuOpened" => Event::Menu(window, true),
+        "AXMenuClosed" => Event::Menu(window, false),
+        _ => return,
+    });
+}
+
+pub(crate) fn watch(target: Window) {
+    static ACTIVE: Mutex<Option<(u32, CFRunLoop)>> = Mutex::new(None);
+    crate::focus_steal::FocusStealPreventer::shared();
+    let pid = target.pid;
+    if pid == 0 || pid > i32::MAX as u32 || !unsafe { bindings::AXIsProcessTrusted() } {
+        return;
+    }
+    let mut current = ACTIVE.lock().unwrap_or_else(|p| p.into_inner());
+    if current.as_ref().is_some_and(|(active, _)| *active == pid) {
+        return;
+    }
+    if let Some((_, previous)) = current.take() {
+        previous.stop();
+    }
+    let (ready, started) = mpsc::sync_channel(0);
+    let _ = std::thread::Builder::new()
+        .name("cua-ax-events".into())
+        .spawn(move || {
+            // All AX references and the run-loop source stay on their owner
+            // thread. Removing the source precedes releasing the observer.
+            unsafe {
+                let mut observer = std::ptr::null();
+                if AXObserverCreate(pid as i32, changed, &mut observer) != 0 {
+                    return;
+                }
+                let app = bindings::AXUIElementCreateApplication(pid as i32);
+                if !app.is_null() {
+                    for name in [
+                        "AXFocusedWindowChanged",
+                        "AXWindowCreated",
+                        "AXUIElementDestroyed",
+                        "AXMenuOpened",
+                        "AXMenuClosed",
+                    ] {
+                        AXObserverAddNotification(
+                            observer,
+                            app,
+                            CFString::new(name).as_concrete_TypeRef(),
+                            pid as usize as *mut c_void,
+                        );
+                    }
+                    let source =
+                        CFRunLoopSource::wrap_under_get_rule(AXObserverGetRunLoopSource(observer));
+                    let run_loop = CFRunLoop::get_current();
+                    run_loop.add_source(&source, kCFRunLoopDefaultMode);
+                    if ready.send(run_loop.clone()).is_ok() {
+                        CFRunLoop::run_current();
+                    }
+                    run_loop.remove_source(&source, kCFRunLoopDefaultMode);
+                    CFRelease(app.cast());
+                }
+                CFRelease(observer);
+            }
+        });
+    *current = started
+        .recv_timeout(Duration::from_millis(250))
+        .ok()
+        .map(|rl| (pid, rl));
+}

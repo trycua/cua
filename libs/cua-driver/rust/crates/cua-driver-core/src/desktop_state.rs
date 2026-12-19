@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! One event stream per physical desktop, shared by all registries. A wake
+//! is a reason to re-read the native fact, never proof of input delivery.
+//! See cua-driver/models/desktop_state.tla for the admission/cleanup boundary.
+
+mod focus;
+use focus::Loan;
+pub use focus::{
+    request, spawn_blocking, DesktopWatch, Mode, Worker, MAX_BORROW_DURATION, MAX_IDLE_GAP,
+};
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+/// Zero denotes a field the OS could not supply (e.g. process activation
+/// before a key-window notification). Unknown fields never prove identity.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub pid: u32,
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Focus(Window),
+    Open(Window),
+    Close(Window),
+    Configure(Window),
+    Modal(Window),
+    Menu(Window, bool),
+    Paint(u64),
+    Cursor,
+    Disconnected,
+}
+
+/// Epoch is the revision of desktop structure. Sequence also advances for
+/// repaint and cursor wakes. Only the former can invalidate a native proof.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DesktopSnapshot {
+    pub epoch: u64,
+    pub sequence: u64,
+    pub focus: Option<Window>,
+    pub focus_epoch: u64,
+    pub menu: Option<Window>,
+    pub paint: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct State {
+    view: DesktopSnapshot,
+    // Structural events alone. No pixels, AX data, strings or caller tokens.
+    changes: VecDeque<(u64, Instant, Event)>,
+    loan: Option<Loan>,
+}
+
+#[derive(Default)]
+pub struct DesktopState {
+    feeder: OnceLock<fn(Window)>,
+    state: Mutex<State>,
+    changed: Condvar,
+    wake: Notify,
+}
+
+pub fn desktop() -> &'static DesktopState {
+    static INSTANCE: OnceLock<DesktopState> = OnceLock::new();
+    INSTANCE.get_or_init(DesktopState::default)
+}
+
+impl DesktopState {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Registry construction only installs the hook. Start native services
+    /// on the first authorized action, without prompting on discovery.
+    pub fn install(&self, feed: fn(Window)) {
+        let _ = self.feeder.set(feed);
+    }
+
+    pub(crate) fn watch(&self, target: Window) {
+        if let Some(feed) = self.feeder.get() {
+            feed(target);
+        }
+    }
+
+    pub fn snapshot(&self) -> DesktopSnapshot {
+        self.lock().view
+    }
+
+    fn notify(&self) {
+        self.changed.notify_all();
+        self.wake.notify_waiters();
+    }
+
+    /// The feeder and native send admission share this linearization point.
+    /// Never call a platform, invoke a client or wait for I/O under the lock.
+    pub fn publish(&self, event: Event) {
+        let mut state = self.lock();
+        let view = &mut state.view;
+        view.sequence += 1;
+        match event {
+            Event::Paint(window) => view.paint = Some((window, view.sequence)),
+            Event::Cursor => {}
+            _ => {
+                view.epoch += 1;
+                let epoch = view.epoch;
+                match event {
+                    Event::Focus(window) => {
+                        view.focus = Some(window);
+                        view.focus_epoch = epoch;
+                    }
+                    Event::Menu(window, true) => view.menu = Some(window),
+                    Event::Menu(_, false) => view.menu = None,
+                    Event::Close(window) => {
+                        if view.menu == Some(window) {
+                            view.menu = None;
+                        }
+                        if view.focus == Some(window) {
+                            view.focus = None;
+                        }
+                    }
+                    Event::Disconnected => {
+                        view.focus = None;
+                        view.menu = None;
+                        view.paint = None;
+                    }
+                    _ => {}
+                }
+                if state.changes.len() == 128 {
+                    state.changes.pop_front();
+                }
+                state.changes.push_back((epoch, Instant::now(), event));
+                if let Some(loan) = &mut state.loan {
+                    loan.observe(event, epoch);
+                }
+            }
+        }
+        self.notify();
+    }
+
+    /// Subscribe before reading. An event between the read and park is
+    /// already visible under the lock. Re-read once at the absolute deadline
+    /// even on a host with missing or coalesced notifications.
+    pub fn until<T>(
+        &self,
+        deadline: Instant,
+        mut read: impl FnMut(DesktopSnapshot) -> Option<T>,
+    ) -> Option<T> {
+        loop {
+            let before = self.snapshot();
+            let expired = Instant::now() >= deadline;
+            if let Some(value) = read(before) {
+                return Some(value);
+            }
+            if expired {
+                return None;
+            }
+            let state = self.lock();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            drop(
+                self.changed
+                    .wait_timeout_while(state, remaining, |s| s.view.sequence == before.sequence)
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
+        }
+    }
+
+    /// Async equivalent for a caller that has already sampled its predicate.
+    /// A timeout still lets the caller retry explicit accessibility conditions
+    /// on applications that do not publish changes.
+    pub async fn changed_since(&self, before: DesktopSnapshot, limit: Duration) {
+        let changed = self.wake.notified();
+        if self.snapshot().sequence == before.sequence {
+            let _ = tokio::time::timeout(limit, changed).await;
+        }
+    }
+
+    /// Readback is mandatory even when an event names the desired target.
+    /// A cached match from before the request cannot complete the wait.
+    pub fn confirm(&self, deadline: Instant, mut matches: impl FnMut() -> bool) -> bool {
+        let mut checked = None;
+        self.until(deadline, |s| {
+            let sample = checked != Some(s.epoch) || Instant::now() >= deadline;
+            checked = Some(s.epoch);
+            (sample && matches()).then_some(())
+        })
+        .is_some()
+    }
+
+    pub fn change_since(&self, epoch: u64, until: Instant, pid: u32) -> Option<Event> {
+        self.lock().changes.iter().find_map(|&(at, time, event)| {
+            (at > epoch
+                && time <= until
+                && matches!(event,
+                    Event::Open(w) | Event::Close(w) | Event::Modal(w) | Event::Menu(w,true)
+                        if w.pid == pid && pid != 0
+                ))
+            .then_some(event)
+        })
+    }
+}

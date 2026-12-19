@@ -666,6 +666,7 @@ where
     // Task locals do not cross either spawn. Carry the caller's observation
     // policy to the operation itself, never to its completion callback.
     let future = cua_driver_core::window_observation::ObservationContext::current().scope(future);
+    let future = cua_driver_core::desktop_state::DesktopWatch::current().scope(future);
     executor.spawn(async move {
         // A nested task converts a native panic into a JoinError so it cannot
         // unwind through either the callback or the exported C function.

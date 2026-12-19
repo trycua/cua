@@ -105,6 +105,7 @@ fn start(
                     }
                 });
                 if content {
+                    cua_driver_core::desktop_state::desktop().publish(cua_driver_core::desktop_state::Event::Paint(window.into()));
                     paint.send_modify(|n| *n += 1);
                 } else if matches!(
                     status,

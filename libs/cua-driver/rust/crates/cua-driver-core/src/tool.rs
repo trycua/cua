@@ -2203,16 +2203,32 @@ impl ToolRegistry {
         let delta_target = (!in_batch && crate::fast_path::wire::returns_delta(tool))
             .then(|| crate::fast_path::wire::delta_target(&args, &self.guard_store))
             .flatten();
-        let mut result = match wait {
-            Ok(wait) => {
-                crate::post_action_wait::scope(
-                    wait,
-                    self.invoke_authorized_unannotated(name, args, context, evidence),
-                )
-                .await
+        let invoke = async {
+            let result = match wait {
+                Ok(wait) => {
+                    crate::post_action_wait::scope(
+                        wait,
+                        self.invoke_authorized_unannotated(name, args, context, evidence),
+                    )
+                    .await
+                }
+                Err((message, structured)) => {
+                    ToolResult::error(message).with_structured(structured)
+                }
+            };
+            if result.is_error == Some(true) && is_physical_desktop_action(tool) {
+                crate::desktop_state::DesktopWatch::current().interrupt("native action failed");
             }
-            Err((message, structured)) => ToolResult::error(message).with_structured(structured),
+            result
         };
+        let mut result =
+            if is_physical_desktop_action(tool) || matches!(tool, "run_steps" | "run_script") {
+                crate::desktop_state::request(invoke)
+                    .await
+                    .unwrap_or_else(|error| ToolResult::error(error.to_string()))
+            } else {
+                invoke.await
+            };
         // Fast path `on` (CUA-3102): a direct action returns the window's
         // delta in the same result, so the agent needs no separate re-read.
         if let Some((pid, window_id)) = delta_target.filter(|_| result.is_error != Some(true)) {
@@ -2789,11 +2805,34 @@ impl ToolRegistry {
                     | "end_session"
             );
         let private_consent_turn = is_existing_profile_prepare(resolved_name, &args);
-        let lane_refusal = if requires_desktop_coordination(
-            resolved_name,
-            &args,
-            tool.has_independent_input_lane(&args),
-        ) {
+        let dispatch = crate::desktop_state::DesktopWatch::current();
+        let target = crate::desktop_state::Window {
+            pid: args["pid"]
+                .as_u64()
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or_default(),
+            id: args["window_id"].as_u64().unwrap_or_default(),
+        };
+        if is_physical_desktop_action(resolved_name) {
+            let foreground =
+                args["delivery_mode"] == "foreground" || args["dispatch"] == "foreground";
+            match dispatch.prepare(target, foreground).await {
+                Ok(retained) => {
+                    input_admission.desktop = retained.map(|lease| DesktopCall(Some(lease)))
+                }
+                Err(error) => {
+                    return ToolResult::error(error.to_string()).with_structured(
+                        serde_json::json!({"code":"input_interrupted","status":"refused"}),
+                    )
+                }
+            }
+        }
+        let lane_refusal = if input_admission.desktop.is_none()
+            && requires_desktop_coordination(
+                resolved_name,
+                &args,
+                tool.has_independent_input_lane(&args),
+            ) {
             input_admission.admit(Lane::Desktop).await.err()
         } else {
             None
@@ -2858,6 +2897,9 @@ impl ToolRegistry {
             crate::tool_activity::note_tool_activity();
         }
         let invoke = async {
+            if is_physical_desktop_action(resolved_name) {
+                crate::desktop_state::desktop().watch(target);
+            }
             let invoke = tool.invoke(args.clone());
             if cua_driver_contract::is_desktop_action_result_tool(resolved_name) {
                 self.late_reports

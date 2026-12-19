@@ -557,6 +557,12 @@ fn handle_activation(dispatcher: &Arc<Dispatcher>, note: &objc2_foundation::NSNo
         pid as i32
     };
 
+    cua_driver_core::desktop_state::desktop().publish(
+        cua_driver_core::desktop_state::Event::Focus(cua_driver_core::desktop_state::Window {
+            pid: activated_pid as u32,
+            id: 0,
+        }),
+    );
     note_activation(activated_pid);
     let restore_pids =
         dispatcher.snapshot_matches(activated_pid, |watch| watch.decide() == Decision::Undo);

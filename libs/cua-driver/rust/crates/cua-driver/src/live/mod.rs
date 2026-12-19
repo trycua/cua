@@ -605,7 +605,10 @@ impl Live {
                 Ok(steps) => match camera.as_mut().filter(|c| !c.ended()) {
                     None => log.fail("View expired before input."),
                     Some(camera) => {
-                        self.run_plan(&view, camera, &turn, steps, log).await?;
+                        cua_driver_core::desktop_state::request(
+                            self.run_plan(&view, camera, &turn, steps, log),
+                        )
+                        .await??;
                         now = self.windows(log).await?;
                     }
                 },

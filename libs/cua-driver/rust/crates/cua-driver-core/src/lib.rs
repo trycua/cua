@@ -86,6 +86,7 @@ pub mod damage_settle;
 pub mod delivery;
 pub mod deprecation;
 pub mod desktop_capture_scale;
+pub mod desktop_state;
 pub mod dispatch_identity;
 pub mod element_frame;
 pub mod element_query;

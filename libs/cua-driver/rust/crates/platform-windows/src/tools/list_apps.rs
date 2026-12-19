@@ -68,7 +68,8 @@ impl Tool for ListAppsTool {
         //    entry with running=true and that launch_path. Remaining
         //    installed entries are emitted with running=false, pid=0.
         //    Remaining running pids (no installed-app match) are emitted as
-        //    running=true with launch_path=null.
+        //    running=true with launch_path set to the process image path, so
+        //    two programs sharing an executable name stay distinguishable.
         let apps = tokio::task::spawn_blocking(|| -> Vec<serde_json::Value> {
             use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
             use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
@@ -154,7 +155,14 @@ impl Tool for ListAppsTool {
                             a.last_used.clone(),
                         )
                     }
-                    None => (name, None, None, Some("desktop".to_owned()), None),
+                    None => (
+                        name,
+                        None,
+                        crate::history::process_executable_path(pid)
+                            .map(|path| path.to_string_lossy().into_owned()),
+                        Some("desktop".to_owned()),
+                        None,
+                    ),
                 };
                 out.push(json!({
                     "pid":         pid,

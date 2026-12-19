@@ -1440,7 +1440,7 @@ fn warp_master_pointer(
     y: i32,
 ) -> Result<()> {
     let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
-    let rc = unsafe {
+    let rc = action::admit(|| unsafe {
         x11::xinput2::XIWarpPointer(
             display,
             ids.pointer_id,
@@ -1453,7 +1453,7 @@ fn warp_master_pointer(
             x as f64,
             y as f64,
         )
-    };
+    })?;
     // XSync (not XFlush): the button press that follows is emitted through
     // uinput on a separate kernel pipeline, and races ahead of a merely
     // queued warp request. Once XSync returns the server has executed the
@@ -1848,11 +1848,12 @@ fn button_code(button: u8) -> Result<Key> {
 
 fn emit_button(device: &mut VirtualDevice, button: u8, press: bool) -> Result<()> {
     let code = button_code(button)?;
-    device.emit(&[InputEvent::new(
-        EventType::KEY,
-        code.0,
-        if press { 1 } else { 0 },
-    )])?;
+    let event = [InputEvent::new(EventType::KEY, code.0, i32::from(press))];
+    if press {
+        admitted(|| device.emit(&event))?;
+    } else {
+        device.emit(&event)?;
+    }
     Ok(())
 }
 
@@ -1886,7 +1887,7 @@ fn emit_relative_motion(device: &mut VirtualDevice, dx: i32, dy: i32) -> Result<
     if events.is_empty() {
         return Ok(());
     }
-    device.emit(&events)?;
+    admitted(|| device.emit(&events))?;
     Ok(())
 }
 
@@ -1899,7 +1900,7 @@ fn emit_scroll(device: &mut VirtualDevice, horizontal: bool, value: i32) -> Resu
     } else {
         RelativeAxisType::REL_WHEEL
     };
-    device.emit(&[InputEvent::new(EventType::RELATIVE, axis.0, value)])?;
+    admitted(|| device.emit(&[InputEvent::new(EventType::RELATIVE, axis.0, value)]))?;
     Ok(())
 }
 
@@ -3693,6 +3694,18 @@ fn admitted<T, E: Into<anyhow::Error>>(send: impl FnOnce() -> Result<T, E>) -> R
     action::admit(send)?.map_err(Into::into)
 }
 
+/// A verified foreground window gets a routed press, a distinct release,
+/// and a client queue barrier in Activated::report. Bare desktop XTest has
+/// no such target or barrier. Preserve its delivered hold interval.
+fn hold_unverified_tap(ms: u64) {
+    use cua_driver_core::desktop_state::{Dispatch, Mode};
+    if !matches!(Dispatch::current().focus_guard(),
+        Some((Mode::Active | Mode::Borrowed, w)) if w.id != 0 && w.pid != 0)
+    {
+        crate::interaction::pause(Duration::from_millis(ms));
+    }
+}
+
 /// How long dropping an abandoned call's [`Delivered`] waits for its
 /// releases. It bounds the wait only: the releasing thread is not stopped,
 /// and keeps the call's desktop lease until its X11 requests return.
@@ -3706,10 +3719,19 @@ const ABANDONED_RELEASE_WAIT: Duration = Duration::from_secs(2);
 /// desktop, until those releases are done. The drop waits for them at most
 /// [`ABANDONED_RELEASE_WAIT`]; past it the thread still holds the desktop.
 /// The server ignores a release for a key or button that is already up.
-#[derive(Default)]
-struct Delivered(Vec<(u8, u8, bool)>);
+struct Delivered<'a> {
+    conn: &'a RustConnection,
+    presses: Vec<(u8, u8, bool)>,
+}
 
-impl Delivered {
+impl<'a> Delivered<'a> {
+    fn new(conn: &'a RustConnection) -> Self {
+        Self {
+            conn,
+            presses: Vec::new(),
+        }
+    }
+
     fn press<C>(
         &mut self,
         kind: u8,
@@ -3717,14 +3739,14 @@ impl Delivered {
         send: impl FnOnce() -> Result<C, x11rb::errors::ConnectionError>,
     ) -> Result<C> {
         let sent = admitted(send)?;
-        self.0.push((kind + 1, detail, true));
+        self.presses.push((kind + 1, detail, true));
         Ok(sent)
     }
 
     /// The release of the latest held `detail` pressed by `kind + 1` went out.
     fn released(&mut self, release: u8, detail: u8) {
         if let Some(press) = self
-            .0
+            .presses
             .iter_mut()
             .rev()
             .find(|press| **press == (release, detail, true))
@@ -3734,12 +3756,15 @@ impl Delivered {
     }
 
     /// Release on `conn` whatever is still held, latest first.
-    fn release_held(&mut self, conn: &RustConnection) -> Result<()> {
+    fn release_held(&mut self) -> Result<()> {
         use x11rb::protocol::xtest::ConnectionExt as _;
         let mut result = Ok(());
-        for (release, detail, held) in self.0.iter_mut().rev().filter(|press| press.2) {
+        for (release, detail, held) in self.presses.iter_mut().rev().filter(|press| press.2) {
             *held = false;
-            if let Err(error) = conn.xtest_fake_input(*release, *detail, 0, x11rb::NONE, 0, 0, 0) {
+            if let Err(error) =
+                self.conn
+                    .xtest_fake_input(*release, *detail, 0, x11rb::NONE, 0, 0, 0)
+            {
                 result = result.and(Err(error.into()));
             }
         }
@@ -3748,19 +3773,23 @@ impl Delivered {
 
     /// The server took every release: nothing is owed after abandon.
     fn confirmed(&mut self) {
-        self.0.clear();
+        self.presses.clear();
     }
 }
 
-impl Drop for Delivered {
+impl Drop for Delivered<'_> {
     fn drop(&mut self) {
-        let Some(action) = action::current().filter(|action| action.is_abandoned()) else {
-            return;
-        };
-        if self.0.is_empty() {
+        if self.presses.is_empty() {
             return;
         }
-        let presses: Vec<_> = self.0.drain(..).collect();
+        let Some(action) = action::current().filter(|action| action.is_abandoned()) else {
+            // A deadline or focus steal can veto the next press in a chord
+            // without closing the connection. Release the admitted prefix.
+            let _ = self.release_held();
+            settle_synthetic_events(self.conn);
+            return;
+        };
+        let presses: Vec<_> = self.presses.drain(..).collect();
         let release = move |conn: &RustConnection| -> Result<()> {
             use x11rb::protocol::xtest::ConnectionExt as _;
             for &(kind, detail, _) in presses.iter().rev() {
@@ -3909,7 +3938,7 @@ pub fn send_click_with_modifiers(
         admitted(|| conn.send_event(false, target.window, EventMask::BUTTON_PRESS, press))?
             .check()?;
         crate::interaction::pause(Duration::from_millis(CLICK_DELAY_MS));
-        admitted(|| conn.send_event(false, target.window, EventMask::BUTTON_PRESS, release))?
+        conn.send_event(false, target.window, EventMask::BUTTON_PRESS, release)?
             .check()?;
 
         if count > 1 {
@@ -4226,7 +4255,7 @@ fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Res
         |keycode, needs_shift| {
             client.borrow_mut().record_recipient(keycode);
             let pacing = client.borrow().pacing_for(keycode, pacing);
-            let mut delivered = Delivered::default();
+            let mut delivered = Delivered::new(conn);
             for kc in needs_shift.then_some(shift_kc).into_iter().chain([keycode]) {
                 delivered.press(KEY_PRESS_EVENT, kc, || {
                     conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
@@ -4236,10 +4265,7 @@ fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Res
                 conn.flush()?;
                 pause_unless_zero(pacing.hold());
             }
-            conn.xtest_fake_input(KEY_RELEASE_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)?;
-            if needs_shift {
-                conn.xtest_fake_input(KEY_RELEASE_EVENT, shift_kc, 0, x11rb::NONE, 0, 0, 0)?;
-            }
+            delivered.release_held()?;
             conn.flush()?;
             client.borrow_mut().borrowed.mark_sent(keycode);
             delivered.confirmed();
@@ -4386,7 +4412,7 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     };
 
     // Press modifiers (+ auto-Shift), tap the key, release in reverse order.
-    let mut delivered = Delivered::default();
+    let mut delivered = Delivered::new(&conn);
     for kc in mod_keycodes
         .iter()
         .copied()
@@ -4399,13 +4425,8 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     }
     // The server has routed the press before we queue its release.
     conn.get_input_focus()?.reply()?;
-    conn.xtest_fake_input(KEY_RELEASE_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)?;
-    if let Some(sk) = auto_shift_kc {
-        conn.xtest_fake_input(KEY_RELEASE_EVENT, sk, 0, x11rb::NONE, 0, 0, 0)?;
-    }
-    for &kc in mod_keycodes.iter().rev() {
-        conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)?;
-    }
+    hold_unverified_tap(KEY_DELAY_MS);
+    delivered.release_held()?;
     conn.flush()?;
     delivered.confirmed();
 
@@ -4466,7 +4487,7 @@ pub fn send_click_xtest_desktop_with_modifiers(
         }
         modifier_keycodes.push(keycode);
     }
-    let mut delivered = Delivered::default();
+    let mut delivered = Delivered::new(&conn);
     let gesture_result = (|| -> Result<()> {
         for &keycode in &modifier_keycodes {
             delivered.press(KEY_PRESS_EVENT, keycode, || {
@@ -4483,6 +4504,7 @@ pub fn send_click_xtest_desktop_with_modifiers(
             })?;
             // Confirm the press before queueing the corresponding release.
             press.check()?;
+            hold_unverified_tap(CLICK_DELAY_MS);
             conn.xtest_fake_input(BUTTON_RELEASE_EVENT, button, 0, root, x as i16, y as i16, 0)?
                 .check()?;
             delivered.released(BUTTON_RELEASE_EVENT, button);
@@ -4495,7 +4517,7 @@ pub fn send_click_xtest_desktop_with_modifiers(
     })();
 
     // Attempt all releases after a partial failure. Do not strand buttons or modifiers.
-    let release_result = delivered.release_held(&conn);
+    let release_result = delivered.release_held();
     // Complete queued modifier releases before the short-lived connection closes,
     // while preserving the primary gesture or cleanup error when one exists.
     let completion_result = (|| -> Result<()> {
@@ -4537,12 +4559,13 @@ pub fn send_scroll_xtest_desktop(x: i32, y: i32, direction: &str, amount: usize)
     let (conn, screen_num) = connect_x11_for_input()?;
     let root = conn.setup().roots[screen_num].root;
     admitted(|| conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x as i16, y as i16, 0))?;
-    let mut delivered = Delivered::default();
+    let mut delivered = Delivered::new(&conn);
     for _ in 0..amount.max(1) {
         delivered.press(BUTTON_PRESS_EVENT, button, || {
             conn.xtest_fake_input(BUTTON_PRESS_EVENT, button, 0, root, x as i16, y as i16, 0)
         })?;
         conn.xtest_fake_input(BUTTON_RELEASE_EVENT, button, 0, root, x as i16, y as i16, 0)?;
+        delivered.released(BUTTON_RELEASE_EVENT, button);
     }
     conn.flush()?;
     delivered.confirmed();
@@ -4577,7 +4600,7 @@ pub fn send_drag_xtest_desktop_with_modifiers(
     }
     let steps = steps.max(1);
     let delay = duration_ms / steps as u64;
-    let mut delivered = Delivered::default();
+    let mut delivered = Delivered::new(&conn);
 
     let gesture_result = (|| -> Result<()> {
         for &keycode in &modifier_keycodes {
@@ -4643,7 +4666,7 @@ pub fn send_drag_xtest_desktop_with_modifiers(
 
     // Always attempt to release the button and every modifier queued above,
     // including when a later motion request fails.
-    let mut cleanup_result = delivered.release_held(&conn);
+    let mut cleanup_result = delivered.release_held();
     if let Err(error) = conn.flush() {
         cleanup_result = cleanup_result.and(Err(error.into()));
     }
@@ -4725,26 +4748,35 @@ fn send_key_to_target(
             state,
             same_screen: true,
         };
-        admitted(|| conn.send_event(false, window, event_mask, event))
+        let send = || conn.send_event(false, window, event_mask, event);
+        if response_type == KEY_RELEASE_EVENT {
+            send().map_err(anyhow::Error::from)
+        } else {
+            admitted(send)
+        }
     };
 
     let mut state_bits = 0u16;
-    for &(modifier_keycode, modifier_mask) in &modifier_keycodes {
-        send_key_event(
-            KEY_PRESS_EVENT,
-            modifier_keycode,
-            KeyButMask::from(state_bits),
-            EventMask::KEY_PRESS,
-        )?;
-        state_bits |= u16::from(modifier_mask);
-    }
-    let state = KeyButMask::from(state_bits);
-    send_key_event(KEY_PRESS_EVENT, keycode, state, EventMask::KEY_PRESS)?;
-    // Otherwise X11 receives both transitions together after the sleep.
-    conn.flush()?;
-    crate::interaction::pause(Duration::from_millis(KEY_DELAY_MS));
-    send_key_event(KEY_RELEASE_EVENT, keycode, state, EventMask::KEY_RELEASE)?;
-    for &(modifier_keycode, modifier_mask) in modifier_keycodes.iter().rev() {
+    let mut pressed = 0;
+    let result = (|| -> Result<()> {
+        for &(modifier_keycode, modifier_mask) in &modifier_keycodes {
+            send_key_event(
+                KEY_PRESS_EVENT,
+                modifier_keycode,
+                KeyButMask::from(state_bits),
+                EventMask::KEY_PRESS,
+            )?;
+            state_bits |= u16::from(modifier_mask);
+            pressed += 1;
+        }
+        let state = KeyButMask::from(state_bits);
+        send_key_event(KEY_PRESS_EVENT, keycode, state, EventMask::KEY_PRESS)?;
+        conn.flush()?;
+        crate::interaction::pause(Duration::from_millis(KEY_DELAY_MS));
+        send_key_event(KEY_RELEASE_EVENT, keycode, state, EventMask::KEY_RELEASE)?;
+        Ok(())
+    })();
+    for &(modifier_keycode, modifier_mask) in modifier_keycodes[..pressed].iter().rev() {
         send_key_event(
             KEY_RELEASE_EVENT,
             modifier_keycode,
@@ -4755,6 +4787,7 @@ fn send_key_to_target(
     }
     // Deliver releases before closing the connection, even without a key remap.
     conn.get_input_focus()?.reply()?;
+    result?;
 
     // If we borrowed a spare keycode for this keysym, give the target client a
     // moment to translate the synthetic event under the temporary mapping before
@@ -4872,16 +4905,17 @@ mod admission_tests {
         admitted(|| -> Result<()> { panic!("queued past the deadline") }).unwrap_err();
     }
 
-    #[test]
-    fn a_drag_abandoned_after_its_press_still_releases_the_button() {
-        use std::io::{BufRead, BufReader};
-        struct Server(std::process::Child);
-        impl Drop for Server {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
+    use std::io::{BufRead, BufReader};
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
+    }
+
+    fn private_display() -> (Server, String) {
         let mut server = Server(
             std::process::Command::new("Xvfb")
                 .args(["-displayfd", "1", "-nolisten", "tcp"])
@@ -4895,6 +4929,49 @@ mod admission_tests {
             .read_line(&mut number)
             .unwrap();
         let display = format!(":{}", number.trim());
+        (server, display)
+    }
+
+    #[test]
+    fn a_veto_between_presses_releases_the_admitted_modifier() -> Result<()> {
+        use cua_driver_core::desktop_state::{Dispatch, Mode, Window as Target, Worker};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (_server, display) = private_display();
+        let (conn, screen) = RustConnection::connect(Some(&display))?;
+        let root = conn.setup().roots[screen].root;
+        conn.set_input_focus(InputFocus::PARENT, root, x11rb::CURRENT_TIME)?;
+        let target = Target {
+            pid: std::process::id(),
+            id: root.into(),
+        };
+        let worker = Worker::begin(target, target, Mode::Active, |_| Ok(()))?;
+        worker.validate(|| {
+            anyhow::ensure!(conn.get_input_focus()?.reply()?.focus == root);
+            Ok(())
+        })?;
+        let key = conn.get_modifier_mapping()?.reply()?.keycodes[0];
+        let held = || -> Result<bool> {
+            Ok(conn.query_keymap()?.reply()?.keys[usize::from(key / 8)] & (1 << (key % 8)) != 0)
+        };
+        assert!(!held()?);
+        worker.run(|| {
+            let mut keys = Delivered::new(&conn);
+            keys.press(KEY_PRESS_EVENT, key, || {
+                conn.xtest_fake_input(KEY_PRESS_EVENT, key, 0, x11rb::NONE, 0, 0, 0)
+            })?;
+            assert!(held()?);
+            Dispatch::current().interrupt("test cancellation");
+            keys.press::<()>(KEY_PRESS_EVENT, key, || panic!("queued after cancellation"))
+                .unwrap_err();
+            Ok(())
+        })?;
+        assert!(!held()?, "Shift was still down after the interrupted chord");
+        Ok(())
+    }
+
+    #[test]
+    fn a_drag_abandoned_after_its_press_still_releases_the_button() {
+        let (_server, display) = private_display();
         let _display = crate::test_env::x11_display(&display);
         let action = action::Action::new(Duration::from_secs(60));
         let dragging = {

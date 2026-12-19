@@ -369,7 +369,7 @@ public final class SystemSSHClient: Sendable {
         recursive: Bool,
         timeout: TimeInterval = 600
     ) throws {
-        let remoteEndpoint = remoteScpEndpoint(path: remotePath)
+        let remoteEndpoint = remoteScpEndpoint(path: remotePath, upload: upload)
         let sources: [String]
         let destination: String
         if upload {
@@ -427,10 +427,16 @@ public final class SystemSSHClient: Sendable {
         }
     }
 
-    /// Build the `user@host:path` endpoint for scp, quoting the remote path so
-    /// the guest shell preserves spaces and other special characters.
-    func remoteScpEndpoint(path: String) -> String {
-        "\(user)@\(host):\(Self.shellQuote(path))"
+    /// Build the endpoint for scp's SFTP transport. Process passes it as one argument,
+    /// so a destination path needs no shell quoting. Remote sources are globbed by scp.
+    func remoteScpEndpoint(path: String, upload: Bool) -> String {
+        let remotePath = upload ? path : path.unicodeScalars.reduce(into: "") { result, scalar in
+            if "\\*?[]".unicodeScalars.contains(scalar) {
+                result.append("\\")
+            }
+            result.unicodeScalars.append(scalar)
+        }
+        return "\(user)@\(host):\(remotePath)"
     }
 
     /// Build scp arguments for a general host ↔ guest file transfer.

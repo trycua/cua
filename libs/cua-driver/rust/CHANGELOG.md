@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.78.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.78.0...cua-driver-rs-v0.78.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **cua-driver:** fall back to GetRole when GetRoleName is unavailable ([#9803](https://github.com/trycua/cua/issues/9803)) ([3136fce](https://github.com/trycua/cua/commit/3136fce66b406ef71c8ec413abec2c6dd7426c64))
+
 ## [0.78.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.77.2...cua-driver-rs-v0.78.0) (2026-12-19)
 
 

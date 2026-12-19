@@ -19,7 +19,7 @@ vars == <<lane, desktop, ticket, audit>>
 Open == phase \in {"Ready", "Checked", "Sent"}
 Prior == IF mode = "active" THEN "target" ELSE "prior"
 Owes == focus # Prior /\ priorSafe /\ ~menu
-        /\ (mode # "background" \/ focus = "target")
+        /\ (mode # "background" \/ focus \in {"target","dialog"})
 Wall == 3
 Gap == 2
 Init ==
@@ -35,7 +35,7 @@ Init ==
 \* return. A modal over the *prior* blocks a restore to that prior. A switch
 \* to a third app retires the background guard. Loss of the feeder also vetoes.
 Publish(e) ==
-    /\ phase \in {"Ready","Checked","Sent","Yield"} /\ published < 2
+    /\ phase \in {"Ready","Checked","Sent","Yield","Watching"} /\ published < 2
     /\ published' = published + 1
     /\ epoch' = IF Mutation = "skip_event" THEN epoch ELSE epoch + 1
     /\ focus' = CASE e = "steal" -> "other"
@@ -79,8 +79,18 @@ Drain ==
     /\ UNCHANGED <<mode, sends, clock, cause, desktop, ticket, audit>>
 Stop(reason) ==
     /\ Open /\ cause = "" /\ cause' = reason
-    /\ phase' = IF Mutation = reason THEN phase ELSE "Yield"
+    /\ phase' = IF Mutation = reason THEN phase
+                ELSE IF mode = "background" /\ reason = "end" /\ ~worker /\ sends > 0
+                     THEN "Watching" ELSE "Yield"
     /\ UNCHANGED <<mode, worker, sends, clock, desktop, ticket, audit>>
+\* A quiet background action can return without occupying the input lane.
+\* A new action, user intent or expiry disarms the passive reaction. An
+\* already delivered focus loss instead goes through the normal drain.
+Retire ==
+    /\ phase = "Watching" /\ result' = "retired"
+    /\ phase' = IF Mutation = "reuse_guard" THEN "Yield" ELSE "Done"
+    /\ UNCHANGED <<mode, worker, sends, clock, cause, desktop, ticket,
+                   used, delivered, request>>
 Tick ==
     /\ Open /\ mode = "borrowed" /\ age < Wall
     /\ age' = age + 1 /\ idle' = idle + 1
@@ -117,7 +127,7 @@ Timeout ==
     /\ UNCHANGED <<mode, worker, sends, clock, cause, published, epoch, menu, priorSafe,
                    painted, ticket, used, delivered, request>>
 Done == phase = "Done" /\ UNCHANGED vars
-Next == Check \/ Send \/ Refuse \/ Drain \/ Damage \/ Tick
+Next == Check \/ Retire \/ Send \/ Refuse \/ Drain \/ Damage \/ Tick
         \/ Stop("cancel") \/ Stop("error") \/ Stop("end")
         \/ (\E e \in {"steal","target","modal","menu","dismiss","closed","structure","disconnect"} : Publish(e))
         \/ Cleanup \/ Reply(Prior) \/ Reply("other") \/ Timeout \/ Done
@@ -130,10 +140,11 @@ WallBound == Open /\ mode = "borrowed" => age < Wall
 IdleBound == Open /\ mode = "borrowed" => idle < Gap
 InterruptionLatched == cause # "" => ~Open
 NoLateInput == used # "revoked"
-DrainBeforeCleanup == phase \in {"Restoring","Done"} => ~worker
+DrainBeforeCleanup == phase \in {"Watching","Restoring","Done"} => ~worker
 RestoreOwed == result = "yielded" => ~Owes
 ProtectMenu == phase = "Restoring" => ~menu
 ProtectPrior == phase = "Restoring" => priorSafe
 MatchingConfirmation == result = "confirmed" => focus = Prior /\ epoch > request
-BackgroundGuard == phase = "Restoring" /\ request = epoch /\ mode = "background" => focus = "target"
+BackgroundGuard == phase = "Restoring" /\ request = epoch /\ mode = "background" => focus \in {"target","dialog"}
+RetiredGuardIsInert == result = "retired" => phase = "Done"
 ====

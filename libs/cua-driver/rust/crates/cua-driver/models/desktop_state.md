@@ -14,6 +14,9 @@ stateDiagram-v2
   Checked --> Revoked: stale proof, stop, interruption or deadline
   InFlight --> Ready: worker returned
   InFlight --> Revoked: end, interruption or deadline
+  Ready --> Watching: quiet background return
+  Watching --> Released: superseded or expired
+  Watching --> Revoked: delayed activation
   Revoked --> Restoring: drained and safe to restore
   Revoked --> Released: drained, no safe restore due
   Restoring --> Released: matching readback or explicit timeout
@@ -26,10 +29,10 @@ an unconfirmed outcome.
 
 ## Verification before implementation
 
-EveryState 0.3.1 and Java TLC 2.19 (tla2tools 1.7.4) each generated 54,622
-states, visited 24,576 distinct states and completed at depth 17 with an
-empty queue. Both checked deadlocks. All 13 invariants held. Both rejected
-each of the 20 mutations with exit 12 and the named invariant. The negative
+EveryState 0.3.1 and Java TLC 2.19 (tla2tools 1.7.4) each generated 55,224
+states, visited 24,846 distinct states and completed at depth 17 with an
+empty queue. Both checked deadlocks. All 14 invariants held. Both rejected
+each of the 21 mutations with exit 12 and the named invariant. The negative
 configurations run the same full invariant list as the positive one.
 
 | Rule | Control suffix | Counterexample in the modified model |
@@ -51,6 +54,7 @@ configurations run the same full invariant list as the positive one.
 | MatchingConfirmation | stale_ack | Reuse a prior match from before the restore request. |
 | MatchingConfirmation | timeout_success | Report success on timeout. |
 | BackgroundGuard | foreign | A third app takes focus during background input and the guard overrides it. |
+| RetiredGuardIsInert | reuse_guard | Revive a passive guard that expired or was superseded. |
 
 From the repository root, with EveryState on PATH, run the following.
 The repository runner checks the TLC jar hash and the expected verdict in

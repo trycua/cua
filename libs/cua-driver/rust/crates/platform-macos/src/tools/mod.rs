@@ -4,7 +4,7 @@
 //! MCP tool implementations for macOS.
 
 mod agent_display;
-mod bring_to_front;
+pub(crate) mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
 mod click;
@@ -382,9 +382,7 @@ fn disabled_refusal(
     });
     if suggest_foreground {
         let reason = "the app is in the background, which disables some controls";
-        text.push_str(&format!(
-            ". If {reason}, retry with delivery_mode:\"foreground\""
-        ));
+        text.push_str(&format!(". Cause: {reason}"));
         structured["escalation"] =
             serde_json::json!({ "recommended": "foreground", "reason": reason });
     }
@@ -461,7 +459,7 @@ pub(crate) fn windowserver_connection_refusal(
         ),
         "background_unavailable",
         "the daemon has no valid WindowServer connection, so no-raise focus cannot work; \
-         run the app-bundle daemon, or retry with delivery_mode:\"foreground\".",
+         run the app-bundle daemon.",
         serde_json::json!({
             "reason": "windowserver_connection_invalid",
             "status": crate::input::skylight::WINDOWSERVER_INVALID_CONNECTION,

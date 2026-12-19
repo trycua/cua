@@ -111,22 +111,20 @@ pub(crate) fn pointer_reading_background_refusal(
     cua_driver_core::delivery::background_unavailable_result(
         format!(
             "Background pixel click is not available for pid {pid}: its {name} toolkit \
-             {why}. Retry this action with delivery_mode:\"foreground\"; Cua \
-             Driver will activate the window, move the pointer to the target, and click."
+             {why}."
         ),
         "background_unavailable",
         match toolkit {
             PointerReadingToolkit::Tk => {
                 "the target toolkit reads the hardware pointer position, which background \
-                 PID-routed events cannot move; retry with delivery_mode:\"foreground\"."
+                 PID-routed events cannot move."
             }
             PointerReadingToolkit::Vcl => {
-                "the target toolkit ignores background PID-routed mouse events; retry with \
-                 delivery_mode:\"foreground\"."
+                "the target toolkit ignores background PID-routed mouse events."
             }
             PointerReadingToolkit::GdkQuartz => {
                 "the target toolkit activates its app on a background press other than a left \
-                 click; use a left click, keys, or retry with delivery_mode:\"foreground\"."
+                 click; a left click or keys do not."
             }
         },
         serde_json::json!({
@@ -240,6 +238,28 @@ mod tests {
         assert_eq!(structured["toolkit"], "tk");
         assert_eq!(structured["event_kind"], "mouse_click");
         assert_eq!(structured["escalation"]["recommended"], "foreground");
+    }
+
+    #[test]
+    fn pointer_reading_refusals_give_the_foreground_advice_once() {
+        for toolkit in [
+            PointerReadingToolkit::Tk,
+            PointerReadingToolkit::Vcl,
+            PointerReadingToolkit::GdkQuartz,
+        ] {
+            let result = cua_driver_core::recovery_hint::assert_single_foreground_advice(
+                "click",
+                &serde_json::json!({"pid": 42, "window_id": 7}),
+                pointer_reading_background_refusal(42, toolkit, "mouse_click"),
+            );
+            let text = match &result.content[0] {
+                cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
+                _ => panic!("text content"),
+            };
+            let (message, next) = text.split_once("\nNext: ").expect("a Next line");
+            assert!(!message.contains("delivery_mode"), "{message}");
+            assert!(next.contains("only if the user allows"), "{next}");
+        }
     }
 
     #[test]

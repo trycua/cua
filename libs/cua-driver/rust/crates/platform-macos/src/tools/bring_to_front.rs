@@ -220,7 +220,7 @@ fn classify_exact_outcome(
     }
 }
 
-fn active_display_bounds() -> Vec<WindowBounds> {
+pub(crate) fn active_display_bounds() -> Vec<WindowBounds> {
     let Ok(displays) = CGDisplay::active_displays() else {
         return Vec::new();
     };
@@ -608,6 +608,13 @@ impl BringToFrontTool {
                 return exact_result(pid, window_id, "already_front", request_accepted, confirmed);
             }
 
+            if let Err(busy) = crate::user_gate::await_idle(
+                "bringing this window to the front",
+                crate::user_gate::Takes::Window,
+            ) {
+                return busy.result();
+            }
+
             // The persistent kCPSNoWindows request owns process activation
             // without broadly ordering every application window. The separate
             // kCPSUserGenerated sequence then makes only the requested window
@@ -654,6 +661,12 @@ impl BringToFrontTool {
             );
         }
 
+        if let Err(busy) = crate::user_gate::await_idle(
+            "bringing this app to the front",
+            crate::user_gate::Takes::Window,
+        ) {
+            return busy.result();
+        }
         let request_accepted = unsafe {
             app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
         };

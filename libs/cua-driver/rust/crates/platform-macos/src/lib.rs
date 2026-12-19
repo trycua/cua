@@ -76,6 +76,8 @@ pub mod terminal;
 #[cfg(target_os = "macos")]
 pub mod tools;
 #[cfg(target_os = "macos")]
+pub mod user_gate;
+#[cfg(target_os = "macos")]
 pub mod video_sckit;
 #[cfg(target_os = "macos")]
 pub mod virtual_display;

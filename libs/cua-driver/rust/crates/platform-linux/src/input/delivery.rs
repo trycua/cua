@@ -144,14 +144,9 @@ pub fn background_unavailable_error(
 ) -> cua_driver_core::protocol::ToolResult {
     let detail = reason.detail();
     cua_driver_core::delivery::background_unavailable_result(
-        format!(
-            "Background delivery is not available: {detail}. Retry this action with \
-             delivery_mode:\"foreground\"; Cua Driver will activate the target window, \
-             confirm it holds the input focus, and deliver real input to it."
-        ),
+        format!("Background delivery is not available: {detail}."),
         reason.code(),
-        "background input is unavailable on this surface; retry this \
-         action with delivery_mode:\"foreground\".",
+        "background input is unavailable on this surface",
         serde_json::json!({ "detail": detail }),
     )
 }
@@ -186,7 +181,24 @@ mod tests {
             .join("\n");
         assert!(!text.contains("XTest"));
         assert!(!text.contains("X11"));
-        assert!(text.contains("delivery_mode:\"foreground\""));
+        // The foreground advice is written once, in the `Next:` line the
+        // dispatch seam adds, not in the refusal message.
+        assert!(!text.contains("delivery_mode"), "{text}");
+        let annotated = cua_driver_core::recovery_hint::assert_single_foreground_advice(
+            "click",
+            &serde_json::json!({"pid": 1, "window_id": 2}),
+            background_unavailable_error(BackgroundUnavailable::FocusedInputOnly),
+        );
+        let annotated_text = match &annotated.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
+            _ => panic!("text content"),
+        };
+        assert_eq!(
+            annotated_text
+                .matches("delivery_mode:\"foreground\"")
+                .count(),
+            1
+        );
     }
 
     #[test]

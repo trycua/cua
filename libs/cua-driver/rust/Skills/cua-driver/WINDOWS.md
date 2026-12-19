@@ -86,7 +86,7 @@ costlier path; only use it for surfaces with no UIA peer.
     "target_class": "Chrome_WidgetWin_1",
     "event_kind": "mouse_click",
     "escalation": { "recommended": "foreground", "reason": "occluded / known-dropped event kind" },
-    "suggestion": "Retry this action with delivery_mode:\"foreground\"."
+    "suggestion": "Retry with delivery_mode:\"foreground\" only if the user allows the window to come forward."
   }
 }
 ```

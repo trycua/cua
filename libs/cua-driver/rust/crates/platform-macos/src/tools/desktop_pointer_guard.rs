@@ -126,9 +126,7 @@ pub(crate) fn refusal_for(
     }
     let message = format!(
         "{lead} Use a window target instead: target {{kind:\"window\", pid:{pid}, \
-         window_id:{wid}}} with x,y in that window's screenshot pixels{move_note}. Retry with \
-         delivery_mode:\"foreground\" only when nobody is using this screen or the user agreed \
-         to hand over the pointer.",
+         window_id:{wid}}} with x,y in that window's screenshot pixels{move_note}.",
         pid = under.pid,
         wid = under.window_id,
         move_note = if tool == "move_cursor" {
@@ -244,12 +242,22 @@ mod tests {
             let message = text(&refusal);
             assert!(message.starts_with(tool), "{message}");
             assert!(message.contains("target {kind:\"window\", pid:4242, window_id:77}"));
-            assert!(message.contains("delivery_mode:\"foreground\" only when"));
-            let structured = refusal.structured_content.unwrap();
+            assert!(!message.contains("delivery_mode"), "{message}");
+            let structured = refusal.structured_content.clone().unwrap();
             assert_eq!(structured["code"], "background_unavailable");
             assert_eq!(structured["event_kind"], kind);
             assert_eq!(structured["escalation"]["recommended"], "foreground");
             assert_eq!(structured["window"]["pid"], 4242);
+            let annotated = cua_driver_core::recovery_hint::assert_single_foreground_advice(
+                tool,
+                &serde_json::json!({"x": 10, "y": 10}),
+                refusal,
+            );
+            let annotated = text(&annotated);
+            assert!(
+                annotated.contains("only if the user allows the pointer to move"),
+                "{annotated}"
+            );
         }
     }
 

@@ -56,6 +56,8 @@ mod raw;
 mod reaper;
 mod response;
 pub mod sentinel;
+#[cfg(target_os = "macos")]
+mod simulated_user;
 pub mod vertex;
 mod windows_setup;
 
@@ -72,6 +74,8 @@ pub use paths::{
 pub use raw::RawDriver;
 pub use reaper::{spawn_in_job, ChildReaper};
 pub use response::ToolResponse;
+#[cfg(target_os = "macos")]
+pub use simulated_user::SimulatedUser;
 
 use std::time::Duration;
 

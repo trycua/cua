@@ -38,7 +38,7 @@ use cua_driver_testkit::sentinel::{
     last_hid_key_at, run_with_background_oracles, run_with_background_oracles_allowing_raise,
     run_with_user_activity,
 };
-use cua_driver_testkit::{harness_app, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{harness_app, Driver, McpDriver, SimulatedUser, ToolResponse};
 
 fn harness_exe() -> PathBuf {
     if let Ok(p) = std::env::var("HARNESS_SWIFTUI_APP") {
@@ -508,17 +508,17 @@ fn user_activity_case(action: &str) -> cua_driver_testkit::e2e::CaseSpec {
 }
 
 /// A real key press at the HID layer, sent to whatever is frontmost (the
-/// sentinel) from its own daemon proxy, the way a user types into the window in
-/// front. The test process cannot post input itself (only the installed driver
-/// is granted that), so the driver stands in for the user's keyboard through
-/// its desktop-scope route, which posts at the HID tap. Returns the thread that
-/// sends it and, once the press is in the HID system state, when it happened
-/// (read back from that state, so no assertion depends on the call's latency).
-fn user_presses_a_key(driver: &McpDriver) -> (std::thread::JoinHandle<()>, std::time::Instant) {
+/// sentinel) by the simulated user: a second instance of the installed app, not
+/// the daemon under test. The driver's user gate does not count events its own
+/// process posted as the user's, so a user played through the daemon under test
+/// would be invisible to it. The test process cannot post input itself (only the
+/// installed app is granted that), so the second instance's desktop-scope route
+/// posts at the HID tap in its own process. Returns the thread that sends it
+/// and, once the press is in the HID system state, when it happened (read back
+/// from that state, so no assertion depends on the call's latency).
+fn user_presses_a_key(user: &SimulatedUser) -> (std::thread::JoinHandle<()>, std::time::Instant) {
     // Unrecorded: the user's keyboard is not a trajectory the report should expect.
-    let mut keyboard = driver
-        .spawn_peer_unrecorded()
-        .expect("start the user's daemon proxy");
+    let mut keyboard = user.hands();
     let keyboard = std::thread::spawn(move || {
         let key = keyboard.call(
             "press_key",
@@ -561,10 +561,12 @@ fn harness_swiftui_menu_button_waits_for_the_user_to_go_idle() {
                 native_id: wid,
             };
             let slack = Duration::from_millis(30);
+            // The user's hardware is not the daemon under test (see `user_presses_a_key`).
+            let user = SimulatedUser::start();
             let (typed_at, passed, raises) =
                 run_with_user_activity(driver, target, MENU_RAISE_ALLOWANCE, |driver, _user| {
                     let token = menu_create_token(driver, pid, wid);
-                    let (keyboard, typed_at) = user_presses_a_key(driver);
+                    let (keyboard, typed_at) = user_presses_a_key(&user);
                     assert!(
                         typed_at.elapsed() < Duration::from_millis(400),
                         "the premise failed: the press began {:?} after the user's key, not while \
@@ -621,6 +623,8 @@ fn harness_swiftui_menu_button_never_rises_while_the_user_types() {
                 native_id: wid,
             };
             let slack = Duration::from_millis(30);
+            // The user's hardware is not the daemon under test (see `user_presses_a_key`).
+            let user = SimulatedUser::start();
             // Longer than the press can wait (the bound) plus the idle threshold, with room
             // for the typing to start late.
             let typing_for = WAIT_BOUND + IDLE_THRESHOLD + Duration::from_secs(5);
@@ -633,9 +637,7 @@ fn harness_swiftui_menu_button_never_rises_while_the_user_types() {
                     // (its maximum delay) for longer than the driver waits: a
                     // user typing steadily, with no gap near the idle threshold.
                     let text = "x".repeat((typing_for.as_millis() / 200) as usize);
-                    let mut keyboard = driver
-                        .spawn_peer_unrecorded()
-                        .expect("start the typist's daemon proxy");
+                    let mut keyboard = user.hands();
                     let typist = {
                         let (typing, last_key) = (Arc::clone(&typing), Arc::clone(&last_key));
                         std::thread::spawn(move || {
@@ -690,8 +692,11 @@ fn harness_swiftui_menu_button_never_rises_while_the_user_types() {
                             first.raw
                         );
                         typist.join().expect("typist thread");
-                        // The user has stopped; the same press now goes through.
+                        // The user has stopped; the same press now goes through. The
+                        // check above read the window again, which retired the old
+                        // token, so the retry takes a fresh one.
                         std::thread::sleep(IDLE_THRESHOLD + Duration::from_millis(100));
+                        let token = menu_create_token(driver, pid, wid);
                         let retry = press_menu_button(driver, pid, wid, &token, true);
                         assert_menu_opened(driver, pid, wid, &retry);
                     } else {

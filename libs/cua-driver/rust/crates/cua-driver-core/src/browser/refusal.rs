@@ -15,6 +15,11 @@ use serde_json::Value;
 use crate::action_record::EscalationKind;
 use crate::protocol::ToolResult;
 
+/// Detail key naming a refused native tab-strip layout.
+pub const SETUP_TAB_STRIP_LAYOUT_KEY: &str = "setup_tab_strip_layout";
+/// [`SETUP_TAB_STRIP_LAYOUT_KEY`] value for Chrome's vertical (side) tab strip.
+pub const SIDE_TAB_STRIP_LAYOUT: &str = "side";
+
 /// Closed vocabulary of browser refusal codes. Additive-only: renaming
 /// or removing a code is a breaking change for consumers that branch on
 /// it.

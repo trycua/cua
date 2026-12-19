@@ -48,16 +48,20 @@ Init ==
 \* confirmed programmatic redirect with no intervening user activity can
 \* require compensation. "user" is a current selection with evidence of
 \* intervening user input, including choosing the guarded target itself.
-Publish(e) ==
+\* "clear" removes the foreground selection without identifying a
+\* successor. It invalidates the last read. An id-only menu or modal
+\* explicitly names the guarded window even if PID lookup failed.
+Publish(e, idOnly) ==
     /\ phase \in {"Ready","Checked","Sent","Yield","Watching"} /\ published < 2
     /\ e # "redirect" \/ mode = "background"
     /\ published' = published + 1
     /\ epoch' = IF Mutation = "skip_event" THEN epoch ELSE epoch + 1
     \* Only an already current proof may follow an unrelated notification.
     \* valid is an independent witness of a structural change since Check.
-    /\ valid' = (valid /\ e # "structure")
+    /\ valid' = (valid /\ e \notin {"structure","clear"})
     /\ ticket' = IF (ticket = epoch \/ Mutation = "launder")
-                    /\ (e = "unrelated" \/ (e = "structure" /\ Mutation = "reticket"))
+                    /\ (e = "unrelated" \/ (e = "structure" /\ Mutation = "reticket")
+                        \/ (e = "clear" /\ Mutation = "clear"))
                  THEN epoch + 1 ELSE ticket
     /\ focus' = CASE e = "steal" -> "other"
                   [] e = "user" -> "user"
@@ -69,8 +73,10 @@ Publish(e) ==
     /\ priorSafe' = (priorSafe /\ e # "closed" /\ ~(e = "modal" /\ mode = "active"))
     /\ LET loss == e \in {"steal","user","redirect","modal","disconnect","menu"}
                    \/ (e = "target" /\ mode = "background")
+           missed == idOnly /\ ((e = "menu" /\ Mutation = "menu_pid")
+                            \/ (e = "modal" /\ Mutation = "modal_pid"))
        IN /\ cause' = IF cause = "" /\ loss THEN e ELSE cause
-          /\ phase' = IF loss /\ ((e = "menu") \/ Mutation # e) THEN "Yield"
+          /\ phase' = IF loss /\ ~missed /\ ((e = "menu") \/ Mutation # e) THEN "Yield"
                       ELSE IF e = "target" /\ cause # "" /\ Mutation = "retry"
                       THEN "Ready" ELSE phase
     /\ delivered' = IF phase = "Sent" /\ e = "modal" THEN "owned" ELSE delivered
@@ -186,7 +192,8 @@ Acknowledge ==
 Done == phase = "Done" /\ UNCHANGED vars
 Next == Check \/ React("queued") \/ React("mapping") \/ WatchTick \/ Retire \/ Send \/ Refuse \/ Handoff \/ Drain \/ Damage \/ Tick
         \/ Stop("cancel") \/ Stop("error") \/ Stop("end")
-        \/ (\E e \in {"steal","user","redirect","target","modal","menu","dismiss","closed","structure","unrelated","disconnect"} : Publish(e))
+        \/ (\E e \in {"steal","user","redirect","target","modal","menu","dismiss","closed","structure","clear","unrelated","disconnect"} : Publish(e, FALSE))
+        \/ Publish("modal", TRUE) \/ Publish("menu", TRUE)
         \/ Cleanup \/ Reply(Prior) \/ Reply("other") \/ Timeout \/ Acknowledge \/ Done
 Spec == Init /\ [][Next]_vars
 

@@ -44,6 +44,10 @@ the application's reaction interval. A separate handback model
 covers a dialog that arrives after the prior is already active again.
 A second subscription check adds destruction after PID lookup fails and
 menu end notifications from a previous owner of the same native id.
+The final focus model includes a cleared selection and menu or modal
+events carrying only the target window id. These exercise existing states
+through additional transitions. A cleared selection invalidates a proof.
+A menu or modal on the guarded window latches an interruption.
 
 | Model | Generated | Distinct | Depth | Invariants | Mutations |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -53,14 +57,15 @@ menu end notifications from a previous owner of the same native id.
 | Target proof and worker handoff | 114,181 | 41,846 | 17 | 15 | 26 |
 | User selection during cleanup | 133,303 | 48,306 | 17 | 16 | 27 |
 | Initial subscription | 7,867 | 3,578 | 14 | 5 | 7 |
-| [Pending background activation](desktop_state.tla) | 142,165 | 51,246 | 17 | 19 | 30 |
+| Pending background activation | 142,165 | 51,246 | 17 | 19 | 30 |
+| [Admission with incomplete notifications](desktop_state.tla) | 161,317 | 51,246 | 17 | 19 | 33 |
 | [Subscription and frame ownership](desktop_watch.tla) | 173,075 | 77,598 | 14 | 6 | 10 |
 | [Late foreground dialog](desktop_handback.tla) | 1,253 | 583 | 9 | 10 | 12 |
 
 Both checkers finished each positive graph with an empty queue, no
 deadlocks and no violations. Each mutation failed with exit 12 and the
-named invariant. The first six rows record development runs. The last
-three are the current models, with 35 invariants and 52 controls in total.
+named invariant. The first seven rows record development runs. The last
+three are the current models, with 35 invariants and 55 controls in total.
 Each negative configuration checks its model’s full set of invariants.
 
 | Rule | Control suffix | Counterexample in the modified model |
@@ -68,11 +73,13 @@ Each negative configuration checks its model’s full set of invariants.
 | MonotoneEpoch | skip_event | Publish a structural event without advancing the epoch. |
 | FreshAtSend | skip_recheck | Check, receive a structural event, then use the old ticket. |
 | FreshAtSend | reticket | Promote a geometry change without rechecking the target. |
+| FreshAtSend | clear | Accept the previous focus proof after the native selection was cleared. |
 | FreshAtSend | launder | Let an unrelated event revive a stale proof. |
 | DamageIsNotDelivery | damage_receipt | Credit a repaint as delivery. |
 | WallBound | reset_clock | Send twice with gaps below the idle limit and stay open at the wall limit. |
 | IdleBound | heartbeat | Let two ticks elapse without sending and keep permission. |
 | InterruptionLatched | steal, modal, disconnect | Remain ready after the corresponding native event. |
+| InterruptionLatched | menu_pid, modal_pid | Ignore an event naming the target window when its PID was unavailable. |
 | InterruptionLatched | cancel, error | Remain ready when the request is cancelled or fails. |
 | InterruptionLatched | retry | Cancel, observe the target again and resume the interrupted program. |
 | NoLateInput | send_after_drop | Queue, cancel, then send from the surviving worker. |

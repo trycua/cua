@@ -18,8 +18,10 @@ audit == <<used, delivered, request, result>>
 vars == <<lane, desktop, ticket, audit>>
 Open == phase \in {"Ready", "Checked", "Sent"}
 Prior == IF mode = "active" THEN "target" ELSE "prior"
+BackgroundOwner == focus \in {"target","dialog"}
+                   \/ (focus = "redirect" /\ cause # "end")
 Owes == focus # Prior /\ priorSafe /\ ~menu
-        /\ (mode # "background" \/ focus \in {"target","dialog"})
+        /\ (mode # "background" \/ BackgroundOwner)
 Wall == 3
 Gap == 2
 Init ==
@@ -33,18 +35,22 @@ Init ==
 
 \* A delivered feeder event, including a transient theft followed by a
 \* return. A modal over the *prior* blocks a restore to that prior. A switch
-\* to a third app retires the background guard. Loss of the feeder also vetoes.
+\* to a third app retires the passive guard. During an in-flight request a
+\* confirmed programmatic redirect with no intervening user activity can
+\* require compensation. Unknown or active users are always "steal".
 Publish(e) ==
     /\ phase \in {"Ready","Checked","Sent","Yield","Watching"} /\ published < 2
+    /\ e # "redirect" \/ mode = "background"
     /\ published' = published + 1
     /\ epoch' = IF Mutation = "skip_event" THEN epoch ELSE epoch + 1
     /\ focus' = CASE e = "steal" -> "other"
+                  [] e = "redirect" -> "redirect"
                   [] e = "modal" -> "dialog"
                   [] e = "target" -> "target"
                   [] OTHER -> focus
     /\ menu' = (e = "menu" \/ (menu /\ e # "dismiss"))
     /\ priorSafe' = (priorSafe /\ e # "closed" /\ ~(e = "modal" /\ mode = "active"))
-    /\ LET loss == e \in {"steal","modal","disconnect","menu"}
+    /\ LET loss == e \in {"steal","redirect","modal","disconnect","menu"}
                    \/ (e = "target" /\ mode = "background")
        IN /\ cause' = IF cause = "" /\ loss THEN e ELSE cause
           /\ phase' = IF loss /\ ((e = "menu") \/ Mutation # e) THEN "Yield"
@@ -107,6 +113,7 @@ Cleanup ==
                       \/ (menu /\ Mutation = "menu")
                       \/ (~priorSafe /\ Mutation = "unsafe_prior")
                       \/ (mode = "background" /\ focus = "other" /\ Mutation = "foreign")
+                      \/ (focus = "redirect" /\ cause = "end" /\ Mutation = "passive_redirect")
        IN /\ phase' = IF restore THEN "Restoring" ELSE "Done"
           /\ request' = epoch
           /\ result' = IF restore THEN "" ELSE "yielded"
@@ -126,11 +133,19 @@ Timeout ==
     /\ focus' = IF Mutation = "stale_ack" THEN Prior ELSE focus
     /\ UNCHANGED <<mode, worker, sends, clock, cause, published, epoch, menu, priorSafe,
                    painted, ticket, used, delivered, request>>
+\* Only a joined cancellation can give an affirmative stop receipt. The
+\* outer transport can disconnect without a receipt. A timeout is unknown.
+Acknowledge ==
+    /\ cause = "cancel" /\ result # "stopped"
+    /\ (phase = "Done" /\ result # "timeout")
+       \/ (Mutation = "ack_busy" /\ worker)
+    /\ result' = "stopped"
+    /\ UNCHANGED <<lane, desktop, ticket, used, delivered, request>>
 Done == phase = "Done" /\ UNCHANGED vars
 Next == Check \/ Retire \/ Send \/ Refuse \/ Drain \/ Damage \/ Tick
         \/ Stop("cancel") \/ Stop("error") \/ Stop("end")
-        \/ (\E e \in {"steal","target","modal","menu","dismiss","closed","structure","disconnect"} : Publish(e))
-        \/ Cleanup \/ Reply(Prior) \/ Reply("other") \/ Timeout \/ Done
+        \/ (\E e \in {"steal","redirect","target","modal","menu","dismiss","closed","structure","disconnect"} : Publish(e))
+        \/ Cleanup \/ Reply(Prior) \/ Reply("other") \/ Timeout \/ Acknowledge \/ Done
 Spec == Init /\ [][Next]_vars
 
 MonotoneEpoch == epoch = published
@@ -145,6 +160,7 @@ RestoreOwed == result = "yielded" => ~Owes
 ProtectMenu == phase = "Restoring" => ~menu
 ProtectPrior == phase = "Restoring" => priorSafe
 MatchingConfirmation == result = "confirmed" => focus = Prior /\ epoch > request
-BackgroundGuard == phase = "Restoring" /\ request = epoch /\ mode = "background" => focus \in {"target","dialog"}
+BackgroundGuard == phase = "Restoring" /\ request = epoch /\ mode = "background" => BackgroundOwner
 RetiredGuardIsInert == result = "retired" => phase = "Done"
+CancellationDrained == result = "stopped" => phase = "Done" /\ ~worker
 ====

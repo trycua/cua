@@ -27,12 +27,23 @@ within a phase, including a worker draining after cancellation. Only the
 terminal state has an explicit self-loop. A timeout releases the lane with
 an unconfirmed outcome.
 
-## Verification before implementation
+## Verification history
 
-EveryState 0.3.1 and Java TLC 2.19 (tla2tools 1.7.4) each generated 55,224
-states, visited 24,846 distinct states and completed at depth 17 with an
-empty queue. Both checked deadlocks. All 14 invariants held. Both rejected
-each of the 21 mutations with exit 12 and the named invariant. The negative
+Both EveryState 0.3.1 and Java TLC 2.19 (tla2tools 1.7.4) ran with
+deadlock detection enabled. The first run preceded the Rust implementation.
+The second added passive background ownership. The last separates an
+in-flight programmatic redirect from a user's switch and models the Stop
+acknowledgement separately from revocation.
+
+| Model | Generated | Distinct | Depth | Invariants | Mutations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initial | 54,622 | 24,576 | 17 | 13 | 20 |
+| Passive guard | 55,224 | 24,846 | 17 | 14 | 21 |
+| Cancellation and redirect | 63,450 | 26,674 | 17 | 15 | 23 |
+
+Both checkers finished each positive graph with an empty queue, no
+deadlocks and no violations. Each mutation failed with exit 12 and the
+named invariant. The negative
 configurations run the same full invariant list as the positive one.
 
 | Rule | Control suffix | Counterexample in the modified model |
@@ -53,7 +64,9 @@ configurations run the same full invariant list as the positive one.
 | MatchingConfirmation | wrong_event | Accept a focus notification naming a different window. |
 | MatchingConfirmation | stale_ack | Reuse a prior match from before the restore request. |
 | MatchingConfirmation | timeout_success | Report success on timeout. |
-| BackgroundGuard | foreign | A third app takes focus during background input and the guard overrides it. |
+| BackgroundGuard | foreign | A user switches apps during background input and the guard overrides it. |
+| BackgroundGuard | passive_redirect | After the caller returns, the passive guard follows a redirect into another app. |
+| CancellationDrained | ack_busy | Acknowledge Stop while a native worker still owes cleanup. |
 | RetiredGuardIsInert | reuse_guard | Revive a passive guard that expired or was superseded. |
 
 From the repository root, with EveryState on PATH, run the following.
@@ -91,6 +104,12 @@ two focus replies. An unrelated reply can precede the matching one. The
 small clock uses three ticks for total time and two for idle time so that
 each limit can independently expire. These are ordering abstractions.
 Runtime deadlines use monotonic time and need real timer tests.
+
+The redirect event abstracts an in-flight background action followed by
+an app switch with positive evidence of no new user input. A third-party
+activation with unknown origin is a user switch. A passive guard has no
+authority to undo either kind of third-party activation. An affirmative
+Stop receipt requires a drained worker. A timeout can report uncertainty.
 
 The model assumes serialized publication and send admission, trustworthy
 native reads and an eventual opportunity to drain. It checks safety and

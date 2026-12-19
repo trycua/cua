@@ -13,6 +13,17 @@ use crate::element_query::Query;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+/// How finely [`WalkBudget::cap_time`] divides a pane’s budget: each sibling
+/// still to be walked holds back this fraction of the time left to its
+/// earlier siblings (1/64 per sibling, so a 16-child pane holds at most a
+/// quarter of the time at each level).
+const TIME_SLICES_PER_TIMEOUT: u32 = 64;
+
+/// The time cap in force before [`WalkBudget::cap_time`]; give it back to
+/// [`WalkBudget::restore_cap`] after walking the child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeCap(Option<Instant>);
+
 /// Why a walk stopped before it had visited every node it discovered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkStop {
@@ -71,6 +82,14 @@ pub struct WalkBudget {
     /// rows matching this query, counted by [`WalkBudget::observe_row`].
     query: Option<Query>,
     matched: usize,
+    /// Deadline for the subtree being walked, earlier than the walk's own
+    /// deadline by the time held for later siblings (see
+    /// [`WalkBudget::cap_time`]). Passing it refuses nodes in that subtree
+    /// only; the walk goes on with the next sibling.
+    cap: Option<Instant>,
+    /// Some node was refused by `cap`, so the tree is partial for lack of
+    /// time even if the walk's own deadline never passed.
+    capped: bool,
 }
 
 impl WalkBudget {
@@ -89,6 +108,8 @@ impl WalkBudget {
             stop: None,
             query: None,
             matched: 0,
+            cap: None,
+            capped: false,
         }
     }
 
@@ -123,6 +144,9 @@ impl WalkBudget {
             true
         } else if started.elapsed() >= self.timeout {
             self.stop = Some(WalkStop::Timeout);
+            true
+        } else if self.cap.is_some_and(|cap| Instant::now() >= cap) {
+            self.capped = true;
             true
         } else if self.node_budget_spent() {
             self.stop.get_or_insert(WalkStop::NodeBudget);
@@ -159,6 +183,34 @@ impl WalkBudget {
     /// Return `count` nodes held by [`WalkBudget::reserve`] to the budget.
     pub fn release(&mut self, count: usize) {
         self.reserved = self.reserved.saturating_sub(count);
+    }
+
+    /// Hold back time for `later_siblings` siblings not yet walked, before
+    /// walking the current one: its subtree must finish early enough to leave
+    /// each later sibling a share of the enclosing time budget.
+    /// Node shares ([`WalkBudget::reserve`]) do the same for `max_elements`,
+    /// but a query read holds no nodes, and a slow application can spend the
+    /// whole clock in an early list: an Open panel's file list ran out a
+    /// query read's `timeout_ms` before its Cancel and Open buttons.
+    /// Returns the cap to give back to [`WalkBudget::restore_cap`].
+    pub fn cap_time(&mut self, later_siblings: usize) -> TimeCap {
+        let saved = TimeCap(self.cap);
+        if self.time_bounded && later_siblings > 0 {
+            if let Some(started) = self.started {
+                let limit = self.cap.unwrap_or_else(|| started + self.timeout);
+                // Charging the full walk's slice at every depth could leave
+                // a nested pane no time before it even visits its first child.
+                let slice = (limit - started) / TIME_SLICES_PER_TIMEOUT;
+                let later = later_siblings.min(TIME_SLICES_PER_TIMEOUT as usize) as u32;
+                self.cap = Some(limit - slice * later);
+            }
+        }
+        saved
+    }
+
+    /// Give back the cap [`WalkBudget::cap_time`] replaced.
+    pub fn restore_cap(&mut self, saved: TimeCap) {
+        self.cap = saved.0;
     }
 
     /// Make `max_elements` bound the rows that match `query` rather than the
@@ -270,7 +322,7 @@ impl WalkBudget {
     pub fn outcome(&self) -> WalkOutcome {
         WalkOutcome {
             timeout_ms: self.timeout_ms,
-            stop: self.stop,
+            stop: self.stop.or(self.capped.then_some(WalkStop::Timeout)),
             nodes_visited: self.visited,
             nodes_pending: self.pending,
             elapsed_ms: self
@@ -389,6 +441,42 @@ pub fn truncation_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deep early sibling that runs into the time held for later siblings
+    /// is cut short, and the walk goes on to list the later siblings.
+    #[test]
+    fn time_held_for_later_siblings_stops_only_the_early_subtree() {
+        let mut budget = WalkBudget::new(64_000, 1_000);
+        budget.count_matches("OKButton");
+        assert!(budget.admit(), "pane");
+        let saved = budget.cap_time(2);
+        let start = budget.started.unwrap();
+        assert_eq!(budget.cap, Some(start + Duration::from_secs(62)));
+        assert!(budget.admit(), "first child, inside its cap");
+        // Expire just the subtree without relying on the scheduler.
+        budget.cap = Some(start);
+        assert!(!budget.admit(), "its subtree is past the held time");
+        budget.restore_cap(saved);
+        assert!(budget.admit(), "a later sibling still gets visited");
+        let outcome = budget.outcome();
+        assert_eq!(outcome.reason(), Some("timeout"));
+        assert_eq!((outcome.nodes_visited, outcome.nodes_pending), (3, 1));
+    }
+
+    #[test]
+    fn nested_panes_share_the_enclosing_budget() {
+        let mut budget = WalkBudget::new(64_000, 1_000);
+        budget.count_matches("OKButton");
+        assert!(budget.admit());
+        let start = budget.started.unwrap();
+        let outer = budget.cap_time(8);
+        let inner = budget.cap_time(8);
+        assert_eq!(budget.cap, Some(start + Duration::from_secs(49)));
+        budget.restore_cap(inner);
+        assert_eq!(budget.cap, Some(start + Duration::from_secs(56)));
+        budget.restore_cap(outer);
+        assert_eq!(budget.cap, None);
+    }
 
     #[test]
     fn node_budget_stops_and_counts_pending() {

@@ -21,7 +21,7 @@ use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read
 pub(crate) use super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
-use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
+use cua_driver_core::walk_budget::{TimeCap, WalkBudget, WalkOutcome};
 use std::time::Instant;
 
 /// Default maximum depth for AX tree walks. Deep menus and complex web views
@@ -554,7 +554,7 @@ fn walk_tree_with_web_content(
         // Walk each top-level child at depth 0.
         let shares = SiblingShares::reserve(&mut budget, false, walk_these.len());
         for (position, child) in walk_these.into_iter().enumerate() {
-            budget.release(shares.of(position));
+            let cap = shares.enter(&mut budget, position);
             walk_element(
                 child,
                 0,
@@ -570,6 +570,7 @@ fn walk_tree_with_web_content(
                 max_depth,
                 include_web_content,
             );
+            budget.restore_cap(cap);
         }
 
         // Release all top-level elements (copy_children / copy_ax_windows both retain).
@@ -959,7 +960,7 @@ unsafe fn walk_element(
         drop(attrs);
         let shares = SiblingShares::reserve(budget, in_web_content, children.len());
         for (position, child) in children.into_iter().enumerate() {
-            budget.release(shares.of(position));
+            let cap = shares.enter(budget, position);
             walk_element(
                 child,
                 depth,
@@ -975,6 +976,7 @@ unsafe fn walk_element(
                 max_depth,
                 include_web_content,
             );
+            budget.restore_cap(cap);
             CFRelease(child as CFTypeRef);
         }
         return;
@@ -1050,7 +1052,7 @@ unsafe fn walk_element(
         drop(attrs);
         let shares = SiblingShares::reserve(budget, in_web_content, children.len());
         for (position, child) in children.into_iter().enumerate() {
-            budget.release(shares.of(position));
+            let cap = shares.enter(budget, position);
             walk_element(
                 child,
                 child_depth,
@@ -1066,6 +1068,7 @@ unsafe fn walk_element(
                 max_depth,
                 include_web_content,
             );
+            budget.restore_cap(cap);
             CFRelease(child as CFTypeRef);
         }
         return;
@@ -1208,7 +1211,7 @@ unsafe fn walk_element(
     drop(attrs);
     let shares = SiblingShares::reserve(budget, in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {
-        budget.release(shares.of(position));
+        let cap = shares.enter(budget, position);
         walk_element(
             child,
             depth + 1,
@@ -1224,6 +1227,7 @@ unsafe fn walk_element(
             max_depth,
             include_web_content,
         );
+        budget.restore_cap(cap);
         CFRelease(child as CFTypeRef);
     }
 }
@@ -1250,16 +1254,38 @@ const MAX_SHARE_PER_SIBLING: usize = 8;
 struct SiblingShares {
     held: usize,
     children: usize,
+    /// Whether later children also hold time ([`WalkBudget::cap_time`]):
+    /// query reads of small native panes, where node shares do not apply.
+    timed: bool,
 }
 
 impl SiblingShares {
     fn reserve(budget: &mut WalkBudget, in_web_content: bool, children: usize) -> Self {
-        let held = if in_web_content || children > MAX_RESERVED_SIBLINGS {
+        let pane = !in_web_content && children <= MAX_RESERVED_SIBLINGS;
+        let held = if !pane {
             0
         } else {
             budget.reserve(children * MAX_SHARE_PER_SIBLING)
         };
-        Self { held, children }
+        let timed = pane && budget.counts_matches();
+        Self {
+            held,
+            children,
+            timed,
+        }
+    }
+
+    /// Release the child at `position`'s node share and hold time for the
+    /// children after it. Give the returned cap back to
+    /// [`WalkBudget::restore_cap`] once the child is walked.
+    fn enter(self, budget: &mut WalkBudget, position: usize) -> TimeCap {
+        budget.release(self.of(position));
+        let later = if self.timed {
+            self.children.saturating_sub(position + 1)
+        } else {
+            0
+        };
+        budget.cap_time(later)
     }
 
     /// The nodes held for the child at `position`; the walker releases them
@@ -1285,6 +1311,17 @@ fn is_web_content_role(role: &str) -> bool {
 mod sibling_reservation_tests {
     use super::{SiblingShares, MAX_RESERVED_SIBLINGS, MAX_SHARE_PER_SIBLING};
     use cua_driver_core::walk_budget::WalkBudget;
+
+    #[test]
+    fn only_native_query_panes_hold_time() {
+        let mut budget = WalkBudget::new(1_000, 250);
+        assert!(!SiblingShares::reserve(&mut budget, false, 5).timed);
+        budget.count_matches("OKButton");
+        assert!(SiblingShares::reserve(&mut budget, false, 5).timed);
+        assert!(!SiblingShares::reserve(&mut budget, true, 5).timed);
+        let list = SiblingShares::reserve(&mut budget, false, MAX_RESERVED_SIBLINGS + 1);
+        assert!(!list.timed);
+    }
 
     #[test]
     fn a_pane_holds_nodes_for_each_child_but_a_list_does_not() {

@@ -716,6 +716,34 @@ async fn a_name_lookup_reads_matching_rows_once_when_nothing_is_cut() {
 }
 
 #[tokio::test]
+async fn a_role_and_text_check_reads_the_whole_tree() {
+    // A check with `role` holds on the role alone; its `text` narrows
+    // nothing, so it cannot be the read's query.
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [{"expect": {"app": "Demo", "role": "button", "text": "No such text", "timeout_ms": 300}}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let reads = lookup_reads(&harness);
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert!(reads[0].get("query").is_none(), "{reads:?}");
+}
+
+#[tokio::test]
+async fn a_static_text_lookup_reads_the_whole_tree() {
+    // A query read can omit a static-text row that echoes its parent.
+    let harness = Harness::new();
+    harness
+        .run(json!({"steps": [{"expect": {"app": "Demo", "role": "statictext", "name": "Next", "timeout_ms": 0}}]}))
+        .await;
+    let reads = lookup_reads(&harness);
+    assert!(
+        reads.iter().all(|read| read.get("query").is_none()),
+        "{reads:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_cut_query_read_is_decided_by_the_uncapped_read() {
     let harness = Harness::new();
     // "Save as" matches by substring within the first 300 matching rows;

@@ -20,8 +20,8 @@ use super::{
         reveal_pointer_action_target_for, screenshot_scale, spawn_blocking_bounded,
         unavailable_chromium_background, unavailable_synthetic_pointer_background,
         unavailable_wayland_focused_input_background, unavailable_webkit_background,
-        window_local_to_screen, with_pixel_points, x11_pixel_click_no_focus_steal, AimedPoint,
-        PointerRoute, ToolState,
+        window_local_to_screen, with_pixel_points, x11_background_click,
+        x11_pixel_click_no_focus_steal, AimedPoint, PointerRoute, ToolState,
     },
 };
 
@@ -184,7 +184,16 @@ impl Tool for RightClickTool {
                                     }
                                 });
                             }
-                            x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, lxi, lyi, 3, 1)
+                            x11_background_click(pid, || {
+                                x11_pixel_click_no_focus_steal(
+                                    &cursor_id_for_task,
+                                    xid,
+                                    lxi,
+                                    lyi,
+                                    3,
+                                    1,
+                                )
+                            })
                         },
                     )
                     .await;
@@ -296,25 +305,22 @@ impl Tool for RightClickTool {
                             // Real XTest right-click at the screen point (synthetic
                             // XSendEvent is dropped by GTK/Qt; MPX needs /dev/uinput).
                             // Mirrors the single-click foreground path.
-                            if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64)
-                            {
-                                crate::input::send_click_xtest_desktop(
-                                    sx.round() as i32,
-                                    sy.round() as i32,
-                                    3,
-                                    1,
-                                )?;
-                                return Ok(());
-                            }
-                            x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 3, 1)
-                                .map(|_| ())
+                            let (sx, sy) = window_local_to_screen(xid, xi as f64, yi as f64)?;
+                            crate::input::send_click_xtest_desktop(
+                                sx.round() as i32,
+                                sy.round() as i32,
+                                3,
+                                1,
+                            )
                         },
                     )
                     .map(|((), report)| PointerRoute::Foreground {
                         menu_open: report.menu_open,
                     });
                 }
-                x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 3, 1)
+                x11_background_click(pid, || {
+                    x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 3, 1)
+                })
             },
         )
         .await;

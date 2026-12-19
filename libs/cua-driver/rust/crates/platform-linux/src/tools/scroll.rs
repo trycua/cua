@@ -830,7 +830,7 @@ impl Tool for ScrollTool {
                     )
                     .map(|(value, _report)| value)
                 } else {
-                    x11_scroll()
+                    crate::input::focus_guard::guarded(Some(pid), x11_scroll).map(|((), _)| ())
                 }
             },
         )

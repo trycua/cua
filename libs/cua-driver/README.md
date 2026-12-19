@@ -1,6 +1,6 @@
 # Cua Driver
 
-Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS apps without stealing focus.
+Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS, Windows, and Linux apps without stealing focus.
 
 See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the modern
 stdio profile, legacy compatibility, bundled skill resources, and HTTP limits.

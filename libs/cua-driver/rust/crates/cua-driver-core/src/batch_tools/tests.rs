@@ -234,6 +234,31 @@ async fn every_step_but_the_last_is_paced_as_a_batched_step() {
     );
 }
 
+#[tokio::test]
+async fn an_observer_survives_one_step_batches_without_changing_the_wire_call() {
+    use crate::step_pacing::StepPacing::{Batched, Single};
+    let harness = Harness::new();
+    let args = json!({"steps":[{"press_key":{"pid":43,"window_id":7}}]});
+    crate::window_observation::with_observer(async {
+        for _ in 0..4 {
+            let result = harness.run(args.clone()).await;
+            assert_ne!(result.is_error, Some(true), "{}", text(&result));
+            assert!(harness.last("press_key").get("post_action_wait").is_none());
+        }
+    })
+    .await;
+    let result = harness.run(args).await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let actual: Vec<_> = harness
+        .pacings
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, pacing)| *pacing)
+        .collect();
+    assert_eq!(actual, [Batched, Batched, Batched, Batched, Single]);
+}
+
 /// #5617: a step names a window id above 2^53 - 1 by the decimal string the
 /// MCP boundary emitted for it; the step and the end observation of that
 /// window both run against the exact `u64`.

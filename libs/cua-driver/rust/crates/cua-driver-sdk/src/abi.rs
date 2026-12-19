@@ -663,6 +663,9 @@ where
         use platform_windows::input::mouse::ClickAnchor;
         ClickAnchor::scope(ClickAnchor::current(), future)
     };
+    // Task locals do not cross either spawn. Carry the caller's observation
+    // policy to the operation itself, never to its completion callback.
+    let future = cua_driver_core::window_observation::ObservationContext::current().scope(future);
     executor.spawn(async move {
         // A nested task converts a native panic into a JoinError so it cannot
         // unwind through either the callback or the exported C function.
@@ -2038,6 +2041,33 @@ mod tests {
             cua_driver_operation_release_v1(&mut operation);
         }
         assert!(operation.is_null());
+    }
+
+    #[tokio::test]
+    async fn observation_is_carried_to_only_the_watched_native_operation() {
+        use cua_driver_core::step_pacing::{self, StepPacing};
+        use cua_driver_core::window_observation::with_observer;
+        let dispatch = |expected| async move {
+            let (sender, receiver) = oneshot::channel();
+            let context = Box::into_raw(Box::new(CallbackContext { sender })).cast::<c_void>();
+            let mut operation = spawn_completion(
+                abi_executor().unwrap().handle().clone(),
+                step_pacing::scope(StepPacing::Single, async move {
+                    Ok((step_pacing::current() == expected).to_string())
+                }),
+                rust_completion,
+                context,
+            )
+            .unwrap();
+            let completed = receiver.await.unwrap();
+            unsafe { cua_driver_operation_release_v1(&mut operation) };
+            assert_eq!(completed.status, CuaDriverStatus::Ok);
+            assert_eq!(completed.result, "true");
+        };
+        tokio::join!(
+            with_observer(dispatch(StepPacing::Batched)),
+            dispatch(StepPacing::Single)
+        );
     }
 
     #[cfg(target_os = "windows")]

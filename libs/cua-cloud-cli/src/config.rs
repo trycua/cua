@@ -247,18 +247,51 @@ pub fn is_staging(flag_staging: bool, cua_env: Option<&str>, cfg: &CloudConfig) 
         .is_some_and(|v| v.eq_ignore_ascii_case("staging"))
 }
 
-/// Return the OIDC issuer URL for the selected environment.
-pub fn oidc_issuer(staging: bool) -> String {
-    if let Ok(override_url) = std::env::var("CUA_OIDC_ISSUER")
-        && !override_url.trim().is_empty()
-    {
-        return override_url.trim().trim_end_matches('/').to_string();
+/// Validate that `raw` is an `https://` URL or a loopback `http://` URL.
+pub fn validate_https_or_loopback_url(raw: &str, label: &str) -> Result<Url> {
+    let parsed = Url::parse(raw)
+        .map_err(|e| CliError::InvalidArg(format!("invalid {label} URL '{raw}': {e}")))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            let is_local = parsed.host().is_some_and(|host| match host {
+                url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            });
+            if !is_local {
+                return Err(CliError::InvalidArg(format!(
+                    "invalid {label} URL '{raw}': plaintext http is only allowed for loopback addresses"
+                )));
+            }
+        }
+        scheme => {
+            return Err(CliError::InvalidArg(format!(
+                "invalid {label} URL '{raw}': unsupported scheme '{scheme}'"
+            )));
+        }
     }
-    if staging {
-        STAGING_OIDC_ISSUER.to_string()
+    Ok(parsed)
+}
+
+/// Return the validated OIDC issuer URL for the selected environment.
+pub fn oidc_issuer(staging: bool) -> Result<String> {
+    let override_url = std::env::var("CUA_OIDC_ISSUER").ok();
+    oidc_issuer_from(override_url.as_deref(), staging)
+}
+
+fn oidc_issuer_from(override_url: Option<&str>, staging: bool) -> Result<String> {
+    if let Some(raw) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_https_or_loopback_url(raw, "CUA_OIDC_ISSUER")?;
+        return Ok(raw.trim_end_matches('/').to_string());
+    }
+    let default = if staging {
+        STAGING_OIDC_ISSUER
     } else {
-        PROD_OIDC_ISSUER.to_string()
-    }
+        PROD_OIDC_ISSUER
+    };
+    validate_https_or_loopback_url(default, "OIDC issuer")?;
+    Ok(default.to_string())
 }
 
 /// Resolve the base API URL from `--api-base` / `CUA_API_BASE` or `<org>.mac[.staging].cua.sh`.
@@ -268,31 +301,7 @@ pub fn resolve_api_base(
     staging: bool,
 ) -> Result<String> {
     if let Some(raw) = api_base_override.map(str::trim).filter(|s| !s.is_empty()) {
-        let parsed = Url::parse(raw)
-            .map_err(|e| CliError::InvalidArg(format!("invalid --api-base URL '{raw}': {e}")))?;
-        match parsed.scheme() {
-            "https" => {}
-            "http" => {
-                let is_local = parsed.host_str().is_some_and(|h| {
-                    h == "localhost"
-                        || h == "127.0.0.1"
-                        || h == "::1"
-                        || h == "[::1]"
-                        || h.parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback())
-                });
-                if !is_local {
-                    return Err(CliError::InvalidArg(format!(
-                        "invalid --api-base URL '{raw}': plaintext http is only allowed for loopback addresses"
-                    )));
-                }
-            }
-            scheme => {
-                return Err(CliError::InvalidArg(format!(
-                    "invalid --api-base URL '{raw}': unsupported scheme '{scheme}'"
-                )));
-            }
-        }
+        validate_https_or_loopback_url(raw, "--api-base")?;
         return Ok(raw.trim_end_matches('/').to_string());
     }
 
@@ -355,6 +364,33 @@ mod tests {
         );
         assert!(resolve_api_base(Some("http://example.com"), None, false).is_err());
         assert!(resolve_api_base(None, None, false).is_err());
+    }
+
+    #[test]
+    fn oidc_issuer_enforces_https_or_loopback() {
+        assert_eq!(oidc_issuer_from(None, false).unwrap(), PROD_OIDC_ISSUER);
+        assert_eq!(oidc_issuer_from(None, true).unwrap(), STAGING_OIDC_ISSUER);
+        assert_eq!(
+            oidc_issuer_from(Some("https://idp.example.com/realm/"), false).unwrap(),
+            "https://idp.example.com/realm"
+        );
+        assert_eq!(
+            oidc_issuer_from(Some("http://127.0.0.1:8080/"), false).unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            oidc_issuer_from(Some("http://localhost:8080"), false).unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            oidc_issuer_from(Some("http://[::1]:8080/"), false).unwrap(),
+            "http://[::1]:8080"
+        );
+        assert!(oidc_issuer_from(Some("http://idp.example.com"), false).is_err());
+        assert!(oidc_issuer_from(Some("http://127.0.0.1.example.com"), false).is_err());
+        assert!(oidc_issuer_from(Some("http://localhost.example.com"), false).is_err());
+        assert!(oidc_issuer_from(Some("ftp://idp.example.com"), false).is_err());
+        assert!(oidc_issuer_from(Some("file:///etc/passwd"), false).is_err());
     }
 
     #[test]

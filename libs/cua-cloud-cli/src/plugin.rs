@@ -147,14 +147,6 @@ pub struct LookupOptions<'a> {
 
 impl LookupOptions<'static> {
     pub fn host() -> Self {
-        #[cfg(target_os = "linux")]
-        static FALLBACKS: &[&str] = &[LINUX_SPACES_FALLBACK];
-        #[cfg(target_os = "macos")]
-        static FALLBACKS: &[&str] = &[MACOS_SPACES_FALLBACK];
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        static FALLBACKS: &[&str] = &[];
-
-        let _ = FALLBACKS;
         Self {
             windows_mode: cfg!(windows),
             linux_spaces_guard: cfg!(target_os = "linux"),

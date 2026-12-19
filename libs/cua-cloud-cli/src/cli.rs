@@ -81,7 +81,6 @@ pub enum Command {
     Rm(RmArgs),
 
     /// Bridge stdio MCP to Cua Cloud's remote /mcp endpoint, or print client config.
-    #[command(alias = "serve-mcp")]
     Mcp(McpArgs),
 
     /// Dispatch unknown subcommands to legacy forwarding or cua-<subcmd> plugins.

@@ -18,7 +18,7 @@ const KEYCHAIN_ACCOUNT: &str = "default";
 const CREDENTIALS_FILE: &str = "cloud-credentials.json";
 
 /// Persisted OIDC login session (or cached M2M token).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredSession {
     pub access_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,6 +35,23 @@ pub struct StoredSession {
     /// Present only for cached `client_credentials` exchanges (never stores the secret).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+}
+
+impl std::fmt::Debug for StoredSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredSession")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("org", &self.org)
+            .field("issuer", &self.issuer)
+            .field("subject", &self.subject)
+            .field("client_id", &self.client_id)
+            .finish()
+    }
 }
 
 impl StoredSession {
@@ -401,5 +418,23 @@ mod tests {
             ..fresh
         };
         assert!(expiring.is_expired(30));
+    }
+
+    #[test]
+    fn stored_session_debug_redacts_tokens() {
+        let session = StoredSession {
+            access_token: "super-secret-access-token".into(),
+            refresh_token: Some("super-secret-refresh-token".into()),
+            expires_at: Some(12345),
+            org: Some("acme".into()),
+            issuer: Some("https://auth.example.com".into()),
+            subject: Some("user-1".into()),
+            client_id: Some("cid-1".into()),
+        };
+        let rendered = format!("{session:?}");
+        assert!(!rendered.contains("super-secret-access-token"));
+        assert!(!rendered.contains("super-secret-refresh-token"));
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(rendered.contains("acme"));
     }
 }

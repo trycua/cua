@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::sync::RwLock;
 use url::Url;
 
@@ -59,20 +59,27 @@ pub async fn run(ctx: &RuntimeContext, args: &McpArgs) -> Result<i32> {
     let mut notif_task: Option<tokio::task::JoinHandle<()>> = None;
 
     let stdin = tokio::io::stdin();
-    let mut lines = BufReader::new(stdin).lines();
+    let mut reader = BufReader::new(stdin);
 
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .map_err(|e| CliError::General(format!("failed to read stdin: {e}")))?
-    {
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_JSONRPC_LINE_BYTES)
+            .await
+            .map_err(|e| CliError::General(format!("failed to read stdin: {e}")))?
+        {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLong => {
+                let err_obj = jsonrpc_error_with_id(
+                    serde_json::Value::Null,
+                    -32602,
+                    "request exceeds 65536-byte limit",
+                );
+                write_stdout_line(&stdout_lock, &err_obj)?;
+                continue;
+            }
+            BoundedLine::Line(line) => line,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.len() > MAX_JSONRPC_LINE_BYTES {
-            let err_obj = jsonrpc_error(trimmed, -32602, "request exceeds 65536-byte limit");
-            write_stdout_line(&stdout_lock, &err_obj)?;
             continue;
         }
 
@@ -138,8 +145,7 @@ pub async fn run(ctx: &RuntimeContext, args: &McpArgs) -> Result<i32> {
             while let Some(chunk) = stream.next().await {
                 let chunk =
                     chunk.map_err(|e| CliError::Transport(format!("MCP SSE read error: {e}")))?;
-                let text = String::from_utf8_lossy(&chunk);
-                for ev in parser.push(&text) {
+                for ev in parser.push_bytes(&chunk) {
                     let payload = ev.data.trim();
                     if !payload.is_empty() {
                         write_stdout_line(&stdout_lock, payload)?;
@@ -233,12 +239,17 @@ fn spawn_notification_stream(
         let mut parser = SseParser::default();
         let mut stream = resp.bytes_stream();
         while let Some(Ok(chunk)) = stream.next().await {
-            let text = String::from_utf8_lossy(&chunk);
-            for ev in parser.push(&text) {
+            for ev in parser.push_bytes(&chunk) {
                 let payload = ev.data.trim();
                 if !payload.is_empty() && write_stdout_line(&stdout_lock, payload).is_err() {
                     return;
                 }
+            }
+        }
+        for ev in parser.finish() {
+            let payload = ev.data.trim();
+            if !payload.is_empty() && write_stdout_line(&stdout_lock, payload).is_err() {
+                return;
             }
         }
     })
@@ -253,11 +264,96 @@ fn write_stdout_line(lock: &Mutex<()>, line: &str) -> Result<()> {
         .map_err(|e| CliError::General(format!("failed to write stdout: {e}")))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+/// Read one line capped at `max_bytes` (excluding the trailing `\r?\n`) without
+/// buffering unbounded bytes in memory. When a line exceeds `max_bytes`, all
+/// remaining bytes up to the next `\n` (or EOF) are drained and discarded.
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    let limit = max_bytes.saturating_add(1);
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if oversized || buf.len() > max_bytes {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let segment = &available[..nl_pos];
+            if !oversized {
+                let is_crlf_split = segment.is_empty() && buf.last() == Some(&b'\r');
+                let content = if is_crlf_split {
+                    buf.pop();
+                    segment
+                } else {
+                    segment.strip_suffix(b"\r").unwrap_or(segment)
+                };
+                if buf.len().saturating_add(content.len()) > max_bytes {
+                    oversized = true;
+                } else {
+                    buf.extend_from_slice(content);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            return if oversized {
+                Ok(BoundedLine::TooLong)
+            } else {
+                String::from_utf8(buf)
+                    .map(BoundedLine::Line)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            };
+        }
+
+        let len = available.len();
+        if !oversized {
+            if buf.len() == limit {
+                // Previous chunk ended with a lone '\r' right at max_bytes + 1,
+                // and the next byte is not '\n', so this line exceeds the cap.
+                oversized = true;
+                buf = Vec::new();
+            } else {
+                let new_len = buf.len().saturating_add(len);
+                if new_len <= max_bytes || (new_len == limit && available.last() == Some(&b'\r')) {
+                    buf.extend_from_slice(available);
+                } else {
+                    oversized = true;
+                    buf = Vec::new();
+                }
+            }
+        }
+        reader.consume(len);
+    }
+
+    String::from_utf8(buf)
+        .map(BoundedLine::Line)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 fn jsonrpc_error(raw_req: &str, code: i64, message: &str) -> String {
     let id = serde_json::from_str::<serde_json::Value>(raw_req)
         .ok()
         .and_then(|v| v.get("id").cloned())
         .unwrap_or(serde_json::Value::Null);
+    jsonrpc_error_with_id(id, code, message)
+}
+
+fn jsonrpc_error_with_id(id: serde_json::Value, code: i64, message: &str) -> String {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -390,5 +486,79 @@ mod tests {
         assert!(toml_cfg.contains("[mcp_servers.cua_cloud]"));
         assert!(toml_cfg.contains("command = \"cua\""));
         assert!(toml_cfg.contains("\"--staging\""));
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_enforces_cap_and_drains_oversized_lines() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"pad\":\"");
+        input.extend(std::iter::repeat_n(b'a', MAX_JSONRPC_LINE_BYTES * 3));
+        input.extend_from_slice(b"\"}\n");
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+        // Oversized line with invalid UTF-8 and no trailing newline.
+        input.extend(std::iter::repeat_n(0xffu8, MAX_JSONRPC_LINE_BYTES + 128));
+
+        let mut reader = BufReader::new(input.as_slice());
+        assert_eq!(
+            read_bounded_line(&mut reader, MAX_JSONRPC_LINE_BYTES)
+                .await
+                .unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, MAX_JSONRPC_LINE_BYTES)
+                .await
+                .unwrap(),
+            BoundedLine::Line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, MAX_JSONRPC_LINE_BYTES)
+                .await
+                .unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, MAX_JSONRPC_LINE_BYTES)
+                .await
+                .unwrap(),
+            BoundedLine::Eof
+        );
+
+        let err: serde_json::Value = serde_json::from_str(&jsonrpc_error_with_id(
+            serde_json::Value::Null,
+            -32602,
+            "request exceeds 65536-byte limit",
+        ))
+        .unwrap();
+        assert_eq!(err["jsonrpc"], "2.0");
+        assert!(err["id"].is_null());
+        assert_eq!(err["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_handles_exact_limit_and_split_crlf() {
+        // Exact limit with LF, CRLF, and split CRLF across a 5-byte reader buffer.
+        let mut reader = BufReader::with_capacity(5, &b"abcd\nabcd\r\nabcde\nabcd\r"[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 4).await.unwrap(),
+            BoundedLine::Line("abcd".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 4).await.unwrap(),
+            BoundedLine::Line("abcd".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 4).await.unwrap(),
+            BoundedLine::TooLong
+        );
+        // Bare CR at EOF without LF counts as a 5th byte and exceeds cap 4.
+        assert_eq!(
+            read_bounded_line(&mut reader, 4).await.unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 4).await.unwrap(),
+            BoundedLine::Eof
+        );
     }
 }

@@ -240,26 +240,35 @@ pub struct SseEvent {
 }
 
 /// Incremental SSE parser for chunked HTTP responses.
+///
+/// Raw bytes are buffered up to each `\n` boundary before UTF-8 decoding so
+/// multi-byte characters split across TCP chunks are never corrupted.
 #[derive(Debug, Default)]
 pub struct SseParser {
-    buf: String,
+    buf: Vec<u8>,
     event: Option<String>,
     data_lines: Vec<String>,
 }
 
 impl SseParser {
-    /// Feed newly received UTF-8 bytes and return every completed SSE event.
+    /// Feed newly received UTF-8 text and return every completed SSE event.
     pub fn push(&mut self, chunk: &str) -> Vec<SseEvent> {
-        self.buf.push_str(chunk);
+        self.push_bytes(chunk.as_bytes())
+    }
+
+    /// Feed newly received raw bytes and return every completed SSE event.
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.find('\n') {
-            let mut line = self.buf.drain(..=pos).collect::<String>();
-            if line.ends_with('\n') {
-                line.pop();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut raw_line: Vec<u8> = self.buf.drain(..=pos).collect();
+            if raw_line.last() == Some(&b'\n') {
+                raw_line.pop();
             }
-            if line.ends_with('\r') {
-                line.pop();
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
             }
+            let line = String::from_utf8_lossy(&raw_line);
             self.process_line(&line, &mut out);
         }
         out
@@ -269,10 +278,11 @@ impl SseParser {
     pub fn finish(&mut self) -> Vec<SseEvent> {
         let mut out = Vec::new();
         if !self.buf.is_empty() {
-            let mut line = std::mem::take(&mut self.buf);
-            if line.ends_with('\r') {
-                line.pop();
+            let mut raw_line = std::mem::take(&mut self.buf);
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
             }
+            let line = String::from_utf8_lossy(&raw_line);
             self.process_line(&line, &mut out);
         }
         if !self.data_lines.is_empty() {
@@ -413,11 +423,21 @@ pub fn build_ws_request(
 }
 
 /// Client for the frozen Cua Cloud `/v1` API.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CloudClient {
     http: Client,
     base_url: String,
     bearer_token: String,
+}
+
+impl std::fmt::Debug for CloudClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudClient")
+            .field("http", &self.http)
+            .field("base_url", &self.base_url)
+            .field("bearer_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl CloudClient {
@@ -623,8 +643,7 @@ impl CloudClient {
         while let Some(chunk) = stream.next().await {
             let chunk =
                 chunk.map_err(|e| CliError::Transport(format!("stream read error: {e}")))?;
-            let text = String::from_utf8_lossy(&chunk);
-            for ev in parser.push(&text) {
+            for ev in parser.push_bytes(&chunk) {
                 on_event(ev)?;
             }
         }
@@ -722,6 +741,37 @@ mod tests {
                 data: "0".into(),
             }]
         );
+    }
+
+    #[test]
+    fn sse_parser_preserves_multibyte_utf8_split_across_chunks() {
+        let payload = "event: stdout\ndata: café 日本語 🚀\n\n".as_bytes();
+        let mut parser = SseParser::default();
+        let mut events = Vec::new();
+        for byte in payload {
+            events.extend(parser.push_bytes(std::slice::from_ref(byte)));
+        }
+        events.extend(parser.finish());
+        assert_eq!(
+            events,
+            vec![SseEvent {
+                event: Some("stdout".into()),
+                data: "café 日本語 🚀".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn cloud_client_debug_redacts_bearer_token() {
+        let client = CloudClient::new(
+            "https://acme.mac.cua.sh".into(),
+            "super-secret-bearer-token".into(),
+        )
+        .unwrap();
+        let rendered = format!("{client:?}");
+        assert!(!rendered.contains("super-secret-bearer-token"));
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(rendered.contains("https://acme.mac.cua.sh"));
     }
 
     #[test]

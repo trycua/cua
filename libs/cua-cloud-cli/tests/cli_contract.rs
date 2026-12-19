@@ -58,6 +58,7 @@ fn mcp_rejects_legacy_flags_and_alias_with_hint() {
         &["mcp", "--member"],
         &["mcp", "--member", "alice"],
         &["serve-mcp"],
+        &["--org", "acme", "serve-mcp"],
     ];
     for args in cases {
         let out = Command::new(cua_bin())
@@ -94,24 +95,72 @@ fn mcp_driver_mode_requires_env() {
 #[test]
 fn create_rejects_stream_with_idempotency_key() {
     let tmp = tempfile::tempdir().unwrap();
-    let out = Command::new(cua_bin())
-        .args([
+    let cases: &[&[&str]] = &[
+        &[
+            "create",
+            "--stream",
+            "--idempotency-key",
+            "idem-key-12345678",
+        ],
+        &[
+            "create",
+            "--count",
+            "1",
+            "--stream",
+            "--idempotency-key",
+            "idem-key-12345678",
+        ],
+        &[
             "create",
             "--count",
             "2",
             "--stream",
             "--idempotency-key",
             "idem-key-12345678",
-        ])
-        .env("HOME", tmp.path())
-        .env("USERPROFILE", tmp.path())
-        .env("CUA_CREDENTIAL_STORE", "file")
-        .env("CUA_ORG", "acme")
-        .env("CUA_TOKEN", "dummy")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--idempotency-key"));
+        ],
+    ];
+    for args in cases {
+        let out = Command::new(cua_bin())
+            .args(*args)
+            .env("HOME", tmp.path())
+            .env("USERPROFILE", tmp.path())
+            .env("CUA_CREDENTIAL_STORE", "file")
+            .env("CUA_ORG", "acme")
+            .env("CUA_TOKEN", "dummy")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--idempotency-key"),
+            "args={args:?} stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn create_rejects_stream_when_count_is_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases: &[&[&str]] = &[
+        &["create", "--stream"],
+        &["create", "--count", "1", "--stream"],
+    ];
+    for args in cases {
+        let out = Command::new(cua_bin())
+            .args(*args)
+            .env("HOME", tmp.path())
+            .env("USERPROFILE", tmp.path())
+            .env("CUA_CREDENTIAL_STORE", "file")
+            .env("CUA_ORG", "acme")
+            .env("CUA_TOKEN", "dummy")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--stream"), "args={args:?} stderr={stderr}");
+    }
 }
 
 #[test]

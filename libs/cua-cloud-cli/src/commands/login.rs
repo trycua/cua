@@ -40,7 +40,7 @@ pub async fn run(ctx: &RuntimeContext, args: &LoginArgs) -> Result<i32> {
         validate_org_alias(org)?;
     }
 
-    let issuer = oidc_issuer(ctx.staging);
+    let issuer = oidc_issuer(ctx.staging)?;
     let http = oidc_http_client()?;
     let discovery = discover(&http, &issuer).await?;
 

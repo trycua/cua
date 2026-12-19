@@ -30,6 +30,12 @@ pub async fn run_create(ctx: &RuntimeContext, args: &CreateArgs) -> Result<i32> 
             "--count must be between 1 and {MAX_FORK_COUNT}"
         )));
     }
+    if args.stream && args.idempotency_key.is_some() {
+        return Err(CliError::InvalidArg(
+            "--idempotency-key cannot be combined with --stream; use JSON mode for idempotent requests"
+                .to_string(),
+        ));
+    }
     if let Some(key) = &args.idempotency_key {
         validate_idempotency_key(key)?;
     }
@@ -41,6 +47,11 @@ pub async fn run_create(ctx: &RuntimeContext, args: &CreateArgs) -> Result<i32> 
         .unwrap_or_else(|| DEFAULT_IMAGE.to_string());
 
     if args.count == 1 {
+        if args.stream {
+            return Err(CliError::InvalidArg(
+                "--stream is only valid when --count > 1".to_string(),
+            ));
+        }
         if args.name_prefix.is_some() {
             return Err(CliError::InvalidArg(
                 "--name-prefix is only valid when --count > 1; use --name instead".to_string(),

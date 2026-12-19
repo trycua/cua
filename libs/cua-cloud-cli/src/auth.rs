@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
 
-use crate::config::{OIDC_CLIENT_ID, OIDC_SCOPES, oidc_issuer};
+use crate::config::{OIDC_CLIENT_ID, OIDC_SCOPES, oidc_issuer, validate_https_or_loopback_url};
 use crate::credentials::{CredentialStore, StoredSession, now_unix_secs};
 use crate::error::{CliError, Result};
 
@@ -31,6 +31,25 @@ pub struct OidcDiscovery {
     pub token_endpoint: String,
     #[serde(default)]
     pub device_authorization_endpoint: Option<String>,
+}
+
+impl OidcDiscovery {
+    /// Validate that every endpoint URL uses `https://` or loopback `http://`.
+    pub fn validate(&self) -> Result<()> {
+        validate_https_or_loopback_url(&self.issuer, "OIDC discovery issuer")?;
+        validate_https_or_loopback_url(
+            &self.authorization_endpoint,
+            "OIDC discovery authorization_endpoint",
+        )?;
+        validate_https_or_loopback_url(&self.token_endpoint, "OIDC discovery token_endpoint")?;
+        if let Some(device_endpoint) = &self.device_authorization_endpoint {
+            validate_https_or_loopback_url(
+                device_endpoint,
+                "OIDC discovery device_authorization_endpoint",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,10 +103,19 @@ pub enum AuthSource {
 }
 
 /// Resolved credential ready for an `Authorization: Bearer` header.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedAuth {
     pub token: String,
     pub source: AuthSource,
+}
+
+impl std::fmt::Debug for ResolvedAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedAuth")
+            .field("token", &"[REDACTED]")
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 /// Generate a PKCE verifier and `S256` challenge (RFC 7636).
@@ -158,9 +186,11 @@ pub fn oidc_http_client() -> Result<Client> {
 
 /// Fetch OIDC discovery metadata for `issuer`.
 pub async fn discover(http: &Client, issuer: &str) -> Result<OidcDiscovery> {
+    let trimmed = issuer.trim();
+    validate_https_or_loopback_url(trimmed, "OIDC issuer")?;
     let url = format!(
         "{}/.well-known/openid-configuration",
-        issuer.trim_end_matches('/')
+        trimmed.trim_end_matches('/')
     );
     let resp =
         http.get(&url).send().await.map_err(|e| {
@@ -172,9 +202,12 @@ pub async fn discover(http: &Client, issuer: &str) -> Result<OidcDiscovery> {
             resp.status().as_u16()
         )));
     }
-    resp.json::<OidcDiscovery>()
+    let discovery = resp
+        .json::<OidcDiscovery>()
         .await
-        .map_err(|e| CliError::Auth(format!("invalid OIDC discovery payload: {e}")))
+        .map_err(|e| CliError::Auth(format!("invalid OIDC discovery payload: {e}")))?;
+    discovery.validate()?;
+    Ok(discovery)
 }
 
 /// Run the Authorization Code + PKCE (`S256`) loopback flow (RFC 8252).
@@ -183,6 +216,7 @@ pub async fn login_pkce(
     discovery: &OidcDiscovery,
     open_browser_flag: bool,
 ) -> Result<StoredSession> {
+    discovery.validate()?;
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| CliError::General(format!("failed to bind loopback callback port: {e}")))?;
@@ -245,15 +279,26 @@ pub async fn login_pkce(
 
 async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Result<String> {
     loop {
-        let (mut stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| CliError::General(format!("callback accept error: {e}")))?;
+        let (mut stream, _) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(CliError::General(format!("callback accept error: {e}"))),
+        };
         let mut buf = [0u8; 8192];
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| CliError::General(format!("callback read error: {e}")))?;
+        let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => continue,
+            Ok(Ok(n)) => n,
+        };
         let req = String::from_utf8_lossy(&buf[..n]);
         let first_line = req.lines().next().unwrap_or("");
         let target = first_line.split_whitespace().nth(1).unwrap_or("/");
@@ -321,6 +366,7 @@ async fn write_callback_html(
 
 /// Run the OAuth 2.0 Device Authorization Grant (RFC 8628).
 pub async fn login_device(http: &Client, discovery: &OidcDiscovery) -> Result<StoredSession> {
+    discovery.validate()?;
     let endpoint = discovery
         .device_authorization_endpoint
         .as_deref()
@@ -525,12 +571,26 @@ fn session_from_token_response(
 }
 
 /// Environment variables participating in credential precedence.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AuthEnv {
     pub token: Option<String>,
     pub api_key: Option<String>,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
+}
+
+impl std::fmt::Debug for AuthEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthEnv")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl AuthEnv {
@@ -570,7 +630,7 @@ pub async fn resolve_bearer(
         });
     }
     if let (Some(cid), Some(secret)) = (&env.client_id, &env.client_secret) {
-        let issuer = oidc_issuer(store.is_staging());
+        let issuer = oidc_issuer(store.is_staging())?;
         if !force_refresh && let Some(cached) = store.load_m2m(cid, &issuer) {
             return Ok(ResolvedAuth {
                 token: cached.access_token,
@@ -607,29 +667,19 @@ pub async fn resolve_bearer(
 
 /// Open an `https://` or loopback `http://` URL in the default browser.
 pub fn open_url_in_browser(raw: &str) -> std::result::Result<(), String> {
-    let parsed = Url::parse(raw).map_err(|e| e.to_string())?;
-    let allowed = match parsed.scheme() {
-        "https" => true,
-        "http" => parsed.host_str().is_some_and(|h| {
-            h == "localhost"
-                || h == "127.0.0.1"
-                || h == "::1"
-                || h == "[::1]"
-                || h.parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        }),
-        _ => false,
-    };
-    if !allowed {
-        return Err("refusing to open non-HTTPS, non-loopback URL".to_string());
+    if raw.chars().any(char::is_control) {
+        return Err("refusing to open URL containing control characters".to_string());
     }
+    validate_https_or_loopback_url(raw, "browser").map_err(|e| e.to_string())?;
 
     #[cfg(target_os = "macos")]
     let status = Command::new("open").arg(raw).status();
     #[cfg(target_os = "linux")]
     let status = Command::new("xdg-open").arg(raw).status();
     #[cfg(target_os = "windows")]
-    let status = Command::new("cmd").args(["/C", "start", "", raw]).status();
+    let status = Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", raw])
+        .status();
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let status: std::io::Result<std::process::ExitStatus> =
         Err(std::io::Error::other("unsupported platform"));
@@ -714,6 +764,140 @@ mod tests {
     #[test]
     fn open_url_rejects_plaintext_remote() {
         assert!(open_url_in_browser("http://example.com").is_err());
+        assert!(open_url_in_browser("http://example.com/a&calc").is_err());
         assert!(open_url_in_browser("file:///etc/passwd").is_err());
+        assert!(open_url_in_browser("javascript:alert(1)").is_err());
+        assert!(open_url_in_browser("https://example.com/\ncalc").is_err());
+    }
+
+    #[test]
+    fn resolved_auth_and_auth_env_debug_redact_secrets() {
+        let auth = ResolvedAuth {
+            token: "secret-resolved-bearer".into(),
+            source: AuthSource::TokenEnv,
+        };
+        let auth_dbg = format!("{auth:?}");
+        assert!(!auth_dbg.contains("secret-resolved-bearer"));
+        assert!(auth_dbg.contains("[REDACTED]"));
+        assert!(auth_dbg.contains("TokenEnv"));
+
+        let env = AuthEnv {
+            token: Some("secret-env-token".into()),
+            api_key: Some("secret-api-key".into()),
+            client_id: Some("public-client-id".into()),
+            client_secret: Some("secret-client-secret".into()),
+        };
+        let env_dbg = format!("{env:?}");
+        assert!(!env_dbg.contains("secret-env-token"));
+        assert!(!env_dbg.contains("secret-api-key"));
+        assert!(!env_dbg.contains("secret-client-secret"));
+        assert!(env_dbg.contains("[REDACTED]"));
+        assert!(env_dbg.contains("public-client-id"));
+    }
+
+    #[tokio::test]
+    async fn discover_rejects_plaintext_remote_issuer_and_endpoints() {
+        let http = oidc_http_client().unwrap();
+        assert!(discover(&http, "http://idp.example.com").await.is_err());
+
+        let base_doc = |issuer: &str, auth: &str, token: &str, device: Option<&str>| {
+            serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": auth,
+                "token_endpoint": token,
+                "device_authorization_endpoint": device,
+            })
+            .to_string()
+        };
+
+        let cases = [
+            (
+                "http://idp.example.com",
+                "https://idp.example.com/auth",
+                "https://idp.example.com/token",
+                Some("https://idp.example.com/device"),
+                false,
+            ),
+            (
+                "https://idp.example.com",
+                "http://idp.example.com/auth",
+                "https://idp.example.com/token",
+                Some("https://idp.example.com/device"),
+                false,
+            ),
+            (
+                "https://idp.example.com",
+                "https://idp.example.com/auth",
+                "http://idp.example.com/token",
+                Some("https://idp.example.com/device"),
+                false,
+            ),
+            (
+                "https://idp.example.com",
+                "https://idp.example.com/auth",
+                "https://idp.example.com/token",
+                Some("http://idp.example.com/device"),
+                false,
+            ),
+            (
+                "http://127.0.0.1:9000",
+                "http://127.0.0.1:9000/auth",
+                "http://127.0.0.1:9000/token",
+                Some("http://127.0.0.1:9000/device"),
+                true,
+            ),
+        ];
+
+        for (issuer, auth, token, device, expect_ok) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = base_doc(issuer, auth, token, device);
+            let server_body = body.clone();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{server_body}",
+                    server_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+
+            let res = discover(&http, &format!("http://{addr}")).await;
+            server.await.unwrap();
+            assert_eq!(res.is_ok(), expect_ok, "body={body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_callback_continues_past_empty_preconnect_and_wrong_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiter = tokio::spawn(async move { wait_for_callback(&listener, "expected-st").await });
+
+        // Simulate a speculative browser preconnect that immediately disconnects.
+        let preconnect = tokio::net::TcpStream::connect(addr).await.unwrap();
+        drop(preconnect);
+
+        // Simulate an unrelated request (/favicon.ico).
+        let mut fav = tokio::net::TcpStream::connect(addr).await.unwrap();
+        fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        drop(fav);
+
+        // Send the real OAuth callback.
+        let mut cb = tokio::net::TcpStream::connect(addr).await.unwrap();
+        cb.write_all(
+            b"GET /callback?code=auth-code-123&state=expected-st HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        let _ = cb.read_to_end(&mut resp).await;
+
+        let code = waiter.await.unwrap().unwrap();
+        assert_eq!(code, "auth-code-123");
     }
 }

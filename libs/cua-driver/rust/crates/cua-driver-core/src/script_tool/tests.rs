@@ -23,6 +23,7 @@ struct Fake {
     def: ToolDef,
     calls: Calls,
     pacings: Pacings,
+    query_windows: Option<Arc<Vec<Value>>>,
 }
 
 #[async_trait]
@@ -41,6 +42,32 @@ impl Tool for Fake {
             .lock()
             .unwrap()
             .push((name.clone(), args.clone()));
+        if let Some(windows) = &self.query_windows {
+            match name.as_str() {
+                "list_windows" => {
+                    let rows: Vec<_> = windows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, read)| {
+                            json!({
+                                "pid": 42, "window_id": read["window_id"], "app_name": "Notes",
+                                "title": read["title"], "z_index": windows.len() - i, "is_on_screen": true,
+                                "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
+                            })
+                        })
+                        .collect();
+                    return ToolResult::text("windows").with_structured(json!({"windows": rows}));
+                }
+                "get_window_state" => {
+                    let read = windows
+                        .iter()
+                        .find(|read| read["window_id"] == args["window_id"])
+                        .expect("query fixture window exists");
+                    return ToolResult::text("query fixture").with_structured(read.clone());
+                }
+                _ => {}
+            }
+        }
         match name.as_str() {
             "list_windows" => ToolResult::text("windows").with_structured(json!({"windows": [{
                 "pid": 42, "window_id": 7, "app_name": "Notes", "title": "Draft",
@@ -75,6 +102,11 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_query_windows(None)
+    }
+
+    fn with_query_windows(windows: Option<Vec<Value>>) -> Self {
+        let query_windows = windows.map(Arc::new);
         let calls: Calls = Arc::default();
         let pacings: Pacings = Arc::default();
         let mut registry = ToolRegistry::new();
@@ -96,6 +128,7 @@ impl Harness {
                 },
                 calls: calls.clone(),
                 pacings: pacings.clone(),
+                query_windows: query_windows.clone(),
             }));
         }
         registry.register_session_tools();
@@ -590,4 +623,164 @@ async fn script_actions_are_paced_as_batched_steps_and_reads_are_not() {
         "reads keep their own timing: {:?}",
         of("get_window_state")
     );
+}
+
+/// Complete driver reads for a synthetic app; scripts still use the real
+/// QuickJS engine, host bridge, locator and result/error serialization.
+fn query_window(window_id: u64, buttons: usize, text_rows: usize) -> Value {
+    let snapshot = format!("s{window_id:08x}");
+    let elements: Vec<_> = (0..buttons)
+        .map(|i| {
+            json!({
+                "element_index": i, "element_token": format!("{snapshot}:{i}"),
+                "role": "AXButton", "label": format!("Match {i}"), "enabled": true, "depth": 1,
+            })
+        })
+        .collect();
+    let markdown = (0..text_rows)
+        .map(|i| format!("- AXStaticText \"Match text {i}\" = \"Value {i}\"\n"))
+        .collect::<String>();
+    json!({
+        "pid": 42, "window_id": window_id, "title": format!("Window {window_id}"),
+        "snapshot_id": snapshot, "elements": elements, "tree_markdown": markdown,
+        "elements_complete": true,
+    })
+}
+
+#[tokio::test]
+async fn query_limit_keeps_zero_through_fifty_results_as_an_array() {
+    for count in [0, 1, 49, 50] {
+        let harness = Harness::with_query_windows(Some(vec![query_window(7, count, 0)]));
+        let result = harness.run(
+            "const app = await cua.getApp('Notes'); const rows = await app.query({role:'button'}); return rows;"
+        ).await;
+        assert_ne!(
+            result.is_error,
+            Some(true),
+            "count={count}: {}",
+            text(&result)
+        );
+        let body = structured(&result);
+        let rows = body["value"]
+            .as_array()
+            .expect("query still returns an array");
+        assert_eq!(rows.len(), count);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["label"], format!("Match {i}"));
+            assert_eq!(row["element_token"], format!("s00000007:{i}"));
+            assert_eq!(row["window"]["window_id"], 7);
+        }
+    }
+}
+
+#[tokio::test]
+async fn query_limit_refuses_overflow_before_the_next_action() {
+    for count in [51, 100] {
+        let harness = Harness::with_query_windows(Some(vec![query_window(7, count, 0)]));
+        let result = harness.run(
+            "const app = await cua.getApp('Notes');\nawait app.query({role:'button'});\nawait app.pressKey('return');"
+        ).await;
+        assert_eq!(
+            result.is_error,
+            Some(true),
+            "count={count}: {}",
+            text(&result)
+        );
+        let body = structured(&result);
+        assert_eq!(body["error"]["code"], "query_limit");
+        assert_eq!(body["error"]["line"], 2);
+        assert!(text(&result).contains("more than 50"), "{}", text(&result));
+        assert!(text(&result).contains("narrow"), "{}", text(&result));
+        assert!(harness.calls("press_key").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn query_limit_checks_later_windows_even_after_exactly_fifty_matches() {
+    for (first, second) in [
+        (50, 0),
+        (25, 25),
+        (49, 1),
+        (0, 50),
+        (50, 1),
+        (25, 26),
+        (0, 51),
+    ] {
+        let harness = Harness::with_query_windows(Some(vec![
+            query_window(7, first, 0),
+            query_window(8, second, 0),
+        ]));
+        let result = harness
+            .run("const app = await cua.getApp('Notes'); return await app.query({role:'button'});")
+            .await;
+        let body = structured(&result);
+        if first + second > 50 {
+            assert_eq!(
+                result.is_error,
+                Some(true),
+                "{first}+{second}: {}",
+                text(&result)
+            );
+            assert_eq!(body["error"]["code"], "query_limit");
+        } else {
+            assert_ne!(
+                result.is_error,
+                Some(true),
+                "{first}+{second}: {}",
+                text(&result)
+            );
+            assert_eq!(body["value"].as_array().unwrap().len(), first + second);
+        }
+        assert!(harness
+            .calls("get_window_state")
+            .iter()
+            .any(|args| args["window_id"] == 8));
+    }
+}
+
+#[tokio::test]
+async fn query_limit_counts_display_only_text_alongside_addressable_elements() {
+    for (buttons, texts) in [(0, 50), (0, 51), (25, 25), (25, 26)] {
+        let harness = Harness::with_query_windows(Some(vec![query_window(7, buttons, texts)]));
+        let result = harness
+            .run("const app = await cua.getApp('Notes'); return await app.query({name:'Match'});")
+            .await;
+        let body = structured(&result);
+        if buttons + texts > 50 {
+            assert_eq!(
+                result.is_error,
+                Some(true),
+                "{buttons}+{texts}: {}",
+                text(&result)
+            );
+            assert_eq!(body["error"]["code"], "query_limit");
+        } else {
+            assert_ne!(result.is_error, Some(true), "{}", text(&result));
+            let rows = body["value"].as_array().unwrap();
+            assert_eq!(rows.len(), buttons + texts);
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row["display_only"] == true)
+                    .count(),
+                texts
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn query_limit_can_be_caught_and_recovered_from_with_a_narrower_selector() {
+    let harness = Harness::with_query_windows(Some(vec![query_window(7, 51, 0)]));
+    let result = harness.run(
+        "const app = await cua.getApp('Notes');\nlet failure;\ntry { await app.query({role:'button'}); } catch (error) { failure = {code:error.code, message:error.message}; }\nconst rows = await app.query({role:'button', name:'Match 0'});\nreturn {failure, rows};"
+    ).await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let body = structured(&result);
+    assert_eq!(body["value"]["failure"]["code"], "query_limit");
+    assert!(body["value"]["failure"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("narrow"));
+    assert_eq!(body["value"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(body["value"]["rows"][0]["label"], "Match 0");
 }

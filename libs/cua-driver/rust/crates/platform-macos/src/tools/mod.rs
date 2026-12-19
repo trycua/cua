@@ -958,11 +958,8 @@ pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationL
     }
 }
 
-/// Finish the post-action observation window and release the wildcard
-/// focus-steal lease. The observation bound is a daemon-launch setting
-/// (`CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` / `CUA_DRIVER_WINDOW_CHANGE_POLL_MS`),
-/// never a per-call argument: every ingress strips `_`-prefixed arguments, so
-/// a tool call cannot shorten focus protection for itself.
+/// Finish the synchronous report. The host controls the suppression
+/// deadline through `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`.
 pub(crate) async fn finish_window_observation(
     snapshot: crate::window_change_detector::Snapshot,
 ) -> crate::window_change_detector::Changes {

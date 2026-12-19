@@ -25,7 +25,7 @@ use super::focus_guard::X as X11;
 use crate::interaction::operation_deadline;
 use anyhow::{anyhow, Result};
 use cua_driver_core::desktop_state::{desktop, Dispatch, Worker};
-use cua_driver_core::window_observation::WindowObservationBounds;
+use cua_driver_core::window_observation::window_change_timeout;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
@@ -289,15 +289,6 @@ fn describe_window_change(before: &[WindowEntry], after: &[WindowEntry]) -> Opti
     })
 }
 
-/// How often the target process's window set is re-read after the body.
-const WINDOW_CHANGE_POLL: Duration = Duration::from_millis(50);
-
-/// How long a toolkit gets to map a menu / dialog after the body before the
-/// window set is declared unchanged. GTK / VCL menus and dialogs map within
-/// ~100 ms of the click; a Qt file dialog (VLC "Add...", "Convert / Save")
-/// takes 300-600 ms, which a fixed 150 ms settle reported as no change.
-const WINDOW_CHANGE_DEADLINE: Duration = Duration::from_millis(800);
-
 /// How long the post-check retries a core focus that says nothing about
 /// where input went: `None` / `PointerRoot`, or a window of the window
 /// manager's own X client. A popup destroyed by the click leaves the focus
@@ -307,26 +298,16 @@ const WINDOW_CHANGE_DEADLINE: Duration = Duration::from_millis(800);
 /// for ~200 ms).
 const FOCUS_RETRY: Duration = Duration::from_millis(500);
 
-/// Post-action observation bounds: `WINDOW_CHANGE_DEADLINE` /
-/// `WINDOW_CHANGE_POLL` unless the embedding host set
-/// `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` / `CUA_DRIVER_WINDOW_CHANGE_POLL_MS`
-/// on the daemon environment (shared parsing with macOS in
-/// `cua_driver_core::window_observation`).
-fn window_change_bounds() -> WindowObservationBounds {
-    WindowObservationBounds::from_env(WINDOW_CHANGE_DEADLINE, WINDOW_CHANGE_POLL)
-}
-
 /// Compare real windows after a native queue barrier. Operators can still
 /// select a longer event wait. A zero observation window cannot give credit.
 fn wait_for_window_change(
     mut windows: impl FnMut() -> Vec<WindowEntry>,
     before: &[WindowEntry],
-    bounds: WindowObservationBounds,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> (Vec<WindowEntry>, Option<WindowChange>) {
-    if bounds.skips_observation() {
+    let Some(deadline) = deadline else {
         return (windows(), None);
-    }
+    };
     let mut result = (Vec::new(), None);
     desktop().confirm(deadline, || {
         result.0 = windows();
@@ -935,21 +916,20 @@ impl Activated {
         // change can provide that. A non-cooperating app gets an event wait.
         let drained = super::ping_client(&x.conn, Some(target), Duration::from_millis(60))
             == super::ClientSync::Confirmed;
-        let bounds = window_change_bounds();
+        let timeout = window_change_timeout();
         let full = std::env::var(cua_driver_core::step_pacing::BATCH_PACING_ENV)
             .is_ok_and(|s| s.trim().eq_ignore_ascii_case("full"));
         let wait = if full {
-            bounds.timeout
+            timeout
         } else if drained {
             Duration::ZERO
         } else {
-            bounds.timeout.min(Duration::from_millis(100))
+            Dispatch::current().report_budget(timeout, Duration::from_millis(100))
         };
         let (windows_after, window_change) = wait_for_window_change(
             || pid_window_set(&x, target_pid),
             &windows_before,
-            bounds,
-            operation_deadline(wait),
+            (!timeout.is_zero()).then(|| operation_deadline(wait)),
         );
         let focus_after = post_check(
             &x,
@@ -1048,22 +1028,9 @@ mod tests {
 
     #[test]
     fn window_change_bounds_default_to_the_linux_deadline() {
-        let unset = WindowObservationBounds::from_raw(
-            None,
-            None,
-            WINDOW_CHANGE_DEADLINE,
-            WINDOW_CHANGE_POLL,
-        );
-        assert_eq!(unset.timeout, WINDOW_CHANGE_DEADLINE);
-        assert_eq!(unset.poll, WINDOW_CHANGE_POLL);
-        let host = WindowObservationBounds::from_raw(
-            Some("120"),
-            Some("20"),
-            WINDOW_CHANGE_DEADLINE,
-            WINDOW_CHANGE_POLL,
-        );
-        assert_eq!(host.timeout, Duration::from_millis(120));
-        assert_eq!(host.poll, Duration::from_millis(20));
+        use cua_driver_core::window_observation::timeout_from;
+        assert_eq!(timeout_from(None), Duration::from_millis(800));
+        assert_eq!(timeout_from(Some("120")), Duration::from_millis(120));
     }
 
     /// A zero host timeout never reports window-change evidence (which would
@@ -1071,18 +1038,11 @@ mod tests {
     /// differs from the live one. Read-only: no input is sent.
     #[test]
     fn zero_window_change_timeout_reports_no_change() {
-        let bounds = WindowObservationBounds::from_raw(
-            Some("0"),
-            None,
-            WINDOW_CHANGE_DEADLINE,
-            WINDOW_CHANGE_POLL,
-        );
         let before = vec![entry(u64::MAX, "window that never existed", true)];
         let started = Instant::now();
-        let (_after, change) =
-            wait_for_window_change(Vec::new, &before, bounds, Instant::now() + bounds.timeout);
+        let (_after, change) = wait_for_window_change(Vec::new, &before, None);
         assert_eq!(change, None);
-        assert!(started.elapsed() < WINDOW_CHANGE_DEADLINE);
+        assert!(started.elapsed() < Duration::from_millis(800));
     }
 
     /// mutter's `no_focus_window` (0x1600058) and its `_NET_SUPPORTING_WM_CHECK`

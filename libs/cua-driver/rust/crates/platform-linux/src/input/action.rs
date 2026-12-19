@@ -232,24 +232,20 @@ mod tests {
     #[tokio::test]
     async fn x11_workers_keep_the_observer_and_step_role() {
         use cua_driver_core::step_pacing::{scope, StepPacing, BATCH_REPORT_WINDOW};
-        use cua_driver_core::window_observation::{with_observer, WindowObservationBounds};
+        use cua_driver_core::window_observation::with_observer;
         let worker = || async {
             spawn_blocking_bounded("observe", Duration::from_secs(3), || {
-                let bounds = WindowObservationBounds {
-                    timeout: Duration::from_millis(800),
-                    poll: Duration::from_millis(50),
-                };
-                Ok(Dispatch::current().plan(bounds, bounds.timeout))
+                let timeout = Duration::from_millis(800);
+                Ok(Dispatch::current().report_budget(timeout, timeout))
             })
             .await
             .unwrap()
             .unwrap()
         };
         let watched = with_observer(scope(StepPacing::Single, worker())).await;
-        assert_eq!(watched.report, BATCH_REPORT_WINDOW);
-        assert_eq!(watched.bounds.timeout, Duration::from_millis(800));
+        assert_eq!(watched, BATCH_REPORT_WINDOW);
         assert_eq!(scope(StepPacing::Batched, worker()).await, watched);
-        assert_eq!(worker().await.report, Duration::from_millis(800));
+        assert_eq!(worker().await, Duration::from_millis(800));
     }
 
     #[test]

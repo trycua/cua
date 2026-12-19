@@ -3,18 +3,11 @@
 
 //! Whether an action's result waits for its post-action window-change report.
 //!
-//! After an input action the macOS adapter watches the window list for a short
-//! time (300 ms for a direct call) so its result can name a menu, dialog, new
-//! window or foreground change the action caused. For an agent that reads the
-//! window state after every action anyway, that wait is most of a background
-//! click's latency.
-//!
-//! The optional per-call argument [`POST_ACTION_WAIT_ARG`] lets a caller skip
-//! it: with `"none"` the result returns as soon as the input is delivered and
-//! says that window changes were not observed. The watch itself, and the
-//! focus-steal suppression it holds, still run detached for the full deadline,
-//! and a change it sees is reported on the next action's result. Omitted, or
-//! `"default"`, keeps the current behavior.
+//! A macOS action can briefly await a window or frontmost-app change.
+//! The optional per-call [`POST_ACTION_WAIT_ARG`] lets a caller skip this
+//! report. A `"none"` result identifies the omitted observation. The
+//! platform's suppression lease still lasts up to the host deadline.
+//! A later action by the same caller can report a matching desktop event.
 //!
 //! The dispatch boundary reads the argument and runs the tool inside [`scope`];
 //! adapters read [`current`]. Only macOS implements the skip: the Linux X11
@@ -83,9 +76,9 @@ pub fn schema() -> Value {
     json!({
         "type": "string",
         "enum": ["default", "none"],
-        "description": "\"none\" returns without waiting up to 300 ms for a new window, menu, \
-                        dialog or foreground change; a change seen later is reported on the next \
-                        action's result."
+        "description": "\"none\" skips waiting for a new window, menu, dialog or foreground \
+                        change. A later window change may be reported on the same caller's next \
+                        action for that process."
     })
 }
 

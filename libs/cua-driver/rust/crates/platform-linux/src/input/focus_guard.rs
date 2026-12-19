@@ -59,7 +59,6 @@ pub(super) struct Atoms {
     net_client_list_stacking: u32,
     pub(super) net_wm_pid: u32,
     net_wm_name: u32,
-    utf8_string: u32,
 }
 
 pub(super) struct X {
@@ -85,13 +84,11 @@ impl X {
         let stack = conn.intern_atom(false, b"_NET_CLIENT_LIST_STACKING")?;
         let pid = conn.intern_atom(false, b"_NET_WM_PID")?;
         let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
-        let utf8 = conn.intern_atom(false, b"UTF8_STRING")?;
         let atoms = Atoms {
             net_active_window: active.reply()?.atom,
             net_client_list_stacking: stack.reply()?.atom,
             net_wm_pid: pid.reply()?.atom,
             net_wm_name: name.reply()?.atom,
-            utf8_string: utf8.reply()?.atom,
         };
         Ok(Self { conn, root, atoms })
     }
@@ -195,7 +192,7 @@ impl X {
             .is_some_and(|a| a.map_state == MapState::VIEWABLE)
     }
 
-    fn parent(&self, window: Window) -> Option<Window> {
+    pub(super) fn parent(&self, window: Window) -> Option<Window> {
         let tree = self.conn.query_tree(window).ok()?.reply().ok()?;
         (tree.parent != 0 && tree.parent != self.root).then_some(tree.parent)
     }
@@ -221,56 +218,86 @@ impl X {
     }
 
     pub(super) fn window_title(&self, window: Window) -> String {
-        let read = |atom: u32, ty: u32| -> Option<String> {
-            let reply = self
-                .conn
-                .get_property(false, window, atom, ty, 0, 256)
-                .ok()?
-                .reply()
-                .ok()?;
-            (!reply.value.is_empty()).then(|| String::from_utf8_lossy(&reply.value).into_owned())
-        };
-        read(self.atoms.net_wm_name, self.atoms.utf8_string)
-            .or_else(|| read(AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()))
+        // WM_NAME also permits COMPOUND_TEXT. Keep only byte strings.
+        [self.atoms.net_wm_name, AtomEnum::WM_NAME.into()]
+            .into_iter()
+            .find_map(|atom| {
+                let reply = self
+                    .conn
+                    .get_property(false, window, atom, AtomEnum::ANY, 0, 256)
+                    .ok()?
+                    .reply()
+                    .ok()?;
+                let value = String::from_utf8_lossy(&reply.value);
+                (reply.format == 8 && !value.trim().is_empty()).then(|| value.into_owned())
+            })
+            .unwrap_or_default()
+    }
+
+    fn children(&self, w: Window) -> Vec<Window> {
+        self.conn
+            .query_tree(w)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.children)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn child_owner(&self, w: Window) -> Option<(Window, u32)> {
+        self.children(w)
+            .into_iter()
+            .find_map(|child| self.window_pid(child).map(|pid| (child, pid)))
+    }
+
+    pub(super) fn popup_owner(&self, w: Window) -> Option<u32> {
+        self.window_pid(w)
+            .or_else(|| self.child_owner(w).map(|(_, pid)| pid))
+    }
+
+    pub(super) fn title_or_child(&self, w: Window) -> String {
+        let title = self.window_title(w);
+        if !title.is_empty() {
+            return title;
+        }
+        self.children(w)
+            .into_iter()
+            .rev()
+            .map(|child| self.window_title(child))
+            .find(|title| !title.is_empty())
             .unwrap_or_default()
     }
 
     /// `window` says it is a tooltip, notification or drag icon: mapped and
     /// override-redirect, but it holds no grab.
-    fn passive_popup(&self, window: Window) -> bool {
-        let intern = |name: &[u8]| {
-            self.conn
-                .intern_atom(true, name)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| r.atom)
-                .filter(|atom| *atom != 0)
-        };
-        let Some(window_type) = intern(b"_NET_WM_WINDOW_TYPE") else {
-            return false;
-        };
-        let passive: Vec<u32> = [
-            &b"_NET_WM_WINDOW_TYPE_TOOLTIP"[..],
+    pub(super) fn passive_popup(&self, window: Window) -> bool {
+        // Preserve the ATOM type check. A client with an ill-typed list
+        // must not cause us to dismiss a real menu as a tooltip.
+        let names: [&[u8]; 4] = [
+            b"_NET_WM_WINDOW_TYPE",
+            b"_NET_WM_WINDOW_TYPE_TOOLTIP",
             b"_NET_WM_WINDOW_TYPE_NOTIFICATION",
             b"_NET_WM_WINDOW_TYPE_DND",
-        ]
-        .into_iter()
-        .filter_map(intern)
-        .collect();
-        self.window_property(window, window_type, 8)
-            .iter()
-            .any(|atom| passive.contains(atom))
+        ];
+        let queries = names.map(|n| self.conn.intern_atom(true, n));
+        let [kind, tooltip, notice, drag] =
+            queries.map(|c| c.ok()?.reply().ok().map(|r| r.atom).filter(|id| *id != 0));
+        let Some(kind) = kind else { return false };
+        let passive = [tooltip, notice, drag];
+        self.conn
+            .get_property(false, window, kind, AtomEnum::ATOM, 0, 8)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| {
+                r.value32()
+                    .is_some_and(|mut v| v.any(|id| passive.contains(&Some(id))))
+            })
     }
 
     /// Mapped override-redirect children of the root: menus, combo popups,
     /// tooltips. Requests are pipelined so a busy desktop costs one round trip.
     pub(super) fn mapped_popups(&self) -> Vec<Window> {
-        let tree = match self.conn.query_tree(self.root).map(|c| c.reply()) {
-            Ok(Ok(tree)) => tree,
-            _ => return Vec::new(),
-        };
-        let cookies: Vec<_> = tree
-            .children
+        let children = self.children(self.root);
+        let cookies: Vec<_> = children
             .iter()
             .filter_map(|w| self.conn.get_window_attributes(*w).ok().map(|c| (*w, c)))
             .collect();
@@ -285,32 +312,33 @@ impl X {
     pub(super) fn popup_windows(&self) -> Vec<super::PopupWindow> {
         self.mapped_popups()
             .into_iter()
-            .filter_map(|w| {
-                let g = self.conn.get_geometry(w).ok()?.reply().ok()?;
-                if g.width <= 1 || g.height <= 1 {
-                    return None;
-                }
-                let owner = self.window_pid(w).or_else(|| {
-                    self.conn
-                        .query_tree(w)
-                        .ok()?
-                        .reply()
-                        .ok()?
-                        .children
-                        .into_iter()
-                        .find_map(|child| self.window_pid(child))
-                });
-                Some(super::PopupWindow {
-                    window: w.into(),
-                    x: g.x.into(),
-                    y: g.y.into(),
-                    width: g.width.into(),
-                    height: g.height.into(),
-                    title: self.window_title(w),
-                    pid: owner,
-                })
-            })
+            .filter_map(|w| self.describe_popup(w))
             .collect()
+    }
+
+    pub(crate) fn popup_info(&self, xid: u64) -> Option<super::PopupWindow> {
+        let w = Window::try_from(xid).ok()?;
+        let a = self.conn.get_window_attributes(w).ok()?.reply().ok()?;
+        if !a.override_redirect || a.map_state != MapState::VIEWABLE {
+            return None;
+        }
+        self.describe_popup(w)
+    }
+
+    fn describe_popup(&self, w: Window) -> Option<super::PopupWindow> {
+        let g = self.conn.get_geometry(w).ok()?.reply().ok()?;
+        if g.width <= 1 || g.height <= 1 {
+            return None;
+        }
+        Some(super::PopupWindow {
+            window: w.into(),
+            x: g.x.into(),
+            y: g.y.into(),
+            width: g.width.into(),
+            height: g.height.into(),
+            title: self.title_or_child(w),
+            pid: self.popup_owner(w),
+        })
     }
 
     fn activate(&self, target: Window, current: Window) {
@@ -791,7 +819,7 @@ impl FocusSnapshot {
     /// popup another process says is its own either.
     fn new_popups(&self, x: &X, owner: Option<u32>) -> Vec<Window> {
         let foreign =
-            |w: Window| owner.is_some() && x.window_pid(w).is_some_and(|p| Some(p) != owner);
+            |w: Window| owner.is_some() && x.popup_owner(w).is_some_and(|p| Some(p) != owner);
         x.mapped_popups()
             .into_iter()
             .filter(|w| !self.popups.contains(w))
@@ -1171,6 +1199,80 @@ fn restore_after<S, T, R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "maps a real popup on a private X11 desktop"]
+    fn popup_observation_and_desktop_agree_when_only_the_child_names_its_owner() -> Result<()> {
+        use x11rb::wrapper::ConnectionExt as _;
+        events::start()?;
+        let x = X::open()?;
+        let c = &x.conn;
+        let pid = std::process::id();
+        let popup = c.generate_id()?;
+        let child = c.generate_id()?;
+        for (id, parent, pos) in [(popup, x.root, 110), (child, popup, 0)] {
+            c.create_window(
+                COPY_DEPTH_FROM_PARENT,
+                id,
+                parent,
+                pos,
+                pos,
+                48,
+                32,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().override_redirect(1),
+            )?
+            .check()?;
+        }
+        c.change_property32(
+            PropMode::REPLACE,
+            child,
+            x.atoms.net_wm_pid,
+            AtomEnum::CARDINAL,
+            &[pid],
+        )?;
+        c.change_property8(
+            PropMode::REPLACE,
+            child,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"Choices",
+        )?;
+        c.map_window(child)?;
+        c.map_window(popup)?.check()?;
+        let id = popup.into();
+        let observed = super::super::popup_window_info(id).expect("mapped popup");
+        assert_eq!(observed.pid, Some(pid));
+        assert_eq!(observed.title, "Choices");
+        assert_eq!(
+            super::super::popup_under_screen_point(115, 115),
+            Some(observed.clone())
+        );
+        assert_eq!(super::super::popup_of_pid(pid), Some(observed));
+        let hint = Some(DesktopWindow { id, pid });
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        assert!(desktop()
+            .until(deadline(), |s| (s.menu == hint).then_some(()))
+            .is_some());
+        let kind = c.intern_atom(false, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
+        let tooltip = c
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_TOOLTIP")?
+            .reply()?
+            .atom;
+        for (ty, passive) in [(AtomEnum::CARDINAL, false), (AtomEnum::ATOM, true)] {
+            c.change_property32(PropMode::REPLACE, popup, kind, ty, &[tooltip])?
+                .check()?;
+            assert_eq!(x.passive_popup(popup), passive);
+        }
+        c.destroy_window(popup)?.check()?;
+        assert!(desktop()
+            .until(deadline(), |s| s.menu.is_none().then_some(()))
+            .is_some());
+        assert!(super::super::popup_window_info(id).is_none());
+        Ok(())
+    }
 
     #[test]
     fn user_input_takes_precedence_over_compensation() {

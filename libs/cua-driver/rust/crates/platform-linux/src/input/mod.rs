@@ -2260,69 +2260,37 @@ fn bounds_contain(bounds: (i32, i32, u32, u32), x: i32, y: i32) -> bool {
     x >= bx && y >= by && x < bx.saturating_add(bw as i32) && y < by.saturating_add(bh as i32)
 }
 
-/// Describe a mapped override-redirect root child as a [`PopupWindow`].
-fn popup_info(display: *mut x11::xlib::Display, child: x11::xlib::Window) -> Option<PopupWindow> {
-    let mut attrs: x11::xlib::XWindowAttributes = unsafe { std::mem::zeroed() };
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let rc = unsafe { x11::xlib::XGetWindowAttributes(display, child, &mut attrs) };
-    unsafe {
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
-    }
-    if rc == 0 || attrs.override_redirect == 0 || attrs.map_state != x11::xlib::IsViewable {
-        return None;
-    }
-    if attrs.width <= 1 || attrs.height <= 1 {
-        return None;
-    }
-    let pid = window_or_child_pid(display, child);
-    Some(PopupWindow {
-        window: child,
-        x: attrs.x,
-        y: attrs.y,
-        width: attrs.width as u32,
-        height: attrs.height as u32,
-        title: window_title_for_report(display, child),
-        pid,
-    })
-}
-
-fn window_or_child_pid(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> Option<u32> {
-    crate::x11::window_pid(window).or_else(|| {
-        window_children(display, window)
-            .into_iter()
-            .find_map(crate::x11::window_pid)
-    })
-}
-
-/// Every mapped override-redirect child of the root, bottom to top.
+/// Order pending virtual-pointer operations before sampling the same
+/// desktop with the shared, pipelined x11rb popup reader.
 fn mapped_popups(display: *mut x11::xlib::Display) -> Vec<PopupWindow> {
-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
-    window_children(display, root)
-        .into_iter()
-        .filter_map(|child| popup_info(display, child))
-        .collect()
+    unsafe { x11::xlib::XSync(display, 0) };
+    mapped_popup_windows()
 }
 
-/// The mapped override-redirect popup (menu, popover, combo list) under the
-/// screen point, if any.
+/// The mapped override-redirect popup under the screen point, if any.
 pub fn popup_under_screen_point(x: i32, y: i32) -> Option<PopupWindow> {
-    let display = open_display().ok()?;
-    let popup = root_child_under_point(display, x, y).and_then(|child| popup_info(display, child));
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
+    let probe = focus_guard::X::open().ok()?;
+    let child = probe
+        .conn
+        .translate_coordinates(
+            probe.root,
+            probe.root,
+            x.try_into().ok()?,
+            y.try_into().ok()?,
+        )
+        .ok()?
+        .reply()
+        .ok()?
+        .child;
+    if child == x11rb::NONE {
+        return None;
     }
-    popup
+    probe.popup_info(child.into())
 }
 
-/// `xid` described as a popup when it is a mapped override-redirect window.
+/// A mapped override-redirect window, if the supplied XID still names one.
 pub fn popup_window_info(xid: u64) -> Option<PopupWindow> {
-    let display = open_display().ok()?;
-    let popup = popup_info(display, xid as x11::xlib::Window);
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
-    popup
+    focus_guard::X::open().ok()?.popup_info(xid)
 }
 
 /// Mapped popups on the screen right now (bottom to top), for a caller that
@@ -2333,64 +2301,6 @@ pub fn mapped_popup_windows() -> Vec<PopupWindow> {
         .unwrap_or_default()
 }
 
-/// `_NET_WM_WINDOW_TYPE` says the popup is a tooltip / notification / DND
-/// icon: mapped and override-redirect, but nobody's grab.
-fn popup_is_passive(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> bool {
-    let type_atom = intern_atom(display, "_NET_WM_WINDOW_TYPE");
-    let passive: Vec<x11::xlib::Atom> = [
-        "_NET_WM_WINDOW_TYPE_TOOLTIP",
-        "_NET_WM_WINDOW_TYPE_NOTIFICATION",
-        "_NET_WM_WINDOW_TYPE_DND",
-    ]
-    .iter()
-    .map(|name| intern_atom(display, name))
-    .collect();
-    let mut actual_type: x11::xlib::Atom = 0;
-    let mut actual_format: std::os::raw::c_int = 0;
-    let mut nitems: std::os::raw::c_ulong = 0;
-    let mut bytes_after: std::os::raw::c_ulong = 0;
-    let mut prop: *mut std::os::raw::c_uchar = ptr::null_mut();
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let rc = unsafe {
-        x11::xlib::XGetWindowProperty(
-            display,
-            window,
-            type_atom,
-            0,
-            8,
-            0,
-            x11::xlib::XA_ATOM,
-            &mut actual_type,
-            &mut actual_format,
-            &mut nitems,
-            &mut bytes_after,
-            &mut prop,
-        )
-    };
-    unsafe {
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
-    }
-    let mut result = false;
-    if rc == 0 && !prop.is_null() {
-        if actual_format == 32 && nitems > 0 {
-            let atoms = unsafe {
-                std::slice::from_raw_parts(prop as *const std::os::raw::c_ulong, nitems as usize)
-            };
-            result = atoms
-                .iter()
-                .any(|atom| passive.contains(&(*atom as x11::xlib::Atom)));
-        }
-        unsafe { x11::xlib::XFree(prop as *mut _) };
-    }
-    result
-}
-
-fn intern_atom(display: *mut x11::xlib::Display, name: &str) -> x11::xlib::Atom {
-    let cname = CString::new(name).unwrap_or_default();
-    unsafe { x11::xlib::XInternAtom(display, cname.as_ptr(), 0) }
-}
-
 /// The topmost mapped override-redirect popup that `pid` owns (a Qt combo
 /// list or completer, a GTK/VCL menu) — the toolkit behind it holds an
 /// active keyboard grab that makes the X server drop core key events from
@@ -2398,68 +2308,31 @@ fn intern_atom(display: *mut x11::xlib::Display, name: &str) -> x11::xlib::Atom 
 /// so the virtual master keyboard route is silently lost while it is up.
 /// Tooltips / notifications are not grabs and do not count.
 pub fn popup_of_pid(pid: u32) -> Option<PopupWindow> {
-    let display = open_display().ok()?;
-    let popup = mapped_popups(display)
+    let x = focus_guard::X::open().ok()?;
+    x.popup_windows()
         .into_iter()
         .rev()
-        .filter(|popup| popup.pid == Some(pid))
-        .find(|popup| !popup_is_passive(display, popup.window as x11::xlib::Window));
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
-    popup
+        .find(|p| p.pid == Some(pid) && !x.passive_popup(p.window as Window))
 }
 
-/// `_NET_WM_PID` of the window holding the core keyboard focus, walking up
-/// its X parents (the focus often sits on a child of the client toplevel).
+/// Follow native parents only. A transient relationship does not prove
+/// ownership of the window holding a keyboard grab.
 pub fn core_focus_owner_pid() -> Option<u32> {
-    let display = open_display().ok()?;
-    let mut focus: x11::xlib::Window = 0;
-    let mut revert: std::os::raw::c_int = 0;
-    unsafe { x11::xlib::XGetInputFocus(display, &mut focus, &mut revert) };
-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
-    let mut owner = None;
-    let mut current = focus;
+    let x = focus_guard::X::open().ok()?;
+    let (mut current, _) = x.core_focus();
     for _ in 0..8 {
-        if current == 0 || current == root || current == x11::xlib::PointerRoot as x11::xlib::Window
+        if current == x11rb::NONE
+            || current == x.root
+            || current == u32::from(InputFocus::POINTER_ROOT)
         {
             break;
         }
-        if let Some(pid) = crate::x11::window_pid(current as u64) {
-            owner = Some(pid);
-            break;
+        if let Some(pid) = x.window_pid(current) {
+            return Some(pid);
         }
-        let mut parent: x11::xlib::Window = 0;
-        let mut qroot: x11::xlib::Window = 0;
-        let mut children: *mut x11::xlib::Window = ptr::null_mut();
-        let mut n: std::os::raw::c_uint = 0;
-        let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-        let rc = unsafe {
-            x11::xlib::XQueryTree(
-                display,
-                current,
-                &mut qroot,
-                &mut parent,
-                &mut children,
-                &mut n,
-            )
-        };
-        unsafe {
-            x11::xlib::XSync(display, 0);
-            x11::xlib::XSetErrorHandler(previous_handler);
-        }
-        if !children.is_null() {
-            unsafe { x11::xlib::XFree(children as *mut _) };
-        }
-        if rc == 0 || parent == current {
-            break;
-        }
-        current = parent;
+        current = x.parent(current)?;
     }
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
-    owner
+    None
 }
 
 /// Delivery path name for keys sent on the core keyboard while the target's
@@ -2799,101 +2672,6 @@ pub(crate) fn region_diff_pct(
     (counted > 0).then(|| 100.0 * changed as f64 / counted as f64)
 }
 
-/// Best-effort `_NET_WM_NAME` / `WM_NAME` of a window (or of a child, for a
-/// WM frame), for naming a covering window in a refusal.
-fn window_title_for_report(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> String {
-    fn name_of(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> Option<String> {
-        unsafe {
-            let net_name =
-                x11::xlib::XInternAtom(display, c"_NET_WM_NAME".as_ptr(), x11::xlib::True);
-            for prop in [net_name, x11::xlib::XA_WM_NAME] {
-                if prop == 0 {
-                    continue;
-                }
-                let mut type_ret: x11::xlib::Atom = 0;
-                let mut format_ret = 0;
-                let mut nitems: std::os::raw::c_ulong = 0;
-                let mut bytes_after: std::os::raw::c_ulong = 0;
-                let mut data: *mut std::os::raw::c_uchar = std::ptr::null_mut();
-                let rc = x11::xlib::XGetWindowProperty(
-                    display,
-                    window,
-                    prop,
-                    0,
-                    256,
-                    x11::xlib::False,
-                    x11::xlib::AnyPropertyType as x11::xlib::Atom,
-                    &mut type_ret,
-                    &mut format_ret,
-                    &mut nitems,
-                    &mut bytes_after,
-                    &mut data,
-                );
-                if rc == x11::xlib::Success as i32 && !data.is_null() {
-                    let text = if format_ret == 8 && nitems > 0 {
-                        Some(
-                            String::from_utf8_lossy(std::slice::from_raw_parts(
-                                data,
-                                nitems as usize,
-                            ))
-                            .into_owned(),
-                        )
-                    } else {
-                        None
-                    };
-                    x11::xlib::XFree(data as *mut _);
-                    if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
-                        return Some(text);
-                    }
-                }
-            }
-        }
-        None
-    }
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let mut title = name_of(display, window);
-    if title.is_none() {
-        title = window_children(display, window)
-            .into_iter()
-            .rev()
-            .find_map(|kid| name_of(display, kid));
-    }
-    unsafe {
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
-    }
-    title.unwrap_or_default()
-}
-
-/// Direct children of `window` (empty on error).
-fn window_children(
-    display: *mut x11::xlib::Display,
-    window: x11::xlib::Window,
-) -> Vec<x11::xlib::Window> {
-    let mut root_ret: x11::xlib::Window = 0;
-    let mut parent: x11::xlib::Window = 0;
-    let mut children: *mut x11::xlib::Window = ptr::null_mut();
-    let mut count: std::os::raw::c_uint = 0;
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let rc = unsafe {
-        x11::xlib::XQueryTree(
-            display,
-            window,
-            &mut root_ret,
-            &mut parent,
-            &mut children,
-            &mut count,
-        )
-    };
-    unsafe { x11::xlib::XSetErrorHandler(previous_handler) };
-    if rc == 0 || children.is_null() {
-        return Vec::new();
-    }
-    let kids = unsafe { std::slice::from_raw_parts(children, count as usize) }.to_vec();
-    unsafe { x11::xlib::XFree(children as *mut _) };
-    kids
-}
-
 /// The toplevel (root child) the virtual pointer would press on at `(x, y)`
 /// when the caller means `window`. `Ok(None)` when the point is over the
 /// target itself (its WM frame) or over an override-redirect popup (a menu or
@@ -2921,24 +2699,19 @@ fn occluding_window(
     let frame = root_child_of(display, window);
     match (under, frame) {
         (Some(under), Some(frame)) if under != frame && !is_override_redirect(display, under) => {
-            let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-            let covering_client = window_children(display, under)
-                .into_iter()
-                .find(|kid| crate::x11::window_pid(*kid).is_some());
-            let covering_pid = crate::x11::window_pid(under)
-                .or_else(|| covering_client.and_then(crate::x11::window_pid));
-            unsafe {
-                x11::xlib::XSync(display, 0);
-                x11::xlib::XSetErrorHandler(previous_handler);
-            }
-            let target_pid = crate::x11::window_pid(window);
-            let title = window_title_for_report(display, under);
+            let probe = focus_guard::X::open()?;
+            let child = probe.child_owner(under as Window);
+            let covering_pid = probe
+                .window_pid(under as Window)
+                .or_else(|| child.map(|(_, pid)| pid));
+            let target_pid = probe.window_pid(window as Window);
+            let title = probe.title_or_child(under as Window);
             // The app's own window (a dialog, a file chooser) sits over the
             // point: the press goes where the caller can see it, on that
             // window, and the effect reports the retarget.
             if target_pid.is_some() && covering_pid == target_pid {
                 return Ok(PointCover::SameApp(SameAppCover {
-                    window: covering_client.unwrap_or(under),
+                    window: child.map_or(under, |(id, _)| id.into()),
                     title,
                 }));
             }
@@ -3108,7 +2881,9 @@ pub fn send_virtual_pointer_click(
         let target_pid = if effect.popups.is_empty() {
             None
         } else {
-            window_or_child_pid(display, click.target_window as x11::xlib::Window)
+            focus_guard::X::open()
+                .ok()
+                .and_then(|x| x.popup_owner(click.target_window as Window))
         };
         track_click_popups(
             cursor_id,

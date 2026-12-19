@@ -190,7 +190,12 @@ impl Source {
                         && !crate::overlay::is_x11_overlay_window(e.window)
                         && !self.x.passive_popup(e.window) =>
                 {
-                    Event::Menu(self.window(e.window), true)
+                    // Some toolkits publish the popup's owner on a child.
+                    let popup = Window {
+                        id: e.window.into(),
+                        pid: self.x.popup_owner(e.window).unwrap_or_default(),
+                    };
+                    Event::Menu(popup, true)
                 }
                 XEvent::MapNotify(e) => Event::Open(self.window(e.window)),
                 XEvent::UnmapNotify(e) => Event::Close(self.window(e.window)),

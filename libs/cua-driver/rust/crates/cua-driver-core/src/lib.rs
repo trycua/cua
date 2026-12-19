@@ -102,6 +102,7 @@ pub mod input_pacing;
 pub mod interactive_input;
 #[cfg(any(unix, windows))]
 pub mod ipc;
+pub mod key_names;
 pub mod key_pacing;
 pub mod launch_guard;
 pub mod mcp_result;

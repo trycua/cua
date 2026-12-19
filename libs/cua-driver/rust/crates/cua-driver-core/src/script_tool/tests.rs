@@ -282,6 +282,24 @@ return probes;"#,
 }
 
 #[tokio::test]
+async fn a_script_drives_the_menu_bar_by_path() {
+    let harness = Harness::new();
+    // The fake publishes no execution record, so the call itself reports that;
+    // what this test owns is that the script may reach the tool at all.
+    let result = harness
+        .run(r#"await cua.call('invoke_menu', {pid: 42, path: ['File', 'Save As…']})"#)
+        .await;
+    assert!(
+        !text(&result).contains("not available to scripts"),
+        "{}",
+        text(&result)
+    );
+    let call = &harness.calls("invoke_menu")[0];
+    assert_eq!(call["pid"], 42);
+    assert_eq!(call["path"][1], "Save As…");
+}
+
+#[tokio::test]
 async fn only_driver_tools_on_the_allowlist_are_reachable() {
     let harness = Harness::new();
     for (script, needle) in [

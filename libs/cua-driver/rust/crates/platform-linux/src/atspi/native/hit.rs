@@ -65,7 +65,7 @@ fn raw_of(acc: &AccessibleProxy<'_>) -> RawObjectRef {
 }
 
 async fn sample(acc: &AccessibleProxy<'_>, coords: CoordType) -> Option<HitNode> {
-    let role = accessible_role_name(&acc).await?.ok()?;
+    let role = accessible_role_name(acc).await?.ok()?;
     let states = call(acc.get_state()).await.and_then(|r| r.ok());
     let editable = states.is_some_and(|s| s.contains(State::Editable));
     let busy = states.is_some_and(|s| s.contains(State::Busy));

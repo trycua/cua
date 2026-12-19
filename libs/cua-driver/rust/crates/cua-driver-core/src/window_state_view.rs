@@ -1044,6 +1044,12 @@ fn identity_of(indent: usize, after_index: &str) -> String {
 }
 
 fn diff_markdown(old_md: &str, new_md: &str) -> Result<DiffReport, DiffError> {
+    // Exact equality also guarantees equal indices and indentation. The old
+    // path would parse/allocate both trees only to emit Equal for every row.
+    // Non-identical trees still use the bounds-aware, reindex-preserving diff.
+    if old_md == new_md {
+        return Ok(DiffReport::default());
+    }
     let old = parse_rows(old_md);
     let new = parse_rows(new_md);
     let ops = diff_ops(&old, &new)?;

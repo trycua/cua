@@ -1,10 +1,12 @@
 """Check repository boundaries without resolving dependencies or starting a desktop."""
 
 import json
+import os
 import runpy
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -16,9 +18,17 @@ GUEST = ROOT / "libs/cua-spacesd"
 MODELS = ROOT / ".cursor/skills/formally-verify-cua-driver"
 
 
+# Directories that never hold this repository's own crates: build output, VCS
+# metadata, virtualenvs and installed packages (npm ships third-party Rust
+# fixtures under node_modules that must not count as repository crates).
+IGNORED_DIRECTORIES = {"target", "node_modules", ".git", ".venv"}
+
+
 def manifests(root):
-    for path in root.rglob("Cargo.toml"):
-        if "target" not in path.relative_to(root).parts:
+    for directory, subdirectories, files in os.walk(root):
+        subdirectories[:] = sorted(d for d in subdirectories if d not in IGNORED_DIRECTORIES)
+        if "Cargo.toml" in files:
+            path = Path(directory) / "Cargo.toml"
             yield path, tomllib.loads(path.read_text())
 
 
@@ -47,6 +57,28 @@ def dependencies(path, manifest):
 class RepositoryContracts(unittest.TestCase):
     def test_claude_imports_root_guidance(self):
         self.assertEqual((ROOT / "CLAUDE.md").read_bytes(), b"@AGENTS.md\n")
+
+    def test_manifests_skip_installed_packages_but_keep_real_crates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout = {
+                "Cargo.toml": "real-root",
+                "crates/real/Cargo.toml": "real-member",
+                "pkg/node_modules/dep/fixtures/one/Cargo.toml": "third-party",
+                "node_modules/dep/Cargo.toml": "third-party-top",
+                "crates/real/target/debug/Cargo.toml": "build-output",
+                "crates/rogue/Cargo.toml": "rogue",
+            }
+            for relative, name in layout.items():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f'[package]\nname = "{name}"\nversion = "0.0.0"\n')
+            found = {m["package"]["name"] for _, m in manifests(root)}
+            self.assertEqual(found, {"real-root", "real-member", "rogue"})
+            # An unauthorized crate outside node_modules is still seen, so the
+            # boundary check still rejects it.
+            self.assertIn("rogue", found)
+            self.assertNotIn("third-party", found)
 
     def test_client_dependency_boundary(self):
         servers = (DRIVER.parent, GUEST)

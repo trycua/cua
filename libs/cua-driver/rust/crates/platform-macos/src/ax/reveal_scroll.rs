@@ -11,7 +11,7 @@
 //! that distance below the visible area, and reveal it. Up, left and right
 //! mirror this. No event is posted and nothing is fronted.
 
-use core_foundation::base::{CFRelease, CFRetain, CFTypeRef};
+use core_foundation::base::{CFRelease, CFRetain, CFType, CFTypeRef, TCFType};
 
 use super::bindings::{
     ax_get_window_id, copy_children, copy_element_attr, copy_string_attr,
@@ -25,6 +25,8 @@ const CONTAINER_ROLES: &[&str] = &["AXScrollArea", "AXWebArea"];
 const MAX_ASCENT: usize = 40;
 /// Descendants visited when looking for the element to reveal.
 const MAX_NODES: usize = 4_000;
+/// Frames read in one walk, with the scrolled-out rows it passes over.
+const MAX_FRAMES: usize = 40_000;
 const MAX_DEPTH: usize = 80;
 
 /// What a reveal scroll did.
@@ -118,17 +120,10 @@ pub fn pick_clamped(
     let [vx, vy, vw, vh] = viewport;
     let vertical = matches!(direction, "up" | "down");
     let sliver = |r: &Rect| if vertical { r[3] <= 1.5 } else { r[2] <= 1.5 };
-    let at_edge = |r: &Rect| match direction {
-        "down" => r[1] >= vy + vh - 2.5,
-        "up" => r[1] <= vy + 1.5,
-        "right" => r[0] >= vx + vw - 2.5,
-        "left" => r[0] <= vx + 1.5,
-        _ => false,
-    };
     let mut clamped: Vec<usize> = nodes
         .iter()
         .enumerate()
-        .filter(|(_, (rect, leaf))| *leaf && sliver(rect) && at_edge(rect))
+        .filter(|(_, (rect, leaf))| *leaf && clamped_past(viewport, direction, *rect))
         .map(|(index, _)| index)
         .collect();
     if clamped.is_empty() {
@@ -163,6 +158,176 @@ pub fn pick_clamped(
         rows,
         pitch,
     })
+}
+
+/// Whether `rect` is a sliver clamped to the viewport's edge in `direction`.
+fn clamped_past(viewport: Rect, direction: &str, rect: Rect) -> bool {
+    let [vx, vy, vw, vh] = viewport;
+    let [x, y, w, h] = rect;
+    match direction {
+        "down" => h <= 1.5 && y >= vy + vh - 2.5,
+        "up" => h <= 1.5 && y <= vy + 1.5,
+        "right" => w <= 1.5 && x >= vx + vw - 2.5,
+        "left" => w <= 1.5 && x <= vx + 1.5,
+        _ => false,
+    }
+}
+
+/// A descendant with a frame, and whether it is a leaf.
+struct Node<E> {
+    element: E,
+    rect: Rect,
+    leaf: bool,
+}
+
+/// The descendants under `roots` that can matter for a scroll in
+/// `direction`, in document order.
+///
+/// The walk goes the way the scroll does, backward for up and left, and
+/// passes over content already scrolled out on the other side. So the
+/// budget goes to the visible content and then to what lies just past the
+/// edge, however long the content is. With `from_top` it instead visits
+/// everything from the start of the document until the budget runs out.
+fn walk<E>(
+    roots: Vec<E>,
+    viewport: Rect,
+    direction: &str,
+    from_top: bool,
+    frame: impl Fn(&E) -> Option<Rect>,
+    children: impl Fn(&E) -> Vec<E>,
+) -> Vec<Node<E>> {
+    enum Step<E> {
+        Visit(E, usize),
+        Keep(Node<E>),
+    }
+    let backward = !from_top && matches!(direction, "up" | "left");
+    let out_of_the_way = |rect: Rect| {
+        !clamped_past(viewport, direction, rect)
+            && ["up", "down", "left", "right"]
+                .iter()
+                .any(|edge| clamped_past(viewport, edge, rect))
+    };
+    let push = |stack: &mut Vec<Step<E>>, mut siblings: Vec<E>, depth: usize| {
+        if !backward {
+            siblings.reverse();
+        }
+        stack.extend(siblings.into_iter().map(|next| Step::Visit(next, depth)));
+    };
+    let mut nodes = Vec::new();
+    let mut stack = Vec::new();
+    push(&mut stack, roots, 0);
+    // Per depth, whether the sibling before was clamped to another edge.
+    let mut passed = [false; MAX_DEPTH];
+    let mut visited = 0usize;
+    let mut frames = 0usize;
+    while let Some(step) = stack.pop() {
+        let (element, depth) = match step {
+            Step::Visit(element, depth) if visited < MAX_NODES && frames < MAX_FRAMES => {
+                (element, depth)
+            }
+            Step::Visit(..) => continue,
+            Step::Keep(node) => {
+                nodes.push(node);
+                continue;
+            }
+        };
+        // Keep empty frames: Chromium's off-screen content is zero-height slivers.
+        let rect = frame(&element);
+        frames += 1;
+        // Only a frame with size on both axes can rule out its subtree: a
+        // zero-height wrapper (floats, absolutely positioned children) can
+        // report a position the content does not have. Clamped siblings in a
+        // row are most likely scrolled-out rows, so only the first is searched.
+        let repeated = !from_top
+            && rect.is_some_and(|rect| {
+                let clamped = out_of_the_way(rect);
+                std::mem::replace(&mut passed[depth], clamped) && clamped
+            });
+        let behind = rect.is_some_and(|[x, y, w, h]| {
+            w > 0.0
+                && h > 0.0
+                && match direction {
+                    "down" => y + h < viewport[1],
+                    "up" => y > viewport[1] + viewport[3],
+                    "right" => x + w < viewport[0],
+                    "left" => x > viewport[0] + viewport[2],
+                    _ => false,
+                }
+        });
+        if behind || repeated {
+            continue;
+        }
+        visited += 1;
+        let below = if depth + 1 < MAX_DEPTH {
+            children(&element)
+        } else {
+            Vec::new()
+        };
+        let node = rect.map(|rect| Node {
+            element,
+            rect,
+            leaf: below.is_empty(),
+        });
+        // Backward, a parent comes after its children; the final reverse
+        // puts both in document order.
+        if backward {
+            stack.extend(node.map(Step::Keep));
+        } else {
+            nodes.extend(node);
+        }
+        if let Some(first) = passed.get_mut(depth + 1) {
+            *first = false;
+        }
+        push(&mut stack, below, depth + 1);
+    }
+    if backward {
+        nodes.reverse();
+    }
+    nodes
+}
+
+/// What `search` found: the nodes, and the index of the row to reveal among
+/// those with a real frame past the edge and among the clamped ones.
+struct Found<E> {
+    nodes: Vec<Node<E>>,
+    beyond: Option<usize>,
+    clamped: Option<usize>,
+}
+
+/// Find the row to reveal. A row that the first walk passes over by mistake
+/// is left to a second one from the top.
+fn search<E>(
+    roots: impl Fn() -> Vec<E>,
+    viewport: Rect,
+    direction: &str,
+    distance: f64,
+    frame: impl Fn(&E) -> Option<Rect>,
+    children: impl Fn(&E) -> Vec<E>,
+) -> Option<Found<E>> {
+    [false, true].into_iter().find_map(|from_top| {
+        let nodes = walk(roots(), viewport, direction, from_top, &frame, &children);
+        let rects: Vec<Rect> = nodes.iter().map(|node| node.rect).collect();
+        let rows: Vec<(Rect, bool)> = nodes.iter().map(|node| (node.rect, node.leaf)).collect();
+        let beyond = pick_reveal_target(viewport, direction, distance, &rects);
+        let clamped = pick_clamped(viewport, direction, distance, &rows)
+            .map(|pick| pick.index)
+            // From the top, rows before the visible area count from the edge
+            // only if the walk got as far as the visible area.
+            .filter(|&index| {
+                !from_top
+                    || matches!(direction, "down" | "right")
+                    || nodes[index..].iter().any(|node| in_view(viewport, node))
+            });
+        (beyond.is_some() || clamped.is_some()).then_some(Found {
+            nodes,
+            beyond,
+            clamped,
+        })
+    })
+}
+
+fn in_view<E>(viewport: Rect, node: &Node<E>) -> bool {
+    node.leaf && real_size(node.rect) && contains(viewport, node.rect)
 }
 
 /// Scroll the container under screen point `point` by about `distance`
@@ -283,13 +448,14 @@ unsafe fn clips_past_edge(element: AXUIElementRef, direction: &str) -> bool {
 pub fn past_edge(frame: Rect, direction: &str, rect: Rect) -> bool {
     let [fx, fy, fw, fh] = frame;
     let [x, y, w, h] = rect;
-    match direction {
-        "down" => y + h > fy + fh + 1.0 || (h <= 1.5 && y >= fy + fh - 2.5),
-        "up" => y < fy - 1.0 || (h <= 1.5 && y <= fy + 1.5),
-        "right" => x + w > fx + fw + 1.0 || (w <= 1.5 && x >= fx + fw - 2.5),
-        "left" => x < fx - 1.0 || (w <= 1.5 && x <= fx + 1.5),
+    let beyond = match direction {
+        "down" => y + h > fy + fh + 1.0,
+        "up" => y < fy - 1.0,
+        "right" => x + w > fx + fw + 1.0,
+        "left" => x < fx - 1.0,
         _ => false,
-    }
+    };
+    beyond || clamped_past(frame, direction, rect)
 }
 
 unsafe fn reveal_in(
@@ -304,96 +470,50 @@ unsafe fn reveal_in(
         Some(window) => intersect(frame, window)?,
         None => frame,
     };
-    // Visit descendants in document order, keeping each element with a
-    // frame. Subtrees that lie wholly on the near side of the viewport
-    // cannot hold the target.
-    let mut elements: Vec<AXUIElementRef> = Vec::new();
-    let mut nodes: Vec<(Rect, bool)> = Vec::new();
-    let mut stack: Vec<(AXUIElementRef, usize)> = copy_children(container)
-        .into_iter()
-        .rev()
-        .map(|child| (child, 1))
-        .collect();
-    let mut visited = 0usize;
-    while let Some((element, depth)) = stack.pop() {
-        visited += 1;
-        // Keep empty frames: Chromium's off-screen content is zero-height slivers.
-        let rect = sliver_frame(element);
-        // Only a frame with size on both axes can rule out its subtree: a
-        // zero-height wrapper (floats, absolutely positioned children) can
-        // report a position the content does not have.
-        let behind = rect.is_some_and(|[x, y, w, h]| {
-            w > 0.0
-                && h > 0.0
-                && match direction {
-                    "down" => y + h < viewport[1],
-                    "up" => y > viewport[1] + viewport[3],
-                    "right" => x + w < viewport[0],
-                    "left" => x > viewport[0] + viewport[2],
-                    _ => false,
-                }
-        });
-        let mut leaf = true;
-        if !behind && depth < MAX_DEPTH && visited < MAX_NODES {
-            let children = copy_children(element);
-            leaf = children.is_empty();
-            for child in children.into_iter().rev() {
-                stack.push((child, depth + 1));
-            }
-        }
-        match rect {
-            Some(rect) if !behind => {
-                elements.push(element);
-                nodes.push((rect, leaf));
-            }
-            _ => CFRelease(element as CFTypeRef),
-        }
-        if visited >= MAX_NODES {
-            break;
-        }
-    }
-    for (element, _) in stack {
-        CFRelease(element as CFTypeRef);
-    }
-
-    let rects: Vec<Rect> = nodes.iter().map(|(rect, _)| *rect).collect();
-    let reference = (0..nodes.len())
-        .find(|&i| nodes[i].1 && real_size(nodes[i].0) && contains(viewport, nodes[i].0));
+    let found = search(
+        || owned_children(container),
+        viewport,
+        direction,
+        distance,
+        |element| sliver_frame(ax(element)),
+        |element| owned_children(ax(element)),
+    )?;
+    let reference = found.nodes.iter().find(|node| in_view(viewport, node));
     let reveal = |index: usize| {
-        perform_action(elements[index], "AXScrollToVisible");
+        let node = &found.nodes[index];
+        perform_action(ax(&node.element), "AXScrollToVisible");
         std::thread::sleep(std::time::Duration::from_millis(150));
         assess_reveal(
             direction,
             viewport,
-            nodes[index].0,
-            sliver_frame(elements[index]),
-            reference.map(|i| (nodes[i].0, sliver_frame(elements[i]))),
+            node.rect,
+            sliver_frame(ax(&node.element)),
+            reference.map(|node| (node.rect, sliver_frame(ax(&node.element)))),
         )
     };
     // A partially visible row can already count as visible to Chromium.
     // Only try a clamped row when the first reveal had no observed effect.
-    let outcome = pick_reveal_target(viewport, direction, distance, &rects)
+    found
+        .beyond
         .and_then(reveal)
-        .or_else(|| {
-            pick_clamped(viewport, direction, distance, &nodes).and_then(|p| reveal(p.index))
-        })
+        .or_else(|| found.clamped.and_then(reveal))
         .map(|effect| RevealOutcome {
             container_role: role.to_owned(),
             moved: effect.distance,
             confirmed: effect.confirmed,
-        });
-    finish(elements, outcome)
+        })
 }
 
-/// Release the visited elements and return `outcome`.
-unsafe fn finish(
-    elements: Vec<AXUIElementRef>,
-    outcome: Option<RevealOutcome>,
-) -> Option<RevealOutcome> {
-    for element in elements {
-        CFRelease(element as CFTypeRef);
-    }
-    outcome
+fn ax(element: &CFType) -> AXUIElementRef {
+    element.as_CFTypeRef() as AXUIElementRef
+}
+
+/// The element's children, each released when dropped.
+unsafe fn owned_children(element: AXUIElementRef) -> Vec<CFType> {
+    copy_children(element)
+        .into_iter()
+        .map(|child| CFType::wrap_under_create_rule(child as CFTypeRef))
+        .collect()
 }
 
 /// The element's frame when it has extent along at least one axis: a real
@@ -688,5 +808,129 @@ mod tests {
         assert!(past_edge(frame, "up", [0.0, 60.0, 300.0, 16.0]));
         assert!(past_edge(frame, "right", [250.0, 110.0, 100.0, 16.0]));
         assert!(!past_edge(frame, "left", [0.0, 110.0, 300.0, 16.0]));
+    }
+
+    /// Ids of a page as Chromium reports it: a header, a list of rows and a
+    /// composer fixed over its end. Each row holds `LEAVES` leaves, and a
+    /// row out of view is a sliver clamped to the viewport's edge.
+    const HEADER: usize = 0;
+    const COMPOSER: usize = 1;
+    const LIST: usize = 2;
+    const FIRST_ROW: usize = 3;
+    const LEAVES: usize = 30;
+    const PER_PAGE: usize = 9;
+
+    /// How many rows past the edge a short scroll reveals, with `above` and
+    /// `below` rows out of view.
+    fn revealed_row(above: usize, below: usize, direction: &str) -> usize {
+        let rows = above + PER_PAGE + below;
+        let frame = |id: &usize| {
+            let [x, y, w, h] = VIEWPORT;
+            Some(match *id {
+                HEADER => [x, y, w, 20.0],
+                COMPOSER => [x, y + h - 30.0, w, 30.0],
+                LIST => VIEWPORT,
+                id => match (id - FIRST_ROW) % rows {
+                    row if row < above => [x, y, w, 1.0],
+                    row if row >= above + PER_PAGE => [x, y + h, w, 0.0],
+                    row => self::row(125.0 + 50.0 * (row - above) as f64),
+                },
+            })
+        };
+        let children = |id: &usize| match *id {
+            LIST => (FIRST_ROW..FIRST_ROW + rows).collect(),
+            id if (FIRST_ROW..FIRST_ROW + rows).contains(&id) => {
+                (1..=LEAVES).map(|leaf| id + leaf * rows).collect()
+            }
+            _ => Vec::new(),
+        };
+        let roots = || vec![HEADER, LIST, COMPOSER];
+        let found = search(roots, VIEWPORT, direction, 300.0, frame, children).unwrap();
+        let row = (found.nodes[found.clamped.unwrap()].element - FIRST_ROW) % rows;
+        match direction {
+            "up" => above - row,
+            _ => row + 1 - above - PER_PAGE,
+        }
+    }
+
+    #[test]
+    fn the_row_next_to_the_edge_is_revealed_however_long_the_page_is() {
+        for (above, below) in [(10, 10), (5_000, 5_000), (5_000, 3), (3, 5_000)] {
+            for direction in ["up", "down"] {
+                assert_eq!(
+                    revealed_row(above, below, direction),
+                    1,
+                    "{direction} with {above} rows above and {below} below"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_wrapper_after_a_scrolled_out_heading_is_still_searched() {
+        // Both are clamped to the top edge, and the wrapper's absolutely
+        // positioned rows are in view and past the bottom.
+        const HEADING: usize = 100;
+        const WRAPPER: usize = 101;
+        let frame = |id: &usize| {
+            Some(match *id {
+                HEADING | WRAPPER => [0.0, 100.0, 800.0, 0.0],
+                id => row(50.0 + 50.0 * id as f64),
+            })
+        };
+        let children = |id: &usize| match *id {
+            WRAPPER => (1..=20).collect(),
+            _ => Vec::new(),
+        };
+        let roots = || vec![HEADING, WRAPPER];
+        let found = search(roots, VIEWPORT, "down", 120.0, frame, children).unwrap();
+        assert_eq!(found.nodes[found.beyond.unwrap()].rect, row(700.0));
+    }
+
+    #[test]
+    fn a_tall_board_scrolls_sideways_to_the_next_column() {
+        // Ten columns of 2,000 cards: three off to the left, four in view,
+        // three off to the right. Cards below the fold are clamped.
+        const COLUMNS: usize = 10;
+        let frame = |id: &usize| {
+            let [x, y, w, h] = VIEWPORT;
+            let (column, card) = (id % COLUMNS, id / COLUMNS);
+            let (left, width) = match column {
+                0..=2 => (x, 0.0),
+                3..=6 => (x + 200.0 * (column - 3) as f64, 190.0),
+                _ => (x + w, 0.0),
+            };
+            Some(match card {
+                0 => [left, y, width, h],
+                1..=9 => [left, y + 50.0 * card as f64, width, 40.0],
+                _ => [left, y + h, width, 0.0],
+            })
+        };
+        let children = |id: &usize| match *id {
+            id if id < COLUMNS => (1..=2_000).map(|card| id + card * COLUMNS).collect(),
+            _ => Vec::new(),
+        };
+        let revealed = |direction| {
+            let roots = || (0..COLUMNS).collect();
+            let found = search(roots, VIEWPORT, direction, 300.0, frame, children).unwrap();
+            found.nodes[found.clamped.unwrap()].element % COLUMNS
+        };
+        assert_eq!(revealed("left"), 2);
+        assert_eq!(revealed("right"), 7);
+    }
+
+    #[test]
+    fn a_search_that_never_reaches_the_visible_rows_does_not_guess() {
+        // The view is past the reach of both walks: 5,000 rows above it, and
+        // after it 5,000 real rows of another pane that count as in view.
+        let frame = |id: &usize| {
+            Some(match *id {
+                id if id < 5_000 => [0.0, 100.0, 800.0, 1.0],
+                _ => row(300.0),
+            })
+        };
+        let roots = || (0..10_000).collect();
+        let found = search(roots, VIEWPORT, "up", 300.0, frame, |_| Vec::new());
+        assert!(found.is_none());
     }
 }

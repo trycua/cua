@@ -1399,6 +1399,11 @@ impl BrowserEngine {
     /// endpoint discovery: Chrome's per-instance remote-debugging toggle can
     /// expose a PID-owned listener whose exact WebSocket path is available
     /// only through the browser's default-profile DevToolsActivePort file.
+    ///
+    /// A toggle-enabled browser serves no `/json/*` discovery API (its
+    /// `/json/version` returns 404), so this file-based proof is
+    /// load-bearing for the existing-profile route: do not simplify it
+    /// to HTTP discovery.
     async fn existing_profile_endpoint(
         &self,
         pid: i64,

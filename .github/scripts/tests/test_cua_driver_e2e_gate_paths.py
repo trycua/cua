@@ -54,6 +54,8 @@ R = "libs/cua-driver/rust/crates/"
         "scripts/ci/macos/run-rust-e2e.sh",
         "scripts/ci/lib/e2e-retry-once.sh",
         ".github/workflows/e2e-rust-linux.yml",
+        ".github/scripts/cua_driver_e2e_gate_paths.py",
+        ".github/scripts/cua_driver_release_pr_skip.py",
     ],
 )
 def test_gated(path: str) -> None:

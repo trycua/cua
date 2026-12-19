@@ -41,7 +41,9 @@ Wayland window whose app bound the agent seats `Cua-Agent` and `Cua-Agent-2`
 (GTK 3 and 4 and Qt 6 do; Qt 6 keys refuse), with the plain compiled
 `evdev`/`pc105`/`us` keymap. Chromium and Electron bind only the user's seat and
 refuse with `client_not_bound`; XWayland refuses. Semantic AT-SPI actions are
-separate.
+separate. Each agent seat's `wl_seat` global exists only while a Driver
+connection holds its lane, so apps outside agent sessions see only the user's
+seat; `hyprctl -j cua:status` reports `seat_advertised` per lane.
 
 The exact-target foreground route intentionally changes primary focus and,
 for pointer actions, cursor position, without restoration. The canonical native

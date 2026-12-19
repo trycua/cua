@@ -71,6 +71,16 @@ outside the normal installer, adds two independent agent seats (`Cua-Agent`,
   `$XDG_CONFIG_HOME/cua-driver/hyprland-apps.txt`, one per line. Its results say
   the user admitted it (`admission: "user"`). The list does not admit XWayland,
   Chromium or Electron windows.
+- An agent seat exists only while a driver session holds its lane. It appears
+  at the session's first background action and goes away about two seconds
+  after the session ends, or after its connection has been idle for a minute.
+  Outside sessions, apps see only your seat. The first action on a new seat
+  waits up to a second for the app to bind it, then refuses
+  (`client_not_bound`).
+- While a session runs, an app that follows the newest seat may use the agent
+  seat instead of yours until the session ends: single-seat apps such as imv
+  and Zed, and GTK 3 apps that read the pointer position through GTK's legacy
+  client pointer, as wxWidgets does for hover previews.
 - The plugin's Hyprland ABI and compiler toolchain must match the compositor.
 - Not covered: XWayland raw input; Unicode and IME; multiple layouts; modified
   pointer gestures.

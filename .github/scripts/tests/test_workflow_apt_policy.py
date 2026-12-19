@@ -19,6 +19,7 @@ APT = re.compile(r"\bapt(?:-get)?\b(?: +-\S+)* +install\b|\bapt_retry +apt-get\b
 ALLOWED = {
     ".github/workflows/bench-streaming.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/cd-bench-images.yml": (4, "step also runs other commands; split the step and use the action (follow-up)"),
+    ".github/workflows/cd-cua-cloud-cli.yml": (2, "debian:11 containers; own bounded retry with snapshot fallback"),
     ".github/workflows/cd-cua-perception.yml": (2, "step env and shell; migrate by splitting the step"),
     ".github/workflows/cd-cua-sdk.yml": (3, "debian:11 containers; own bounded retry with snapshot fallback"),
     ".github/workflows/cd-image-linux.yml": (3, "package name computed in shell ($fw)"),

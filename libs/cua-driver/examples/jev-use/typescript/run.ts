@@ -45,6 +45,7 @@ type Arguments = {
   maxSteps: number;
   dryRun: boolean;
   guardedCompletion: boolean;
+  guardedSettleMs?: number;
   log?: string;
 };
 
@@ -56,6 +57,7 @@ function parseArgs(argv: string[]): Arguments {
     maxSteps: 4,
     dryRun: false,
     guardedCompletion: false,
+    guardedSettleMs: 0,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const value = argv[index];
@@ -65,6 +67,7 @@ function parseArgs(argv: string[]): Arguments {
     else if (value === '--max-steps') result.maxSteps = Number(argv[++index]);
     else if (value === '--dry-run') result.dryRun = true;
     else if (value === '--guarded-completion') result.guardedCompletion = true;
+    else if (value === '--guarded-settle-ms') result.guardedSettleMs = Number(argv[++index]);
     else if (value === '--log') result.log = argv[++index];
     else if (value === '--visual-observation') {
       const mode = argv[++index];
@@ -76,6 +79,10 @@ function parseArgs(argv: string[]): Arguments {
   }
   if (!Number.isInteger(result.maxSteps) || result.maxSteps < 1) {
     throw new Error('--max-steps must be a positive integer');
+  }
+  const parsedSettleMs = result.guardedSettleMs ?? 0;
+  if (!Number.isInteger(parsedSettleMs) || parsedSettleMs < 0) {
+    throw new Error('--guarded-settle-ms must be a non-negative integer');
   }
   if (!isBrowserProvider(result.provider)) {
     throw new Error(`--provider must be one of ${Object.keys(BACKENDS).join(', ')}`);
@@ -490,17 +497,65 @@ async function run(args: Arguments): Promise<Outcome> {
         });
         return 'abstained';
       }
-      const visual = sources.visual?.observation;
+      let visual = sources.visual?.observation;
+      let activeSources = sources;
+      let activeCandidates = candidates;
+      let activeVisualRecord = visualRecord;
       let guardedCandidate: Candidate | undefined;
       let guardedTelemetry: GuardedCompletionTelemetry | undefined;
       if (args.guardedCompletion && pendingCompletion) {
-        const resolution = resolveGuardedCompletion(
+        const settleMs = args.guardedSettleMs ?? 0;
+        let resolution = resolveGuardedCompletion(
           pendingCompletion,
           task,
-          sources,
-          candidates,
+          activeSources,
+          activeCandidates,
           driver.sessionLabel
         );
+        if (resolution.candidate && settleMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, settleMs));
+          const settledSnapshot = (await driver.call('get_browser_state', {
+            target_id: targetId,
+            tab_id: tabId,
+            snapshot_format: 'semantic_v2',
+          })) as BrowserSnapshot;
+          const settled = await taskCandidatesForStep(
+            driver,
+            task,
+            settledSnapshot,
+            pid,
+            Number(window.window_id),
+            availableTools,
+            captureBoundClick,
+            args.visualObservation,
+            visualDelivery
+          );
+          resolution = resolveGuardedCompletion(
+            pendingCompletion,
+            task,
+            activeSources,
+            activeCandidates,
+            driver.sessionLabel,
+            {
+              settleMs,
+              settledSources: settled.sources,
+              settledCandidates: settled.candidates,
+            }
+          );
+          activeSources = settled.sources;
+          activeCandidates = settled.candidates;
+          activeVisualRecord = settled.status;
+          visual = activeSources.visual?.observation;
+        } else if (settleMs < 0) {
+          resolution = resolveGuardedCompletion(
+            pendingCompletion,
+            task,
+            activeSources,
+            activeCandidates,
+            driver.sessionLabel,
+            { settleMs }
+          );
+        }
         guardedCandidate = resolution.candidate;
         guardedTelemetry = resolution.telemetry;
         // A failed proof never keeps authority alive. The ordinary chooser
@@ -526,10 +581,12 @@ async function run(args: Arguments): Promise<Outcome> {
         try {
           const answer =
             args.provider === 'mock'
-              ? chooseMockForTask(task, sources, candidates, history)
+              ? chooseMockForTask(task, activeSources, activeCandidates, history)
               : args.provider === 's1'
-                ? await chooseS1Service(browserDecisionRequest(task, sources, candidates, history))
-                : await chooseLiveForTask(task, sources, candidates, history);
+                ? await chooseS1Service(
+                    browserDecisionRequest(task, activeSources, activeCandidates, history)
+                  )
+                : await chooseLiveForTask(task, activeSources, activeCandidates, history);
           providerDecisionMs = performance.now() - providerStarted;
           if (!answer.choice) {
             await writeEvent(args.log, {
@@ -538,12 +595,12 @@ async function run(args: Arguments): Promise<Outcome> {
               decision_route: 'provider',
               backend,
               step,
-              visual: visualRecord,
+              visual: activeVisualRecord,
               ...guardedFields,
             });
             return 'abstained';
           }
-          candidate = validateChoice(answer.choice, candidates, visual?.captureId);
+          candidate = validateChoice(answer.choice, activeCandidates, visual?.captureId);
           confidence = answer.confidence;
           probabilities = answer.probabilities;
           decisionRoute = 'provider';
@@ -558,7 +615,7 @@ async function run(args: Arguments): Promise<Outcome> {
             decision_route: 'provider',
             backend,
             error: error instanceof Error ? error.name : 'UnknownError',
-            visual: visualRecord,
+            visual: activeVisualRecord,
             ...guardedFields,
           });
           return 'unknown';
@@ -566,7 +623,7 @@ async function run(args: Arguments): Promise<Outcome> {
       }
       const nextCompletion =
         args.guardedCompletion && decisionRoute === 'provider'
-          ? planGuardedCompletion(task, sources, candidate, driver.sessionLabel)
+          ? planGuardedCompletion(task, activeSources, candidate, driver.sessionLabel)
           : undefined;
       const decisionMs = Math.round((performance.now() - decisionStarted) * 100) / 100;
       const timing = decisionTimingFields({

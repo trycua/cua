@@ -22,6 +22,7 @@ export type GuardedCompletionPlan = Readonly<{
 }>;
 
 type DeclineReason =
+  | 'invalid_settle_ms'
   | 'session_mismatch'
   | 'task_mismatch'
   | 'page_missing'
@@ -29,13 +30,24 @@ type DeclineReason =
   | 'submit_not_unique'
   | 'ref_reused'
   | 'candidate_not_unique'
-  | 'candidate_mismatch';
+  | 'candidate_mismatch'
+  | 'settle_unobserved'
+  | 'state_unstable'
+  | 'settle_ref_reused';
+
+export type GuardedCompletionSettleOptions = Readonly<{
+  settleMs?: number;
+  settledSources?: TaskSources;
+  settledCandidates?: readonly Candidate[];
+}>;
 
 export type GuardedCompletionTelemetry = Readonly<
   | {
       status: 'accepted';
       prior_ref: string;
+      initial_fresh_ref?: string;
       fresh_ref: string;
+      settle_ms?: number;
       verification_field: 'contains_required_token';
       submit_matches: 1;
       session: string;
@@ -99,12 +111,15 @@ export function resolveGuardedCompletion(
   task: Task,
   sources: TaskSources,
   candidates: readonly Candidate[],
-  session: string
+  session: string,
+  options?: GuardedCompletionSettleOptions
 ): GuardedCompletionResult {
   const decline = (reason: DeclineReason): GuardedCompletionResult => ({
     candidate: undefined,
     telemetry: { status: 'declined', reason },
   });
+  const settleMs = options?.settleMs ?? 0;
+  if (!Number.isInteger(settleMs) || settleMs < 0) return decline('invalid_settle_ms');
   if (!session || session !== plan.session) {
     return decline('session_mismatch');
   }
@@ -127,12 +142,59 @@ export function resolveGuardedCompletion(
   if (executable.length !== 1) return decline('candidate_not_unique');
   const candidate = executable[0];
   if (candidate.arguments.ref !== freshRef) return decline('candidate_mismatch');
+
+  if (settleMs === 0) {
+    return {
+      candidate,
+      telemetry: {
+        status: 'accepted',
+        prior_ref: plan.priorRef,
+        fresh_ref: freshRef,
+        verification_field: 'contains_required_token',
+        submit_matches: 1,
+        session,
+      },
+    };
+  }
+
+  const settledSources = options?.settledSources;
+  const settledCandidates = options?.settledCandidates;
+  if (!settledSources || !settledCandidates) return decline('settle_unobserved');
+  if (!settledSources.page) return decline('state_unstable');
+
+  const settledState = task.stateSummary(settledSources);
+  if (settledState.verification_field !== 'contains_required_token') {
+    return decline('state_unstable');
+  }
+
+  const settledMatches = matchingRefs(
+    settledSources.page.snapshot,
+    plan.targetRole,
+    plan.targetName
+  );
+  if (settledMatches.length !== 1) return decline('state_unstable');
+  const settledRef = String(settledMatches[0].ref);
+  if (settledRef === plan.priorRef) return decline('ref_reused');
+  if (settledRef === freshRef) return decline('settle_ref_reused');
+
+  const settledExecutable = settledCandidates.filter(
+    (item) =>
+      item.id === plan.completionCandidateId &&
+      item.tool === 'browser_click' &&
+      item.source === 'page'
+  );
+  if (settledExecutable.length !== 1) return decline('candidate_not_unique');
+  const settledCandidate = settledExecutable[0];
+  if (settledCandidate.arguments.ref !== settledRef) return decline('candidate_mismatch');
+
   return {
-    candidate,
+    candidate: settledCandidate,
     telemetry: {
       status: 'accepted',
       prior_ref: plan.priorRef,
-      fresh_ref: freshRef,
+      initial_fresh_ref: freshRef,
+      fresh_ref: settledRef,
+      settle_ms: settleMs,
       verification_field: 'contains_required_token',
       submit_matches: 1,
       session,

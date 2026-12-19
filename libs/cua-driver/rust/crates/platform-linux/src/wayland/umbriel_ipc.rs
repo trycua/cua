@@ -99,8 +99,9 @@ struct RawOutput {
 #[derive(Debug, Deserialize)]
 struct RawWindow {
     id: String,
+    /// `-1` when the client publishes no `_NET_WM_PID`.
     #[serde(default)]
-    pid: Option<u32>,
+    pid: Option<i64>,
     #[serde(default)]
     app_id: String,
     #[serde(default)]
@@ -270,7 +271,11 @@ fn parse_windows_with_outputs(
 
     let mut out = Vec::with_capacity(raw_windows.len());
     for raw in raw_windows {
-        let Some(pid) = raw.pid.filter(|p| *p != 0) else {
+        let Some(pid) = raw
+            .pid
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|p| *p != 0)
+        else {
             continue;
         };
         let Some(id) = parse_window_id(&raw.id) else {

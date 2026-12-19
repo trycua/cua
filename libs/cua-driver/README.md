@@ -41,22 +41,16 @@ see the extension contract for the stable codes.
 
 ## Get Cua Driver
 
-**Install Cua Driver on its own.** Cua Driver is a standalone product: it needs
-no Cua Spaces, no VM and no sandbox. It runs on macOS 14 or later, Windows and
-Linux, and works on the real desktop of the computer it is installed on.
+Install the standalone Cua Driver CLI on macOS 14+, Windows, or Linux (no Cua
+Spaces, no VM, and no sandbox needed):
 
 ```bash
 /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"   # macOS and Linux
 irm https://cua.ai/driver/install.ps1 | iex                       # Windows (PowerShell)
 ```
 
-**Optional on a Mac: get Cua Driver with Cua Spaces.** Cua Spaces for Mac
-(macOS 26 or later) is a separate product that can carry Cua Driver, run it in
-the background, keep it up to date and connect Claude Code and Codex to it.
-Download it from
-[cua.ai/download](https://cua.ai/download). Permissions are granted to Cua Spaces,
-and its Cua Driver page shows whether Cua Driver is running, with **Repair** and
-**Test now**. See [how the install works](https://cua.ai/docs/cua-driver/guides/cua-spaces).
+Already using Cua Spaces on macOS 26+? Cua Spaces also bundles Cua Driver: see
+[Get Cua Driver with Cua Spaces](https://cua.ai/docs/cua-driver/guides/cua-spaces).
 
 ## Integration surfaces
 

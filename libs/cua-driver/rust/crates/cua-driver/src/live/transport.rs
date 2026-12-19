@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Stdio transport of the live MCP surface. It speaks the same MCP wire
-//! as the legacy server (`mcp_wire`), but reads requests while a call runs
-//! so Stop, cancellation and previews never wait for the actor. There is
-//! never a backlog of accepted calls.
+//! Shared request actor for daemon sessions and direct live MCP. Read
+//! commands during an action so Stop, cancellation and previews do not
+//! queue behind it. Only the compatibility edges emit raw MCP.
 //!
 //! With `--pid` it serves only `computer`, and a Stop, cancellation or
 //! disconnect ends the session. The desktop surface adds `apps`, and routes
@@ -477,7 +476,9 @@ async fn serve_with(
     let result = tokio::select! {
         biased;
         _ = out.closed() => Err(anyhow::anyhow!("live output closed")),
-        result = requests(live, viewer, &out, desktop, rx) => result,
+        // One allocation per session keeps the whole actor out of the
+        // listener's future, including both arms of the upgrade handshake.
+        result = Box::pin(requests(live, viewer, &out, desktop, rx)) => result,
     };
     // Revoke the camera and input grants before waiting for terminal
     // receipts. Dropping a sender cannot unblock a thread inside write().

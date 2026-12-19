@@ -2219,10 +2219,9 @@ where
     run_mcp_runtime(crate::proxy::run_proxy(socket_path, text_only, grants))
 }
 
-/// Connect to the daemon (auto-launching signed `CuaDriver.app` on macOS) and
-/// upgrade the IPC stream to the packed/live MCP surface (`packed_mcp_stream`)
-/// so TCC attribution and ScreenCaptureKit stay inside the app bundle. Falls
-/// back to the legacy daemon proxy only if talking to a pre-upgrade daemon.
+/// Negotiate the live surface with the daemon so TCC attribution and
+/// ScreenCaptureKit stay inside the signed macOS app. Only a confirmed
+/// unversioned peer uses the old packed stream or registry proxy.
 pub fn run_packed_mcp_via_daemon_proxy<F>(
     socket: Option<String>,
     grants: &[String],

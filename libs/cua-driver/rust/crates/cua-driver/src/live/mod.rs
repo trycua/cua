@@ -57,15 +57,15 @@ type Windows = BTreeMap<u64, Value>;
 
 /// An SDK call outside any target, such as listing apps.
 async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResult> {
+    // SDK futures contain the platform dispatch tree. Keep it out of the
+    // enclosing turn, watch and select futures on the daemon worker stack.
+    // The actor still owns the call and drops it synchronously on Stop.
     Ok(match &driver.transport {
         Some(transport) => {
             crate::proxy::stamp_direct_session_identity(&mut args, transport);
-            driver
-                .sdk
-                .call_tool_from_trusted_adapter(name, args)
-                .await?
+            Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
         }
-        None => driver.sdk.call_tool(name.into(), args.to_string()).await?,
+        None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
     })
 }
 

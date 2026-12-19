@@ -23,18 +23,20 @@
 
 use crate::interaction::operation_deadline;
 use anyhow::{anyhow, Result};
-use cua_driver_core::window_observation::{
-    LateReporter, ObservationContext, WindowObservationBounds,
-};
+use cua_driver_core::desktop_state::{desktop, Dispatch, Worker};
+use cua_driver_core::window_observation::WindowObservationBounds;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode,
-    GrabStatus, InputFocus, MapState, PropMode, Window, WindowClass, CLIENT_MESSAGE_EVENT,
+    AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, GrabMode, GrabStatus, InputFocus,
+    MapState, Window, CLIENT_MESSAGE_EVENT,
 };
-use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{CreateWindowAux, WindowClass};
+#[cfg(test)]
+use x11rb::protocol::{xproto::PropMode, Event};
 use x11rb::rust_connection::RustConnection;
+#[cfg(test)]
 use x11rb::COPY_DEPTH_FROM_PARENT;
 
 /// Error-code prefixes carried in the `anyhow` message (`<code>: <detail>`)
@@ -244,6 +246,7 @@ fn pid_window_set(pid: Option<u32>) -> Vec<WindowEntry> {
     set.extend(
         super::mapped_popup_windows()
             .into_iter()
+            .filter(|p| !crate::overlay::is_x11_overlay_window(p.window as u32))
             .filter(|p| pid.is_none() || p.pid.is_none() || p.pid == pid)
             .map(|p| WindowEntry {
                 window: p.window,
@@ -292,10 +295,6 @@ const WINDOW_CHANGE_POLL: Duration = Duration::from_millis(50);
 /// takes 300-600 ms, which a fixed 150 ms settle reported as no change.
 const WINDOW_CHANGE_DEADLINE: Duration = Duration::from_millis(800);
 
-/// After the first change is seen, a beat for the new window's title
-/// (`_NET_WM_NAME` arrives a moment after the map) so the summary names it.
-const WINDOW_CHANGE_TITLE_GRACE: Duration = Duration::from_millis(60);
-
 /// How long the post-check retries a core focus that says nothing about
 /// where input went: `None` / `PointerRoot`, or a window of the window
 /// manager's own X client. A popup destroyed by the click leaves the focus
@@ -314,13 +313,8 @@ fn window_change_bounds() -> WindowObservationBounds {
     WindowObservationBounds::from_env(WINDOW_CHANGE_DEADLINE, WINDOW_CHANGE_POLL)
 }
 
-/// Poll `pid`'s window set until it differs from `before` or the deadline
-/// passes. Returns the last set read and the change description, if any.
-///
-/// A zero timeout reads the set once (the post-check still needs it to
-/// recognise focus inside a popup of the target process) and reports no
-/// change, so the action falls back to `unverifiable` rather than claiming
-/// `confirmed` window-change evidence it never looked for.
+/// Compare real windows after a native queue barrier. Operators can still
+/// select a longer event wait. A zero observation window cannot give credit.
 fn wait_for_window_change(
     pid: Option<u32>,
     before: &[WindowEntry],
@@ -330,42 +324,13 @@ fn wait_for_window_change(
     if bounds.skips_observation() {
         return (pid_window_set(pid), None);
     }
-    loop {
-        let after = pid_window_set(pid);
-        if let Some(change) = describe_window_change(before, &after) {
-            std::thread::sleep(remaining(deadline).min(WINDOW_CHANGE_TITLE_GRACE));
-            let settled = pid_window_set(pid);
-            return match describe_window_change(before, &settled) {
-                Some(change) => (settled, Some(change)),
-                None => (after, Some(change)),
-            };
-        }
-        if Instant::now() >= deadline {
-            return (after, None);
-        }
-        std::thread::sleep(remaining(deadline).min(bounds.poll));
-    }
-}
-
-/// Read only. Never move the action, desktop lease or focus guard into the
-/// detached tail. A later sample cannot confirm delivery of either input.
-fn watch_late(
-    before: &[WindowEntry],
-    poll: Duration,
-    deadline: Instant,
-    active: impl Fn() -> bool,
-    mut read: impl FnMut() -> Vec<WindowEntry>,
-) -> Option<String> {
-    while active() && Instant::now() < deadline {
-        std::thread::sleep(remaining(deadline).min(poll));
-        if !active() {
-            break;
-        }
-        if let Some(change) = describe_window_change(before, &read()) {
-            return Some(change.summary);
-        }
-    }
-    None
+    let mut result = (Vec::new(), None);
+    desktop().confirm(deadline, || {
+        result.0 = pid_window_set(pid);
+        result.1 = describe_window_change(before, &result.0);
+        result.1.is_some()
+    });
+    result
 }
 
 /// Extract the structured code prefix from a foreground error message.
@@ -380,48 +345,25 @@ pub fn error_code(error: &anyhow::Error) -> Option<&'static str> {
     }
 }
 
-/// Run `f` on a detached thread and wait at most `deadline` for its result.
-///
-/// All current callers (`confirm_phase`, `wait_for_window_change`,
-/// `post_check`) already bound themselves cooperatively with their own
-/// internal deadline loop, so in the common case the worker returns well
-/// inside `deadline` and this wrapper's timeout never fires. The residual
-/// leak this guards against is a single blocking X11 socket call (connect,
-/// or a request/reply round trip inside `X11::open`/`activate`) hanging past
-/// `deadline` because the X server itself has stopped answering — a
-/// synchronous X11 read cannot be interrupted or polled from the outside
-/// without switching the whole call chain to non-blocking I/O, which is out
-/// of scope here. In that rare case the thread is intentionally leaked: it
-/// is bounded (it exits as soon as the stalled X call returns, or the
-/// process exits), and its completion is harmless because `tx.send` below
-/// ignores a disconnected receiver (`let _ =`) rather than panicking, so a
-/// late result from a leaked thread is silently dropped instead of crashing
-/// the caller that already moved on.
+/// Tool calls already have a bounded blocking worker. Never detach an
+/// activation from it: the focus guard must outlive the last native send.
+/// Standalone callers without such a worker still need a socket deadline.
 fn run_with_deadline<T: Send + 'static>(
     deadline: Instant,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    run_until_report(deadline, move |tx| {
-        let _ = tx.send(f());
-    })
-}
-
-/// The observation worker can keep reading after sending its one report.
-/// The caller still has the same hard deadline if a socket stalls.
-fn run_until_report<T: Send + 'static>(
-    deadline: Instant,
-    worker: impl FnOnce(mpsc::Sender<T>) + Send + 'static,
-) -> Option<T> {
+    if super::action::current().is_some() {
+        return Some(f());
+    }
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("cua-x11-foreground".into())
-        .spawn(move || worker(tx))
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
         .ok()?;
-    rx.recv_timeout(remaining(deadline)).ok()
-}
-
-fn remaining(deadline: Instant) -> Duration {
-    deadline.saturating_duration_since(Instant::now())
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
 }
 
 struct X11 {
@@ -512,70 +454,16 @@ impl X11 {
         value.filter(|p| *p != 0)
     }
 
-    /// Current server time via the PropertyNotify round-trip. `_NET_ACTIVE_WINDOW`
-    /// stamped `CurrentTime` (0) loses to focus-stealing prevention whenever any
-    /// newer user input exists. Bounded: falls back to 0 after 300 ms or at
-    /// `deadline`.
-    fn server_time(&self, deadline: Instant) -> u32 {
-        let probe = match self.conn.generate_id() {
-            Ok(id) => id,
-            Err(_) => return 0,
-        };
-        let aux = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
-        if self
-            .conn
-            .create_window(
-                COPY_DEPTH_FROM_PARENT,
-                probe,
-                self.root,
-                -1,
-                -1,
-                1,
-                1,
-                0,
-                WindowClass::INPUT_OUTPUT,
-                0,
-                &aux,
-            )
-            .is_err()
-        {
-            return 0;
-        }
-        let _ = x11rb::protocol::xproto::change_property(
-            &self.conn,
-            PropMode::REPLACE,
-            probe,
-            self.net_wm_pid,
-            AtomEnum::STRING,
-            8,
-            1,
-            &[0u8],
-        );
-        let _ = self.conn.flush();
-        let deadline = deadline.min(Instant::now() + Duration::from_millis(300));
-        let mut time = 0;
-        while Instant::now() < deadline {
-            match self.conn.poll_for_event() {
-                Ok(Some(Event::PropertyNotify(e))) if e.window == probe => {
-                    time = e.time;
-                    break;
-                }
-                Ok(Some(_)) => continue,
-                Ok(None) => std::thread::sleep(remaining(deadline).min(Duration::from_millis(5))),
-                Err(_) => break,
-            }
-        }
-        let _ = self.conn.destroy_window(probe);
-        let _ = self.conn.flush();
-        time
-    }
-
     fn activate(&self, target: Window, prior: Window, deadline: Instant) -> Result<()> {
-        let time = self.server_time(deadline);
+        let time = super::focus_guard::server_time(&self.conn, self.root, self.net_wm_pid);
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "{CODE_TIMEOUT}: activation deadline passed"
+        );
         let event =
             ClientMessageEvent::new(32, target, self.net_active_window, [2, time, prior, 0, 0]);
         debug_assert_eq!(event.response_type, CLIENT_MESSAGE_EVENT);
-        super::action::admit(|| {
+        super::action::activate(|| {
             self.conn.send_event(
                 false,
                 self.root,
@@ -587,10 +475,10 @@ impl X11 {
         // does): WMs with focus-stealing prevention honour `_NET_ACTIVE_WINDOW`
         // as raise-only. BadMatch on a not-yet-viewable window is expected and
         // ignored; the confirmation loop decides.
-        if let Ok(cookie) =
+        if let Ok(cookie) = super::action::activate(|| {
             self.conn
                 .set_input_focus(InputFocus::PARENT, target, x11rb::CURRENT_TIME)
-        {
+        })? {
             let _ = cookie.check();
         }
         self.conn.flush()?;
@@ -897,12 +785,13 @@ fn confirmed(target: Window, active: Option<Window>, focus_within: bool) -> bool
 }
 
 fn confirm_phase(
+    x: &X11,
     target: Window,
     deadline: Instant,
     keyboard: bool,
     target_pid: Option<u32>,
+    may_activate: bool,
 ) -> Result<ConfirmOutcome> {
-    let x = X11::open()?;
     let start = Instant::now();
     let prior = x.active_window().unwrap_or(0);
     let mut retried = false;
@@ -932,46 +821,32 @@ fn confirm_phase(
             keyboard_grab: grab(true)?,
         });
     }
-    x.activate(target, prior, deadline)?;
+    anyhow::ensure!(
+        may_activate,
+        "{CODE_UNAVAILABLE}: focus left the guarded window"
+    );
     let retry_at = start + deadline.saturating_duration_since(start).mul_f32(0.4);
-    let mut retry_pending = true;
-    loop {
-        let focus_within = x.focus_is_within(target);
-        if confirmed(target, x.active_window(), focus_within) {
-            return Ok(ConfirmOutcome {
-                confirmed: true,
-                already_active: false,
-                retried,
-                elapsed: start.elapsed(),
-                active_after: target,
-                focus_within: true,
-                focus_holder: None,
-                keyboard_grab: grab(false)?,
-            });
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(ConfirmOutcome {
-                confirmed: false,
-                already_active: false,
-                retried,
-                elapsed: start.elapsed(),
-                active_after: x.active_window().unwrap_or(0),
-                focus_within,
-                focus_holder: Some(x.focus_holder()),
-                keyboard_grab: Ok(false),
-            });
-        }
-        if retry_pending && now >= retry_at {
-            retry_pending = false;
-            retried = true;
-            x.activate(target, x.active_window().unwrap_or(0), deadline)?;
-        }
-        std::thread::sleep(remaining(deadline).min(Duration::from_millis(15)));
+    x.activate(target, prior, deadline)?;
+    let held = || confirmed(target, x.active_window(), x.focus_is_within(target));
+    let mut got_focus = desktop().confirm(retry_at, held);
+    if !got_focus && Instant::now() < deadline {
+        retried = true;
+        x.activate(target, x.active_window().unwrap_or(0), deadline)?;
+        got_focus = desktop().confirm(deadline, held);
     }
+    Ok(ConfirmOutcome {
+        confirmed: got_focus,
+        already_active: false,
+        retried,
+        elapsed: start.elapsed(),
+        active_after: x.active_window().unwrap_or(0),
+        focus_within: x.focus_is_within(target),
+        focus_holder: (!got_focus).then(|| x.focus_holder()),
+        keyboard_grab: if got_focus { grab(false)? } else { Ok(false) },
+    })
 }
 
-/// Poll `read_focus` until it names a window that is not a parking spot
+/// Wait for a notification that names a window that is not a parking spot
 /// (`read_focus` already drops `None` / `PointerRoot`; `parked` marks the
 /// window manager's own windows) or `deadline` passes.
 fn await_focus_destination(
@@ -979,15 +854,7 @@ fn await_focus_destination(
     mut read_focus: impl FnMut() -> Option<Window>,
     parked: impl Fn(Window) -> bool,
 ) -> Option<Window> {
-    loop {
-        if let Some(focused) = read_focus().filter(|f| !parked(*f)) {
-            return Some(focused);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(remaining(deadline).min(Duration::from_millis(25)));
-    }
+    desktop().until(deadline, |_| read_focus().filter(|f| !parked(*f)))
 }
 
 /// Where the focus sits after the body. `pid_windows` is the target
@@ -998,14 +865,12 @@ fn await_focus_destination(
 /// on the window manager's own window for the whole `FOCUS_RETRY` is
 /// `Unknown`: it names no client the input could have reached.
 fn post_check(
+    x: &X11,
     target: Window,
     target_pid: Option<u32>,
     pid_windows: &[WindowEntry],
     deadline: Instant,
 ) -> FocusAfter {
-    let Ok(x) = X11::open() else {
-        return FocusAfter::Unknown;
-    };
     let Some(focused) = await_focus_destination(
         deadline,
         || x.focused(),
@@ -1026,6 +891,7 @@ fn post_check(
 /// The target window confirmed active and focused, with the target
 /// process's window set read before the body for [`Activated::report`].
 pub struct Activated {
+    x: X11,
     keyboard_grabbed: bool,
     target: Window,
     target_pid: Option<u32>,
@@ -1037,14 +903,16 @@ pub struct Activated {
 /// focus within `opts.settle`, capped by the action's deadline. Returns `foreground_unavailable` (no input
 /// sent) when the WM never confirms, and `foreground_timeout` when the X
 /// server stops answering.
-pub fn activate(xid: u64, opts: ForegroundOptions) -> Result<Activated> {
+pub fn activate(xid: u64, opts: ForegroundOptions, may_activate: bool) -> Result<Activated> {
     let target = xid as Window;
     let started = Instant::now();
     let settle = operation_deadline(opts.settle);
     let phase = operation_deadline(opts.settle + Duration::from_millis(1500));
     let (keyboard, caller_pid) = (opts.keyboard, opts.target_pid);
-    let outcome = run_with_deadline(phase, move || {
-        confirm_phase(target, settle, keyboard, caller_pid)
+    let (x, outcome) = run_with_deadline(phase, move || -> Result<_> {
+        let x = X11::open()?;
+        let outcome = confirm_phase(&x, target, settle, keyboard, caller_pid, may_activate)?;
+        Ok((x, outcome))
     })
     .ok_or_else(|| {
         anyhow!(
@@ -1083,6 +951,7 @@ pub fn activate(xid: u64, opts: ForegroundOptions) -> Result<Activated> {
     };
     let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
     Ok(Activated {
+        x,
         keyboard_grabbed,
         target,
         target_pid,
@@ -1092,56 +961,66 @@ pub fn activate(xid: u64, opts: ForegroundOptions) -> Result<Activated> {
 }
 
 impl Activated {
+    pub fn validate(&self, worker: &Worker) -> Result<()> {
+        let x = &self.x;
+        worker.validate(|| {
+            anyhow::ensure!(
+                confirmed(
+                    self.target,
+                    x.active_window(),
+                    x.focus_is_within(self.target)
+                ) && self
+                    .target_pid
+                    .zip(x.window_pid(self.target))
+                    .is_none_or(|(pid, now)| pid == now),
+                "{CODE_UNAVAILABLE}: the confirmed target lost focus or changed owner"
+            );
+            Ok(())
+        })
+    }
+
     /// Where focus and the target process's window set ended up once the
     /// body ran.
     pub fn report(self) -> ForegroundReport {
         let Activated {
+            x,
             keyboard_grabbed,
             target,
             target_pid,
             outcome,
             windows_before,
         } = self;
-        // The post-check is what the tool reports as evidence for both keyboard
-        // and pointer bodies: a real click that opened a menu or a dialog moves
-        // the window set / focus within the target's process, and one that
-        // landed elsewhere moves focus out of it. The window set is polled
-        // rather than read after a fixed settle: it returns on the first change.
+        // The ping goes behind input in the toolkit queue. Its reply is
+        // never delivery evidence. Only an independently observed window
+        // change can provide that. A non-cooperating app gets an event wait.
+        let drained = super::ping_client(&x.conn, Some(target), Duration::from_millis(60))
+            == super::ClientSync::Confirmed;
         let bounds = window_change_bounds();
-        let (context, late) = super::action::current().map_or_else(
-            || (ObservationContext::current(), LateReporter::current()),
-            |action| (action.observation, action.late.clone()),
+        let full = std::env::var(cua_driver_core::step_pacing::BATCH_PACING_ENV)
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("full"));
+        let wait = if full {
+            bounds.timeout
+        } else if drained {
+            Duration::ZERO
+        } else {
+            bounds.timeout.min(Duration::from_millis(100))
+        };
+        let (windows_after, window_change) = wait_for_window_change(
+            target_pid,
+            &windows_before,
+            bounds,
+            operation_deadline(wait),
         );
-        let plan = context.plan(bounds, bounds.timeout);
-        let deadline = operation_deadline(bounds.timeout);
-        let observed = operation_deadline(plan.report).min(deadline);
-        let (windows_after, window_change) = run_until_report(
-            operation_deadline(
-                plan.report + bounds.poll + WINDOW_CHANGE_TITLE_GRACE + Duration::from_millis(1500),
-            ),
-            move |tx| {
-                let result = wait_for_window_change(target_pid, &windows_before, bounds, observed);
-                let quiet = result.1.is_none();
-                if tx.send(result).is_ok() && quiet && observed < deadline {
-                    if let Some(note) = watch_late(
-                        &windows_before,
-                        bounds.poll,
-                        deadline,
-                        || late.active(),
-                        || pid_window_set(target_pid),
-                    ) {
-                        late.record(note);
-                    }
-                }
-            },
-        )
-        .unwrap_or((Vec::new(), None));
-        let focus_retry = operation_deadline(FOCUS_RETRY);
-        let focus_after =
-            run_with_deadline(operation_deadline(Duration::from_millis(1500)), move || {
-                post_check(target, target_pid, &windows_after, focus_retry)
-            })
-            .unwrap_or(FocusAfter::Unknown);
+        let focus_after = post_check(
+            &x,
+            target,
+            target_pid,
+            &windows_after,
+            operation_deadline(FOCUS_RETRY),
+        );
+        if focus_after != FocusAfter::Target {
+            Dispatch::current().interrupt("focus changed after input");
+        }
         ForegroundReport {
             already_active: outcome.already_active,
             retried_activation: outcome.retried,
@@ -1228,20 +1107,6 @@ mod tests {
     }
 
     #[test]
-    fn a_detached_worker_returns_its_report_before_the_tail_finishes() {
-        let (release, wait) = mpsc::channel();
-        let (finished, done) = mpsc::channel();
-        let report = run_until_report(Instant::now() + Duration::from_secs(2), move |tx| {
-            tx.send("quiet").unwrap();
-            wait.recv().unwrap();
-            finished.send("dialog").unwrap();
-        });
-        assert_eq!(report, Some("quiet"));
-        release.send(()).unwrap();
-        assert_eq!(done.recv_timeout(Duration::from_secs(2)), Ok("dialog"));
-    }
-
-    #[test]
     fn window_change_bounds_default_to_the_linux_deadline() {
         let unset = WindowObservationBounds::from_raw(
             None,
@@ -1304,7 +1169,10 @@ mod tests {
         let mut readings = [None, Some(0x160_0058), Some(0x160_0058), Some(0x3e0_0096)].into_iter();
         let focused = await_focus_destination(
             Instant::now() + Duration::from_secs(2),
-            || readings.next().flatten(),
+            || {
+                desktop().publish(cua_driver_core::desktop_state::Event::Cursor);
+                readings.next().flatten()
+            },
             |w| same_x11_client(w, wm_check, mask),
         );
         assert_eq!(focused, Some(0x3e0_0096));
@@ -1391,30 +1259,14 @@ mod tests {
     }
 
     #[test]
-    fn late_watch_ignores_redraws_and_stops_when_superseded() {
-        let before = [entry(1, "editor", true)];
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut samples = [
-            vec![entry(1, "editor updated", true)],
-            vec![entry(2, "dialog", true)],
-        ]
-        .into_iter();
-        let note = watch_late(
-            &before,
-            Duration::ZERO,
-            deadline,
-            || true,
-            || samples.next().unwrap(),
+    fn title_changes_are_not_delivery_evidence() {
+        assert_eq!(
+            describe_window_change(
+                &[entry(1, "editor", true)],
+                &[entry(1, "editor updated", true)]
+            ),
+            None
         );
-        assert_eq!(note.as_deref(), Some("appeared: dialog; closed: editor"));
-        let stopped = watch_late(
-            &before,
-            Duration::ZERO,
-            deadline,
-            || false,
-            || panic!("superseded watch read another action's windows"),
-        );
-        assert!(stopped.is_none());
     }
 
     #[test]
@@ -1535,7 +1387,7 @@ mod tests {
     #[test]
     fn unavailable_display_is_structured() {
         let display = crate::test_env::unreachable_x11_display();
-        let result = activate(0x1234, ForegroundOptions::pointer());
+        let result = activate(0x1234, ForegroundOptions::pointer(), true);
         drop(display);
         let Err(error) = result else {
             panic!("connect must fail")
@@ -1627,7 +1479,7 @@ mod grab_probe_tests {
 
     /// Whether the keys went through flagged as grabbed; `Err` is a refusal.
     fn keyboard_outcome(target: Window) -> Result<bool> {
-        activate(u64::from(target), ForegroundOptions::keyboard()).map(|a| a.keyboard_grabbed)
+        activate(u64::from(target), ForegroundOptions::keyboard(), true).map(|a| a.keyboard_grabbed)
     }
 
     #[test]
@@ -1684,7 +1536,7 @@ mod grab_probe_tests {
         );
         app.destroy_window(own_popup).unwrap().check().unwrap();
         // A pointer action is routed by stacking, not by the keyboard grab.
-        assert!(activate(u64::from(target), ForegroundOptions::pointer()).is_ok());
+        assert!(activate(u64::from(target), ForegroundOptions::pointer(), true).is_ok());
         release(&other, popup);
 
         // The target's own open menu holds the grab: the keys go through,

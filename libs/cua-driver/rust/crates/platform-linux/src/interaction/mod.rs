@@ -259,61 +259,68 @@ pub fn with_x11_foreground<T>(
     mode: RestoreMode,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, ForegroundReport)> {
-    let (_transaction, prior) = match mode {
-        RestoreMode::RestorePrevious => {
-            let held = hold_transaction()?;
-            let Some(prior) = crate::input::focus_guard::FocusSnapshot::capture() else {
-                anyhow::bail!(
-                    "{}: the prior X11 focus could not be read, so nothing was focused",
-                    crate::input::foreground::CODE_UNAVAILABLE
-                );
-            };
-            // No window held the focus before: there is nothing to give back.
-            (Some(held), prior.previous_focus_window().map(|_| prior))
-        }
-        RestoreMode::LeaveFocused => (None, None),
+    use crate::input::{focus_guard::FocusSnapshot, foreground};
+    use cua_driver_core::desktop_state::{Mode, Window, Worker};
+    let _transaction = (mode == RestoreMode::RestorePrevious)
+        .then(hold_transaction)
+        .transpose()?;
+    let prior = if mode == RestoreMode::RestorePrevious {
+        Some(FocusSnapshot::capture().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}: the prior X11 focus could not be read, so nothing was focused",
+                foreground::CODE_UNAVAILABLE
+            )
+        })?)
+    } else {
+        None
     };
-    // Read before the body, which may close the target.
-    let target_pid = prior
+    let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
+    let target = Window {
+        pid: target_pid.unwrap_or_default(),
+        id: xid,
+    };
+    let saved = prior
         .as_ref()
-        .and_then(|_| crate::x11::window_pid(xid).or(opts.target_pid));
-    let mut delivered_at = None;
-    let ran = crate::input::foreground::activate(xid, opts).and_then(|activated| {
-        admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
-        let value = body()?;
-        delivered_at = Some(Instant::now());
-        Ok((value, activated.report()))
-    });
-    let delivered_at = delivered_at.unwrap_or_else(Instant::now);
-    // Judged on whether the focus came back, not on the background guard's
-    // outcome order: a focused new dialog of the target is not a restore.
-    // Only a prior window the body closed leaves nothing to restore, a
-    // dialog the body opened over the prior window blocks it, and a menu
-    // the body opened keeps the focus, since giving it back would close it.
-    let restored = prior.map(|prior| prior.restore_after_foreground(target_pid, delivered_at));
-    let menu_open = restored
-        .as_ref()
-        .and_then(|r| r.as_ref().filter(|r| kept_focus(r))?.grab_held_by);
-    let unrestored = restored.and_then(|r| unrestored_reason(r.as_ref()));
-    let ran = ran.map(|(value, report)| {
-        (
-            value,
-            ForegroundReport {
-                menu_open,
-                ..report
-            },
-        )
-    });
-    match (ran, unrestored) {
-        (ran, None) => ran,
-        (Ok(_), Some(why)) => {
-            anyhow::bail!("the input was sent, but the prior focus could not be restored: {why}")
-        }
-        (Err(error), Some(why)) => {
-            let note = format!("{error}; the prior focus also could not be restored: {why}");
-            Err(error.context(note))
+        .map(FocusSnapshot::previous)
+        .unwrap_or_default();
+    let borrowed = saved.id != 0 && saved.id != xid;
+    let batched = cua_driver_core::step_pacing::in_batch();
+    let worker = Worker::begin(
+        target,
+        saved,
+        if borrowed {
+            Mode::Borrowed
+        } else {
+            Mode::Active
+        },
+        {
+            let prior = prior.clone();
+            move |_| {
+                if let Some(saved) = prior.filter(|p| p.previous_focus_window().is_some()) {
+                    if borrowed && batched {
+                        saved.menu_after(xid as u32, target_pid);
+                    }
+                    let restored = saved.restore_after_foreground(target_pid);
+                    if let Some(why) = unrestored_reason(restored.as_ref()) {
+                        anyhow::bail!("{why}");
+                    }
+                }
+                Ok(())
+            }
+        },
+    )?;
+    // Never re-activate after a loss, even between two SDK calls.
+    let activated = foreground::activate(xid, opts, worker.first)?;
+    admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
+    activated.validate(&worker)?;
+    let value = worker.run(body)?;
+    let mut report = activated.report();
+    if borrowed {
+        if let Some(prior) = prior.filter(|_| !batched) {
+            report.menu_open = prior.menu_after(xid as u32, target_pid);
         }
     }
+    Ok((value, report))
 }
 
 /// The focus moved and was not given back, though the prior window still
@@ -445,7 +452,7 @@ const SETTLE_CAP: Duration = Duration::from_secs(1);
 /// the action bound to this thread. Cleanup that must outlive the action
 /// (releases, focus restore) takes `Instant::now() + cap` instead.
 pub fn operation_deadline(cap: Duration) -> Instant {
-    let capped = Instant::now() + cap;
+    let capped = cua_driver_core::desktop_state::Dispatch::current().limit(Instant::now() + cap);
     crate::input::action::current().map_or(capped, |action| capped.min(action.deadline()))
 }
 

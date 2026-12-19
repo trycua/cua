@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 pub const MAX_BORROW_DURATION: Duration = Duration::from_secs(2);
 pub const MAX_IDLE_GAP: Duration = Duration::from_millis(250);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -26,6 +27,9 @@ pub enum Mode {
 enum Phase {
     Acquiring,
     Holding,
+    // A quiet background result can return the lane while the desktop
+    // still watches for a delayed activation by this target.
+    Watching(Instant),
     Draining,
     Restoring,
 }
@@ -36,7 +40,16 @@ struct Owner {
     failure: OnceLock<String>,
 }
 
-type Restore = Box<dyn FnOnce() -> Result<()> + Send>;
+/// A late reaction can restore only its original target, never a third
+/// application. The OS hook rechecks that fact just before changing focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Release {
+    Request,
+    Interrupted,
+    LateReaction,
+}
+
+type Restore = Box<dyn FnOnce(Release) -> Result<()> + Send>;
 
 pub(super) struct Loan {
     owner: Arc<Owner>,
@@ -48,19 +61,27 @@ pub(super) struct Loan {
     mode: Mode,
     phase: Phase,
     busy: bool,
+    releases: usize,
     started: Instant,
     last_input: Instant,
     ticket: u64,
     restore: Option<Restore>,
+    release: Release,
 }
 
 impl Loan {
     fn deadline(&self) -> Option<Instant> {
+        if let Phase::Watching(end) = self.phase {
+            return Some(end);
+        }
         (self.mode == Mode::Borrowed)
             .then(|| (self.started + MAX_BORROW_DURATION).min(self.last_input + MAX_IDLE_GAP))
     }
 
     fn revoke(&mut self, why: &'static str) {
+        if self.release == Release::Request {
+            self.release = Release::Interrupted;
+        }
         self.owner.stopped.get_or_init(|| why);
         self.yield_focus();
     }
@@ -72,7 +93,7 @@ impl Loan {
     }
 
     fn expire(&mut self, now: Instant) {
-        if self.deadline().is_some_and(|limit| now >= limit) {
+        if self.mode == Mode::Borrowed && self.deadline().is_some_and(|limit| now >= limit) {
             self.revoke("borrowed focus expired");
         }
     }
@@ -83,6 +104,29 @@ impl Loan {
         }
         let target = self.target;
         let own = |w: Window| w.pid != 0 && w.pid == target.pid;
+        if let Phase::Watching(end) = self.phase {
+            let now = Instant::now();
+            match event {
+                _ if now >= end => {}
+                Event::Open(w) | Event::Modal(w) if own(w) => {
+                    self.phase = Phase::Watching(self.last_input + Duration::from_millis(900));
+                }
+                Event::Focus(w) if w != self.prior && w != Window::default() => {
+                    if own(w) && self.prior.pid != w.pid {
+                        // If a successor holds the lane, its action wins.
+                        if let Some(lease) = DesktopLease::try_claim() {
+                            self.call = Some(lease);
+                            self.phase = Phase::Draining;
+                            return;
+                        }
+                    }
+                    self.phase = Phase::Watching(now);
+                }
+                Event::Disconnected => self.phase = Phase::Watching(now),
+                _ => {}
+            }
+            return;
+        }
         let unchanged = self.ticket + 1 == epoch;
         match event {
             Event::Disconnected => self.revoke("desktop event stream disconnected"),
@@ -124,6 +168,11 @@ tokio::task_local! {
 pub struct Dispatch {
     owner: Option<Arc<Owner>>,
     call: Option<DesktopLease>,
+    target: Window,
+    pub(crate) step: Option<crate::step_pacing::StepPacing>,
+    pub(crate) observer: bool,
+    pub(crate) previous_open: Option<Window>,
+    pub(crate) wait: crate::post_action_wait::PostActionWait,
 }
 
 impl Dispatch {
@@ -133,6 +182,22 @@ impl Dispatch {
             context.call = Some(lease);
         }
         context
+    }
+
+    pub(crate) fn for_target(mut self, target: Window) -> Self {
+        self.target = target;
+        self
+    }
+
+    /// One event from the immediately preceding action by this caller.
+    /// Adapters may enrich a matching open from their authorized window
+    /// list, separately from evidence for the current action.
+    pub fn previous_open(&self) -> Option<Window> {
+        self.previous_open
+    }
+
+    pub fn target(&self) -> Window {
+        self.target
     }
 
     pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
@@ -152,6 +217,7 @@ impl Dispatch {
             return Ok(None);
         };
         let hub = desktop();
+        let limit = tokio::time::Instant::now() + DRAIN_TIMEOUT;
         loop {
             let changed = hub.wake.notified();
             {
@@ -168,14 +234,19 @@ impl Dispatch {
                     && loan.target == target
                     && foreground == (loan.mode != Mode::Background)
                 {
-                    ensure!(!loan.busy, "a native worker is still running");
+                    ensure!(
+                        !loan.busy && loan.releases == 0,
+                        "a native worker is still running"
+                    );
                     return Ok(loan.call.clone());
                 }
                 // A target or mode handoff must release the preceding one first.
                 loan.yield_focus();
                 hub.changed.notify_all();
             }
-            changed.await;
+            tokio::time::timeout_at(limit, changed)
+                .await
+                .map_err(|_| anyhow::anyhow!("prior desktop action is still draining"))?;
         }
     }
 
@@ -186,6 +257,28 @@ impl Dispatch {
         }
     }
 
+    /// A preflight refusal can be resolved by the caller before a guard
+    /// exists (e.g. by resolving a stale element). Once a worker has taken
+    /// responsibility for focus, errors are terminal for its owner.
+    pub(crate) fn action_failed(&self) {
+        if let Some(owner) = &self.owner {
+            desktop().release(owner);
+        }
+    }
+
+    /// Transfer a required key/button release into a recovery worker.
+    /// Cancellation can revoke input but cannot abandon this obligation.
+    pub fn pending_release(&self) -> Option<PendingRelease> {
+        let owner = self.owner.as_ref()?;
+        let mut state = desktop().lock();
+        let loan = state
+            .loan
+            .as_mut()
+            .filter(|l| l.busy && Arc::ptr_eq(&l.owner, owner))?;
+        loan.releases += 1;
+        Some(PendingRelease(()))
+    }
+
     /// Check cancellation without extending the native input idle deadline.
     pub fn check(&self) -> Result<()> {
         if let Some(why) = self.owner.as_ref().and_then(|o| o.stopped.get()) {
@@ -194,9 +287,31 @@ impl Dispatch {
         Ok(())
     }
 
+    /// Optional reads and activation attempts share the hard input budget.
+    /// Native releases and restore readback have independent cleanup bounds.
+    pub fn limit(&self, deadline: Instant) -> Instant {
+        let Some(owner) = &self.owner else {
+            return deadline;
+        };
+        if owner.stopped.get().is_some() {
+            return Instant::now().min(deadline);
+        }
+        desktop()
+            .lock()
+            .loan
+            .as_ref()
+            .filter(|l| Arc::ptr_eq(owner, &l.owner))
+            .and_then(Loan::deadline)
+            .map_or(deadline, |end| end.min(deadline))
+    }
+
     /// Admission of a native send, immediately before handing it to the OS.
     /// A release of a key or button already down must bypass this veto.
     pub fn admit(&self) -> Result<()> {
+        self.permit(true)
+    }
+
+    fn permit(&self, sending: bool) -> Result<()> {
         let Some(owner) = &self.owner else {
             return Ok(());
         };
@@ -211,7 +326,7 @@ impl Dispatch {
             } else if loan.ticket != epoch {
                 loan.revoke("desktop changed after target validation");
             }
-            if owner.stopped.get().is_none() {
+            if sending && owner.stopped.get().is_none() {
                 loan.last_input = now;
             }
             hub.changed.notify_all();
@@ -220,6 +335,20 @@ impl Dispatch {
             bail!("input interrupted: {why}");
         }
         Ok(())
+    }
+}
+
+#[must_use]
+pub struct PendingRelease(());
+impl Drop for PendingRelease {
+    fn drop(&mut self) {
+        let hub = desktop();
+        hub.lock()
+            .loan
+            .as_mut()
+            .expect("release retains loan")
+            .releases -= 1;
+        hub.changed.notify_all();
     }
 }
 
@@ -247,45 +376,51 @@ pub async fn request<F: Future>(future: F) -> Result<F::Output> {
     let owner = Arc::new(Owner::default());
     let context = Dispatch {
         owner: Some(owner.clone()),
-        call: None,
+        ..Dispatch::current()
     };
     let _cancel = Cancel(context.clone());
     let result = context.clone().scope(future).await;
-    context.interrupt("request ended");
-    if !desktop()
-        .lock()
-        .loan
-        .as_ref()
-        .is_some_and(|l| Arc::ptr_eq(&l.owner, &owner))
-        && owner.failure.get().is_none()
-    {
-        return Ok(result);
+    desktop().finish(&owner);
+    desktop().drain(&owner).await?;
+    Ok(result)
+}
+
+impl DesktopState {
+    /// Join only the revoked worker that was still draining when the
+    /// caller disconnected. A subsequent request cannot extend this wait.
+    pub async fn drain_cancelled(&self) -> Result<()> {
+        let current = self
+            .lock()
+            .loan
+            .as_ref()
+            .filter(|l| l.owner.stopped.get().is_some() && !matches!(l.phase, Phase::Watching(_)))
+            .map(|l| l.owner.clone());
+        if let Some(owner) = current {
+            self.drain(&owner).await?;
+        }
+        Ok(())
     }
-    let drained = async {
+
+    async fn drain(&self, owner: &Arc<Owner>) -> Result<()> {
+        let end = tokio::time::Instant::now() + DRAIN_TIMEOUT;
         loop {
-            let changed = desktop().wake.notified();
-            if !desktop()
-                .lock()
-                .loan
-                .as_ref()
-                .is_some_and(|l| Arc::ptr_eq(&l.owner, &owner))
-            {
+            let changed = self.wake.notified();
+            if !self.lock().loan.as_ref().is_some_and(|l| {
+                Arc::ptr_eq(&l.owner, owner) && !matches!(l.phase, Phase::Watching(_))
+            }) {
                 break;
             }
-            changed.await;
+            // A wedged native call retains the lane. Never admit a
+            // successor or claim a successful restore on timeout.
+            tokio::time::timeout_at(end, changed).await.map_err(|_| {
+                anyhow::anyhow!("input may have been sent; native focus cleanup still pending")
+            })?;
         }
-    };
-    // A wedged OS call cannot block the response forever. The loan still
-    // holds the desktop lane, subject to its normal stale-worker refusal.
-    tokio::time::timeout(Duration::from_secs(1), drained)
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("input may have been sent; native focus cleanup still pending")
-        })?;
-    if let Some(error) = owner.failure.get() {
-        bail!("input may have been sent, but restoring focus failed: {error}");
+        if let Some(error) = owner.failure.get() {
+            bail!("input may have been sent, but restoring focus failed: {error}");
+        }
+        Ok(())
     }
-    Ok(result)
 }
 
 /// Covers the actual worker, including any native drain or compensation.
@@ -301,7 +436,7 @@ impl Worker {
         target: Window,
         prior: Window,
         mode: Mode,
-        restore: impl FnOnce() -> Result<()> + Send + 'static,
+        restore: impl FnOnce(Release) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         let context = Dispatch::current();
         let single = context.owner.is_none();
@@ -320,6 +455,7 @@ impl Worker {
             ensure!(
                 Arc::ptr_eq(&owner, &loan.owner)
                     && !loan.busy
+                    && loan.releases == 0
                     && loan.phase == Phase::Holding
                     && loan.target == target
                     && (mode == Mode::Background) == (loan.mode == Mode::Background),
@@ -338,7 +474,9 @@ impl Worker {
                 last_input: now,
                 ticket: epoch,
                 busy: true,
+                releases: 0,
                 restore: Some(Box::new(restore)),
+                release: Release::Request,
             });
             hub.changed.notify_all();
         }
@@ -347,6 +485,34 @@ impl Worker {
             single,
             first,
         })
+    }
+
+    /// Native helpers used outside the registry (e.g. an OS setup wizard)
+    /// have the same send veto and cleanup obligations as a normal request.
+    pub fn run<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        let context = Dispatch {
+            owner: Some(self.owner.clone()),
+            ..Dispatch::current()
+        };
+        context.run(|| {
+            // Starting work, resolving an element and reading state do
+            // not count as input for the idle deadline.
+            context.permit(false)?;
+            let result = body();
+            if result.is_err() {
+                context.interrupt("native action failed");
+            }
+            result
+        })
+    }
+
+    /// A native queue can have unread input even after the Rust worker
+    /// returns. In that case reactivating the prior app would redirect it.
+    pub fn leave_focus(&self, reason: &'static str) {
+        let mut state = desktop().lock();
+        let loan = state.loan.as_mut().expect("worker retains loan");
+        loan.restore = None;
+        loan.revoke(reason);
     }
 
     /// Validate without holding the desktop mutex over native calls. A
@@ -388,6 +554,9 @@ impl Drop for Worker {
         let mut state = hub.lock();
         let loan = state.loan.as_mut().expect("drain before release");
         loan.busy = false;
+        if loan.mode == Mode::Background {
+            loan.last_input = Instant::now();
+        }
         if loan.phase == Phase::Acquiring || std::thread::panicking() {
             loan.revoke("native action failed");
         } else if self.single {
@@ -398,7 +567,7 @@ impl Drop for Worker {
         if self.single {
             drop(
                 hub.changed
-                    .wait_timeout_while(state, Duration::from_secs(1), |s| {
+                    .wait_timeout_while(state, DRAIN_TIMEOUT, |s| {
                         s.loan
                             .as_ref()
                             .is_some_and(|l| Arc::ptr_eq(&self.owner, &l.owner))
@@ -410,15 +579,70 @@ impl Drop for Worker {
 }
 
 impl DesktopState {
+    pub fn borrowed(&self) -> bool {
+        self.lock()
+            .loan
+            .as_ref()
+            .is_some_and(|l| l.mode == Mode::Borrowed)
+    }
+
+    /// Final native popup checks share the loan's input clock. A toolkit
+    /// guard cannot start another interval after a slow worker or extend
+    /// either hard deadline. Only the current worker or its restore callback
+    /// can use this while it holds the desktop lane.
+    pub fn guard_until(&self, interval: Duration) -> Instant {
+        let state = self.lock();
+        state
+            .loan
+            .as_ref()
+            .and_then(|l| {
+                (l.mode == Mode::Borrowed).then(|| {
+                    (l.last_input + interval.min(MAX_IDLE_GAP)).min(l.started + MAX_BORROW_DURATION)
+                })
+            })
+            .unwrap_or_else(Instant::now)
+    }
+
+    pub(crate) fn supersede(&self) {
+        let mut state = self.lock();
+        if state
+            .loan
+            .as_ref()
+            .is_some_and(|l| matches!(l.phase, Phase::Watching(_)))
+        {
+            state.loan = None;
+            self.notify();
+        }
+    }
+
+    fn finish(&self, owner: &Arc<Owner>) {
+        let mut state = self.lock();
+        owner.stopped.get_or_init(|| "request ended");
+        if let Some(loan) = state.loan.as_mut().filter(|l| Arc::ptr_eq(&l.owner, owner)) {
+            if loan.mode == Mode::Background
+                && !loan.busy
+                && loan.releases == 0
+                && loan.phase == Phase::Holding
+            {
+                loan.phase = Phase::Watching(loan.last_input + Duration::from_millis(220));
+                loan.call = None;
+                loan.release = Release::LateReaction;
+            } else {
+                loan.yield_focus();
+            }
+            self.notify();
+        }
+    }
+
     fn release(&self, owner: &Arc<Owner>) {
         if let Some(loan) = self
             .lock()
             .loan
             .as_mut()
-            .filter(|l| Arc::ptr_eq(&l.owner, owner))
+            .filter(|l| Arc::ptr_eq(&l.owner, owner) && !matches!(l.phase, Phase::Watching(_)))
         {
-            loan.yield_focus();
-            self.changed.notify_all();
+            loan.revoke("request interrupted");
+            self.notify();
         }
     }
 
@@ -440,14 +664,22 @@ impl DesktopState {
         let mut state = self.lock();
         loop {
             if let Some(loan) = state.loan.as_mut() {
+                if matches!(loan.phase, Phase::Watching(end) if Instant::now() >= end) {
+                    state.loan = None;
+                    self.notify();
+                    continue;
+                }
                 loan.expire(Instant::now());
-                if loan.phase == Phase::Draining && !loan.busy {
+                if loan.phase == Phase::Draining && !loan.busy && loan.releases == 0 {
                     loan.phase = Phase::Restoring;
-                    let restore = loan.restore.take().expect("one restore per loan");
+                    let restore = loan.restore.take();
+                    let release = loan.release;
                     drop(state);
                     // A native callback can itself wait on desktop events.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(restore))
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("restore panicked")));
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        restore.map_or(Ok(()), |f| f(release))
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("restore panicked")));
                     state = self.lock();
                     let finished = state.loan.take().unwrap();
                     if let Err(error) = result {
@@ -495,10 +727,12 @@ mod tests {
             call: None,
             phase: Phase::Holding,
             busy: false,
+            releases: 0,
             started: start,
             last_input: start,
             ticket: 0,
             restore: None,
+            release: Release::Request,
         }
     }
 
@@ -574,14 +808,104 @@ mod tests {
         assert_eq!(samples, 3);
     }
 
+    #[test]
+    fn confirmation_filters_preexisting_and_wrong_notifications() {
+        let hub = DesktopState::default();
+        hub.publish(Event::Focus(PRIOR));
+        let before = hub.snapshot();
+        for event in [Event::Paint(PRIOR.id), Event::Focus(TARGET)] {
+            hub.publish(event);
+            let end = Instant::now() + Duration::from_millis(5);
+            assert!(!hub.confirm_focus(before, PRIOR, end, || {
+                assert!(Instant::now() >= end, "only the final readback was due");
+                false
+            }));
+        }
+        hub.publish(Event::Focus(PRIOR));
+        let mut samples = 0;
+        assert!(hub.confirm_focus(
+            before,
+            PRIOR,
+            Instant::now() + Duration::from_secs(1),
+            || {
+                samples += 1;
+                true
+            }
+        ));
+        assert_eq!(samples, 1);
+    }
+
+    #[test]
+    fn passive_guard_cannot_follow_a_user_or_reclaim_a_superseded_lane() {
+        let start = Instant::now();
+        let hub = DesktopState::default();
+        let mut passive = loan(start);
+        passive.mode = Mode::Background;
+        let owner = passive.owner.clone();
+        hub.lock().loan = Some(passive);
+        hub.finish(&owner);
+        hub.publish(Event::Open(TARGET));
+        assert_eq!(
+            hub.lock().loan.as_ref().unwrap().phase,
+            Phase::Watching(start + Duration::from_millis(900))
+        );
+        hub.publish(Event::Focus(Window { pid: 99, id: 100 }));
+        hub.publish(Event::Focus(TARGET));
+        {
+            let state = hub.lock();
+            let l = state.loan.as_ref().unwrap();
+            assert_eq!(l.release, Release::LateReaction);
+            assert!(matches!(l.phase, Phase::Watching(end) if end <= Instant::now()));
+            assert!(l.call.is_none());
+        }
+        hub.supersede();
+        hub.publish(Event::Focus(TARGET));
+        assert!(hub.lock().loan.is_none());
+    }
+
+    #[test]
+    fn final_popup_guard_never_restarts_a_clock() {
+        let hub = DesktopState::default();
+        let start = Instant::now();
+        let mut held = loan(start);
+        let limit = start + MAX_BORROW_DURATION;
+        held.last_input = limit - Duration::from_millis(10);
+        hub.lock().loan = Some(held);
+        assert_eq!(hub.guard_until(Duration::from_millis(100)), limit);
+        hub.lock().loan.as_mut().unwrap().last_input = start;
+        assert_eq!(
+            hub.guard_until(Duration::from_secs(10)),
+            start + MAX_IDLE_GAP
+        );
+    }
+
     // Exercises the real process-wide lane and timer. Keep these scenarios
     // in one test so concurrent test workers cannot share a synthetic desktop.
     #[tokio::test]
     async fn timer_drop_and_native_drain_are_independent_of_the_caller() {
         use tokio::sync::oneshot;
+        request(async {
+            let context = Dispatch::current();
+            context.action_failed();
+            context.check().expect("preflight refusal may be recovered");
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            let last = desktop().lock().loan.as_ref().unwrap().last_input;
+            worker.run(|| Ok(())).unwrap();
+            assert_eq!(desktop().lock().loan.as_ref().unwrap().last_input, last);
+            drop(worker);
+            context.action_failed();
+            assert!(
+                context.check().is_err(),
+                "guarded action must latch an error"
+            );
+        })
+        .await
+        .unwrap();
+
         let (tx, rx) = oneshot::channel();
         request(async {
-            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, move || {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, move |_| {
                 tx.send(Instant::now()).unwrap();
                 Ok(())
             })
@@ -604,7 +928,7 @@ mod tests {
         let flag = restored.clone();
         let (send, recv) = oneshot::channel();
         let caller = tokio::spawn(request(async move {
-            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, move || {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, move |_| {
                 flag.store(true, Ordering::SeqCst);
                 Ok(())
             })
@@ -614,26 +938,27 @@ mod tests {
             std::future::pending::<()>().await
         }));
         let (ctx, worker) = recv.await.unwrap();
+        let release = ctx.pending_release().expect("worker owes button up");
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
         assert!(ctx.admit().is_err());
         assert!(!restored.load(Ordering::SeqCst));
         drop(worker);
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let changed = desktop().wake.notified();
-                if restored.load(Ordering::SeqCst) {
-                    break;
-                }
-                changed.await;
-            }
-        })
-        .await
-        .unwrap();
+        let drain = desktop().drain_cancelled();
+        tokio::pin!(drain);
+        tokio::select! {
+            biased;
+            _ = &mut drain => panic!("acknowledged cancellation before button up"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(!restored.load(Ordering::SeqCst));
+        drop(release);
+        drain.await.unwrap();
+        assert!(restored.load(Ordering::SeqCst));
 
         let result = request(async {
             let worker =
-                Worker::begin(TARGET, PRIOR, Mode::Active, || bail!("no matching event")).unwrap();
+                Worker::begin(TARGET, PRIOR, Mode::Active, |_| bail!("no matching event")).unwrap();
             worker.checked(desktop().snapshot().epoch).unwrap();
             desktop().publish(Event::Configure(TARGET));
             assert!(Dispatch::current().admit().is_err());

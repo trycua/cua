@@ -68,7 +68,7 @@ use crate::focus_steal;
 /// - `origin` — short static label for tracing, e.g. `"click.AXPress"`.
 /// - `f` — the action to run with suppression armed.
 ///
-/// Returns whatever `f` returns. Drops the lease ~50ms after `f`
+/// Returns whatever `f` returns. The observer expires 50ms after `f`
 /// resolves so any in-flight reflex activation is observed before
 /// suppression ends.
 ///
@@ -86,28 +86,11 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = R>,
 {
-    // Decide whether to arm a targeted lease. Three conditions must hold:
-    //   1. We have a known target pid (Some).
-    //   2. We have a prior frontmost to restore to (Some).
-    //   3. The target isn't already frontmost — Swift's
-    //      `isTargetFrontmost` short-circuit, mirrored here. Without
-    //      it we'd arm an entry that re-activates the prior frontmost
-    //      against a no-op activation, fighting our own previous
-    //      restore.
-    let should_arm = match (target_pid, prior_frontmost) {
-        (Some(tp), Some(pf)) => tp != pf,
-        _ => false,
-    };
-
-    let _lease = if should_arm {
-        // unwrap()s are safe — `should_arm` is true only when both are Some.
-        Some(focus_steal::begin_suppression(
-            target_pid,
-            prior_frontmost.unwrap(),
-            origin,
-        ))
-    } else {
-        None
+    let lease = match (target_pid, prior_frontmost) {
+        (Some(tp), Some(prior)) if tp != prior => {
+            Some(focus_steal::begin_suppression(Some(tp), prior, origin))
+        }
+        _ => None,
     };
 
     // Hand key focus back to the user's app if the target opens a menu
@@ -124,14 +107,11 @@ where
 
     let result = f().await;
 
-    // Post-action settle — give the reactive observer time to fire on
-    // any side-effect activation before we drop the lease. Matches
-    // Swift's 50ms sleep in `FocusGuard.withFocusSuppressed`.
-    if _lease.is_some() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    // Keep listening for a reflex activation without holding up the
+    // response. Cancellation before completion still drops the lease.
+    if let Some(lease) = lease {
+        lease.expire_after(Duration::from_millis(50));
     }
-
-    // _lease drops here (RAII end_suppression).
     result
 }
 

@@ -2988,7 +2988,7 @@ pub(crate) fn x11_pixel_click_no_focus_steal(
             // guard around it catches what the application does afterwards
             // (a menu grab, a dialog it maps) and reports it.
             let target_pid = crate::x11::window_pid(xid);
-            let (outcome, guard) = crate::input::focus_guard::guarded_settled(target_pid, || {
+            let (outcome, guard) = crate::input::focus_guard::guarded(target_pid, || {
                 Ok(crate::input::send_virtual_pointer_click(
                     cursor_id,
                     &crate::input::VirtualPointerClick {

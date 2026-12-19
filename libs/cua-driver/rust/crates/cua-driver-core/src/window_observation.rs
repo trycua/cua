@@ -1,70 +1,27 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Post-action observation policy (see cua-driver/models/observation.tla).
-//!
-//! The host limits the entire watch. The action waits only for the report
-//! portion. Neither deadline replaces target, delivery or focus checks.
-//! A continuous observer belongs to the caller, independently of where an
-//! individual SDK call sits in a batch.
-//!
-//! After an input action, the macOS adapter and the Linux X11 foreground
-//! transaction poll the window set for a short time to report a menu, dialog,
-//! or new window the action opened. That poll is the dominant latency of a
-//! background action that opens nothing. An embedding host that already
-//! observes its target continuously can bound it at trusted launch through the
-//! daemon environment:
-//!
-//! - [`WINDOW_CHANGE_TIMEOUT_ENV`] (`CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`):
-//!   the observation deadline in milliseconds. `0` skips the observation.
-//! - [`WINDOW_CHANGE_POLL_ENV`] (`CUA_DRIVER_WINDOW_CHANGE_POLL_MS`): the
-//!   interval between window-set reads in milliseconds.
-//!
-//! Unset, empty, or unparsable values keep each adapter's default. The
-//! bounds are read from the daemon process environment only; no tool
-//! argument can change them. See `Skills/cua-driver/EMBEDDING.md` for what a
-//! shorter or zero bound costs on each platform.
+//! The operator controls the window observation deadline. A result can
+//! contain only effects verified before it was sealed. The next authorized
+//! action can mention a later structural event without crediting either
+//! input. See cua-driver/models/desktop_state.tla.
 
+use crate::desktop_state::{desktop, DesktopState, Dispatch, Event};
 use crate::post_action_wait::{self, PostActionWait};
 use crate::step_pacing::{self, StepPacing, BATCH_PACING_ENV};
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The nested dispatch context. Capture it before spawning work. No part
-/// of the observer or batch marker comes from a tool argument.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ObservationContext {
-    pub(crate) step: Option<StepPacing>,
-    pub(crate) wait: PostActionWait,
-    observer: bool,
-}
-
-tokio::task_local! {
-    static CURRENT: ObservationContext;
-}
-
-/// Run an action while the caller is watching and rechecking its target.
-/// A nested single-step executor changes only the step position.
+/// Nested executors retain a continuous observer regardless of step index.
 pub async fn with_observer<F: Future>(future: F) -> F::Output {
-    ObservationContext {
-        observer: true,
-        ..ObservationContext::current()
-    }
-    .scope(future)
-    .await
+    let mut dispatch = Dispatch::current();
+    dispatch.observer = true;
+    dispatch.scope(future).await
 }
 
-impl ObservationContext {
-    pub fn current() -> Self {
-        CURRENT.try_with(|context| *context).unwrap_or_default()
-    }
-
-    pub async fn scope<F: Future>(self, future: F) -> F::Output {
-        CURRENT.scope(self, future).await
-    }
-
-    pub(crate) fn pacing(self, env: Option<&str>) -> StepPacing {
+impl Dispatch {
+    pub(crate) fn pacing(&self, env: Option<&str>) -> StepPacing {
         let role = if self.observer {
             StepPacing::Batched
         } else {
@@ -93,7 +50,7 @@ impl ObservationContext {
 
     /// Only tools with a detachable report can return immediately. In
     /// particular, X11 must still collect synchronous delivery evidence.
-    fn wait_for(self, tool: &str, requested: PostActionWait, env: Option<&str>) -> PostActionWait {
+    fn wait_for(&self, tool: &str, requested: PostActionWait, env: Option<&str>) -> PostActionWait {
         if self.observer
             && self.pacing(env) == StepPacing::Batched
             && post_action_wait::accepts(tool)
@@ -107,7 +64,7 @@ impl ObservationContext {
     /// Resolve the synchronous budget before leaving the dispatch task.
     /// X11 uses the entire host deadline for a direct call. macOS has a
     /// separate direct report cap and supports an explicit detached wait.
-    pub fn plan(self, bounds: WindowObservationBounds, direct: Duration) -> ObservationPlan {
+    pub fn plan(&self, bounds: WindowObservationBounds, direct: Duration) -> ObservationPlan {
         self.resolve(
             bounds,
             direct,
@@ -116,7 +73,7 @@ impl ObservationContext {
     }
 
     fn resolve(
-        self,
+        &self,
         bounds: WindowObservationBounds,
         direct: Duration,
         env: Option<&str>,
@@ -140,75 +97,88 @@ pub struct ObservationPlan {
     pub report: Duration,
 }
 
-/// One handoff slot per runtime. A detached reader has only a weak
-/// reference. The next action supersedes it before sending input, and
-/// another caller or target cannot receive its report.
+/// One cursor per registry. Exclusively caller- and process-scoped.
+/// No detached readers, captured window titles or lease references.
 #[derive(Default)]
-pub(crate) struct LateReports(Mutex<Option<Pending>>);
+pub(crate) struct ActionCursor(Mutex<Option<Previous>>);
 
-struct Pending {
+struct Previous {
     owner: Option<String>,
-    pid: Option<u64>,
-    change: Arc<OnceLock<(Instant, String)>>,
+    pid: u32,
+    epoch: u64,
+    until: Instant,
 }
 
-#[derive(Clone, Default)]
-pub struct LateReporter(Weak<OnceLock<(Instant, String)>>);
-
-tokio::task_local! {
-    static REPORTER: LateReporter;
-}
-
-impl LateReporter {
-    /// Capture before transferring an action to a blocking worker.
-    pub fn current() -> Self {
-        REPORTER.try_with(Clone::clone).unwrap_or_default()
-    }
-
-    pub fn active(&self) -> bool {
-        self.0.strong_count() != 0
-    }
-
-    /// Informational only. The action's delivery evidence is already sealed.
-    pub fn record(&self, change: String) {
-        if let Some(slot) = self.0.upgrade() {
-            let _ = slot.set((Instant::now(), change));
-        }
-    }
-}
-
-impl LateReports {
+impl ActionCursor {
     pub(crate) async fn observe(
         &self,
         owner: Option<&str>,
         pid: Option<u64>,
         action: impl Future<Output = crate::protocol::ToolResult>,
     ) -> crate::protocol::ToolResult {
-        let pending = Pending {
-            owner: owner.map(str::to_owned),
-            pid,
-            change: Arc::default(),
-        };
-        let reporter = LateReporter(Arc::downgrade(&pending.change));
-        let earlier = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(pending)
-            .filter(|previous| {
-                previous.owner.as_deref() == owner && previous.pid.is_some() && previous.pid == pid
+        let timeout = WindowObservationBounds::from_env(
+            Duration::from_millis(if cfg!(target_os = "macos") { 1000 } else { 800 }),
+            MIN_WINDOW_CHANGE_POLL,
+        )
+        .timeout;
+        self.record(desktop(), owner, pid, timeout, action).await
+    }
+
+    async fn record(
+        &self,
+        state: &DesktopState,
+        owner: Option<&str>,
+        pid: Option<u64>,
+        timeout: Duration,
+        action: impl Future<Output = crate::protocol::ToolResult>,
+    ) -> crate::protocol::ToolResult {
+        let pid = pid.and_then(|p| u32::try_from(p).ok()).unwrap_or_default();
+        let take = || self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let earlier = take()
+            .take()
+            .filter(|p| {
+                p.pid == pid
+                    && p.owner.as_deref() == owner
+                    && Instant::now() <= p.until + Duration::from_secs(10)
             })
-            .and_then(|previous| previous.change.get().cloned())
-            .filter(|(at, _)| at.elapsed() <= Duration::from_secs(10));
-        let mut result = REPORTER.scope(reporter, action).await;
-        if let Some((_, change)) = earlier.filter(|_| result.is_error != Some(true)) {
-            // Include the note in the first line used by run_steps, without
-            // making it part of the current action's machine evidence.
-            if let Some(crate::protocol::Content::Text { text, .. }) = result.content.first_mut() {
+            .and_then(|p| state.change_since(p.epoch, p.until, pid));
+        let mut dispatch = Dispatch::current();
+        dispatch.previous_open = match earlier {
+            Some(Event::Open(w) | Event::Modal(w)) if w.id != 0 => Some(w),
+            _ => None,
+        };
+        let mut result = dispatch.scope(action).await;
+        if result.is_error != Some(true) && pid != 0 && !timeout.is_zero() {
+            *take() = Some(Previous {
+                owner: owner.map(str::to_owned),
+                pid,
+                epoch: state.snapshot().epoch,
+                until: Instant::now() + timeout,
+            });
+            if result
+                .structured_content
+                .as_ref()
+                .is_some_and(|s| s.get("earlier_new_windows").is_some())
+            {
+                return result;
+            }
+            if let (Some(event), Some(crate::protocol::Content::Text { text, .. })) =
+                (earlier, result.content.first_mut())
+            {
+                let (what, w) = match event {
+                    Event::Open(w) => ("opened", w),
+                    Event::Close(w) => ("closed", w),
+                    Event::Modal(w) => ("opened a dialog", w),
+                    Event::Menu(w, _) => ("opened a menu", w),
+                    _ => return result,
+                };
                 let end = text.find('\n').unwrap_or(text.len());
                 text.insert_str(
                     end,
-                    &format!(" Window change after the previous action: {change}."),
+                    &format!(
+                        " Window change after the previous action: window {} {what}.",
+                        w.id
+                    ),
                 );
             }
         }
@@ -371,10 +341,8 @@ mod tests {
 
     #[test]
     fn only_live_actions_with_a_detachable_report_can_skip_the_wait() {
-        let context = ObservationContext {
-            observer: true,
-            ..Default::default()
-        };
+        let mut context = Dispatch::default();
+        context.observer = true;
         let expected = if cfg!(target_os = "macos") {
             PostActionWait::None
         } else {
@@ -403,11 +371,9 @@ mod tests {
             for direct in [bounds.timeout, Duration::from_millis(300)] {
                 for step in [None, Some(StepPacing::Single), Some(StepPacing::Batched)] {
                     for observer in [false, true] {
-                        let context = ObservationContext {
-                            step,
-                            observer,
-                            ..Default::default()
-                        };
+                        let mut context = Dispatch::default();
+                        context.step = step;
+                        context.observer = observer;
                         let normal = direct.min(bounds.timeout);
                         let short = observer || step == Some(StepPacing::Batched);
                         let plan = context.resolve(bounds, direct, None);
@@ -424,10 +390,8 @@ mod tests {
                             context.resolve(bounds, direct, Some(" Full ")).report,
                             normal
                         );
-                        let explicit = ObservationContext {
-                            wait: PostActionWait::None,
-                            ..context
-                        };
+                        let mut explicit = context;
+                        explicit.wait = PostActionWait::None;
                         assert_eq!(
                             explicit.resolve(bounds, direct, Some("full")).report,
                             Duration::ZERO
@@ -441,23 +405,25 @@ mod tests {
     #[tokio::test]
     async fn a_late_change_is_scoped_read_once_and_never_delivery_evidence() {
         use crate::protocol::{Content, ToolResult};
-        let reports = LateReports::default();
+        let state = DesktopState::default();
+        let reports = ActionCursor::default();
+        let window = crate::desktop_state::Window { id: 9, pid: 7 };
+        let second = Duration::from_secs(1);
         for (owner, pid, expected) in [
-            ("caller", 7, true),
-            ("other", 7, false),
-            ("caller", 8, false),
+            ("caller", Some(7), true),
+            ("other", Some(7), false),
+            ("caller", Some(8), false),
+            ("caller", None, false),
         ] {
-            let mut tail = LateReporter::default();
             reports
-                .observe(Some("caller"), Some(7), async {
-                    tail = LateReporter::current();
+                .record(&state, Some("caller"), Some(7), second, async {
                     ToolResult::text("sent")
                 })
                 .await;
-            assert!(tail.active());
-            tail.record("appeared: window 9".into());
+            state.publish(Event::Paint(9));
+            state.publish(Event::Open(window));
             let result = reports
-                .observe(Some(owner), Some(pid), async {
+                .record(&state, Some(owner), pid, second, async {
                     ToolResult::text("sent\nmore")
                         .with_structured(serde_json::json!({"effect":"unverifiable"}))
                 })
@@ -467,25 +433,26 @@ mod tests {
                 panic!("missing receipt")
             };
             assert_eq!(text.lines().next().unwrap().contains("window 9"), expected);
-            assert!(!tail.active());
-            tail.record("stale".into());
             let next = reports
-                .observe(Some(owner), Some(pid), async { ToolResult::text("next") })
+                .record(&state, Some(owner), pid, second, async {
+                    ToolResult::text("next")
+                })
                 .await;
             assert!(matches!(&next.content[0], Content::Text {text, ..} if text == "next"));
         }
-        // Unknown target PIDs must never cross-match (None == None).
-        let mut unknown_tail = LateReporter::default();
-        reports
-            .observe(Some("caller"), None, async {
-                unknown_tail = LateReporter::current();
-                ToolResult::text("sent")
-            })
-            .await;
-        unknown_tail.record("appeared: other app dialog".into());
-        let unrelated = reports
-            .observe(Some("caller"), None, async { ToolResult::text("sent") })
-            .await;
-        assert!(matches!(&unrelated.content[0], Content::Text { text, .. } if text == "sent"));
+        for (pid, timeout) in [(None, second), (Some(7), Duration::ZERO)] {
+            reports
+                .record(&state, Some("caller"), pid, timeout, async {
+                    ToolResult::text("sent")
+                })
+                .await;
+            state.publish(Event::Open(window));
+            let next = reports
+                .record(&state, Some("caller"), pid, second, async {
+                    ToolResult::text("next")
+                })
+                .await;
+            assert!(matches!(&next.content[0], Content::Text {text, ..} if text == "next"));
+        }
     }
 }

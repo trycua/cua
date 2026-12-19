@@ -1324,7 +1324,7 @@ impl Tool for ClickTool {
                 let guard_pid = (!delivery.is_foreground()).then_some(pid);
                 let ax_result = match tokio::time::timeout(
                     ELEMENT_AX_BUDGET,
-                    tokio::task::spawn_blocking(move || {
+                    cua_driver_core::desktop_state::spawn_blocking(move || {
                         // Background: an AT-SPI action can open a menu (GTK/VCL
                         // grab the keyboard and activate the toplevel) or map a
                         // dialog mutter then focuses. Snapshot, act, restore.

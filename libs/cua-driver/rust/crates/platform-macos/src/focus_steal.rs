@@ -241,6 +241,25 @@ pub struct SuppressionLease {
 }
 
 impl SuppressionLease {
+    /// Native callbacks prune expired entries before deciding to restore.
+    /// Shortening an entry never renews it or an earlier undo decision.
+    pub(crate) fn limit(&self, deadline: Instant) {
+        if let Some(e) = self
+            .dispatcher
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&self.handle.0)
+        {
+            e.deadline = e.deadline.min(deadline);
+        }
+    }
+
+    pub(crate) fn expire_after(mut self, grace: Duration) {
+        self.limit(Instant::now() + grace);
+        self.released = true;
+    }
+
     /// Explicit release. Useful if the caller wants to drop the lease
     /// before its scope ends without taking the `Drop` path.
     pub fn release(mut self) {

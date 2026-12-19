@@ -3421,40 +3421,13 @@ unsafe extern "C" fn ignore_x_error(
 }
 
 fn restore_focus_state(display: *mut x11::xlib::Display, saved: &SavedFocus) {
-    let cleanup = std::time::Instant::now() + crate::interaction::CLEANUP_CAP;
-    let nap = |wait: Duration| {
-        sleep(wait.min(cleanup.saturating_duration_since(std::time::Instant::now())))
-    };
-    // Let the release/focus events from the drag settle before reading the
-    // post-drag state, so we don't race the WM's own focus update.
+    // XSync orders the final button release and our focus read. If nothing
+    // changed, the desktop event subscription still covers late activation.
     unsafe { x11::xlib::XSync(display, 0) };
-
     if let Some(prev) = saved.ewmh_active {
-        // Fast path: on WMs whose click-to-focus grab ignores the virtual
-        // master (mutter grabs for the Virtual Core Pointer only) nothing
-        // moved, and a 300 ms settle per click would be pure latency.
         if ewmh_active_window(display) == Some(prev) {
-            let mut stable = 0;
-            for _ in 0..4 {
-                nap(Duration::from_millis(25));
-                if ewmh_active_window(display) == Some(prev) {
-                    stable += 1;
-                } else {
-                    stable = 0;
-                    break;
-                }
-            }
-            if stable >= 3 {
-                return;
-            }
+            return;
         }
-        // EWMH path: ask the WM to re-activate, so its active-window
-        // bookkeeping (decorations, stacking) stays consistent. The WM
-        // processes its own click-to-focus for the drag asynchronously and
-        // can re-activate the dragged window even after one re-activation of
-        // ours has landed — so don't stop at first success: require the
-        // active window to hold stable for consecutive checks, re-sending on
-        // every regression, within a bounded budget.
         let name = unsafe { std::ffi::CStr::from_ptr(x11::xlib::XDisplayString(display)) };
         let conn = name
             .to_str()
@@ -3469,52 +3442,25 @@ fn restore_focus_state(display: *mut x11::xlib::Display, saved: &SavedFocus) {
             (Some(conn), Some(pid), Some(now)) => now != prev && is_own_dialog(conn, pid, now),
             _ => false,
         };
-        if own_dialog(ewmh_active_window(display)) || !window_exists(display, prev) {
+        let desktop = cua_driver_core::desktop_state::desktop();
+        let before = desktop.snapshot();
+        let now = ewmh_active_window(display);
+        if own_dialog(now) || !window_exists(display, prev) {
             return;
         }
-        nap(Duration::from_millis(150));
-        let mut stable = 0;
-        let mut attempt = 0;
-        while std::time::Instant::now() < cleanup {
-            attempt += 1;
-            let now = ewmh_active_window(display);
-            if now == Some(prev) {
-                stable += 1;
-                if stable >= 3 {
-                    return;
-                }
-            } else if own_dialog(now) || !window_exists(display, prev) {
-                return;
-            } else {
-                stable = 0;
-                // MPX clicks can leave a core-protocol WM believing the
-                // dragged window is focused while the core focus never moved
-                // there: its XSetInputFocus for our activation is then a
-                // no-op, no FocusIn arrives, and its bookkeeping never
-                // updates. Bounce the core focus onto the window the WM
-                // believes active so the activation produces a real focus
-                // transition the WM can observe.
-                if attempt > 2 {
-                    if let Some(now_win) = now {
-                        unsafe {
-                            let prev_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
-                            x11::xlib::XSetInputFocus(
-                                display,
-                                now_win,
-                                x11::xlib::RevertToParent,
-                                x11::xlib::CurrentTime,
-                            );
-                            x11::xlib::XSync(display, 0);
-                            x11::xlib::XSetErrorHandler(prev_handler);
-                        }
-                        nap(Duration::from_millis(50));
-                    }
-                }
-                ewmh_activate_window(display, prev, now.unwrap_or(0));
-            }
-            nap(Duration::from_millis(50));
-        }
-        if stable == 0 {
+        ewmh_activate_window(display, prev, now.unwrap_or_default());
+        // If MPX left the WM's record behind, the outer guard can still
+        // repair the WM-only change with its checked core-focus bounce.
+        let expected = cua_driver_core::desktop_state::Window {
+            id: prev,
+            pid: prev_pid.unwrap_or_default(),
+        };
+        let until = Instant::now() + Duration::from_millis(100);
+        if !desktop.confirm_focus(before, expected, until, || {
+            ewmh_active_window(display) == Some(prev)
+        }) && !own_dialog(ewmh_active_window(display))
+            && window_exists(display, prev)
+        {
             tracing::warn!("focus restore: WM did not re-activate 0x{prev:x}");
         }
         return;
@@ -3832,7 +3778,9 @@ fn send_abandoned(
     send: impl FnOnce(&RustConnection) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let (done, finished) = std::sync::mpsc::channel();
+    let pending = cua_driver_core::desktop_state::Dispatch::current().pending_release();
     std::thread::spawn(move || {
+        let _pending = pending;
         let _desktop = action;
         let released = (|| -> Result<()> {
             let (conn, _) = RustConnection::connect(None)?;
@@ -4445,9 +4393,8 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
             conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
         })?;
     }
-    // Flush modifiers and key-down before measuring the delivered hold interval.
-    conn.flush()?;
-    crate::interaction::pause(Duration::from_millis(KEY_DELAY_MS));
+    // The server has routed the press before we queue its release.
+    conn.get_input_focus()?.reply()?;
     conn.xtest_fake_input(KEY_RELEASE_EVENT, keycode, 0, x11rb::NONE, 0, 0, 0)?;
     if let Some(sk) = auto_shift_kc {
         conn.xtest_fake_input(KEY_RELEASE_EVENT, sk, 0, x11rb::NONE, 0, 0, 0)?;
@@ -4530,9 +4477,8 @@ pub fn send_click_xtest_desktop_with_modifiers(
             let press = delivered.press(BUTTON_PRESS_EVENT, button, || {
                 conn.xtest_fake_input(BUTTON_PRESS_EVENT, button, 0, root, x as i16, y as i16, 0)
             })?;
-            // Confirm delivery before sleeping; buffering both edges produces a zero-ms click.
+            // Confirm the press before queueing the corresponding release.
             press.check()?;
-            crate::interaction::pause(Duration::from_millis(CLICK_DELAY_MS));
             conn.xtest_fake_input(BUTTON_RELEASE_EVENT, button, 0, root, x as i16, y as i16, 0)?
                 .check()?;
             delivered.released(BUTTON_RELEASE_EVENT, button);
@@ -5965,6 +5911,11 @@ impl Drop for TextClient<'_> {
 }
 
 fn sync_client(conn: &RustConnection, window: Option<Window>) -> ClientSync {
+    ping_client(conn, window, PING_TIMEOUT)
+}
+
+fn ping_client(conn: &RustConnection, window: Option<Window>, timeout: Duration) -> ClientSync {
+    use std::os::fd::AsRawFd;
     let atom = |name: &str| {
         conn.intern_atom(false, name.as_bytes())
             .ok()?
@@ -5992,7 +5943,7 @@ fn sync_client(conn: &RustConnection, window: Option<Window>) -> ClientSync {
     {
         return ClientSync::Unanswered;
     }
-    let deadline = std::time::Instant::now() + PING_TIMEOUT;
+    let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
         match conn.poll_for_event() {
             Ok(Some(x11rb::protocol::Event::ClientMessage(pong)))
@@ -6002,7 +5953,20 @@ fn sync_client(conn: &RustConnection, window: Option<Window>) -> ClientSync {
                 return ClientSync::Confirmed;
             }
             Ok(Some(_)) => {}
-            Ok(None) => sleep(Duration::from_millis(1)),
+            Ok(None) => {
+                let mut socket = libc::pollfd {
+                    fd: conn.stream().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as i32;
+                // SAFETY: the connection outlives this single, initialized pollfd.
+                if unsafe { libc::poll(&mut socket, 1, ms + 1) } <= 0 {
+                    break;
+                }
+            }
             Err(_) => return ClientSync::Unanswered,
         }
     }

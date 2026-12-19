@@ -591,7 +591,10 @@ async fn requests(
                 tokio::select! {
                     biased;
                     message = rx.recv(), if !closed => match message {
-                        None if interruptible => return Ok(()),
+                        None if interruptible => {
+                            closed = true;
+                            break Err(None);
+                        }
                         None => closed = true,
                         Some(Ok(other)) if cancels(&other, &id) => if interruptible {
                             break Err(None);
@@ -612,6 +615,15 @@ async fn requests(
             Ok(reply) => reply,
             Err(stop) => {
                 live.stop().await;
+                // Dropping the request revoked further input. A native
+                // worker may still own a button release and a focus loan.
+                let cleanup = cua_driver_core::desktop_state::desktop()
+                    .drain_cancelled()
+                    .await;
+                if let Err(error) = &cleanup {
+                    log.fail(error.to_string());
+                    tracing::warn!(%error, "desktop cleanup after cancellation");
+                }
                 // A cancelled call gets no reply.
                 if let Some(stop) = stop {
                     log.content.retain(|item| item["type"] == "text");
@@ -634,11 +646,14 @@ async fn requests(
                         } else {
                             "Stopped live session."
                         };
-                        let reply = Response::ok(stop_id, json!({"content":[text(message)]}));
+                        let reply = match cleanup {
+                            Ok(()) => Response::ok(stop_id, json!({"content":[text(message)]})),
+                            Err(error) => Response::error(stop_id, -32000, error.to_string()),
+                        };
                         out.send(mcp_wire::finish_response(stop_era, &stop.method, reply))?;
                     }
                 }
-                if desktop.is_none() {
+                if closed || desktop.is_none() {
                     return Ok(());
                 }
                 continue;

@@ -696,9 +696,11 @@ impl X11 {
     }
 
     /// Every mapped popup that could hold a grab (a menu, combo list or
-    /// popover; not a tooltip, notification, drag icon or the driver's own
-    /// cursor overlay), top to bottom, each compared with `target`. None of
-    /// them is known to hold the grab: X does not say who does.
+    /// popover; not a tooltip, notification, drag icon, the driver's own
+    /// cursor overlay or a window of the window manager, such as the
+    /// `_NET_SUPPORTING_WM_CHECK` window xfwm4 keeps mapped override-redirect),
+    /// top to bottom, each compared with `target`. None of them is known to
+    /// hold the grab: X does not say who does.
     fn grabbing_popups(&self, target: Window, target_pid: Option<u32>) -> Vec<GrabPopup> {
         let Some(tree) = self
             .conn
@@ -726,6 +728,7 @@ impl X11 {
                 if !attrs.override_redirect
                     || attrs.map_state != MapState::VIEWABLE
                     || crate::overlay::is_x11_overlay_window(window)
+                    || self.held_by_window_manager(window)
                 {
                     return None;
                 }

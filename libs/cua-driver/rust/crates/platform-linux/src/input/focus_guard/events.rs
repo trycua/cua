@@ -90,9 +90,8 @@ impl Source {
     }
 
     fn focus(&self) {
-        if let Some(id) = self.x.active_window() {
-            desktop().publish(Event::Focus(self.window(id)));
-        }
+        let focus = self.x.active_window().map(|id| self.window(id));
+        desktop().publish(Event::Focus(focus.unwrap_or_default()));
     }
 
     fn refresh(&mut self) -> Result<()> {

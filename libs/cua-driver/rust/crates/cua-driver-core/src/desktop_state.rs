@@ -26,6 +26,17 @@ pub struct Window {
     pub id: u64,
 }
 
+impl Window {
+    // A notification can retire a hint or prompt a native readback. PID
+    // lookup can fail after destruction. A known different PID always wins.
+    fn matches_notice(self, notice: Window) -> bool {
+        if notice.id == 0 {
+            return notice.pid != 0 && self.pid == notice.pid;
+        }
+        self.id == notice.id && (self.pid == 0 || notice.pid == 0 || self.pid == notice.pid)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Focus(Window),
@@ -143,22 +154,24 @@ impl DesktopState {
                 }
                 match event {
                     Event::Focus(window) => {
-                        view.focus = Some(window);
+                        view.focus = (window != Window::default()).then_some(window);
                         view.focus_epoch = epoch;
                     }
                     Event::Menu(window, true) => view.menu = Some(window),
-                    Event::Menu(_, false) => view.menu = None,
-                    Event::Close(window) => {
-                        if view.menu == Some(window) {
-                            view.menu = None;
-                        }
-                        if view.focus == Some(window) {
-                            view.focus = None;
+                    Event::Menu(window, false) | Event::Close(window) => {
+                        view.menu = view.menu.filter(|m| !m.matches_notice(window));
+                        if matches!(event, Event::Close(_)) {
+                            if view.focus.is_some_and(|f| f.matches_notice(window)) {
+                                view.focus = None;
+                                view.focus_epoch = epoch;
+                            }
+                            view.paint = view.paint.filter(|&(id, _)| id != window.id);
                         }
                     }
                     Event::Connected => view.connected = true,
                     Event::Disconnected => {
                         view.connected = false;
+                        view.focus_epoch = epoch;
                         view.focus = None;
                         view.menu = None;
                         view.paint = None;
@@ -239,12 +252,7 @@ impl DesktopState {
         let mut checked = 0;
         self.until(deadline, |now| {
             let matched = now.focus_epoch > before.focus_epoch
-                && now.focus.is_some_and(|w| {
-                    (w.id == target.id
-                        && w.id != 0
-                        && (w.pid == 0 || target.pid == 0 || w.pid == target.pid))
-                        || (w.id == 0 && w.pid != 0 && w.pid == target.pid)
-                });
+                && now.focus.is_some_and(|w| target.matches_notice(w));
             let sample = Instant::now() >= deadline || (matched && now.epoch != checked);
             checked = now.epoch;
             (sample && read()).then_some(())

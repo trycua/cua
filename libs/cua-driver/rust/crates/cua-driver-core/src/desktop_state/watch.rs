@@ -204,6 +204,40 @@ mod tests {
         assert!(watch.snapshot().focus.is_none());
     }
 
+    #[test]
+    fn a_destroy_without_a_pid_still_retires_the_matching_hints() {
+        let state = DesktopState::default();
+        let held = Window { id: 8, pid: 2 };
+        state.publish(Event::Focus(held));
+        state.publish(Event::Menu(held, true));
+        state.publish(Event::Paint(held.id));
+        let before = state.snapshot();
+        state.publish(Event::Close(Window { id: 7, pid: 0 }));
+        assert_eq!(state.snapshot().focus, Some(held));
+        assert_eq!(state.snapshot().menu, Some(held));
+        state.publish(Event::Close(Window { id: 8, pid: 0 }));
+        let after = state.snapshot();
+        assert!(after.focus.is_none() && after.menu.is_none() && after.paint.is_none());
+        assert!(after.focus_epoch > before.focus_epoch);
+    }
+
+    #[test]
+    fn a_late_close_cannot_erase_a_different_owner_of_the_same_id() {
+        let state = DesktopState::default();
+        let old = Window { id: 8, pid: 2 };
+        let new = Window { id: 8, pid: 3 };
+        state.publish(Event::Menu(old, true));
+        state.publish(Event::Menu(new, true));
+        state.publish(Event::Focus(new));
+        state.publish(Event::Menu(old, false));
+        state.publish(Event::Close(old));
+        assert_eq!(state.snapshot().menu, Some(new));
+        assert_eq!(state.snapshot().focus, Some(new));
+        state.publish(Event::Menu(Window { id: 0, ..new }, false));
+        state.publish(Event::Focus(Window::default()));
+        assert!(state.snapshot().menu.is_none() && state.snapshot().focus.is_none());
+    }
+
     #[tokio::test]
     async fn recycled_ids_do_not_route_frames_between_streams() {
         let (a, mut first) = desktop().surface(27);

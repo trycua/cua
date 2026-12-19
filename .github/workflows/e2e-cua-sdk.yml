@@ -43,6 +43,7 @@ on:
       # Not compiled on this runner, but the lockfile (--locked) covers them.
       - "libs/cua-driver/rust/crates/platform-macos/Cargo.toml"
       - "libs/cua-driver/rust/crates/platform-windows/Cargo.toml"
+      - "libs/cua-driver/rust/crates/cua-driver-shell-launch/Cargo.toml"
       - "libs/cua-driver/rust/Cargo.toml"
       - "libs/cua-driver/rust/Skills/**"
       - "libs/cua-driver/rust/include/**"

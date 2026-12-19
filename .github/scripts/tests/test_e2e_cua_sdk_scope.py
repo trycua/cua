@@ -268,7 +268,7 @@ def spacesd_path_dependencies():
 
 
 # The cargo lockfile covers these, but a Linux build does not compile them.
-NOT_COMPILED_ON_LINUX = {"platform-macos", "platform-windows"}
+NOT_COMPILED_ON_LINUX = {"platform-macos", "platform-windows", "cua-driver-shell-launch"}
 
 
 def test_driver_closure_is_listed():

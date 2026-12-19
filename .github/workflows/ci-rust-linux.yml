@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
+      - "libs/cua-driver/rust/crates/cua-driver-shell-launch/**"
       - "libs/cua-driver/rust/.cargo/**"
       - "libs/cua-driver/rust/Cargo.toml"
       - "libs/cua-driver/rust/Cargo.lock"
@@ -33,6 +34,7 @@ on:
     branches: [main]
     paths:
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
+      - "libs/cua-driver/rust/crates/cua-driver-shell-launch/**"
       - "libs/cua-driver/rust/.cargo/**"
       - "libs/cua-driver/rust/Cargo.toml"
       - "libs/cua-driver/rust/Cargo.lock"

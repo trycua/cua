@@ -76,6 +76,7 @@ PATHS = (
     ),
     "libs/cua-driver/rust/crates/platform-macos/Cargo.toml",
     "libs/cua-driver/rust/crates/platform-windows/Cargo.toml",
+    "libs/cua-driver/rust/crates/cua-driver-shell-launch/Cargo.toml",
     "libs/cua-driver/rust/Cargo.toml",
     "libs/cua-driver/rust/Skills/**",  # include_str! in cua-driver-core
     "libs/cua-driver/rust/include/**",  # include_str! in cua-driver-sdk

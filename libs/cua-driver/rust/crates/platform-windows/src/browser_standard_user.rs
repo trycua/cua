@@ -636,6 +636,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn elevated_sdk_shell_launch_uses_the_standard_user_token() {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+        let BrowserLaunchContext::StandardUser(token) = browser_launch_context().unwrap() else {
+            eprintln!("standard-user shell launch requires an elevated host");
+            return;
+        };
+        // This test binary has no CLI entry point. The child exits on its own.
+        let result = crate::standard_user_launch::shell_execute(
+            &token,
+            system32().join("PING.EXE").to_str().unwrap(),
+            "-n 5 127.0.0.1",
+            0,
+            std::time::Duration::from_secs(12),
+        );
+        if option_env!("CUA_DRIVER_SHELL_HELPER").is_none() {
+            assert_eq!(
+                result.unwrap_err(),
+                "could not prepare the embedded standard-user shell launch helper: \
+                 this build has no embedded shell helper. Run this host without elevation or \
+                 use an executable path with start_minimized; no app was started"
+            );
+            return;
+        }
+        let pid = result.expect("launch through embedded helper");
+        let process = OwnedHandle::new(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+                .expect("open launched child"),
+        );
+        let child = process_token_facts(process.raw());
+        let driver = process_token_facts(unsafe { GetCurrentProcess() });
+        assert_eq!(validate_standard_user_token(&driver, &child), Ok(()));
+    }
+
     /// On an elevated host (GitHub-hosted Windows runs tests elevated), derive
     /// the real standard-user token, prove its posture, prove impersonation
     /// cannot write Program Files, and prove the created process runs with it.

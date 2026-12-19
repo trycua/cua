@@ -480,6 +480,52 @@ jobs:
           key: rust-cua-driver-rs-windows-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml') }}
           restore-keys: |
             rust-cua-driver-rs-windows-${{ matrix.arch }}-
+      - name: Build shell helper
+        id: helper
+        working-directory: libs/cua-driver/rust
+        shell: pwsh
+        env:
+          REBUILD_TAG: ${{ inputs.rebuild_tag }}
+        run: |
+          # Only validated rebuilds can target a tree predating the helper.
+          if ($env:REBUILD_TAG -and !(Test-Path crates/cua-driver-shell-launch/Cargo.toml)) {
+            return
+          }
+          cargo build --locked -p cua-driver-shell-launch --release --target ${{ matrix.target }}
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "built=true" >> $env:GITHUB_OUTPUT
+      - name: Azure login for Artifact Signing
+        uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3.0.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign shell helper
+        if: steps.helper.outputs.built == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          # Install the module on every run: a cached one skipped the install and was not found (#5838).
+          cache-dependencies: 'false'
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          files: ${{ github.workspace }}\libs\cua-driver\rust\target\${{ matrix.target }}\release\cua-driver-shell-launch.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Cua Driver
+          description-url: https://cua.ai
+      - name: Verify shell helper before embedding
+        if: steps.helper.outputs.built == 'true'
+        working-directory: libs/cua-driver/rust
+        shell: pwsh
+        run: |
+          $helper = (Resolve-Path "target/${{ matrix.target }}/release/cua-driver-shell-launch.exe").Path
+          $signature = Get-AuthenticodeSignature -FilePath $helper
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN="?Cua AI, Inc\."?') {
+            throw "Invalid shell helper signature or unexpected signer"
+          }
+          "CUA_DRIVER_SHELL_HELPER=$helper" >> $env:GITHUB_ENV
       - name: Build (release)
         working-directory: libs/cua-driver/rust
         # Build both the main CLI/MCP binary AND the uiAccess'd worker.
@@ -520,12 +566,6 @@ jobs:
           if ($dynamicCrt) {
             throw "Windows Node runtime has a dynamic VC/UCRT dependency: $($dynamicCrt -join ', ')"
           }
-      - name: Azure login for Artifact Signing
-        uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3.0.1
-        with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Sign Windows binaries
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:

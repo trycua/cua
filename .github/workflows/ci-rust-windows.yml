@@ -10,6 +10,7 @@ on:
       - "libs/cua-driver/rust/crates/cua-driver/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
+      - "libs/cua-driver/rust/crates/cua-driver-shell-launch/**"
       - "libs/cua-driver/rust/crates/cua-driver-testkit/**"
       - "libs/cua-driver/rust/crates/cua-driver-e2e/**"
       - "libs/cua-driver/rust/crates/cua-cursor-motion/**"
@@ -28,6 +29,7 @@ on:
       - "libs/cua-driver/rust/crates/cua-driver/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
       - "libs/cua-driver/rust/crates/cua-driver-sdk/**"
+      - "libs/cua-driver/rust/crates/cua-driver-shell-launch/**"
       - "libs/cua-driver/rust/crates/cua-driver-testkit/**"
       - "libs/cua-driver/rust/crates/cua-driver-e2e/**"
       - "libs/cua-driver/rust/crates/cua-cursor-motion/**"
@@ -141,6 +143,15 @@ jobs:
           }
       # Run the whole inline suite so new platform-windows test modules cannot
       # be silently left out by a hand-maintained module filter list.
+      - name: Build embedded shell helper for platform tests
+        if: matrix.shard == 1
+        working-directory: libs/cua-driver/rust
+        shell: pwsh
+        run: |
+          cargo build --locked -p cua-driver-shell-launch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $helper = (Resolve-Path target/debug/cua-driver-shell-launch.exe).Path
+          "CUA_DRIVER_SHELL_HELPER=$helper" >> $env:GITHUB_ENV
       - name: Run platform-windows unit tests
         if: matrix.shard == 1
         working-directory: libs/cua-driver/rust

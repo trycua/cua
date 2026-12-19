@@ -1,0 +1,3 @@
+# Security: semver 6.3.1 (via @babel/core) has an open advisory fixed in 6.3.2.
+overrides:
+  "semver@>=6.0.0 <6.3.2": "6.3.2"

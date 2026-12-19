@@ -13,6 +13,8 @@ allowBuilds:
 minimumReleaseAgeExclude:
   - electron@44.9.1
   - tar@8.0.5
+  - "@isaacs/nonrecursive-glob-match@1.1.8"
+  - minimatch@11.0.18
 # The UniFFI runtime lowers a TypeScript object (a callback such as
 # Teleport's run listener) inside an optional, a sequence or a record as it
 # lowers a bare argument (test/teleport-native.test.ts).
@@ -30,8 +32,9 @@ overrides:
   "tar@<8.0.2": "8.0.5"
   # Security: these ranges have open advisories; each override points at the
   # first fixed release.
-  "minimatch@>=7.4.0 <11.0.8": "11.0.8"
+  "minimatch@>=7.4.0 <11.0.18": "11.0.18"
   "glob@>=9.0.0 <14.0.6": "14.0.6"
   "fast-uri@<3.1.9": "3.1.9"
   "semver@>=6.0.0 <6.3.2": "6.3.2"
+  "semver@<5.7.3": "5.7.3"
   "semver@>=7.0.0 <7.8.6": "7.8.6"

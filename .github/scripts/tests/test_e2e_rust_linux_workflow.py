@@ -430,5 +430,10 @@ def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> Non
         workflow.count(
             "save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}"
         )
-        == 5
+        == 4
+    )
+    assert (
+        "save-if: ${{ matrix.shard.name != 'electron' && github.event_name != 'pull_request'"
+        " && needs.source.outputs.sha == github.sha }}"
+        in workflow
     )

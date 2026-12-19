@@ -24,7 +24,7 @@ GATED_PATTERNS = (
     # Fixtures and the contract the lanes execute.
     r"libs/cua-driver/(tests/fixtures|contract)/",
     # The gate itself.
-    r"scripts/ci/(lib/|linux/run-|macos/|windows/run-|run-rust-standalone)",
+    r"scripts/ci/(lib/|linux/run-|linux/build-standalone-browser-e2e\.sh$|macos/|windows/run-|run-rust-standalone)",
     r"\.github/scripts/cua_driver_(e2e_gate_paths|release_pr_skip)\.py$",
     r"\.github/workflows/(e2e-rust-(linux|windows|macos|standalone-browsers)|e2e-cua-driver-release-gate)\.yml$",
 )

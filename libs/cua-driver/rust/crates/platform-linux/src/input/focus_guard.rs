@@ -140,6 +140,26 @@ impl X {
         transient_chain_reaches(window, ancestor, |w| self.transient_for(w))
     }
 
+    /// Core focus can already be inside a new dialog while the WM still
+    /// advertises the blocked parent as active. GTK focuses a child of the
+    /// transient, so checking WM_TRANSIENT_FOR on the focus XID alone misses it.
+    fn focused_transient(&self, prior: Window, active: Option<Window>) -> Option<Window> {
+        if let Some(dialog) = active.filter(|w| *w != prior && self.transient_of(*w, prior)) {
+            return Some(dialog);
+        }
+        let mut w = self.core_focus().0;
+        for _ in 0..OWNER_WALK_LIMIT {
+            if w <= 1 || w == self.root || w == prior {
+                return None;
+            }
+            if self.transient_of(w, prior) {
+                return Some(w);
+            }
+            w = self.parent(w)?;
+        }
+        None
+    }
+
     /// The window still exists and is mapped (a destroyed dialog fails both).
     fn window_viewable(&self, window: Window) -> bool {
         self.conn
@@ -771,10 +791,9 @@ impl FocusSnapshot {
         // the dialog took it (a click that opens a modal): restoring would
         // re-activate the blocked parent, which the WM hands back to the
         // dialog, so the restore can never hold.
-        let modal_for = self.previous_focus_window().filter(|prior| {
-            focus_window
-                .is_some_and(|w| self.new_clients(&x).contains(&w) && x.transient_of(w, *prior))
-        });
+        let dialog = self
+            .previous_focus_window()
+            .and_then(|prior| x.focused_transient(prior, focus_window).map(|w| (prior, w)));
         let new_owner = focus_window.and_then(|w| x.owner_pid(w));
         // Only the WM's active-window record moved: the core focus and the
         // stacking top are as saved. The same-app rule does not apply, since
@@ -789,7 +808,7 @@ impl FocusSnapshot {
         }
         match guard_restore(
             closed.is_some(),
-            modal_for.is_some(),
+            dialog.is_some(),
             target_pid.filter(|_| same_app),
             self.previous_owner,
             new_owner.filter(|_| !wm_only),
@@ -806,8 +825,9 @@ impl FocusSnapshot {
                 return Some(report);
             }
             GuardRestore::ModalOfPrior => {
-                let window = focus_window.unwrap_or(0);
-                report.modal_for = modal_for.map(u64::from);
+                let (prior, window) =
+                    dialog.expect("modal disposition requires a focused transient");
+                report.modal_for = Some(prior.into());
                 report.same_app_window = Some(SameAppWindow {
                     window: u64::from(window),
                     title: x.window_title(window),

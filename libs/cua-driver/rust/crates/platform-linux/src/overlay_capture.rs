@@ -55,6 +55,23 @@ pub struct ResidualPatch {
     pub uploaded: Vec<u8>,
 }
 
+impl ResidualPatch {
+    fn valid(&self) -> bool {
+        let expected = self.width.saturating_mul(self.height).saturating_mul(4);
+        self.under.len() == expected && self.uploaded.len() == expected
+    }
+
+    fn backdrop_at(&self, x: i64, y: i64) -> Option<&[u8]> {
+        let x = offset_i64(x - i64::from(self.x), 0, self.width)?;
+        let y = offset_i64(y - i64::from(self.y), 0, self.height)?;
+        if !self.valid() {
+            return None;
+        }
+        let start = (y * self.width + x) * 4;
+        Some(&self.under[start..start + 3])
+    }
+}
+
 /// What the overlay owner reported after hiding.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HiddenOverlay {
@@ -177,10 +194,10 @@ pub static CAPTURE_HOLD: CaptureHold = CaptureHold::new();
 /// root, `width * height * 4`) with the desktop recorded under them.
 ///
 /// A patch only speaks for pixels it actually painted (`uploaded != under`).
-/// For those, the newest patch decides: if the captured pixel still equals
-/// what that patch uploaded, the window below never repainted and the pixel is
-/// replaced with `under`; otherwise the window repainted and the capture is
-/// the truth. Pixels a patch did not paint fall through to older patches.
+/// The newest paint must match the capture exactly. A match can still be
+/// ambiguous when the application repainted its original background in a
+/// colour the cursor also uses. Keep the live pixel if an earlier backdrop
+/// at that position corroborates it. Unpainted pixels fall through.
 ///
 /// Returns how many pixels were replaced.
 pub fn scrub_residual_overlay(
@@ -208,9 +225,8 @@ pub fn scrub_residual_overlay_region(
     }
     let mut decided = vec![false; width * height];
     let mut replaced = 0;
-    for patch in patches {
-        let expected = patch.width.saturating_mul(patch.height).saturating_mul(4);
-        if patch.under.len() != expected || patch.uploaded.len() != expected {
+    for (i, patch) in patches.iter().enumerate() {
+        if !patch.valid() {
             continue;
         }
         let local_x = i64::from(patch.x) - i64::from(origin_x);
@@ -241,6 +257,14 @@ pub fn scrub_residual_overlay_region(
                     && captured[1] == uploaded[1]
                     && captured[2] == uploaded[0]
                 {
+                    let root_x = i64::from(patch.x) + column as i64;
+                    let root_y = i64::from(patch.y) + row as i64;
+                    if patches[i + 1..]
+                        .iter()
+                        .any(|old| old.backdrop_at(root_x, root_y) == Some(uploaded))
+                    {
+                        continue;
+                    }
                     rgba[target] = under[2];
                     rgba[target + 1] = under[1];
                     rgba[target + 2] = under[0];
@@ -498,6 +522,34 @@ mod tests {
             1
         );
         assert_eq!(capture, rgba(&[REPAINTED, DESK]));
+    }
+
+    #[test]
+    fn an_earlier_backdrop_distinguishes_a_repaint_from_nearby_residue() {
+        // The cursor colour also occurs in the application. After the
+        // expose only the first pixel is back to the original backdrop.
+        let older = ResidualPatch {
+            x: 51,
+            y: 80,
+            width: 2,
+            height: 1,
+            under: bgrx(&[CURSOR, DESK]),
+            uploaded: bgrx(&[REPAINTED, REPAINTED]),
+        };
+        let recent = ResidualPatch {
+            x: 50,
+            y: 80,
+            width: 3,
+            height: 1,
+            under: bgrx(&[DESK, REPAINTED, DESK]),
+            uploaded: bgrx(&[DESK, CURSOR, CURSOR]),
+        };
+        let mut capture = rgba(&[CURSOR, CURSOR]);
+        assert_eq!(
+            scrub_residual_overlay_region(&mut capture, 51, 80, 2, 1, &[recent, older]),
+            1
+        );
+        assert_eq!(capture, rgba(&[CURSOR, DESK]));
     }
 
     #[test]

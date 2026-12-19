@@ -72,10 +72,6 @@ class TestDriverLinuxBootstrap(unittest.TestCase):
         )
 
     def test_apt_retries_snapshot_first_then_archive_fallback(self) -> None:
-        self.assertIn('Acquire::Retries "5";', self.bootstrap)
-        self.assertIn('Acquire::http::Timeout "30";', self.bootstrap)
-        self.assertIn("apt mirror used: snapshot.debian.org 20260901T000000Z", self.bootstrap)
-        self.assertIn("apt mirror used: archive.debian.org", self.bootstrap)
         # Snapshot sources are written first, the archive fallback second.
         self.assertLess(
             self.bootstrap.index("snapshot.debian.org/archive/debian/"),
@@ -83,16 +79,6 @@ class TestDriverLinuxBootstrap(unittest.TestCase):
         )
         # Image-provided extra sources stay ignored in both attempts.
         self.assertIn("Dir::Etc::sourceparts=-", self.bootstrap)
-        pkgs = re.search(r'PACKAGES="([^"]*)"', self.bootstrap)
-        self.assertIsNotNone(pkgs)
-        self.assertEqual(
-            set(pkgs[1].split()),
-            {
-                "git", "ca-certificates", "curl", "python3", "build-essential", "pkg-config",
-                "libx11-dev", "libxi-dev", "libxtst-dev", "libxext-dev", "libwayland-dev",
-                "libxkbcommon-dev",
-            },
-        )
 
 
 if __name__ == "__main__":

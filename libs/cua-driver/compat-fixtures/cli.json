@@ -7,7 +7,7 @@
   "manifest": {
     "schema_version": "1",
     "binary_version_format": "semver",
-    "mcp_args": ["mcp"],
+    "mcp_args": ["mcp", "--legacy-mcp"],
     "subcommands": {
       "mcp": [
         ["--socket", "string"],

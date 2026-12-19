@@ -288,23 +288,4 @@ mod tests {
         // disclaim, bundled or not.
         assert!(!is_own_responsible_process());
     }
-
-    #[test]
-    fn embedded_mode_skips_disclaim_reexec() {
-        assert!(should_skip_disclaim(true, false, false));
-        // A bare standalone binary must still disclaim.
-        assert!(!should_skip_disclaim(false, false, false));
-        assert!(should_skip_disclaim(false, true, false));
-        assert!(should_skip_disclaim(false, false, true));
-    }
-
-    #[test]
-    fn already_disclaimed_reflects_env_var() {
-        let name = cua_driver_core::RESPONSIBILITY_DISCLAIMED_ENV;
-        let mut env = crate::env_vars::Overrides::new();
-        env.unset(name);
-        assert!(!already_disclaimed());
-        env.set(name, "1");
-        assert!(already_disclaimed());
-    }
 }

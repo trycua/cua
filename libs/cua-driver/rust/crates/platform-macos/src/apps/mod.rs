@@ -4,6 +4,7 @@
 //! macOS app enumeration via NSWorkspace and NSRunningApplication.
 
 pub(crate) mod launch_env;
+pub mod launch_helper;
 mod names;
 pub mod nsworkspace;
 
@@ -402,10 +403,8 @@ pub fn launch_app(bundle_id: &str) -> anyhow::Result<i32> {
     // alias/cryptex metadata Safari (and other Cryptex-installed apps)
     // need to relaunch from `/System/Cryptexes/App/...`.
     let cfg = background_launch_config(Some(bundle_id.to_owned()));
-    let running = nsworkspace::open_application(bundle_id, &cfg)
-        .with_context(|| format!("Failed to launch {bundle_id}"))?;
-    let pid: i32 = unsafe { running.processIdentifier() };
-    Ok(pid)
+    nsworkspace::open_application(bundle_id, &cfg)
+        .with_context(|| format!("Failed to launch {bundle_id}"))
 }
 
 /// Launch the app a name resolved to via NSWorkspace. Background-only.
@@ -413,10 +412,8 @@ pub fn launch_app(bundle_id: &str) -> anyhow::Result<i32> {
 pub(crate) fn launch_located(located: AppLocator) -> anyhow::Result<i32> {
     let (app_ref, bid) = located.app_ref_and_bundle_id();
     let cfg = background_launch_config(bid);
-    let running = nsworkspace::open_application(&app_ref, &cfg)
-        .with_context(|| format!("Failed to launch '{app_ref}'"))?;
-    let pid: i32 = unsafe { running.processIdentifier() };
-    Ok(pid)
+    nsworkspace::open_application(&app_ref, &cfg)
+        .with_context(|| format!("Failed to launch '{app_ref}'"))
 }
 
 fn background_launch_config(apple_event_bundle_id: Option<String>) -> nsworkspace::OpenConfig {
@@ -465,14 +462,12 @@ pub fn launch_with_urls_by_bundle(
             None
         },
     };
-    let running = if urls.is_empty() {
+    let launched = if urls.is_empty() {
         nsworkspace::open_application(bundle_id, &cfg)
     } else {
         nsworkspace::open_urls_with_application(urls, bundle_id, &cfg)
-    }
-    .with_context(|| format!("Failed to launch {bundle_id}"))?;
-    let pid: i32 = unsafe { running.processIdentifier() };
-    Ok(pid)
+    };
+    launched.with_context(|| format!("Failed to launch {bundle_id}"))
 }
 
 /// Launch the app a name resolved to, with URL handoff. Same contract as
@@ -502,14 +497,12 @@ pub(crate) fn launch_with_urls_located(
         creates_new_instance,
         apple_event_bundle_id: if urls.is_empty() { bid } else { None },
     };
-    let running = if urls.is_empty() {
+    let launched = if urls.is_empty() {
         nsworkspace::open_application(&app_ref, &cfg)
     } else {
         nsworkspace::open_urls_with_application(urls, &app_ref, &cfg)
-    }
-    .with_context(|| format!("Failed to launch '{app_ref}'"))?;
-    let pid: i32 = unsafe { running.processIdentifier() };
-    Ok(pid)
+    };
+    launched.with_context(|| format!("Failed to launch '{app_ref}'"))
 }
 
 pub(crate) fn finder_folder_handoff(bundle_id: &str, urls: &[String]) -> bool {

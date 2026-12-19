@@ -176,7 +176,7 @@ $ThemeBinaryName = "cua-cursor-theme.exe"
 # where the baked line hasn't been updated yet.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-$Script:CuaDriverRsBakedVersion = "0.73.3" # published-installer-version
+$Script:CuaDriverRsBakedVersion = "0.77.0" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a release published without valid
@@ -1291,6 +1291,20 @@ function Resolve-Version {
     return $v
 }
 
+# The stable pin can trail the newest release, or be rolled back on purpose, so
+# an unpinned install may replace a newer driver. Allow it, but say so.
+function Write-DowngradeNotice([string]$installedBinary, [string]$version) {
+    if ($Script:CuaDriverRsSelectedChannel -ne 'stable' -or
+        $Script:CuaDriverRsVersionSource -notin @('baked', 'api') -or
+        -not (Test-Path -LiteralPath $installedBinary)) { return }
+    try { $reported = (& $installedBinary --version 2>$null | Out-String).Trim() } catch { return }
+    if ($reported -notmatch '^cua-driver (\d+\.\d+\.\d+)$') { return }
+    $installed = $Matches[1]
+    if ([version]$installed -le [version]$version -or (Test-WithdrawnVersion $installed)) { return }
+    Write-WarningStep "replacing cua-driver $installed with $version, the current stable release, which is older"
+    Write-WarningStep "  to go back to ${installed}: `$env:CUA_DRIVER_RS_VERSION='$installed'; irm https://cua.ai/driver/install.ps1 | iex"
+}
+
 # ---------- Download + extract --------------------------------------------
 
 function Get-HttpStatusCode($exception) {
@@ -1794,6 +1808,8 @@ if (-not $skipDownload) {
     }
 }
 
+Write-DowngradeNotice (Join-Path $VisibleBinDir $BinaryName) $version
+
 # Persist the bounded installer channel before the new junction target becomes
 # visible. If a user command wins the lifecycle lock before the detached hook,
 # the runtime reads this hint and preserves installer attribution. It removes
@@ -1962,6 +1978,17 @@ function Add-UserPathEntry([string]$dir) {
     }
 }
 
+# The cua-driver that a shell finds before the one in $dir, such as a Python
+# package's copy in an active conda environment. Call before editing PATH: the
+# installer appends to the User PATH, so whatever resolves now still wins later.
+function Get-ShadowingDriver([string]$dir) {
+    $first = Get-Command cua-driver -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $first) { return $null }
+    if ((Split-Path -Parent $first.Source).TrimEnd('\') -ieq $dir.TrimEnd('\')) { return $null }
+    return $first.Source
+}
+
 function Write-ManualPathInstructions([string]$dir) {
     Write-Host "$dir is not on your user PATH yet." -ForegroundColor Yellow
     Write-Host "Add it for future shells with:" -ForegroundColor Yellow
@@ -1977,10 +2004,13 @@ function Write-ManualPathInstructions([string]$dir) {
 Write-Host ""
 Write-Host "cua-driver-rs $version installed."
 Write-Host ""
+$shadowingDriver = Get-ShadowingDriver $VisibleBinDir
 $onPath = Test-OnUserPath $VisibleBinDir
 if ($onPath) {
-    Write-Host "$VisibleBinDir is on your user PATH -- cua-driver should resolve in any new shell."
-    Write-Host ""
+    if (-not $shadowingDriver) {
+        Write-Host "$VisibleBinDir is on your user PATH -- cua-driver should resolve in any new shell."
+        Write-Host ""
+    }
 }
 elseif ($NoPathUpdate) {
     Write-Host "Skipping PATH update (-NoPathUpdate set)." -ForegroundColor Yellow
@@ -1998,6 +2028,12 @@ else {
         Write-WarningStep "could not auto-update User PATH: $($_.Exception.Message)"
         Write-ManualPathInstructions $VisibleBinDir
     }
+}
+if ($shadowingDriver) {
+    Write-WarningStep "another cua-driver comes first on your PATH: $shadowingDriver"
+    Write-WarningStep "  'cua-driver' still runs that copy, which this install did not change. Update or remove it"
+    Write-WarningStep "  (a Python package: python -m pip uninstall cua-driver), or run $(Join-Path $VisibleBinDir $BinaryName)"
+    Write-Host ""
 }
 
 # Kill any cua-driver / cua-driver-uia process still running off the

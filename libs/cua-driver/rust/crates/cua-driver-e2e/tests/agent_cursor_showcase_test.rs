@@ -116,11 +116,26 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
                 "y": center_y - 80.0
             }),
         );
-        // move_cursor waits for the configured glide, but X11/Wayland capture
-        // still needs a compositor round-trip before the overlay is guaranteed
-        // to appear in the driver-owned screenshot. The badge remains fully
-        // visible for two seconds, so this settle stays inside that window.
+        // Cursor motion is non-blocking, so give the 420 ms glide and
+        // compositor round-trip time to land before capturing the oracle frame.
+        // The verbose session badge stays fully visible for two seconds, so
+        // this settle stays inside that window.
         settle(900);
+        // On macOS the pixel oracle reads a recorded `move_cursor` turn's
+        // `after.png`. Because the initial `move_cursor` returns immediately
+        // while the 420 ms glide is still starting, issue a zero-distance
+        // follow-up move after the settle so the newest `after.png` captures
+        // the landed cursor and badge.
+        #[cfg(target_os = "macos")]
+        call_ok(
+            &mut driver,
+            "move_cursor",
+            serde_json::json!({
+                "session": SESSION,
+                "x": center_x - 180.0,
+                "y": center_y - 80.0
+            }),
+        );
 
         let cursor_png = capture_cursor_oracle_png(&mut driver, width, height);
         let cursor_frame = image::load_from_memory(&cursor_png)
@@ -185,6 +200,18 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
                         .text()
                         .starts_with("foreground_unavailable: no niri window has keyboard focus"),
                 "type_text on the empty niri desktop did not refuse exactly: {}",
+                typed.text()
+            );
+        } else if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
+            // cua-compositor types only into a window the driver brought to
+            // the front, and this session brought none, so it refuses.
+            assert!(
+                typed.is_error()
+                    && typed.text().starts_with(
+                        "foreground_unavailable: cua-compositor has no verified foreground \
+                         target; call bring_to_front before desktop keyboard input"
+                    ),
+                "type_text on the empty cua-compositor desktop did not refuse exactly: {}",
                 typed.text()
             );
         } else {
@@ -1483,17 +1510,19 @@ fn capture_cursor_oracle_png(driver: &mut McpDriver, width: f64, height: f64) ->
 
     // Only the Driver holds Screen Recording permission on the macOS lanes.
     // Its per-turn recording capture deliberately keeps the overlay, so the
-    // move's post-action screenshot is what a user saw.
+    // post-settle move's screenshot is what a user saw.
     #[cfg(target_os = "macos")]
     {
         let _ = (width, height);
-        recorded_turn_screenshot(driver, "move_cursor")
+        recorded_turn_screenshot(driver, "move_cursor", 2)
     }
 }
 
-/// The newest recorded turn's post-action screenshot for `tool`.
+/// The newest recorded turn's post-action screenshot for `tool`, waiting until
+/// at least `min_matches` turns for `tool` have been recorded so a follow-up
+/// turn never reads an earlier turn's `after.png`.
 #[cfg(target_os = "macos")]
-fn recorded_turn_screenshot(driver: &McpDriver, tool: &str) -> Vec<u8> {
+fn recorded_turn_screenshot(driver: &McpDriver, tool: &str, min_matches: usize) -> Vec<u8> {
     let recording_dir = driver
         .recording_dir()
         .expect("showcase recording directory")
@@ -1512,23 +1541,25 @@ fn recorded_turn_screenshot(driver: &McpDriver, tool: &str) -> Vec<u8> {
             })
             .collect();
         turns.sort();
-        for turn in turns.iter().rev() {
-            let Ok(action) = std::fs::read(turn.join("action.json")) else {
-                continue;
-            };
-            let Ok(action) = serde_json::from_slice::<serde_json::Value>(&action) else {
-                continue;
-            };
-            if action["tool"].as_str() != Some(tool) {
-                continue;
-            }
-            if let Ok(png) = std::fs::read(turn.join("after.png")) {
-                return png;
+        let matching: Vec<_> = turns
+            .into_iter()
+            .filter(|turn| {
+                std::fs::read(turn.join("action.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .is_some_and(|action| action["tool"].as_str() == Some(tool))
+            })
+            .collect();
+        if matching.len() >= min_matches {
+            if let Some(latest) = matching.last() {
+                if let Ok(png) = std::fs::read(latest.join("after.png")) {
+                    return png;
+                }
             }
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "no recorded {tool} turn with an after.png under {}",
+            "no recorded {tool} turn (need >= {min_matches}) with an after.png under {}",
             recording_dir.display()
         );
         settle(100);

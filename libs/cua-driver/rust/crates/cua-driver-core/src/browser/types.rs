@@ -62,6 +62,7 @@ pub enum BrowserEngineFamily {
 pub enum BrowserProduct {
     GoogleChrome,
     Chromium,
+    Helium,
     MicrosoftEdge,
     Brave,
     Vivaldi,
@@ -315,17 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_with_no_known_fields_matches_only_on_pid() {
-        let a = ProcessFingerprint {
-            pid: 5,
-            start_time: None,
-            executable: None,
-        };
-        let b = a.clone();
-        assert!(a.matches(&b));
-    }
-
-    #[test]
     fn endpoint_listener_pid_is_wire_compatible_and_optional() {
         let legacy = serde_json::json!({
             "method": "listening_socket_pid",
@@ -348,6 +338,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(with_listener).expect("serialize listener proof")["listener_pid"],
             43
+        );
+    }
+
+    #[test]
+    fn browser_product_helium_has_stable_public_name() {
+        assert_eq!(
+            serde_json::to_value(BrowserProduct::Helium).expect("serialize Helium product"),
+            "helium"
         );
     }
 

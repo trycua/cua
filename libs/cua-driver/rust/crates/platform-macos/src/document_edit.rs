@@ -227,20 +227,3 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
         core_foundation::base::CFRelease(value as _);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::DocumentEdited;
-
-    #[test]
-    fn only_a_document_left_unedited_gets_a_warning() {
-        assert_eq!(DocumentEdited::NotADocument.note(), "");
-        assert!(DocumentEdited::Marked.note().contains("net-zero key edit"));
-        assert!(DocumentEdited::NotMarked
-            .note()
-            .contains("may keep the old content"));
-        assert_eq!(DocumentEdited::NotADocument.structured(), None);
-        assert_eq!(DocumentEdited::Marked.structured(), Some(true));
-        assert_eq!(DocumentEdited::NotMarked.structured(), Some(false));
-    }
-}

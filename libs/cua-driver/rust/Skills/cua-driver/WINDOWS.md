@@ -264,19 +264,17 @@ best-effort: `SetForegroundWindow` from non-UIAccess processes is subject
 to Windows' foreground-lock and may silently no-op: failures are logged
 at `tracing::trace!` and not surfaced as errors.
 
-**`hotkey` modifier dispatch on Chromium/Electron (Windows).** When
-the target is detected as a Chromium-family window (`Chrome_WidgetWin_*`
-class, covering every Chromium browser AND every Electron app: Chrome,
-Edge, Brave, Arc, Vivaldi, Slack, VS Code, Discord, Teams, Notion),
-`hotkey` with modifiers routes through `PostMessage(WM_KEYDOWN/UP)`
-instead of `SendInput`: no foreground swap. Chromium's
-`Browser::HandleKeyboardEvent` reads modifier state from the WM_KEYDOWN
-LPARAM bits, NOT from `GetKeyState`, so PostMessage delivery works for
-real accelerators (Ctrl+T, Ctrl+W, Ctrl+L, Ctrl+Shift+B, etc.). The
-SendInput-swap path (`send_key_synthesized`) remains the dispatch for
-**non-Chromium Win32 + modifiers**: classic apps (LibreOffice, FAR,
-classic Notepad) use `TranslateAccelerator` which requires the system
-modifier state updated, and PostMessage can't do that.
+**Background key chords are refused on Windows.** `hotkey`, and
+`press_key` with `modifiers`, deliver background keys with
+`PostMessage(WM_KEYDOWN/UP)`. A posted modifier never updates
+`GetKeyState`, which classic Win32 controls, `TranslateAccelerator`,
+Chromium's renderer and most toolkits read, so the chord would land as its
+bare key (Ctrl+Z typing `z` into classic Notepad). A
+`delivery_mode:"background"` chord therefore returns
+`background_unavailable` (`event_kind:"key_combo"`); retry that one action
+with `delivery_mode:"foreground"`, which uses SendInput and sets real
+modifier state. XAML/UWP `hotkey` targets keep their UIA accelerator route,
+and a WPF window that already holds foreground keeps the posted route.
 
 **`modifier` on a _background_ click is a Windows residual.** A
 backgrounded click delivers through UIA `Invoke` or `PostMessage`, and
@@ -475,9 +473,10 @@ your prior tool calls earned.
    needs:
    - No admin elevation for normal use (UIA, PostMessage, UWP
      activation all work from a standard user token).
-   - UAC elevation **only** for `autostart` registration if a
-     system-wide scheduled task is requested (per-user task is
-     non-elevated and the default).
+   - Registering the default per-user autostart task requires an
+     elevated process because the task uses `RunLevel=Highest`.
+     When `install.ps1` reaches registration in an unelevated shell,
+     it requests UAC elevation to run `cua-driver autostart enable`.
    - SmartScreen: on a fresh install, Windows Defender SmartScreen
      may flag the unsigned binary on first run. Click "More info →
      Run anyway" once.

@@ -655,6 +655,14 @@ where
         state: state.clone(),
     });
     let context = context as usize;
+    // Capture the live click veto on the caller's task, then scope it to
+    // the actual work on the native executor. Neither the ABI payload nor
+    // the completion callback carries the caller's native window identity.
+    #[cfg(target_os = "windows")]
+    let future = {
+        use platform_windows::input::mouse::ClickAnchor;
+        ClickAnchor::scope(ClickAnchor::current(), future)
+    };
     executor.spawn(async move {
         // A nested task converts a native panic into a JoinError so it cannot
         // unwind through either the callback or the exported C function.
@@ -2030,5 +2038,64 @@ mod tests {
             cua_driver_operation_release_v1(&mut operation);
         }
         assert!(operation.is_null());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn native_executor_keeps_a_planned_click_local_to_one_operation() {
+        use platform_windows::input::mouse::ClickAnchor;
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+
+        // A hidden, test-owned window supplies the opaque identity. Neither
+        // operation performs an input action or queries the user's desktop.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                50,
+                50,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let bounds = cua_driver_contract::WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 50.0,
+            height: 50.0,
+        };
+        let anchor =
+            ClickAnchor::bind(std::process::id(), window.0 as u64, &bounds, 50, [5, 5]).unwrap();
+        unsafe { DestroyWindow(window) }.unwrap();
+
+        let dispatch = |expected| async move {
+            let (sender, receiver) = oneshot::channel();
+            let context = Box::into_raw(Box::new(CallbackContext { sender })).cast::<c_void>();
+            let mut operation = spawn_completion(
+                abi_executor().unwrap().handle().clone(),
+                async move { Ok((ClickAnchor::current() == expected).to_string()) },
+                rust_completion,
+                context,
+            )
+            .unwrap();
+            let completed = receiver.await.unwrap();
+            unsafe { cua_driver_operation_release_v1(&mut operation) };
+            assert_eq!(completed.status, CuaDriverStatus::Ok);
+            assert_eq!(completed.result, "true");
+        };
+        tokio::join!(
+            ClickAnchor::scope(Some(anchor), dispatch(Some(anchor))),
+            dispatch(None)
+        );
     }
 }

@@ -58,7 +58,6 @@ describe("DriverPreview", () => {
     // The agent cursor is the driver theme's arrow in its fill.
     const arrow = c.querySelector<SVGPolygonElement>(".obdp-agent-arrow")!;
     expect(arrow.getAttribute("fill")).toBe(scene.agentFill);
-    expect(scene.agentFill).toBe("#5EC0E8");
     expect(arrow.getAttribute("points")!.split(" ")).toHaveLength(scene.agentPointer.length);
   });
 

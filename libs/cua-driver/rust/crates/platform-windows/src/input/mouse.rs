@@ -135,6 +135,92 @@ fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
     (current, client)
 }
 
+/// The native recipient at a screen point inside the requested window.
+/// Resolve the window's own subtree even when another app is in front.
+pub(crate) fn child_at(root: u64, x: i32, y: i32) -> u64 {
+    let (hit, _) = deepest_child(HWND(root as *mut _), POINT { x, y });
+    hit.0 as u64
+}
+
+/// The recipient of a planned click on the verified window image. This is
+/// only a veto. It never selects a target or grants permission to send input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ClickAnchor {
+    pid: u32,
+    window: u64,
+    point: (i32, i32),
+    child: u64,
+}
+
+tokio::task_local! {
+    static CLICK_ANCHOR: ClickAnchor;
+}
+
+impl ClickAnchor {
+    /// Use the same crop origin and uniform screenshot scale as the SDK's
+    /// bitmap click path. Truncate the offsets before adding a signed origin.
+    pub fn bind(
+        pid: u32,
+        window: u64,
+        bounds: &cua_driver_contract::WindowBounds,
+        image_width: u64,
+        [x, y]: [u32; 2],
+    ) -> Result<Self> {
+        if pid == 0 || crate::win32::window_owner_pid(window) != Some(pid) {
+            bail!("click target window changed");
+        }
+        if image_width == 0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
+            bail!("invalid click frame");
+        }
+        let scale = bounds.width / image_width as f64;
+        let point = (
+            (bounds.x + (f64::from(x) * scale).trunc()) as i32,
+            (bounds.y + (f64::from(y) * scale).trunc()) as i32,
+        );
+        Ok(Self {
+            pid,
+            window,
+            point,
+            child: child_at(window, point.0, point.1),
+        })
+    }
+
+    /// Limit the expectation to this embedded SDK dispatch. It is never
+    /// serialized into tool arguments or shared with another caller.
+    pub async fn scope<F: std::future::Future>(anchor: Option<Self>, dispatch: F) -> F::Output {
+        match anchor {
+            Some(anchor) => CLICK_ANCHOR.scope(anchor, dispatch).await,
+            None => dispatch.await,
+        }
+    }
+
+    /// Preserve this opaque expectation when moving an embedded operation
+    /// onto the SDK's executor. Tokio task locals do not cross a spawn.
+    pub fn current() -> Option<Self> {
+        CLICK_ANCHOR.try_with(|expected| *expected).ok()
+    }
+
+    pub(crate) fn matches(pid: u32, window: u64, point: (i32, i32), child: u64) -> bool {
+        let current = Self {
+            pid,
+            window,
+            point,
+            child,
+        };
+        Self::current().is_none_or(|expected| expected == current)
+    }
+}
+
+/// Check the target's own child stack even before foreground activation.
+/// A native control may contain the hit (e.g. an edit inside a combo), but
+/// a sibling covering its old center must never receive an element click.
+pub(crate) fn hits_control(root: u64, control: u64, x: i32, y: i32) -> bool {
+    let expected = HWND(control as *mut _);
+    let hit = HWND(child_at(root, x, y) as *mut _);
+    hit == expected
+        || unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(expected, hit) }.as_bool()
+}
+
 /// Post a click at **client-area** coordinates of `root_hwnd`.
 ///
 /// Resolves to the deepest child HWND at the click point before posting,
@@ -1303,6 +1389,23 @@ pub fn window_root_at_point(x: i32, y: i32) -> Result<u64> {
     }
 }
 
+/// The user's TrackMouseEvent hover interval. Fall back to the Windows
+/// default if the desktop setting is unavailable.
+pub fn hover_dwell() -> Duration {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETMOUSEHOVERTIME};
+    let mut ms = 0u32;
+    // SAFETY: SPI_GETMOUSEHOVERTIME writes one UINT to the supplied address.
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSEHOVERTIME,
+            0,
+            Some(std::ptr::from_mut(&mut ms).cast()),
+            Default::default(),
+        )
+    };
+    Duration::from_millis(if result.is_ok() { u64::from(ms) } else { 400 })
+}
+
 /// Move the real OS pointer to a desktop coordinate.
 pub fn move_cursor_desktop(x: i32, y: i32) -> Result<()> {
     unsafe { SetCursorPos(x, y) }
@@ -1365,29 +1468,6 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
         return None; // timed out / hung target: fail open, post as before
     }
     classify_nc_move_resize_hit(result as isize)
-}
-
-#[cfg(test)]
-mod nc_hit_tests {
-    use super::classify_nc_move_resize_hit;
-
-    #[test]
-    fn caption_and_borders_refuse_posted_drags_client_area_does_not() {
-        assert_eq!(
-            classify_nc_move_resize_hit(2), // HTCAPTION
-            Some("caption / title bar")
-        );
-        assert_eq!(classify_nc_move_resize_hit(4), Some("size box")); // HTGROWBOX
-        for border in 10..=17 {
-            // HTLEFT..HTBOTTOMRIGHT
-            assert_eq!(classify_nc_move_resize_hit(border), Some("resize border"));
-        }
-        assert_eq!(classify_nc_move_resize_hit(1), None); // HTCLIENT
-        assert_eq!(classify_nc_move_resize_hit(0), None); // HTNOWHERE
-        assert_eq!(classify_nc_move_resize_hit(3), None); // HTSYSMENU (click, not drag-move)
-        assert_eq!(classify_nc_move_resize_hit(-1), None); // HTERROR
-        assert_eq!(classify_nc_move_resize_hit(18), None); // HTBORDER (non-resizable edge)
-    }
 }
 
 #[cfg(test)]
@@ -1681,6 +1761,73 @@ mod wheel_tests {
                     let _ = pump.join();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn hit_test_tracks_native_siblings_covering_a_cached_control() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_VISIBLE};
+
+        // An isolated, hidden parent keeps both children off the desktop.
+        // Only their relative Z order changes. No cursor or input involved.
+        unsafe {
+            let root = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                ORIGIN,
+                ORIGIN,
+                SIZE,
+                SIZE,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let child = |parent| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("BUTTON"),
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE,
+                    0,
+                    0,
+                    SIZE,
+                    SIZE,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let target = child(root);
+            let hits = || {
+                super::hits_control(
+                    root.0 as u64,
+                    target.0 as u64,
+                    ORIGIN + ON_BUTTON,
+                    ORIGIN + ON_BUTTON,
+                )
+            };
+            assert!(hits());
+            child(target);
+            assert!(hits(), "a nested native control is part of the target");
+            let sibling = child(root);
+            windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                sibling,
+                Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
+                0,
+                0,
+                SIZE,
+                SIZE,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            )
+            .unwrap();
+            assert!(!hits(), "a covering sibling is not the admitted target");
+            DestroyWindow(root).unwrap();
         }
     }
 

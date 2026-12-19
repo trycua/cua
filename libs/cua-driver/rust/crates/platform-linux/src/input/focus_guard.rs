@@ -26,6 +26,8 @@
 //! hidden: a toolkit keyboard grab held by an open menu cannot be undone
 //! without closing the menu, so it is surfaced as `grab_held_by`.
 
+pub mod live;
+
 use crate::interaction::policy::{guard_restore, GuardRestore};
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;

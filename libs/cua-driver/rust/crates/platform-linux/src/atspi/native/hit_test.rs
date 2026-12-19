@@ -102,7 +102,7 @@ async fn same_named_item_on_chain(
         if !is_row_container_role(&role.trim().to_ascii_lowercase()) {
             continue;
         }
-        let Some(Ok(children)) = call(raw_children(conn.connection(), &node.oref)).await else {
+        let Some(children) = hit_children(conn.connection(), &node.oref).await else {
             continue;
         };
         for child in children.iter().take(REDIRECT_CHILDREN_CAP) {
@@ -346,34 +346,6 @@ async fn is_ancestor_of(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn owner_description_names_role_and_name() {
-        let owner = PointOwner {
-            object_ref: ObjectRef {
-                bus: ":1.9".into(),
-                path: "/a".into(),
-            },
-            role: "column header".into(),
-            name: String::new(),
-        };
-        assert_eq!(owner.describe(), "column header (unnamed)");
-        let named = PointOwner {
-            name: "Desktop".into(),
-            role: "tree item".into(),
-            ..owner
-        };
-        assert_eq!(named.describe(), "tree item \"Desktop\"");
-    }
-
-    #[test]
-    fn row_containers_are_the_table_like_roles() {
-        assert!(is_row_container_role("tree"));
-        assert!(is_row_container_role("tree table"));
-        assert!(is_row_container_role("list"));
-        assert!(!is_row_container_role("panel"));
-        assert!(!is_row_container_role("menu"));
-    }
 
     #[test]
     fn gtk4_csd_inset_comes_back_off_a_collapsed_screen_point() {

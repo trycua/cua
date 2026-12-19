@@ -38,8 +38,9 @@ use uuid::Uuid;
 use crate::session::register_scoped_fallible_session_end_hook;
 
 use super::binding::{
-    cardinality_exact_candidate, correlate, correlate_with_native_windows, selected_tab_target_id,
-    BindingOutcome, CdpWindowCandidate,
+    cardinality_exact_candidate, correlate, correlate_with_native_windows,
+    diagnose_ambiguous_window, diagnose_correlation_loss, diagnose_unbound_window,
+    selected_tab_target_id, BindingOutcome, CdpWindowCandidate,
 };
 use super::cdp_ws::{CdpConnection, CdpPool};
 use super::grant::{Attachment, ExistingProfileGrant, ExistingProfileGrants, GrantLookup};
@@ -464,11 +465,16 @@ const MAX_SEMANTIC_DOM_SCAN_NODES: usize = 50_000;
 struct DomCoverageScan {
     truncated: Vec<i64>,
     visited_nodes: usize,
-    budget_exhausted: bool,
+}
+
+impl DomCoverageScan {
+    fn budget_exhausted(&self) -> bool {
+        self.visited_nodes > MAX_SEMANTIC_DOM_SCAN_NODES
+    }
 }
 
 fn scan_dom_coverage(value: &Value, scan: &mut DomCoverageScan) {
-    if scan.budget_exhausted {
+    if scan.budget_exhausted() {
         return;
     }
     match value {
@@ -480,8 +486,7 @@ fn scan_dom_coverage(value: &Value, scan: &mut DomCoverageScan) {
         Value::Object(object) => {
             if object.contains_key("nodeType") {
                 scan.visited_nodes += 1;
-                if scan.visited_nodes > MAX_SEMANTIC_DOM_SCAN_NODES {
-                    scan.budget_exhausted = true;
+                if scan.budget_exhausted() {
                     return;
                 }
                 let expected = object
@@ -1740,12 +1745,20 @@ impl BrowserEngine {
                 }
             }
             BindingOutcome::Ambiguous(candidate_count) => {
+                let loss = diagnose_ambiguous_window(&native, &candidates, BOUNDS_TOLERANCE_PX);
                 return Err(refuse(
                     BrowserRefusalCode::BrowserBindingAmbiguous,
-                    "multiple CDP targets match the native window and the title \
-                     tie-break cannot pick a unique one",
+                    format!(
+                        "multiple CDP targets match the native window and the title \
+                         tie-break cannot pick a unique one: {}",
+                        loss.hint
+                    ),
                 )
-                .with_detail(json!({ "candidate_count": candidate_count })));
+                .with_detail(json!({
+                    "candidate_count": candidate_count,
+                    "cause": loss.cause,
+                    "native_bounds": native.bounds,
+                })));
             }
             BindingOutcome::None => {
                 let only_native_window = self
@@ -1755,13 +1768,26 @@ impl BrowserEngine {
                 match cardinality_exact_candidate(&native.title, &candidates, only_native_window) {
                     Some(exact) => (exact, BindingQuality::Exact),
                     None => {
-                        return Err(refuse(
-                            BrowserRefusalCode::BrowserWrongTargetRefused,
-                            format!(
-                                "no CDP target correlates with native window {window_id} of \
-                                 pid {pid} — refusing rather than guessing"
-                            ),
-                        ));
+                        let message = format!(
+                            "no CDP target correlates with native window {window_id} of \
+                             pid {pid} — refusing rather than guessing"
+                        );
+                        return Err(
+                            match diagnose_unbound_window(&native, &candidates, BOUNDS_TOLERANCE_PX)
+                            {
+                                Some(loss) => refuse(
+                                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                                    format!("{message}: {}", loss.hint),
+                                )
+                                .with_detail(json!({
+                                    "cause": loss.cause,
+                                    "native_bounds": native.bounds,
+                                })),
+                                None => {
+                                    refuse(BrowserRefusalCode::BrowserWrongTargetRefused, message)
+                                }
+                            },
+                        );
                     }
                 }
             }
@@ -2023,11 +2049,26 @@ impl BrowserEngine {
                     .is_some_and(|candidate| candidate.cdp_window_id == Some(bound_window_id))
             };
             if !correlation_still_exact {
+                let loss = diagnose_correlation_loss(
+                    &native,
+                    Some(bound_window_id),
+                    live.bounds,
+                    &candidates,
+                    BOUNDS_TOLERANCE_PX,
+                );
                 return Err(refuse(
                     BrowserRefusalCode::BrowserWrongTargetRefused,
-                    "CDP window no longer has an exact geometry or singleton-cardinality \
-                     correlation with the native window — refusing to mutate it",
-                ));
+                    format!(
+                        "CDP window no longer has an exact geometry or singleton-cardinality \
+                         correlation with the native window — refusing to mutate it: {}",
+                        loss.hint
+                    ),
+                )
+                .with_detail(json!({
+                    "cause": loss.cause,
+                    "native_bounds": native.bounds,
+                    "browser_window_bounds": live.bounds,
+                })));
             }
         } else if candidates.len() != 1
             || live.cdp_window_id.is_some()
@@ -2766,7 +2807,7 @@ impl BrowserEngine {
         )
         .map_err(|error| route_err("semantic layout collection failed", error))?;
         let dom = build_dom_index(&root);
-        let layout = build_layout_index(&layout);
+        let layout = build_layout_index(&layout, &metrics);
         let viewport = parse_viewport(&metrics);
 
         let identities = tree.map(LocalFrameTree::identities).unwrap_or_default();
@@ -2884,7 +2925,7 @@ impl BrowserEngine {
         for _ in 0..MAX_SEMANTIC_DOM_HYDRATION_CALLS {
             let mut scan = DomCoverageScan::default();
             scan_dom_coverage(&document, &mut scan);
-            if scan.budget_exhausted {
+            if scan.budget_exhausted() {
                 break;
             }
             let Some(backend_node_id) = scan
@@ -2944,6 +2985,7 @@ impl BrowserEngine {
         let mut stored_refs = HashMap::new();
         let mut refs = Vec::new();
         let mut content_refs = Vec::new();
+        let selected_nodes = page.selected.len();
         for (position, node) in page.selected.iter().enumerate() {
             let Some(entry) = node.to_ref_entry() else {
                 continue;
@@ -2972,7 +3014,7 @@ impl BrowserEngine {
                 content_refs,
                 complete,
                 scope,
-                selected_nodes: page.selected_nodes,
+                selected_nodes,
                 total_nodes: page.total_nodes,
                 omissions: page.omissions,
                 continuation: page.next_offset.map(|_| format!("bc-{}", Uuid::new_v4())),
@@ -3458,6 +3500,29 @@ async fn live_title(conn: &Arc<CdpConnection>, cdp_target_id: &str, fallback: &s
 mod tests {
     use super::*;
 
+    #[test]
+    fn dom_coverage_scan_collects_at_the_budget_and_stops_past_it() {
+        let truncated = |backend_node_id: i64| {
+            json!({
+                "nodeType": 1,
+                "backendNodeId": backend_node_id,
+                "childNodeCount": 1,
+                "children": [],
+            })
+        };
+        let siblings = json!([truncated(101), truncated(102), truncated(103)]);
+        let mut scan = DomCoverageScan {
+            visited_nodes: MAX_SEMANTIC_DOM_SCAN_NODES - 1,
+            ..DomCoverageScan::default()
+        };
+
+        scan_dom_coverage(&siblings, &mut scan);
+
+        assert_eq!(scan.truncated, vec![101]);
+        assert_eq!(scan.visited_nodes, MAX_SEMANTIC_DOM_SCAN_NODES + 1);
+        assert!(scan.budget_exhausted());
+    }
+
     /// A platform whose remote-debugging cleanup blocks the calling thread
     /// for `delay` and then fails, as a stuck browser UI would.
     struct SlowCleanupPlatform {
@@ -3539,6 +3604,57 @@ mod tests {
         );
         assert!(grant.setup_cleanup().is_some());
         (engine, platform)
+    }
+
+    #[test]
+    fn semantic_outcome_counts_selected_nodes_not_emitted_refs() {
+        use super::super::semantic::{compose_accessibility_tree, LayoutIndex, Viewport};
+        use crate::browser::store::FrameRef;
+
+        let engine = BrowserEngine::new(Arc::new(SlowCleanupPlatform {
+            delay: std::time::Duration::ZERO,
+            started: Default::default(),
+        }));
+        let document = compose_accessibility_tree(
+            &serde_json::json!({"nodes": [
+                {"nodeId": "1", "role": {"value": "group"},
+                 "name": {"value": "Container"}, "backendDOMNodeId": 101,
+                 "childIds": ["2"]},
+                {"nodeId": "2", "parentId": "1", "role": {"value": "button"},
+                 "name": {"value": "Unreferenced"}}
+            ]}),
+            &Default::default(),
+            &LayoutIndex::default(),
+            &Viewport::default(),
+            FrameRef::main_unproven(),
+        );
+        let outcome = |page| {
+            engine
+                .semantic_outcome(
+                    1,
+                    String::new(),
+                    String::new(),
+                    page,
+                    true,
+                    "page",
+                    OopifStatus::Unsupported,
+                    0,
+                )
+                .0
+        };
+
+        let matched = outcome(document.page(0, 300, Some("Unreferenced"), None));
+        assert_eq!(matched.selected_nodes, 1);
+        assert!(matched.refs.is_empty() && matched.content_refs.is_empty());
+        assert_eq!(
+            matched.outline,
+            "- group \"Container\"\n  - button \"Unreferenced\""
+        );
+
+        let past_end = outcome(document.page(2, 300, None, None));
+        assert_eq!(past_end.selected_nodes, 0);
+        assert_eq!(past_end.total_nodes, 2);
+        assert!(past_end.complete);
     }
 
     /// How long a 10 ms timer task takes to fire while a grant's cleanup

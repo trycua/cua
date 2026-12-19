@@ -47,6 +47,13 @@ impl PlatformMainHooks for Platform {
     const STARTUP_AUTHORIZATION_EXIT: i32 = 64;
 
     fn early_exit() -> Option<i32> {
+        // `launch_app` makes its LaunchServices call from a copy of this
+        // executable started with only the launch environment, so launched
+        // apps never inherit the driver's own variables (#9299). It must run
+        // before anything else reads configuration or starts telemetry.
+        if let Some(code) = platform_macos::apps::launch_helper::run_launch_helper_if_requested() {
+            return Some(code);
+        }
         if let Some(code) = platform_macos::permissions::gate::run_permission_probe_if_requested() {
             return Some(code);
         }

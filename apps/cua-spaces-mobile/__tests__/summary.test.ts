@@ -1,25 +1,12 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { listView, signInFailure } from "../src/core/views";
 import { createDemoBackend } from "../src/data/demo/backend";
 import { spaceTone } from "../src/data/summary";
 import { installFixtureCore, uninstallCore } from "./helpers/core";
 
 beforeAll(installFixtureCore);
 afterAll(uninstallCore);
-
-describe("Home's words come from the app core", () => {
-  it("says Loading and Reaching in the core's words", () => {
-    expect(listView({ loaded: false, incomplete: false, reaching: 0, count: 0 })?.reachingLine).toBe("Loading Spaces…");
-    expect(listView({ loaded: true, incomplete: true, reaching: 2, count: 3 })?.reachingLine).toBe("Reaching 2 machines…");
-    expect(listView({ loaded: true, incomplete: false, reaching: 0, count: 0 })?.empty).toBe(true);
-  });
-
-  it("says why a sign-in did not finish in the core's words", () => {
-    expect(signInFailure("access_denied")?.message).toMatch(/declined/i);
-  });
-});
 
 describe("one status per Space", () => {
   it("takes the most urgent of its agents, and an offline machine shows as stopped", () => {

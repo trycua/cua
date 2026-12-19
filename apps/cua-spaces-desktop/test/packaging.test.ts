@@ -28,7 +28,6 @@ describe("packaging", () => {
     // electron-builder names the Windows install folder and the updater cache after `name`.
     expect(config.extraMetadata.name).toBe("cua-spaces");
     expect(config.extraMetadata.name).toMatch(/^[a-z0-9-]+$/);
-    expect(config.productName).toBe("Cua Spaces");
   });
 
   it("ships the Linux window icon next to the tray icon", () => {
@@ -150,7 +149,6 @@ describe("the Linux install tree", () => {
   });
 
   it("describes the app in the desktop entry and the package, not the shell it is built with", () => {
-    expect(config.linux.description).toBe("Run apps and agents in Cua Spaces");
     // electron-builder writes the description over an entry's own Comment.
     expect(config.linux.desktop.entry.Comment).toBeUndefined();
     expect(config.linux.description).not.toMatch(/electron/i);

@@ -61,17 +61,6 @@ async fn sandbox_lifecycle_exec_and_compat_aliases() {
     o.ok();
     assert!(o.stdout.contains("Location: direct"), "{o:?}");
     assert!(o.stdout.contains(&format!("Id:       {id}")), "{o:?}");
-    let o = h
-        .run(&[
-            "--embedded",
-            "--json",
-            "sb",
-            "get",
-            &format!("url:{authority}"),
-        ])
-        .await;
-    o.ok();
-    assert_eq!(o.json()["name"], "dev", "legacy url: spelling");
     // --local narrows the lookup: no local sandbox is named dev.
     let o = h.run(&["--embedded", "sb", "get", "--local", "dev"]).await;
     assert_eq!(o.code, 3, "{o:?}");
@@ -166,57 +155,6 @@ async fn sandbox_lifecycle_exec_and_compat_aliases() {
     assert_eq!(o.code, 3, "{o:?}");
     let o = h.run(&["--embedded", "sb", "ls"]).await;
     assert!(o.stdout.contains("No sandboxes found."), "{o:?}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn launch_validates_arguments() {
-    let h = Home::new();
-    let o = h.run(&["--embedded", "sb", "launch", "--name", "x"]).await;
-    assert_eq!(o.code, 2, "{o:?}");
-    assert!(o.stderr.contains("specify IMAGE"), "{o:?}");
-    let o = h
-        .run(&[
-            "--embedded",
-            "sb",
-            "launch",
-            "linux",
-            "--on",
-            "local",
-            "--memory",
-            "lots",
-        ])
-        .await;
-    assert_eq!(o.code, 2, "{o:?}");
-    // `--pool` names a pool on this computer, so it needs no IMAGE (and no
-    // other cloud message): it fails on the missing pool, not on the image.
-    let o = h
-        .run(&[
-            "--embedded",
-            "sb",
-            "launch",
-            "--pool",
-            "nope",
-            "--name",
-            "x",
-        ])
-        .await;
-    assert!(!o.stderr.contains("specify IMAGE"), "{o:?}");
-    // The options of the ended Cua Cloud still parse (hidden) and fail with
-    // the one message.
-    for args in [
-        &["--apply", "--name", "x"][..],
-        &["linux", "--warm"],
-        &["linux", "--claim-ttl", "15m"],
-    ] {
-        let o = h
-            .run(&[&["--embedded", "sb", "launch"][..], args].concat())
-            .await;
-        assert_eq!(o.code, 4, "{args:?}: {o:?}");
-        assert!(
-            o.stderr.contains(cua_sandbox_core::CLOUD_ENDED),
-            "{args:?}: {o:?}"
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

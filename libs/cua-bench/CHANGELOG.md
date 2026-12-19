@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.4.39](https://github.com/trycua/cua/compare/bench-v0.4.38...bench-v0.4.39) (2026-12-19)
+
+
+### Bug Fixes
+
+* **deps:** remediate open High/Critical Dependabot alerts (litellm, dhcp) and clear Medium Python lockfile alerts [CUA-5212] ([#9759](https://github.com/trycua/cua/issues/9759)) ([cbc91d3](https://github.com/trycua/cua/commit/cbc91d3ab2a93b615a37df27f266eb955e5ba1df))
+
+## [0.4.38](https://github.com/trycua/cua/compare/bench-v0.4.37...bench-v0.4.38) (2026-12-18)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.77 ([#9749](https://github.com/trycua/cua/issues/9749)) ([0e217ee](https://github.com/trycua/cua/commit/0e217ee0da1d94b3e3a1c0bf41c395cf6c101929))
+
+## [0.4.37](https://github.com/trycua/cua/compare/bench-v0.4.36...bench-v0.4.37) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.76 ([#9454](https://github.com/trycua/cua/issues/9454)) ([db39108](https://github.com/trycua/cua/commit/db39108e5e50b6c572d9ce1b34c96d66079391f1))
+
+## [0.4.36](https://github.com/trycua/cua/compare/bench-v0.4.35...bench-v0.4.36) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.75 ([#9402](https://github.com/trycua/cua/issues/9402)) ([8a75ec4](https://github.com/trycua/cua/commit/8a75ec446350adf620b0f8300476a89bf287d01c))
+* **gemini:** send x-goog-api-client header on direct Gemini requests ([#9310](https://github.com/trycua/cua/issues/9310)) ([a4053c2](https://github.com/trycua/cua/commit/a4053c2d723ea2a212c6c4dcefdbdc305f2bf315))
+
+## [0.4.35](https://github.com/trycua/cua/compare/bench-v0.4.34...bench-v0.4.35) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.74 ([#9295](https://github.com/trycua/cua/issues/9295)) ([3c3bae5](https://github.com/trycua/cua/commit/3c3bae5dfe3314f2dbf19ae8adfb63f538248718))
+
 ## [0.4.34](https://github.com/trycua/cua/compare/bench-v0.4.33...bench-v0.4.34) (2026-12-02)
 
 

@@ -132,9 +132,7 @@ cmd_doctor() {
     "$SPACESD" --version
     client_env
     CUA_ENV_TOKEN="$(cat "$RUN/token")" "$CUA" spacesd caps "$URL" | head -1
-    "$CUA" spaces ls --json --no-size | python3 -I -c \
-        'import json,sys; ids=[s["id"] for s in json.load(sys.stdin)["spaces"]]; print("spaces:", ids); sys.exit(0 if sys.argv[1] in ids else 1)' \
-        "$SPACE_ID" || { echo "FAIL $SPACE_ID is not registered"; bad=1; }
+    "$CUA" spaces ls --json --no-size | python3 -I "$HERE/check-registration.py" "$SPACE_ID" "$SPACE_NAME" || bad=1
     # The service's own doctor: read-only checks, report kept as evidence.
     echo "$(cat "$RUN/token")" >"$RUN/doctor-token" && chmod 600 "$RUN/doctor-token"
     "$SPACESD" doctor --target "$URL" --token-file "$RUN/doctor-token" --out "$EVIDENCE/doctor.json" \

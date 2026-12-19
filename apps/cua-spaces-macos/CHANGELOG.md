@@ -1,5 +1,131 @@
 # Changelog
 
+## [0.41.78](https://github.com/trycua/cua/compare/cua-spaces-v0.41.77...cua-spaces-v0.41.78) (2026-12-19)
+
+
+### Bug Fixes
+
+* **deps:** remediate open High/Critical Dependabot alerts (litellm, dhcp) and clear Medium Python lockfile alerts [CUA-5212] ([#9759](https://github.com/trycua/cua/issues/9759)) ([cbc91d3](https://github.com/trycua/cua/commit/cbc91d3ab2a93b615a37df27f266eb955e5ba1df))
+
+## [0.41.77](https://github.com/trycua/cua/compare/cua-spaces-v0.41.76...cua-spaces-v0.41.77) (2026-12-18)
+
+
+### Bug Fixes
+
+* **deps:** upgrade vite to close CVE-2026-140097 ([#9754](https://github.com/trycua/cua/issues/9754)) ([e307416](https://github.com/trycua/cua/commit/e3074163fb2cf10deaa868175044567357d36eab))
+
+## [0.41.76](https://github.com/trycua/cua/compare/cua-spaces-v0.41.75...cua-spaces-v0.41.76) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cua:** keep a stopped Space's network, and start a Space whose network was removed ([#9622](https://github.com/trycua/cua/issues/9622)) ([2f82b8f](https://github.com/trycua/cua/commit/2f82b8f2ff58fed019c5afc3db9de4006f0f5797)), closes [#9621](https://github.com/trycua/cua/issues/9621)
+
+## [0.41.75](https://github.com/trycua/cua/compare/cua-spaces-v0.41.74...cua-spaces-v0.41.75) (2026-12-13)
+
+
+### Bug Fixes
+
+* **cua:** make the supercomputer skill description valid YAML ([#9576](https://github.com/trycua/cua/issues/9576)) ([b152f07](https://github.com/trycua/cua/commit/b152f071518ac5e58d0d11cac0c5b3b6ddad8811))
+
+## [0.41.74](https://github.com/trycua/cua/compare/cua-spaces-v0.41.73...cua-spaces-v0.41.74) (2026-12-13)
+
+
+### Bug Fixes
+
+* **cua-volume:** report head counts when the batch replication test times out ([#9540](https://github.com/trycua/cua/issues/9540)) ([a9238b8](https://github.com/trycua/cua/commit/a9238b84ca42e86c2f5416d0655562b545931bf3))
+
+## [0.41.73](https://github.com/trycua/cua/compare/cua-spaces-v0.41.72...cua-spaces-v0.41.73) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua:** collect warm-pool images across the macOS runtime switch ([#9486](https://github.com/trycua/cua/issues/9486)) ([f7d4f93](https://github.com/trycua/cua/commit/f7d4f93fd538332cfe9e1f3e362adcf0ab4f0dd5))
+
+## [0.41.72](https://github.com/trycua/cua/compare/cua-spaces-v0.41.71...cua-spaces-v0.41.72) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-cli:** load the relay session for embedded doctor --machine ([#9458](https://github.com/trycua/cua/issues/9458)) ([b7a62f6](https://github.com/trycua/cua/commit/b7a62f6fd4576244b469f26962a12593ca3356b7))
+
+## [0.41.71](https://github.com/trycua/cua/compare/cua-spaces-v0.41.70...cua-spaces-v0.41.71) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-daemon:** wait for the Space's relay row to come online in relay_spaces test ([#9406](https://github.com/trycua/cua/issues/9406)) ([2cbfd89](https://github.com/trycua/cua/commit/2cbfd8935b1456d7d76f20d5edbb77c97e39ee66)), closes [#8039](https://github.com/trycua/cua/issues/8039)
+
+## [0.41.70](https://github.com/trycua/cua/compare/cua-spaces-v0.41.69...cua-spaces-v0.41.70) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua:** install the daemon's SIGTERM handler before it publishes daemon.json ([#9396](https://github.com/trycua/cua/issues/9396)) ([1f2d89e](https://github.com/trycua/cua/commit/1f2d89e7774a7bbeec393753203529ecaf4bcfc4))
+
+## [0.41.69](https://github.com/trycua/cua/compare/cua-spaces-v0.41.68...cua-spaces-v0.41.69) (2026-12-10)
+
+
+### Bug Fixes
+
+* **cua-daemon:** find a runtime provider installed in the same clock tick as the last scan ([#9395](https://github.com/trycua/cua/issues/9395)) ([acd3a21](https://github.com/trycua/cua/commit/acd3a21c5f9fbae8faa8d363f0f90dc5ebe07ad7)), closes [#8025](https://github.com/trycua/cua/issues/8025)
+
+## [0.41.68](https://github.com/trycua/cua/compare/cua-spaces-v0.41.67...cua-spaces-v0.41.68) (2026-12-09)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.31.19 in Cua Spaces ([#9322](https://github.com/trycua/cua/issues/9322)) ([1a8d147](https://github.com/trycua/cua/commit/1a8d14778732d6a5e7ea8a831a4197ad510a9a5a))
+
+## [0.41.67](https://github.com/trycua/cua/compare/cua-spaces-v0.41.66...cua-spaces-v0.41.67) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-auth:** fall back to Windows DPAPI when Credential Manager refuses writes ([#9312](https://github.com/trycua/cua/issues/9312)) ([651eb0a](https://github.com/trycua/cua/commit/651eb0adfe3591d39092d8d32ace8aac2dfe90a3))
+
+## [0.41.66](https://github.com/trycua/cua/compare/cua-spaces-v0.41.65...cua-spaces-v0.41.66) (2026-12-08)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.73.7 in Cua Spaces ([#9297](https://github.com/trycua/cua/issues/9297)) ([acc0cac](https://github.com/trycua/cua/commit/acc0cac46038a144423292da1791fccf1c9cc0e3))
+
+## [0.41.65](https://github.com/trycua/cua/compare/cua-spaces-v0.41.64...cua-spaces-v0.41.65) (2026-12-08)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.73.6 in Cua Spaces ([#9287](https://github.com/trycua/cua/issues/9287)) ([265e3d7](https://github.com/trycua/cua/commit/265e3d771508e225b652578ca6365d107ef452f6))
+
+## [0.41.64](https://github.com/trycua/cua/compare/cua-spaces-v0.41.63...cua-spaces-v0.41.64) (2026-12-08)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.73.4 in Cua Spaces ([#9282](https://github.com/trycua/cua/issues/9282)) ([20e2b43](https://github.com/trycua/cua/commit/20e2b4352b313998c3f1bb12bc299f01f65192cf))
+
+## [0.41.63](https://github.com/trycua/cua/compare/cua-spaces-v0.41.62...cua-spaces-v0.41.63) (2026-12-08)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.31.18 in Cua Spaces ([#9274](https://github.com/trycua/cua/issues/9274)) ([c26ce6c](https://github.com/trycua/cua/commit/c26ce6ca7676daae7c8ddaf924894362de347d5c))
+
+## [0.41.62](https://github.com/trycua/cua/compare/cua-spaces-v0.41.61...cua-spaces-v0.41.62) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua:** start Windows status helpers without a console window ([#9258](https://github.com/trycua/cua/issues/9258)) ([cb9173e](https://github.com/trycua/cua/commit/cb9173efb4c2bf6e8131df46e69e27be967384fd))
+
+## [0.41.61](https://github.com/trycua/cua/compare/cua-spaces-v0.41.60...cua-spaces-v0.41.61) (2026-12-08)
+
+
+### Bug Fixes
+
+* **cua-mesh:** a dropped mesh forward's port is closed before forget returns ([#9257](https://github.com/trycua/cua/issues/9257)) ([65e6ee7](https://github.com/trycua/cua/commit/65e6ee76cc9fc1609113b09987468b1c119c2ed9))
+
 ## [0.41.60](https://github.com/trycua/cua/compare/cua-spaces-v0.41.59...cua-spaces-v0.41.60) (2026-12-07)
 
 

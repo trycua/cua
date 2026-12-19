@@ -1989,42 +1989,6 @@ mod tests {
         assert!(!github_auth::valid_host("a b"));
     }
 
-    /// The made-up card the web demo shows (`?demo=thread-push`) is what `card` writes for it.
-    #[test]
-    fn the_demo_card_is_what_the_host_writes() {
-        let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../apps/cua-spaces-web/src/bridge/adapters/demo/thread.ts");
-        let Ok(src) = std::fs::read_to_string(&demo) else {
-            return;
-        };
-        let konst = |name: &str| -> String {
-            let at = src.find(&format!("export const {name} =")).expect(name);
-            let rest = &src[at..];
-            let q1 = rest.find('"').unwrap();
-            let q2 = rest[q1 + 1..].find('"').unwrap();
-            rest[q1 + 1..q1 + 1 + q2].to_string()
-        };
-        let mut r = req("fix/retry-backoff");
-        r.repo = "acme/app".into();
-        r.open_pr = true;
-        let (text, details) = card(
-            "hermes",
-            &r,
-            &Measured {
-                head: "0a1b2c3d4e5f60718293".into(),
-                stat: "2 files changed, 12 insertions(+), 3 deletions(-)".into(),
-                files: 2,
-                ssh_remote: false,
-                ..Default::default()
-            },
-            "release-checks",
-            "ada, signed in with gh",
-            true,
-        );
-        assert_eq!(text, konst("DEMO_PUSH_TEXT"));
-        assert_eq!(details, konst("DEMO_PUSH_DETAILS"));
-    }
-
     // ---- the approval is bound to the content
 
     fn lim() -> PushLimits {

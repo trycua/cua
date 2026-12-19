@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! A window subscription survives model turns. One publisher, a four-frame
+//! history, no catch-up bursts. Only a fresh actor view can extend the lease.
+//! The event watch only wakes capture, and capture runs only on demand. A
+//! failed capture publishes nothing and never ends the watch or its view.
+
+use super::{
+    call, preview,
+    source::{Media, Source},
+    structured, window_image, Driver, Journal,
+};
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+use tokio::{
+    sync::watch,
+    task::JoinHandle,
+    time::{sleep, sleep_until, Instant},
+};
+
+const FALLBACK: Duration = Duration::from_millis(160);
+const MIN_PERIOD: Duration = Duration::from_millis(80);
+const HEARTBEAT: Duration = Duration::from_secs(3);
+const IDLE: Duration = Duration::from_secs(300);
+const HISTORY: usize = 4;
+
+#[derive(Clone, Default)]
+pub struct Film {
+    pub sequence: u64,
+    pub samples: u64,
+    sampled_at: Option<Instant>,
+    latest: Option<[u8; 32]>,
+    recent: VecDeque<(Instant, Arc<Value>)>,
+    // Why the latest capture attempt produced no frame, such as a modal.
+    fault: Option<String>,
+    ended: bool,
+}
+
+impl Film {
+    fn fail(&mut self, at: Instant, reason: String) {
+        self.sampled_at = Some(at);
+        self.fault = Some(reason);
+    }
+
+    fn push(&mut self, at: Instant, frame: Value) -> Option<Arc<Value>> {
+        self.samples += 1;
+        self.sampled_at = Some(at);
+        self.fault = None;
+        let hash = digest(&frame);
+        if self.latest.replace(hash) == Some(hash) {
+            return None;
+        }
+        if self.recent.len() == HISTORY {
+            self.recent.pop_front();
+        }
+        self.sequence += 1;
+        let frame = Arc::new(frame);
+        self.recent.push_back((at, frame.clone()));
+        Some(frame)
+    }
+
+    fn replay(&self, output: &mut Vec<Value>) {
+        for (i, (at, frame)) in self.recent.iter().enumerate() {
+            let sequence = self.sequence - self.recent.len() as u64 + i as u64 + 1;
+            output.push(json!({"type":"text","text":format!("Historical preview #{sequence}, {} ms ago. Do not use for input.",at.elapsed().as_millis())}));
+            output.push((**frame).clone());
+        }
+    }
+}
+
+struct Feed(preview::Publisher);
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.0.latest.send_replace(None);
+    }
+}
+
+// One actor per connection. Release demand on timeout, cancellation and
+// Stop as well as success, without affecting a concurrent viewer.
+struct Reading(watch::Sender<preview::Demand>);
+
+impl Reading {
+    fn start(demand: &watch::Sender<preview::Demand>) -> Self {
+        demand.send_modify(|d| d.actor = Some(Instant::now()));
+        Self(demand.clone())
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.send_modify(|d| d.actor = None);
+    }
+}
+
+fn digest(frame: &Value) -> [u8; 32] {
+    Sha256::digest(frame["data"].as_str().unwrap_or_default().as_bytes()).into()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameCheck {
+    Anchor,
+    #[cfg(feature = "experimental-realtime")]
+    WaitForAnchor,
+    Surface,
+}
+
+impl FrameCheck {
+    /// The check compares the view's original pixels before the first input.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn is_anchor(self) -> bool {
+        self != Self::Surface
+    }
+}
+
+pub struct Camera {
+    pub window: u64,
+    pub backend: &'static str,
+    pub media: Media,
+    film: watch::Receiver<Film>,
+    lease: watch::Sender<Instant>,
+    request: watch::Sender<preview::Demand>,
+    // The current view's frame. None until the first view.
+    anchor: Option<[u8; 32]>,
+    // Frames can arrive between reporting the previous film and issuing
+    // the next actor view. Account for them without waking that view's wait.
+    reported: (u64, u64),
+    view_sequence: u64,
+    worker: JoinHandle<()>,
+}
+
+async fn expired(mut lease: watch::Receiver<Instant>) {
+    loop {
+        let deadline = *lease.borrow_and_update() + IDLE;
+        tokio::select! {
+            _=sleep_until(deadline)=>return,
+            update=lease.changed()=>if update.is_err(){return},
+        }
+    }
+}
+
+// source.run keeps draining native signals even while the SDK sleeps.
+// An actor request must wake a quiet subscribed stream immediately, even
+// when it arrives during an older capture. Polls coalesce at MIN_PERIOD.
+async fn next_read(
+    demand: &mut watch::Receiver<preview::Demand>,
+    changes: &mut watch::Receiver<u64>,
+    polls: &mut u64,
+    last: Option<Instant>,
+    period: Duration,
+) -> bool {
+    loop {
+        let interest = *demand.borrow_and_update();
+        if interest.actor.is_none() && !interest.subscribed && interest.polls == *polls {
+            if demand.changed().await.is_err() {
+                return false;
+            }
+            continue;
+        }
+        if let Some(at) = last {
+            if interest.actor.is_none_or(|start| start <= at) {
+                tokio::select! {
+                    _ = demand.changed() => continue,
+                    _ = async {
+                        if interest.polls == *polls {
+                            tokio::select! {
+                                _ = sleep_until(at + period) => {},
+                                _ = changes.changed() => {},
+                            }
+                        }
+                        sleep_until(at + MIN_PERIOD).await;
+                    } => {}
+                }
+            }
+        }
+        *polls = interest.polls;
+        return true;
+    }
+}
+
+impl Drop for Camera {
+    // A Stop can drop a turn mid-plan. Never leave its capture running.
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+impl Camera {
+    /// Watch the window before minting its first view. Starting a stream
+    /// can change decorations, bounds and the window list.
+    pub async fn open(
+        driver: &Driver,
+        window: u64,
+        publisher: preview::Publisher,
+        retry: bool,
+    ) -> Result<Self> {
+        let source = Source::prepare(driver, window, retry).await?;
+        let driver = driver.clone();
+        let period = if source.sampled() {
+            FALLBACK
+        } else {
+            HEARTBEAT
+        };
+        let Source {
+            name: backend,
+            media,
+            mut changes,
+            run,
+        } = source;
+        let (send, film) = watch::channel(Film::default());
+        let (lease, lifetime) = watch::channel(Instant::now());
+        let request = publisher.demand.clone();
+        let mut demand = request.subscribe();
+        let mut polls = demand.borrow().polls;
+        let feed = Feed(publisher);
+        let worker = tokio::spawn(async move {
+            let feed = feed;
+            let capture = async {
+                let mut last = None;
+                loop {
+                    if !next_read(&mut demand, &mut changes, &mut polls, last, period).await {
+                        return;
+                    }
+                    let repaints = *changes.borrow_and_update();
+                    let at = Instant::now();
+                    last = Some(at);
+                    let frame = match preview(&driver, window).await {
+                        Ok(frame) => frame,
+                        // A lost process ends the watch. Anything else is
+                        // reported to the next check and retried on demand.
+                        Err(_) if driver.target.verify().is_err() => return,
+                        Err(error) => {
+                            send.send_modify(|film| film.fail(at, error.to_string()));
+                            continue;
+                        }
+                    };
+                    send.send_modify(|film| {
+                        if let Some(image) = film.push(at, frame) {
+                            feed.0.latest.send_replace(Some(preview::Frame {
+                                window,
+                                sequence: film.sequence,
+                                repaints,
+                                at,
+                                image,
+                            }));
+                        }
+                    });
+                }
+            };
+            tokio::select! {
+                biased;
+                _=expired(lifetime)=>{},
+                _=run=>{},
+                _=capture=>{},
+            }
+            send.send_modify(|f| {
+                f.ended = true;
+                f.recent.clear();
+            });
+        });
+        Ok(Self {
+            window,
+            backend,
+            media,
+            film,
+            lease,
+            request,
+            anchor: None,
+            reported: (0, 0),
+            view_sequence: 0,
+            worker,
+        })
+    }
+
+    pub fn ended(&self) -> bool {
+        self.worker.is_finished()
+            || self.film.borrow().ended
+            || self.lease.borrow().elapsed() >= IDLE
+    }
+
+    /// Bind a new view's frame. True for the first view of this watch.
+    pub fn renew(&mut self, frame: &Value) -> bool {
+        self.view_sequence = self.film.borrow().sequence;
+        self.lease.send_replace(Instant::now());
+        self.anchor.replace(digest(frame)).is_none()
+    }
+
+    /// Why the latest capture after this view failed, until a capture succeeds.
+    pub fn fault(&self) -> Option<String> {
+        let from = *self.lease.borrow();
+        let film = self.film.borrow();
+        film.sampled_at
+            .is_some_and(|at| at >= from)
+            .then(|| film.fault.clone())
+            .flatten()
+    }
+
+    pub fn report(&mut self, log: &mut Journal, replay: bool) {
+        let film = self.film.borrow().clone();
+        let ended = self.ended();
+        let samples = film.samples - self.reported.0;
+        let changes = film.sequence - self.reported.1;
+        self.reported = (film.samples, film.sequence);
+        let lost = changes.saturating_sub(HISTORY as u64);
+        let first = film.sequence - film.recent.len() as u64 + 1;
+        let frames: Vec<_> = film
+            .recent
+            .iter()
+            .enumerate()
+            .map(|(i, (at, _))| json!({"sequence":first + i as u64, "read_ms":log.offset(*at)}))
+            .collect();
+        log.history = Some(json!({
+            "window":self.window, "frames":frames, "overwritten":lost,
+            "samples":samples, "new_frames":changes, "ended":ended
+        }));
+        log.push(format!(
+            "Live: {} samples, {} new frames for window {} ({}), {} overwritten this turn{}.",
+            samples,
+            changes,
+            self.window,
+            self.backend,
+            lost,
+            if ended { "; stream ended" } else { "" }
+        ));
+        if replay {
+            film.replay(&mut log.content);
+        }
+    }
+
+    pub async fn verify_pixels(&mut self, check: FrameCheck) -> Result<()> {
+        let start = Instant::now();
+        let _reading = Reading::start(&self.request);
+        let sample = self
+            .film
+            .wait_for(|f| f.ended || f.sampled_at.is_some_and(|at| at >= start));
+        let (mut ended, mut fault, mut latest) = {
+            let fresh = tokio::time::timeout(Duration::from_millis(1500), sample)
+                .await
+                .context("verification frame timed out")?
+                .context("verification stream closed")?;
+            (fresh.ended, fresh.fault.clone(), fresh.latest)
+        };
+        // A blinking caret may be in its opposite phase. For push clients
+        // only, allow one transition back to the *exact* actor frame.
+        // Never rebase onto a preview, accept a third image, or retry input.
+        #[cfg(feature = "experimental-realtime")]
+        if check == FrameCheck::WaitForAnchor && !ended && fault.is_none() && latest != self.anchor
+        {
+            let other = latest;
+            let change = self
+                .film
+                .wait_for(|f| f.ended || f.fault.is_some() || f.latest != other);
+            let next = tokio::time::timeout(Duration::from_secs(1), change)
+                .await
+                .context("pixels changed")?
+                .context("verification stream closed")?;
+            ended = next.ended;
+            fault = next.fault.clone();
+            latest = next.latest;
+        }
+        #[cfg(not(feature = "experimental-realtime"))]
+        let _ = (&mut ended, &mut fault, &mut latest);
+        ensure!(!ended, "verification stream ended");
+        if let Some(reason) = fault {
+            anyhow::bail!("{reason}");
+        }
+        ensure!(
+            check == FrameCheck::Surface || latest == self.anchor,
+            "pixels changed"
+        );
+        Ok(())
+    }
+
+    pub async fn wait_for_change(&mut self, duration: Duration) -> bool {
+        let _reading = Reading::start(&self.request);
+        let from = *self.lease.borrow();
+        tokio::time::timeout(
+            duration,
+            self.film.wait_for(|f| {
+                f.ended
+                    || (f.sampled_at.is_some_and(|at| at >= from)
+                        && (f.fault.is_some()
+                            || f.sequence > self.view_sequence + 1
+                            || f.latest.is_some_and(|hash| Some(hash) != self.anchor)))
+            }),
+        )
+        .await
+        .is_ok()
+    }
+
+    /// Wait for a *different* frame whose capture started during or after
+    /// this edit. An earlier click in the same program can already have
+    /// satisfied wait_for_change. A repaint is not proof of a correct edit.
+    pub async fn response_since(&mut self, start: Instant, until: Instant) -> bool {
+        let _reading = Reading::start(&self.request);
+        let anchor = self.anchor;
+        let response = self.film.wait_for(|film| {
+            film.ended
+                || film.recent.back().is_some_and(|(at, _)| {
+                    *at >= start && (film.sequence > 1 || film.latest != anchor)
+                })
+        });
+        matches!(tokio::time::timeout_at(until, response).await, Ok(Ok(film)) if !film.ended)
+    }
+
+    /// Wait for the worker so its native stream is released before the
+    /// next watch opens.
+    pub async fn close(mut self) {
+        self.worker.abort();
+        let _ = (&mut self.worker).await;
+    }
+}
+
+// Retry only a missing display-only capture. Identity, modal, authorization
+// and invalid frame errors are terminal. Never retry a dispatched action.
+async fn capture_frame<F, Fut>(mut read: F) -> Result<Value>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Value>>>,
+{
+    if let Some(frame) = read().await? {
+        return Ok(frame);
+    }
+    sleep(MIN_PERIOD).await;
+    read().await?.context("preview unavailable")
+}
+
+pub async fn preview(driver: &Driver, window: u64) -> Result<Value> {
+    capture_frame(|| read_preview(driver, window)).await
+}
+
+async fn read_preview(driver: &Driver, window: u64) -> Result<Option<Value>> {
+    let result = call(
+        driver,
+        "get_window_state",
+        json!({
+            "pid":driver.target.pid, "window_id":window, "session":"live-preview", "display_only":true,
+            "include_screenshot":true,"include_accessibility_tree":false,"max_image_dimension":1024
+        }),
+    )
+    .await?;
+    let data = structured(&result)?;
+    ensure!(data["display_only"] == true, "preview unavailable");
+    if result.images.is_empty() && !data["screenshot_error"].is_null() {
+        super::check_surface(window, &data, driver.foreground)?;
+        return Ok(None);
+    }
+    ensure!(!result.is_error, "preview unavailable");
+    window_image(window, &result.images, &data, driver.foreground).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_changes_survive_a_return_to_the_same_frame() {
+        let mut film = Film::default();
+        for n in [0, 0, 1, 2, 3, 2, 2] {
+            film.push(Instant::now(), json!({"data":n.to_string()}));
+        }
+        assert_eq!((film.samples, film.sequence), (7, 5));
+        assert_eq!(
+            film.recent
+                .iter()
+                .map(|(_, x)| x["data"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["1", "2", "3", "2"]
+        );
+    }
+
+    fn camera(matching: &Value) -> (watch::Sender<Film>, Camera) {
+        let mut film = Film::default();
+        film.push(Instant::now(), matching.clone());
+        let (sender, receiver) = watch::channel(film);
+        let camera = Camera {
+            window: 1,
+            backend: "sampled",
+            media: Media::Off,
+            lease: watch::channel(Instant::now()).0,
+            request: watch::Sender::new(preview::Demand::default()),
+            reported: (0, 0),
+            view_sequence: 0,
+            film: receiver,
+            anchor: Some(digest(matching)),
+            worker: tokio::spawn(std::future::pending()),
+        };
+        (sender, camera)
+    }
+
+    #[tokio::test]
+    async fn idle_cameras_ignore_repaints_and_heartbeats_until_requested() {
+        let (publisher, _viewer) = preview::channel();
+        let mut demand = publisher.demand.subscribe();
+        let (pulse, mut changes) = watch::channel(0);
+        let mut polls = 0;
+        pulse.send_replace(1);
+        let old = Instant::now() - HEARTBEAT;
+        let idle = next_read(&mut demand, &mut changes, &mut polls, Some(old), HEARTBEAT);
+        assert!(tokio::time::timeout(Duration::ZERO, idle).await.is_err());
+        publisher.demand.send_modify(|d| d.polls += 1);
+        assert!(next_read(&mut demand, &mut changes, &mut polls, Some(old), HEARTBEAT).await);
+        assert_eq!(polls, 1);
+        changes.borrow_and_update();
+        let idle = next_read(&mut demand, &mut changes, &mut polls, Some(old), HEARTBEAT);
+        assert!(tokio::time::timeout(Duration::ZERO, idle).await.is_err());
+        publisher.demand.send_modify(|d| d.subscribed = true);
+        pulse.send_replace(2);
+        assert!(
+            next_read(
+                &mut demand,
+                &mut changes,
+                &mut polls,
+                Some(Instant::now() - MIN_PERIOD),
+                HEARTBEAT
+            )
+            .await
+        );
+        changes.borrow_and_update();
+        let at = Instant::now() - MIN_PERIOD;
+        let reading = Reading::start(&publisher.demand);
+        let forced = next_read(&mut demand, &mut changes, &mut polls, Some(at), HEARTBEAT);
+        assert!(tokio::time::timeout(Duration::ZERO, forced).await.unwrap());
+        drop(reading);
+        assert!(demand.borrow().actor.is_none());
+        assert!(demand.borrow().subscribed);
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_capture_gets_one_retry() {
+        let mut reads = [None, Some(json!("fresh"))].into_iter();
+        let frame = capture_frame(|| std::future::ready(Ok(reads.next().unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(frame, "fresh");
+        let mut count = 0;
+        let error = capture_frame(|| {
+            count += 1;
+            std::future::ready(Ok(None))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "preview unavailable");
+        assert_eq!(count, 2);
+        let mut count = 0;
+        let error = capture_frame(|| {
+            count += 1;
+            std::future::ready(Err(anyhow::anyhow!("denied")))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "denied");
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn repaints_during_observation_are_counted_once_but_do_not_wake_a_new_wait() {
+        let same = json!({"data":"same"});
+        let (sender, mut camera) = camera(&same);
+        let mut log = Journal::new(0);
+        camera.report(&mut log, false);
+        sender.send_modify(|f| {
+            for n in 0..5 {
+                f.push(Instant::now(), json!({"data":n.to_string()}));
+            }
+            f.push(Instant::now(), same.clone());
+        });
+        assert!(!camera.renew(&same));
+        sender.send_modify(|f| {
+            f.push(Instant::now(), same.clone());
+        });
+        assert!(!camera.wait_for_change(Duration::ZERO).await);
+        camera.report(&mut log, false);
+        let history = log.history.take().unwrap();
+        assert_eq!(history["new_frames"], 6);
+        assert_eq!(history["samples"], 7);
+        assert_eq!(history["overwritten"], 2);
+        assert_eq!(history["frames"][0]["sequence"], 4);
+        camera.report(&mut log, false);
+        assert_eq!(log.history.unwrap()["new_frames"], 0);
+    }
+
+    #[tokio::test]
+    async fn an_earlier_repaint_and_a_heartbeat_do_not_confirm_a_text_edit() {
+        let (sender, mut camera) = camera(&json!({"data":"old"}));
+        let click = json!({"data":"focused"});
+        sender.send_modify(|f| {
+            f.push(Instant::now(), click.clone());
+        });
+        let start = Instant::now();
+        sender.send_modify(|f| {
+            f.push(Instant::now(), click);
+        });
+        assert!(!camera.response_since(start, Instant::now()).await);
+        sender.send_modify(|f| {
+            f.push(Instant::now(), json!({"data":"typed"}));
+        });
+        assert!(camera.response_since(start, Instant::now()).await);
+        sender.send_modify(|f| f.ended = true);
+        assert!(!camera.response_since(start, Instant::now()).await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_capture_refuses_the_next_check_without_ending_the_view() {
+        let same = json!({"data":"same"});
+        let (sender, mut camera) = camera(&same);
+        // A fault before the view was minted does not refuse it.
+        let earlier = Instant::now() - Duration::from_secs(1);
+        sender.send_modify(|f| f.fail(earlier, "preview unavailable".into()));
+        camera.lease.send_replace(Instant::now());
+        assert_eq!(camera.fault(), None);
+        {
+            let check = camera.verify_pixels(FrameCheck::Surface);
+            tokio::pin!(check);
+            tokio::select! {
+                biased;
+                _=&mut check=>panic!("accepted a fault from before the check"),
+                _=tokio::task::yield_now()=>{}
+            }
+            sender.send_modify(|f| {
+                f.fail(Instant::now(), "a modal dialog blocks this window".into())
+            });
+            assert_eq!(
+                check.await.unwrap_err().to_string(),
+                "a modal dialog blocks this window"
+            );
+        }
+        assert_eq!(
+            camera.fault().as_deref(),
+            Some("a modal dialog blocks this window")
+        );
+        assert!(camera.wait_for_change(Duration::ZERO).await);
+        assert!(!camera.ended());
+        // The next good frame clears it, and the anchor still holds.
+        sender.send_modify(|f| {
+            f.push(Instant::now(), same.clone());
+        });
+        assert_eq!(camera.fault(), None);
+        let check = camera.verify_pixels(FrameCheck::Anchor);
+        tokio::pin!(check);
+        tokio::select! {
+            biased;
+            _=&mut check=>panic!("accepted a cached preview"),
+            _=tokio::task::yield_now()=>{}
+        }
+        sender.send_modify(|f| {
+            f.push(Instant::now(), same.clone());
+        });
+        check.await.unwrap();
+    }
+
+    #[cfg(feature = "experimental-realtime")]
+    #[tokio::test]
+    async fn push_waits_for_the_original_frame_and_fails_closed_on_drift_or_modal() {
+        for (next, expected) in [
+            (Some("original"), None),
+            (Some("banner"), Some("pixels changed")),
+            (None, Some("modal")),
+        ] {
+            let (sender, mut camera) = camera(&json!({"data":"original"}));
+            let samples = async {
+                tokio::task::yield_now().await;
+                sender.send_modify(|f| {
+                    f.push(Instant::now(), json!({"data":"blink"}));
+                });
+                tokio::task::yield_now().await;
+                sender.send_modify(|f| match next {
+                    Some(data) => {
+                        f.push(Instant::now(), json!({"data":data}));
+                    }
+                    None => f.fail(Instant::now(), "modal".into()),
+                });
+            };
+            let (result, ()) =
+                tokio::join!(biased; camera.verify_pixels(FrameCheck::WaitForAnchor), samples);
+            assert_eq!(result.err().map(|e| e.to_string()).as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn pixel_guard_requires_a_new_sample_even_when_cached_pixels_match() {
+        let (sender, mut camera) = camera(&json!({"data":"same"}));
+        for check in [FrameCheck::Anchor, FrameCheck::Surface] {
+            let sample = camera.verify_pixels(check);
+            tokio::pin!(sample);
+            tokio::select! {
+                biased;
+                _=&mut sample=>panic!("accepted a cached preview"),
+                _=tokio::task::yield_now()=>{}
+            }
+            sender.send_modify(|f| {
+                f.push(Instant::now(), json!({"data":"changed"}));
+            });
+            if check == FrameCheck::Anchor {
+                assert_eq!(sample.await.unwrap_err().to_string(), "pixels changed");
+            } else {
+                sample.await.unwrap();
+            }
+        }
+        sender.send_modify(|f| f.ended = true);
+        assert_eq!(
+            camera
+                .verify_pixels(FrameCheck::Surface)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "verification stream ended"
+        );
+    }
+}

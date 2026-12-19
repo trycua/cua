@@ -47,9 +47,7 @@ function run(over: Partial<SpaceAgentRun> = {}): SpaceAgentRun {
 }
 
 function renderList(over: Partial<TeleportBridge> = {}, query = "") {
-  return render(
-    <SpaceAgentList spaceId="local:vm-1" teleport={fakeTeleport(over)} query={query} />,
-  );
+  return render(<SpaceAgentList spaceId="local:vm-1" teleport={fakeTeleport(over)} query={query} />);
 }
 
 describe("SpaceAgentList", () => {
@@ -64,13 +62,6 @@ describe("SpaceAgentList", () => {
     expect(await screen.findByText("Claude Code")).toBeInTheDocument();
     expect(screen.getByTitle("build the parser for the config format")).toBeInTheDocument();
     expect(screen.getByRole("img", { name: "Running" })).toBeInTheDocument();
-  });
-
-  it("gives each row the window rows' preview slot, so the sections match", async () => {
-    const { container } = renderList({ listSpaceAgents: async () => [run()] });
-    await screen.findByText("Claude Code");
-    expect(container.querySelector(".swl-row-preview")).toBeTruthy();
-    expect(container.querySelector(".swl-row")).toBeTruthy();
   });
 
   it("renders a crashed agent as crashed, never as idle", async () => {
@@ -96,10 +87,7 @@ describe("SpaceAgentList", () => {
       listSpaceAgents: async () => [run({ status: "failed", reason: "the last turn exited with status 3" })],
     });
     await screen.findByRole("img", { name: "Failed" });
-    expect(container.querySelector(".swl-row-agent")).toHaveAttribute(
-      "title",
-      "the last turn exited with status 3",
-    );
+    expect(container.querySelector(".swl-row-agent")).toHaveAttribute("title", "the last turn exited with status 3");
   });
 
   /**

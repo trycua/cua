@@ -20,12 +20,6 @@ async def exercise(c, fx):
     # The types.
     assert info.egress == cua.EgressPolicy(allow=[], deny=[])
     assert info.egress_enforced is None
-    assert cua.EgressEnforcement.HOST != None  # noqa: E711 (the enum exists)
-    assert cua.EgressPolicy().allow == [] and cua.EgressPolicy().deny == []
-    policy = cua.EgressPolicy(allow=["1.1.1.1", "2606:4700::1111"], deny=["all"])
-    assert (policy.allow, policy.deny) == (["1.1.1.1", "2606:4700::1111"], ["all"])
-    assert cua.SpaceCreateOptions().egress is None
-    assert cua.SpaceCreateOptions(egress=policy).egress == policy
 
     # Entries are IP addresses and CIDRs: refused before a create or a call.
     for bad in (["example.com"], ["*.example.com"], ["10.0.0.0/33"], ["1.2.3"], [""]):

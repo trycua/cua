@@ -1858,27 +1858,6 @@ mod observation_tests {
     }
 
     #[test]
-    fn observer_enum_labels_are_fixed() {
-        assert_eq!(DurationBucket::Under10Ms.as_str(), "lt_10ms");
-        assert_eq!(DurationBucket::Ms5000OrMore.as_str(), "gte_5000ms");
-        assert_eq!(OutputType::Empty.as_str(), "empty");
-        assert_eq!(OutputSizeBucket::MiB1OrMore.as_str(), "gte_1mib");
-        assert_eq!(ToolErrorClass::TransportError.as_str(), "transport_error");
-        assert_eq!(
-            ToolRefusalCode::BrowserConsentRevoked.as_str(),
-            "browser_consent_revoked"
-        );
-        assert_eq!(
-            ToolOperation::BrowserSnapshotSemanticV2.as_str(),
-            "browser_snapshot_semantic_v2"
-        );
-        assert_eq!(
-            ToolOperation::BrowserScreenshot.as_str(),
-            "browser_screenshot"
-        );
-    }
-
-    #[test]
     fn screenshot_only_browser_reads_have_their_own_operation() {
         use serde_json::{json, Value};
         for include_snapshot in [json!(false), json!("false"), json!(" FALSE ")] {

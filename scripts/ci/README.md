@@ -62,9 +62,17 @@ selection: Chrome when installed, otherwise Chromium, plus Edge when present.
 Maintainer certification runs can request an exact product set:
 
 ```bash
-CUA_E2E_BROWSER_PRODUCTS=chrome,chromium,edge \
+CUA_E2E_BROWSER_PRODUCTS=chrome,chromium,edge,brave \
   scripts/ci/run-rust-standalone-browser-e2e.sh
 ```
+
+Helium attachment coverage on Linux and macOS can be selected with
+`CUA_E2E_BROWSER_PRODUCTS=helium`. The suite uses disposable profiles, including
+paths containing spaces, and checks attachment and the explicit refusal of
+automatic setup when no endpoint exists. Windows Helium is not supported.
+On macOS, `scripts/ci/macos/run-hosted-rust-e2e.sh` adds the Helium cases when
+`CUA_E2E_INCLUDE_HELIUM=1` and `/Applications/Helium.app` is installed. The full
+hosted macOS browser lane installs the pinned app and enables these cases.
 
 Every named product is mandatory. An unknown name, duplicate name, or missing
 executable fails before a behavioral row runs, so the matrix cannot silently
@@ -121,7 +129,7 @@ never certify.
 | `scripts/ci/windows/run-rust-e2e.ps1 -RequireGui` | `e2e-rust-windows.yml`, GitHub-hosted, when its strict desktop preflight passes | Canonical: Windows |
 | `libs/cua-driver/tests/runners/macos-lume/run-all.sh` | Logged-in, TCC-authorized Lume worker; every complete run includes the standalone-browser matrix | Canonical: macOS |
 | `scripts/ci/macos/run-rust-e2e.sh` | Called by the Lume wrapper and the hosted macOS script | Matrix implementation behind the macOS rows; refuses to run without the wrapper's unrestricted daemon |
-| `scripts/ci/run-rust-standalone-browser-e2e.sh`, `scripts/ci/windows/run-rust-standalone-browser-e2e.ps1` | `e2e-rust-standalone-browsers.yml`; the macOS Lume wrapper runs it as well | Scoped gate: installed Chrome and Edge, required for browser-facing changes. On Windows, `build-standalone-browser-e2e.ps1` builds the driver, test binary, report binary and Electron sentinel once; the Chrome and Edge jobs run them with `-PrebuiltDir` |
+| `scripts/ci/run-rust-standalone-browser-e2e.sh`, `scripts/ci/windows/run-rust-standalone-browser-e2e.ps1` | `e2e-rust-standalone-browsers.yml`; the macOS Lume wrapper runs it as well | Scoped gate: installed Chrome and Edge, plus Brave from Brave's apt repository on Linux X11, required for browser-facing changes. On Windows, `build-standalone-browser-e2e.ps1` builds the driver, test binary, report binary and Electron sentinel once; the Chrome and Edge jobs run them with `-PrebuiltDir` |
 | `scripts/ci/linux/run-rust-e2e-wayland.sh`, `run-rust-e2e-inject.sh` | `e2e-rust-linux-wayland.yml` (`sway`, `sway-xwayland`, `cua-compositor`, `niri`) | Scoped gate: native Wayland compositor lanes, kept separate from X11 |
 | `run-rust-e2e.sh` in a native Hyprland desktop, plus the allowlisted `hyprland_*` rows | Maintainer's prepared native Hyprland desktop | Scoped gate: native Hyprland; no automated lane |
 | `scripts/ci/macos/run-hosted-rust-e2e.sh` | `e2e-rust-macos.yml` with `mode=hosted` | Supporting: supplemental hosted macOS matrix; does not replace Lume |
@@ -300,8 +308,20 @@ exact source SHA. Probe permission checks describe only the temporary probe
 process. Dispatch only a reviewed commit SHA; the selected source is executable
 test code and the bootstrap uses the hosted runner's passwordless sudo policy.
 
-After that prerequisite passes, four fresh hosted runners execute the shared,
-native, capture, and browser lanes through `macos/run-hosted-rust-e2e.sh`. Each
+For the live host only, select `mode=live` on a manual dispatch.
+It runs the same probe and signed, isolated bootstrap of the default build, and
+checks a ScreenCaptureKit preview and a live turn
+against the AppKit fixture's own counter. Its log is under
+`macos-hosted-bootstrap/live-smoke.log`. It has its own concurrency group and
+never issues a certification. Release and ordinary PR lanes use the default
+build and their existing selection.
+
+After that prerequisite passes, seven fresh hosted runners execute the shared,
+native, capture, and browser lanes in parallel shards through
+`macos/run-hosted-rust-e2e.sh`: shared runs as Electron plus WKWebView and as
+Tauri, and browser runs once each for Chrome, Edge, and Helium. Each shared
+shard keeps the full lane's floor of 40 certified cells per harness host, so the
+two together still certify at least 120. Each
 runner refuses unexpected hosts or pre-existing app state, creates a temporary
 certificate-backed identity and Keychain, installs the exact source as
 `CuaDriverLocal.app`, seeds only its Accessibility and Screen Capture TCC rows,

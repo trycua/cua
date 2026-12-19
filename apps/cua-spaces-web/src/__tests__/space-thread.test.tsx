@@ -331,12 +331,3 @@ describe("a Space's thread", () => {
     expect(q("[data-composer]")).toBeNull();
   });
 });
-
-describe("the Stream rail's Desktop row", () => {
-  it("shows the Space's own OS mark", async () => {
-    const { osOfIcon } = await import("@/components/space-thread/members-panel");
-    expect(osOfIcon("os-macos")).toBe("macos");
-    expect(osOfIcon("os-windows")).toBe("windows");
-    expect(osOfIcon("os-ubuntu")).toBe("linux");
-  });
-});

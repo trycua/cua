@@ -219,6 +219,18 @@ TMP_DIR=$(mktemp -d)
 log() { printf '==> %s\n' "$*"; }
 err() { printf 'error: %s\n' "$*" >&2; }
 
+# Warn when a shell finds another cua-driver before $BIN_LINK, such as a Python
+# package's copy in an active conda environment.
+print_shadow_warning() {
+    local first
+    [[ ":$PATH:" == *":$BIN_DIR:"* ]] || return 0
+    first="$(type -P "$BINARY_NAME" || true)"
+    [[ -n "$first" && ! "$first" -ef "$BIN_LINK" ]] || return 0
+    printf 'warning: another cua-driver comes first on your PATH: %s\n' "$first" >&2
+    printf "warning:   'cua-driver' still runs that copy, which this install did not change. Update or remove it\\n" >&2
+    printf 'warning:   (a Python package: python -m pip uninstall cua-driver), or run %s\n' "$BIN_LINK" >&2
+}
+
 print_path_hint() {
     log "WARNING: $BIN_DIR is not on PATH."
     echo "Add it for your shell with:"
@@ -344,6 +356,32 @@ MACOS_APP_SWAP_STARTED=0
 MACOS_APP_HAD_PREVIOUS=0
 MACOS_APP_INSTALL_COMMITTED=0
 MACOS_APP_BACKUP=""
+MACOS_AGENT_TO_RELOAD=""
+
+# KeepAlive can respawn the old executable between stop and ditto. Only
+# suspend the documented release job if it was loaded in this GUI session.
+pause_macos_launch_agent() {
+    local plist="$HOME/Library/LaunchAgents/com.trycua.cua-driver.plist"
+    local service="gui/$UID/com.trycua.cua-driver"
+    [[ -f "$plist" ]] || return 0
+    launchctl print "$service" >/dev/null 2>&1 || return 0
+    if ! launchctl bootout "$service"; then
+        err "could not stop $service before replacing CuaDriver.app"
+        return 1
+    fi
+    MACOS_AGENT_TO_RELOAD="$plist"
+}
+
+resume_macos_launch_agent() {
+    local plist="$MACOS_AGENT_TO_RELOAD"
+    [[ -n "$plist" ]] || return 0
+    MACOS_AGENT_TO_RELOAD=""
+    if ! launchctl bootstrap "gui/$UID" "$plist"; then
+        err "could not restore the Cua Driver LaunchAgent. Retry with: launchctl bootstrap gui/$UID \"$plist\""
+        return 1
+    fi
+    log "reloaded the Cua Driver LaunchAgent with its existing settings"
+}
 
 restore_macos_app_backup_on_exit() {
     [[ "$MACOS_APP_SWAP_STARTED" == "1" ]] || return 0
@@ -395,6 +433,7 @@ forget_staged_macos_app() {
 
 cleanup_on_exit() {
     restore_macos_app_backup_on_exit
+    resume_macos_launch_agent || true
     forget_staged_macos_app
     rm -rf "$TMP_DIR" 2>/dev/null || true
     release_install_lock
@@ -738,7 +777,7 @@ done
 # asset — see the recovery at the download step below.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-CUA_DRIVER_RS_BAKED_VERSION="0.73.3" # published-installer-version
+CUA_DRIVER_RS_BAKED_VERSION="0.77.0" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a macOS archive published unsigned) are
@@ -968,6 +1007,22 @@ version_is_at_least() {
     if (( v_major != m_major )); then (( v_major > m_major )); return; fi
     if (( v_minor != m_minor )); then (( v_minor > m_minor )); return; fi
     (( v_patch >= m_patch ))
+}
+
+# The stable pin can trail the newest release, or be rolled back on purpose, so
+# an unpinned install may replace a newer driver. Allow it, but say so.
+print_downgrade_notice() {
+    local installed
+    [[ "$SELECTED_CHANNEL" == "stable" && "$VERSION_SOURCE" != "pin" && -x "$BIN_LINK" ]] || return 0
+    installed="$("$BIN_LINK" --version 2>/dev/null </dev/null || true)"
+    installed="${installed#cua-driver }"
+    [[ "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$installed" != "$VERSION" ]] || return 0
+    version_is_at_least "$installed" "$VERSION" || return 0
+    ! is_withdrawn_version "$installed" || return 0
+    printf 'warning: replacing cua-driver %s with %s, the current stable release, which is older\n' \
+        "$installed" "$VERSION" >&2
+    printf 'warning:   to go back to %s: curl -fsSL https://cua.ai/driver/install.sh | CUA_DRIVER_RS_VERSION=%s bash\n' \
+        "$installed" "$installed" >&2
 }
 
 # --- Download bare-binary tarball ---------------------------------------
@@ -1203,6 +1258,7 @@ if (( DOWNLOAD_STATUS != 0 )); then
 fi
 TARBALL="$(release_tarball_name "$VERSION")"
 verify_release_tarball "$VERSION" "$TARBALL"
+print_downgrade_notice
 
 log "extracting"
 tar -xzf "$TMP_DIR/$TARBALL" -C "$TMP_DIR"
@@ -1415,8 +1471,8 @@ if [[ "$OS" == "Darwin" && -n "$SRC_APP" && -d "$SRC_APP" ]]; then
         fi
     fi
 
-    # Stop the old daemon while its verified bundle still exists. This avoids
-    # leaving a running process whose executable path disappears mid-upgrade.
+    # Stop the old daemon while its verified bundle still exists.
+    pause_macos_launch_agent
     stop_cua_driver_daemons
     show_cua_driver_daemon_survivors
     DAEMONS_STOPPED_BEFORE_SWAP=1
@@ -1515,6 +1571,7 @@ if [[ "$OS" == "Darwin" && -n "$SRC_APP" && -d "$SRC_APP" ]]; then
     if ! macos_reset_tcc_after_requirement_change "$REQUIREMENT_COMPATIBILITY"; then
         exit 1
     fi
+    resume_macos_launch_agent
 else
     # Linux: versioned-dirs + atomic `current` symlink swap.
     #
@@ -1698,6 +1755,7 @@ fi
 echo ""
 echo "cua-driver-rs $VERSION installed."
 echo ""
+print_shadow_warning
 
 if [[ "${REPLACED_SWIFT:-0}" == "1" ]]; then
     echo "Upgraded the cua-driver bundle that was previously at $APP_DEST."

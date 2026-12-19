@@ -321,8 +321,11 @@ import subprocess
 import sys
 import threading
 
+# The agent calls the registry's tools by name. A driver that packs them
+# behind apps and computer by default serves them with --legacy-mcp.
+usage = subprocess.run([sys.argv[1], "mcp", "--help"], capture_output=True, text=True).stdout
 child = subprocess.Popen(
-    [sys.argv[1], "mcp"],
+    [sys.argv[1], "mcp", *(["--legacy-mcp"] if "--legacy-mcp" in usage else [])],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=sys.stderr.buffer,

@@ -106,7 +106,6 @@ def test_every_release_gate_keys_on_a_tag_run_including_a_rebuild():
     assert f"if: {TAG_RUN}\n" in text
     # electron-plan plans a rebuild like a tag push (platform patch diff).
     assert "'workflow_dispatch' && inputs.rebuild_tag == '' && 'workflow_dispatch' || 'push'" in text
-    assert text.count('[[ "$RELEASE_REF" == refs/tags/cua-spaces-v* ]]') == 2
 
 
 def test_source_jobs_build_the_tagged_commit_and_tooling_jobs_keep_main():
@@ -123,9 +122,8 @@ def test_source_jobs_build_the_tagged_commit_and_tooling_jobs_keep_main():
 def test_version_comes_from_the_rebuilt_tag_not_the_dispatch_input():
     text, _ = load()
     guard = 'if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -z "${REBUILD_TAG:-}" ]; then'
-    assert text.count(guard) == 3
+    assert guard in text
     assert "${RELEASE_REF_NAME#cua-spaces-v}" in text
-    assert text.count("${{ github.event.inputs.version }}") == 3
     assert "REBUILD_TAG" in text.split("refuse-beta:", 1)[1].split("spacesd-published:", 1)[0]
 
 

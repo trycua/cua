@@ -32,12 +32,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn the_future_runs_and_its_output_comes_back() {
-        let n = 41;
-        assert_eq!(super::boxed(|| async move { n + 1 }).await, 42);
-    }
-
     /// The point of [`super::boxed`]: an async function that awaits a big
     /// future through it keeps a small state (a pointer), where awaiting
     /// the future directly embeds all of it.

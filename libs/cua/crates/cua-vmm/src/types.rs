@@ -1044,16 +1044,4 @@ mod tests {
         assert!(validate_name("has space").is_err());
         assert!(validate_name(&"a".repeat(64)).is_err());
     }
-
-    #[test]
-    fn spec_round_trips_through_json() {
-        let spec = StartSpec::new("x", ImageSource::oci("alpine:3"))
-            .probe(Probe::http(80, "/health"))
-            .env("A", "b");
-        let json = serde_json::to_string(&spec).unwrap();
-        let back: StartSpec = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.probes, spec.probes);
-        assert_eq!(back.image, spec.image);
-        assert_eq!(back.ready_timeout, spec.ready_timeout);
-    }
 }

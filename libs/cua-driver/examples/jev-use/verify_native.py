@@ -56,34 +56,49 @@ class Harness(NamedTuple):
     density_env: str | None = None  # opt-in distractor density (#4312)
 
 
-
 # Mirrors python/native_tasks.py HARNESSES; kept independent so the verifier
 # does not trust the code it verifies.
 HARNESSES = {
     "appkit": Harness(
-        TEST_APPS / "harness-appkit/CuaTestHarness.AppKit.app", "Contents/MacOS/CuaTestHarness.AppKit",
-        "CuaTestHarness AppKit", "cua.appkit_task_state_v1", "CUA_APPKIT_TASK_STATE",
+        TEST_APPS / "harness-appkit/CuaTestHarness.AppKit.app",
+        "Contents/MacOS/CuaTestHarness.AppKit",
+        "CuaTestHarness AppKit",
+        "cua.appkit_task_state_v1",
+        "CUA_APPKIT_TASK_STATE",
         density_env="CUA_APPKIT_TASK_DENSITY",
     ),
     "wpf": Harness(
-        TEST_APPS / "harness-wpf/CuaTestHarness.Wpf.exe", "",
-        "CuaTestHarness WPF Tasks", "cua.wpf_task_state_v1", "CUA_WPF_TASK_STATE",
+        TEST_APPS / "harness-wpf/CuaTestHarness.Wpf.exe",
+        "",
+        "CuaTestHarness WPF Tasks",
+        "cua.wpf_task_state_v1",
+        "CUA_WPF_TASK_STATE",
         density_env="CUA_WPF_TASK_DENSITY",
     ),
     "winui3": Harness(
-        TEST_APPS / "harness-winui3/CuaTestHarness.WinUI3.exe", "",
-        "CuaTestHarness WinUI3 Tasks", "cua.winui3_task_state_v1", "CUA_WINUI3_TASK_STATE",
+        TEST_APPS / "harness-winui3/CuaTestHarness.WinUI3.exe",
+        "",
+        "CuaTestHarness WinUI3 Tasks",
+        "cua.winui3_task_state_v1",
+        "CUA_WINUI3_TASK_STATE",
         density_env="CUA_WINUI3_TASK_DENSITY",
     ),
     "gtk3": Harness(
-        TEST_APPS / "harness-gtk3/CuaTestHarness.Gtk3", "",
-        "CuaTestHarness GTK3 Tasks", "cua.gtk3_task_state_v1", "CUA_GTK3_TASK_STATE",
+        TEST_APPS / "harness-gtk3/CuaTestHarness.Gtk3",
+        "",
+        "CuaTestHarness GTK3 Tasks",
+        "cua.gtk3_task_state_v1",
+        "CUA_GTK3_TASK_STATE",
         density_env="CUA_GTK3_TASK_DENSITY",
     ),
     "canvas": Harness(
-        REPO / "libs/cua-driver/tests/fixtures/apps/cross-platform/visual-only-canvas/main.py", "",
-        "Cua Visual-Only Canvas Fixture", "cua.visual_canvas_task_state_v1", "CUA_CANVAS_TASK_STATE",
-        journal=True, max_depth=1,
+        REPO / "libs/cua-driver/tests/fixtures/apps/cross-platform/visual-only-canvas/main.py",
+        "",
+        "Cua Visual-Only Canvas Fixture",
+        "cua.visual_canvas_task_state_v1",
+        "CUA_CANVAS_TASK_STATE",
+        journal=True,
+        max_depth=1,
     ),
 }
 FORM_KINDS = ("choose-size", "counter", "save-note")
@@ -119,7 +134,11 @@ def canvas_python() -> str:
     a child, so the fixture's published ``pid`` would not match the launched
     process; the base interpreter avoids that. ``CUA_CANVAS_PYTHON`` overrides.
     """
-    return os.environ.get("CUA_CANVAS_PYTHON") or getattr(sys, "_base_executable", "") or sys.executable
+    return (
+        os.environ.get("CUA_CANVAS_PYTHON")
+        or getattr(sys, "_base_executable", "")
+        or sys.executable
+    )
 
 
 def start_journal(harness: Harness, state: Path) -> tuple[str, Callable[[], None]]:
@@ -140,7 +159,9 @@ def start_journal(harness: Harness, state: Path) -> tuple[str, Callable[[], None
                 self.end_headers()
                 return
             temporary = state.with_suffix(".tmp")
-            temporary.write_text(json.dumps({**published, "schema": harness.state_schema}), encoding="utf-8")
+            temporary.write_text(
+                json.dumps({**published, "schema": harness.state_schema}), encoding="utf-8"
+            )
             os.replace(temporary, state)
             self.send_response(204)
             self.end_headers()
@@ -174,7 +195,9 @@ def launch_harness(
         if harness.density_env is None:
             raise SystemExit("this harness has no distractor density mode")
         env[harness.density_env] = str(density)
-    process = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    process = subprocess.Popen(
+        command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
     try:
         wait_for_initial_state(process, state)
     except BaseException:
@@ -208,17 +231,16 @@ def read_state(harness: Harness, state: Path, pid: int) -> dict:
 
 def summarize(events: list[dict]) -> dict:
     steps = [event for event in events if event.get("event") == "step"]
-    acted = [
-        event for event in steps
-        if event.get("tool") and not event.get("action_error")
-    ]
+    acted = [event for event in steps if event.get("tool") and not event.get("action_error")]
     return {
         "actions": [event["candidate"] for event in acted],
         "tools": sorted({event["tool"] for event in acted}),
         "delivery_modes": sorted({event.get("delivery_mode") or "none" for event in acted}),
         "schemas": sorted({event.get("schema") for event in steps if event.get("schema")}),
         "sources": sorted({event.get("source") for event in acted if event.get("source")}),
-        "risk_excluded": sorted({key for event in steps for key in event.get("compose", {}).get("risk_excluded", {})}),
+        "risk_excluded": sorted(
+            {key for event in steps for key in event.get("compose", {}).get("risk_excluded", {})}
+        ),
         "max_candidates": max((event.get("candidate_count", 0) for event in steps), default=0),
         "visual_statuses": sorted({event.get("visual", {}).get("status") for event in steps}),
         "reobserved": any(event.get("observation", {}).get("reobserved") for event in steps),
@@ -229,19 +251,37 @@ def capture(harness_name: str, pid: int, output: Path, label: str) -> None:
     """Record one sanitized get_window_state fixture; a failure is not fatal."""
     harness = HARNESSES[harness_name]
     completed = subprocess.run(
-        [sys.executable, "python/capture_window_state.py", "--pid", str(pid),
-         "--title", harness.window_title, "--output", str(output),
-         "--source", f"CuaTestHarness {harness_name} task mode ({label}), observed by get_window_state",
-         *(["--max-depth", str(harness.max_depth)] if harness.max_depth is not None else [])],
-        cwd=BASE, check=False, timeout=120,
+        [
+            sys.executable,
+            "python/capture_window_state.py",
+            "--pid",
+            str(pid),
+            "--title",
+            harness.window_title,
+            "--output",
+            str(output),
+            "--source",
+            f"CuaTestHarness {harness_name} task mode ({label}), observed by get_window_state",
+            *(["--max-depth", str(harness.max_depth)] if harness.max_depth is not None else []),
+        ],
+        cwd=BASE,
+        check=False,
+        timeout=120,
     )
     if completed.returncode != 0:
         print(json.dumps({"event": "capture_failed", "label": label}), flush=True)
 
 
 def verify(
-    language: str, provider: str, harness_name: str, kind: str, app: Path, output: Path, work: Path,
-    capture_dir: Path | None = None, density: int | None = None,
+    language: str,
+    provider: str,
+    harness_name: str,
+    kind: str,
+    app: Path,
+    output: Path,
+    work: Path,
+    capture_dir: Path | None = None,
+    density: int | None = None,
 ) -> dict:
     harness = HARNESSES[harness_name]
     task = f"{harness_name}-{kind}"
@@ -252,12 +292,29 @@ def verify(
     try:
         initial = read_state(harness, state, process.pid)
         if initial.get("density") != density:
-            raise RuntimeError(f"harness reports density {initial.get('density')!r}, not {density!r}")
+            raise RuntimeError(
+                f"harness reports density {initial.get('density')!r}, not {density!r}"
+            )
         if capture_dir is not None:
-            capture(harness_name, process.pid, capture_dir / f"{language}-{task}{suffix}-initial.json", "initial")
+            capture(
+                harness_name,
+                process.pid,
+                capture_dir / f"{language}-{task}{suffix}-initial.json",
+                "initial",
+            )
         command = runner_command(language) + [
-            "--task", task, "--provider", provider, "--pid", str(process.pid),
-            "--state-file", str(state), "--note-text", NOTE_TEXT, "--log", str(log),
+            "--task",
+            task,
+            "--provider",
+            provider,
+            "--pid",
+            str(process.pid),
+            "--state-file",
+            str(state),
+            "--note-text",
+            NOTE_TEXT,
+            "--log",
+            str(log),
         ]
         if harness.journal:
             # A visual click may be refused in the background on X11; the canvas
@@ -266,7 +323,12 @@ def verify(
         completed = subprocess.run(command, cwd=BASE, check=False, timeout=300)
         observed = read_state(harness, state, process.pid)
         if capture_dir is not None:
-            capture(harness_name, process.pid, capture_dir / f"{language}-{task}{suffix}-after.json", "after the task")
+            capture(
+                harness_name,
+                process.pid,
+                capture_dir / f"{language}-{task}{suffix}-after.json",
+                "after the task",
+            )
     finally:
         process.kill()
         process.wait(timeout=10)
@@ -280,8 +342,14 @@ def verify(
         "distractor_actions": observed.get("distractor_actions"),
         "exit_code": completed.returncode,
         "runner_outcome": events[-1].get("outcome") if events else None,
-        "initial": {key: initial.get(key) for key in ("counter", "agreed", "size", "note_saved", "selected", "action_count")},
-        "observed": {key: observed.get(key) for key in ("counter", "agreed", "size", "note_saved", "selected", "action_count")},
+        "initial": {
+            key: initial.get(key)
+            for key in ("counter", "agreed", "size", "note_saved", "selected", "action_count")
+        },
+        "observed": {
+            key: observed.get(key)
+            for key in ("counter", "agreed", "size", "note_saved", "selected", "action_count")
+        },
         **summarize(events),
     }
     result["verified"] = bool(EXPECTED[kind](observed))
@@ -301,17 +369,30 @@ def verify(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--harness", choices=sorted(HARNESSES), default="appkit")
-    parser.add_argument("--app", type=Path, help="harness app or executable (default: the fixture build output)")
-    parser.add_argument("--typescript", action="store_true", help="also verify the TypeScript runner")
-    parser.add_argument("--live", action="store_true", help="also verify live Jev; needs a TypeSafe key")
     parser.add_argument(
-        "--s1", action="store_true",
+        "--app", type=Path, help="harness app or executable (default: the fixture build output)"
+    )
+    parser.add_argument(
+        "--typescript", action="store_true", help="also verify the TypeScript runner"
+    )
+    parser.add_argument(
+        "--live", action="store_true", help="also verify live Jev; needs a TypeSafe key"
+    )
+    parser.add_argument(
+        "--s1",
+        action="store_true",
         help="also verify Cua-S1 through the loopback decision service named by CUA_S1_DECISION_URL",
     )
-    parser.add_argument("--task", action="append", choices=sorted(EXPECTED), help="limit to task kinds")
-    parser.add_argument("--capture-dir", type=Path, help="also record sanitized window-state fixtures")
     parser.add_argument(
-        "--density", type=int, choices=DENSITIES,
+        "--task", action="append", choices=sorted(EXPECTED), help="limit to task kinds"
+    )
+    parser.add_argument(
+        "--capture-dir", type=Path, help="also record sanitized window-state fixtures"
+    )
+    parser.add_argument(
+        "--density",
+        type=int,
+        choices=DENSITIES,
         help="add the harness's benign distractor controls (every harness except canvas)",
     )
     parser.add_argument("--output-dir", type=Path, required=True, help="new evidence directory")
@@ -332,7 +413,9 @@ def main() -> None:
         try:
             s1_service_url()
         except S1ServiceError as error:
-            raise SystemExit(f"Prerequisite: {error}; start the S1 decision service first") from None
+            raise SystemExit(
+                f"Prerequisite: {error}; start the S1 decision service first"
+            ) from None
     output = args.output_dir.resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     app = args.app or HARNESSES[args.harness].app
@@ -355,7 +438,14 @@ def main() -> None:
                 for provider in providers:
                     for kind in args.task or HARNESS_KINDS[args.harness]:
                         result = verify(
-                            language, provider, args.harness, kind, app, output, Path(work), capture_dir,
+                            language,
+                            provider,
+                            args.harness,
+                            kind,
+                            app,
+                            output,
+                            Path(work),
+                            capture_dir,
                             args.density,
                         )
                         summary["checks"].append(result)
@@ -363,7 +453,10 @@ def main() -> None:
         summary["complete"] = True
     finally:
         (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps({"event": "native_verify_complete", "checks": len(summary["checks"])}), flush=True)
+    print(
+        json.dumps({"event": "native_verify_complete", "checks": len(summary["checks"])}),
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

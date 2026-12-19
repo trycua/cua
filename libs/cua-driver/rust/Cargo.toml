@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.73.3"
+version = "0.77.0"
 edition = "2021"
 authors = ["trycua"]
 license = "MIT"
@@ -77,3 +77,15 @@ codegen-units = 1
 # every crate using a derive fails to build. Only the shipped artifacts strip.
 [profile.release.build-override]
 strip = "none"
+
+# The live coordinate guard requires a fresh image within 1.5 seconds.
+# Unoptimized resizing alone can exhaust that budget on a desktop window.
+# Keep the application debuggable and the PNG and resize kernels responsive.
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2

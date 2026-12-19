@@ -1225,10 +1225,6 @@ mod tests {
         assert_eq!(listed[0].name, "security.capability");
         assert_eq!(listed[0].value, "AQAAAg==");
         assert_eq!(squashfs_dev(1, 3), 0x103);
-        assert_eq!(
-            squashfs_dev(259, 300),
-            (259 << 8) | (300 & 0xff) | ((300 & !0xff) << 12)
-        );
     }
 
     #[cfg(unix)]

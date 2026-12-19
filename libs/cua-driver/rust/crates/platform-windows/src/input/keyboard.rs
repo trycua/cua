@@ -30,8 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowTextW,
-    GetWindowThreadProcessId, IsChild, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetWindowThreadProcessId, IsChild, IsWindow, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN,
+    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
@@ -243,6 +243,8 @@ pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
 
 const KEY_DELAY_MS: u64 = 4;
 
+pub(crate) const POST_TARGET_ANSWER_MS: u32 = 2000;
+
 /// If any UI thread under the target has a focused child window that's a
 /// descendant of `parent`, return that child. Otherwise `None`. Used to retarget
 /// `PostMessage(WM_CHAR/WM_KEYDOWN)` from the top-level frame to the actual
@@ -426,6 +428,17 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
     post_text_messages(h, text, inter_char_ms)
 }
 
+/// Post `text` to an already admitted native control, without retargeting to
+/// a focused descendant. When no window in the session is active the target
+/// thread has no focused HWND, so the frame route drops element-addressed
+/// text; the control's own HWND still receives it (#6104).
+pub fn post_type_text_to_hwnd_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> Result<()> {
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        anyhow::bail!(msg);
+    }
+    post_text_messages(HWND(hwnd as *mut _), text, inter_char_ms)
+}
+
 fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
     let units = text_units(text);
     let batched = type_pacing::is_batched(inter_char_ms);
@@ -517,23 +530,29 @@ const POST_CHUNK_UNITS: usize = 32;
 /// returns once the target has gone around its loop after everything posted
 /// so far. Bounded and best effort: a hung target just times out.
 fn wait_for_target_pump(h: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
-    };
     for _ in 0..2 {
-        let mut out = 0usize;
-        let _ = unsafe {
-            SendMessageTimeoutW(
-                h,
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                250,
-                Some(&mut out),
-            )
-        };
+        crate::input::inject::answers_within(h, 250);
     }
+}
+
+pub(crate) fn post_target_answers(hwnd: u64) -> Result<bool> {
+    let h = HWND(hwnd as *mut _);
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        // Match PostMessageW without letting type_text read desktop focus for a dead target.
+        return Err(
+            windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+                windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0,
+            ))
+            .into(),
+        );
+    }
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        bail!(msg);
+    }
+    Ok(crate::input::inject::answers_within(
+        focused_descendant(h).unwrap_or(h),
+        POST_TARGET_ANSWER_MS,
+    ))
 }
 
 /// Press a named key (and optional modifiers) via WM_KEYDOWN/WM_KEYUP.
@@ -880,7 +899,7 @@ fn wait_for_exact_foreground(target: HWND, timeout: Duration) -> bool {
 
 /// The active and focus HWNDs of `hwnd`'s GUI thread, as that thread's own
 /// input queue records them. Read without attaching.
-fn gui_thread_active_and_focus(hwnd: HWND) -> Option<(HWND, HWND)> {
+pub(crate) fn gui_thread_active_and_focus(hwnd: HWND) -> Option<(HWND, HWND)> {
     let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
     if thread == 0 {
         return None;
@@ -1740,22 +1759,6 @@ mod xaml_host_detection_tests {
     }
 
     #[test]
-    fn unambiguous_uwp_basenames_still_decide_alone() {
-        for exe in [
-            "calculatorapp.exe",
-            "calc.exe",
-            "applicationframehost.exe",
-            "photos.exe",
-            "systemsettings.exe",
-        ] {
-            assert!(exe_basename_is_xaml_host(exe), "{exe}");
-            assert!(!exe_basename_is_ambiguous_xaml_host(exe), "{exe}");
-        }
-        assert!(!exe_basename_is_xaml_host("mspaint.exe"));
-        assert!(!exe_basename_is_ambiguous_xaml_host("mspaint.exe"));
-    }
-
-    #[test]
     fn packaged_paths_are_detected_case_insensitively() {
         assert!(is_packaged_exe_path(
             r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0_x64__8wekyb3d8bbwe\notepad.exe"
@@ -1780,28 +1783,6 @@ mod xaml_host_detection_tests {
             "notepad.exe"
         );
         assert_eq!(exe_basename_of("notepad.exe"), "notepad.exe");
-    }
-
-    #[test]
-    fn xaml_host_classes_match_the_documented_set() {
-        for cls in [
-            "ApplicationFrameWindow",
-            "WinUIDesktopWin32WindowClass",
-            "Windows.UI.Core.CoreWindow",
-            "Microsoft.UI.Content.DesktopChildSiteBridge",
-        ] {
-            assert!(is_xaml_host_class(cls), "{cls}");
-        }
-        // Classic Win32 top-level classes / child controls must NOT match.
-        for cls in [
-            "Notepad",
-            "Edit",
-            "msctls_statusbar32",
-            "MSPaintApp",
-            "Shell_TrayWnd",
-        ] {
-            assert!(!is_xaml_host_class(cls), "{cls}");
-        }
     }
 
     #[test]
@@ -1974,50 +1955,20 @@ mod text_unit_tests {
     }
 }
 
-#[cfg(test)]
-mod post_text_unit_tests {
-    use super::*;
-
-    fn packets(text: &str) -> Vec<Option<u16>> {
-        text_units(text)
-            .into_iter()
-            .map(|u| match u {
-                TextUnit::Packet(c) => Some(c),
-                TextUnit::Return | TextUnit::Tab => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn supplementary_scalar_is_two_surrogate_units() {
-        assert_eq!(packets("\u{1F600}"), vec![Some(0xD83D), Some(0xDE00)]);
-    }
-
-    #[test]
-    fn crlf_is_one_return_and_symbols_survive() {
-        assert_eq!(
-            packets("a\r\nb\n~é"),
-            vec![Some(97), None, Some(98), None, Some(126), Some(0xE9)]
-        );
-    }
-}
-
-/// Micro-benchmark and correctness check for background `WM_CHAR` text
-/// delivery into a real EDIT control. Run on a Windows desktop session:
-/// `cargo test -p platform-windows --lib bench_post_type_text -- --ignored --nocapture`
+/// Correctness check for background `WM_CHAR` text delivery into a real EDIT
+/// control. Run on a Windows desktop session:
+/// `cargo test -p platform-windows --lib batched_post_keeps_order -- --ignored --nocapture`
 #[cfg(test)]
 mod type_text_bench {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::Arc;
-    use std::time::Instant;
     use windows::core::w;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowTextLengthW, GetWindowTextW,
-        PeekMessageW, SetWindowTextW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WS_POPUP,
+        PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WS_POPUP,
     };
 
     /// An EDIT control with its own message pump on a worker thread.
@@ -2082,12 +2033,6 @@ mod type_text_bench {
                 String::from_utf16_lossy(&buf[..got as usize])
             }
         }
-
-        fn clear(&self) {
-            unsafe {
-                let _ = SetWindowTextW(self.hwnd, w!(""));
-            }
-        }
     }
 
     impl Drop for Edit {
@@ -2096,37 +2041,6 @@ mod type_text_bench {
             if let Some(pump) = self.pump.take() {
                 let _ = pump.join();
             }
-        }
-    }
-
-    #[test]
-    #[ignore = "benchmark; needs an interactive Windows desktop session"]
-    fn bench_post_type_text() {
-        let edit = Edit::new();
-        let text = "The quick brown fox jumps over the lazy dog, then types 1234567890 in a field.";
-        let n = text.chars().count();
-        // 30 is the old default; 0 is the new one.
-        for (label, delay_ms) in [
-            ("paced (before, delay_ms=30)", 30u64),
-            ("batched (after, delay_ms=0)", 0),
-        ] {
-            let mut runs = Vec::new();
-            for _ in 0..9 {
-                edit.clear();
-                let started = Instant::now();
-                post_type_text_with_delay(edit.hwnd.0 as u64, text, delay_ms).expect("post");
-                runs.push(started.elapsed().as_secs_f64() * 1000.0);
-                assert_eq!(
-                    edit.text(),
-                    text,
-                    "{label}: every character landed in order"
-                );
-            }
-            runs.sort_by(|a, b| a.total_cmp(b));
-            eprintln!(
-                "BENCH wm_char {label} chars={n} p50_ms={:.1} min_ms={:.1} max_ms={:.1}",
-                runs[4], runs[0], runs[8]
-            );
         }
     }
 

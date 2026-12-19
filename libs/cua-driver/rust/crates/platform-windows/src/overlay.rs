@@ -63,15 +63,6 @@ static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
 static ARRIVAL_TX: Mutex<Option<HashMap<CursorKey, tokio::sync::oneshot::Sender<()>>>> =
     Mutex::new(None);
 
-fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
-    let mut guard = ARRIVAL_TX.lock().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    // Cancel only the same key's previous waiter (superseded by new animation).
-    if let Some(old_tx) = map.insert(key, tx) {
-        let _ = old_tx.send(());
-    }
-}
-
 fn arrival_fire(key: &CursorKey) {
     if let Ok(mut guard) = ARRIVAL_TX.lock() {
         if let Some(map) = guard.as_mut() {
@@ -482,9 +473,11 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
     animate_cursor_to_target(key, x, y, None).await;
 }
 
-/// [`animate_cursor_to`] with the targeted element's screen rect
-/// `[x, y, width, height]` in the same space as `x`/`y`, so motion styles can
-/// use Fitts timing and highlight the target. `None` for pixel actions.
+/// Enqueue a cursor glide toward `(x, y)` without stalling the calling action.
+///
+/// The Win32 overlay thread animates and smoothly retargets the trajectory
+/// concurrently, adapting duration to rapid interaction cadences so input
+/// dispatch never waits on visual arrival.
 pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
     if key.is_empty() {
         return;
@@ -504,12 +497,6 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
         return;
     }
 
-    // Install the keyed oneshot sender BEFORE issuing MoveTo, so the render
-    // thread's arrival-fire can never lose a race against an immediate
-    // path-end (e.g. zero-length glide).
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    arrival_register(key.clone(), tx);
-
     send_command(
         key,
         OverlayCommand::MoveTo {
@@ -521,8 +508,18 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
             target,
         },
     );
+}
 
-    let _ = rx.await;
+#[cfg(test)]
+const ARRIVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[cfg(test)]
+async fn await_arrival(mut rx: tokio::sync::oneshot::Receiver<()>) -> bool {
+    let limit = cua_driver_core::step_pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
+    if limit.is_zero() {
+        return rx.try_recv().is_ok();
+    }
+    tokio::time::timeout(limit, rx).await.is_ok()
 }
 
 /// Spin up the overlay on a dedicated thread (STA for Win32 message loop).
@@ -662,6 +659,21 @@ impl RenderState {
 // ── Win32 message-loop thread ─────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
+const NON_RUDE_HWND_PROP: windows::core::PCWSTR = windows::core::w!("NonRudeHWND");
+
+/// Ask Explorer to exclude the virtual-screen overlay from full-screen
+/// detection so it doesn't suppress notifications or demote the taskbar.
+#[cfg(target_os = "windows")]
+unsafe fn mark_non_rude_hwnd(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    let marker = HANDLE(std::ptr::without_provenance_mut(1));
+    if let Err(error) = SetPropW(hwnd, NON_RUDE_HWND_PROP, Some(marker)) {
+        tracing::warn!("Win32 overlay: could not set NonRudeHWND: {error}");
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
     use windows::core::PCWSTR;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -742,8 +754,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     }
     let hwnd = hwnd.unwrap();
 
-    // Show without activation.
+    // Explorer can classify the window as soon as it becomes visible.
     unsafe {
+        mark_non_rude_hwnd(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 
@@ -779,6 +792,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
     // Message loop ended (WM_DESTROY): release the raised timer resolution
     // if the loop went down while still at the ACTIVE cadence.
+    OVERLAY_HWND.store(0, std::sync::atomic::Ordering::Release);
     set_timer_resolution_raised(false);
 }
 
@@ -1333,6 +1347,22 @@ unsafe extern "system" fn wnd_proc(
             let (upload, arrived, pinned_wid, needs_tick, needs_hover_poll) = {
                 let mut guard = RENDER.lock().unwrap();
                 if let Some(map) = guard.as_mut() {
+                    let now = Instant::now();
+                    let real_dt = now.duration_since(map.platform.last_tick).as_secs_f64();
+                    // Clamped dt for the motion physics: a large gap between
+                    // ticks must not teleport an in-flight glide.
+                    let dt = real_dt.clamp(0.0, 0.05);
+                    map.platform.last_tick = now;
+
+                    // Credit any unclamped idle remainder to the cadence clock
+                    // before draining commands so a wake after a quiet period
+                    // resets burst cadence without double-counting `dt`.
+                    if real_dt > dt {
+                        for rs in map.cursors.values_mut() {
+                            rs.core.advance_cadence_clock(real_dt - dt);
+                        }
+                    }
+
                     // Drain the channel via get-or-create; the shared map
                     // tracks the last-touched key for z-order pinning.
                     let mut had_msg = false;
@@ -1345,7 +1375,6 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
 
-                    let now = Instant::now();
                     // Follow display-layout changes (resolution, monitor
                     // attach) so screen-coordinate cursors stay on the pointer.
                     let refit = SURFACE_FIT.with(|fit| {
@@ -1361,11 +1390,6 @@ unsafe extern "system" fn wnd_proc(
                             None => false,
                         }
                     });
-                    let real_dt = now.duration_since(map.platform.last_tick).as_secs_f64();
-                    // Clamped dt for the motion physics: a large gap between
-                    // ticks must not teleport an in-flight glide.
-                    let dt = real_dt.clamp(0.0, 0.05);
-                    map.platform.last_tick = now;
 
                     // Tick every cursor; record the ones that just arrived.
                     let mut arrived: Vec<CursorKey> = Vec::new();
@@ -1545,6 +1569,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = RemovePropW(hwnd, NON_RUDE_HWND_PROP);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1812,6 +1837,24 @@ fn set_capture_excluded(_hwnd_isize: isize, _excluded: bool) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_and_batched_glides_never_stall_waiting_for_arrival() {
+        use cua_driver_core::step_pacing::{scope, StepPacing};
+        // The sender stays alive and never fires; cursor motion never blocks.
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let started = tokio::time::Instant::now();
+        assert!(!await_arrival(rx).await);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        assert!(!scope(StepPacing::Batched, await_arrival(rx)).await);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tx.send(()).unwrap();
+        assert!(scope(StepPacing::Batched, await_arrival(rx)).await);
+    }
 
     /// A human-origin session (a Cua Spaces viewer's relayed input) never
     /// reaches the renderer; an agent's session does. The rule itself lives

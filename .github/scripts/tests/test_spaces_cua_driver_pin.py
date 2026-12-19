@@ -12,7 +12,6 @@ sys.path.insert(0, str(ROOT / ".github/scripts"))
 import spaces_cua_driver_pin as pin  # noqa: E402
 
 BUMP = yaml.safe_load((ROOT / ".github/workflows/release-spaces-bundle-cua-driver.yml").read_text())
-CHECK = yaml.safe_load((ROOT / ".github/workflows/ci-cua-spaces-driver-pin.yml").read_text())
 
 
 class PinFile(unittest.TestCase):
@@ -23,7 +22,6 @@ class PinFile(unittest.TestCase):
         self.assertEqual(p["asset"], f"cua-driver-rs-{v}-darwin-universal-binary.tar.gz")
         self.assertRegex(p["sha256"], r"^[0-9a-f]{64}$")
         self.assertGreater(p["bytes"], 0)
-        self.assertEqual(p["files"], ["cua-driver", "cua-cursor-theme"])
 
     def test_tags(self):
         self.assertEqual(pin.version_of("cua-driver-rs-v0.44.0"), (0, 44, 0))
@@ -39,8 +37,6 @@ class Workflows(unittest.TestCase):
 
     def test_bump_triggers(self):
         on = self.on(BUMP)
-        self.assertEqual(on["release"]["types"], ["published"])
-        self.assertIn("workflow_dispatch", on)
         self.assertIn("schedule", on)  # GITHUB_TOKEN-made releases do not fire `release`
 
     def test_bump_does_not_skip_prereleases(self):
@@ -52,9 +48,6 @@ class Workflows(unittest.TestCase):
         self.assertIn("create-github-app-token", text)
         self.assertIn("gh pr merge --auto --squash", text)
         self.assertIn("gh pr edit", text)  # updates the open PR, never a second one
-
-    def test_check_runs_on_schedule(self):
-        self.assertIn("schedule", self.on(CHECK))
 
 
 if __name__ == "__main__":

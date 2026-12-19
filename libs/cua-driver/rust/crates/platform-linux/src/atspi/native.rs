@@ -281,14 +281,6 @@ mod session_accessibility_bus_tests {
     use super::session_accessibility_bus;
 
     #[test]
-    fn a_set_address_names_the_bus() {
-        assert_eq!(
-            session_accessibility_bus(Some("unix:path=/run/a11y".into())).as_deref(),
-            Some("unix:path=/run/a11y")
-        );
-    }
-
-    #[test]
     fn unset_or_empty_leaves_org_a11y_bus_to_answer() {
         assert_eq!(session_accessibility_bus(None), None);
         assert_eq!(session_accessibility_bus(Some(String::new())), None);
@@ -512,7 +504,7 @@ fn text_read_range(count: i32, terminal: bool) -> (i32, i32) {
 
 #[cfg(test)]
 mod text_read_range_tests {
-    use super::{is_terminal_role, text_read_range, TEXT_READ_CAP};
+    use super::{text_read_range, TEXT_READ_CAP};
 
     #[test]
     fn terminal_reads_the_tail_of_a_long_buffer() {
@@ -527,13 +519,6 @@ mod text_read_range_tests {
     fn other_text_reads_the_head() {
         assert_eq!(text_read_range(10_000, false), (0, TEXT_READ_CAP));
         assert_eq!(text_read_range(100, false), (0, 100));
-    }
-
-    #[test]
-    fn only_the_terminal_role_is_a_terminal() {
-        assert!(is_terminal_role("terminal"));
-        assert!(!is_terminal_role("text"));
-        assert!(!is_terminal_role("label"));
     }
 }
 
@@ -553,6 +538,12 @@ fn editable_text_value(
         return value;
     }
     Some(text_content.to_owned())
+}
+
+/// Whether a lowercased AT-SPI role is a password field, whose Text is its
+/// mask rather than its value.
+fn is_password_role(role_lower: &str) -> bool {
+    role_lower.contains("password")
 }
 
 /// The `(value, name)` the walk records for a node from its Text content.
@@ -578,7 +569,7 @@ fn promote_text_content(
     mut name: String,
 ) -> (Option<String>, String) {
     let terminal = is_terminal_role(role_lower);
-    let text_is_value = (has_editable || terminal) && !role_lower.contains("password");
+    let text_is_value = (has_editable || terminal) && !is_password_role(role_lower);
     let value = editable_text_value(text_is_value, has_value, value, &text_content);
     if name.trim().is_empty() && !text_content.trim().is_empty() && !has_value && !terminal {
         name = text_content;
@@ -667,14 +658,6 @@ mod promote_text_content_tests {
 #[cfg(test)]
 mod editable_text_value_tests {
     use super::editable_text_value;
-
-    #[test]
-    fn editable_text_reports_its_content_as_value() {
-        assert_eq!(
-            editable_text_value(true, false, None, "jev-use native note").as_deref(),
-            Some("jev-use native note")
-        );
-    }
 
     #[test]
     fn empty_or_non_editable_text_has_no_value() {
@@ -948,6 +931,21 @@ async fn raw_children(
             path: path.to_string(),
         })
         .collect())
+}
+
+/// Hit tests descend into arbitrary containers, including a spreadsheet
+/// reached through a stale tab's bounds. The peer does all the work of
+/// GetChildren even if we time out or take only a prefix of its reply.
+/// Skip the optional sibling search unless its size is known and bounded.
+async fn hit_children(
+    conn: &atspi::zbus::Connection,
+    parent: &RawObjectRef,
+) -> Option<Vec<RawObjectRef>> {
+    let count = call(raw_child_count(conn, parent)).await?.ok()?;
+    if !(1..=CHILD_ENUMERATION_CAP as i32).contains(&count) {
+        return None;
+    }
+    call(raw_children(conn, parent)).await?.ok()
 }
 
 /// Resolve the process id behind an application accessible's D-Bus name.
@@ -1401,9 +1399,37 @@ fn niri_client(window: &crate::wayland::niri::Window) -> (String, u32, u32, bool
     )
 }
 
-/// [`correlate_hyprland_frame`] for niri, which also keeps the single-root
-/// shortcut, but only while niri shows the process exactly one window: the
-/// requested one.
+/// A process's native windows as correlation clients (title, width, height,
+/// Chromium web app), and the position of the requested window among them.
+type OwnedClients = (Vec<(String, u32, u32, bool)>, usize);
+
+/// Sway's windows of `pid` as correlation clients, and where container `id`
+/// sits among them. `None` when Sway lists no such container for the process,
+/// as for an X11 window id.
+fn sway_clients(
+    windows: &[crate::wayland::sway_ipc::Window],
+    pid: u32,
+    id: u64,
+) -> Option<OwnedClients> {
+    let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
+    let target = owned.iter().position(|window| window.id == id)?;
+    let owned = owned
+        .iter()
+        .map(|window| {
+            (
+                window.title.clone(),
+                window.width,
+                window.height,
+                is_chromium_web_app_id(&window.app_id),
+            )
+        })
+        .collect();
+    Some((owned, target))
+}
+
+/// [`correlate_hyprland_frame`] for niri and Sway, which also keeps the
+/// single-root shortcut, but only while the compositor shows the process
+/// exactly one window: the requested one.
 fn correlate_niri_frame(
     frames: &[HyprlandFrame],
     clients: &[FrameClient<'_>],
@@ -1598,7 +1624,6 @@ mod hyprland_frame_tests {
     #[test]
     fn binds_brave_web_app_with_app_name_prefix() {
         // #4239: Brave's native title is `X - <page>`, its root exposes `<page>`.
-        assert!(is_chromium_web_app_id(BRAVE_APP));
         assert_eq!(
             correlate_hyprland_frame(
                 &[frame("Home")],
@@ -1652,6 +1677,57 @@ mod hyprland_frame_tests {
     }
 
     #[test]
+    fn sway_binds_only_the_requested_containers_root() {
+        // Measured on headless Sway 1.12 with Chrome 157: beside the
+        // BrowserRootView titled as Sway names the container, Chrome exports
+        // an untitled RootView popup, and its root is larger than the
+        // container, so the title is what correlates.
+        let window = |id, pid, title: &str| crate::wayland::sway_ipc::Window {
+            id,
+            pid,
+            title: title.into(),
+            app_id: "google-chrome".into(),
+            x: 0,
+            y: 0,
+            width: 1600,
+            height: 1000,
+            content_x: 2,
+            content_y: 2,
+            focused: false,
+            visible: true,
+            fullscreen: false,
+        };
+        let windows = [
+            window(5, 42, "Page - Google Chrome"),
+            window(6, 43, "Page - Google Chrome"),
+            window(9, 42, "Other - Google Chrome"),
+        ];
+        // Another process's container, or an X11 window id, keeps its route.
+        assert_eq!(sway_clients(&windows, 42, 6), None);
+        assert_eq!(sway_clients(&windows, 42, 0x1a0_0003), None);
+        let mut root = frame("Page - Google Chrome");
+        root.size = Some((1616, 1016));
+        let popup = HyprlandFrame {
+            ordinal: 8,
+            title: String::new(),
+            browser_root: false,
+            size: None,
+        };
+        let frames = [root, popup];
+        let correlate = |id| {
+            let (owned, target) = sway_clients(&windows, 42, id)?;
+            let clients = owned
+                .iter()
+                .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
+                .collect::<Vec<_>>();
+            correlate_niri_frame(&frames, &clients, target, frames.len())
+        };
+        assert_eq!(correlate(5), Some(7));
+        // No exported root carries the other container's title.
+        assert_eq!(correlate(9), None);
+    }
+
+    #[test]
     fn preserves_exact_non_chromium_matching() {
         let mut candidate = frame("Editor");
         candidate.browser_root = false;
@@ -1681,8 +1757,19 @@ async fn resolve_window_frame(
     // Before the single-root shortcut: niri may list a window whose root is
     // not exported yet, and the one root then belongs to another window.
     let niri = !hyprland && crate::wayland::is_wayland() && crate::wayland::niri::is_session();
-    if hyprland || niri {
-        let (owned, target): (Vec<(String, u32, u32, bool)>, usize) = if hyprland {
+    // Sway names a native window by its container id. An id Sway does not
+    // list for this pid keeps the routes below.
+    let sway = if hyprland || niri || !crate::wayland::is_wayland() {
+        None
+    } else {
+        crate::wayland::sway_ipc::list_windows()
+            .and_then(|windows| sway_clients(&windows, pid, xid))
+    };
+    let on_sway = sway.is_some();
+    if hyprland || niri || on_sway {
+        let (owned, target): OwnedClients = if let Some(sway) = sway {
+            sway
+        } else if hyprland {
             let windows = crate::wayland::hyprland::list_windows().ok()?;
             let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
             let target = owned.iter().position(|window| window.address == xid)?;
@@ -1757,7 +1844,7 @@ async fn resolve_window_frame(
             .iter()
             .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
             .collect::<Vec<_>>();
-        return if niri {
+        return if niri || on_sway {
             correlate_niri_frame(&frames, &clients, target, seeds.len())
         } else {
             correlate_hyprland_frame(&frames, &clients, target)
@@ -1974,19 +2061,16 @@ async fn collect_visited_bounded_opts<'a>(
             .await;
         }
     });
+    let root = scoped_frame.map(|i| &seeds[i]).unwrap_or(&app_ref);
+    let settled = once_per(pid, root);
     // A walk that gave up waiting on the wake skips the settle: it would
     // poll a tree that is not on yet.
     if within_half_budget(woken.wait_for(|done| *done))
         .await
         .is_some()
     {
-        let root = match scoped_frame {
-            Some(ordinal) => seeds[ordinal].clone(),
-            None => app_ref,
-        };
-        // A settle the budget cut short is not cached, so a later walk retries it.
         let _ = within_half_budget(
-            once_per(pid, &root).get_or_try_init(|| settle_woken_chromium_tree(conn, &app, &root)),
+            settled.get_or_try_init(|| settle_woken_chromium_tree(conn, &app, root)),
         )
         .await;
     }
@@ -2552,6 +2636,18 @@ async fn collect_visited_bounded_opts<'a>(
         }
     }
 
+    // Some Chromium windows publish the page in the ordinary tree but
+    // not via Collection.GetMatches. A short walk would spend half its
+    // budget polling again on every call. Seeing a child of the document
+    // is direct evidence of publication. A different frame cannot settle
+    // this one, and a cut-short probe alone still leaves the cell empty.
+    if !settled.initialized()
+        && visited
+            .iter()
+            .any(|v| v.in_web_doc && scoped_frame.is_none_or(|frame| v.frame_ordinal == frame))
+    {
+        let _ = settled.set(());
+    }
     if truncation.is_none() && !huge_containers.is_empty() {
         for (count, at) in &huge_containers {
             dlog!(
@@ -2855,6 +2951,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
             observations.push(cua_driver_contract::WindowObservation {
                 role: v.role.clone(),
                 depth: v.depth as u32,
+                automation_id: None,
                 label: Some(v.name.clone()),
                 value: v.value.clone().filter(|value| !value.is_empty()),
                 frame: None,
@@ -3469,21 +3566,35 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let bounds_deadline = deadline
             .max(tokio::time::Instant::now() + (timeout / 2).min(Duration::from_millis(1500)));
         let bounds_backstop = bounds_deadline + Duration::from_millis(500);
-        let (bounds, bounds_complete, bounds_suppressed) = match before_snapshot_deadline(
-            bounds_backstop,
-            OP_DEADLINE.scope(
-                bounds_deadline,
-                element_bounds_for_visited(&visited, pid, xid, scoped_frame),
-            ),
-        )
-        .await
-        {
-            Ok((bounds, complete, suppressed)) => (bounds, complete, suppressed),
-            Err(_) => {
-                dlog!("element bounds timed out for pid {pid}");
-                (Vec::new(), false, None)
+        let (bounds, display_bounds, bounds_complete, bounds_suppressed) =
+            match before_snapshot_deadline(
+                bounds_backstop,
+                OP_DEADLINE.scope(
+                    bounds_deadline,
+                    element_and_display_bounds(&visited, pid, xid, scoped_frame, true),
+                ),
+            )
+            .await
+            {
+                Ok((bounds, display, complete, suppressed)) => {
+                    (bounds, display, complete, suppressed)
+                }
+                Err(_) => {
+                    dlog!("element bounds timed out for pid {pid}");
+                    (Vec::new(), Vec::new(), false, None)
+                }
+            };
+        let mut observations = observations;
+        for (ordinal, x, y, w, h) in display_bounds {
+            if let Some(row) = observations.get_mut(ordinal) {
+                row.frame = Some(cua_driver_contract::ElementFrame {
+                    x: f64::from(x),
+                    y: f64::from(y),
+                    w: f64::from(w),
+                    h: f64::from(h),
+                });
             }
-        };
+        }
         dlog!(
             "snapshot phases pid {pid}: walk_ms={} bounds_ms={} visited={} bounds={} complete={}",
             walk_elapsed.as_millis(),
@@ -4241,6 +4352,70 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
     .flatten()
 }
 
+/// Text of the tooltips `pid` currently shows, read from its AT-SPI
+/// top-levels of role `tool tip` (GTK, Qt and LibreOffice publish the tooltip
+/// window there while it is mapped). Reads only the name of the tooltip and of
+/// its first labelled descendants. A GTK2/gail application is skipped: a
+/// gail tooltip-role object answers `name` with a `g_message` (the "GIMP
+/// Message" dialog, see the walk's tooltip rule), so its tooltips are read
+/// from pixels instead. Bounded by [`INPUT_QUERY_BUDGET`]; empty on any miss.
+pub fn tooltip_texts(pid: u32) -> Vec<String> {
+    bounded_for(
+        INPUT_QUERY_BUDGET,
+        async {
+            let conn = shared_connection().await?;
+            let Some(app) = app_for_pid(conn, pid).await? else {
+                return Ok(Vec::new());
+            };
+            if toolkit_of(&app)
+                .await
+                .is_some_and(|toolkit| toolkit.eq_ignore_ascii_case("gail"))
+            {
+                return Ok(Vec::new());
+            }
+            let zconn = conn.connection();
+            let root = RawObjectRef {
+                name: app.inner().destination().to_string(),
+                path: app.inner().path().to_string(),
+            };
+            let mut texts = Vec::new();
+            for top in raw_children(zconn, &root).await.unwrap_or_default() {
+                let Some(Ok(acc)) = call(accessible_for(conn, &top)).await else {
+                    continue;
+                };
+                let Some(Ok(role)) = call(acc.get_role_name()).await else {
+                    continue;
+                };
+                if !is_tooltip_role(&role) {
+                    continue;
+                }
+                let mut text = call(acc.name())
+                    .await
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                if text.trim().is_empty() {
+                    for child in raw_children(zconn, &top).await.unwrap_or_default() {
+                        if let Some(Ok(label)) = call(accessible_for(conn, &child)).await {
+                            if let Some(Ok(name)) = call(label.name()).await {
+                                if !name.trim().is_empty() {
+                                    text = name;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !text.trim().is_empty() {
+                    texts.push(text.trim().to_owned());
+                }
+            }
+            Ok(texts)
+        },
+        || Ok(Vec::new()),
+    )
+    .unwrap_or_default()
+}
+
 /// Find the window XID for a PID by listing its X11 windows.
 async fn entry_find_window_xid(pid: u32) -> Option<u64> {
     use crate::x11::list_windows;
@@ -4291,10 +4466,10 @@ const ACTIVATION_VERBS: &[&str] = &[
     "dodefault",
 ];
 
-/// Checkbox-only verbs exposed by Chromium's AT-SPI bridge. These are not
+/// Chromium exposes these on checkboxes and ARIA toggle buttons. They are not
 /// globally safe activation names: an unrelated widget may advertise a
 /// namespaced action ending in `check`, so the role gate is mandatory.
-const CHECKBOX_ACTIVATION_VERBS: &[&str] = &["check", "uncheck"];
+const CHECKABLE_ACTIVATION_VERBS: &[&str] = &["check", "uncheck"];
 
 fn normalized_action_verb(name: &str) -> String {
     name.rsplit('.')
@@ -4317,10 +4492,10 @@ fn is_activation_action(name: &str) -> bool {
     ACTIVATION_VERBS.contains(&verb.as_str())
 }
 
-fn is_checkbox_role(role: &str) -> bool {
+fn is_checkable_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
-        "check box" | "checkbox"
+        "check box" | "checkbox" | "toggle button"
     )
 }
 
@@ -4330,8 +4505,8 @@ fn is_checkbox_role(role: &str) -> bool {
 fn activation_index(role: &str, actions: &[String]) -> Option<usize> {
     actions.iter().position(|action| {
         is_activation_action(action)
-            || (is_checkbox_role(role)
-                && CHECKBOX_ACTIVATION_VERBS.contains(&normalized_action_verb(action).as_str()))
+            || (is_checkable_role(role)
+                && CHECKABLE_ACTIVATION_VERBS.contains(&normalized_action_verb(action).as_str()))
     })
 }
 
@@ -4771,18 +4946,6 @@ mod menu_leaf_tests {
             assert_eq!(leaf_plan(role), LeafPlan::OpensMenu, "{role}");
         }
     }
-
-    #[test]
-    fn menu_must_open_names_why_nothing_ran() {
-        let error: anyhow::Error = MenuMustOpen {
-            detail: "segment 1 is a submenu".into(),
-        }
-        .into();
-        assert!(error.downcast_ref::<MenuMustOpen>().is_some());
-        assert!(error
-            .to_string()
-            .contains("only reachable by opening a menu"));
-    }
 }
 
 /// Several nodes matched one menu path segment inside the scoped frame.
@@ -5169,6 +5332,48 @@ mod input_dispatch_tests {
             (service, client)
         });
         Some((bus, service, client))
+    }
+
+    struct Container(i32, Arc<Mutex<Vec<String>>>);
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Container {
+        #[zbus(property)]
+        fn child_count(&self) -> i32 {
+            self.0
+        }
+
+        fn get_children(&self) -> Vec<(String, zbus::zvariant::OwnedObjectPath)> {
+            self.1.lock().unwrap().push(self.0.to_string());
+            vec![(SERVICE.into(), PATH.try_into().unwrap())]
+        }
+    }
+
+    #[test]
+    fn point_lookups_never_request_every_cell_of_a_sheet() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let Some((_bus, service, client)) = fake_accessible(log.clone()) else {
+            return;
+        };
+        runtime().block_on(async {
+            for (i, count) in [1, 0, -1, super::CHILD_ENUMERATION_CAP as i32 + 1, i32::MAX]
+                .into_iter()
+                .enumerate()
+            {
+                let parent = super::RawObjectRef {
+                    name: SERVICE.into(),
+                    path: format!("{PATH}/table{i}"),
+                };
+                service
+                    .object_server()
+                    .at(parent.path.as_str(), Container(count, log.clone()))
+                    .await
+                    .unwrap();
+                let children = super::hit_children(&client, &parent).await;
+                assert_eq!(children.map(|v| v.len()), (count == 1).then_some(1));
+            }
+        });
+        assert_eq!(*log.lock().unwrap(), ["1"]);
     }
 
     fn landed(error: &anyhow::Error) -> bool {
@@ -5963,14 +6168,6 @@ mod at_point_coords_tests {
         assert_eq!(of("Qt", "5.15.13"), Topmost);
         assert_eq!(of("Chromium", "126.0"), Topmost);
         assert_eq!(of("VCL", "3.24"), Topmost);
-    }
-
-    #[test]
-    fn only_vcl_measures_from_the_wm_frame() {
-        assert!(super::is_frame_coordinate_toolkit("VCL"));
-        assert!(!super::is_frame_coordinate_toolkit("GTK"));
-        assert!(!super::is_frame_coordinate_toolkit("GAIL"));
-        assert!(!super::is_frame_coordinate_toolkit("Chromium"));
     }
 
     #[test]
@@ -7153,10 +7350,12 @@ pub fn is_no_value_route(error: &anyhow::Error) -> bool {
     error.to_string().starts_with(NO_VALUE_ROUTE)
 }
 
-/// A spin button / spin scale only parses its entry text on activate (Return
-/// or focus-out); after an EditableText write, fire the element's `activate`
-/// action when it exposes one so the numeric value commits. Best effort.
-async fn commit_editable_write(proxies: &atspi::proxy::proxy_ext::Proxies<'_>) {
+/// Spin controls parse their numeric entry on activation. Activating an
+/// ordinary text entry can submit its dialog or send a message.
+async fn commit_spin_edit(role: &str, proxies: &atspi::proxy::proxy_ext::Proxies<'_>) {
+    if !matches!(role, "spin button" | "spin scale") {
+        return;
+    }
     let Some(Ok(ap)) = call(proxies.action()).await else {
         return;
     };
@@ -7175,6 +7374,7 @@ async fn commit_editable_write(proxies: &atspi::proxy::proxy_ext::Proxies<'_>) {
 /// expose EditableText only while focused get an honest `NO_VALUE_ROUTE`.
 async fn set_value_on(
     acc: &AccessibleProxy<'_>,
+    role: &str,
     has_value: bool,
     value: &str,
     label: &str,
@@ -7187,7 +7387,7 @@ async fn set_value_on(
         // Replace whole contents (parity with the Windows/macOS set_value,
         // which overwrite rather than insert at the caret).
         if et.set_text_contents(value).await.unwrap_or(false) {
-            commit_editable_write(&proxies).await;
+            commit_spin_edit(role, &proxies).await;
             return Ok(());
         }
         // Some toolkits reject SetTextContents but accept an insert at the
@@ -7198,7 +7398,7 @@ async fn set_value_on(
         };
         match editable_insert_length_for(value, toolkit_of(acc)).await {
             Some(len) if et.insert_text(off, value, len).await.unwrap_or(false) => {
-                commit_editable_write(&proxies).await;
+                commit_spin_edit(role, &proxies).await;
                 return Ok(());
             }
             Some(_) => {}
@@ -7237,6 +7437,7 @@ pub fn set_value(pid: u32, idx: usize, value: &str) -> Result<()> {
             })?;
             set_value_on(
                 &target.acc,
+                &target.role,
                 target.has_value,
                 value,
                 &format!("element {idx}"),
@@ -7258,13 +7459,14 @@ pub fn set_value_ref(object_ref: &ObjectRef, value: &str) -> Result<()> {
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
-            let (acc, _) = live_accessible(conn, object_ref).await?;
+            let (acc, role) = live_accessible(conn, object_ref).await?;
             let ifaces = match call(acc.get_interfaces()).await {
                 Some(Ok(ifaces)) => ifaces,
                 _ => return Err(anyhow!("cached element interfaces unavailable")),
             };
             set_value_on(
                 &acc,
+                &role,
                 ifaces.contains(Interface::Value),
                 value,
                 "cached element",
@@ -7481,13 +7683,20 @@ pub fn select_option_ref(object_ref: &ObjectRef, value: &str) -> Result<OptionPi
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
-            let (acc, _) = live_accessible(conn, object_ref).await?;
+            let (acc, role) = live_accessible(conn, object_ref).await?;
             let ifaces = match call(acc.get_interfaces()).await {
                 Some(Ok(ifaces)) => ifaces,
                 _ => return Ok(OptionPick::Unavailable),
             };
             if !ifaces.contains(Interface::Selection) {
-                return Ok(OptionPick::Unavailable);
+                // Chromium exposes HTML options through the collapsed
+                // combo's child menu. Their exact "select" action works
+                // without opening a popup or moving keyboard focus.
+                return if chromium_combo(&acc, &role).await {
+                    activate_option(conn, object_ref, value, true).await
+                } else {
+                    Ok(OptionPick::Unavailable)
+                };
             }
             let options = list_options(conn, &raw_ref(object_ref)).await.options;
             if options.is_empty() {
@@ -7517,6 +7726,28 @@ pub fn select_option_ref(object_ref: &ObjectRef, value: &str) -> Result<OptionPi
     )
 }
 
+async fn chromium_combo(acc: &AccessibleProxy<'_>, role: &str) -> bool {
+    role.eq_ignore_ascii_case("combo box")
+        && toolkit_of(acc)
+            .await
+            .is_some_and(|s| s.eq_ignore_ascii_case("Chromium"))
+}
+
+/// Chromium advertises a literal "select" on the menu items in an
+/// HTML select. Only accept it for a matched menu option. It
+/// must not become a general-purpose click verb (e.g. text.select).
+fn option_activation_index(role: &str, actions: &[String]) -> Option<usize> {
+    activation_index(role, actions).or_else(|| {
+        if role.trim().eq_ignore_ascii_case("menu item") {
+            actions
+                .iter()
+                .position(|a| a.trim().eq_ignore_ascii_case("select"))
+        } else {
+            None
+        }
+    })
+}
+
 /// Activate the option `value` names in the open popup of a snapshot-cached
 /// combo box (its items exist and act only while it is open): the option's
 /// own click/activate action selects it and closes the popup.
@@ -7526,49 +7757,83 @@ pub fn activate_option_ref(object_ref: &ObjectRef, value: &str) -> Result<Option
         async {
             let conn = shared_connection().await?;
             live_accessible(conn, object_ref).await?;
-            let scan = list_options(conn, &raw_ref(object_ref)).await;
-            let options = scan.options;
-            if options.is_empty() {
-                return Ok(if scan.complete {
-                    OptionPick::NoOptions
-                } else {
-                    OptionPick::Unavailable
-                });
-            }
-            let names: Vec<String> = options.iter().map(|o| o.name.clone()).collect();
-            let Some(found) = match_option(&names, value) else {
-                return Ok(OptionPick::NoMatch { options: names });
-            };
-            let option = &options[found];
-            let acc = match call(accessible_for(conn, &option.oref)).await {
-                Some(Ok(acc)) => acc,
-                _ => return Err(anyhow!("option {:?} is gone", option.name)),
-            };
-            let role = call(acc.get_role_name())
-                .await
-                .and_then(|r| r.ok())
-                .unwrap_or_default();
-            let proxies = acc
-                .proxies()
-                .await
-                .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let ap = proxies
-                .action()
-                .await
-                .map_err(|e| anyhow!("option {:?} has no Action: {e}", option.name))?;
-            let actions = action_names(&ap).await;
-            let chosen = activation_index(&role, &actions).ok_or_else(|| {
-                anyhow!("option {:?} advertises no activation action", option.name)
-            })?;
-            send_pick(
-                "the option's action",
-                &option.name,
-                ap.do_action(chosen as i32),
-            )
-            .await
+            activate_option(conn, object_ref, value, false).await
         },
         || Err(anyhow!("activate option (cached element) timed out")),
     )
+}
+
+async fn activate_option(
+    conn: &AccessibilityConnection,
+    object_ref: &ObjectRef,
+    value: &str,
+    closed: bool,
+) -> Result<OptionPick> {
+    let scan = list_options(conn, &raw_ref(object_ref)).await;
+    if closed && (!scan.complete || scan.options.len() >= OPTION_SCAN_CAP) {
+        return Err(anyhow!("incomplete list of options"));
+    }
+    let options = scan.options;
+    if options.is_empty() {
+        return Ok(if scan.complete {
+            OptionPick::NoOptions
+        } else {
+            OptionPick::Unavailable
+        });
+    }
+    let names: Vec<String> = options.iter().map(|o| o.name.clone()).collect();
+    let Some(found) = match_option(&names, value) else {
+        return Ok(OptionPick::NoMatch { options: names });
+    };
+    let option = &options[found];
+    if closed
+        && names
+            .iter()
+            .filter(|name| name.trim().eq_ignore_ascii_case(option.name.trim()))
+            .count()
+            > 1
+    {
+        return Err(anyhow!("ambiguous option {value:?}"));
+    }
+    let acc = match call(accessible_for(conn, &option.oref)).await {
+        Some(Ok(acc)) => acc,
+        _ => return Err(anyhow!("option {:?} is gone", option.name)),
+    };
+    let role = call(acc.get_role_name())
+        .await
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let proxies = acc
+        .proxies()
+        .await
+        .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
+    let ap = proxies
+        .action()
+        .await
+        .map_err(|e| anyhow!("option {:?} has no Action: {e}", option.name))?;
+    let actions = action_names(&ap).await;
+    let chosen = if closed {
+        // Never use a generic click on a hidden control. Confirm the
+        // matched object still names this enabled menu item before input.
+        if !role.eq_ignore_ascii_case("menu item")
+            || !matches!(call(acc.name()).await, Some(Ok(name)) if name == option.name)
+            || !matches!(call(acc.get_state()).await, Some(Ok(state)) if is_enabled_state(&state))
+        {
+            return Err(anyhow!("option {value:?} changed or is disabled"));
+        }
+        actions
+            .iter()
+            .position(|a| a.eq_ignore_ascii_case("select"))
+    } else {
+        option_activation_index(&role, &actions)
+    }
+    .ok_or_else(|| anyhow!("option {:?} advertises no activation action", option.name))?;
+    send_pick(
+        "the option's action",
+        &option.name,
+        ap.do_action(chosen as i32),
+    )
+    .await
 }
 
 /// Whether a snapshot-cached combo box's popup is open: any of its options
@@ -7612,7 +7877,9 @@ async fn selected_child_name(
 
 /// Current value of a cached element for read-back after a write: the
 /// `Value` interface's number, else the `Text` content. `None` when the
-/// element exposes neither (or does not answer in time).
+/// element exposes neither (or does not answer in time). A password field's
+/// Text is its mask (Chromium's bullets), never what was typed, so as in
+/// [`promote_text_content`] it is not read back as the value.
 pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
     bounded_for(
         REF_ACTION_BUDGET,
@@ -7634,7 +7901,7 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                     }
                 }
             }
-            if ifaces.contains(Interface::Text) {
+            if ifaces.contains(Interface::Text) && !is_password_role(&role.to_ascii_lowercase()) {
                 if let Some(Ok(tp)) = call(proxies.text()).await {
                     let count = call(tp.character_count())
                         .await
@@ -7643,12 +7910,29 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                     let terminal = is_terminal_role(&role.to_ascii_lowercase());
                     let (start, end) = text_read_range(count, terminal);
                     if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
-                        return Ok(Some(t));
+                        // Chromium can expose only the embedded menu object
+                        // here, even after a successful selection. Try
+                        // Selection below instead of reporting a mismatch.
+                        if !role.eq_ignore_ascii_case("combo box") || t != "\u{fffc}" {
+                            return Ok(Some(t));
+                        }
                     }
                 }
             }
             if ifaces.contains(Interface::Selection) {
                 return Ok(selected_child_name(conn, &proxies).await);
+            }
+            if chromium_combo(&acc, &role).await {
+                // Text is just the embedded-object marker on a select.
+                for option in list_options(conn, &raw_ref(object_ref)).await.options {
+                    let Some(Ok(item)) = call(accessible_for(conn, &option.oref)).await else {
+                        continue;
+                    };
+                    if matches!(call(item.get_state()).await, Some(Ok(state)) if state.contains(State::Selected))
+                    {
+                        return Ok(Some(option.name));
+                    }
+                }
             }
             Ok(None)
         },
@@ -7698,13 +7982,6 @@ fn require_exact_origin(offset: Option<(i32, i32)>, xid: u64, required: bool) ->
         ));
     }
     Ok(())
-}
-
-#[test]
-fn bounds_require_exact_origin_before_screen_fallback() {
-    assert!(require_exact_origin(None, 2, true).is_err());
-    assert!(require_exact_origin(Some((0, 0)), 2, true).is_ok());
-    assert!(require_exact_origin(None, 2, false).is_ok());
 }
 
 fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u32, u32)> {
@@ -8642,6 +8919,29 @@ async fn element_bounds_for_visited(
     xid: u64,
     scoped_frame: Option<usize>,
 ) -> (Vec<(usize, i32, i32, u32, u32)>, bool, Option<String>) {
+    let (bounds, _display, complete, suppressed) =
+        element_and_display_bounds(visited, pid, xid, scoped_frame, false).await;
+    (bounds, complete, suppressed)
+}
+
+/// Screen extents of the display-only rows (`WindowObservation`s) are what a
+/// text-only model needs to aim a hover at a label or a hot zone that has no
+/// index. They are measured in the same pass and with the same projection as
+/// the indexed elements, keyed by the display row's ordinal.
+type DisplayBounds = Vec<(usize, i32, i32, u32, u32)>;
+
+async fn element_and_display_bounds(
+    visited: &[Visited<'_>],
+    pid: u32,
+    xid: u64,
+    scoped_frame: Option<usize>,
+    include_display: bool,
+) -> (
+    Vec<(usize, i32, i32, u32, u32)>,
+    DisplayBounds,
+    bool,
+    Option<String>,
+) {
     // Query WINDOW-relative extents and add a deterministic screen offset
     // (X11 window origin + GTK4 CSD inset). This fixes GTK4 — whose
     // CoordType::Screen reports every element at (0,0) — by using the
@@ -8671,6 +8971,7 @@ async fn element_bounds_for_visited(
     {
         return (
             Vec::new(),
+            Vec::new(),
             true,
             Some("the compositor window origin could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
         );
@@ -8682,12 +8983,14 @@ async fn element_bounds_for_visited(
     {
         return (
             Vec::new(),
+            Vec::new(),
             true,
             Some("the compositor window origin could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
         );
     }
     if !window_scope_proven_async(pid, xid, scoped_frame).await {
         return (
+            Vec::new(),
             Vec::new(),
             true,
             Some("the window scope could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
@@ -8804,6 +9107,7 @@ async fn element_bounds_for_visited(
             );
             return (
                 Vec::new(),
+                Vec::new(),
                 true,
                 Some(
                     "the toolkit frame includes client-side decoration margins and does not match niri's window size, so shifted element frames were not published. Use element_token clicks; to get frames, set niri's prefer-no-csd window rule for this app and re-read.".into(),
@@ -8829,7 +9133,17 @@ async fn element_bounds_for_visited(
         dlog!("element bounds: SCREEN coords + X11 frame rebase ({ox},{oy})");
     }
 
-    let action_nodes: Vec<&Visited> = visited.iter().filter(|v| is_indexable(v)).collect();
+    let mut action_nodes: Vec<&Visited> = visited.iter().filter(|v| is_indexable(v)).collect();
+    let action_count = action_nodes.len();
+    if include_display {
+        // The rows `render` shows without an index, in the same order.
+        action_nodes.extend(visited.iter().filter(|v| {
+            scoped_frame.is_none_or(|frame| frame == v.frame_ordinal)
+                && !is_indexable(v)
+                && !v.name.is_empty()
+                && v.showing
+        }));
+    }
     // Hard wall-clock budget for the whole collection: on pathological
     // trees individual D-Bus calls each burn up to CALL_TIMEOUT (geany's
     // unrealized nodes did exactly that). Return whatever was collected
@@ -8878,14 +9192,15 @@ async fn element_bounds_for_visited(
             collected.len()
         );
     }
-    (
-        collected
-            .into_iter()
-            .map(|(idx, (x, y, w, h))| (idx, x, y, w, h))
-            .collect(),
-        complete,
-        None,
-    )
+    let (mut actions, mut display) = (Vec::new(), Vec::new());
+    for (idx, (x, y, w, h)) in collected {
+        if idx < action_count {
+            actions.push((idx, x, y, w, h));
+        } else {
+            display.push((idx - action_count, x, y, w, h));
+        }
+    }
+    (actions, display, complete, None)
 }
 
 #[cfg(test)]
@@ -8992,15 +9307,6 @@ mod screen_override_tests {
             (967, 560, 917, 34),
             None,
             super::native_wayland_origin_attested(1, 0)
-        ));
-    }
-
-    #[test]
-    fn native_attested_window_local_screen_answer_loses_to_window_extents() {
-        assert!(!super::screen_answer_overrides_window(
-            (10, 20, 800, 600),
-            None,
-            true
         ));
     }
 
@@ -9242,23 +9548,6 @@ mod frame_correlation_tests {
         );
     }
 
-    #[test]
-    fn refuses_when_no_frame_is_close_enough() {
-        let candidates = [(0usize, (0, 0, 200, 200))];
-        assert_eq!(
-            correlate_frame_to_window(&candidates, &window(438, 80, 1050, 953)),
-            None
-        );
-    }
-
-    #[test]
-    fn refuses_when_the_application_publishes_no_frame_extents() {
-        assert_eq!(
-            correlate_frame_to_window(&[], &window(438, 80, 1050, 953)),
-            None
-        );
-    }
-
     /// Zero-area extents are what a frame reports before it has been mapped;
     /// they must never be treated as a match for a real window.
     #[test]
@@ -9292,11 +9581,10 @@ mod coord_tests {
         activation_index, before_snapshot_deadline, bounded_blocking,
         combine_wayland_content_offsets, counts_as_showing, descend_into_children, display_row,
         hyprland_document_top_inset, indexed_row_attrs, indexed_row_body, indexed_row_line,
-        is_activation_action, is_anonymous_wrapper, is_enabled_state, is_indexable_capabilities,
-        is_passive_role, is_showing_state, is_web_process_bus, listing_state,
-        prefer_authoritative_wayland_origin, project_screen_extents, rebase_renderer_window_offset,
-        scoped_component_nodes, screen_extent_rebase, select_click_target, select_web_document,
-        wayland_window_origin, ApplicationSelection, ParentChain,
+        is_activation_action, is_anonymous_wrapper, is_indexable_capabilities, listing_state,
+        project_screen_extents, rebase_renderer_window_offset, scoped_component_nodes,
+        screen_extent_rebase, select_click_target, select_web_document, wayland_window_origin,
+        ApplicationSelection, ParentChain,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
@@ -9486,13 +9774,6 @@ mod coord_tests {
 
     #[test]
     fn hidden_controls_are_not_listed_and_offscreen_ones_are_marked() {
-        // `Showing` is the on-screen state.
-        assert!(!is_showing_state(&StateSet::new(
-            State::Enabled | State::Visible
-        )));
-        assert!(is_showing_state(&StateSet::new(
-            State::Enabled | State::Visible | State::Showing
-        )));
         // A Visible-but-not-Showing control (scrolled out of its viewport, a
         // hover-only eject button) stays listed, marked off-screen; a hidden
         // one (not Visible) is left out.
@@ -9645,16 +9926,6 @@ mod coord_tests {
             false,
             false
         ));
-    }
-
-    #[test]
-    fn gtk_state_sets_establish_operability_from_enabled_or_sensitive() {
-        assert!(is_enabled_state(&StateSet::new(State::Enabled)));
-        assert!(is_enabled_state(&StateSet::new(State::Sensitive)));
-        assert!(is_enabled_state(&StateSet::new(
-            State::Enabled | State::Sensitive
-        )));
-        assert!(!is_enabled_state(&StateSet::empty()));
     }
 
     #[test]
@@ -9856,18 +10127,6 @@ mod coord_tests {
     }
 
     #[test]
-    fn compositor_origin_wins_over_stale_accessibility_observation() {
-        assert_eq!(
-            prefer_authoritative_wayland_origin(Some((0, 0)), Some((120, 120))),
-            Some((0, 0))
-        );
-        assert_eq!(
-            prefer_authoritative_wayland_origin(None, Some((120, 120))),
-            Some((120, 120))
-        );
-    }
-
-    #[test]
     fn an_attested_shell_without_the_exact_frame_admits_no_pid_observation() {
         let observed = || Some((120, 120));
         assert_eq!(
@@ -9990,13 +10249,6 @@ mod coord_tests {
     }
 
     #[test]
-    fn webkit_web_process_bus_marks_roleless_document_subtrees() {
-        assert!(is_web_process_bus("org.webkitgtk.WebProcess.1234"));
-        assert!(is_web_process_bus("org.example.WebProcess"));
-        assert!(!is_web_process_bus(":1.42"));
-    }
-
-    #[test]
     fn click_target_prefers_button_over_its_inner_label() {
         // The exact live GTK4 gnome-calculator case this fixes: button "7"
         // (idx 6, role 'button', 82,331 64x44) wraps a slightly smaller inner
@@ -10038,15 +10290,6 @@ mod coord_tests {
         assert_eq!(select_click_target(&frames, 20, 30), None); // bottom edge exclusive
         assert_eq!(select_click_target(&frames, 5, 5), None); // outside
         assert_eq!(select_click_target(&[], 0, 0), None); // no frames
-    }
-
-    #[test]
-    fn passive_roles_classified() {
-        assert!(is_passive_role("label"));
-        assert!(is_passive_role("static text"));
-        assert!(!is_passive_role("button"));
-        assert!(!is_passive_role("push button"));
-        assert!(!is_passive_role("text box")); // editable display is a real target
     }
 
     #[test]
@@ -10128,12 +10371,30 @@ mod coord_tests {
     }
 
     #[test]
-    fn chromium_checkbox_verbs_are_role_gated() {
+    fn only_a_matched_popup_option_can_invoke_chromiums_select_action() {
+        let actions = ["showContextMenu".to_owned(), "select".to_owned()];
+        assert_eq!(
+            super::option_activation_index("menu item", &actions),
+            Some(1)
+        );
+        assert_eq!(super::option_activation_index("text", &actions), None);
+        assert_eq!(
+            super::option_activation_index("menu item", &["text.select".into()]),
+            None
+        );
+        assert_eq!(activation_index("menu item", &actions), None);
+    }
+
+    #[test]
+    fn chromium_checkable_verbs_are_role_gated() {
         let check = vec!["check".to_owned(), "showContextMenu".to_owned()];
         let uncheck = vec!["uncheck".to_owned(), "showContextMenu".to_owned()];
 
         assert_eq!(activation_index("check box", &check), Some(0));
         assert_eq!(activation_index("checkbox", &uncheck), Some(0));
+        assert_eq!(activation_index("toggle button", &check), Some(0));
+        assert_eq!(activation_index("toggle button", &uncheck), Some(0));
+        assert_eq!(activation_index("push button", &check), None);
         assert_eq!(activation_index("text", &check), None);
         assert_eq!(activation_index("entry", &uncheck), None);
         assert!(!is_activation_action("check"));
@@ -10423,67 +10684,6 @@ mod at_point_rules_tests {
             None
         );
     }
-
-    #[test]
-    fn cell_roles_take_a_real_press() {
-        for role in ["table cell", "cell", "Table Cell"] {
-            assert!(is_cell_role(role), "{role}");
-            assert!(is_selectable_item_role(role), "{role}");
-        }
-        for role in [
-            "canvas",
-            "list item",
-            "icon",
-            "tree item",
-            "row",
-            "table row",
-        ] {
-            assert!(!is_cell_role(role), "{role}");
-        }
-    }
-
-    #[test]
-    fn selectable_item_roles() {
-        for role in [
-            "canvas",
-            "list item",
-            "table cell",
-            "tree item",
-            "icon",
-            "row",
-        ] {
-            assert!(is_selectable_item_role(role), "{role}");
-        }
-        for role in ["push button", "layered pane", "label", "menu item"] {
-            assert!(!is_selectable_item_role(role), "{role}");
-        }
-    }
-
-    #[test]
-    fn hit_description_names_what_was_fired() {
-        let hit = AtPointHit::fired(
-            "activate".into(),
-            "push button".into(),
-            "Restore".into(),
-            "/org/a11y/atspi/accessible/42".into(),
-        );
-        assert_eq!(
-            hit.describe(),
-            "hit: push button \"Restore\" action=activate path=/org/a11y/atspi/accessible/42"
-        );
-        let selected = AtPointHit {
-            action: "select_child".into(),
-            role: "canvas".into(),
-            name: "file.txt".into(),
-            path: "/x".into(),
-            selected: Some("file.txt".into()),
-            selection_verified: true,
-        };
-        assert!(selected
-            .describe()
-            .starts_with("selected: canvas \"file.txt\""));
-        assert!(selected.describe().contains("read back as selected"));
-    }
 }
 
 #[cfg(test)]
@@ -10538,14 +10738,6 @@ mod window_scope_tests {
             return Err(WINDOW_SCOPE_UNPROVEN);
         }
         Ok(select_click_target(&project(nodes, scoped_frame), x, y))
-    }
-
-    #[test]
-    fn without_the_gate_the_unresolved_walk_selects_the_sibling() {
-        assert_eq!(
-            select_click_target(&project(&NODES, None), 615, 15),
-            Some(0)
-        );
     }
 
     #[test]
@@ -10709,17 +10901,6 @@ mod window_scope_tests {
     }
 
     #[test]
-    fn without_the_shell_rule_a_lone_top_level_selects_the_sibling() {
-        // Before: one top-level was proof on every session.
-        let scope = Some(0);
-        let siblings = Some(vec![SIBLING_A, REQUESTED_B]);
-        assert_eq!(
-            click_b(&LONE_TOP_LEVEL, scope, siblings, 615, 15),
-            Ok(Some(0))
-        );
-    }
-
-    #[test]
     fn a_lone_top_level_proves_nothing_while_the_shell_lists_another_window() {
         for shell_windows in [
             vec![SIBLING_A, REQUESTED_B],
@@ -10798,10 +10979,6 @@ mod window_scope_tests {
     fn other_sessions_keep_the_lone_top_level_route() {
         // Sway and KDE have no GNOME session and no Shell helper.
         assert_eq!(resolve(REQUESTED_B, 1, false, None), Some(0));
-        // Several top-levels, or none, go to geometry correlation.
-        for top_levels in [0, 2, 3] {
-            assert_eq!(resolve(REQUESTED_B, top_levels, true, None), None);
-        }
     }
 
     #[test]

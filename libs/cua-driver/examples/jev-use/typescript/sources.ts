@@ -56,9 +56,7 @@ export function immutableCandidate(candidate: Candidate): Candidate {
 }
 
 export function asciiLower(value: string): string {
-  return value.replace(/[A-Z]/g, (character) =>
-    String.fromCharCode(character.charCodeAt(0) + 32)
-  );
+  return value.replace(/[A-Z]/g, (character) => String.fromCharCode(character.charCodeAt(0) + 32));
 }
 
 /**
@@ -243,7 +241,13 @@ export class NativeAccessibilitySource implements CandidateSource {
   }
 
   control(native: NativeControl): Control<NativeControl> {
-    return { source: 'ax', role: native.roleClass, name: native.label, value: native.value, handle: native };
+    return {
+      source: 'ax',
+      role: native.roleClass,
+      name: native.label,
+      value: native.value,
+      handle: native,
+    };
   }
 
   find(role: string, name: string): Control<NativeControl> | undefined {

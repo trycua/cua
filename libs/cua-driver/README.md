@@ -41,20 +41,22 @@ see the extension contract for the stable codes.
 
 ## Get Cua Driver
 
-**Get Cua Driver with Cua Spaces (recommended on a Mac).** Cua Spaces for Mac
-(macOS 26 or later) carries Cua Driver, runs it in the background, keeps it up
-to date and connects Claude Code and Codex to it. Download it from
-[cua.ai/download](https://cua.ai/download). Permissions are granted to Cua Spaces,
-and its Cua Driver page shows whether Cua Driver is running, with **Repair** and
-**Test now**. See [how the install works](https://cua.ai/docs/cua-driver/guides/cua-spaces).
-
-**Install Cua Driver on its own.** For Windows, Linux, older macOS, or if you
-don't want Cua Spaces:
+**Install Cua Driver on its own.** Cua Driver is a standalone product: it needs
+no Cua Spaces, no VM and no sandbox. It runs on macOS 14 or later, Windows and
+Linux, and works on the real desktop of the computer it is installed on.
 
 ```bash
 /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"   # macOS and Linux
 irm https://cua.ai/driver/install.ps1 | iex                       # Windows (PowerShell)
 ```
+
+**Optional on a Mac: get Cua Driver with Cua Spaces.** Cua Spaces for Mac
+(macOS 26 or later) is a separate product that can carry Cua Driver, run it in
+the background, keep it up to date and connect Claude Code and Codex to it.
+Download it from
+[cua.ai/download](https://cua.ai/download). Permissions are granted to Cua Spaces,
+and its Cua Driver page shows whether Cua Driver is running, with **Repair** and
+**Test now**. See [how the install works](https://cua.ai/docs/cua-driver/guides/cua-spaces).
 
 ## Integration surfaces
 
@@ -85,9 +87,7 @@ window titles, or URLs.
 
 See [Try the Computer History macOS
 preview](docs/computer-history-preview.md) for installation, lifecycle,
-inspection, deletion, and stable-channel return instructions. The [architecture
-and staged plan](docs/computer-history-architecture.md) defines the format,
-security boundary, release gates, and later NVIDIA OpenShell integration.
+inspection, deletion, and stable-channel return instructions.
 
 ## Permission modes
 
@@ -213,7 +213,6 @@ Contributor documentation:
 - `docs/action-support.md` is the empirical platform behavior ledger.
 - `docs/test-harnesses-guide.md` explains fixture and runner ownership.
 - `docs/linux-desktop-validation.md` covers representative Linux sessions.
-- `docs/linux-support-completion-plan.md` preserves the historical Linux plan.
 
 ## Claude Code registration
 
@@ -246,6 +245,13 @@ from `zoom` or `get_desktop_state`) with a text note. Text, `snapshot_id`, and
 `element_token` values are unchanged, so the model works from the
 accessibility tree. `--text-only` cannot be combined with
 `CUA_DRIVER_MCP_ENVELOPES=1`.
+
+If the daemon stops or restarts, the standard stdio proxy keeps the MCP
+connection open. The next tool list or tool call reconnects using the same
+startup rules, including automatic launch of the installed app on standalone
+macOS. If reconnection fails, the request returns an error and a later request
+can try again. The proxy never replays an interrupted call. Refresh window
+state before using snapshot IDs or element tokens after a restart.
 
 ## macOS process identity and permissions
 

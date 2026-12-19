@@ -444,6 +444,23 @@ pub fn current_position(key: &str) -> Option<(f64, f64)> {
     read_render(|map| map.placed_position(key)).flatten()
 }
 
+/// Clicks can place the cursor without updating the move registry. Use the
+/// applied hotspot, including during a glide, when this session has a renderer.
+pub(crate) fn session_hotspot(key: &str, remembered: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    read_render(|map| session_hotspot_in(map, key, remembered)).unwrap_or(remembered)
+}
+
+fn session_hotspot_in(
+    map: &RenderMap,
+    key: &str,
+    remembered: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    match map.cursors.get(key) {
+        Some(state) => cursor_sample(state).map(|(x, y, _)| (x, y)),
+        None => remembered,
+    }
+}
+
 /// Seed a brand-new (sentinel-positioned) cursor at an on-screen start point
 /// offset up-left of `(target_x, target_y)` so the immediately-following
 /// `MoveTo` glides INTO the target instead of silently snapping. No-op when the
@@ -1927,6 +1944,35 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn session_hotspot_follows_a_click_without_a_registry_update() {
+        let mut map = empty_map();
+        let key = "clicked";
+        let remembered = Some((14.0, 22.0));
+        map.apply_msg(OverlayMsg::Cmd(KeyedOverlayCommand {
+            key: key.to_owned(),
+            cmd: OverlayCommand::ClickPulse { x: -80.0, y: 70.0 },
+        }));
+        let (x, y, pressed) = cursor_sample(&map.cursors[key]).unwrap();
+        assert!(pressed);
+        assert!((x + 80.0).abs() < 0.001 && (y - 70.0).abs() < 0.001);
+        assert_eq!(session_hotspot_in(&map, key, None), Some((x, y)));
+        assert_eq!(session_hotspot_in(&map, key, remembered), Some((x, y)));
+    }
+
+    #[test]
+    fn session_hotspot_distinguishes_missing_and_unplaced_cursors() {
+        let mut map = empty_map();
+        map.apply_msg(move_msg("default", 60.0, 50.0));
+        settle(&mut map);
+        assert!(cursor_sample(&map.cursors["default"]).is_some());
+        let remembered = Some((14.0, 22.0));
+        assert_eq!(session_hotspot_in(&map, "other", None), None);
+        assert_eq!(session_hotspot_in(&map, "other", remembered), remembered);
+        map.cursor_mut("other").unwrap();
+        assert_eq!(session_hotspot_in(&map, "other", remembered), None);
     }
 
     #[test]

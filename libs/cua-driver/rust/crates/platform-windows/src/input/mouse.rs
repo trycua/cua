@@ -1455,7 +1455,7 @@ mod cursor_restore_tests {
 mod wheel_tests {
     use super::{post_click_on, posted_press_message, wheel_mouse_data};
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
     use windows::core::{w, HSTRING, PCWSTR};
@@ -1765,8 +1765,15 @@ mod wheel_tests {
         }
     }
 
+    /// `post_click_on` acquires the process-wide `DesktopState` focus loan;
+    /// serialize direct unit-test callers like production's `DesktopCall`.
+    static POST_CLICK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn posted_click_is_delivered_when_calling_thread_cannot_be_paused() {
+        let _serial = POST_CLICK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let instance = GetModuleHandleW(None).expect("module handle");
             let class = WNDCLASSW {
@@ -1811,6 +1818,9 @@ mod wheel_tests {
 
     #[test]
     fn posted_click_completes_before_the_leave_its_move_triggers() {
+        let _serial = POST_CLICK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let window = PumpedWindow::spawn("CuaPostedClickSdlLeave");
         for _ in 0..200 {
             post_click_on(window.hwnd, ON_BUTTON, ON_BUTTON, 1, "left").expect("post click");
@@ -1830,6 +1840,9 @@ mod wheel_tests {
 
     #[test]
     fn posted_double_click_queues_move_press_release_per_click() {
+        let _serial = POST_CLICK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let window = PumpedWindow::spawn("CuaPostedClickSdlDouble");
         post_click_on(window.hwnd, ON_BUTTON, ON_BUTTON, 2, "left").expect("post double click");
         let (trace, clicks) = window.finish(2 * 4);

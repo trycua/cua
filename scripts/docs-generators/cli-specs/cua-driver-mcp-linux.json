@@ -289,7 +289,7 @@
    "read_only": true
   },
   {
-   "description": "Launch a Linux app in the background. Provide launch_path (preferred — round-trip the value from list_apps), name (tried as a direct command, then matched against installed .desktop applications, then handed to xdg-open if it is a URL or existing file path), bundle_id (ignored on Linux), or urls (list of URLs to open). Resolution precedence: launch_path > name > bundle_id. Errors when the name resolves to nothing launchable.",
+   "description": "Launch a Linux app in the background. Provide launch_path (preferred — round-trip the value from list_apps), name (tried as a direct command, then matched against installed .desktop applications, then handed to xdg-open if it is a URL or existing file path), or urls (list of URLs to open). Resolution precedence: urls > launch_path > name. bundle_id is accepted but ignored on Linux, so it cannot launch an app by itself. Errors when the name resolves to nothing launchable.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -303,11 +303,11 @@
       "type": "array"
      },
      "bundle_id": {
-      "description": "Ignored on Linux (macOS/Windows concept).",
+      "description": "Accepted but ignored on Linux (macOS/Windows concept); pass launch_path, name or urls to launch.",
       "type": "string"
      },
      "launch_path": {
-      "description": "Round-trip the `launch_path` returned by `list_apps` — the Exec= command from the .desktop file with XDG field codes already stripped. Highest precedence on Linux; spawned directly via the system shell.",
+      "description": "Round-trip the `launch_path` returned by `list_apps` — the Exec= command from the .desktop file with XDG field codes already stripped. Takes precedence over name (urls, when given, win); split on whitespace and spawned directly, without a shell.",
       "type": "string"
      },
      "name": {

@@ -47,6 +47,7 @@ jobs:
           sparse-checkout: |
             /.github/ci-areas.json
             /.github/scripts/ci_gate_driver_bound.py
+            /.github/scripts/ci_gate_post_publish_installer.py
             /.github/scripts/ci_gate_scope.py
             /.github/scripts/ci_graph.py
             /.github/scripts/release_attribution.py
@@ -149,7 +150,7 @@ jobs:
       #  - A fork (community): untrusted code, which never runs on our Macs. Its sign-off is a successful
       #    `CI: Quick` run (ci-quick.yml, `bin/ci --quick`) on the head commit in GitHub Actions: a
       #    pull_request job with a read-only token and no secrets.
-      # Two pull requests are opened by release workflows, not people, so nobody signs them off on a Mac:
+      # Three pull requests are opened by release workflows, not people, so nobody signs them off on a Mac:
       #  - Release Please pull requests need no sign-off (below).
       #  - The cua-sandbox driver-bound pull request (release-please.yml, sync_cua_sandbox_driver_bound.py)
       #    is signed off by the same `CI: Quick` run as a fork, and only when ci_gate_driver_bound.py,
@@ -157,6 +158,12 @@ jobs:
       #    automation/cua-sandbox-driver-bound in this repository into main, it is open and not a draft,
       #    its head is the gated commit (or the queue ref names it), and it changes only the files that
       #    script owns. Anything else, or any error, means the `local-ci` status.
+      #  - The post-publish Cua Driver installer promotion pull request (cd-rust-cua-driver.yml,
+      #    advance-installer-version) is likewise signed off by `CI: Quick` only when
+      #    ci_gate_post_publish_installer.py, read from the base commit, confirms the release App opened it
+      #    from post-publish-installer-<run id>-<attempt> in this repository into main, it is open and not
+      #    a draft, its head is the gated commit (or the queue ref names it), and it modifies only the
+      #    three installer bookkeeping files. Anything else, or any error, means the `local-ci` status.
       # For every other pull request, members' and agents' alike, no opener, label, title or commit
       # trailer changes the sign-off.
       # The requirement is report-only (a warning) until the repository variable REQUIRE_LOCAL_CI is
@@ -208,6 +215,14 @@ jobs:
               if [[ "$verdict" == driver-bound ]]; then
                 kind=driver-bound
                 what="a successful CI: Quick run (automated cua-sandbox driver-bound pull request)"
+              fi
+            elif [[ "$head_ref" == post-publish-installer-* ]]; then
+              verdict=$(python3 -I base/.github/scripts/ci_gate_post_publish_installer.py \
+                --repository "$GITHUB_REPOSITORY" --pr "$pr" --pr-json "$pr_json" \
+                --head-sha "${PR_HEAD_SHA:-}" --queue-ref "${QUEUE_REF:-}") || verdict=local
+              if [[ "$verdict" == post-publish-installer ]]; then
+                kind=post-publish-installer
+                what="a successful CI: Quick run (automated post-publish installer promotion pull request)"
               fi
             fi
           else
@@ -449,6 +464,8 @@ jobs:
             msg="Run bin/ci --quick and bin/ci --signoff on this head commit. (local-ci on ${sha:0:10}: ${state:-not set})"
           elif [[ "$KIND" == driver-bound ]]; then
             msg="The CI: Quick workflow has no successful run on this head commit of the automated driver-bound pull request. (${sha:0:10}: ${state:-not run yet})"
+          elif [[ "$KIND" == post-publish-installer ]]; then
+            msg="The CI: Quick workflow has no successful run on this head commit of the automated post-publish installer pull request. (${sha:0:10}: ${state:-not run yet})"
           else
             msg="The CI: Quick workflow has no successful run on this head commit. (${sha:0:10}: ${state:-not run yet}; a first-time contributor's run needs a maintainer to approve it)"
           fi

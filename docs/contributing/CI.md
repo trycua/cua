@@ -113,8 +113,18 @@ requests that people and agents open, the author, labels and commit trailers are
   App (`cua-release-bot[bot]`) opened it from that branch of this repository into `main`; it is open and not
   a draft; its head is the commit being gated (in the merge queue, the queue ref names this pull request);
   and it only modifies files the sync script owns, including the pyproject, with the full file list read.
-  If any check fails or errors, it needs the `local-ci` status like any other branch. Release Please pull
-  requests themselves need no sign-off.
+  If any check fails or errors, it needs the `local-ci` status like any other branch.
+- **The automated post-publish Cua Driver installer promotion pull request**: after a signed Cua Driver
+  release and its published installers verify, `cd-rust-cua-driver.yml` (`advance-installer-version`) opens a
+  pull request from `post-publish-installer-<run id>-<attempt>` that advances the baked stable installer
+  version. Its sign-off is likewise a successful `CI: Quick` run only when
+  `.github/scripts/ci_gate_post_publish_installer.py`, read from the base commit, confirms every point: the
+  release App (`cua-release-bot[bot]`) opened it from a matching `post-publish-installer-<run id>-<attempt>`
+  branch of this repository into `main`; it is open and not a draft; its head is the commit being gated (or
+  the queue ref names this pull request); and it modifies exactly the three installer bookkeeping files
+  (`.github/release-state/cua-driver-rs-published-version`, `libs/cua-driver/scripts/_install-rust.sh`, and
+  `libs/cua-driver/scripts/install.ps1`), with the full file list read. If any check fails or errors, it needs
+  the `local-ci` status like any other branch. Release Please pull requests themselves need no sign-off.
 
 The `agent` label is only for filtering; it does not change the gate.
 

@@ -8,6 +8,7 @@
 //! * **AX path** (`element_token`): performs AXAction on the cached
 //!   element. Fires via AX RPC — the target app never needs to be frontmost.
 //!   Extra behaviors vs. the naive dispatch:
+//!   - A web button missing AXPress in the background uses Space after an exact focus check.
 //!   - AXTextField / AXTextArea inside web content (AXWebArea): wait for DOM focus
 //!     (event driven, capped at 800 ms by `CUA_DRIVER_WEBKIT_SETTLE_MS`). Native text inputs return without it.
 //!   - AXPopUpButton: appends the list of available options and redirects to set_value.
@@ -152,6 +153,12 @@ struct SelectionPixelTarget {
     screen_y: f64,
     window_x: f64,
     window_y: f64,
+}
+
+#[derive(Clone, Copy)]
+struct WebPress {
+    target: SelectionPixelTarget,
+    by_key: bool,
 }
 
 fn selection_pixel_target(
@@ -334,8 +341,8 @@ unsafe fn menu_beside(element: AXUIElementRef, deadline: std::time::Instant) -> 
     found
 }
 
-/// Whether an element-token AXPress would be a silent no-op that a routed
-/// pixel click should replace. AX returns success for a press the element
+/// Whether an element-token AXPress would be a silent no-op.
+/// AX returns success for a press the element
 /// never advertised; on web content that press is hollow, because Chromium
 /// advertises and performs AXPress only in screen-reader mode, which an
 /// embedder such as Dia never enters. `in_web_content` is only evaluated for
@@ -1313,48 +1320,65 @@ impl ClickTool {
                 pixel_fallback = None;
             }
 
-            // A hollow web-content press is replaced by a routed pixel click at
-            // the element's center, behind the same WindowPointer gate.
-            let mut web_pixel = None;
+            // Even keyboard activation must pass the pointer gate for the visible target.
+            let mut web_press = None;
             if effective_action == "press" && modifiers.is_empty() {
-                if let Some(screen_center) = center {
-                    let web_guard = element_guard.clone();
-                    let hollow = tokio::task::spawn_blocking(move || {
-                        let el = web_guard.as_ptr();
-                        press_is_hollow(&unsafe { copy_action_names(el as AXUIElementRef) }, || {
-                            super::type_text::target_in_web_area(pid, Some((el, None)), Some(wid))
-                        })
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if hollow {
-                        web_pixel =
-                            super::px_frame::resolve_or_refuse(wid)
-                                .await
-                                .ok()
-                                .map(|frame| {
-                                    selection_pixel_target(
-                                        screen_center,
+                let web_guard = element_guard.clone();
+                let (hollow, button) = tokio::task::spawn_blocking(move || {
+                    let el = web_guard.as_ptr();
+                    let hollow = press_is_hollow(
+                        &unsafe { copy_action_names(el as AXUIElementRef) },
+                        || super::type_text::target_in_web_area(pid, Some((el, None)), Some(wid)),
+                    );
+                    let button = hollow
+                        && unsafe { copy_string_attr(el as AXUIElementRef, "AXRole") }.as_deref()
+                            == Some("AXButton");
+                    (hollow, button)
+                })
+                .await
+                .unwrap_or_default();
+                if hollow {
+                    let by_key = button && !delivery_mode.is_foreground();
+                    if let Some(point) = center {
+                        match super::px_frame::resolve_or_refuse(wid).await {
+                            Ok(frame) => {
+                                web_press = Some(WebPress {
+                                    target: selection_pixel_target(
+                                        point,
                                         (frame.bounds.x, frame.bounds.y),
-                                    )
-                                });
+                                    ),
+                                    by_key,
+                                })
+                            }
+                            Err(refusal) if by_key => return refusal,
+                            Err(_) => {}
+                        }
+                    } else if by_key {
+                        return ToolResult::error(
+                            "Web button has no visible center. Read the window again. No key sent.",
+                        );
                     }
                 }
             }
-            if web_pixel.is_some()
-                && !delivery_mode.is_foreground()
-                && _mutation_lease
+            if let Some(press) = web_press.filter(|_| !delivery_mode.is_foreground()) {
+                use cua_driver_core::background_input::BackgroundAction;
+                let lease = _mutation_lease
                     .as_ref()
-                    .expect("background element actions hold the per-pid lease")
-                    .gate_again(
-                        wid,
-                        Some(element_ptr),
-                        cua_driver_core::background_input::BackgroundAction::WindowPointer,
-                    )
+                    .expect("background element actions hold the per-pid lease");
+                if let Err(refusal) = lease
+                    .gate_again(wid, Some(element_ptr), BackgroundAction::WindowPointer)
                     .await
-                    .is_err()
-            {
-                web_pixel = None;
+                {
+                    if press.by_key {
+                        return refusal;
+                    }
+                    web_press = None;
+                } else if press.by_key {
+                    let key = super::window_keyboard_action(BackgroundAction::GenericKey);
+                    if let Err(refusal) = lease.gate_again(wid, Some(element_ptr), key).await {
+                        return refusal;
+                    }
+                }
             }
 
             // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
@@ -1389,7 +1413,6 @@ impl ClickTool {
                 "click.AXPress",
                 || async move {
                     tokio::task::spawn_blocking(move || {
-                        let element_ptr = element_guard.as_ptr();
                         if foreground {
                             let mut outcome = None;
                             let has_modifiers = !selection_modifiers.is_empty();
@@ -1397,12 +1420,12 @@ impl ClickTool {
                                 ensure_sheet_target(&element_guard)?;
                                 ensure_observed_identity(&element_guard)?;
                                 outcome = Some(perform_ax_click(
-                                    (element_ptr, idx),
+                                    (&element_guard, idx),
                                     (pid, wid),
                                     &action_clone,
                                     &ck,
                                     pixel_fallback,
-                                    web_pixel,
+                                    web_press,
                                     &selection_modifiers,
                                     AxDelivery {
                                         foreground,
@@ -1436,12 +1459,12 @@ impl ClickTool {
                             ensure_sheet_target(&element_guard)?;
                             ensure_observed_identity(&element_guard)?;
                             perform_ax_click(
-                                (element_ptr, idx),
+                                (&element_guard, idx),
                                 (pid, wid),
                                 &action_clone,
                                 &ck,
                                 pixel_fallback,
-                                web_pixel,
+                                web_press,
                                 &selection_modifiers,
                                 AxDelivery {
                                     foreground: false,
@@ -1472,7 +1495,7 @@ impl ClickTool {
                         summary: mut msg,
                         needs_webkit_delay,
                         selection_verified,
-                        selection_via_pixel,
+                        via_cgevent,
                         ..
                     },
                     suspicion,
@@ -1499,7 +1522,7 @@ impl ClickTool {
                         msg.push_str(BACKGROUND_WEB_NOOP_NOTE);
                     }
                     msg.push_str(&changes.result_suffix());
-                    let path = if selection_via_pixel {
+                    let path = if via_cgevent {
                         if fronted {
                             "cgevent_fg"
                         } else {
@@ -2259,20 +2282,20 @@ struct AxClickOutcome {
     /// Set when the element did not advertise the action.
     unadvertised: bool,
     selection_verified: bool,
-    selection_via_pixel: bool,
+    via_cgevent: bool,
     /// The browser window of a background web press, read just before it.
     page: Option<crate::ax::web_effect::PageProbe>,
     pressed_at: std::time::Instant,
 }
 
 impl AxClickOutcome {
-    fn verified(summary: String, selection_via_pixel: bool) -> Self {
+    fn verified(summary: String, via_cgevent: bool) -> Self {
         Self {
             summary,
             needs_webkit_delay: false,
             unadvertised: false,
             selection_verified: true,
-            selection_via_pixel,
+            via_cgevent,
             page: None,
             pressed_at: std::time::Instant::now(),
         }
@@ -2413,19 +2436,96 @@ fn needs_web_focus_settle(
         && ancestor_roles().iter().any(|role| role == "AXWebArea")
 }
 
-/// The element at `target`'s screen point, owned, when it is `element` or
-/// inside it, so a pixel click there lands on `element` rather than on
-/// whatever covers it.
+/// Chromium can serve the previous point's cached AX hit on the first query.
 ///
 /// # Safety
 ///
-/// `element` must be a valid, live `AXUIElementRef`.
-unsafe fn aimed_hit(
+/// The caller must release the returned hit.
+unsafe fn button_hit(pid: i32, x: f64, y: f64) -> Option<AXUIElementRef> {
+    let mut hit = element_at_screen_position(pid, x, y)?;
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let Some(next) = element_at_screen_position(pid, x, y) else {
+            break;
+        };
+        let same = CFEqual(hit as CFTypeRef, next as CFTypeRef) != 0;
+        CFRelease(hit as CFTypeRef);
+        hit = next;
+        if same {
+            return Some(hit);
+        }
+    }
+    CFRelease(hit as CFTypeRef);
+    None
+}
+
+/// A pointer event aimed into an inactive Chromium window can raise it even
+/// when another app retains keyboard focus. Use the focused button's standard
+/// activation key once, checking for overlays both before and after focus.
+fn activate_web_button(
     pid: i32,
-    target: &SelectionPixelTarget,
+    window_id: u32,
+    observed: &crate::ax::snapshot::RetainedElement,
+    target: SelectionPixelTarget,
+) -> anyhow::Result<()> {
+    use crate::input::ax_actions::{
+        ensure_ax_action_enabled, focus_element, is_element_focused, with_confirmed_key_focus,
+    };
+    let ptr = observed.as_ptr();
+    let element = ptr as AXUIElementRef;
+    let (x, y) = (target.screen_x, target.screen_y);
+    let hit = || unsafe {
+        if crate::windows::same_app_surface_over(pid, window_id, x, y).is_some()
+            || crate::ax::bindings::is_attribute_settable(element, "AXValue")
+        {
+            return None;
+        }
+        let raw = aimed_hit(button_hit(pid, x, y), element)?;
+        let owned = crate::ax::snapshot::RetainedElement::retain(raw as usize);
+        CFRelease(raw as CFTypeRef);
+        Some(owned)
+    };
+    let aimed = hit().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Cannot confirm an exposed, non-editable web button. No key sent; read the window again."
+        )
+    })?;
+    let _scope = super::key_scope(pid, Some(window_id))
+        .map_err(anyhow::Error::msg)?
+        .ok_or_else(|| {
+            anyhow::anyhow!("Cannot confirm the exact window for this button. No key sent.")
+        })?;
+    let sent = with_confirmed_key_focus(
+        Some(ptr),
+        focus_element,
+        |p| is_element_focused(pid, p),
+        || {
+            crate::input::keyboard::press_key_while(pid, "space", &[], || {
+                hit_unchanged(&aimed, hit(), |a, b| unsafe {
+                    CFEqual(a.as_ptr() as CFTypeRef, b.as_ptr() as CFTypeRef) != 0
+                }) && observed.observed_identity_is_current()
+                    && ensure_ax_action_enabled(ptr, "AXPress").is_ok()
+                    && is_element_focused(pid, ptr)
+            })
+        },
+    )?;
+    anyhow::ensure!(
+        sent,
+        "Button target changed or control stopped. No key sent; read the window again."
+    );
+    Ok(())
+}
+
+/// Keep the owned hit only if it is on the target or a descendant.
+///
+/// # Safety
+///
+/// `element` must be live. A supplied hit must be a live, owned reference.
+unsafe fn aimed_hit(
+    hit: Option<AXUIElementRef>,
     element: AXUIElementRef,
 ) -> Option<AXUIElementRef> {
-    let hit = element_at_screen_position(pid, target.screen_x, target.screen_y)?;
+    let hit = hit?;
     if crate::fast_path_guard::is_self_or_ancestor(hit, element) {
         return Some(hit);
     }
@@ -2547,7 +2647,7 @@ fn focus_text_entry(
         needs_webkit_delay: false,
         unadvertised: false,
         selection_verified: false,
-        selection_via_pixel: true,
+        via_cgevent: true,
         page: None,
         pressed_at: std::time::Instant::now(),
     })
@@ -2555,16 +2655,17 @@ fn focus_text_entry(
 
 #[allow(clippy::too_many_arguments)]
 fn perform_ax_click(
-    element: (usize, usize),
+    element: (&crate::ax::snapshot::RetainedElement, usize),
     window: (i32, u32),
     action_str: &str,
     cursor_key: &str,
     pixel_fallback: Option<SelectionPixelTarget>,
-    web_pixel: Option<SelectionPixelTarget>,
+    web_press: Option<WebPress>,
     modifiers: &[String],
     delivery: AxDelivery,
 ) -> anyhow::Result<AxClickOutcome> {
-    let (element_ptr, idx) = element;
+    let (observed, idx) = element;
+    let element_ptr = observed.as_ptr();
     let (pid, window_id) = window;
     let AxDelivery {
         foreground,
@@ -2601,6 +2702,32 @@ fn perform_ax_click(
     // read-back-verified AXSelected write over dispatching a known hollow press
     // or forcing the caller onto a less stable pixel coordinate.
     if ax_action == "AXPress" && !advertised.iter().any(|action| action == ax_action) {
+        let web_pixel = match web_press {
+            Some(WebPress {
+                target,
+                by_key: true,
+            }) => {
+                anyhow::ensure!(
+                    role == "AXButton" && !foreground && modifiers.is_empty(),
+                    "Web button changed before activation. Read the window again."
+                );
+                let pressed_at = std::time::Instant::now();
+                activate_web_button(pid, window_id, observed, target)?;
+                return Ok(AxClickOutcome {
+                    summary: format!(
+                        "Sent Space to focused web button [{idx}] \"{title}\" without AXPress. \
+                         Check the result before acting again; custom buttons may ignore keyboard input."
+                    ),
+                    needs_webkit_delay: false,
+                    unadvertised: false,
+                    selection_verified: false,
+                    via_cgevent: true,
+                    page: None,
+                    pressed_at,
+                });
+            }
+            other => other.map(|press| press.target),
+        };
         if modifiers.is_empty() {
             if let Some(selected_role) =
                 crate::input::ax_actions::select_nearest_container(element_ptr)
@@ -2730,9 +2857,15 @@ fn perform_ax_click(
         // element under the point is pinned here and must still be there right
         // before mouse-down; on a miss no button event reaches it and the AX
         // press below runs instead.
-        if let Some((target, aimed)) = web_pixel
-            .and_then(|target| unsafe { aimed_hit(pid, &target, element) }.map(|hit| (target, hit)))
-        {
+        if let Some((target, aimed)) = web_pixel.and_then(|target| {
+            unsafe {
+                aimed_hit(
+                    element_at_screen_position(pid, target.screen_x, target.screen_y),
+                    element,
+                )
+            }
+            .map(|hit| (target, hit))
+        }) {
             let still_aimed = || unsafe {
                 let now = element_at_screen_position(pid, target.screen_x, target.screen_y);
                 let same = hit_unchanged(&aimed, now, |a, b| {
@@ -2766,7 +2899,7 @@ fn perform_ax_click(
                     needs_webkit_delay: false,
                     unadvertised: false,
                     selection_verified: false,
-                    selection_via_pixel: true,
+                    via_cgevent: true,
                     page: None,
                     pressed_at,
                 });
@@ -2813,7 +2946,7 @@ fn perform_ax_click(
                 needs_webkit_delay: false,
                 unadvertised: false,
                 selection_verified: false,
-                selection_via_pixel: false,
+                via_cgevent: false,
                 page: None,
                 pressed_at,
             });
@@ -2891,7 +3024,7 @@ fn perform_ax_click(
                 needs_webkit_delay: false,
                 unadvertised: false,
                 selection_verified: false,
-                selection_via_pixel: false,
+                via_cgevent: false,
                 page: None,
                 pressed_at,
             });
@@ -2997,7 +3130,7 @@ fn perform_ax_click(
         needs_webkit_delay,
         unadvertised,
         selection_verified: menu_opened == Some(true),
-        selection_via_pixel: false,
+        via_cgevent: false,
         page,
         pressed_at,
     })
@@ -3446,7 +3579,7 @@ mod tests {
             needs_webkit_delay: false,
             unadvertised,
             selection_verified,
-            selection_via_pixel: false,
+            via_cgevent: false,
             page: None,
             pressed_at: std::time::Instant::now(),
         };

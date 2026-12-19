@@ -8,10 +8,18 @@ import Foundation
 public struct SSHResult: Sendable {
     public let exitCode: Int32
     public let output: String
+    public let outputData: Data
+    public let errorData: Data
 
     public init(exitCode: Int32, output: String) {
+        self.init(exitCode: exitCode, output: output, outputData: Data(output.utf8), errorData: Data())
+    }
+
+    init(exitCode: Int32, output: String, outputData: Data, errorData: Data) {
         self.exitCode = exitCode
         self.output = output
+        self.outputData = outputData
+        self.errorData = errorData
     }
 }
 
@@ -304,6 +312,8 @@ private final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendabl
     private let command: String
     private let resultState: CommandResultState
     private var outputBuffer: ByteBuffer
+    private var stdoutBuffer = ByteBuffer()
+    private var stderrBuffer = ByteBuffer()
     private var exitStatus: Int32?
     private var channelClosed = false
 
@@ -336,9 +346,12 @@ private final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendabl
 
         switch channelData.data {
         case .byteBuffer(let buffer):
-            // Collect all output (stdout and stderr)
-            var mutableBuffer = buffer
-            outputBuffer.writeBuffer(&mutableBuffer)
+            outputBuffer.writeImmutableBuffer(buffer)
+            if channelData.type == .stdErr {
+                stderrBuffer.writeImmutableBuffer(buffer)
+            } else if channelData.type == .channel {
+                stdoutBuffer.writeImmutableBuffer(buffer)
+            }
         case .fileRegion:
             // Not expected, ignore
             break
@@ -384,7 +397,12 @@ private final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendabl
     private func checkCompletion(context: ChannelHandlerContext) {
         if let status = exitStatus, channelClosed {
             let output = outputBuffer.readString(length: outputBuffer.readableBytes) ?? ""
-            resultState.succeed(SSHResult(exitCode: status, output: output))
+            resultState.succeed(SSHResult(
+                exitCode: status,
+                output: output,
+                outputData: Data(stdoutBuffer.readableBytesView),
+                errorData: Data(stderrBuffer.readableBytesView)
+            ))
         }
     }
 

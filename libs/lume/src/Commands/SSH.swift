@@ -106,13 +106,7 @@ struct SSH: AsyncParsableCommand {
                 timeout: TimeInterval(timeout)
             )
 
-            if !result.output.isEmpty {
-                print(result.output)
-            }
-
-            if result.exitCode != 0 {
-                throw ExitCode(result.exitCode)
-            }
+            try Self.writeCommandResult(result)
         }
     }
 
@@ -134,13 +128,19 @@ struct SSH: AsyncParsableCommand {
                 timeout: TimeInterval(timeout)
             )
 
-            if !result.output.isEmpty {
-                print(result.output)
-            }
+            try Self.writeCommandResult(result)
+        }
+    }
 
-            if result.exitCode != 0 {
-                throw ExitCode(result.exitCode)
-            }
+    static func writeCommandResult(
+        _ result: SSHResult,
+        stdout: FileHandle = .standardOutput,
+        stderr: FileHandle = .standardError
+    ) throws {
+        try stdout.write(contentsOf: result.outputData)
+        try stderr.write(contentsOf: result.errorData)
+        if result.exitCode != 0 {
+            throw ExitCode(result.exitCode)
         }
     }
 

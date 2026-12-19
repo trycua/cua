@@ -279,9 +279,33 @@ impl Dispatch {
         Some(PendingRelease(()))
     }
 
+    /// A native adapter can share its original save/restore transaction
+    /// across calls. This observation never substitutes for validation.
+    pub fn focus_guard(&self) -> Option<(Mode, Window)> {
+        let owner = self.owner.as_ref()?;
+        desktop()
+            .lock()
+            .loan
+            .as_ref()
+            .filter(|l| Arc::ptr_eq(owner, &l.owner))
+            .map(|l| (l.mode, l.target))
+    }
+
     /// Check cancellation without extending the native input idle deadline.
+    /// An activation can race the deadline worker while still Acquiring.
     pub fn check(&self) -> Result<()> {
-        if let Some(why) = self.owner.as_ref().and_then(|o| o.stopped.get()) {
+        let Some(owner) = &self.owner else {
+            return Ok(());
+        };
+        if let Some(loan) = desktop()
+            .lock()
+            .loan
+            .as_mut()
+            .filter(|l| Arc::ptr_eq(owner, &l.owner))
+        {
+            loan.expire(Instant::now());
+        }
+        if let Some(why) = owner.stopped.get() {
             bail!("input interrupted: {why}");
         }
         Ok(())
@@ -461,6 +485,11 @@ impl Worker {
                     && (mode == Mode::Background) == (loan.mode == Mode::Background),
                 "prior desktop action has not released focus"
             );
+            if mode == Mode::Background && loan.prior != prior {
+                loan.revoke("the original background focus changed");
+                hub.notify();
+                bail!("input interrupted: the original background focus changed");
+            }
             loan.busy = true;
         } else {
             state.loan = Some(Loan {

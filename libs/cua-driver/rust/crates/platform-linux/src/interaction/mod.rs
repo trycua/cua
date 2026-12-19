@@ -260,11 +260,18 @@ pub fn with_x11_foreground<T>(
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, ForegroundReport)> {
     use crate::input::{focus_guard::FocusSnapshot, foreground};
-    use cua_driver_core::desktop_state::{Mode, Window, Worker};
+    use cua_driver_core::desktop_state::{Dispatch, Mode, Window, Worker};
     let _transaction = (mode == RestoreMode::RestorePrevious)
         .then(hold_transaction)
         .transpose()?;
-    let prior = if mode == RestoreMode::RestorePrevious {
+    let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
+    let target = Window {
+        pid: target_pid.unwrap_or_default(),
+        id: xid,
+    };
+    let retained = matches!(Dispatch::current().focus_guard(),
+        Some((Mode::Active | Mode::Borrowed, window)) if window == target);
+    let prior = if !retained && mode == RestoreMode::RestorePrevious {
         Some(FocusSnapshot::capture().ok_or_else(|| {
             anyhow::anyhow!(
                 "{}: the prior X11 focus could not be read, so nothing was focused",
@@ -273,11 +280,6 @@ pub fn with_x11_foreground<T>(
         })?)
     } else {
         None
-    };
-    let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
-    let target = Window {
-        pid: target_pid.unwrap_or_default(),
-        id: xid,
     };
     let saved = prior
         .as_ref()
@@ -310,7 +312,8 @@ pub fn with_x11_foreground<T>(
         },
     )?;
     // Never re-activate after a loss, even between two SDK calls.
-    let activated = foreground::activate(xid, opts, worker.first)?;
+    let may_activate = worker.first && saved.id != xid;
+    let activated = foreground::activate(xid, opts, may_activate)?;
     admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
     activated.validate(&worker)?;
     let value = worker.run(body)?;

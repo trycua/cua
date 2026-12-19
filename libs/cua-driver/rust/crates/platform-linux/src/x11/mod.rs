@@ -171,19 +171,23 @@ pub(crate) fn list_windows_on(
         if !window_is_listable(source, &title) {
             continue;
         }
+        // These replies are independent. Queue them before waiting for
+        // the class to avoid a round trip per field on every live check.
+        let attributes = conn.get_window_attributes(xid)?;
+        let geometry = conn.get_geometry(xid)?;
+        let translated = conn.translate_coordinates(xid, root, 0, 0)?;
         let app_name = get_window_class(conn, xid)
             .map(|(instance, class)| if class.is_empty() { instance } else { class })
             .unwrap_or_default();
-        let is_on_screen = conn
-            .get_window_attributes(xid)
+        let is_on_screen = attributes
+            .reply()
             .ok()
-            .and_then(|cookie| cookie.reply().ok())
             .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE);
 
-        let geom = conn.get_geometry(xid)?.reply().ok();
+        let geom = geometry.reply().ok();
         let (x, y, w, h) = if let Some(g) = geom {
             // Translate to root coordinates.
-            let trans = conn.translate_coordinates(xid, root, 0, 0)?.reply().ok();
+            let trans = translated.reply().ok();
             let (rx, ry) = trans
                 .map(|t| (t.dst_x as i32, t.dst_y as i32))
                 .unwrap_or((0, 0));
@@ -497,6 +501,10 @@ pub fn transient_for(xid: u64) -> Option<u64> {
     let xid = u32::try_from(xid).ok()?;
     let (conn, screen_num) = RustConnection::connect(None).ok()?;
     let root = conn.setup().roots[screen_num].root;
+    transient_for_on(&conn, root, xid)
+}
+
+fn transient_for_on(conn: &RustConnection, root: Window, xid: Window) -> Option<u64> {
     let reply = conn
         .get_property(
             false,
@@ -511,6 +519,19 @@ pub fn transient_for(xid: u64) -> Option<u64> {
         .ok()?;
     let owner = reply.value32()?.next()?;
     (owner != 0 && owner != root).then_some(u64::from(owner))
+}
+
+/// Read one inventory for a surface observation. Resolve cross-process
+/// transients on the same connection, keeping the existing owner-chain rule.
+pub(crate) fn observation_windows(pid: u32) -> Result<Vec<WindowInfo>> {
+    let (conn, screen) = RustConnection::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let all = list_windows_on(&conn, root, None)?;
+    let mut windows: Vec<_> = all.iter().filter(|w| w.pid == Some(pid)).cloned().collect();
+    windows.extend(list_cross_pid_transient_windows_with(pid, all, |id| {
+        transient_for_on(&conn, root, u32::try_from(id).ok()?)
+    }));
+    Ok(windows)
 }
 
 /// Windows NOT owned by `pid` whose `WM_TRANSIENT_FOR` chain (bounded to

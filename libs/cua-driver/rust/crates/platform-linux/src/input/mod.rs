@@ -2327,14 +2327,9 @@ pub fn popup_window_info(xid: u64) -> Option<PopupWindow> {
 /// Mapped popups on the screen right now (bottom to top), for a caller that
 /// wants "the menu that is open" without a window id.
 pub fn mapped_popup_windows() -> Vec<PopupWindow> {
-    let Ok(display) = open_display() else {
-        return Vec::new();
-    };
-    let popups = mapped_popups(display);
-    unsafe {
-        x11::xlib::XCloseDisplay(display);
-    }
-    popups
+    focus_guard::X::open()
+        .map(|x| x.popup_windows())
+        .unwrap_or_default()
 }
 
 /// `_NET_WM_WINDOW_TYPE` says the popup is a tooltip / notification / DND
@@ -3424,6 +3419,15 @@ fn restore_focus_state(display: *mut x11::xlib::Display, saved: &SavedFocus) {
     // XSync orders the final button release and our focus read. If nothing
     // changed, the desktop event subscription still covers late activation.
     unsafe { x11::xlib::XSync(display, 0) };
+    use cua_driver_core::desktop_state::{Dispatch, Mode};
+    // An outer background guard owns both compensation and the decision
+    // to yield to a user switch. Never race it with an Xlib reactivation.
+    if matches!(
+        Dispatch::current().focus_guard(),
+        Some((Mode::Background, _))
+    ) {
+        return;
+    }
     if let Some(prev) = saved.ewmh_active {
         if ewmh_active_window(display) == Some(prev) {
             return;

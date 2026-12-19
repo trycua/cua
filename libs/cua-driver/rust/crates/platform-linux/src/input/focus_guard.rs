@@ -69,7 +69,7 @@ pub(super) struct X {
 }
 
 impl X {
-    fn open() -> Result<Self> {
+    pub(super) fn open() -> Result<Self> {
         Self::connect(false)
     }
 
@@ -269,6 +269,37 @@ impl X {
             .filter_map(|(w, c)| c.reply().ok().map(|a| (w, a)))
             .filter(|(_, a)| a.override_redirect && a.map_state == MapState::VIEWABLE)
             .map(|(w, _)| w)
+            .collect()
+    }
+
+    pub(super) fn popup_windows(&self) -> Vec<super::PopupWindow> {
+        self.mapped_popups()
+            .into_iter()
+            .filter_map(|w| {
+                let g = self.conn.get_geometry(w).ok()?.reply().ok()?;
+                if g.width <= 1 || g.height <= 1 {
+                    return None;
+                }
+                let owner = self.window_pid(w).or_else(|| {
+                    self.conn
+                        .query_tree(w)
+                        .ok()?
+                        .reply()
+                        .ok()?
+                        .children
+                        .into_iter()
+                        .find_map(|child| self.window_pid(child))
+                });
+                Some(super::PopupWindow {
+                    window: w.into(),
+                    x: g.x.into(),
+                    y: g.y.into(),
+                    width: g.width.into(),
+                    height: g.height.into(),
+                    title: self.window_title(w),
+                    pid: owner,
+                })
+            })
             .collect()
     }
 
@@ -617,13 +648,16 @@ impl FocusSnapshot {
     /// Record the current state. `None` when there is no usable X display
     /// (the guard then degrades to a no-op rather than failing the action).
     pub fn capture() -> Option<Self> {
-        let x = X::open().ok()?;
+        Some(Self::capture_on(&X::open().ok()?))
+    }
+
+    fn capture_on(x: &X) -> Self {
         let (core_focus, revert_to) = x.core_focus();
         let active = x.active_window();
         let previous_owner = active
             .or_else(|| (core_focus > 1).then_some(core_focus))
             .and_then(|w| x.owner_pid(w));
-        Some(Self {
+        Self {
             captured: Instant::now(),
             core_focus,
             revert_to,
@@ -632,7 +666,7 @@ impl FocusSnapshot {
             popups: x.mapped_popups().into_iter().collect(),
             clients: x.client_list().into_iter().collect(),
             previous_owner,
-        })
+        }
     }
 
     /// What moved since capture. PointerRoot (1) / None (0) focus and a
@@ -700,14 +734,16 @@ impl FocusSnapshot {
     }
 
     pub fn restore_if_changed(&self, target_pid: Option<u32>) -> FocusGuardReport {
-        self.restore_guarded(target_pid, true).unwrap_or_default()
+        X::open()
+            .map(|x| self.restore_guarded(&x, target_pid, true))
+            .unwrap_or_default()
     }
 
     pub(crate) fn restore_after_foreground(
         &self,
         target_pid: Option<u32>,
     ) -> Option<FocusGuardReport> {
-        self.restore_guarded(target_pid, false)
+        Some(self.restore_guarded(&X::open().ok()?, target_pid, false))
     }
 
     pub(crate) fn menu_after(&self, target: Window, pid: Option<u32>) -> Option<u32> {
@@ -755,26 +791,25 @@ impl FocusSnapshot {
             })
     }
 
-    fn restore_guarded(&self, target_pid: Option<u32>, same_app: bool) -> Option<FocusGuardReport> {
+    fn restore_guarded(&self, x: &X, target_pid: Option<u32>, same_app: bool) -> FocusGuardReport {
         let started = Instant::now();
-        let x = X::open().ok()?;
         let mut report = FocusGuardReport::default();
-        let mut changes = self.diff(&x, !same_app);
-        let mut new_clients = self.new_clients(&x);
-        let own_window = self.own_new_window(&x, target_pid, &new_clients);
+        let mut changes = self.diff(x, !same_app);
+        let mut new_clients = self.new_clients(x);
+        let own_window = self.own_new_window(x, target_pid, &new_clients);
         // A just-created toplevel may still be waiting for the WM to map
         // it. Only an actual new window needs this longer guard.
         if same_app && changes.is_empty() && !new_clients.is_empty() && own_window.is_none() {
             desktop().confirm(
                 crate::interaction::operation_deadline(MAPPING_GUARD),
                 || {
-                    changes = self.diff(&x, false);
-                    new_clients = self.new_clients(&x);
+                    changes = self.diff(x, false);
+                    new_clients = self.new_clients(x);
                     !changes.is_empty() || new_clients.is_empty()
                 },
             );
         }
-        let new_popups = self.new_popups(&x, target_pid.filter(|_| !same_app));
+        let new_popups = self.new_popups(x, target_pid.filter(|_| !same_app));
         if !new_popups.is_empty() {
             report.grab_held_by = new_popups
                 .iter()
@@ -785,7 +820,7 @@ impl FocusSnapshot {
         if changes.is_empty() {
             report.same_app_window = own_window;
             report.elapsed_ms = started.elapsed().as_millis() as u64;
-            return Some(report);
+            return report;
         }
         report.changed = true;
         report.changes = changes;
@@ -794,12 +829,12 @@ impl FocusSnapshot {
         // focus: the focus may still be restored below, but the new window is
         // the action's effect and is reported as such.
         if report.same_app_window.is_none() {
-            report.same_app_window = self.any_new_window_of(&x, target_pid, &new_clients);
+            report.same_app_window = self.any_new_window_of(x, target_pid, &new_clients);
         }
 
         // The action closed the window that held the focus (Escape / OK on
         // a dialog): nothing to restore to, the WM already moved on.
-        let focus_window = self.current_focus_window(&x);
+        let focus_window = self.current_focus_window(x);
         let closed = self
             .previous_focus_window()
             .filter(|w| !x.window_viewable(*w));
@@ -818,9 +853,9 @@ impl FocusSnapshot {
             && x.core_focus().0 == self.core_focus
             && x.stacking_top() == self.stacking_top
             && x.active_window() != self.active;
-        if same_app && !wm_only && self.user_switched(&x, target_pid, new_owner) {
+        if same_app && !wm_only && self.user_switched(x, target_pid, new_owner) {
             report.elapsed_ms = started.elapsed().as_millis() as u64;
-            return Some(report);
+            return report;
         }
         match guard_restore(
             closed.is_some(),
@@ -838,7 +873,7 @@ impl FocusSnapshot {
                     focused: true,
                 });
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
-                return Some(report);
+                return report;
             }
             GuardRestore::ModalOfPrior => {
                 let (prior, window) =
@@ -850,7 +885,7 @@ impl FocusSnapshot {
                     focused: true,
                 });
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
-                return Some(report);
+                return report;
             }
             GuardRestore::SameAppDialog => {
                 let window = focus_window.unwrap_or(0);
@@ -860,11 +895,11 @@ impl FocusSnapshot {
                     focused: true,
                 });
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
-                return Some(report);
+                return report;
             }
             GuardRestore::GrabHeld => {
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
-                return Some(report);
+                return report;
             }
             GuardRestore::Restore => {}
         }
@@ -875,8 +910,8 @@ impl FocusSnapshot {
         let before = desktop().snapshot();
         let expected = self.previous();
         let focus_changed = x.active_window() != self.active || x.core_focus().0 != self.core_focus;
-        if self.reassert(&x, wm_only) {
-            let verified = || self.diff(&x, true).is_empty();
+        if self.reassert(x, wm_only) {
+            let verified = || self.diff(x, true).is_empty();
             let end = Instant::now() + RESTORE_LIMIT;
             report.restored = if focus_changed && expected.id != 0 {
                 desktop().confirm_focus(before, expected, end, verified)
@@ -891,7 +926,7 @@ impl FocusSnapshot {
             );
         }
         report.elapsed_ms = started.elapsed().as_millis() as u64;
-        Some(report)
+        report
     }
 
     /// The topmost freshly mapped toplevel of the target pid, when the target
@@ -963,9 +998,12 @@ pub fn guarded<T>(
     target_pid: Option<u32>,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<FocusGuardReport>)> {
-    let Some(saved) = FocusSnapshot::capture() else {
-        return Ok((body()?, None));
+    let x = match X::open() {
+        Ok(x) => x,
+        Err(error) if Dispatch::current().focus_guard().is_some() => return Err(error),
+        Err(_) => return Ok((body()?, None)),
     };
+    let saved = FocusSnapshot::capture_on(&x);
     let dispatch = Dispatch::current();
     let target = DesktopWindow {
         pid: target_pid.unwrap_or_default(),
@@ -994,7 +1032,7 @@ pub fn guarded<T>(
                     || (current.is_some() && current == target_pid))
                 && !saved.user_switched(&x, target_pid, current)
             {
-                let report = saved.restore_if_changed(target_pid);
+                let report = saved.restore_guarded(&x, target_pid, true);
                 if report.changed
                     && !report.restored
                     && report.grab_held_by.is_none()
@@ -1007,7 +1045,6 @@ pub fn guarded<T>(
             Ok(())
         }
     })?;
-    let x = X::open()?;
     worker.validate(|| {
         anyhow::ensure!(
             saved.current_focus_window(&x) == saved.previous_focus_window(),
@@ -1025,7 +1062,7 @@ pub fn guarded<T>(
     restore_after(
         Some(saved),
         || worker.run(body),
-        |s| s.restore_if_changed(target_pid),
+        |s| s.restore_guarded(&x, target_pid, true),
     )
 }
 

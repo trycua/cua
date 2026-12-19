@@ -639,55 +639,40 @@ fn app_popup(popup: &crate::input::PopupWindow, pid: u32) -> bool {
 }
 
 fn window_overlays(pid: u32, xid: u64) -> WindowOverlays {
+    let windows = crate::x11::observation_windows(pid).unwrap_or_default();
+    let bounds = |w: &crate::x11::WindowInfo| (w.x, w.y, w.width, w.height);
     let mut out = WindowOverlays {
-        window_rect: crate::x11::window_info(xid).map(|w| (w.x, w.y, w.width, w.height)),
+        window_rect: windows
+            .iter()
+            .find(|w| w.xid == xid && w.width != 0 && w.height != 0)
+            .map(bounds)
+            .or_else(|| crate::x11::window_info(xid).as_ref().map(bounds)),
         ..Default::default()
     };
-    let over = |rect: (i32, i32, u32, u32)| {
+    let over = |rect| {
         out.window_rect
             .is_some_and(|target| rects_intersect(rect, target))
     };
     let mut covers = false;
-    for window in crate::x11::list_windows(Some(pid)) {
+    for window in windows {
         if window.xid == xid || !window.is_on_screen || window.width == 0 || window.height == 0 {
             continue;
         }
         let Some(owner) = crate::x11::transient_for(window.xid) else {
             continue;
         };
-        covers |= over((window.x, window.y, window.width, window.height));
-        out.dialogs.push(json!({
+        covers |= over(bounds(&window));
+        let mut dialog = json!({
             "window_id": window.xid,
             "title": window.title,
             "transient_for": owner,
             "modal": crate::x11::window_is_modal(window.xid),
             "bounds": { "x": window.x, "y": window.y, "width": window.width, "height": window.height },
-        }));
-    }
-    // A dialog/plugin window can legitimately run as a DIFFERENT process than
-    // the application it belongs to (GIMP's separate-process export dialogs,
-    // LibreOffice's Document Recovery dialog under a distinct soffice.bin).
-    // Exact-pid matching above would make such a window invisible even though
-    // it is unambiguously this application's own popup. WM_TRANSIENT_FOR
-    // resolving to one of pid's own windows is the correlation signal (see
-    // `list_cross_pid_transient_windows`); such entries are tagged with
-    // `owning_pid` so callers can tell it apart from a same-process dialog.
-    for window in crate::x11::list_cross_pid_transient_windows(pid) {
-        if window.xid == xid || !window.is_on_screen || window.width == 0 || window.height == 0 {
-            continue;
+        });
+        if window.pid != Some(pid) {
+            dialog["owning_pid"] = json!(window.pid);
         }
-        let Some(owner) = crate::x11::transient_for(window.xid) else {
-            continue;
-        };
-        covers |= over((window.x, window.y, window.width, window.height));
-        out.dialogs.push(json!({
-            "window_id": window.xid,
-            "title": window.title,
-            "transient_for": owner,
-            "modal": crate::x11::window_is_modal(window.xid),
-            "bounds": { "x": window.x, "y": window.y, "width": window.width, "height": window.height },
-            "owning_pid": window.pid,
-        }));
+        out.dialogs.push(dialog);
     }
     for mut popup in crate::input::mapped_popup_windows() {
         if popup.window == xid || !app_popup(&popup, pid) {

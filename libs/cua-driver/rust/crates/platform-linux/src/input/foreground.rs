@@ -247,34 +247,9 @@ fn pid_window_set(x: &X11, pid: Option<u32>) -> Vec<WindowEntry> {
         })
         .collect();
     set.extend(
-        x.mapped_popups()
+        x.popup_windows()
             .into_iter()
-            .filter(|w| !crate::overlay::is_x11_overlay_window(*w))
-            .filter_map(|w| {
-                let g = x.conn.get_geometry(w).ok()?.reply().ok()?;
-                if g.width <= 1 || g.height <= 1 {
-                    return None;
-                }
-                let owner = x.window_pid(w).or_else(|| {
-                    x.conn
-                        .query_tree(w)
-                        .ok()?
-                        .reply()
-                        .ok()?
-                        .children
-                        .into_iter()
-                        .find_map(|child| x.window_pid(child))
-                });
-                Some(super::PopupWindow {
-                    window: w.into(),
-                    x: g.x.into(),
-                    y: g.y.into(),
-                    width: g.width.into(),
-                    height: g.height.into(),
-                    title: x.window_title(w),
-                    pid: owner,
-                })
-            })
+            .filter(|p| !crate::overlay::is_x11_overlay_window(p.window as Window))
             .filter(|p| pid.is_none() || p.pid.is_none() || p.pid == pid)
             .map(|p| WindowEntry {
                 window: p.window,

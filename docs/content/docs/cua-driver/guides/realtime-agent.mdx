@@ -44,8 +44,8 @@ cursor overlay.
 Four mechanisms remove the dead waits that slow down naive screenshot-and-click
 loops:
 
-- **One round-trip per batch.** Instead of calling `screenshot`, `click`,
-  `screenshot`, `type_text`, `screenshot`, the model sends every known step in
+- **One round-trip per batch.** Instead of interleaving separate capture,
+  click, capture, type, and capture turns, the model sends every known step in
   one `computer` call (up to 12 actions) and gets the updated view back with
   the receipts.
 - **Continuous window watch.** The server watches the target window directly

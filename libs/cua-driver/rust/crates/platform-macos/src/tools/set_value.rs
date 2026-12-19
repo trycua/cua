@@ -33,9 +33,9 @@ use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
-    copy_action_names, copy_bool_attr, copy_children, copy_number_attr, copy_string_attr,
-    copy_url_attr, kAXErrorSuccess, perform_action, set_number_attr, set_range_attr,
-    set_string_attr, AXUIElementRef,
+    copy_action_names, copy_bool_attr, copy_children, copy_children_checked, copy_number_attr,
+    copy_string_attr, copy_url_attr, kAXErrorSuccess, perform_action, set_number_attr,
+    set_range_attr, set_string_attr, AXUIElementRef,
 };
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
@@ -1947,10 +1947,33 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
     }
 }
 
-/// Whether pressing `element` would open a Chromium or Electron `<select>`
-/// menu: an `AXPopUpButton` inside web content of a Chromium renderer. The
-/// browser's own toolbar popups have no web-area ancestor and do not match.
-pub(super) fn is_chromium_web_select(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
+/// Whether a popup button carries its options as AX children. A `<select>`
+/// does, open or closed. A page-drawn dropdown (`<button aria-haspopup>`) is
+/// also an `AXPopUpButton` in Chromium but has none: its list is ordinary page
+/// content, so opening it raises nothing. Unreadable children count as menu
+/// children, so a `<select>` the read missed is still refused.
+// shortcut: a <select> with no <option> looks page-drawn here; add a DOM check if that ever matters.
+fn popup_has_menu_children(popup: AXUIElementRef) -> bool {
+    let Ok(children) = (unsafe { copy_children_checked(popup) }) else {
+        return true;
+    };
+    let mut found = false;
+    for child in children {
+        let role = unsafe { copy_string_attr(child, "AXRole") }.unwrap_or_default();
+        found |= is_menu_child_role(&role);
+        unsafe { CFRelease(child as _) };
+    }
+    found
+}
+
+fn is_menu_child_role(role: &str) -> bool {
+    matches!(role, "AXMenu" | "AXMenuItem")
+}
+
+/// Whether `element` is an `AXPopUpButton` inside web content of a Chromium or
+/// Electron renderer: a `<select>`, or a page-drawn dropdown. The browser's own
+/// toolbar popups have no web-area ancestor and do not match.
+fn is_chromium_web_popup(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
     unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
         && super::type_text::is_chromium_embedder(pid)
         && super::type_text::target_in_web_area(
@@ -2019,7 +2042,7 @@ impl std::error::Error for PopupMenuWouldRaise {}
 /// Refusal for a background press or show-menu on `element` when it would
 /// open a popup menu that raises the window: a Chromium `<select>` always
 /// (its window stays raised), any other popup button while another app's
-/// window covers its window.
+/// window covers its window. A Chromium page-drawn dropdown is never refused.
 pub(super) fn background_popup_open_refusal(
     pid: i32,
     window_id: u32,
@@ -2029,13 +2052,11 @@ pub(super) fn background_popup_open_refusal(
     if unsafe { copy_string_attr(element, "AXRole") }.as_deref() != Some("AXPopUpButton") {
         return None;
     }
-    if is_chromium_web_select(pid, window_id, element) {
-        return Some(chromium_select_open_refusal(
-            pid,
-            window_id,
-            element_index,
-            element,
-        ));
+    if is_chromium_web_popup(pid, window_id, element) {
+        // A page-drawn dropdown opens its list in the page, which raises no
+        // window even when another app's window covers the browser.
+        return popup_has_menu_children(element)
+            .then(|| chromium_select_open_refusal(pid, window_id, element_index, element));
     }
     if popup_menu_is_open(element) || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
     {
@@ -3167,6 +3188,14 @@ fn hex_digit(n: u8) -> char {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_menu_roles_mark_a_popup_as_a_native_select() {
+        assert!(super::is_menu_child_role("AXMenu"));
+        assert!(super::is_menu_child_role("AXMenuItem"));
+        assert!(!super::is_menu_child_role("AXStaticText"));
+        assert!(!super::is_menu_child_role(""));
+    }
+
     use super::{
         apply_surface_trust, apply_verification_label, blank_ax_value_terminal, calc_cell_record,
         classify_write, commit_written_value, file_name_needs_rename, honest_verdict,

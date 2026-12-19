@@ -15,6 +15,7 @@ implementations, testkit, and helper crates.
 | `platform-linux` | Linux AT-SPI, X11/Wayland, capture, and input support |
 | `cua-driver-testkit` | Test-only helpers for spawning the daemon and parsing responses |
 | `cua-driver-uia` | Windows UIAccess worker |
+| `cua-driver-shell-launch` | One-shot Windows shell helper embedded in the SDK |
 | `cursor-overlay` | Cross-platform semantic cursor renderer and bounded compiled-theme loader |
 | `cursor-theme-cli` | Short-lived dotLottie validation, compilation, preview, and installation sidecar |
 
@@ -31,6 +32,22 @@ cargo build -p cua-driver --release
 The Python wrapper and install scripts expect the built binary at
 `target/<profile>/cua-driver` (or `cua-driver.exe` on Windows), unless
 `CUA_DRIVER_BINARY` is set.
+
+To build the Windows SDK for embedded hosts, build its helper first for the
+same target. For example, from this directory in PowerShell:
+
+```powershell
+$target = "x86_64-pc-windows-msvc" # or aarch64-pc-windows-msvc
+cargo build --locked --release --target $target -p cua-driver-shell-launch
+$env:CUA_DRIVER_SHELL_HELPER = (Resolve-Path "target/$target/release/cua-driver-shell-launch.exe").Path
+cargo build --locked --release --target $target -p cua-driver-sdk
+```
+
+The release workflow signs the helper before embedding it. Distribute the
+resulting SDK DLL as usual; no helper needs installing on PATH. The build
+variable is not consulted at runtime. A build without the image refuses
+shell launches in elevated embedded hosts. The standalone CLI does not need
+this step because it already implements the same private helper entry point.
 
 ## Formatting
 

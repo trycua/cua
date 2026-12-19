@@ -1,0 +1,363 @@
+{
+  "upstream-added-base": {
+    "summary": {
+      "failed": 11,
+      "passed": 4,
+      "total": 15,
+      "collected": 39,
+      "deselected": 24
+    },
+    "cases": [
+      {
+        "id": "test_computer_use_cua_0_10_permissions.py::test_embedded_daemon_ensure_alive_restarts_only_a_dead_process",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_computer_use_cua_0_10_permissions.py::test_session_reconnect_revives_a_dead_embedded_daemon_before_the_proxy",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_computer_use_delivery_ladder.py::test_closed_session_error_classifies_mcp_connection_closed",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_computer_use_delivery_ladder.py::test_call_tool_reconnects_on_mcp_connection_closed",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_computer_use_mcp_crash.py::test_mcp_crash_recovers_reads_without_replaying_mutations[list_apps]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_computer_use_mcp_crash.py::test_mcp_crash_recovers_reads_without_replaying_mutations[click]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_computer_use_mcp_crash.py::test_mcp_application_error_is_not_a_closed_transport",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[idle-eof-list_windows]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[idle-eof-click]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[lost-response-list_windows]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[lost-response-click]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error0-True]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error1-False]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error2-False]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error3-False]",
+        "status": "PASS"
+      }
+    ]
+  },
+  "upstream-added-head": {
+    "summary": {
+      "passed": 15,
+      "total": 15,
+      "collected": 39,
+      "deselected": 24
+    },
+    "cases": [
+      {
+        "id": "test_computer_use_cua_0_10_permissions.py::test_embedded_daemon_ensure_alive_restarts_only_a_dead_process",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_cua_0_10_permissions.py::test_session_reconnect_revives_a_dead_embedded_daemon_before_the_proxy",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_delivery_ladder.py::test_closed_session_error_classifies_mcp_connection_closed",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_delivery_ladder.py::test_call_tool_reconnects_on_mcp_connection_closed",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_crash.py::test_mcp_crash_recovers_reads_without_replaying_mutations[list_apps]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_crash.py::test_mcp_crash_recovers_reads_without_replaying_mutations[click]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_crash.py::test_mcp_application_error_is_not_a_closed_transport",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[idle-eof-list_windows]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[idle-eof-click]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[lost-response-list_windows]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_sdk_eof_recovers_without_replaying_mutations[lost-response-click]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error0-True]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error1-False]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error2-False]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_computer_use_mcp_recovery.py::test_only_sdk_connection_closed_enters_recovery[error3-False]",
+        "status": "PASS"
+      }
+    ]
+  },
+  "independent-base": {
+    "summary": {
+      "passed": 7,
+      "failed": 18,
+      "total": 25,
+      "collected": 25
+    },
+    "cases": [
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[list_windows--32602]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[list_windows--32603]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[list_windows--32001]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[type_text--32602]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[type_text--32603]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[type_text--32001]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_cursor_position]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_displays]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_screen_size]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_window_state]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[list_apps]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[list_windows]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[click]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[type_text]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[key_press]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[run_steps]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[unknown_future_tool]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_failed_recreation_never_replays[list_windows]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_failed_recreation_never_replays[type_text]",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_failed_recreation_preserves_mutation_uncertainty",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_read_repeated_connection_loss_is_bounded",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutation_losses_on_separate_calls_are_not_automatic_replays",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_timeout_marks_suspect_recovers_before_next_read_without_replay",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_error_daemon_proxy_text_must_not_trigger_cli_fallback",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_sdk_installed_after_module_import_is_recognized",
+        "status": "FAIL"
+      }
+    ]
+  },
+  "independent-head": {
+    "summary": {
+      "passed": 22,
+      "failed": 3,
+      "total": 25,
+      "collected": 25
+    },
+    "cases": [
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[list_windows--32602]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[list_windows--32603]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[list_windows--32001]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[type_text--32602]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[type_text--32603]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_errors_propagate_without_reconnect[type_text--32001]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_cursor_position]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_displays]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_screen_size]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[get_window_state]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[list_apps]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_all_whitelisted_reads_retry_once_only[list_windows]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[click]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[type_text]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[key_press]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[run_steps]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutations_and_unknown_tools_not_replayed[unknown_future_tool]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_failed_recreation_never_replays[list_windows]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_failed_recreation_never_replays[type_text]",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_failed_recreation_preserves_mutation_uncertainty",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_read_repeated_connection_loss_is_bounded",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_mutation_losses_on_separate_calls_are_not_automatic_replays",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_timeout_marks_suspect_recovers_before_next_read_without_replay",
+        "status": "PASS"
+      },
+      {
+        "id": "test_independent_safety.py::test_unrelated_mcp_error_daemon_proxy_text_must_not_trigger_cli_fallback",
+        "status": "FAIL"
+      },
+      {
+        "id": "test_independent_safety.py::test_sdk_installed_after_module_import_is_recognized",
+        "status": "FAIL"
+      }
+    ]
+  }
+}

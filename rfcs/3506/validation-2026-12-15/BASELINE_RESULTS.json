@@ -1,0 +1,1346 @@
+[
+  {
+    "run": "base-nofault-a-1-primary",
+    "mode": "nofault",
+    "payload": "a",
+    "physical_mutations": 2,
+    "wire_connections": 1,
+    "first_exception": null,
+    "first_code": null,
+    "first_caller_return_ns": 353474698859789,
+    "state_at_return": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353474689791362
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353471918933639
+      }
+    },
+    "settled_ns": 353475099137587,
+    "state_after_settlement": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353474689791362
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353471918933639
+      }
+    },
+    "result_file": "rawlogs/base-nofault-a-1-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 3,
+      "key-released": 3
+    },
+    "key_targets": {
+      "A": 6
+    },
+    "receiver_completion_ns": 353474689772396,
+    "fault_initiation_ns": null,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-nofault-a-2-primary",
+    "mode": "nofault",
+    "payload": "a",
+    "physical_mutations": 2,
+    "wire_connections": 1,
+    "first_exception": null,
+    "first_code": null,
+    "first_caller_return_ns": 353474695060440,
+    "state_at_return": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353474686496558
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353471919298782
+      }
+    },
+    "settled_ns": 353475095271243,
+    "state_after_settlement": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353474686496558
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353471919298782
+      }
+    },
+    "result_file": "rawlogs/base-nofault-a-2-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 3,
+      "key-released": 3
+    },
+    "key_targets": {
+      "A": 6
+    },
+    "receiver_completion_ns": 353474686477953,
+    "fault_initiation_ns": null,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-nofault-a-3-primary",
+    "mode": "nofault",
+    "payload": "a",
+    "physical_mutations": 2,
+    "wire_connections": 1,
+    "first_exception": null,
+    "first_code": null,
+    "first_caller_return_ns": 353485399427035,
+    "state_at_return": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353485389956806
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353482628419587
+      }
+    },
+    "settled_ns": 353485799674226,
+    "state_after_settlement": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353485389956806
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353482628419587
+      }
+    },
+    "result_file": "rawlogs/base-nofault-a-3-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 3,
+      "key-released": 3
+    },
+    "key_targets": {
+      "A": 6
+    },
+    "receiver_completion_ns": 353485389931078,
+    "fault_initiation_ns": null,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-nofault-wxy-1-primary",
+    "mode": "nofault",
+    "payload": "wxy",
+    "physical_mutations": 2,
+    "wire_connections": 1,
+    "first_exception": null,
+    "first_code": null,
+    "first_caller_return_ns": 353485513421578,
+    "state_at_return": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353485505208221
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353482729801833
+      }
+    },
+    "settled_ns": 353485913610751,
+    "state_after_settlement": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353485505208221
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353482729801833
+      }
+    },
+    "result_file": "rawlogs/base-nofault-wxy-1-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 7,
+      "key-released": 7
+    },
+    "key_targets": {
+      "A": 14
+    },
+    "receiver_completion_ns": 353485505187863,
+    "fault_initiation_ns": null,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-nofault-wxy-2-primary",
+    "mode": "nofault",
+    "payload": "wxy",
+    "physical_mutations": 2,
+    "wire_connections": 1,
+    "first_exception": null,
+    "first_code": null,
+    "first_caller_return_ns": 353496204894115,
+    "state_at_return": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353493409406912
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353493407451523
+      }
+    },
+    "settled_ns": 353496605089862,
+    "state_after_settlement": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353496258347487
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353493407451523
+      }
+    },
+    "result_file": "rawlogs/base-nofault-wxy-2-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 7,
+      "key-released": 7
+    },
+    "key_targets": {
+      "A": 14
+    },
+    "receiver_completion_ns": 353496258331988,
+    "fault_initiation_ns": null,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": false
+  },
+  {
+    "run": "base-nofault-wxy-3-primary",
+    "mode": "nofault",
+    "payload": "wxy",
+    "physical_mutations": 2,
+    "wire_connections": 1,
+    "first_exception": null,
+    "first_code": null,
+    "first_caller_return_ns": 353496295010473,
+    "state_at_return": {
+      "A": {
+        "text": "",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353493505884020
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353493505884231
+      }
+    },
+    "settled_ns": 353496695230705,
+    "state_after_settlement": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353496354638607
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353493505884231
+      }
+    },
+    "result_file": "rawlogs/base-nofault-wxy-3-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 7,
+      "key-released": 7
+    },
+    "key_targets": {
+      "A": 14
+    },
+    "receiver_completion_ns": 353496354622958,
+    "fault_initiation_ns": null,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": false
+  },
+  {
+    "run": "base-terminate-a-1-primary",
+    "mode": "terminate",
+    "payload": "a",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": {
+      "type": "MCPError",
+      "module": "mcp.shared.exceptions",
+      "message": "Connection closed"
+    },
+    "first_code": null,
+    "first_caller_return_ns": 353440450866391,
+    "state_at_return": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353440426453374
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353437656137741
+      }
+    },
+    "settled_ns": 353440851168302,
+    "state_after_settlement": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353440426453374
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353437656137741
+      }
+    },
+    "result_file": "rawlogs/base-terminate-a-1-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "explicit-reconnect-fresh-read",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 4,
+      "key-released": 4
+    },
+    "key_targets": {
+      "A": 8
+    },
+    "receiver_completion_ns": 353440426434259,
+    "fault_initiation_ns": 353440446790375,
+    "subsequent_read_success": false,
+    "classification": "FAIL",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-terminate-a-2-primary",
+    "mode": "terminate",
+    "payload": "a",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": {
+      "type": "MCPError",
+      "module": "mcp.shared.exceptions",
+      "message": "Connection closed"
+    },
+    "first_code": null,
+    "first_caller_return_ns": 353440443399911,
+    "state_at_return": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353440419909881
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353437624709449
+      }
+    },
+    "settled_ns": 353440843583090,
+    "state_after_settlement": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353440419909881
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353437624709449
+      }
+    },
+    "result_file": "rawlogs/base-terminate-a-2-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "explicit-reconnect-fresh-read",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 4,
+      "key-released": 4
+    },
+    "key_targets": {
+      "A": 8
+    },
+    "receiver_completion_ns": 353440419878813,
+    "fault_initiation_ns": 353440439968190,
+    "subsequent_read_success": false,
+    "classification": "FAIL",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-terminate-a-3-primary",
+    "mode": "terminate",
+    "payload": "a",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": {
+      "type": "MCPError",
+      "module": "mcp.shared.exceptions",
+      "message": "Connection closed"
+    },
+    "first_code": null,
+    "first_caller_return_ns": 353451870505425,
+    "state_at_return": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353451847370910
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353449081783469
+      }
+    },
+    "settled_ns": 353452270709724,
+    "state_after_settlement": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353451847370910
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353449081783469
+      }
+    },
+    "result_file": "rawlogs/base-terminate-a-3-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "explicit-reconnect-fresh-read",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 4,
+      "key-released": 4
+    },
+    "key_targets": {
+      "A": 8
+    },
+    "receiver_completion_ns": 353451847344221,
+    "fault_initiation_ns": 353451867120141,
+    "subsequent_read_success": false,
+    "classification": "FAIL",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-terminate-wxy-1-primary",
+    "mode": "terminate",
+    "payload": "wxy",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": {
+      "type": "MCPError",
+      "module": "mcp.shared.exceptions",
+      "message": "Connection closed"
+    },
+    "first_code": null,
+    "first_caller_return_ns": 353451925088379,
+    "state_at_return": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353451900468395
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353449119011903
+      }
+    },
+    "settled_ns": 353452325258915,
+    "state_after_settlement": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353451900468395
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353449119011903
+      }
+    },
+    "result_file": "rawlogs/base-terminate-wxy-1-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "explicit-reconnect-fresh-read",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 8,
+      "key-released": 8
+    },
+    "key_targets": {
+      "A": 16
+    },
+    "receiver_completion_ns": 353451900453738,
+    "fault_initiation_ns": 353451920216614,
+    "subsequent_read_success": false,
+    "classification": "FAIL",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-terminate-wxy-2-primary",
+    "mode": "terminate",
+    "payload": "wxy",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": {
+      "type": "MCPError",
+      "module": "mcp.shared.exceptions",
+      "message": "Connection closed"
+    },
+    "first_code": null,
+    "first_caller_return_ns": 353463399603878,
+    "state_at_return": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353463375308081
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353460587821561
+      }
+    },
+    "settled_ns": 353463799786448,
+    "state_after_settlement": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353463375308081
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353460587821561
+      }
+    },
+    "result_file": "rawlogs/base-terminate-wxy-2-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "explicit-reconnect-fresh-read",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 8,
+      "key-released": 8
+    },
+    "key_targets": {
+      "A": 16
+    },
+    "receiver_completion_ns": 353463375292752,
+    "fault_initiation_ns": 353463394843221,
+    "subsequent_read_success": false,
+    "classification": "FAIL",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-terminate-wxy-3-primary",
+    "mode": "terminate",
+    "payload": "wxy",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": {
+      "type": "MCPError",
+      "module": "mcp.shared.exceptions",
+      "message": "Connection closed"
+    },
+    "first_code": null,
+    "first_caller_return_ns": 353463420181479,
+    "state_at_return": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353463396552910
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353460601294800
+      }
+    },
+    "settled_ns": 353463820362165,
+    "state_after_settlement": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353463396552910
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353460601294800
+      }
+    },
+    "result_file": "rawlogs/base-terminate-wxy-3-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": {
+          "type": "MCPError",
+          "module": "mcp.shared.exceptions",
+          "message": "Connection closed"
+        },
+        "code": null
+      },
+      {
+        "label": "explicit-reconnect-fresh-read",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 8,
+      "key-released": 8
+    },
+    "key_targets": {
+      "A": 16
+    },
+    "receiver_completion_ns": 353463396535086,
+    "fault_initiation_ns": 353463415901912,
+    "subsequent_read_success": false,
+    "classification": "FAIL",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-timeout-a-1-primary",
+    "mode": "timeout",
+    "payload": "a",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": null,
+    "first_code": "timeout_outcome_unknown",
+    "first_caller_return_ns": 353404479870670,
+    "state_at_return": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353403037829104
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353400223816763
+      }
+    },
+    "settled_ns": 353404880112266,
+    "state_after_settlement": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353403037829104
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353400223816763
+      }
+    },
+    "result_file": "rawlogs/base-timeout-a-1-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": "timeout_outcome_unknown"
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 4,
+      "key-released": 4
+    },
+    "key_targets": {
+      "A": 8
+    },
+    "receiver_completion_ns": 353403037808145,
+    "fault_initiation_ns": 353403050008391,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-timeout-a-2-primary",
+    "mode": "timeout",
+    "payload": "a",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": null,
+    "first_code": "timeout_outcome_unknown",
+    "first_caller_return_ns": 353404457340186,
+    "state_at_return": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353402943049873
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353400211637216
+      }
+    },
+    "settled_ns": 353404857572955,
+    "state_after_settlement": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353402943049873
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353400211637216
+      }
+    },
+    "result_file": "rawlogs/base-timeout-a-2-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": "timeout_outcome_unknown"
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 4,
+      "key-released": 4
+    },
+    "key_targets": {
+      "A": 8
+    },
+    "receiver_completion_ns": 353402943027622,
+    "fault_initiation_ns": 353402962921363,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-timeout-a-3-primary",
+    "mode": "timeout",
+    "payload": "a",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": null,
+    "first_code": "timeout_outcome_unknown",
+    "first_caller_return_ns": 353416833382416,
+    "state_at_return": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353415319353930
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353412579679098
+      }
+    },
+    "settled_ns": 353417233588005,
+    "state_after_settlement": {
+      "A": {
+        "text": "a",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353415319353930
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353412579679098
+      }
+    },
+    "result_file": "rawlogs/base-timeout-a-3-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": "timeout_outcome_unknown"
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 4,
+      "key-released": 4
+    },
+    "key_targets": {
+      "A": 8
+    },
+    "receiver_completion_ns": 353415319334664,
+    "fault_initiation_ns": 353415339111707,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-timeout-wxy-1-primary",
+    "mode": "timeout",
+    "payload": "wxy",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": null,
+    "first_code": "timeout_outcome_unknown",
+    "first_caller_return_ns": 353416894872794,
+    "state_at_return": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353415446133343
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353412644133050
+      }
+    },
+    "settled_ns": 353417295078794,
+    "state_after_settlement": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353415446133343
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353412644133050
+      }
+    },
+    "result_file": "rawlogs/base-timeout-wxy-1-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": "timeout_outcome_unknown"
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 8,
+      "key-released": 8
+    },
+    "key_targets": {
+      "A": 16
+    },
+    "receiver_completion_ns": 353415446117794,
+    "fault_initiation_ns": 353415446442621,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-timeout-wxy-2-primary",
+    "mode": "timeout",
+    "payload": "wxy",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": null,
+    "first_code": "timeout_outcome_unknown",
+    "first_caller_return_ns": 353429244552367,
+    "state_at_return": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353427732250098
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353424994640774
+      }
+    },
+    "settled_ns": 353429644790849,
+    "state_after_settlement": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353427732250098
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353424994640774
+      }
+    },
+    "result_file": "rawlogs/base-timeout-wxy-2-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": "timeout_outcome_unknown"
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 8,
+      "key-released": 8
+    },
+    "key_targets": {
+      "A": 16
+    },
+    "receiver_completion_ns": 353427732229279,
+    "fault_initiation_ns": 353427750502117,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": true
+  },
+  {
+    "run": "base-timeout-wxy-3-primary",
+    "mode": "timeout",
+    "payload": "wxy",
+    "physical_mutations": 2,
+    "wire_connections": 2,
+    "first_exception": null,
+    "first_code": "timeout_outcome_unknown",
+    "first_caller_return_ns": 353429288810383,
+    "state_at_return": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353427775889847
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353425039717712
+      }
+    },
+    "settled_ns": 353429689092457,
+    "state_after_settlement": {
+      "A": {
+        "text": "wxy",
+        "pid": 395,
+        "target": "A",
+        "monotonic_ns": 353427775889847
+      },
+      "B": {
+        "text": "",
+        "pid": 396,
+        "target": "B",
+        "monotonic_ns": 353425039717712
+      }
+    },
+    "result_file": "rawlogs/base-timeout-wxy-3-primary/result.json",
+    "calls": [
+      {
+        "label": "initial-user-submission",
+        "exception": null,
+        "code": "timeout_outcome_unknown"
+      },
+      {
+        "label": "fresh-state-after-loss",
+        "exception": null,
+        "code": null
+      },
+      {
+        "label": "deliberate-user-resubmission",
+        "exception": null,
+        "code": null
+      }
+    ],
+    "key_events": {
+      "key-pressed": 8,
+      "key-released": 8
+    },
+    "key_targets": {
+      "A": 16
+    },
+    "receiver_completion_ns": 353427775874628,
+    "fault_initiation_ns": 353427795251673,
+    "subsequent_read_success": true,
+    "classification": "PASS",
+    "receiver_completed_before_caller_return": true
+  }
+]

@@ -604,7 +604,6 @@ requires-dist = [
     { name = "playwright", marker = "extra == 'osworld'", specifier = ">=1.40" },
     { name = "pymupdf", marker = "extra == 'osworld'", specifier = ">=1.24" },
     { name = "pypdf", marker = "extra == 'osworld'", specifier = ">=6.21.4" },
-    { name = "pypdf2", marker = "extra == 'osworld'", specifier = ">=3.0" },
     { name = "pypiwin32", marker = "extra == 'windows'", specifier = ">=223" },
     { name = "pyspice", marker = "extra == 'spice'", specifier = ">=1.5" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },

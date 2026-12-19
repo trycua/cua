@@ -889,9 +889,13 @@ mod tests {
         let _serial = lock(&TAIL_TEST_LOCK);
         focus_arbiter::end_detached();
         let snap = WindowChangeDetector::capture_from(HashSet::from([1]), Some(7), false, None);
+        let report_window = Duration::from_millis(600);
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = ready.clone();
         let started = Instant::now();
-        let event = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(35));
+        let event = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            signal.store(true, Ordering::Release);
             desktop().publish(cua_driver_core::desktop_state::Event::Configure(Window {
                 pid: 7,
                 id: 1,
@@ -899,15 +903,15 @@ mod tests {
         });
         let changes = snap.detect_bounded_until(
             timeout_from(Some("3000")),
-            REPORT_WINDOW,
+            report_window,
             || (vec![win(1, 7, "App", "Main")], Some(7)),
-            move || started.elapsed() >= Duration::from_millis(30),
+            move || ready.load(Ordering::Acquire),
         );
         let elapsed = started.elapsed();
         event.join().unwrap();
         assert!(changes.polled && !changes.needs_restore());
         assert!(
-            elapsed < REPORT_WINDOW,
+            elapsed < report_window,
             "a settled action waited out the report window: {elapsed:?}"
         );
         assert!(focus_arbiter::has_detached(), "the remainder runs detached");

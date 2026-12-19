@@ -151,6 +151,29 @@ fn reader_checks_all_descriptor_fields_and_generations() {
 }
 
 #[test]
+fn full_hd_bgra_fits_and_failed_publications_do_not_advance_the_ring() {
+    let mut writer = FrameWriter::new().unwrap();
+    let reader = writer.reader().unwrap();
+    let pixels = vec![0x7f; 1920 * 1080 * 4];
+    let frame = writer
+        .publish(&pixels, 1920, 1080, PixelFormat::Bgra, TargetEpoch(2))
+        .unwrap();
+    assert!(writer
+        .publish(
+            &vec![0; CAPACITY + 1],
+            1920,
+            1080,
+            PixelFormat::H264,
+            TargetEpoch(3)
+        )
+        .is_err());
+    let mut dst = vec![];
+    assert!(reader.copy_into(frame, &mut dst).unwrap());
+    assert_eq!(dst, pixels);
+    assert_eq!(publish(&mut writer, b"next").frame_seq, frame.frame_seq + 1);
+}
+
+#[test]
 fn slow_readers_never_block_or_observe_a_torn_frame() {
     let mut writer = FrameWriter::new().unwrap();
     let reader = Arc::new(writer.reader().unwrap());

@@ -228,12 +228,12 @@ pub fn send_virtual_pointer_hover(
     let saved_focus = save_focus_state(display);
     let core_before = core_pointer_position(display);
     let result = (|| -> Result<HoverObservation> {
-        let window = hover.target_window as x11::xlib::Window;
-        match occluding_window(display, window, hover.x, hover.y)? {
-            PointCover::Clear | PointCover::SameApp(_) => {}
-            PointCover::Occluded(occluded) => return Err(occluded.into()),
-            PointCover::Outside(outside) => return Err(outside.into()),
-        }
+        check_point(
+            &probe_after_sync(display)?,
+            hover.target_window,
+            hover.x,
+            hover.y,
+        )?;
         let ids = ensure_hover_master(&key)?;
         // Baselines come before ANY motion: the approach below can already
         // reveal a hover-only control.

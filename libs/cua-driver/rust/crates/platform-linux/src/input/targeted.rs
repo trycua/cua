@@ -1081,6 +1081,41 @@ mod tests {
             )?;
             c.map_window(id)?.check()?;
         }
+        use crate::input::{check_point, focus_guard::X, PointOutsideWindow, TargetOccluded};
+        use x11rb::wrapper::ConnectionExt as _;
+        let probe = X::open()?;
+        let property = atom(&c, "_NET_WM_PID").unwrap();
+        let owner = |w, pid| -> anyhow::Result<()> {
+            c.change_property32(PropMode::REPLACE, w, property, AtomEnum::CARDINAL, &[pid])?
+                .check()?;
+            Ok(())
+        };
+        owner(target, 1)?;
+        owner(cover, 2)?;
+        let point = || check_point(&probe, target.into(), 40, 30);
+        let outside = check_point(&probe, target.into(), 80, 30).unwrap_err();
+        assert!(outside.is::<PointOutsideWindow>());
+        for unmanaged in [1, 0] {
+            c.change_window_attributes(
+                cover,
+                &ChangeWindowAttributesAux::new().override_redirect(unmanaged),
+            )?
+            .check()?;
+            assert_eq!(
+                point()
+                    .unwrap_err()
+                    .downcast::<TargetOccluded>()?
+                    .covering_pid,
+                Some(2)
+            );
+            owner(cover, 1)?;
+            if unmanaged == 1 {
+                assert!(point()?.is_none());
+            } else {
+                assert_eq!(point()?.unwrap().window, u64::from(cover));
+            }
+            owner(cover, 2)?;
+        }
         let check = || ensure_point_hits(&c, root, target, 40, 30);
         assert_eq!(window_at(&c, root, 40, 30), Some(cover));
         assert!(matches!(
@@ -1102,9 +1137,13 @@ mod tests {
             assert!(start.elapsed() < OCCLUSION_SETTLE);
             raise.join().unwrap()
         })?;
+        assert!(point()?.is_none());
+        c.unmap_window(target)?.check()?;
+        assert!(point().is_err());
         for id in [target, cover] {
             c.destroy_window(id)?.check()?;
         }
+        assert!(point().is_err());
         assert!(matches!(
             check(),
             Err(TargetedInputError::TargetUnavailable(_))

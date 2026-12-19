@@ -1465,78 +1465,6 @@ fn warp_master_pointer(
     Ok(())
 }
 
-/// True when `window` is override-redirect — a menu, tooltip, or other popup
-/// the WM does not manage. Such a window takes its own active pointer grab, so
-/// the shield-grab-and-replay dance cannot deliver into it; a plain warp+press
-/// on the virtual master is what reaches it (and there is no WM focus to steal).
-fn is_override_redirect(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> bool {
-    let mut attrs: x11::xlib::XWindowAttributes = unsafe { std::mem::zeroed() };
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let rc = unsafe { x11::xlib::XGetWindowAttributes(display, window, &mut attrs) };
-    unsafe { x11::xlib::XSetErrorHandler(previous_handler) };
-    rc != 0 && attrs.override_redirect != 0
-}
-
-/// Direct child of the root window under screen point `(x, y)`: the WM frame
-/// of a managed toplevel, or an override-redirect popup (menu, tooltip).
-fn root_child_under_point(
-    display: *mut x11::xlib::Display,
-    x: i32,
-    y: i32,
-) -> Option<x11::xlib::Window> {
-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
-    let mut child: x11::xlib::Window = 0;
-    let mut dx = 0;
-    let mut dy = 0;
-    let rc = unsafe {
-        x11::xlib::XTranslateCoordinates(display, root, root, x, y, &mut dx, &mut dy, &mut child)
-    };
-    (rc != 0 && child != 0).then_some(child)
-}
-
-/// The root child (WM frame or the window itself) that contains `window`.
-fn root_child_of(
-    display: *mut x11::xlib::Display,
-    window: x11::xlib::Window,
-) -> Option<x11::xlib::Window> {
-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let mut current = window;
-    let mut result = None;
-    for _ in 0..64 {
-        let mut root_ret: x11::xlib::Window = 0;
-        let mut parent: x11::xlib::Window = 0;
-        let mut children: *mut x11::xlib::Window = ptr::null_mut();
-        let mut count: std::os::raw::c_uint = 0;
-        let rc = unsafe {
-            x11::xlib::XQueryTree(
-                display,
-                current,
-                &mut root_ret,
-                &mut parent,
-                &mut children,
-                &mut count,
-            )
-        };
-        if !children.is_null() {
-            unsafe { x11::xlib::XFree(children as *mut _) };
-        }
-        if rc == 0 || parent == 0 {
-            break;
-        }
-        if parent == root {
-            result = Some(current);
-            break;
-        }
-        current = parent;
-    }
-    unsafe {
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
-    }
-    result
-}
-
 pub(super) fn xi_mask_len() -> usize {
     (x11::xinput2::XI_LASTEVENT as usize >> 3) + 1
 }
@@ -1981,16 +1909,10 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
         // `send_virtual_pointer_click` for why there is no XI2 shield grab:
         // on this server the grab-and-replay swallowed the press). The press
         // point must not be covered by another toplevel.
+        let probe = probe_after_sync(display)?;
         for item in &active {
             let start = *item.drag.path.first().unwrap_or(&(0, 0));
-            if let PointCover::Occluded(occluded) = occluding_window(
-                display,
-                item.drag.target_window as x11::xlib::Window,
-                start.0,
-                start.1,
-            )? {
-                return Err(occluded.into());
-            }
+            check_point(&probe, item.drag.target_window, start.0, start.1)?;
             thaw_device(display, item.ids.pointer_id);
             warp_master_pointer(display, item.ids, start.0, start.1)?;
             {
@@ -2212,76 +2134,37 @@ impl std::fmt::Display for PointOutsideWindow {
 }
 impl std::error::Error for PointOutsideWindow {}
 
-/// Screen-space `(x, y, width, height)` of `window`, or `None` when it is
-/// gone.
-fn window_screen_bounds(
-    display: *mut x11::xlib::Display,
-    window: x11::xlib::Window,
-) -> Option<(i32, i32, u32, u32)> {
-    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-    let mut root: x11::xlib::Window = 0;
-    let (mut gx, mut gy) = (0i32, 0i32);
-    let (mut width, mut height, mut border, mut depth) = (0u32, 0u32, 0u32, 0u32);
-    let rc = unsafe {
-        x11::xlib::XGetGeometry(
-            display,
-            window,
-            &mut root,
-            &mut gx,
-            &mut gy,
-            &mut width,
-            &mut height,
-            &mut border,
-            &mut depth,
-        )
-    };
-    let mut result = None;
-    if rc != 0 && root != 0 {
-        let (mut dx, mut dy) = (0i32, 0i32);
-        let mut child: x11::xlib::Window = 0;
-        let ok = unsafe {
-            x11::xlib::XTranslateCoordinates(
-                display, window, root, 0, 0, &mut dx, &mut dy, &mut child,
-            )
-        };
-        if ok != 0 {
-            result = Some((dx, dy, width, height));
-        }
-    }
-    unsafe {
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
-    }
-    result
-}
-
 fn bounds_contain(bounds: (i32, i32, u32, u32), x: i32, y: i32) -> bool {
     let (bx, by, bw, bh) = bounds;
     x >= bx && y >= by && x < bx.saturating_add(bw as i32) && y < by.saturating_add(bh as i32)
 }
 
 /// Order pending virtual-pointer operations before sampling the same
-/// desktop with the shared, pipelined x11rb popup reader.
-fn mapped_popups(display: *mut x11::xlib::Display) -> Vec<PopupWindow> {
+/// desktop with the shared, pipelined x11rb reader.
+fn probe_after_sync(display: *mut x11::xlib::Display) -> Result<focus_guard::X> {
     unsafe { x11::xlib::XSync(display, 0) };
-    mapped_popup_windows()
+    focus_guard::X::open()
+}
+
+fn mapped_popups(display: *mut x11::xlib::Display) -> Vec<PopupWindow> {
+    probe_after_sync(display)
+        .map(|x| x.popup_windows())
+        .unwrap_or_default()
+}
+
+// The direct child is the WM frame or an unmanaged popup.
+fn root_child_at(probe: &focus_guard::X, x: i32, y: i32) -> Result<Window> {
+    Ok(probe
+        .conn
+        .translate_coordinates(probe.root, probe.root, x.try_into()?, y.try_into()?)?
+        .reply()?
+        .child)
 }
 
 /// The mapped override-redirect popup under the screen point, if any.
 pub fn popup_under_screen_point(x: i32, y: i32) -> Option<PopupWindow> {
     let probe = focus_guard::X::open().ok()?;
-    let child = probe
-        .conn
-        .translate_coordinates(
-            probe.root,
-            probe.root,
-            x.try_into().ok()?,
-            y.try_into().ok()?,
-        )
-        .ok()?
-        .reply()
-        .ok()?
-        .child;
+    let child = root_child_at(&probe, x, y).ok()?;
     if child == x11rb::NONE {
         return None;
     }
@@ -2672,74 +2555,88 @@ pub(crate) fn region_diff_pct(
     (counted > 0).then(|| 100.0 * changed as f64 / counted as f64)
 }
 
-/// The toplevel (root child) the virtual pointer would press on at `(x, y)`
-/// when the caller means `window`. `Ok(None)` when the point is over the
-/// target itself (its WM frame) or over an override-redirect popup (a menu or
-/// combo list the click is meant to reach, or the agent-cursor overlay);
-/// `Ok(Some(_))` names the window that covers the point instead.
-fn occluding_window(
-    display: *mut x11::xlib::Display,
-    window: x11::xlib::Window,
-    x: i32,
-    y: i32,
-) -> Result<PointCover> {
-    if let Some(bounds) = window_screen_bounds(display, window) {
-        if !bounds_contain(bounds, x, y) {
-            return Ok(PointCover::Outside(PointOutsideWindow {
-                target_window: window,
-                screen_x: x,
-                screen_y: y,
-                window_x: x - bounds.0,
-                window_y: y - bounds.1,
-                bounds,
-            }));
+fn root_frame(probe: &focus_guard::X, mut id: Window) -> Result<Window> {
+    for _ in 0..64 {
+        let parent = probe.conn.query_tree(id)?.reply()?.parent;
+        if parent == probe.root {
+            return Ok(id);
         }
+        id = parent;
     }
-    let under = root_child_under_point(display, x, y);
-    let frame = root_child_of(display, window);
-    match (under, frame) {
-        (Some(under), Some(frame)) if under != frame && !is_override_redirect(display, under) => {
-            let probe = focus_guard::X::open()?;
-            let child = probe.child_owner(under as Window);
-            let covering_pid = probe
-                .window_pid(under as Window)
-                .or_else(|| child.map(|(_, pid)| pid));
-            let target_pid = probe.window_pid(window as Window);
-            let title = probe.title_or_child(under as Window);
-            // The app's own window (a dialog, a file chooser) sits over the
-            // point: the press goes where the caller can see it, on that
-            // window, and the effect reports the retarget.
-            if target_pid.is_some() && covering_pid == target_pid {
-                return Ok(PointCover::SameApp(SameAppCover {
-                    window: child.map_or(under, |(id, _)| id.into()),
-                    title,
-                }));
-            }
-            Ok(PointCover::Occluded(TargetOccluded {
-                target_window: window,
-                covering_window: under,
-                covering_title: title,
-                covering_pid,
-                x,
-                y,
-            }))
-        }
-        (Some(_), Some(_)) | (None, _) => Ok(PointCover::Clear),
-        (Some(_), None) => bail!("target window {window} is not mapped on this screen"),
-    }
+    bail!("target window has no visible root frame")
 }
 
-/// What sits over the screen point a background pointer action aims at.
-#[derive(Debug, Clone)]
-enum PointCover {
-    /// The target (or a popup meant to receive the press).
-    Clear,
-    /// A window of the target's own pid; the press is retargeted to it.
-    SameApp(SameAppCover),
-    /// Another application's window; refused.
-    Occluded(TargetOccluded),
-    /// The point is not inside the target window at all; refused.
-    Outside(PointOutsideWindow),
+/// Every virtual press checks the same bounds and covering WM frame.
+/// A same-app dialog is reported as a retarget. Foreign frames, missing
+/// targets and outside points return errors before pressing the button.
+fn check_point(
+    probe: &focus_guard::X,
+    window: u64,
+    x: i32,
+    y: i32,
+) -> Result<Option<SameAppCover>> {
+    let target = Window::try_from(window)?;
+    let c = &probe.conn;
+    let geometry = c.get_geometry(target)?;
+    let origin = c.translate_coordinates(target, probe.root, 0, 0)?;
+    let attributes = c.get_window_attributes(target)?;
+    let g = geometry.reply()?;
+    let pos = origin.reply()?;
+    if !pos.same_screen || attributes.reply()?.map_state != MapState::VIEWABLE {
+        bail!("target window {window} is not mapped on this screen");
+    }
+    let bounds = (
+        pos.dst_x.into(),
+        pos.dst_y.into(),
+        g.width.into(),
+        g.height.into(),
+    );
+    if !bounds_contain(bounds, x, y) {
+        return Err(PointOutsideWindow {
+            target_window: window,
+            screen_x: x,
+            screen_y: y,
+            window_x: x.saturating_sub(bounds.0),
+            window_y: y.saturating_sub(bounds.1),
+            bounds,
+        }
+        .into());
+    }
+    let under = root_child_at(probe, x, y)?;
+    if under == x11rb::NONE {
+        bail!("no window under ({x}, {y}) on this screen");
+    }
+    if under == root_frame(probe, target)? || crate::overlay::is_x11_overlay_window(under) {
+        return Ok(None);
+    }
+    let child = probe.child_owner(under);
+    let covering_pid = probe
+        .window_pid(under)
+        .or_else(|| child.map(|(_, pid)| pid));
+    let target_pid = probe.window_pid(target);
+    // An unmanaged menu may hold the grab without publishing an owner.
+    // Don't let a known foreign popup masquerade as the target's menu.
+    if c.get_window_attributes(under)?.reply()?.override_redirect
+        && !matches!((covering_pid, target_pid), (Some(a), Some(b)) if a != b)
+    {
+        return Ok(None);
+    }
+    let title = probe.title_or_child(under);
+    if covering_pid.is_some() && covering_pid == target_pid {
+        return Ok(Some(SameAppCover {
+            window: child.map_or(under, |(id, _)| id).into(),
+            title,
+        }));
+    }
+    Err(TargetOccluded {
+        target_window: window,
+        covering_window: under.into(),
+        covering_title: title,
+        covering_pid,
+        x,
+        y,
+    }
+    .into())
 }
 
 /// The target application's own window that received a press aimed at a
@@ -2815,13 +2712,12 @@ pub fn send_virtual_pointer_click(
     let saved_focus = save_focus_state(display);
 
     let result = (|| -> Result<PointerEffect> {
-        let window = click.target_window as x11::xlib::Window;
-        let retargeted_to = match occluding_window(display, window, click.x, click.y)? {
-            PointCover::Clear => None,
-            PointCover::SameApp(cover) => Some(cover),
-            PointCover::Occluded(occluded) => return Err(occluded.into()),
-            PointCover::Outside(outside) => return Err(outside.into()),
-        };
+        let retargeted_to = check_point(
+            &probe_after_sync(display)?,
+            click.target_window,
+            click.x,
+            click.y,
+        )?;
         let ids = ensure_master_pointer(cursor_id)?;
         let device = uinput_pointers()
             .lock()
@@ -2920,15 +2816,14 @@ pub fn send_virtual_pointer_drag(
         if drag.path.len() < 2 {
             bail!("drag path needs at least 2 points");
         }
-        let window = drag.target_window as x11::xlib::Window;
         let start = drag.path[0];
         let end = drag.path[drag.path.len() - 1];
-        let retargeted_to = match occluding_window(display, window, start.0, start.1)? {
-            PointCover::Clear => None,
-            PointCover::SameApp(cover) => Some(cover),
-            PointCover::Occluded(occluded) => return Err(occluded.into()),
-            PointCover::Outside(outside) => return Err(outside.into()),
-        };
+        let retargeted_to = check_point(
+            &probe_after_sync(display)?,
+            drag.target_window,
+            start.0,
+            start.1,
+        )?;
         let ids = ensure_master_pointer(cursor_id)?;
         let device = uinput_pointers()
             .lock()

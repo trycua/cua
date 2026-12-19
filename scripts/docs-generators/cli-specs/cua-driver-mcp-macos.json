@@ -1573,7 +1573,7 @@
    "read_only": true
   },
   {
-   "description": "Move a cursor to (x, y). With target {kind: \"window\", pid, window_id}, x/y are window screenshot pixels (as for click) and only the agent cursor moves there; in a background app it also hovers through a route that leaves the real pointer alone where one exists (AXShowAlternateUI on the element under the point, or an Electron page) and says so. Without a target, moves only the agent cursor overlay, in screen points. Other macOS hover and tooltips follow the real pointer, so most background apps see no hover; for a web page in Chrome, Edge or Brave use browser_pointer hover instead. With scope=desktop, moves the user's real OS pointer in native get_desktop_state screenshot coordinates; over a window of an app that is not in front it refuses unless delivery_mode is \"foreground\".",
+   "description": "Move a cursor to (x, y). With target {kind: \"window\", pid, window_id}, x/y are window screenshot pixels (as for click) and only the agent cursor moves there; in a background app it also hovers through a route that leaves the real pointer alone where one exists (AXShowAlternateUI on the element under the point, or an Electron page) and says so. To hover with the real pointer (hover-only controls, tooltips) pass delivery_mode \"foreground\" with the window target: it moves the real pointer to that window point. Without a target, moves only the agent cursor overlay, in screen points. Other macOS hover and tooltips follow the real pointer, so most background apps see no hover; for a web page in Chrome, Edge or Brave use browser_pointer hover instead. With scope=desktop, moves the user's real OS pointer in native get_desktop_state screenshot coordinates; over a window of an app that is not in front it refuses unless delivery_mode is \"foreground\".",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -1584,7 +1584,7 @@
       "type": "string"
      },
      "delivery_mode": {
-      "description": "Desktop scope only. Default \"background\": refuses, before moving anything, when the point is over a window of an app that is not in front, since that would move the user's pointer. \"foreground\": move the real pointer anyway; only when nobody is using this screen or the user agreed.",
+      "description": "Default \"background\": with scope=desktop, refuses, before moving anything, when the point is over a window of an app that is not in front, since that would move the user's pointer; with a window target, moves only the agent cursor. \"foreground\": move the real pointer, so the app sees a hover (with a window target, x,y stay window screenshot pixels); only when nobody is using this screen or the user agreed.",
       "enum": [
        "background",
        "foreground"

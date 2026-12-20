@@ -141,7 +141,7 @@ export const CLI_GROUPS: CliGroup[] = [
     commands: [
       'mcp', 'connect', 'mcp-config', 'list-tools', 'describe', 'call', 'manifest', 'dump-docs',
       'serve', 'stop', 'status', 'sessions', 'revoke', 'autostart',
-      'permissions', 'kwin-capture', 'doctor', 'diagnose', 'test',
+      'permissions', 'policy', 'kwin-capture', 'doctor', 'diagnose', 'test',
       'config', 'telemetry', 'cursor-theme', 'cursor',
       'check-update', 'update', 'channel',
     ],

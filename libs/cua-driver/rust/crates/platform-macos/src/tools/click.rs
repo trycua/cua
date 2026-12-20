@@ -1186,12 +1186,14 @@ impl ClickTool {
                         }
                     };
                     if foreground && !m.is_empty() {
-                        crate::input::skylight::with_foreground_hid_activation(
+                        crate::input::skylight::with_foreground_hid_activation_prepared(
                             pid as libc::pid_t,
                             wid,
                             || {
                                 ensure_observed_identity(&middle_guard)?;
-                                ensure_enabled()?;
+                                ensure_enabled()
+                            },
+                            || {
                                 crate::input::mouse::click_at_xy_desktop_with_modifiers_preserving_cursor(
                                     prompt, cx, cy, 1, "middle", &m,
                                 )
@@ -1199,14 +1201,14 @@ impl ClickTool {
                         )
                         .map(|()| MiddleClickDelivery::ForegroundHid)
                     } else if foreground {
-                        crate::input::skylight::with_foreground_assist(
+                        crate::input::skylight::with_foreground_assist_prepared(
                             pid as libc::pid_t,
                             wid,
                             || {
                                 ensure_observed_identity(&middle_guard)?;
-                                ensure_enabled()?;
-                                routed_middle_click()
+                                ensure_enabled()
                             },
+                            routed_middle_click,
                         )
                         .map(|assisted| {
                             // The helper's bool reports its SPI path, not
@@ -1414,17 +1416,26 @@ impl ClickTool {
                                 std::thread::sleep(std::time::Duration::from_millis(150));
                                 Ok(())
                             };
+                            let prepare = || {
+                                ensure_observed_identity(&element_guard)?;
+                                crate::input::ax_actions::ensure_ax_action_enabled_after_activation(
+                                    element_ptr,
+                                    &action_clone,
+                                )
+                            };
                             let fronted = if has_modifiers {
-                                crate::input::skylight::with_foreground_hid_activation(
+                                crate::input::skylight::with_foreground_hid_activation_prepared(
                                     pid as libc::pid_t,
                                     wid,
+                                    prepare,
                                     action,
                                 )?;
                                 true
                             } else {
-                                crate::input::skylight::with_foreground_assist(
+                                crate::input::skylight::with_foreground_assist_prepared(
                                     pid as libc::pid_t,
                                     wid,
+                                    prepare,
                                     action,
                                 )?
                             };

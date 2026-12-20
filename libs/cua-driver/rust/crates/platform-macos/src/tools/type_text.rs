@@ -409,7 +409,7 @@ impl Tool for TypeTextTool {
         let prompt = PromptInput::from_args(&args);
         let native_guard = element_guard.clone();
         let result = focus_guard::with_focus_suppressed(
-            Some(pid),
+            (!delivery_mode.is_foreground()).then_some(pid),
             prior_front,
             "type_text.AXSelectedText",
             || async move {
@@ -1935,15 +1935,36 @@ fn type_text_in_key_window(
             ),
             None => Ok(()),
         };
-        let do_type = |element: Option<(usize, Option<usize>)>, exact_keys_window: Option<u32>| {
+        let prepare_key_target = |element: Option<(usize, Option<usize>)>| -> anyhow::Result<()> {
             ensure_enabled()?;
+            let confirm_key_focus = || {
+                crate::input::ax_actions::with_confirmed_key_focus(
+                    element.map(|(ptr, _)| ptr),
+                    |ptr| {
+                        let _ = crate::input::ax_actions::focus_element(ptr);
+                        Ok(())
+                    },
+                    |ptr| crate::input::ax_actions::element_has_keyboard_focus(pid, ptr),
+                    || Ok(()),
+                )
+            };
+            confirm_key_focus()?;
+            if foreground_settle_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(foreground_settle_ms));
+                confirm_key_focus()?;
+            }
+            Ok(())
+        };
+        let do_type = |element: Option<(usize, Option<usize>)>,
+                       settle_ms: u64,
+                       exact_keys_window: Option<u32>| {
             cgevent_type_verified(
                 pid,
                 text,
                 delay_ms,
                 before.as_deref(),
                 element,
-                foreground_settle_ms,
+                settle_ms,
                 window_id,
                 is_terminal_target,
                 exact_keys_window,
@@ -1958,31 +1979,11 @@ fn type_text_in_key_window(
                 // (Screen Sharing). The explicit foreground rung may
                 // safely use the global HID queue while the exact target is
                 // guarded and restored.
-                crate::input::skylight::with_foreground_hid_activation(
+                crate::input::skylight::with_foreground_hid_activation_prepared(
                     pid as libc::pid_t,
                     wid,
-                    || {
-                        ensure_enabled()?;
-                        // Physical keys reach whichever field has focus, so an
-                        // addressed field must be confirmed focused first.
-                        crate::input::ax_actions::with_confirmed_key_focus(
-                            element_ptr_and_idx.map(|(ptr, _)| ptr),
-                            crate::input::ax_actions::focus_element,
-                            |target| {
-                                crate::input::ax_actions::element_has_keyboard_focus(pid, target)
-                            },
-                            || {
-                                if foreground_settle_ms > 0 {
-                                    std::thread::sleep(std::time::Duration::from_millis(
-                                        foreground_settle_ms,
-                                    ));
-                                }
-                                crate::input::keyboard::type_text_physical_global(
-                                    prompt, text, delay_ms,
-                                )
-                            },
-                        )
-                    },
+                    || prepare_key_target(element_ptr_and_idx),
+                    || crate::input::keyboard::type_text_physical_global(prompt, text, delay_ms),
                 )?;
                 ((false, None), true)
             }
@@ -2012,19 +2013,25 @@ fn type_text_in_key_window(
                 super::bring_to_front::activate_exact_window_blocking(pid, wid);
                 await_front_settled(pid, wid);
                 let mut typed_delivery = (false, None);
-                let fronted =
-                    crate::input::skylight::with_foreground_assist(pid as libc::pid_t, wid, || {
+                let fronted = crate::input::skylight::with_foreground_assist_prepared(
+                    pid as libc::pid_t,
+                    wid,
+                    || {
                         if let Some(element) = remembered {
                             let _ = crate::input::ax_actions::focus_element(element as usize);
                             if let Some(selection) = selection {
                                 unsafe { set_raw_attr(element, SELECTED_RANGE, selection) };
                             }
                         }
+                        prepare_key_target(element_ptr_and_idx)
+                    },
+                    || {
                         // The remembered field is focused again; the read-back
                         // follows the focused element.
-                        typed_delivery = do_type(element_ptr_and_idx, Some(wid))?;
+                        typed_delivery = do_type(element_ptr_and_idx, 0, Some(wid))?;
                         Ok(())
-                    });
+                    },
+                );
                 unsafe {
                     if let Some(selection) = selection {
                         CFRelease(selection);
@@ -2045,7 +2052,7 @@ fn type_text_in_key_window(
                 // the keystrokes still ran, just as background input). Either
                 // way no key is sent while a sibling window keeps the focus.
                 let mut typed_delivery = (false, None);
-                let fronted = crate::input::skylight::with_foreground_assist(
+                let fronted = crate::input::skylight::with_foreground_assist_prepared(
                     pid as libc::pid_t,
                     wid,
                     || {
@@ -2054,14 +2061,23 @@ fn type_text_in_key_window(
                         if crate::input::skylight::sibling_window_focused(pid, wid) {
                             crate::input::skylight::focus_exact_window(pid, wid);
                         }
-                        typed_delivery = do_type(element_ptr_and_idx, Some(wid))?;
+                        prepare_key_target(element_ptr_and_idx)
+                    },
+                    || {
+                        typed_delivery = do_type(element_ptr_and_idx, 0, Some(wid))?;
                         Ok(())
                     },
                 )?;
                 (typed_delivery, fronted)
             }
             // No window to front — best-effort background keystrokes instead.
-            None => (do_type(element_ptr_and_idx, None)?, false),
+            None => {
+                ensure_enabled()?;
+                (
+                    do_type(element_ptr_and_idx, foreground_settle_ms, None)?,
+                    false,
+                )
+            }
         };
         // Only claim the `_fg` path when a front actually happened; when no
         // foregrounding occurred (no window, or SPIs unavailable) these were

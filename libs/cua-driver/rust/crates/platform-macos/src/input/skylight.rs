@@ -1535,7 +1535,21 @@ pub fn with_foreground_assist(
     target_wid: u32,
     body: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
-    with_activation(target_pid, target_wid, false, body)
+    with_activation(target_pid, target_wid, false, || Ok(()), body)
+}
+
+/// Like [`with_foreground_assist`], running post-activation preparation
+/// (enablement checks, element focus, settle waits) while the focus loan is
+/// still `Acquiring` (bounded by `MAX_BORROW_DURATION` rather than the
+/// 250 ms post-validation idle gap), then re-validating target focus right
+/// before running `body`.
+pub fn with_foreground_assist_prepared(
+    target_pid: libc::pid_t,
+    target_wid: u32,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
+    body: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    with_activation(target_pid, target_wid, false, prepare, body)
 }
 
 /// SkyLight may change the front PSN without an NSWorkspace activation, and
@@ -1658,7 +1672,19 @@ pub fn with_foreground_hid_activation(
     target_wid: u32,
     action: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    with_activation(target_pid, target_wid, true, action).map(|_| ())
+    with_activation(target_pid, target_wid, true, || Ok(()), action).map(|_| ())
+}
+
+/// Like [`with_foreground_hid_activation`], running post-activation
+/// preparation while the focus loan is still `Acquiring` before validating
+/// and sending HID input.
+pub fn with_foreground_hid_activation_prepared(
+    target_pid: libc::pid_t,
+    target_wid: u32,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
+    action: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    with_activation(target_pid, target_wid, true, prepare, action).map(|_| ())
 }
 
 fn front_psn() -> Option<[u8; 8]> {
@@ -1667,10 +1693,30 @@ fn front_psn() -> Option<[u8; 8]> {
     (unsafe { get(psn.as_mut_ptr().cast()) } == 0 && psn != [0; 8]).then_some(psn)
 }
 
+fn await_front_and_window_focused(pid: libc::pid_t, psn: [u8; 8], window_id: u32) -> bool {
+    let end = Dispatch::current()
+        .limit(std::time::Instant::now() + std::time::Duration::from_millis(400));
+    loop {
+        if front_psn() == Some(psn)
+            && crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|w| w.is(window_id))
+        {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return false;
+        }
+        let epoch = desktop().snapshot().epoch;
+        let next = end.min(now + std::time::Duration::from_millis(15));
+        desktop().until(next, |s| (s.epoch != epoch).then_some(()));
+    }
+}
+
 fn with_activation(
     pid: pid_t,
     wid: u32,
     hid: bool,
+    prepare: impl FnOnce() -> anyhow::Result<()>,
     action: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
     use crate::ax::bindings::{focused_window_id_of_pid, inline_editor_open};
@@ -1678,6 +1724,9 @@ fn with_activation(
     let turn = foreground_turn();
     let context = Dispatch::current();
     context.check()?;
+    // Stand down any active background order/focus-steal watcher from an
+    // immediately preceding background call before taking foreground focus.
+    crate::focus_arbiter::note_intentional();
     let mut psn = [0; 8];
     let (Some(set), Some(previous), true) = (
         set_front_process_fn(),
@@ -1685,6 +1734,7 @@ fn with_activation(
         get_process_psn_for_window(wid, pid, &mut psn),
     ) else {
         anyhow::ensure!(!hid, "foreground HID delivery is unavailable");
+        prepare()?;
         action()?;
         return Ok(false);
     };
@@ -1700,6 +1750,7 @@ fn with_activation(
     let exact = preserves_exact_existing_focus(true, previous, psn, current_key, wid);
     if turn._guard.is_none() {
         anyhow::ensure!(exact, "nested foreground action changed window");
+        prepare()?;
         context.admit()?;
         action()?;
         return Ok(true);
@@ -1775,17 +1826,24 @@ fn with_activation(
             front_psn() == Some(previous),
             "focus changed before activation"
         );
-        let status = unsafe { set(psn.as_ptr().cast(), wid, 0x400) };
+        // When an attached sheet already holds key focus on `wid`, make/raise
+        // the sheet itself so we don't steal key status back to the blocked
+        // parent window.
+        let key_wid = current_key.filter(|w| w.is(wid)).map_or(wid, |w| w.own);
+        let status = unsafe { set(psn.as_ptr().cast(), key_wid, 0x400) };
         anyhow::ensure!(status == 0, "WindowServer rejected foreground activation");
-        make_exact_window_key(pid, wid);
-        crate::ax::bindings::raise_exact_window_of_pid(pid, wid);
-        if !await_window_focused(pid, wid) {
-            let _ = unsafe { set(psn.as_ptr().cast(), wid, 0x400) };
-            make_exact_window_key(pid, wid);
-            crate::ax::bindings::raise_exact_window_of_pid(pid, wid);
-            await_window_focused(pid, wid);
+        make_exact_window_key(pid, key_wid);
+        crate::ax::bindings::raise_exact_window_of_pid(pid, key_wid);
+        if !await_front_and_window_focused(pid, psn, wid) {
+            let _ = unsafe { set(psn.as_ptr().cast(), key_wid, 0x400) };
+            make_exact_window_key(pid, key_wid);
+            crate::ax::bindings::raise_exact_window_of_pid(pid, key_wid);
+            await_front_and_window_focused(pid, psn, wid);
         }
     }
+    context.check()?;
+    prepare()?;
+    context.check()?;
     let delivered = deliver_then_repin_overlay(|| {
         worker
             .validate(|| {

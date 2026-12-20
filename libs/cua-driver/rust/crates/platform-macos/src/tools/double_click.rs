@@ -174,11 +174,19 @@ impl Tool for DoubleClickTool {
                             return act();
                         }
                         // Front, act, restore, as click's foreground AX path
-                        // does; activation can enable the control.
+                        // does; activation can enable the control. Wait for
+                        // enablement while Acquiring so slow activation never
+                        // hits the post-validation idle cap.
                         let mut outcome = None;
-                        crate::input::skylight::with_foreground_assist(
+                        crate::input::skylight::with_foreground_assist_prepared(
                             pid as libc::pid_t,
                             wid,
+                            || {
+                                crate::input::ax_actions::ensure_ax_action_enabled_after_activation(
+                                    element_guard.as_ptr(),
+                                    "double_click",
+                                )
+                            },
                             || {
                                 outcome = Some(act()?);
                                 Ok(())

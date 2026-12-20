@@ -646,7 +646,7 @@ impl Tool for PressKeyTool {
         let prompt = PromptInput::from_args(&args);
 
         let result = focus_guard::with_focus_suppressed(
-            Some(pid),
+            (!fg).then_some(pid),
             prior_front,
             "press_key.CGEvent",
             || async move {
@@ -660,6 +660,7 @@ impl Tool for PressKeyTool {
                     // is accepted by both. Skipped when px-focus already handled the
                     // target-specific foreground transition.
                     if fg && !px_focus {
+                        crate::focus_arbiter::note_intentional();
                         let wid = window_id.ok_or_else(|| {
                             anyhow::anyhow!(
                                 "delivery_mode=foreground requires window_id for press_key"

@@ -453,11 +453,28 @@ impl Dispatch {
         let mut state = hub.lock();
         let epoch = state.view.epoch;
         let now = Instant::now();
+        let state = &mut *state;
         if let Some(loan) = state.loan.as_mut().filter(|l| Arc::ptr_eq(owner, &l.owner)) {
             loan.expire(now);
             if loan.phase != Phase::Holding || !loan.busy {
                 loan.revoke("no checked worker owns the desktop");
             } else if loan.ticket != epoch {
+                let ticket = loan.ticket;
+                let recent: Vec<_> = state
+                    .changes
+                    .iter()
+                    .filter(|(ev_epoch, _, _)| *ev_epoch > ticket)
+                    .map(|(ev_epoch, _, event)| (*ev_epoch, *event))
+                    .collect();
+                tracing::warn!(
+                    ticket,
+                    epoch,
+                    target = ?loan.target,
+                    prior = ?loan.prior,
+                    mode = ?loan.mode,
+                    ?recent,
+                    "revoking focus loan: desktop changed after target validation"
+                );
                 loan.revoke("desktop changed after target validation");
             }
             if sending && owner.stopped.get().is_none() {

@@ -861,6 +861,27 @@ pub(crate) fn is_chromium_browser_target(target: &str) -> bool {
     )
 }
 
+pub(crate) fn top_level_hwnds() -> std::collections::HashSet<usize> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let seen = &mut *(lparam.0 as *mut std::collections::HashSet<usize>);
+        seen.insert(hwnd.0 as usize);
+        TRUE
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect),
+            LPARAM(&mut seen as *mut std::collections::HashSet<usize> as isize),
+        );
+    }
+    seen
+}
+
 /// Async polling restore of the prior foreground window, used by
 /// `LaunchAppTool` to mirror the macOS `FocusRestoreGuard` for the legacy
 /// `ShellExecuteExW` launch path. The UWP/AUMID branch has its own
@@ -888,6 +909,27 @@ pub(crate) fn is_chromium_browser_target(target: &str) -> bool {
 pub(crate) async fn restore_foreground_polling_best_effort(
     prior_foreground_addr: usize,
     spawned_pid: u32,
+) {
+    restore_foreground_polling(prior_foreground_addr, spawned_pid, None).await
+}
+
+pub(crate) async fn restore_foreground_after_launch(
+    prior_foreground_addr: usize,
+    spawned_pid: u32,
+    hwnds_before_launch: std::sync::Arc<std::collections::HashSet<usize>>,
+) {
+    restore_foreground_polling(
+        prior_foreground_addr,
+        spawned_pid,
+        Some(hwnds_before_launch),
+    )
+    .await
+}
+
+async fn restore_foreground_polling(
+    prior_foreground_addr: usize,
+    spawned_pid: u32,
+    hwnds_before_launch: Option<std::sync::Arc<std::collections::HashSet<usize>>>,
 ) {
     use windows::Win32::Foundation::{CloseHandle, HWND};
     use windows::Win32::System::Threading::{
@@ -975,7 +1017,10 @@ pub(crate) async fn restore_foreground_polling_best_effort(
             } else {
                 let mut fg_pid: u32 = 0;
                 let _ = unsafe { GetWindowThreadProcessId(fg_now, Some(&mut fg_pid)) };
-                if fg_pid != spawned_pid {
+                let created_by_launch = hwnds_before_launch
+                    .as_ref()
+                    .is_some_and(|before| !before.contains(&(fg_now.0 as usize)));
+                if fg_pid != spawned_pid && !created_by_launch {
                     // Foreground changed but to something we didn't
                     // spawn (e.g. user Alt-Tabbed). Don't touch it.
                     None
@@ -987,7 +1032,11 @@ pub(crate) async fn restore_foreground_polling_best_effort(
                     );
                     Some(true)
                 } else {
-                    let ok = unsafe { SetForegroundWindow(prior) }.as_bool();
+                    let ok = if hwnds_before_launch.is_some() {
+                        unsafe { crate::input::force_foreground_assisted(prior) }.0
+                    } else {
+                        unsafe { SetForegroundWindow(prior) }.as_bool()
+                    };
                     if !ok {
                         tracing::trace!(
                             target: "launch_app.focus_restore",
@@ -1004,7 +1053,7 @@ pub(crate) async fn restore_foreground_polling_best_effort(
                             spawned_pid
                         );
                     }
-                    Some(ok)
+                    (ok || hwnds_before_launch.is_none()).then_some(ok)
                 }
             }
         };

@@ -12,7 +12,7 @@ import litellm
 from PIL import Image
 
 from ..decorators import register_agent
-from ..types import AgentCapability, AgentResponse, Messages, Tools
+from ..types import COMPUTER_FUNCTION_ACTIONS, AgentCapability, AgentResponse, Messages, Tools
 
 
 async def _map_computer_tool_to_openai(
@@ -64,19 +64,7 @@ async def _map_computer_tool_to_openai(
                     "action": {
                         "description": "The action to perform.",
                         "type": "string",
-                        "enum": [
-                            "click",
-                            "double_click",
-                            "right_click",
-                            "type",
-                            "keypress",
-                            "scroll",
-                            "move",
-                            "drag",
-                            "screenshot",
-                            "wait",
-                            "terminate",
-                        ],
+                        "enum": list(COMPUTER_FUNCTION_ACTIONS),
                     },
                     "x": {
                         "description": "X coordinate for click/move/scroll actions.",

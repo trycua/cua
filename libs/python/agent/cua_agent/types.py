@@ -16,6 +16,19 @@ Tools = Optional[Iterable[ToolParam]]
 # Agent output types
 AgentResponse = ResponsesAPIResponse
 AgentCapability = Literal["step", "click"]
+COMPUTER_FUNCTION_ACTIONS = (
+    "click",
+    "double_click",
+    "right_click",
+    "type",
+    "keypress",
+    "scroll",
+    "move",
+    "drag",
+    "screenshot",
+    "wait",
+    "terminate",
+)
 
 
 # Exception types

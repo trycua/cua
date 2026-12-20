@@ -52,7 +52,13 @@ from .responses import (
     replace_failed_computer_calls_with_function_calls,
 )
 from .tools.base import BaseComputerTool, BaseTool
-from .types import AgentCapability, IllegalArgumentError, Messages, ToolError
+from .types import (
+    COMPUTER_FUNCTION_ACTIONS,
+    AgentCapability,
+    IllegalArgumentError,
+    Messages,
+    ToolError,
+)
 
 
 def assert_callable_with(f, *args, **kwargs):
@@ -66,24 +72,22 @@ def assert_callable_with(f, *args, **kwargs):
 
 
 def computer_action_from_arguments(arguments: Dict[str, Any]) -> Dict[str, Any]:
-    """Fold a ``computer`` function call's flat arguments into an action dict.
-
-    Models that lack the native computer tool call the same actions through a
-    function named ``computer`` (see the OpenAI loop's schema): the action is
-    named in ``action`` and its arguments sit at the top level. Items
-    synthesised from a failed native call by
-    :func:`replace_failed_computer_calls_with_function_calls` already carry the
-    action dict with ``type``, so both shapes are accepted.
-    """
-    args = dict(arguments)
+    """Normalize the function schema and the internal action format."""
+    args = {key: value for key, value in arguments.items() if value is not None}
     action = args.pop("action", None)
+    action_type = args.pop("type", None)
     if action is None:
-        action = args.pop("type", None)
+        action = action_type
+    elif action_type is not None and action_type != action:
+        raise ToolError("computer function call has conflicting actions")
     if action is None:
         raise ToolError("computer function call is missing an action")
-    action = str(action)
-    args = {key: value for key, value in args.items() if value is not None}
+    if action not in COMPUTER_FUNCTION_ACTIONS:
+        raise ToolError(f"Unknown computer action: {action}")
 
+    if action == "right_click":
+        action = "click"
+        args["button"] = "right"
     if action == "drag" and "path" not in args:
         start_x, start_y = args.get("start_x"), args.get("start_y")
         end_x, end_y = args.get("end_x"), args.get("end_y")
@@ -753,13 +757,6 @@ class ComputerAgent:
     async def _execute_computer_action(
         self, computer: AsyncComputerHandler, action: Dict[str, Any]
     ) -> Tuple[Any, Optional[str], bool]:
-        """Run one computer action and capture the screen after it.
-
-        Shared by native ``computer_call`` items and the function-calling
-        ``computer`` tool. Returns ``(action_result, screenshot_base64,
-        terminated)``; the screenshot is None when the action terminated the
-        session.
-        """
         action_type = action.get("type")
         if not action_type:
             raise ToolError(f"Computer action has no type: {action}")
@@ -771,7 +768,6 @@ class ComputerAgent:
         assert_callable_with(computer_method, **action_args)
         action_result = await computer_method(**action_args)
 
-        # Track computer action execution
         if self.telemetry_enabled and is_telemetry_enabled():
             record_event(
                 "computer_action_executed",
@@ -787,16 +783,13 @@ class ComputerAgent:
                 },
             )
 
-        # Check if this was a terminate action
         is_terminate = action_type == "terminate" or (
-            isinstance(action_result, dict) and action_result.get("terminated")
+            isinstance(action_result, dict) and bool(action_result.get("terminated"))
         )
 
-        # Take screenshot after action (skip for terminate)
         screenshot_base64 = None
         if not is_terminate:
             if action_type == "screenshot" and isinstance(action_result, str):
-                # The action already captured the screen; reuse it.
                 screenshot_base64 = action_result
             else:
                 if self.screenshot_delay and self.screenshot_delay > 0:
@@ -808,15 +801,9 @@ class ComputerAgent:
     async def _handle_computer_function_call(
         self, item: Dict[str, Any], computer: AsyncComputerHandler
     ) -> List[Dict[str, Any]]:
-        """Execute a ``computer`` function call from a function-calling model.
-
-        Answers with a function_call_output plus the post-action screenshot as
-        a sibling input_image message, the shape the trajectory recorder
-        expects for GPT-5.4 style computer calls.
-        """
         try:
             arguments = json.loads(item.get("arguments") or "{}")
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, TypeError) as e:
             raise ToolError(f"computer function call arguments are not JSON: {e}") from e
         if not isinstance(arguments, dict):
             raise ToolError("computer function call arguments must be a JSON object")
@@ -930,7 +917,6 @@ class ComputerAgent:
                 # Perform function call
                 function = self._get_tool(item.get("name"))
                 if function is None and item.get("name") == "computer" and computer:
-                    # The function-calling form of the built-in computer tool.
                     return await self._handle_computer_function_call(item, computer)
                 if not function:
                     raise ToolError(f"Function {item.get('name')} not found")

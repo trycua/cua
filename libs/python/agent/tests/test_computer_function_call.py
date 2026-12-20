@@ -1,28 +1,21 @@
-"""The function-calling form of the computer tool executes its actions.
-
-Models that do not support the native computer tool call the same actions
-through a function named ``computer``. The dispatch loop used to raise
-``ToolError: Function computer not found``; these tests pin the execution and
-the function_call_output + screenshot shape that the trajectory recorder
-expects for GPT-5.4 style computer calls.
-"""
-
 import json
 from typing import Any, Dict, List
 
 import pytest
-from cua_agent.agent import ComputerAgent, computer_action_from_arguments
+from cua_agent.agent import ComputerAgent
 
 
 class FakeComputer:
-    """Records the action methods the dispatch loop invokes."""
-
     def __init__(self) -> None:
         self.calls: List[tuple] = []
         self.screenshots = 0
 
     async def click(self, x: int, y: int, button: str = "left") -> None:
         self.calls.append(("click", x, y, button))
+
+    async def get_dimensions(self) -> tuple:
+        self.calls.append(("get_dimensions",))
+        return 800, 600
 
     async def type(self, text: str) -> None:
         self.calls.append(("type", text))
@@ -87,6 +80,7 @@ async def test_computer_function_call_terminate_skips_the_screenshot():
 
     assert json.loads(result[0]["output"])["terminated"] is True
     assert len(result) == 1
+    assert computer.screenshots == 0
 
 
 @pytest.mark.asyncio
@@ -138,8 +132,57 @@ async def test_computer_function_call_accepts_the_internal_action_shape():
     assert computer.calls == [("type", "hello")]
 
 
-def test_action_without_a_name_is_rejected():
-    from cua_agent.types import ToolError
+@pytest.mark.asyncio
+async def test_right_click_uses_the_handler_click_protocol():
+    computer = FakeComputer()
 
-    with pytest.raises(ToolError):
-        computer_action_from_arguments({"x": 1, "y": 2})
+    await make_agent()._handle_item(
+        function_call({"action": "right_click", "x": 1, "y": 2}), computer
+    )
+
+    assert computer.calls == [("click", 1, 2, "right")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        '{"x": 1, "y": 2}',
+        '{"action": "get_dimensions"}',
+        '{"action": "click", "type": "screenshot"}',
+        '{"action": ["click"]}',
+        "[]",
+        "{",
+        {"action": "screenshot"},
+    ],
+)
+async def test_invalid_computer_calls_return_an_error_without_acting(arguments):
+    computer = FakeComputer()
+    item = function_call({})
+    item["arguments"] = arguments
+
+    result = await make_agent()._handle_item(item, computer)
+
+    assert len(result) == 1
+    assert result[0]["type"] == "function_call_output"
+    assert result[0]["call_id"] == item["call_id"]
+    assert "error" in json.loads(result[0]["output"])
+    assert computer.calls == []
+    assert computer.screenshots == 0
+
+
+@pytest.mark.asyncio
+async def test_registered_computer_tool_takes_precedence():
+    async def computer(action: str) -> str:
+        return f"custom {action}"
+
+    agent = make_agent()
+    agent.tools = [computer]
+    handler = FakeComputer()
+
+    result = await agent._handle_item(function_call({"action": "screenshot"}), handler)
+
+    assert result == [
+        {"type": "function_call_output", "call_id": "call_1", "output": "custom screenshot"}
+    ]
+    assert handler.screenshots == 0

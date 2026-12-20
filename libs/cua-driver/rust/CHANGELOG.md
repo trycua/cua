@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.81.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.81.0...cua-driver-rs-v0.81.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cua-driver:** allow Windows background double-click followup when WS_EX_NOACTIVATE keeps prior foreground ([#9883](https://github.com/trycua/cua/issues/9883)) ([fb41144](https://github.com/trycua/cua/commit/fb411446b189ff3e188f78892c146903069080d5))
+* **cua-driver:** report a hosted Windows Store app's own pid from launch_app ([#9885](https://github.com/trycua/cua/issues/9885)) ([11679d2](https://github.com/trycua/cua/commit/11679d283afe61d12e902556f7594cf56a48b0da)), closes [#9427](https://github.com/trycua/cua/issues/9427)
+
 ## [0.81.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.80.1...cua-driver-rs-v0.81.0) (2026-12-20)
 
 

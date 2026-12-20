@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.79.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.2...cua-driver-rs-v0.79.3) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cua-driver:** activate Chromium radios and scroll page controls by element on Linux ([#9850](https://github.com/trycua/cua/issues/9850)) ([c099751](https://github.com/trycua/cua/commit/c09975187f107d689d60f28a45f023bca5736edd))
+
 ## [0.79.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.1...cua-driver-rs-v0.79.2) (2026-12-20)
 
 

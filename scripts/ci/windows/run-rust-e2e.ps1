@@ -83,21 +83,50 @@ Remove-Item Env:CUA_E2E_EXPECTED_MIN_CELLS -ErrorAction SilentlyContinue
 if ($shared -and [string]::IsNullOrWhiteSpace($env:CUA_E2E_CELL_FILTER)) {
     if ($env:CUA_E2E_SHARED_SHARD -in @("electron", "tauri")) {
         $env:CUA_E2E_EXPECTED_MIN_CELLS = "40"
-    } elseif ([string]::IsNullOrWhiteSpace($env:CUA_E2E_HARNESS_FILTER)) {
+    } elseif ([string]::IsNullOrWhiteSpace($env:CUA_E2E_HARNESS_FILTER) -or
+              ((Test-HarnessWanted "electron") -and (Test-HarnessWanted "tauri"))) {
         $env:CUA_E2E_EXPECTED_MIN_CELLS = "80"
     }
 }
 
-if (-not $NoBuild) {
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & cargo build --release -p cua-driver --manifest-path (Join-Path $rustRoot "Cargo.toml")
-        $buildExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
+$testRunner = "cargo"
+$testPrefix = @()
+if ($env:CUA_E2E_DESKTOP) {
+    $helper = Join-Path $repoRoot "scripts\ci\lib\desktop_e2e.py"
+    if ($env:CUA_E2E_DESKTOP -eq "shared") {
+        & python $helper local tests
+    } else {
+        & python $helper restore tests
     }
-    if ($buildExit -ne 0) { throw "Rust driver build failed" }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to prepare desktop tests" }
+    $testRunner = "python"
+    $testPrefix = @($helper, "run")
+}
+
+if (-not $NoBuild) {
+    if ($env:CUA_E2E_DESKTOP -and $env:CUA_E2E_DESKTOP -ne "shared") {
+        & python $helper restore driver
+        if ($LASTEXITCODE -ne 0) { throw "Failed to restore desktop driver" }
+        if (-not (Test-Path -LiteralPath $env:CUA_TEST_DRIVER_BIN -PathType Leaf)) {
+            throw "Expected the desktop driver for $suite"
+        }
+    } else {
+        # Use install-local.ps1's package set and workspace .cargo/config.toml
+        # (+crt-static) so the isolated history install reuses this link.
+        $packages = @("-p", "cua-driver")
+        if ($runSharedChecks) { $packages += @("-p", "cua-driver-uia", "-p", "cursor-theme-cli") }
+        $previousPreference = $ErrorActionPreference
+        Push-Location -LiteralPath $rustRoot
+        try {
+            $ErrorActionPreference = "Continue"
+            & cargo build --release @packages
+            $buildExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousPreference
+            Pop-Location
+        }
+        if ($buildExit -ne 0) { throw "Rust driver build failed" }
+    }
     $fixtureTargets = switch ($suite) {
         # Preflight and the foreground sentinel always use Electron.
         "shared" {
@@ -140,7 +169,7 @@ function Invoke-E2eReport {
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $reportOutput = @(& cargo run -p cua-driver-testkit --bin cua-e2e-report -- `
+            $reportOutput = @(& $testRunner @testPrefix run -p cua-driver-testkit --bin cua-e2e-report -- `
                 --declarations $casesPath `
                 --environment $environmentPath `
                 --results $resultsPath `
@@ -175,7 +204,7 @@ try {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $preflightOutput = @(& cargo test -p cua-driver-e2e --test e2e_environment_preflight_test -- `
+        $preflightOutput = @(& $testRunner @testPrefix test -p cua-driver-e2e --test e2e_environment_preflight_test -- `
             --ignored --exact canonical_e2e_environment_is_ready --nocapture --test-threads=1 2>&1) | `
             ForEach-Object {
                 if ($_ -is [System.Management.Automation.ErrorRecord]) {
@@ -204,7 +233,7 @@ function Invoke-CargoTestAttempt {
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $output = @(& cargo @Arguments 2>&1) | ForEach-Object {
+            $output = @(& $testRunner @testPrefix @Arguments 2>&1) | ForEach-Object {
                 if ($_ -is [System.Management.Automation.ErrorRecord]) {
                     $_.Exception.Message
                 } else {

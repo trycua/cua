@@ -354,6 +354,9 @@ mark_phase "gui-probe"
 bash "${SCRIPT_DIR}/probe-hosted-runner.sh"
 
 mkdir -p "${CARGO_TARGET_DIR}"
+if [[ -n "${CUA_E2E_DESKTOP:-}" ]]; then
+  python3 "${REPO_ROOT}/scripts/ci/lib/desktop_e2e.py" restore tests
+fi
 KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
 mark_phase "signing-bootstrap"
 run_bounded 30 security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}"
@@ -551,6 +554,9 @@ WATCHDOG_PID=$!
 
 export CUA_E2E_INSTALLED_DRIVER_BIN="${INSTALLED_BIN}"
 export CUA_E2E_MACOS_DAEMON_SOCKET="${DAEMON_SOCKET}"
+# install-local already staged this exact SHA in the job's fresh target dir.
+# The signed daemon is running and its source SHA was checked above.
+export CUA_E2E_SKIP_BUILD=1
 export CUA_E2E_FRESH_FIXTURE_STATE=1
 mark_phase "matrix-${LANE}"
 echo "[E2E] Running hosted macOS ${LANE} lane"

@@ -75,7 +75,8 @@ installers), the end-to-end and image lanes, and flakes. CI still runs those.
 ### Pre-push hook
 
 ```bash
-bin/ci --install-hook    # runs bin/ci before every git push from this clone and its worktrees
+bin/ci --install-hook          # run affected checks before each push from this clone and its worktrees
+bin/ci --install-hook --quick  # use build-free checks by default on shared machines
 bin/ci --uninstall-hook
 CUA_SKIP_LOCAL_CI=1 git push   # skip it once
 ```

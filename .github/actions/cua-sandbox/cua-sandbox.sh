@@ -92,8 +92,8 @@ install_cua() {
     local version="$1" os arch platform url dir
     os="$(uname -s)"; arch="$(uname -m)"
     case "$os/$arch" in
-        Linux/x86_64) platform=linux-x64-gnu ;;
-        Linux/aarch64 | Linux/arm64) platform=linux-arm64-gnu ;;
+        Linux/x86_64) platform=linux-x64 ;;
+        Linux/aarch64 | Linux/arm64) platform=linux-arm64 ;;
         Darwin/arm64) platform=darwin-arm64 ;;
         Darwin/x86_64) platform=darwin-x64 ;;
         *) die "no cua CLI release for $os/$arch; build it (cargo build -p cua-cli) and pass cua-bin" ;;

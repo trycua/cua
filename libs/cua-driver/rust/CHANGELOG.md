@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.80.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.3...cua-driver-rs-v0.80.0) (2026-12-20)
+
+
+### Features
+
+* **cua-driver:** unify event-driven DesktopState core and cross-OS focus leases ([#9838](https://github.com/trycua/cua/issues/9838)) ([d69e55f](https://github.com/trycua/cua/commit/d69e55fa5e059785edeaf2d5fbad2c88a0dcd551))
+
 ## [0.79.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.2...cua-driver-rs-v0.79.3) (2026-12-20)
 
 

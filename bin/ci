@@ -1437,6 +1437,11 @@ if [ "${{CUA_SKIP_LOCAL_CI:-0}}" = 1 ]; then
 fi
 root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 [ -x "$root/bin/ci" ] || exit 0
+# Keep the chained hook's environment intact. Checks may run Git in temporary
+# repositories, including from worktrees with an older copy of bin/ci.
+git_vars=$(git rev-parse --local-env-vars) || exit 1
+unset $git_vars
+cd "$root" || exit 1
 "$root/bin/ci" --hook ${{CUA_LOCAL_CI_ARGS:-}} < "$refs"
 """
 
@@ -1584,6 +1589,11 @@ def main(argv: Sequence[str]) -> int:
         return subprocess.run([sys.executable, "-X", "utf8", str(Path(__file__).resolve()), *argv], env={**os.environ, "PYTHONUTF8": "1"}).returncode
     args = parse_args(argv)
     os.chdir(ROOT)
+    if args.hook:
+        # Also protect callers that installed the hook before it cleared Git's
+        # repository-local variables. In particular, a linked worktree exports GIT_DIR.
+        for key in sh(["git", "rev-parse", "--local-env-vars"], check=True).splitlines():
+            os.environ.pop(key, None)
     raise_open_file_limit()
     use_pnpm_shim()
     problems = pnpm_pin_problems()

@@ -291,6 +291,340 @@ fn harness_winui3_type_text() {
     });
 }
 
+fn cursor_position(driver: &mut McpDriver) -> Option<(f64, f64)> {
+    let state = driver.call("get_agent_cursor_state", serde_json::json!({}));
+    assert!(
+        !state.is_error(),
+        "get_agent_cursor_state failed: {}",
+        state.text()
+    );
+    let pos = &state.structured()["position"];
+    Some((pos["x"].as_f64()?, pos["y"].as_f64()?))
+}
+
+fn wait_for_calm_cursor_config(driver: &mut McpDriver) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = driver.call("get_agent_cursor_state", serde_json::json!({}));
+        assert!(
+            !state.is_error(),
+            "get_agent_cursor_state failed: {}",
+            state.text()
+        );
+        let structured = state.structured();
+        let enabled = structured["enabled"].as_bool().unwrap_or(false);
+        let reduced_motion = structured["theme"]["reduced_motion"].as_str().unwrap_or("");
+        let timing = structured["motion"]["timing"].as_str().unwrap_or("");
+        let glide_ms = structured["motion"]["glide_duration_ms"]
+            .as_f64()
+            .unwrap_or(-1.0);
+        if enabled && reduced_motion == "off" && timing == "calm" && glide_ms.abs() < 0.5 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cursor config did not converge (enabled={enabled}, reduced_motion={reduced_motion}, timing={timing}, glide_duration_ms={glide_ms}): {structured}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn wait_for_cursor_near(
+    driver: &mut McpDriver,
+    target: (f64, f64),
+    timeout: Duration,
+) -> (f64, f64) {
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    loop {
+        if let Some(pos) = cursor_position(driver) {
+            last = Some(pos);
+            if (pos.0 - target.0).hypot(pos.1 - target.1) <= 4.0 {
+                return pos;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cursor did not reach ({:.1}, {:.1}) within {:?} (last={last:?})",
+            target.0,
+            target.1,
+            timeout
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn wait_for_cursor_settled(driver: &mut McpDriver, timeout: Duration) -> (f64, f64) {
+    let deadline = Instant::now() + timeout;
+    let mut prev: Option<(f64, f64)> = None;
+    let mut stable_count = 0u32;
+    loop {
+        if let Some(pos) = cursor_position(driver) {
+            if prev.is_some_and(|p| (pos.0 - p.0).hypot(pos.1 - p.1) <= 1.0) {
+                stable_count += 1;
+                if stable_count >= 3 {
+                    return pos;
+                }
+            } else {
+                stable_count = 0;
+            }
+            prev = Some(pos);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cursor position did not settle within {timeout:?} (last={prev:?})"
+        );
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+#[test]
+#[ignore]
+fn harness_winui3_type_text_preserves_isolated_cursor_glide() {
+    // `calm` timing enforces a 750 ms glide floor when not compressed by rapid
+    // consecutive `MoveTo` commands (`CADENCE_RESET_SECS` = 1.5 s, floor = 60 ms).
+    const CADENCE_RESET_WAIT: Duration = Duration::from_millis(1800);
+    const TRIALS: usize = 3;
+
+    let mut case =
+        native_background_case("winui3", "type_text", Targeting::Ax, DriverRoute::UiaValue);
+    case.cell_id.push_str("-single-cursor-glide");
+    let cell_id = case.cell_id.clone();
+
+    execute_case(case, |evidence| {
+        let state_dir = tempfile::tempdir().expect("create isolated WinUI3 state directory");
+        let state_path = state_dir.path().join("fixture-state.json");
+        let mut driver = McpDriver::spawn_named_with_overlay(&cell_id)
+            .expect("required source-built Windows driver with cursor overlay did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+
+        let pid = launch_winui3_with_state_file(&mut driver, Some(&state_path))
+            .expect("required WinUI3 harness did not launch");
+        let (wid, _) = driver
+            .find_window(pid as i64, "CuaTestHarness WinUI3")
+            .expect("WinUI3 main window not found");
+        wait_for_winui3_ready(&mut driver, pid, wid);
+
+        let enable = driver.call(
+            "set_agent_cursor_enabled",
+            serde_json::json!({"enabled": true}),
+        );
+        assert!(
+            !enable.is_error(),
+            "set_agent_cursor_enabled failed: {}",
+            enable.text()
+        );
+        let theme = driver.call(
+            "set_agent_cursor_theme",
+            serde_json::json!({
+                "theme_id": "cua.default",
+                "reduced_motion": "off"
+            }),
+        );
+        assert!(
+            !theme.is_error(),
+            "set_agent_cursor_theme failed: {}",
+            theme.text()
+        );
+        let motion = driver.call(
+            "set_agent_cursor_motion",
+            serde_json::json!({
+                "timing": "calm",
+                "glide_duration_ms": 0,
+                "idle_hide_ms": 0
+            }),
+        );
+        assert!(
+            !motion.is_error(),
+            "set_agent_cursor_motion failed: {}",
+            motion.text()
+        );
+        wait_for_calm_cursor_config(&mut driver);
+
+        let (_, passed) = run_with_background_oracles(
+            &mut driver,
+            TargetWindow {
+                pid,
+                native_id: wid,
+            },
+            |driver| {
+                // Warm up UIA ValuePattern and discover the exact element target
+                // hotspot once the initial glide lands on `txt-input`.
+                let snap = driver.call(
+                    "get_window_state",
+                    serde_json::json!({
+                        "pid": pid as i64,
+                        "window_id": wid,
+                        "capture_mode": "ax"
+                    }),
+                );
+                assert!(!snap.is_error(), "warmup snapshot failed: {}", snap.text());
+                let idx = element_index_by_id(snap.text(), "txt-input")
+                    .expect("txt-input not in WinUI3 snapshot");
+                let warmup = driver.call(
+                    "type_text",
+                    serde_json::json!({
+                        "pid": pid as i64,
+                        "window_id": wid,
+                        "element_token": snap.element_token(idx),
+                        "text": "warmup",
+                        "delivery_mode": "background"
+                    }),
+                );
+                assert!(
+                    !warmup.is_error(),
+                    "warmup type_text failed: {}",
+                    warmup.text()
+                );
+                let target = wait_for_cursor_settled(driver, Duration::from_secs(4));
+                let screen = driver.call("get_screen_size", serde_json::json!({}));
+                assert!(!screen.is_error(), "get_screen_size failed: {}", screen.text());
+                let screen_w = screen.structured()["width"].as_f64().unwrap_or(1280.0);
+                let left_x = target.0 - 320.0;
+                let right_x = target.0 + 320.0;
+                let start_x = if left_x >= 40.0 {
+                    left_x
+                } else if right_x <= screen_w - 40.0 {
+                    right_x
+                } else if target.0 >= screen_w * 0.5 {
+                    40.0
+                } else {
+                    (screen_w - 40.0).max(40.0)
+                };
+                let start = (start_x, target.1);
+                assert!(
+                    (start.0 - target.0).abs() >= 120.0,
+                    "screen too narrow to stage a visible glide (screen_w={screen_w}, target={target:?}, start={start:?})"
+                );
+
+                let mut arrivals_ms = Vec::with_capacity(TRIALS);
+                let mut in_flight_spans_ms = Vec::with_capacity(TRIALS);
+                let mut in_flight_counts = Vec::with_capacity(TRIALS);
+                let mut qualifying_trials = 0usize;
+
+                for trial in 0..TRIALS {
+                    let snap = driver.call(
+                        "get_window_state",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "capture_mode": "ax"
+                        }),
+                    );
+                    assert!(!snap.is_error(), "clear snapshot failed: {}", snap.text());
+                    let idx = element_index_by_id(snap.text(), "txt-input")
+                        .expect("txt-input not in WinUI3 snapshot");
+                    let clear = driver.call(
+                        "set_value",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "element_token": snap.element_token(idx),
+                            "value": ""
+                        }),
+                    );
+                    assert!(
+                        !clear.is_error(),
+                        "clear txt-input failed: {}",
+                        clear.text()
+                    );
+
+                    let move_away = driver.call(
+                        "move_cursor",
+                        serde_json::json!({"x": start.0, "y": start.1}),
+                    );
+                    assert!(
+                        !move_away.is_error(),
+                        "move_cursor to start failed: {}",
+                        move_away.text()
+                    );
+                    wait_for_cursor_near(driver, start, Duration::from_secs(4));
+                    std::thread::sleep(CADENCE_RESET_WAIT);
+
+                    let snap = driver.call(
+                        "get_window_state",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "capture_mode": "ax"
+                        }),
+                    );
+                    assert!(!snap.is_error(), "trial snapshot failed: {}", snap.text());
+                    let idx = element_index_by_id(snap.text(), "txt-input")
+                        .expect("txt-input not in WinUI3 snapshot");
+                    let expected = format!("glide-{trial}");
+
+                    let started = Instant::now();
+                    let resp = driver.call(
+                        "type_text",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "element_token": snap.element_token(idx),
+                            "text": expected,
+                            "delivery_mode": "background"
+                        }),
+                    );
+                    assert!(
+                        !resp.is_error(),
+                        "WinUI3 type_text trial {trial} failed: {}",
+                        resp.text()
+                    );
+
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut first_in_flight_ms: Option<i64> = None;
+                    let mut last_in_flight_ms: Option<i64> = None;
+                    let mut in_flight_samples = 0usize;
+                    let arrival_ms = loop {
+                        let pos = cursor_position(driver)
+                            .expect("cursor position missing during glide");
+                        let elapsed_ms = started.elapsed().as_millis() as i64;
+                        let dist_from_start = (pos.0 - start.0).hypot(pos.1 - start.1);
+                        let dist_from_target = (pos.0 - target.0).hypot(pos.1 - target.1);
+                        if dist_from_start > 20.0 && dist_from_target > 20.0 {
+                            first_in_flight_ms.get_or_insert(elapsed_ms);
+                            last_in_flight_ms = Some(elapsed_ms);
+                            in_flight_samples += 1;
+                        }
+                        if dist_from_target <= 4.0 {
+                            break elapsed_ms;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "cursor did not reach target {target:?} within 3s (last={pos:?}, dist={dist_from_target:.1})"
+                        );
+                        std::thread::sleep(Duration::from_millis(15));
+                    };
+                    assert_eq!(stable_text(&state_path, "txt-input"), expected);
+                    let in_flight_span_ms = match (first_in_flight_ms, last_in_flight_ms) {
+                        (Some(first), Some(last)) => last - first,
+                        _ => 0,
+                    };
+                    if (450..=2500).contains(&arrival_ms)
+                        && in_flight_span_ms >= 250
+                        && in_flight_samples >= 5
+                    {
+                        qualifying_trials += 1;
+                    }
+                    arrivals_ms.push(arrival_ms);
+                    in_flight_spans_ms.push(in_flight_span_ms);
+                    in_flight_counts.push(in_flight_samples);
+                }
+
+                eprintln!(
+                    "harness_winui3_type_text_preserves_isolated_cursor_glide: qualifying={qualifying_trials}/{TRIALS} arrivals_ms={arrivals_ms:?} in_flight_spans_ms={in_flight_spans_ms:?} in_flight_counts={in_flight_counts:?}"
+                );
+                assert!(
+                    qualifying_trials >= 2,
+                    "expected at least 2/{TRIALS} trials with smooth uncompressed calm glide (arrival 450..=2500ms, in_flight_span>=250ms, in_flight_samples>=5; got qualifying={qualifying_trials}, arrivals_ms={arrivals_ms:?}, in_flight_spans_ms={in_flight_spans_ms:?}, in_flight_counts={in_flight_counts:?})"
+                );
+            },
+        )
+        .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+        Observation::delivered_with_fixture_state(passed)
+    });
+}
+
 #[test]
 #[ignore]
 fn harness_winui3_type_text_foreground_single_line_application_state() {

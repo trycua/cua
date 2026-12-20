@@ -746,13 +746,64 @@ pub(crate) fn hosted_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
     resolve_uwp_app_pid(host_pid, frame_hwnd)
 }
 
+const EXPLORER_WINDOW_CLASS: &str = "CabinetWClass";
+
+/// Snapshot visible, uncloaked top-level `CabinetWClass` handles before
+/// launching `explorer.exe`. Returns `None` if `EnumWindows` fails so callers
+/// fail closed instead of mistaking a pre-existing window for the new one.
+pub(crate) fn snapshot_visible_explorer_windows() -> Option<HashSet<u64>> {
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd).0 != 0
+            && window_class_name(hwnd) == EXPLORER_WINDOW_CLASS
+            && window_is_cloaked(hwnd) != Some(true)
+        {
+            (*(lparam.0 as *mut HashSet<u64>)).insert(hwnd.0 as u64);
+        }
+        TRUE
+    }
+    let mut hwnds = HashSet::new();
+    unsafe { EnumWindows(Some(cb), LPARAM(&mut hwnds as *mut HashSet<u64> as isize)) }.ok()?;
+    Some(hwnds)
+}
+
+/// Select newly opened File Explorer windows from a front-to-back listing,
+/// binding to the frontmost matching window's owning pid.
+fn select_new_explorer_windows(
+    windows: Vec<WindowInfo>,
+    pre_launch_hwnds: &HashSet<u64>,
+    mut is_explorer_cabinet: impl FnMut(&WindowInfo) -> bool,
+) -> Option<(u32, Vec<WindowInfo>)> {
+    let mut new_windows = windows
+        .into_iter()
+        .filter(|w| !pre_launch_hwnds.contains(&w.hwnd) && is_explorer_cabinet(w));
+    let first = new_windows.next()?;
+    let owner_pid = first.pid;
+    let mut owned = vec![first];
+    owned.extend(new_windows.filter(|w| w.pid == owner_pid));
+    Some((owner_pid, owned))
+}
+
+/// Find newly opened, uncloaked `CabinetWClass` window(s) after a delegating
+/// `explorer.exe` launch.
+pub(crate) fn find_new_explorer_windows(
+    pre_launch_hwnds: &HashSet<u64>,
+) -> Option<(u32, Vec<WindowInfo>)> {
+    select_new_explorer_windows(list_windows_via_win32(None), pre_launch_hwnds, |w| {
+        let native = HWND(w.hwnd as *mut _);
+        window_class_name(native) == EXPLORER_WINDOW_CLASS
+            && window_is_cloaked(native) != Some(true)
+    })
+}
+
 #[cfg(test)]
 mod exact_window_tests {
     use super::{
         exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
-        owner_chain_reaches_target, post_action_foreground_allowed, target_dismissed,
-        window_is_on_screen, PidWindowLookup, PostActionForegroundRelation, WindowInfo,
+        owner_chain_reaches_target, post_action_foreground_allowed, select_new_explorer_windows,
+        target_dismissed, window_is_on_screen, PidWindowLookup, PostActionForegroundRelation,
+        WindowInfo,
     };
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn window(pid: u32, hwnd: u64) -> WindowInfo {
@@ -767,6 +818,46 @@ mod exact_window_tests {
             is_on_screen: true,
             minimized: false,
         }
+    }
+
+    #[test]
+    fn explorer_selection_excludes_pre_existing_and_non_explorer_windows() {
+        let pre = HashSet::from([0x1001, 0x1002]);
+        let listed = vec![
+            window(999, 0x3001),
+            window(4567, 0x2003),
+            window(4567, 0x1001),
+            window(4567, 0x1002),
+        ];
+        let (pid, wins) = select_new_explorer_windows(listed, &pre, |w| w.pid == 4567).unwrap();
+        assert_eq!(pid, 4567);
+        assert_eq!(
+            wins.into_iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+            [0x2003]
+        );
+        assert!(select_new_explorer_windows(
+            vec![window(4567, 0x1001), window(999, 0x3001)],
+            &pre,
+            |w| w.pid == 4567
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn explorer_selection_binds_to_frontmost_owner_pid() {
+        let pre = HashSet::from([0x1001]);
+        let listed = vec![
+            window(6789, 0x2004),
+            window(4567, 0x2005),
+            window(6789, 0x2006),
+        ];
+        let (pid, wins) =
+            select_new_explorer_windows(listed, &pre, |w| matches!(w.pid, 4567 | 6789)).unwrap();
+        assert_eq!(pid, 6789);
+        assert_eq!(
+            wins.into_iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+            [0x2004, 0x2006]
+        );
     }
 
     #[test]

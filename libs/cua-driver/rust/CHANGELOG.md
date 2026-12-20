@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.79.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.1...cua-driver-rs-v0.79.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cua-driver:** project degraded Win32 dialog controls and read Edit values ([#9849](https://github.com/trycua/cua/issues/9849)) ([2d6f895](https://github.com/trycua/cua/commit/2d6f8959b9f5500d452c023c265fcbbc4c766a78))
+
+## [0.79.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.0...cua-driver-rs-v0.79.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **platform-linux:** corroborate residual overlay pixels against earlier backdrops ([#9839](https://github.com/trycua/cua/issues/9839)) ([62cbf17](https://github.com/trycua/cua/commit/62cbf174d7d79b8fce8c684a7a80cadbe3a3b2fb))
+
+## [0.79.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.78.1...cua-driver-rs-v0.79.0) (2026-12-19)
+
+
+### Features
+
+* **cua-driver:** unify local daemon transport with two-lane control stream and shared-memory frame ring ([#9829](https://github.com/trycua/cua/issues/9829)) ([00a34d0](https://github.com/trycua/cua/commit/00a34d0baf6a56c460b29d846f3fdcb7a6a5f2c5))
+
 ## [0.78.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.78.0...cua-driver-rs-v0.78.1) (2026-12-19)
 
 

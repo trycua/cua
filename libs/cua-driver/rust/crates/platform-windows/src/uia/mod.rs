@@ -36,7 +36,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{IsChild, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongW, IsChild, IsWindow, IsWindowVisible, BS_3STATE, BS_AUTO3STATE, BS_AUTOCHECKBOX,
+    BS_AUTORADIOBUTTON, BS_CHECKBOX, BS_GROUPBOX, BS_RADIOBUTTON, BS_TYPEMASK, GWL_STYLE,
+};
 
 pub mod fg_bypass;
 pub(crate) mod focused_document;
@@ -924,7 +927,15 @@ fn emit_cached_node(
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
 ) -> Emitted {
-    let control_type = read_cached_control_type(element);
+    let raw_control_type = read_cached_control_type(element);
+    let projected_hwnd = (!in_web_content
+        && matches!(raw_control_type.as_str(), "Pane" | "Unknown"))
+    .then(|| unsafe { element.CachedNativeWindowHandle() }.ok())
+    .flatten()
+    .map(|h| h.0 as isize)
+    .filter(|&raw| raw != 0);
+    let projected_role = projected_hwnd.and_then(inspect_win32_control_role);
+    let control_type = projected_role.map_or(raw_control_type, str::to_owned);
     let name = read_cached_bstr_name(element);
     let value = read_cached_bstr_value(element);
     let automation_id = read_cached_bstr(element, UIA_AutomationIdPropertyId);
@@ -934,8 +945,35 @@ fn emit_cached_node(
     // A disabled control is indexed and published with `enabled: false`, as on
     // macOS: enablement is state the caller needs to read, not a reason to hide
     // the row. The token writers refuse it (`tools::impl_::refuse_if_disabled`).
-    let actions = detect_cached_actions(element, &control_type);
-    let is_password = text_entry_is_password(read_cached_is_password(element), &control_type);
+    let mut actions = detect_cached_actions(element, &control_type);
+    if actions.is_empty() {
+        if let Some((role, raw)) = projected_role.zip(projected_hwnd) {
+            if let Some(action) = win32_fallback_action(role, raw) {
+                actions.push(action.to_owned());
+            }
+        }
+    }
+    let win32_password = projected_role == Some("Edit")
+        && projected_hwnd.is_some_and(|raw| crate::win32::edit::edit_for_window(raw).is_none());
+    let is_password = text_entry_is_password(
+        if win32_password {
+            Some(true)
+        } else {
+            read_cached_is_password(element)
+        },
+        &control_type,
+    );
+    let value = if value.is_none()
+        && is_password != Some(true)
+        && projected_role == Some("Edit")
+        && unsafe { element.GetCachedPattern(UIA_ValuePatternId) }.is_err()
+    {
+        projected_hwnd
+            .and_then(read_win32_edit_text)
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        value
+    };
     // Providers are expected to blank Value on password fields, but that is a
     // convention, not something UIA enforces. Never echo it once the element
     // says it is a password field.
@@ -1020,6 +1058,63 @@ fn emit_cached_node(
         parent: emitted_parent,
         anonymous_wrapper,
     }
+}
+
+const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+
+/// Map a standard Win32 child control class/style to its semantic UIA role when
+/// UIA degrades the control to a bare-HWND `Pane`/`Unknown` (e.g. `#32770` file
+/// dialogs). `ComboBoxEx32`, `ComboLBox`, and `BS_GROUPBOX` stay unmapped.
+fn win32_control_role(class: &str, style: i32) -> Option<&'static str> {
+    if crate::win32::edit::is_edit_class(class) {
+        Some("Edit")
+    } else if crate::win32::combo::is_combo_class(class) {
+        Some("ComboBox")
+    } else if class.eq_ignore_ascii_case("Button") {
+        match style & BS_TYPEMASK {
+            BS_CHECKBOX | BS_AUTOCHECKBOX | BS_3STATE | BS_AUTO3STATE => Some("CheckBox"),
+            BS_RADIOBUTTON | BS_AUTORADIOBUTTON => Some("RadioButton"),
+            BS_GROUPBOX => None,
+            _ => Some("Button"),
+        }
+    } else {
+        None
+    }
+}
+
+fn inspect_win32_control_role(raw_hwnd: isize) -> Option<&'static str> {
+    let class = crate::win32::combo::class_name(raw_hwnd);
+    if class.is_empty() {
+        return None;
+    }
+    let style = unsafe { GetWindowLongW(HWND(raw_hwnd as *mut _), GWL_STYLE) };
+    win32_control_role(&class, style)
+}
+
+fn win32_fallback_action(role: &str, raw_hwnd: isize) -> Option<&'static str> {
+    if !unsafe { IsWindowVisible(HWND(raw_hwnd as *mut _)) }.as_bool() {
+        return None;
+    }
+    match role {
+        "Edit" if crate::win32::edit::edit_for_window(raw_hwnd).is_some_and(|e| !e.read_only) => {
+            Some("set_value")
+        }
+        "Button" => Some("invoke"),
+        "CheckBox" => Some("toggle"),
+        "RadioButton" => Some("select"),
+        "ComboBox" => Some("set_value"),
+        _ => None,
+    }
+}
+
+/// Read text from a non-password native Win32 `Edit` control via `WM_GETTEXT`
+/// when UIA `ValuePattern` is unavailable.
+pub(crate) fn read_win32_edit_text(raw_hwnd: isize) -> Option<String> {
+    let edit = crate::win32::edit::edit_for_window(raw_hwnd)?;
+    if crate::win32::combo::send(edit.hwnd, EM_GETPASSWORDCHAR, 0, 0) != Some(0) {
+        return None;
+    }
+    crate::win32::combo::window_text(edit.hwnd)
 }
 
 /// Keep `IsPassword` where it carries information: always when it is true,
@@ -1769,5 +1864,76 @@ mod tests {
         bare.automation_id = None;
         bare.enabled = None;
         assert_eq!(format_node_line(&bare), "- Text \"Agent:\"");
+    }
+
+    #[test]
+    fn win32_control_role_maps_standard_classes() {
+        use windows::Win32::UI::WindowsAndMessaging::{BS_DEFPUSHBUTTON, BS_PUSHBUTTON};
+        for (class, style, expected) in [
+            ("Edit", 0, Some("Edit")),
+            ("ComboBox", 0, Some("ComboBox")),
+            ("ComboBoxEx32", 0, None),
+            ("Button", BS_PUSHBUTTON, Some("Button")),
+            ("Button", BS_DEFPUSHBUTTON, Some("Button")),
+            ("Button", BS_AUTOCHECKBOX, Some("CheckBox")),
+            ("Button", BS_AUTORADIOBUTTON, Some("RadioButton")),
+            ("Button", BS_GROUPBOX, None),
+        ] {
+            assert_eq!(win32_control_role(class, style), expected, "{class}");
+        }
+    }
+
+    #[test]
+    fn win32_edit_readback_handles_plain_and_password_controls() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WM_SETTEXT, WS_CHILD,
+        };
+        struct OwnedHwnd(HWND);
+        impl Drop for OwnedHwnd {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let wide = crate::win32::combo::wide;
+        let create = |class: &str, style: u32, parent: Option<HWND>| {
+            let (cls, empty) = (wide(class), wide(""));
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(cls.as_ptr()),
+                    PCWSTR(empty.as_ptr()),
+                    WINDOW_STYLE(style),
+                    0,
+                    0,
+                    100,
+                    24,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create hidden test control")
+        };
+
+        let dialog = OwnedHwnd(create("#32770", 0, None));
+        let edit = create("Edit", WS_CHILD.0, Some(dialog.0));
+        let style_pw = create("Edit", WS_CHILD.0 | 0x0020, Some(dialog.0));
+        let msg_pw = create("Edit", WS_CHILD.0, Some(dialog.0));
+        unsafe { SendMessageW(msg_pw, 0x00CC, Some(WPARAM('*' as usize)), None) };
+
+        let path = wide(r"C:\work\extension.zip");
+        for hwnd in [edit, style_pw, msg_pw] {
+            unsafe { SendMessageW(hwnd, WM_SETTEXT, None, Some(LPARAM(path.as_ptr() as isize))) };
+        }
+        assert_eq!(
+            read_win32_edit_text(edit.0 as isize).as_deref(),
+            Some(r"C:\work\extension.zip")
+        );
+        assert_eq!(read_win32_edit_text(style_pw.0 as isize), None);
+        assert_eq!(read_win32_edit_text(msg_pw.0 as isize), None);
     }
 }

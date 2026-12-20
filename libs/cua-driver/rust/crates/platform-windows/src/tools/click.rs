@@ -12,7 +12,9 @@ use cua_driver_core::{
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
-use windows::Win32::UI::Accessibility::{UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID};
+use windows::Win32::UI::Accessibility::{
+    UIA_ButtonControlTypeId, UIA_PaneControlTypeId, UIA_CONTROLTYPE_ID,
+};
 
 use crate::uia::snapshot::RetainedElement;
 
@@ -182,7 +184,11 @@ fn click_control_info(
             let kind = unsafe { view.CurrentControlType() }.unwrap_or_default();
             // The cached native handle alone cannot authorize a focus change.
             // Re-read it under the same provider deadline for dialog buttons.
-            let button = if dialog && kind == UIA_ButtonControlTypeId {
+            let button = if dialog
+                && (kind == UIA_ButtonControlTypeId
+                    || kind == UIA_PaneControlTypeId
+                    || kind == UIA_CONTROLTYPE_ID(0))
+            {
                 element.native_window_handle()
             } else {
                 None

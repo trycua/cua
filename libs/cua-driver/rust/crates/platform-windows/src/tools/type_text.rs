@@ -1343,13 +1343,14 @@ fn classify_value_write_readback(
 }
 
 /// Read a **specific cached element's** text value by its `element_index`,
-/// for type_text read-back verification. Tries `ValuePattern.CurrentValue`
-/// then falls back to `TextPattern` document text. Unlike
+/// for type_text read-back verification. Tries `ValuePattern.CurrentValue`,
+/// then `TextPattern` document text, then `WM_GETTEXT` for non-password native
+/// Win32 `Edit` controls. Unlike
 /// [`read_focused_value_uia`] this is **focus-independent**: it reads the exact
 /// element the caller typed into (by handle, from the per-(pid,window) cache),
 /// so it works whether or not the target is the foreground window. Returns
-/// `None` if the index isn't cached or the element exposes no readable text
-/// pattern. Mirrors the cache-retain + `mem::forget` discipline of the
+/// `None` if the index isn't cached or no text source is available. Mirrors the
+/// cache-retain + `mem::forget` discipline of the
 /// ValuePattern.SetValue path so the cached COM ref isn't released.
 fn read_cached_element_value(
     admitted: &Option<crate::uia::snapshot::RetainedElement>,
@@ -1375,6 +1376,17 @@ fn read_cached_element_value(
                     .and_then(|tp| tp.DocumentRange().ok())
                     .and_then(|r| r.GetText(-1).ok())
                     .map(|b| b.to_string())
+            })
+            .or_else(|| {
+                if elem.CurrentIsPassword().is_ok_and(|flag| flag.as_bool()) {
+                    return None;
+                }
+                let native = elem
+                    .CurrentNativeWindowHandle()
+                    .ok()
+                    .map(|h| h.0 as isize)
+                    .filter(|&h| h != 0)?;
+                crate::uia::read_win32_edit_text(native)
             })
     };
     // The cache guard owns the ref; don't let `elem`'s Drop release it.

@@ -402,6 +402,70 @@ fn refusal_with_cause(
     )
 }
 
+/// Returns true when `hwnd`'s top-level window is a Chromium/Electron frame
+/// (`Chrome_WidgetWin_*` / `CefBrowser*`) that is hidden, minimized, cloaked,
+/// off every display monitor, or has all 5 `WindowFromPoint` samples landing on
+/// other windows.
+///
+/// This is a 5-point `WindowFromPoint` sampling heuristic (reusing
+/// `capture::sample_window_visibility`) rather than full z-order region
+/// subtraction, and it does not inspect launch flags: driver-launched Chromium
+/// windows started with `--disable-features=CalculateNativeWinOcclusion` are
+/// treated the same. Erring toward occluded is safe because no input is sent
+/// and the caller is told to uncover the window.
+pub fn chromium_window_is_occluded(hwnd: u64) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, IsIconic, IsWindowVisible, GA_ROOT,
+    };
+
+    if hwnd == 0 {
+        return false;
+    }
+    let h = HWND(hwnd as *mut _);
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    let root = if root.0.is_null() { h } else { root };
+    if !crate::input::is_chromium_target_window(root.0 as u64) {
+        return false;
+    }
+    if !unsafe { IsWindowVisible(root) }.as_bool()
+        || unsafe { IsIconic(root) }.as_bool()
+        || crate::win32::windows::window_is_cloaked(root) == Some(true)
+    {
+        return true;
+    }
+    unsafe { crate::capture::sample_window_visibility(root) }
+        .is_some_and(|(exposed, _)| exposed == 0)
+}
+
+/// Build the structured `background_occluded` refusal for an occluded
+/// Chromium/Electron window before any background UIA write is sent.
+///
+/// `set_value` in `delivery_mode:"foreground"` does not uncover an occluded
+/// Chromium window on its own, so this omits
+/// `escalation.recommended:"foreground"` (avoiding `run_steps`
+/// `foreground_fallback` retrying into the same silent drop) and advises
+/// uncovering the window first.
+pub fn background_occluded_chromium_error(
+    hwnd: u64,
+    action: &str,
+) -> cua_driver_core::protocol::ToolResult {
+    let class = read_class_name(hwnd);
+    let text = format!(
+        "Background {action} refused: target Chromium window class '{class}' is occluded \
+         (covered, minimized, hidden, or off-monitor), so Chromium would silently drop the \
+         UIA write. No input was sent. Uncover the target window, then retry."
+    );
+    cua_driver_core::protocol::ToolResult::error(text).with_structured(serde_json::json!({
+        "effect": "refused",
+        "code": "background_occluded",
+        "hint": "Uncover the target window, then retry.",
+        "suggestion": "Uncover the target window, then retry.",
+        "target_class": class,
+        "action": action,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +565,33 @@ mod tests {
             effect(anyhow::anyhow!("target is occluded by another window")).as_deref(),
             Some("refused")
         );
+    }
+
+    #[test]
+    fn background_occluded_chromium_error_carries_refusal_contract() {
+        let mut result = background_occluded_chromium_error(0, "set_value");
+        cua_driver_core::recovery_hint::annotate(
+            "set_value",
+            &cua_driver_core::recovery_hint::Seed::default(),
+            &mut result,
+        );
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.as_ref().expect("structured");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["code"], "background_occluded");
+        assert_eq!(structured["action"], "set_value");
+        assert_eq!(structured["hint"], "Uncover the target window, then retry.");
+        assert_eq!(
+            structured["suggestion"],
+            "Uncover the target window, then retry."
+        );
+        assert!(structured.get("escalation").is_none());
+        let text = match &result.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => text,
+            _ => panic!("expected text content"),
+        };
+        assert!(text.contains("Uncover the target window"));
+        assert!(!text.contains("delivery_mode:\"foreground\""));
+        assert!(!text.contains("bring_to_front"));
     }
 }

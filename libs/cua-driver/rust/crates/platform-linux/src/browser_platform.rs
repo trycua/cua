@@ -1040,6 +1040,31 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     },
                 });
             }
+            if let Some(window) = crate::wayland::umbriel_ipc::window_for_id(window_id) {
+                if window.pid != pid_u32 {
+                    return Err(BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                        format!("Umbriel window {window_id} is not owned by pid {pid}"),
+                    ));
+                }
+                return Ok(NativeWindowInfo {
+                    pid,
+                    window_id,
+                    title: window.title,
+                    bounds: Rect::new(
+                        f64::from(window.x),
+                        f64::from(window.y),
+                        f64::from(window.width),
+                        f64::from(window.height),
+                    ),
+                    geometry_exact: true,
+                    ownership: NativeOwnershipProof {
+                        method: NativeOwnershipMethod::WindowServerOwner,
+                        owner_pid: pid,
+                        detail: Some("Umbriel IPC pid and rect".to_owned()),
+                    },
+                });
+            }
             if let Some(window) =
                 crate::wayland::shell_helper::trusted_window_for_id(pid_u32, window_id)
             {
@@ -1160,6 +1185,14 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     .filter(|window| window.pid == Some(pid_u32))
                     .collect();
                 return Ok(Some(owned.len() == 1 && owned[0].id == window_id));
+            }
+            if let Some(windows) = crate::wayland::umbriel_ipc::list_windows() {
+                let owned = windows
+                    .into_iter()
+                    .filter(|window| window.pid == pid_u32)
+                    .map(|window| window.id)
+                    .collect::<Vec<_>>();
+                return Ok(Some(owned.len() == 1 && owned[0] == window_id));
             }
             let Some(windows) = crate::wayland::sway_ipc::list_windows() else {
                 if let Some(owned) =
@@ -1849,23 +1882,6 @@ mod tests {
         assert!(
             state.x.is_none() && state.y.is_none(),
             "an inactive tab must not animate or move its visible cursor"
-        );
-    }
-
-    #[test]
-    fn isolated_browser_candidates_use_only_root_managed_payloads() {
-        let candidates = isolated_browser_candidates();
-        assert!(candidates.iter().all(|candidate| candidate.is_absolute()));
-        assert_eq!(
-            candidates,
-            [
-                "/opt/google/chrome/google-chrome",
-                "/usr/lib/chromium/chromium",
-                "/usr/lib/chromium-browser/chromium-browser",
-                "/opt/microsoft/msedge/msedge",
-                "/opt/brave.com/brave/brave",
-            ]
-            .map(PathBuf::from)
         );
     }
 

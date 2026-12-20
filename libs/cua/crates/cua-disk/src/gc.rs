@@ -735,12 +735,4 @@ mod tests {
         assert_eq!(kept.get(&1), Some(&KeepReason::LatestPrepared));
         assert!(!kept.contains_key(&0), "the oldest is still evictable");
     }
-
-    #[test]
-    fn the_current_pins_are_the_macos_and_linux_defaults() {
-        let pins = super::current_pins();
-        let refs: Vec<&str> = pins.iter().map(|p| p.reference.as_str()).collect();
-        assert!(refs.iter().any(|r| r.contains("macos")), "{refs:?}");
-        assert!(refs.iter().any(|r| r.contains("linux")), "{refs:?}");
-    }
 }

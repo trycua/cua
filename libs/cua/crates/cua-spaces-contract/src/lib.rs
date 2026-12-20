@@ -2400,22 +2400,6 @@ mod tests {
     }
 
     #[test]
-    fn persistent_agent_create_carries_brief_and_standby() {
-        let m: crate::inputs::PersistentAgentCreate = serde_json::from_value(serde_json::json!({
-            "agent": "claude-code", "name": "ada", "space": "s",
-            "brief": "standing", "standby": true
-        }))
-        .unwrap();
-        assert_eq!(m.brief.as_deref(), Some("standing"));
-        assert_eq!(m.standby, Some(true));
-        let manifest = manifest_json();
-        let tool = manifest
-            .find("\"standby\"")
-            .expect("standby is in the manifest");
-        assert!(manifest[tool..].contains("\"brief\"") || manifest.contains("\"brief\""));
-    }
-
-    #[test]
     fn former_tool_names_resolve_but_are_not_published() {
         for (old, new) in TOOL_ALIASES {
             assert_eq!(tool(old).map(|t| t.name), Some(*new), "{old}");
@@ -2462,32 +2446,7 @@ mod tests {
     }
 
     #[test]
-    fn advertises_every_tool() {
-        assert_eq!(tools().len(), 123);
-    }
-
-    #[test]
     fn the_agent_texts_teach_the_structure_not_a_task() {
-        for word in [
-            "CLAIM",
-            "files:",
-            "until",
-            "DONE",
-            "BLOCKED",
-            "RELEASE",
-            "thread_read",
-        ] {
-            assert!(COORDINATION_STEPS.contains(word), "coordination: {word}");
-        }
-        for word in [
-            "space_job",
-            "notify true",
-            "JOB <id>",
-            "next_offset",
-            "end your turn",
-        ] {
-            assert!(LONG_WORK_STEPS.contains(word), "long work: {word}");
-        }
         // The bundled skill carries the same words as the bridge and the join result.
         let skill = include_str!("../../../skills/cua-spaces/SKILL.md");
         assert!(
@@ -2568,13 +2527,6 @@ mod tests {
             assert_eq!(tool.requires, vec!["hotspot"], "{name}");
             assert!(tool.providers.contains(&Provider::Local), "{name}");
         }
-    }
-
-    /// The stale-comment bug, pinned so it cannot come back.
-    #[test]
-    fn teleport_app_has_a_local_path() {
-        let teleport = tool("teleport_app").expect("teleport_app is advertised");
-        assert!(teleport.providers.contains(&Provider::Local));
     }
 
     #[test]

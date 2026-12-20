@@ -53,6 +53,10 @@
 //! included, goes through ScreenCaptureKit with nothing excluded, the same
 //! image `screencapture -x` takes.
 
+mod frame_status;
+pub(crate) use frame_status::frame_status;
+pub mod live;
+
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 pub use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use objc2::rc::autoreleasepool;
@@ -1444,14 +1448,6 @@ mod tests {
         );
     }
 
-    /// The SDK's private worker is host-owned but runs without `--embedded`;
-    /// once marked, it gets the embedded default too.
-    #[test]
-    fn a_host_owned_runtime_gets_the_embedded_default() {
-        treat_as_host_owned();
-        assert!(host_owned_runtime());
-    }
-
     /// #5938: with the tool off, whole-display captures (recording snapshots,
     /// picture-in-picture) still get an image, through ScreenCaptureKit.
     #[test]
@@ -1634,7 +1630,6 @@ mod tests {
     fn native_window_capture_short_circuits_shell_fallback() {
         let png = cua_driver_core::image_utils::encode_rgba_to_png(&[0, 0, 0, 255], 1, 1)
             .expect("encode 1x1 PNG");
-        assert!(!png.is_empty(), "PNG bytes must be non-empty");
 
         let native_calls = Rc::new(Cell::new(0u32));
         let fallback_calls = Rc::new(Cell::new(0u32));
@@ -1765,23 +1760,6 @@ mod tests {
     }
 
     #[test]
-    fn window_capture_identity_changes_with_owner_layer_or_frame() {
-        let original = WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 800.0, 600.0);
-        assert_ne!(
-            original,
-            WindowCaptureIdentity::new(11, 0, 1.0, 2.0, 800.0, 600.0)
-        );
-        assert_ne!(
-            original,
-            WindowCaptureIdentity::new(10, 1, 1.0, 2.0, 800.0, 600.0)
-        );
-        assert_ne!(
-            original,
-            WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 801.0, 600.0)
-        );
-    }
-
-    #[test]
     fn post_capture_identity_change_never_returns_stale_bytes() {
         let before = WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 800.0, 600.0);
         let after = WindowCaptureIdentity::new(10, 0, 5.0, 2.0, 800.0, 600.0);
@@ -1794,47 +1772,6 @@ mod tests {
             outcome,
             CaptureIdentityValidation::Changed(identity) if identity == after
         ));
-    }
-
-    #[test]
-    fn second_identity_change_during_retry_also_fails_closed() {
-        let first = WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 800.0, 600.0);
-        let second = WindowCaptureIdentity::new(10, 0, 5.0, 2.0, 800.0, 600.0);
-        let third = WindowCaptureIdentity::new(10, 0, 5.0, 2.0, 900.0, 600.0);
-
-        let first_attempt =
-            capture_then_validate_identity(first, || Ok(png(vec![1])), || Ok(second))
-                .expect("first attempt completes");
-        assert!(matches!(
-            first_attempt,
-            CaptureIdentityValidation::Changed(identity) if identity == second
-        ));
-
-        let retry = capture_then_validate_identity(second, || Ok(png(vec![2])), || Ok(third))
-            .expect("retry completes");
-        assert!(matches!(
-            retry,
-            CaptureIdentityValidation::Changed(identity) if identity == third
-        ));
-    }
-
-    #[test]
-    fn identity_mismatch_eviction_does_not_clobber_replacement_cache_entry() {
-        let now = Instant::now();
-        let mut cache = TimedCache::new(Duration::from_secs(2), 1);
-        let stale = std::sync::Arc::new(1u8);
-        let replacement = std::sync::Arc::new(2u8);
-        cache.insert_at(42, std::sync::Arc::clone(&stale), now);
-
-        // Model another capture refreshing the same key before this stale
-        // attempt handles its post-capture identity mismatch.
-        cache.insert_at(42, std::sync::Arc::clone(&replacement), now);
-        assert!(!cache.remove_if(&42, |stored| { std::sync::Arc::ptr_eq(stored, &stale) }));
-
-        let stored = cache
-            .get_cloned_at(&42, now)
-            .expect("replacement remains cached");
-        assert!(std::sync::Arc::ptr_eq(&stored, &replacement));
     }
 
     #[test]

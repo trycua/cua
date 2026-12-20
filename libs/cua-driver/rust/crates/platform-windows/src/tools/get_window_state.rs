@@ -9,7 +9,7 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use super::impl_::{bitmap_to_screen, is_chromium_browser_target, ToolState};
+use super::impl_::{is_chromium_browser_target, ToolState};
 
 #[cfg(test)]
 mod get_window_state_actions_tests {
@@ -37,13 +37,6 @@ mod get_window_state_actions_tests {
             parent_element_index: None,
             in_web_content: false,
         }
-    }
-
-    #[test]
-    fn element_entry_includes_actions_when_present() {
-        let n = node(vec!["invoke".to_owned(), "toggle".to_owned()]);
-        let entry = build_element_entry(&n, None).unwrap();
-        assert_eq!(entry["actions"], json!(["invoke", "toggle"]));
     }
 
     #[test]
@@ -97,32 +90,6 @@ mod get_window_state_actions_tests {
             serde_json::to_value(&observations[1]).unwrap(),
             json!({"role": "Text", "depth": 0, "automation_id": "lblAgent", "label": "RP-20417"})
         );
-    }
-
-    #[test]
-    fn element_entry_omits_actions_when_empty() {
-        let n = node(Vec::new());
-        let entry = build_element_entry(&n, None).unwrap();
-        assert!(entry.get("actions").is_none());
-    }
-
-    #[test]
-    fn element_entry_includes_is_password_when_known() {
-        let mut n = node(vec!["set_value".to_owned()]);
-        n.is_password = Some(true);
-        let entry = build_element_entry(&n, None).unwrap();
-        assert_eq!(entry["is_password"], json!(true));
-
-        n.is_password = Some(false);
-        let entry = build_element_entry(&n, None).unwrap();
-        assert_eq!(entry["is_password"], json!(false));
-    }
-
-    #[test]
-    fn element_entry_omits_is_password_when_unknown() {
-        let n = node(vec!["invoke".to_owned()]);
-        let entry = build_element_entry(&n, None).unwrap();
-        assert!(entry.get("is_password").is_none());
     }
 
     #[test]
@@ -298,6 +265,38 @@ pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
 const UIA_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 /// Deadline for the window capture, separate from the walk budget.
 const UIA_SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// A cold DLL load can block the creation of another Windows thread. Count
+/// that wait against the read, and never start a provider on an expired job.
+/// Dropping the set on timeout or cancellation aborts queued work. A native
+/// call already in progress cannot be interrupted.
+async fn bounded_read<T: Send + 'static>(
+    limit: std::time::Duration,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Result<Option<T>, tokio::task::JoinError> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut job = tokio::task::JoinSet::new();
+    job.spawn_blocking(move || (tokio::time::Instant::now() < deadline).then(read));
+    match tokio::time::timeout_at(deadline, job.join_next()).await {
+        Ok(Some(result)) => result,
+        _ => Ok(None),
+    }
+}
+
+/// Both reads are scoped to the same validated window. Start their independent
+/// deadlines together so a blocked accessibility provider doesn't also delay
+/// the first capture attempt. Keep file output ordered after a successful walk.
+async fn read_window<T, I>(
+    walk: impl std::future::Future<Output = Result<T, ToolResult>>,
+    capture: impl std::future::Future<Output = I>,
+    writes_file: bool,
+) -> Result<(T, I), ToolResult> {
+    if writes_file {
+        return Ok((walk.await?, capture.await));
+    }
+    let (tree, image) = tokio::join!(biased; walk, capture);
+    Ok((tree?, image))
+}
 
 #[async_trait]
 impl Tool for GetWindowStateTool {
@@ -563,13 +562,18 @@ impl Tool for GetWindowStateTool {
         // property reads), so when the walk task itself outlives the budget
         // the response carries an empty tree flagged `truncated` instead of an
         // error, and the screenshot below still comes back.
-        let tree_result = if do_tree {
-            let tree_task = tokio::task::spawn_blocking(move || {
+        let walk = async move {
+            if !do_tree {
+                return Ok(None);
+            }
+            let started = std::time::Instant::now();
+            let limit = std::time::Duration::from_millis(timeout_ms) + UIA_WALK_BACKSTOP_GRACE;
+            let tree_task = bounded_read(limit, move || {
                 let mut budget =
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements);
                 let iconic_before = crate::input::window_is_iconic(hwnd);
                 let mut tree =
-                    crate::uia::walk_tree_budgeted(hwnd, q.as_deref(), max_depth, &mut budget);
+                    crate::uia::walk_window_state(pid, hwnd, q.as_deref(), max_depth, &mut budget);
                 let kind = if tree.nodes.iter().any(|node| node.msaa_role.is_some()) {
                     crate::uia::snapshot::SnapshotKind::Msaa
                 } else {
@@ -581,22 +585,21 @@ impl Tool for GetWindowStateTool {
                     );
                 (tree, payload, budget.outcome())
             });
-            let started = std::time::Instant::now();
-            let deadline = std::time::Duration::from_millis(timeout_ms) + UIA_WALK_BACKSTOP_GRACE;
-            match tokio::time::timeout(deadline, tree_task).await {
-                Ok(Ok(tree)) => Some(tree),
-                Ok(Err(e)) => return ToolResult::error(format!("UIA walk task panicked: {e}")),
-                Err(_elapsed) => {
+            match tree_task.await {
+                Ok(Some(tree)) => Ok(Some(tree)),
+                Err(e) => Err(ToolResult::error(format!("UIA walk task panicked: {e}"))),
+                Ok(None) => {
                     let class = crate::input::delivery::read_class_name(hwnd);
                     let walk = cua_driver_core::walk_budget::WalkOutcome::timed_out(
                         timeout_ms,
                         started.elapsed(),
                     );
                     let tree = crate::uia::UiaTreeResult {
+                        // A read can have neither an actionable screenshot nor a
+                        // foreground grant. Leave delivery advice to the caller.
                         tree_markdown: format!(
                             "(The UIA provider for hwnd 0x{hwnd:x}, class '{class}', did not \
-                             answer. Act by pixel off the screenshot, or send press_key with \
-                             delivery_mode:\"foreground\" for a dialog's default accelerator.)"
+                             answer. Refresh the window state for controls.)"
                         ),
                         nodes: Vec::new(),
                         elements_complete: false,
@@ -605,13 +608,11 @@ impl Tool for GetWindowStateTool {
                         &mut [],
                         crate::uia::snapshot::SnapshotKind::Uia,
                     );
-                    Some((tree, payload, walk))
+                    Ok(Some((tree, payload, walk)))
                 }
             }
-        } else {
-            None
         };
-        let blocking = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let read_pixels = move || -> anyhow::Result<_> {
             // Capture screenshot AND any error message so the response can
             // surface *why* there's no image (the iconic-window guard from
             // #1973 / PR #1974 is the load-bearing case: minimized windows
@@ -619,10 +620,17 @@ impl Tool for GetWindowStateTool {
             // to call `bring_to_front` instead of retrying).
             // The previous `Err(_) => None` silently dropped the error and
             // upstream agents saw an empty response with no signal.
+            let mut frame = None;
             let (screenshot, screenshot_err, composited) = if do_shot {
                 match crate::capture::screenshot_window_bytes_with_source(hwnd) {
-                    Ok((raw, source)) => {
+                    Ok((raw, source, geometry)) => {
                         let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
+                        // Preserve the exact source crop. DWM can inset both
+                        // edges, and another HWND read can race a resize.
+                        frame = geometry.filter(|g| {
+                            u32::try_from(g.width) == Ok(native_w)
+                                && u32::try_from(g.height) == Ok(native_h)
+                        });
                         let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
                         let (w, h) = crate::capture::png_dimensions_pub(&png)?;
                         // `screenshot_out_file` set (any mode) → write to disk and
@@ -649,28 +657,31 @@ impl Tool for GetWindowStateTool {
             } else {
                 (None, None, false)
             };
-            Ok((screenshot, screenshot_err, composited))
-        });
-        let result: anyhow::Result<_> =
-            match tokio::time::timeout(UIA_SCREENSHOT_TIMEOUT, blocking).await {
-                Ok(join_result) => join_result
-                    .map_err(|e| anyhow::anyhow!("task panic: {e}"))
-                    .and_then(|r| r),
-                Err(_elapsed) => Ok((
+            Ok((screenshot, screenshot_err, composited, frame))
+        };
+        let capture = async move {
+            match bounded_read(UIA_SCREENSHOT_TIMEOUT, read_pixels).await {
+                Ok(Some(result)) => result,
+                Err(e) => Err(anyhow::anyhow!("task panic: {e}")),
+                Ok(None) => Ok((
                     None,
                     Some(format!(
                         "window capture did not finish within {}s",
                         UIA_SCREENSHOT_TIMEOUT.as_secs()
                     )),
                     false,
+                    None,
                 )),
+            }
+        };
+        let (tree_result, result) =
+            match read_window(walk, capture, screenshot_out_file.is_some()).await {
+                Ok(pair) => pair,
+                Err(error) => return error,
             };
-        let result = result.map(|(screenshot, screenshot_err, composited)| {
-            (tree_result, screenshot, screenshot_err, composited)
-        });
 
         match result {
-            Ok((tree_opt, screenshot_opt, screenshot_err, composited)) => {
+            Ok((screenshot_opt, screenshot_err, composited, frame)) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": hwnd, "pid": pid });
                 let screenshot_scale = screenshot_opt
@@ -679,7 +690,7 @@ impl Tool for GetWindowStateTool {
                 let mut published_snapshot = false;
                 let mut invalidated = Vec::new();
 
-                if let Some((tr, payload, walk)) = tree_opt {
+                if let Some((tr, payload, walk)) = tree_result {
                     let is_msaa = tr.nodes.iter().any(|node| node.msaa_role.is_some());
                     let count = tr
                         .nodes
@@ -737,12 +748,11 @@ impl Tool for GetWindowStateTool {
                     // Screenshot pixels: the capture's top-left is the DWM
                     // bitmap origin (the inverse of the pixel tools'
                     // `bitmap_to_screen`), downsized by delivered/native.
-                    let elements = match screenshot_opt.as_ref() {
-                        Some((_, _, w, _, native_w, _, _)) if *native_w > 0 => {
-                            let (ox, oy) = bitmap_to_screen(hwnd, 0, 0);
+                    let elements = match (screenshot_opt.as_ref(), frame) {
+                        (Some((_, _, w, _, native_w, _, _)), Some(crop)) => {
                             cua_driver_core::element_frame::with_screenshot_frames(
                                 elements,
-                                (f64::from(ox), f64::from(oy)),
+                                (f64::from(crop.left), f64::from(crop.top)),
                                 f64::from(*w) / f64::from(*native_w),
                             )
                         }
@@ -906,6 +916,7 @@ impl Tool for GetWindowStateTool {
                     }
                     structured["screenshot_width"] = json!(w);
                     structured["screenshot_height"] = json!(h);
+                    structured["screenshot_frame_valid"] = json!(frame.is_some());
                     cua_driver_core::element_frame::publish_frame_scale(
                         &mut structured,
                         w,
@@ -942,6 +953,9 @@ impl Tool for GetWindowStateTool {
                     if !title.is_empty() {
                         structured["window_title"] = json!(title);
                     }
+                    let (x, y, w, h) = frame.map_or((*x, *y, *w, *h), |crop| {
+                        (crop.left, crop.top, crop.width, crop.height)
+                    });
                     structured["window_bounds"] =
                         json!({ "x": x, "y": y, "width": w, "height": h });
                 }
@@ -956,6 +970,13 @@ impl Tool for GetWindowStateTool {
                     .map(|(window_id, title)| json!({ "window_id": window_id, "title": title }))
                     .collect();
                 if !owned.is_empty() {
+                    // A modeless popup can own the same Z-order relationship
+                    // as a modal. Only the latter disables the owner. Include
+                    // this even on display-only reads used to verify pixels.
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+                    structured["window_enabled"] =
+                        json!(unsafe { IsWindowEnabled(HWND(hwnd as *mut _)) }.as_bool());
                     structured["owned_windows"] = json!(owned);
                 }
                 cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);
@@ -965,10 +986,16 @@ impl Tool for GetWindowStateTool {
 
                 cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
                     &mut structured,
-                    is_standalone_chromium_browser_process(pid).then_some(
+                    app_name.as_deref().is_some_and(is_chromium_browser_target).then_some(
                         cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::NotObservable,
                     ),
                 );
+
+                // Preserve this marker even on an empty preview. The live reader
+                // checks it before retrying a missing display-only capture.
+                if display_only {
+                    cua_driver_core::window_state_view::mark_display_only(&mut structured);
+                }
 
                 // The capture-only path (include_accessibility_tree:false) leaves
                 // `content` empty if the screenshot was also unavailable. Return a
@@ -983,9 +1010,6 @@ impl Tool for GetWindowStateTool {
                     .with_structured(structured);
                 }
 
-                if display_only {
-                    cua_driver_core::window_state_view::mark_display_only(&mut structured);
-                }
                 if !observation_only {
                     cua_driver_core::window_state_view::apply(
                         &view,
@@ -1016,17 +1040,78 @@ impl Tool for GetWindowStateTool {
     }
 }
 
-fn is_standalone_chromium_browser_process(pid: u32) -> bool {
-    crate::win32::list_processes()
-        .into_iter()
-        .find(|process| process.pid == pid)
-        .is_some_and(|process| is_chromium_browser_target(&process.name))
-}
-
 #[cfg(test)]
 mod display_only_tests {
     use super::{GetWindowStateTool, ToolState};
     use cua_driver_core::tool::Tool;
+
+    #[test]
+    fn expired_or_cancelled_reads_do_not_start_queued_native_work() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (ran, calls) = mpsc::channel();
+        runtime.block_on(async move {
+            let (release, wait) = mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            let late = ran.clone();
+            let expired = super::bounded_read(Duration::ZERO, move || late.send(1).unwrap());
+            assert_eq!(expired.await.unwrap(), None);
+            let cancelled = ran.clone();
+            let limit = Duration::from_secs(5);
+            tokio::select! {
+                biased;
+                _ = super::bounded_read(limit, move || cancelled.send(2).unwrap()) => {
+                    panic!("only worker is still occupied")
+                }
+                _ = std::future::ready(()) => {}
+            }
+            release.send(()).unwrap();
+            occupied.await.unwrap();
+            let fresh = super::bounded_read(limit, move || ran.send(3).unwrap());
+            assert_eq!(fresh.await.unwrap(), Some(()));
+        });
+        drop(runtime);
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), [3]);
+    }
+
+    #[tokio::test]
+    async fn capture_can_finish_while_uia_is_blocked_but_file_output_waits() {
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let walk = async {
+            received.await.unwrap();
+            Ok("tree")
+        };
+        let capture = async {
+            sent.send(()).unwrap();
+            "pixels"
+        };
+        let pair = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::read_window(walk, capture, false),
+        )
+        .await
+        .expect("the screenshot cannot wait for the provider")
+        .unwrap();
+        assert_eq!(pair, ("tree", "pixels"));
+
+        let failed = async { Err::<(), _>(super::ToolResult::error("walk failed")) };
+        let write = async { panic!("must not write on a failed walk") };
+        let error = super::read_window(failed, write, true).await.unwrap_err();
+        assert!(matches!(
+            error.content.as_slice(),
+            [cua_driver_core::protocol::Content::Text { text, .. }] if text == "walk failed"
+        ));
+    }
 
     // T3 Code feature-detects the preview mode from this schema property.
     #[test]

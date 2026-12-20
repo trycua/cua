@@ -613,7 +613,7 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result.",
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
       "enum": [
        "default",
        "none"
@@ -709,7 +709,7 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result.",
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
       "enum": [
        "default",
        "none"
@@ -776,7 +776,7 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result.",
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
       "enum": [
        "default",
        "none"
@@ -865,7 +865,7 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result.",
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
       "enum": [
        "default",
        "none"
@@ -987,7 +987,7 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result.",
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
       "enum": [
        "default",
        "none"
@@ -1105,7 +1105,7 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result.",
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
       "enum": [
        "default",
        "none"
@@ -1212,7 +1212,7 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result.",
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
       "enum": [
        "default",
        "none"
@@ -1303,7 +1303,7 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result.",
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
       "enum": [
        "default",
        "none"
@@ -1385,7 +1385,7 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" returns without waiting up to 300 ms for a new window, menu, dialog or foreground change; a change seen later is reported on the next action's result.",
+      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
       "enum": [
        "default",
        "none"

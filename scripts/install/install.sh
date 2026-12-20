@@ -635,18 +635,136 @@ spaces_supported() {
     [ "$os" = darwin ] || [ "$os" = linux ]
 }
 
-# --pair on a computer that already has Cua: use the `cua` that is there
-# (it must know `host setup --pair`) and keep the app that is there, instead
-# of downloading both again. Anything else (--prefix, --version, an old cua,
-# nothing installed) installs as before.
+# is_appimage FILE: succeeds when FILE carries the type-2 AppImage magic
+# bytes ("AI\x02") at offset 8.
+is_appimage() {
+    [ -f "$1" ] && [ -r "$1" ] && has od || return 1
+    case "$(od -An -N11 -tx1 "$1" 2>/dev/null | tr -d ' \t\r\n')" in
+    ????????????????414902) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+# is_linux_gui_binary FILE: succeeds when FILE is a Cua Spaces Linux GUI
+# binary (an AppImage or an Electron executable), not the CLI.
+is_linux_gui_binary() {
+    [ "$os" = linux ] || return 1
+    is_appimage "$1" && return 0
+    if [ -L "$1" ]; then
+        case "$(readlink "$1" 2>/dev/null || true)" in
+        *"/Cua Spaces/cua-spaces" | *"/Cua Spaces/cua-spaces-app") return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+# desktop_entries_dir: where the Linux desktop entry is written.
+desktop_entries_dir() {
+    if [ -n "$prefix" ]; then
+        printf '%s/share/applications\n' "$prefix"
+    else
+        printf '%s/applications\n' "${XDG_DATA_HOME:-$HOME/.local/share}"
+    fi
+}
+
+# rewrite_desktop_entry FILE OLD_APP NEW_APP: update Exec= and TryExec= lines
+# in a Linux desktop or autostart entry from OLD_APP to NEW_APP (quoted or
+# unquoted), leaving the file untouched when no line matches.
+rewrite_desktop_entry() {
+    desktop_file="$1"
+    from_app="$2"
+    to_app="$3"
+    [ -f "$desktop_file" ] && [ ! -L "$desktop_file" ] || return 0
+    rw_rc=0
+    CUA_FROM="$from_app" CUA_TO="$to_app" awk '
+        BEGIN {
+            from = ENVIRON["CUA_FROM"]
+            to = ENVIRON["CUA_TO"]
+        }
+        function rewrite_key(line, key,    rest, qfrom, after, nextc) {
+            if (index(line, key) != 1) return line
+            rest = substr(line, length(key) + 1)
+            qfrom = "\"" from "\""
+            if (index(rest, qfrom) == 1) {
+                after = substr(rest, length(qfrom) + 1)
+                nextc = substr(after, 1, 1)
+                if (after == "" || nextc == " " || nextc == "\t" || nextc == "\r") {
+                    changed = 1
+                    return key "\"" to "\"" after
+                }
+            }
+            if (index(rest, from) == 1) {
+                after = substr(rest, length(from) + 1)
+                nextc = substr(after, 1, 1)
+                if (after == "" || nextc == " " || nextc == "\t" || nextc == "\r") {
+                    changed = 1
+                    return key to after
+                }
+            }
+            return line
+        }
+        {
+            if (index($0, "Exec=") == 1) $0 = rewrite_key($0, "Exec=")
+            else if (index($0, "TryExec=") == 1) $0 = rewrite_key($0, "TryExec=")
+            print
+        }
+        END { exit(changed ? 0 : 2) }
+    ' "$desktop_file" >"$desktop_file.tmp.$$" || rw_rc=$?
+    if [ "$rw_rc" -eq 0 ]; then
+        mv -f "$desktop_file.tmp.$$" "$desktop_file"
+    else
+        rm -f "$desktop_file.tmp.$$"
+    fi
+}
+
+# migrate_appimage BINDIR [DESKTOP_DIR]: move a legacy Linux AppImage at
+# BINDIR/cua-spaces (type-2 magic "AI\x02" at offset 8) to cua-spaces-app
+# so it does not collide with the cua-spaces CLI, and update application and
+# autostart desktop entries pointing at the old path.
+migrate_appimage() {
+    old_app="$1/cua-spaces"
+    new_app="$1/cua-spaces-app"
+    [ "$os" = linux ] || return 0
+    is_appimage "$old_app" || return 0
+    if [ "$dry_run" = 1 ]; then
+        if [ ! -e "$new_app" ] && [ ! -L "$new_app" ]; then
+            say "[dry-run] move AppImage $old_app -> $new_app"
+        else
+            say "[dry-run] remove legacy AppImage $old_app ($new_app already exists)"
+        fi
+        return 0
+    fi
+    if [ ! -e "$new_app" ] && [ ! -L "$new_app" ]; then
+        mv "$old_app" "$new_app"
+        info "moved existing Cua Spaces AppImage from $old_app to $new_app"
+    else
+        rm -f "$old_app"
+        info "removed legacy AppImage at $old_app ($new_app already exists)"
+    fi
+    if [ -n "${2:-}" ]; then
+        rewrite_desktop_entry "$2/cua-spaces.desktop" "$old_app" "$new_app"
+    fi
+    autostart_dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+    if [ "$autostart_dir" != "${2:-}" ]; then
+        rewrite_desktop_entry "$autostart_dir/cua-spaces.desktop" "$old_app" "$new_app"
+    fi
+}
+
+# --pair on a computer that already has Cua: use the `cua-spaces` (or legacy
+# `cua`) that is there (it must know `host setup --pair`) and keep the app that
+# is there, instead of downloading both again. Anything else (--prefix,
+# --version, an old cua, nothing installed) installs as before.
 reuse_installed() {
     [ -n "$pair_code" ] || return 0
     [ -z "$prefix" ] && [ -z "$version" ] && [ "${CUA_INSTALL_REINSTALL:-0}" != 1 ] || return 0
     [ "$app_only" = 0 ] || return 0
     found=""
-    for candidate in "$(command -v cua 2>/dev/null || true)" "$HOME/.local/bin/cua" /usr/local/bin/cua \
-        "/Applications/Cua Spaces.app/Contents/MacOS/cua" "$HOME/Applications/Cua Spaces.app/Contents/MacOS/cua"; do
+    for candidate in "$(command -v cua-spaces 2>/dev/null || true)" "$HOME/.local/bin/cua-spaces" /usr/local/bin/cua-spaces \
+        "$(command -v cua 2>/dev/null || true)" "$HOME/.local/bin/cua" /usr/local/bin/cua \
+        "/Applications/Cua Spaces.app/Contents/MacOS/cua" "$HOME/Applications/Cua Spaces.app/Contents/MacOS/cua" \
+        "/opt/Cua Spaces/resources/native/cua"; do
         [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+        is_linux_gui_binary "$candidate" && continue
         if "$candidate" host setup --help 2>&1 </dev/null | grep -q -e '--pair'; then
             found="$candidate"
             break
@@ -661,7 +779,11 @@ reuse_installed() {
         if [ -d "/Applications/Cua Spaces.app" ] || [ -d "$HOME/Applications/Cua Spaces.app" ]; then sel_spaces=0; fi
         ;;
     linux)
-        if has cua-spaces || [ -x "$HOME/.local/bin/cua-spaces" ]; then sel_spaces=0; fi
+        if has cua-spaces-app || [ -x "$HOME/.local/bin/cua-spaces-app" ] || [ -x "/opt/Cua Spaces/cua-spaces-app" ] ||
+            [ -x "/opt/Cua Spaces/cua-spaces" ] || is_appimage "$HOME/.local/bin/cua-spaces" ||
+            is_appimage /usr/local/bin/cua-spaces; then
+            sel_spaces=0
+        fi
         ;;
     esac
     if [ "$sel_spaces" = 0 ] && spaces_supported; then step "Cua Spaces is already installed; keeping it"; fi
@@ -1166,54 +1288,103 @@ restart_old_daemon() {
     fi
 }
 
+# version_is_v1 VERSION: succeeds when semver major >= 1 (including prereleases
+# such as 1.0.0-preview.1).
+version_is_v1() {
+    major="${1#v}"
+    case "$major" in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) return 1 ;;
+    esac
+    major="${major%%.*}"
+    case "$major" in
+    "" | *[!0-9]*) return 1 ;;
+    esac
+    [ "$major" -ge 1 ]
+}
+
 install_cli() {
     bindir="$(cli_bin_dir)"
-    target="$bindir/cua"
+    target="$bindir/cua-spaces"
+    cua_link="$bindir/cua"
+    desktop_dir="$(desktop_entries_dir)"
     if ! confirm "Install the command-line tools to $target?" y; then
         die "cancelled; rerun with --prefix DIR to choose another location"
     fi
-    # Never a downgrade: a newer cua already there (a build the user made, or
-    # one from a later release than the manifest's) stays, unless this run
-    # asked for a version (--version rolls back on purpose).
-    if [ -z "$version" ] && [ -x "$target" ]; then
-        have="$("$target" --version 2>/dev/null | sed -n '1s/^cua  *\([^ ]*\).*/\1/p')"
-        want="$(json_field "$(manifest_entry cli tar.gz)" version)"
-        if [ -n "$have" ] && [ -n "$want" ] && version_gt "$have" "$want"; then
+    want="$(json_field "$(manifest_entry cli tar.gz)" version)"
+    have_cua=""
+    if [ -x "$cua_link" ] || [ -L "$cua_link" ]; then
+        have_cua="$("$cua_link" --version 2>/dev/null </dev/null | sed -n '1s/^cua  *\([^ ]*\).*/\1/p')"
+    fi
+    install_spaces=1
+    # Never overwrite cua 1.0+ with a 0.x release, and never downgrade without
+    # --version (--version rolls back 0.x/1.x within the same line on purpose).
+    if [ -x "$target" ] && ! is_appimage "$target"; then
+        have="$("$target" --version 2>/dev/null </dev/null | sed -n '1s/^cua  *\([^ ]*\).*/\1/p')"
+        if [ -n "$have" ] && version_is_v1 "$have" && ! version_is_v1 "$want"; then
+            say "kept $target (cua $have is newer than the release's ${want:-unknown})"
+            install_spaces=0
+        elif [ -z "$version" ] && [ -n "$have" ] && [ -n "$want" ] && version_gt "$have" "$want"; then
             say "kept $target (cua $have is newer than the release's $want; use --version $want to go back)"
-            cua_bin="$target"
-            ensure_path "$bindir"
-            return
+            install_spaces=0
         fi
     fi
-    step "Installing the command-line tools to $target"
-    download cli tar.gz
-    if [ "$dry_run" = 1 ]; then
-        say "[dry-run] install cua -> $target"
-    else
-        mkdir -p "$tmp/cli"
-        tar -xzf "$artifact" -C "$tmp/cli" || die "could not unpack ${artifact##*/}"
-        src="$(find "$tmp/cli" -type f -name cua | head -n 1)"
-        [ -n "$src" ] || die "no cua binary inside ${artifact##*/}"
-        mkdir -p "$bindir" || die "cannot create $bindir (try --prefix or run as root)"
-        # A daemon already running keeps serving the old binary after the swap
-        # (its exe shows "(deleted)"); note its version now, from the old cua.
-        old_daemon="$(running_daemon_version "$target")"
-        cp "$src" "$bindir/.cua.tmp.$$"
-        chmod 0755 "$bindir/.cua.tmp.$$"
-        mv -f "$bindir/.cua.tmp.$$" "$target"
-        info "installed $target"
-        # macOS microVMs: the monitor, its network gateway and the guest
-        # init ship with the CLI and are found next to it, as is the static
-        # cua-spacesd injected into OCI images that carry none.
-        for extra in cua-vz cua-netgw cua-microvm-init cua-spacesd-linux-aarch64 cua-spacesd-linux-x86_64; do
-            xsrc="$(find "$tmp/cli" -type f -name "$extra" | head -n 1)"
-            [ -n "$xsrc" ] || continue
-            cp "$xsrc" "$bindir/.$extra.tmp.$$"
-            chmod 0755 "$bindir/.$extra.tmp.$$"
-            mv -f "$bindir/.$extra.tmp.$$" "$bindir/$extra"
-        done
-        restart_old_daemon "$target" "$old_daemon"
-        did_cli="$target"
+    if [ "$install_spaces" = 1 ]; then
+        step "Installing the command-line tools to $target"
+        download cli tar.gz
+        migrate_appimage "$bindir" "$desktop_dir"
+        if [ "$dry_run" = 1 ]; then
+            say "[dry-run] install cua -> $target"
+        else
+            mkdir -p "$tmp/cli"
+            tar -xzf "$artifact" -C "$tmp/cli" || die "could not unpack ${artifact##*/}"
+            src="$(find "$tmp/cli" -type f -name cua | head -n 1)"
+            [ -n "$src" ] || die "no cua binary inside ${artifact##*/}"
+            mkdir -p "$bindir" || die "cannot create $bindir (try --prefix or run as root)"
+            # A daemon already running keeps serving the old binary after the swap
+            # (its exe shows "(deleted)"); note its version now, from the old CLI.
+            old_daemon=""
+            if [ -x "$target" ] && ! is_appimage "$target"; then
+                old_daemon="$(running_daemon_version "$target")"
+            fi
+            if [ -z "$old_daemon" ] && [ -x "$cua_link" ] && { [ -z "$have_cua" ] || ! version_is_v1 "$have_cua" || version_is_v1 "$want"; }; then
+                old_daemon="$(running_daemon_version "$cua_link")"
+            fi
+            cp "$src" "$bindir/.cua-spaces.tmp.$$"
+            chmod 0755 "$bindir/.cua-spaces.tmp.$$"
+            mv -f "$bindir/.cua-spaces.tmp.$$" "$target"
+            info "installed $target"
+            # macOS microVMs: the monitor, its network gateway and the guest
+            # init ship with the CLI and are found next to it, as is the static
+            # cua-spacesd injected into OCI images that carry none.
+            for extra in cua-vz cua-netgw cua-microvm-init cua-spacesd-linux-aarch64 cua-spacesd-linux-x86_64; do
+                xsrc="$(find "$tmp/cli" -type f -name "$extra" | head -n 1)"
+                [ -n "$xsrc" ] || continue
+                cp "$xsrc" "$bindir/.$extra.tmp.$$"
+                chmod 0755 "$bindir/.$extra.tmp.$$"
+                mv -f "$bindir/.$extra.tmp.$$" "$bindir/$extra"
+            done
+            restart_old_daemon "$target" "$old_daemon"
+            did_cli="$target"
+        fi
+    fi
+    # Keep a legacy `cua -> cua-spaces` symlink for existing callers unless
+    # `cua` is already >= 1.0 (when installing 0.x) or newer than this release.
+    link_cua=1
+    if [ -n "$have_cua" ] && version_is_v1 "$have_cua" && ! version_is_v1 "$want"; then
+        say "kept $cua_link (cua $have_cua is newer than the release's ${want:-unknown}; Spaces CLI is at $target)"
+        link_cua=0
+    elif [ -z "$version" ] && [ -n "$have_cua" ] && [ -n "$want" ] && version_gt "$have_cua" "$want"; then
+        say "kept $cua_link (cua $have_cua is newer than the release's $want; use --version $want to go back)"
+        link_cua=0
+    fi
+    if [ "$link_cua" = 1 ]; then
+        if [ "$dry_run" = 1 ]; then
+            say "[dry-run] link $cua_link -> cua-spaces"
+        elif [ -x "$target" ]; then
+            ln -sfn cua-spaces "$bindir/.cua.tmp.$$"
+            mv -f "$bindir/.cua.tmp.$$" "$cua_link"
+        fi
     fi
     cua_bin="$target"
     ensure_path "$bindir"
@@ -1293,34 +1464,31 @@ install_app_linux() {
             download app deb
             # shellcheck disable=SC2086
             run $sudo_cmd apt-get install -y "$artifact"
-            app_path="cua-spaces"
+            app_path="cua-spaces-app"
             did_app="$app_path"
             return
         fi
     fi
     bindir="$(cli_bin_dir)"
-    target="$bindir/cua-spaces"
+    target="$bindir/cua-spaces-app"
+    desktop_dir="$(desktop_entries_dir)"
     if ! confirm "Install the Cua Spaces app to $target?" y; then
         step "Skipping the Cua Spaces app"
         return
     fi
     step "Installing the Cua Spaces app to $target"
     download app appimage
+    migrate_appimage "$bindir" "$desktop_dir"
     app_path="$target"
-    if [ -n "$prefix" ]; then
-        desktop_dir="$prefix/share/applications"
-    else
-        desktop_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-    fi
     if [ "$dry_run" = 1 ]; then
         say "[dry-run] install AppImage -> $target"
         say "[dry-run] write $desktop_dir/cua-spaces.desktop"
         return
     fi
     mkdir -p "$bindir" "$desktop_dir"
-    cp "$artifact" "$bindir/.cua-spaces.tmp.$$"
-    chmod 0755 "$bindir/.cua-spaces.tmp.$$"
-    mv -f "$bindir/.cua-spaces.tmp.$$" "$target"
+    cp "$artifact" "$bindir/.cua-spaces-app.tmp.$$"
+    chmod 0755 "$bindir/.cua-spaces-app.tmp.$$"
+    mv -f "$bindir/.cua-spaces-app.tmp.$$" "$target"
     did_app="$target"
     cat >"$desktop_dir/cua-spaces.desktop" <<EOF
 [Desktop Entry]
@@ -1518,7 +1686,7 @@ app_where() {
     case "$os" in
     darwin) printf 'open Cua Spaces from %s' "${app_path%/*}" ;;
     *)
-        if [ "$app_path" = cua-spaces ]; then
+        if [ "$app_path" = cua-spaces-app ]; then
             printf 'open Cua Spaces from your app menu'
         else
             printf 'run %s' "$app_path"
@@ -1639,7 +1807,13 @@ main() {
         check_url "$driver_url"
         [ "$dry_run" = 1 ] || has bash || die "cua-driver: its installer needs bash; install bash and rerun"
     fi
-    cua_bin="${existing_cua:-cua}"
+    if [ -n "$existing_cua" ]; then
+        cua_bin="$existing_cua"
+    elif has cua-spaces && ! is_linux_gui_binary "$(command -v cua-spaces 2>/dev/null || true)"; then
+        cua_bin="cua-spaces"
+    else
+        cua_bin="cua"
+    fi
     app_path=""
     if [ "$want_cli" = 1 ]; then
         tel_stage=cli

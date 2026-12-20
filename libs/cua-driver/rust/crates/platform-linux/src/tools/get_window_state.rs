@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::focus_guard::X as X11;
 use async_trait::async_trait;
 use cua_driver_core::{
+    image_utils::{CapturedImage, ScreenshotEncoding},
     protocol::ToolResult,
     tool::{Tool, ToolDef},
     window_target::{
@@ -627,73 +629,73 @@ fn build_element_entry(
     Some(entry)
 }
 
-fn window_overlays(pid: u32, xid: u64) -> WindowOverlays {
+// Override-redirect windows include unrelated overlays, even unnamed
+// screen-sized ones. Resolve missing _NET_WM_PID via XRes before attributing
+// a popup to the app or switching to a screen capture.
+fn app_popup(x: &X11, popup: &crate::input::PopupWindow, pid: u32) -> bool {
+    match popup.pid {
+        Some(owner) => owner == pid,
+        None => crate::x11::window_belongs_to_pid_on(&x.conn, popup.window, pid),
+    }
+}
+
+fn window_observation(
+    x: &X11,
+    pid: u32,
+    xid: u64,
+) -> (WindowOverlays, Option<crate::x11::WindowInfo>) {
+    let windows = crate::x11::observation_windows(&x.conn, x.root, pid).unwrap_or_default();
+    let bounds = |w: &crate::x11::WindowInfo| (w.x, w.y, w.width, w.height);
     let mut out = WindowOverlays {
-        window_rect: crate::x11::window_info(xid).map(|w| (w.x, w.y, w.width, w.height)),
+        window_rect: windows
+            .iter()
+            .find(|w| w.xid == xid && w.width != 0 && w.height != 0)
+            .map(bounds)
+            .or_else(|| crate::x11::window_info(xid).as_ref().map(bounds)),
         ..Default::default()
     };
-    let over = |rect: (i32, i32, u32, u32)| {
+    let over = |rect| {
         out.window_rect
             .is_some_and(|target| rects_intersect(rect, target))
     };
     let mut covers = false;
-    for window in crate::x11::list_windows(Some(pid)) {
-        if window.xid == xid || !window.is_on_screen || window.width == 0 || window.height == 0 {
+    let mut target = None;
+    for window in windows {
+        if window.xid == xid {
+            // Metadata and overlay bounds describe the same inventory.
+            // A cross-process transient is not the pid's own window.
+            target = (window.pid == Some(pid)).then_some(window);
+            continue;
+        }
+        if !window.is_on_screen || window.width == 0 || window.height == 0 {
             continue;
         }
         let Some(owner) = crate::x11::transient_for(window.xid) else {
             continue;
         };
-        covers |= over((window.x, window.y, window.width, window.height));
-        out.dialogs.push(json!({
+        covers |= over(bounds(&window));
+        let mut dialog = json!({
             "window_id": window.xid,
             "title": window.title,
             "transient_for": owner,
             "modal": crate::x11::window_is_modal(window.xid),
             "bounds": { "x": window.x, "y": window.y, "width": window.width, "height": window.height },
-        }));
+        });
+        if window.pid != Some(pid) {
+            dialog["owning_pid"] = json!(window.pid);
+        }
+        out.dialogs.push(dialog);
     }
-    // A dialog/plugin window can legitimately run as a DIFFERENT process than
-    // the application it belongs to (GIMP's separate-process export dialogs,
-    // LibreOffice's Document Recovery dialog under a distinct soffice.bin).
-    // Exact-pid matching above would make such a window invisible even though
-    // it is unambiguously this application's own popup. WM_TRANSIENT_FOR
-    // resolving to one of pid's own windows is the correlation signal (see
-    // `list_cross_pid_transient_windows`); such entries are tagged with
-    // `owning_pid` so callers can tell it apart from a same-process dialog.
-    for window in crate::x11::list_cross_pid_transient_windows(pid) {
-        if window.xid == xid || !window.is_on_screen || window.width == 0 || window.height == 0 {
+    for mut popup in x.popup_windows() {
+        if popup.window == xid || !app_popup(x, &popup, pid) {
             continue;
         }
-        let Some(owner) = crate::x11::transient_for(window.xid) else {
-            continue;
-        };
-        covers |= over((window.x, window.y, window.width, window.height));
-        out.dialogs.push(json!({
-            "window_id": window.xid,
-            "title": window.title,
-            "transient_for": owner,
-            "modal": crate::x11::window_is_modal(window.xid),
-            "bounds": { "x": window.x, "y": window.y, "width": window.width, "height": window.height },
-            "owning_pid": window.pid,
-        }));
-    }
-    for popup in crate::input::mapped_popup_windows() {
-        if popup.window == xid || popup.pid.is_some_and(|owner| owner != pid) {
-            continue;
-        }
-        // Desktop-wide override-redirect windows that are nobody's menu:
-        // mutter's guard window and the driver's own cursor overlay.
-        if popup.pid.is_none()
-            && (popup.title.contains("guard window") || popup.title.starts_with("Cua."))
-        {
-            continue;
-        }
+        popup.pid = Some(pid);
         covers |= over((popup.x, popup.y, popup.width, popup.height));
         out.popups.push(popup.to_json());
     }
     out.covers_window = covers;
-    out
+    (out, target)
 }
 
 pub struct GetWindowStateTool {
@@ -836,11 +838,12 @@ impl Tool for GetWindowStateTool {
                     if let Some(window) = kwin_topmost_window(pid) {
                         return PidRead::Window(window);
                     }
-                    if let Some(popup) = crate::input::mapped_popup_windows()
-                        .into_iter()
-                        .rev()
-                        .find(|p| p.pid == Some(pid))
-                    {
+                    if let Some(popup) = X11::open().ok().and_then(|x| {
+                        x.popup_windows()
+                            .into_iter()
+                            .rev()
+                            .find(|p| app_popup(&x, p, pid))
+                    }) {
                         return PidRead::Window(popup.window);
                     }
                     super::impl_::pid_fallback_window_resolver()(i64::from(pid))
@@ -955,47 +958,37 @@ impl Tool for GetWindowStateTool {
         let walk_timeout = std::time::Duration::from_millis(timeout_ms);
 
         let process_is_live = crate::proc_fs::is_process_live(pid);
-        // Enumerate the pid's windows ONCE and reuse the result for both the
-        // window-ownership check (Wayland) and the additive window metadata
-        // below, instead of paying for the compositor/X11 enumeration twice.
-        // `window_meta` also names the surface + its on-screen rectangle on the
-        // capture-only path, where no AT-SPI tree identifies it.
-        let popup_meta = (!crate::wayland::is_wayland())
-            .then(|| crate::input::popup_window_info(xid))
-            .flatten();
-        let window_meta = crate::wayland::list_windows_dispatch(Some(pid))
-            .into_iter()
-            .find(|w| w.xid == xid)
-            .or_else(|| {
-                popup_meta.as_ref().map(|popup| crate::x11::WindowInfo {
-                    xid: popup.window,
-                    pid: popup.pid,
-                    app_name: String::new(),
-                    title: popup.title.clone(),
-                    is_on_screen: true,
-                    z_index: None,
-                    x: popup.x,
-                    y: popup.y,
-                    width: popup.width,
-                    height: popup.height,
-                })
-            });
-        let window_matches = if crate::wayland::is_wayland() {
-            window_meta.as_ref().is_some_and(|w| w.pid == Some(pid))
-                || crate::wayland::window_was_listed_for_pid(pid, xid)
+        // One connection for this observation. Do not cache window lists
+        // across the AX walk or share an event queue with the desktop feed.
+        let probe = if crate::wayland::is_wayland() {
+            None
         } else {
-            crate::x11::window_belongs_to_pid(xid, pid)
-                || crate::input::popup_window_info(xid)
-                    .is_some_and(|popup| popup.pid.is_none_or(|owner| owner == pid))
-                // A cross-process dialog/plugin window transient-for one of
-                // pid's own windows (GIMP export dialogs, LibreOffice's
-                // Document Recovery) legitimately belongs to a different pid
-                // than the caller's target; accept it here too so the
-                // get_window_state(window_id=...) follow-up named in the
-                // dialogs[] overlay actually works.
+            match X11::open() {
+                Ok(x) => Some(x),
+                Err(error) => {
+                    return ToolResult::error(format!("cannot observe X11 window: {error}"))
+                }
+            }
+        };
+        let popup_meta = probe.as_ref().and_then(|x| x.popup_info(xid));
+        let wayland_meta = if probe.is_none() {
+            crate::wayland::list_windows_dispatch(Some(pid))
+                .into_iter()
+                .find(|w| w.xid == xid)
+        } else {
+            None
+        };
+        let window_matches = if let Some(x) = &probe {
+            crate::x11::window_belongs_to_pid_on(&x.conn, xid, pid)
+                || popup_meta.as_ref().is_some_and(|popup| popup.pid == Some(pid))
+                // An explicit transient (e.g. a GIMP export dialog) can run
+                // in another process. Preserve the original parent-chain check.
                 || crate::x11::list_cross_pid_transient_windows(pid)
                     .iter()
                     .any(|w| w.xid == xid)
+        } else {
+            wayland_meta.as_ref().is_some_and(|w| w.pid == Some(pid))
+                || crate::wayland::window_was_listed_for_pid(pid, xid)
         };
         if !process_is_live || !window_matches {
             return ToolResult::error(format!(
@@ -1003,7 +996,7 @@ impl Tool for GetWindowStateTool {
             ));
         }
 
-        // Always walk the AT-SPI tree; capture the screenshot by default. The
+        // By default walk the AT-SPI tree and capture the screenshot. The
         // tree+screenshot pair is the default so the agent grounds on both and
         // cross-checks the (sometimes-lying) tree against the frame. An explicit
         // `include_screenshot:false` skips the grab; an unproven Wayland surface
@@ -1058,10 +1051,9 @@ impl Tool for GetWindowStateTool {
             // over this window: listed for the caller, and when one overlaps
             // the window the screenshot is taken from the screen, since the
             // window's own drawable never shows them.
-            let overlays = if crate::wayland::is_wayland() {
-                WindowOverlays::default()
-            } else {
-                window_overlays(pid, xid)
+            let (overlays, window_meta) = match &probe {
+                Some(x) => window_observation(x, pid, xid),
+                None => (WindowOverlays::default(), wayland_meta),
             };
             let screenshot = if should_capture {
                 // A screenshot-only read with a size cap (a live preview) asks
@@ -1073,7 +1065,7 @@ impl Tool for GetWindowStateTool {
                     None
                 };
                 let captured = if let Some((png, width, height)) = preview {
-                    Ok((png, Some((width, height))))
+                    Ok((CapturedImage::Png(png), Some((width, height))))
                 } else if overlays.covers_window {
                     overlays
                         .window_rect
@@ -1081,21 +1073,23 @@ impl Tool for GetWindowStateTool {
                         .and_then(|(x, y, w, h)| {
                             crate::capture::screenshot_root_region_png(x, y, w, h)
                         })
-                        .or_else(|_| crate::routes::routes().capture_window(xid, Some(pid)))
-                        .map(|png| (png, None))
+                        .map(CapturedImage::Png)
+                        .or_else(|_| crate::routes::routes().capture_window_image(xid, Some(pid)))
+                        .map(|image| (image, None))
                 } else {
                     crate::routes::routes()
-                        .capture_window(xid, Some(pid))
-                        .map(|png| (png, None))
+                        .capture_window_image(xid, Some(pid))
+                        .map(|image| (image, None))
                 };
                 match captured {
                     Ok((raw, original_size)) => {
                         let (orig_w, orig_h) = match original_size {
                             Some(size) => size,
-                            None => crate::capture::png_dimensions_pub(&raw)?,
+                            None => raw.dimensions()?,
                         };
-                        let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                        // X11 can resize pixels directly. Only the final PNG
+                        // is delivered and published as an action frame.
+                        let (png,w,h) = raw.encode(max_dim,ScreenshotEncoding::Png)?;
                         // An explicit per-call max_image_dimension (0 = native)
                         // is authoritative; the model-safe cap applies otherwise.
                         let cap = if explicit_max_image_dimension {
@@ -1158,14 +1152,21 @@ impl Tool for GetWindowStateTool {
                 screenshot,
                 bounds,
                 screenshot_error,
-                overlays,
+                (overlays, window_meta),
                 binds_window,
             ))
         })
         .await;
 
         match result {
-            Ok(Ok((tree_opt, shot_opt, bounds, screenshot_error, overlays, binds_window))) => {
+            Ok(Ok((
+                tree_opt,
+                shot_opt,
+                bounds,
+                screenshot_error,
+                (overlays, window_meta),
+                binds_window,
+            ))) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": xid, "pid": pid });
                 let screenshot_scale = shot_opt.as_ref().map(|(_, _, w, _, original_w, _)| {
@@ -1532,7 +1533,7 @@ impl Tool for GetWindowStateTool {
                 if popup_meta.is_some() {
                     structured["popup"] = json!(true);
                 }
-                if let Some(meta) = &window_meta {
+                if let Some(meta) = window_meta {
                     if !meta.app_name.is_empty() {
                         structured["app_name"] = json!(meta.app_name);
                     }
@@ -1541,6 +1542,13 @@ impl Tool for GetWindowStateTool {
                     }
                     structured["window_bounds"] = json!({
                         "x": meta.x, "y": meta.y, "width": meta.width, "height": meta.height
+                    });
+                } else if let Some(popup) = &popup_meta {
+                    if !popup.title.is_empty() {
+                        structured["window_title"] = json!(popup.title);
+                    }
+                    structured["window_bounds"] = json!({
+                        "x": popup.x, "y": popup.y, "width": popup.width, "height": popup.height
                     });
                 }
                 // Transient dialogs and popups of this pid that are open over

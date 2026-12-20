@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::ClickButton;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     action_record::ActionTransport,
     protocol::ToolResult,
@@ -11,14 +12,17 @@ use cua_driver_core::{
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
+use windows::Win32::UI::Accessibility::{
+    UIA_ButtonControlTypeId, UIA_PaneControlTypeId, UIA_CONTROLTYPE_ID,
+};
 
 use crate::uia::snapshot::RetainedElement;
 
-use super::gesture_focus::GestureFocus;
 use super::impl_::{
     bitmap_to_screen, element_target_rect, is_windowless_desktop_action, minimized_element_refusal,
-    overlay_glide_to, overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, screenshot_scale, winui3_background_gesture, ToolState,
+    overlay_glide_to, overlay_glide_to_target, pin_overlay_above, prepare_pixel_click,
+    resolve_cursor_key, resolve_onscreen_point_with_scroll, screenshot_scale,
+    winui3_background_gesture, ToolState,
 };
 
 fn tool_result_text(result: ToolResult) -> String {
@@ -158,11 +162,12 @@ fn element_pattern_action<P: windows::core::Interface + 'static>(
     }
 }
 
-/// Read `element`'s control type under the pattern-action deadline. `None`
-/// when the provider did not answer in time.
-fn element_control_type(
+/// Read the control type and, for a dialog button, its current native
+/// handle. Both reads share the pattern-action deadline.
+fn click_control_info(
     element: RetainedElement,
-) -> Option<windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID> {
+    dialog: bool,
+) -> Option<(UIA_CONTROLTYPE_ID, Option<u64>)> {
     use crate::uia::windows_enum::{
         run_pattern_action_with_deadline, PatternActionWait, PATTERN_ACTION_TIMEOUT,
     };
@@ -176,13 +181,128 @@ fn element_control_type(
             let view = std::mem::ManuallyDrop::new(unsafe {
                 IUIAutomationElement::from_raw(element.as_ptr() as *mut _)
             });
-            unsafe { view.CurrentControlType() }.unwrap_or_default()
+            let kind = unsafe { view.CurrentControlType() }.unwrap_or_default();
+            // The cached native handle alone cannot authorize a focus change.
+            // Re-read it under the same provider deadline for dialog buttons.
+            let button = if dialog
+                && (kind == UIA_ButtonControlTypeId
+                    || kind == UIA_PaneControlTypeId
+                    || kind == UIA_CONTROLTYPE_ID(0))
+            {
+                element.native_window_handle()
+            } else {
+                None
+            };
+            (kind, button)
         },
     );
     match wait {
         PatternActionWait::Finished(control_type) => Some(control_type),
         PatternActionWait::Started | PatternActionWait::NotStarted => None,
     }
+}
+
+/// A modal shown without activation may leave the input queue empty or
+/// pointing at its disabled owner. The first Invoke can then only set focus.
+/// Ask the dialog to select the exact pushbutton on its own queue first.
+/// Do not request foreground activation, attach input queues, or retry Invoke.
+fn prepare_dialog_button(
+    element: &RetainedElement,
+    hwnd: u64,
+    pid: u32,
+    target: u64,
+) -> anyhow::Result<()> {
+    use crate::input::{delivery::read_class_name, keyboard::gui_thread_active_and_focus};
+    use crate::win32::{window_owner, window_owner_pid};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible,
+        PostMessageW, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, GWL_STYLE, WM_NEXTDLGCTL,
+    };
+
+    let Some(owner) = window_owner(hwnd) else {
+        return Ok(());
+    };
+    if element.read_while_minimized
+        || element.in_web_content
+        || element.cached_native_window_handle() != Some(target)
+    {
+        return Ok(());
+    }
+    let dialog = HWND(hwnd as *mut _);
+    let button = HWND(target as *mut _);
+    let parent = HWND(owner as *mut _);
+    let thread = |h| unsafe { GetWindowThreadProcessId(h, None) };
+    let tid = thread(dialog);
+    let foreground = unsafe { GetForegroundWindow() };
+    let eligible = || {
+        tid != 0
+            && !foreground.0.is_null()
+            && thread(foreground) != tid
+            && unsafe { GetForegroundWindow() } == foreground
+            && thread(dialog) == tid
+            && thread(button) == tid
+            && thread(parent) == tid
+            && window_owner_pid(hwnd) == Some(pid)
+            && window_owner(hwnd) == Some(owner)
+            && !unsafe { IsWindowEnabled(parent) }.as_bool()
+            && unsafe { IsWindowEnabled(dialog) }.as_bool()
+            && unsafe { IsWindowEnabled(button) }.as_bool()
+            && unsafe { IsWindowVisible(button) }.as_bool()
+            && super::press_key::native_parent(target) == hwnd
+            && read_class_name(hwnd) == "#32770"
+            && read_class_name(target).eq_ignore_ascii_case("Button")
+            && matches!(
+                unsafe { GetWindowLongW(button, GWL_STYLE) } & BS_TYPEMASK,
+                BS_PUSHBUTTON | BS_DEFPUSHBUTTON
+            )
+            && crate::input::mouse::hits_control(hwnd, target, element.center.0, element.center.1)
+    };
+    if !eligible()
+        || !needs_dialog_focus(
+            owner,
+            gui_thread_active_and_focus(dialog)
+                .map(|(active, focus)| (active.0 as u64, focus.0 as u64)),
+        )
+    {
+        return Ok(());
+    }
+    // With lParam = TRUE the message names an exact control, never a
+    // relative tab stop. Wait for queue state before issuing any click.
+    unsafe {
+        PostMessageW(
+            Some(dialog),
+            WM_NEXTDLGCTL,
+            WPARAM(target as usize),
+            LPARAM(1),
+        )?
+    };
+    let end = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < end {
+        if !eligible() {
+            break;
+        }
+        if gui_thread_active_and_focus(dialog) == Some((dialog, button)) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    anyhow::bail!("the dialog did not select the requested button")
+}
+
+fn needs_dialog_focus(owner: u64, state: Option<(u64, u64)>) -> bool {
+    matches!(state, Some((0, 0))) || state.is_some_and(|(active, _)| active == owner)
+}
+
+fn dialog_button_unavailable(reason: &str) -> ToolResult {
+    cua_driver_core::delivery::background_unavailable_result(
+        format!("Could not prepare the background dialog button: {reason}. No click was sent."),
+        "background_unavailable",
+        reason,
+        json!({"event_kind": "mouse_click", "path": "ax"}),
+    )
 }
 
 /// Click an element through the first UIA pattern that succeeds, in
@@ -203,6 +323,7 @@ fn click_element_patterns(
     hwnd: u64,
     idx: usize,
     (cx, cy): (i32, i32),
+    dialog_pid: Option<u32>,
     failed_calls: &mut Vec<ActionTransport>,
 ) -> anyhow::Result<Option<BackgroundElementClick>> {
     use windows::Win32::UI::Accessibility::{
@@ -262,12 +383,20 @@ fn click_element_patterns(
         ),
     ];
     let timeout_secs = crate::uia::windows_enum::PATTERN_ACTION_TIMEOUT.as_secs();
-    let Some(control_type) = element_control_type(element.clone()) else {
+    let Some((control_type, button)) = click_control_info(element.clone(), dialog_pid.is_some())
+    else {
         anyhow::bail!(
             "UIA provider for [{idx}] did not report its control type within \
              {timeout_secs}s; nothing was sent."
         );
     };
+    if let Some((pid, target)) = dialog_pid.zip(button) {
+        if let Err(error) = prepare_dialog_button(element, hwnd, pid, target) {
+            return Ok(Some(BackgroundElementClick::DialogUnavailable(
+                error.to_string(),
+            )));
+        }
+    }
     for pattern in element_click_pattern_order(control_type) {
         let (name, transport, attempt) = attempts[pattern as usize];
         let message = match attempt(element.clone(), hwnd) {
@@ -300,6 +429,7 @@ fn click_element_patterns(
 }
 
 enum BackgroundElementClick {
+    DialogUnavailable(String),
     Semantic {
         message: String,
         transport: ActionTransport,
@@ -572,7 +702,7 @@ impl Tool for ClickTool {
             // Click the HWND that owned the pixel before the driver overlay
             // moved there. The active SendInput path performs the foreground
             // swap and UIPI checks needed for Chromium and retained-mode apps.
-            let send_result = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+            let send_result = spawn_blocking(move || -> anyhow::Result<u64> {
                 let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::send_click_synthesized_desktop_mods(
                     hwnd_u, sx, sy, count, &button, &mod_refs,
@@ -668,7 +798,7 @@ impl Tool for ClickTool {
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows = tokio::task::spawn_blocking({
+                let windows = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -722,12 +852,13 @@ impl Tool for ClickTool {
 
         // Arm this only after capture admission so stale or mismatched IDs have
         // no native side effect before the click is refused.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
-            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(h as *mut _),
-            )),
-            _ => None,
-        };
+        let _noact =
+            match super::impl_::background_guard(hwnd_opt, delivery != DeliveryMode::Foreground)
+                .await
+            {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
 
         if let Some(idx) = elem_idx {
             // ── MSAA dispatch (SAL/VCL targets) ────────────────────────────
@@ -811,6 +942,11 @@ impl Tool for ClickTool {
                     element_target_rect(admitted.as_ref(), (0, 0)),
                 )
                 .await;
+                if let Some(refusal) =
+                    super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
+                {
+                    return refusal;
+                }
                 crate::overlay::send_command(
                     cursor_key.clone(),
                     cursor_overlay::OverlayCommand::ClickPulse {
@@ -819,10 +955,9 @@ impl Tool for ClickTool {
                     },
                 );
                 let btn_fg = button.clone();
-                let focus = GestureFocus::capture(hwnd, pid);
                 let mods_owned = modifiers.clone();
                 let activate = delivery == DeliveryMode::Foreground;
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -839,7 +974,6 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                focus.restore_after_gesture();
                 let half = if want_expand { "dropdown" } else { "press" };
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
@@ -877,6 +1011,11 @@ impl Tool for ClickTool {
                 element_target_rect(admitted.as_ref(), (0, 0)),
             )
             .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
+            {
+                return refusal;
+            }
             // Step 3: click pulse + actual click.
             crate::overlay::send_command(
                 cursor_key.clone(),
@@ -893,7 +1032,7 @@ impl Tool for ClickTool {
             // WPF/WinUI menus and tree nodes whose visual click target is
             // transient or scroll-adjusted.
             if action_req.as_deref() == Some("expand") {
-                let expand = tokio::task::spawn_blocking({
+                let expand = spawn_blocking({
                     let admitted = admitted.clone();
                     move || -> anyhow::Result<()> {
                         let _admission = &admitted;
@@ -986,10 +1125,14 @@ impl Tool for ClickTool {
                 if (cx, cy) != recorded_center {
                     crate::recording_hooks::capture_dispatch_click_target(hwnd, pid, cx, cy);
                 }
+                if let Some(refusal) =
+                    super::impl_::refuse_covered_control(hwnd, idx, admitted.as_ref(), cx, cy)
+                {
+                    return refusal;
+                }
                 let btn_fg = btn.clone();
                 let mods_owned = modifiers.clone();
-                let focus = GestureFocus::capture(hwnd, pid);
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1000,7 +1143,6 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                focus.restore_after_gesture();
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
@@ -1058,7 +1200,7 @@ impl Tool for ClickTool {
                         }
                     }));
                 }
-                let posted = tokio::task::spawn_blocking({
+                let posted = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1090,7 +1232,7 @@ impl Tool for ClickTool {
             //   - count > 1 (double-click semantics aren't an Invoke
             //     concept — PostMessage produces the actual WM_LBUTTONDBLCLK)
             let use_uia_invoke = (btn == "left" || btn == "middle") && count == 1;
-            let result = tokio::task::spawn_blocking({
+            let result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || -> anyhow::Result<BackgroundElementClick> {
                     let _admission = &admitted;
@@ -1112,11 +1254,16 @@ impl Tool for ClickTool {
                     }
                     if use_uia_invoke {
                         if let Some(element) = admitted.as_ref() {
+                            let dialog_pid = (delivery.is_background()
+                                && btn == "left"
+                                && crate::input::delivery::read_class_name(hwnd) == "#32770")
+                                .then_some(pid);
                             if let Some(done) = click_element_patterns(
                                 element,
                                 hwnd,
                                 idx,
                                 (cx, cy),
+                                dialog_pid,
                                 &mut failed_calls,
                             )? {
                                 return Ok(done);
@@ -1163,6 +1310,9 @@ impl Tool for ClickTool {
                 Err(e) => return ToolResult::error(format!("Task error: {e}")),
             };
             let (x, y, failed_calls, inject) = match plan {
+                BackgroundElementClick::DialogUnavailable(reason) => {
+                    return dialog_button_unavailable(&reason);
+                }
                 BackgroundElementClick::Semantic {
                     message,
                     transport,
@@ -1184,7 +1334,11 @@ impl Tool for ClickTool {
             } else {
                 "PostMessage click"
             };
-            let sent = tokio::task::spawn_blocking({
+            // A failed pattern or a scroll can also outlive the original owner state.
+            if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "click") {
+                return refusal;
+            }
+            let sent = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -1251,8 +1405,11 @@ impl Tool for ClickTool {
             // mapping (DWM-frame top-left + 1-px inset, NOT ClientToScreen).
             let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
             let (sx, sy) = (sx_i as f64, sy_i as f64);
-            pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to(&cursor_key, sx, sy).await;
+            if let Some(refusal) =
+                prepare_pixel_click(pid, hwnd, &cursor_key, (sx_i, sy_i), "click").await
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
@@ -1291,9 +1448,8 @@ impl Tool for ClickTool {
             // background-safe and would deliver the click without the
             // foreground swap the caller asked for).
             if delivery == DeliveryMode::Foreground {
-                let focus = GestureFocus::capture(hwnd, pid);
                 let mods_owned = modifiers.clone();
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1304,7 +1460,6 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                focus.restore_after_gesture();
                 return match send_result {
                     Ok(Ok(())) => {
                         let click_word = match count {
@@ -1341,7 +1496,7 @@ impl Tool for ClickTool {
                 && count == 1
                 && crate::input::is_chromium_target_window(hwnd)
             {
-                let posted = tokio::task::spawn_blocking({
+                let posted = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1369,7 +1524,7 @@ impl Tool for ClickTool {
             // fully occluded structured refusal.
             if delivery.is_background() && crate::input::is_chromium_target_window(hwnd) {
                 let btn2 = btn.clone();
-                let inj = tokio::task::spawn_blocking({
+                let inj = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1392,7 +1547,7 @@ impl Tool for ClickTool {
             }
             let use_uia = (btn == "left" || btn == "middle") && count == 1;
             if use_uia {
-                let outcome = tokio::task::spawn_blocking({
+                let outcome = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1416,7 +1571,7 @@ impl Tool for ClickTool {
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
                 let btn2 = btn.clone();
-                let inj = tokio::task::spawn_blocking({
+                let inj = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1447,7 +1602,7 @@ impl Tool for ClickTool {
 
             // bitmap pixels -> screen (DWM-frame origin + inset). Use
             // post_click_screen so we don't double-ClientToScreen.
-            let result = tokio::task::spawn_blocking({
+            let result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -1472,6 +1627,29 @@ impl Tool for ClickTool {
             // Match Swift's error wording for the missing-target case.
             ToolResult::error("Provide element_token or (x, y) to address the click target.")
         }
+    }
+}
+
+#[cfg(test)]
+mod dialog_button_tests {
+    #[test]
+    fn failed_dialog_selection_is_a_typed_background_refusal() {
+        let result = super::dialog_button_unavailable("selection failed");
+        assert_eq!(result.is_error, Some(true));
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["code"], "background_unavailable");
+        assert_eq!(data["effect"], "refused");
+        assert_eq!(data["escalation"]["reason"], "selection failed");
+    }
+
+    #[test]
+    fn only_an_idle_or_disabled_owner_queue_needs_dialog_focus() {
+        use super::needs_dialog_focus;
+        assert!(needs_dialog_focus(9, Some((9, 11))));
+        assert!(needs_dialog_focus(9, Some((0, 0))));
+        assert!(!needs_dialog_focus(9, Some((0, 11))));
+        assert!(!needs_dialog_focus(9, Some((10, 11))));
+        assert!(!needs_dialog_focus(9, None));
     }
 }
 

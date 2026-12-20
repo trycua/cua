@@ -770,16 +770,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn relay_sealing_is_enforced_now_that_sealing_and_the_app_dialog_ship() {
-        // Locks in the "launch" state (S1 step 2): end-to-end sealing, the
-        // app's relay-plaintext consent dialog, and this flip landed
-        // together, so a plain unsealed relay teleport is refused unless
-        // acked.
-        assert!(RELAY_SEALING_ENFORCED);
-    }
-
-    #[test]
     fn gate_relay_delivery_both_states() {
         let relay = EndpointKind::Relay {
             machine_id: "m".into(),

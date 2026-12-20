@@ -63,7 +63,27 @@ case "${HOST_OS}" in
     ;;
 esac
 
-if [[ ! -e "${SENTINEL_FIXTURE}" ]]; then
+PREBUILT_DIR="${CUA_E2E_PREBUILT_DIR:-}"
+if [[ -n "${PREBUILT_DIR}" ]]; then
+  if [[ "${HOST_OS}" != Linux ]]; then
+    echo "CUA_E2E_PREBUILT_DIR requires the Linux browser bundle" >&2
+    exit 2
+  fi
+  PREBUILT_DIR="$(cd "${PREBUILT_DIR}" && pwd)"
+  export CUA_TEST_DRIVER_BIN="${PREBUILT_DIR}/driver/cua-driver"
+  export CUA_TEST_APPS_ROOT="${PREBUILT_DIR}/test-apps"
+  test_dir="${RUST_ROOT}/crates/cua-driver-e2e"
+  report_dir="${RUST_ROOT}/crates/cua-driver-testkit"
+  test_exe="${PREBUILT_DIR}/tests/standalone_browser_behavior_test"
+  report_exe="${PREBUILT_DIR}/report/cua-e2e-report"
+  SENTINEL_FIXTURE="${CUA_TEST_APPS_ROOT}/harness-electron/CuaTestHarness.Electron"
+  for required in "${test_exe}" "${report_exe}" "${SENTINEL_FIXTURE}" "${SENTINEL_FIXTURE}.bin"; do
+    if [[ ! -x "${required}" ]]; then
+      echo "Missing prebuilt executable: ${required}" >&2
+      exit 1
+    fi
+  done
+elif [[ ! -e "${SENTINEL_FIXTURE}" ]]; then
   echo "[FIXTURE] Staging the Electron foreground sentinel"
   if [[ "${HOST_OS}" == MINGW* || "${HOST_OS}" == MSYS* || "${HOST_OS}" == CYGWIN* ]]; then
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File \
@@ -86,11 +106,12 @@ SOURCE_MARKER="${REPO_ROOT}/.cua-e2e-source-sha"
 if [[ -f "${SOURCE_MARKER}" ]]; then
   export CUA_E2E_SOURCE_MARKER="${CUA_E2E_SOURCE_MARKER:-${SOURCE_MARKER}}"
   if [[ -z "${CUA_E2E_SOURCE_SHA:-}" ]]; then
-    export CUA_E2E_SOURCE_SHA="$(tr -d '[:space:]' < "${SOURCE_MARKER}")"
+    export CUA_E2E_SOURCE_SHA
+    CUA_E2E_SOURCE_SHA="$(tr -d '[:space:]' < "${SOURCE_MARKER}")"
   fi
 fi
 
-if [[ "${CUA_E2E_SKIP_BUILD:-0}" != 1 ]]; then
+if [[ -z "${PREBUILT_DIR}" && "${CUA_E2E_SKIP_BUILD:-0}" != 1 ]]; then
   cargo build --release -p cua-driver \
     ${CARGO_DRIVER_FEATURE_ARGS[@]+"${CARGO_DRIVER_FEATURE_ARGS[@]}"} \
     --manifest-path "${RUST_ROOT}/Cargo.toml"
@@ -163,23 +184,32 @@ fi
 # shellcheck source=lib/e2e-retry-once.sh
 source "${REPO_ROOT}/scripts/ci/lib/e2e-retry-once.sh"
 export CUA_E2E_PLATFORM=browsers
+if [[ -n "${PREBUILT_DIR}" ]]; then
+  # Match cargo test's working directory and manifest environment.
+  test_cmd=(env "CARGO_MANIFEST_DIR=${test_dir}" "${test_exe}")
+  report_cmd=(env "CARGO_MANIFEST_DIR=${report_dir}" "${report_exe}")
+else
+  test_dir="${RUST_ROOT}"
+  report_dir="${RUST_ROOT}"
+  test_cmd=(cargo test --release -p cua-driver-e2e
+    ${CARGO_DRIVER_FEATURE_ARGS[@]+"${CARGO_DRIVER_FEATURE_ARGS[@]}"}
+    --test standalone_browser_behavior_test --)
+  report_cmd=(cargo run --release -p cua-driver-testkit --bin cua-e2e-report --)
+fi
+
 failure_count=0
 for test_name in "${tests[@]}"; do
   echo "[RUN] ${test_name}"
   test_status=0
-  cua_e2e_run_case "${test_name}" "${ARTIFACT_DIR}/${test_name}.log" "${RUST_ROOT}" \
-    cargo test --release -p cua-driver-e2e \
-    ${CARGO_DRIVER_FEATURE_ARGS[@]+"${CARGO_DRIVER_FEATURE_ARGS[@]}"} \
-    --test standalone_browser_behavior_test "${test_name}" -- \
-    --ignored --exact --nocapture --test-threads=1 || test_status=$?
+  cua_e2e_run_case "${test_name}" "${ARTIFACT_DIR}/${test_name}.log" "${test_dir}" \
+    "${test_cmd[@]}" "${test_name}" --ignored --exact --nocapture --test-threads=1 || test_status=$?
   if [[ "${test_status}" != 0 ]]; then
     failure_count=$((failure_count + 1))
   fi
 done
 
 set +e
-(cd "${RUST_ROOT}" && cargo run --release -p cua-driver-testkit \
-  --bin cua-e2e-report -- \
+(cd "${report_dir}" && "${report_cmd[@]}" \
   --declarations "${CUA_E2E_DECLARATIONS_FILE}" \
   --environment "${CUA_E2E_ENVIRONMENT_FILE}" \
   --results "${CUA_E2E_RESULTS_FILE}" \

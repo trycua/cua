@@ -16,7 +16,14 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
   * set_value in the foreground on a combo box with no options (Linux) is
     refused as option_not_found and leaves no popup behind,
   * display_only previews (and plain screenshot-only reads) keep the agent's
-    element tokens valid.
+    element tokens valid,
+  * with --check-live, the live stdio host (`cua-driver mcp --pid`, or the
+    spelling --live-command names) serves only `computer`, can publish a
+    preview, interrupt a batch, revoke access and hover with the
+    appropriate pointer. Bare `cua-driver mcp` switches `computer` between
+    two more fixtures with `apps`; a view of one never acts on the other,
+    and a recording started through its `recording` tool keeps `computer`'s
+    clicks.
 
 Also checked: an element_token alone (no pid) acts and a stale one is
 refused as `stale_element_token`. Those are required: each is `pass` or
@@ -59,9 +66,17 @@ COMBO_HARD = WINDOWS or sys.platform.startswith("linux")
 class Mcp:
     """Line-delimited JSON-RPC over the stdio of `cua-driver mcp`."""
 
-    def __init__(self, driver, socket, env, log):
+    def __init__(self, driver, socket, env, log, *, live_pid=None, foreground=False, live_command=("mcp",), desktop=False):
+        if desktop:
+            command = ["mcp"]
+        elif live_pid is None:
+            command = ["mcp", "--socket", socket]
+        else:
+            command = [*live_command, "--pid", str(live_pid)]
+        if foreground:
+            command.append("--foreground")
         self.proc = subprocess.Popen(
-            [driver, "mcp", "--socket", socket],
+            [driver, *command],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=log,
@@ -461,6 +476,215 @@ def hard(status):
 def count_value(markdown):
     match = re.search(r"Count: (\d+)", markdown)
     return int(match.group(1)) if match else None
+
+
+PREVIEW = {"uri": "cua://live/preview"}
+
+
+def preview_image(live, window):
+    deadline = time.monotonic() + 10
+    while True:
+        image = live.request("resources/read", PREVIEW)
+        if image.get("error", {}).get("code") != -32002 or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    frame, = image["result"]["contents"]
+    meta = frame["_meta"]
+    if not frame["blob"] or not meta["display_only"] or meta["window"] != window:
+        raise RuntimeError("missing or misdirected preview")
+    return frame["blob"]
+
+
+def computer(live, args, *, refusal=None):
+    message = live.request("tools/call", {"name": "computer", "arguments": args})
+    reply = Call("computer", args, message)
+    if reply.is_error != bool(refusal) or (refusal and refusal not in reply.text):
+        raise RuntimeError(f"unexpected reply: {reply.text[:300].replace(chr(10), ' ')}")
+    return message["result"]["_meta"]["ai.cua/live"]
+
+
+def live_host_check(smoke):
+    """Use the existing daemon as an independent witness of the live host's input."""
+    check = "live preview, one-use view, interruption and stop"
+    before = count_value(tree(smoke.read()))
+    if before is None:
+        smoke.record(check, "fail", "missing initial count")
+        return
+    live = smoke.open_session(live_pid=smoke.pid)
+
+    try:
+        tools = [tool["name"] for tool in live.request("tools/list", {})["result"]["tools"]]
+        if tools != ["computer"]:
+            raise RuntimeError(f"a host-locked session lists {tools}")
+        view = computer(live, {"window": smoke.window_id})
+        sources = {"Windows Graphics Capture", "sampled"} if WINDOWS else {"XDamage"}
+        if view["source"] not in sources or view["window"] != smoke.window_id:
+            raise RuntimeError(f"unexpected stream: {view}")
+        preview_image(live, view["window"])
+        target = f"Count: {before + 1}"
+        plan = {"view": view["view"], "actions": [{"click": "Increment"}, {"expect": target}]}
+        if computer(live, plan)["completed"] != 2:
+            raise RuntimeError("missing click or expectation receipt")
+        fresh = computer(live, plan, refusal="stale or missing view")
+        if fresh["attempted"] != 0:
+            raise RuntimeError("reused view dispatched input")
+        expected = before + 1
+        if not WINDOWS:
+            # Exercise the exact native GTK menu path on the new view.
+            # Windows UIA can activate a window, so only a foreground
+            # session may request that route on Windows.
+            expected += 1
+            target = f"Count: {expected}"
+            menu = {"view": fresh["view"], "actions": [
+                {"menu": ["Counter", "Add one"]}, {"expect": target},
+            ]}
+            fresh = computer(live, menu)
+            if fresh["completed"] != 2:
+                raise RuntimeError("missing menu or expectation receipt")
+        # The daemon verifies the count independently after Stop. A failed
+        # check must leave the subsequent input entirely unattempted.
+        interrupted = computer(
+            live,
+            {"view": fresh["view"], "actions": [{"expect": "Count: -1"}, {"click": "Increment"}]},
+            refusal='no element with text "Count: -1"',
+        )
+        if (interrupted["attempted"], interrupted["completed"], interrupted["unattempted"]) != (1, 0, 1):
+            raise RuntimeError("unexpected receipts after a failed check")
+        computer(live, {"stop": True})
+        if live.request("resources/read", PREVIEW).get("error", {}).get("code") != -32002:
+            raise RuntimeError("preview survived stop")
+        after = count_value(tree(smoke.wait_for_text(target)))
+        if after != expected:
+            raise RuntimeError(f"expected independent count {expected}, got {after}")
+        smoke.record(check, "pass", f"{view['source']}, {before} -> {after}")
+    except Exception as error:  # noqa: BLE001 - report a failed row, without image data
+        smoke.record(check, "fail", f"{type(error).__name__}: {error}")
+    finally:
+        live.close()
+
+
+def tool_text(live, name, args):
+    message = live.request("tools/call", {"name": name, "arguments": args})
+    reply = Call(name, args, message)
+    if reply.is_error:
+        raise RuntimeError(f"{name} failed: {reply.text[:300].replace(chr(10), ' ')}")
+    return reply.text
+
+
+def live_desktop_check(smoke, log):
+    """Switch `computer` between two fresh fixtures on the desktop surface of bare `cua-driver mcp`."""
+    check = "desktop surface: apps switch, view isolation and recording"
+    fixtures = [start_fixture(log), start_fixture(log)]
+    desktop = None
+    try:
+        (a, wa), (b, wb) = ((proc.pid, find_window(smoke, proc.pid)) for proc in fixtures)
+
+        def counts(timeout=60):
+            deadline = time.monotonic() + timeout
+            while True:
+                values = tuple(
+                    count_value(tree(smoke.call("get_window_state", {"pid": pid, "window_id": window})))
+                    for pid, window in ((a, wa), (b, wb))
+                )
+                if None not in values or time.monotonic() >= deadline:
+                    return values
+                time.sleep(1)
+
+        before = counts()
+        if None in before:
+            raise RuntimeError(f"fixture counts never appeared: {before}")
+        desktop = smoke.open_session(desktop=True)
+        tools = [tool["name"] for tool in desktop.request("tools/list", {})["result"]["tools"]]
+        if tools[:2] != ["apps", "computer"]:
+            raise RuntimeError(f"the desktop surface lists {tools}")
+        computer(desktop, {}, refusal="No app selected. Use apps to select an app.")
+        listed = tool_text(desktop, "apps", {})
+        if f'"pid":{a}' not in listed or f'"pid":{b}' not in listed:
+            raise RuntimeError("apps does not list both fixtures")
+        tool_text(desktop, "apps", {"select": a})
+        view = computer(desktop, {"window": wa})
+        plan = {"view": view["view"], "actions": [{"click": "Increment"}, {"expect": f"Count: {before[0] + 1}"}]}
+        done = computer(desktop, plan)
+        if done["completed"] != 2:
+            raise RuntimeError("missing click or expectation receipt on A")
+        view_a = done["view"]
+        tool_text(desktop, "apps", {"select": b})
+        # A view of A acts neither before B is observed nor on B's view.
+        stale = {"view": view_a, "actions": [{"click": "Increment"}]}
+        refused = [computer(desktop, stale, refusal="observe with {} before acting")["attempted"]]
+        computer(desktop, {"window": wb})
+        refused.append(computer(desktop, stale, refusal="stale or missing view")["attempted"])
+        if refused != [0, 0]:
+            raise RuntimeError(f"a view of A dispatched input after the switch: {refused}")
+        recording = (smoke.out / "desktop-recording").resolve()
+        start = {"action": "start_recording", "arguments": {"output_dir": str(recording)}}
+        tool_text(desktop, "recording", start)
+        view = computer(desktop, {"window": wb})
+        plan = {"view": view["view"], "actions": [{"click": "Increment"}, {"expect": f"Count: {before[1] + 1}"}]}
+        if computer(desktop, plan)["completed"] != 2:
+            raise RuntimeError("missing click or expectation receipt on B")
+        tool_text(desktop, "recording", {"action": "stop_recording", "arguments": {}})
+        recorded = [
+            json.loads((turn / "action.json").read_text(encoding="utf-8")).get("tool")
+            for turn in sorted(recording.glob("turn-*"))
+        ]
+        if "click" not in recorded:
+            raise RuntimeError(f"the recording kept {recorded}, not computer's click")
+        computer(desktop, {"stop": True})
+        computer(desktop, {}, refusal="No app selected")
+        after = counts(0)
+        if after != (before[0] + 1, before[1] + 1):
+            raise RuntimeError(f"expected independent counts {(before[0] + 1, before[1] + 1)}, got {after}")
+        smoke.record(check, "pass", f"A {before[0]} -> {after[0]}, B {before[1]} -> {after[1]}, recorded {recorded}")
+    except Exception as error:  # noqa: BLE001 - report a failed row, without image data
+        smoke.record(check, "fail", f"{type(error).__name__}: {error}")
+    finally:
+        if desktop is not None:
+            desktop.close()
+        for proc in fixtures:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def live_hover_check(smoke, *, foreground):
+    """Observe the OS pointer and GTK popup through the independent daemon."""
+    check = ("live foreground hover moves the real pointer and returns a view"
+             if foreground else "live background hover leaves the OS pointer in place")
+    live = smoke.open_session(live_pid=smoke.pid, foreground=foreground)
+    try:
+        state = smoke.read(full_output=True, include_screenshot=True, max_image_dimension=1024)
+        button = next(e for e in state.structured["elements"] if e.get("label") == "Apply")
+        frame = button["screenshot_frame"]
+        # Use the window margin for the background probe. Leaving a button
+        # can animate its style as the next session takes its first image.
+        point = [frame["x"] + frame["w"] // 2, frame["y"] + frame["h"] // 2] if foreground else [1, 1]
+        before = smoke.call("get_cursor_position", {}).structured
+        view = computer(live, {"window": smoke.window_id})
+        result = computer(live, {"view": view["view"], "actions": [{"hover": point}]})
+        if result["completed"] != 1 or result["window"] != smoke.window_id or not result["view"]:
+            raise RuntimeError("missing hover receipt or window view")
+        pos = smoke.call("get_cursor_position", {}).structured
+        rect = button["frame"]
+        if not foreground:
+            if (pos["x"], pos["y"]) != (before["x"], before["y"]):
+                raise RuntimeError(f"background hover moved the OS pointer from {before} to {pos}")
+        elif not (rect["x"] <= pos["x"] < rect["x"] + rect["w"]
+                  and rect["y"] <= pos["y"] < rect["y"] + rect["h"]):
+            raise RuntimeError(f"OS pointer {pos} missed the Apply button {rect}")
+        if foreground and not WINDOWS:
+            after = smoke.read(include_screenshot=True, include_accessibility_tree=False).structured
+            if not (after.get("screenshot_composited") and
+                    any(p.get("pid") == smoke.pid for p in after.get("popups", []))):
+                raise RuntimeError("GTK tooltip did not appear over the window")
+        preview_image(live, smoke.window_id)
+        smoke.record(check, "pass", f"window point {point}, OS pointer {pos}")
+    except Exception as error:  # noqa: BLE001 - never log image data
+        smoke.record(check, "fail", f"{type(error).__name__}: {error}")
+    finally:
+        live.close()
 
 
 def click_still_lands(smoke):
@@ -926,6 +1150,13 @@ def write_reports(smoke, out, platform_name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--driver", required=True, help="path to the cua-driver binary")
+    parser.add_argument("--check-live", action="store_true", help="also exercise the live MCP host")
+    parser.add_argument(
+        "--live-command",
+        default="mcp",
+        choices=["mcp", "mcp --live", "live"],
+        help="the spelling that starts the live host with --pid (the older two are aliases)",
+    )
     parser.add_argument("--out", required=True, help="artifact directory")
     options = parser.parse_args()
     # Tool text carries non-ASCII marks; a Windows console is cp1252.
@@ -951,8 +1182,9 @@ def main():
     daemon = start_daemon(driver, socket, env, daemon_log)
     fixture = None
 
-    def open_session():
-        mcp = Mcp(driver, socket, env, mcp_log)
+    def open_session(*, live_pid=None, foreground=False, desktop=False):
+        mcp = Mcp(driver, socket, env, mcp_log, live_pid=live_pid, foreground=foreground,
+                  live_command=options.live_command.split(), desktop=desktop)
         init = mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "live-smoke", "version": "1"}})
         if "error" in init:
             mcp.close()
@@ -974,6 +1206,12 @@ def main():
         smoke.window_id = find_window(smoke, fixture.pid)
         print(f"fixture pid={smoke.pid} window_id={smoke.window_id}", flush=True)
         run_checks(smoke)
+        if options.check_live:
+            live_host_check(smoke)
+            live_hover_check(smoke, foreground=False)
+            live_hover_check(smoke, foreground=True)
+            # Last, with its own two fixtures: closing them repaints the others.
+            live_desktop_check(smoke, fixture_log)
     except Exception as error:  # noqa: BLE001 - every error becomes a failed row
         smoke.record("smoke harness", "fail", f"{type(error).__name__}: {error}")
     finally:

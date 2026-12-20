@@ -363,6 +363,31 @@ async fn a_named_target_that_appears_late_is_waited_for() {
 }
 
 #[tokio::test]
+async fn short_wait_rechecks_a_transition_but_zero_timeout_reads_once() {
+    for timeout in [0, 90] {
+        let harness = Harness::new();
+        {
+            let mut ui = harness.ui.lock().unwrap();
+            ui.screen = 1;
+            ui.finish_delay_reads = 1;
+        }
+        let result = harness
+            .run(json!({"steps": [
+                {"wait_for": {"app": "Demo", "name": "Finish", "timeout_ms": timeout}}
+            ]}))
+            .await;
+        let report = result.structured_content.unwrap();
+        if timeout == 0 {
+            assert_eq!(report["steps"][0]["code"], "not_found");
+            assert_eq!(harness.calls("get_window_state").len(), 1);
+        } else {
+            assert_eq!(report["steps"][0]["wait_for"]["ok"], true);
+            assert_eq!(harness.calls("get_window_state").len(), 2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_target_that_appears_just_after_the_first_read_is_found_within_a_short_timeout() {
     let harness = Harness::new();
     harness.ui.lock().unwrap().screen = 1;

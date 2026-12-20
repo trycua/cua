@@ -147,6 +147,16 @@ impl SdkAdapter {
         }))
     }
 
+    pub fn driver(&self) -> Arc<CuaDriver> {
+        self.driver.clone()
+    }
+
+    /// Borrow the policy-filtered inventory for schema lookup. Only an
+    /// explicit list/describe needs a fresh timeout in the returned schema.
+    pub fn inventory(&self) -> &Value {
+        &self.tools_list
+    }
+
     pub fn tools_list(&self) -> Value {
         let mut list = self.tools_list.clone();
         if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
@@ -174,16 +184,20 @@ impl SdkAdapter {
     }
 
     pub fn describe(&self, name: &str) -> Option<Value> {
-        self.tools_list()
+        self.inventory()
             .get("tools")?
             .as_array()?
             .iter()
             .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
             .map(|tool| {
+                let mut schema = tool.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"}));
+                if name == "get_window_state" {
+                    cua_driver_core::tool_schema::refresh_window_timeout(&mut schema);
+                }
                 json!({
                     "name": tool.get("name").cloned().unwrap_or(Value::Null),
                     "description": tool.get("description").cloned().unwrap_or(Value::String(String::new())),
-                    "input_schema": tool.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"})),
+                    "input_schema": schema,
                 })
             })
     }
@@ -494,6 +508,10 @@ fn daemon_tools_list_from(tools_list: &Value) -> Value {
 
 #[async_trait::async_trait]
 impl ToolProvider for SdkAdapter {
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+        std::borrow::Cow::Borrowed(self.inventory())
+    }
+
     fn tools_list(&self) -> Value {
         self.tools_list()
     }
@@ -508,24 +526,25 @@ impl ToolProvider for SdkAdapter {
 }
 
 #[cfg(test)]
+pub(crate) fn host_driver() -> Arc<cua_driver_sdk::CuaDriver> {
+    cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
+        cursor: cursor_overlay::CursorConfig {
+            enabled: false,
+            ..cursor_overlay::CursorConfig::default()
+        },
+        host_owns_permission_ux: false,
+        host_bundle_id: None,
+        claude_code_compatibility: false,
+        prepare_desktop_environment: false,
+        register_host_tools: None,
+        authorization_host: None,
+        activity_observer: None,
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn host_driver() -> Arc<cua_driver_sdk::CuaDriver> {
-        cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
-            cursor: cursor_overlay::CursorConfig {
-                enabled: false,
-                ..cursor_overlay::CursorConfig::default()
-            },
-            host_owns_permission_ux: false,
-            host_bundle_id: None,
-            claude_code_compatibility: false,
-            prepare_desktop_environment: false,
-            register_host_tools: None,
-            authorization_host: None,
-            activity_observer: None,
-        })
-    }
 
     #[test]
     fn daemon_shape_is_derived_from_canonical_mcp_inventory() {

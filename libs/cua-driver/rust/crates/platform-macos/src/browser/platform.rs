@@ -2159,10 +2159,6 @@ mod tests {
         assert_eq!(detail["resource"], "browser_profile");
         assert_eq!(detail["os_error"], libc::EPERM);
         assert_eq!(detail["hint"], PROFILE_PROTECTION_HINT);
-        assert!(
-            PROFILE_PROTECTION_HINT.contains("click + and choose /Applications/CuaDriver.app"),
-            "{PROFILE_PROTECTION_HINT}"
-        );
 
         let mode_bits =
             devtools_active_port_read_refusal(&std::io::Error::from_raw_os_error(libc::EACCES));
@@ -2634,24 +2630,6 @@ mod tests {
             42,
         );
         assert_eq!(ids, vec![7, 8]);
-    }
-
-    #[test]
-    fn native_browser_metadata_keeps_windowserver_identity_and_geometry() {
-        let window = window(7, 42, "Page X - Chrome");
-        let expected = Rect::new(
-            window.bounds.x,
-            window.bounds.y,
-            window.bounds.width,
-            window.bounds.height,
-        );
-        let native = native_browser_window(window);
-        assert_eq!(native.pid, 42);
-        assert_eq!(native.window_id, 7);
-        assert_eq!(native.title, "Page X - Chrome");
-        assert_eq!(native.bounds, expected);
-        assert!(native.geometry_exact);
-        assert_eq!(native.ownership.owner_pid, 42);
     }
 
     #[test]

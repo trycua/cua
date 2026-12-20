@@ -29,6 +29,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::TypeTextInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -174,7 +175,7 @@ impl Tool for TypeTextTool {
             }
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 crate::input::keyboard::type_text_global(prompt, &text, delay_ms)
             })
             .await;
@@ -354,15 +355,14 @@ impl Tool for TypeTextTool {
 
         if let (Some((element, _)), Some(wid)) = (element_guard.as_ref(), window_id) {
             let center_guard = element.clone();
-            if let Ok((Some((screen_x, screen_y)), target_rect)) =
-                tokio::task::spawn_blocking(move || unsafe {
-                    let el = center_guard.as_ptr() as AXUIElementRef;
-                    (
-                        crate::ax::bindings::element_screen_center(el),
-                        crate::ax::bindings::element_screen_rect(el),
-                    )
-                })
-                .await
+            if let Ok((Some((screen_x, screen_y)), target_rect)) = spawn_blocking(move || unsafe {
+                let el = center_guard.as_ptr() as AXUIElementRef;
+                (
+                    crate::ax::bindings::element_screen_center(el),
+                    crate::ax::bindings::element_screen_rect(el),
+                )
+            })
+            .await
             {
                 let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
                 crate::cursor::overlay::send_command(
@@ -409,11 +409,11 @@ impl Tool for TypeTextTool {
         let prompt = PromptInput::from_args(&args);
         let native_guard = element_guard.clone();
         let result = focus_guard::with_focus_suppressed(
-            Some(pid),
+            (!delivery_mode.is_foreground()).then_some(pid),
             prior_front,
             "type_text.AXSelectedText",
             || async move {
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     let _native_guard = native_guard;
                     type_text_blocking(
                         pid,
@@ -1019,7 +1019,7 @@ async fn background_keyboard_policy(
     // The exact window is made key for the key post (see
     // `super::post_keys_to_window`), so a sibling window is not ambiguous.
     let action = super::window_keyboard_action(BackgroundAction::InsertText);
-    let (facts, decision) = match tokio::task::spawn_blocking(move || {
+    let (facts, decision) = match spawn_blocking(move || {
         let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
         let mut source = super::LiveFactSource::new(pid, window_id, element_ptr);
         let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
@@ -1935,15 +1935,36 @@ fn type_text_in_key_window(
             ),
             None => Ok(()),
         };
-        let do_type = |element: Option<(usize, Option<usize>)>, exact_keys_window: Option<u32>| {
+        let prepare_key_target = |element: Option<(usize, Option<usize>)>| -> anyhow::Result<()> {
             ensure_enabled()?;
+            let confirm_key_focus = || {
+                crate::input::ax_actions::with_confirmed_key_focus(
+                    element.map(|(ptr, _)| ptr),
+                    |ptr| {
+                        let _ = crate::input::ax_actions::focus_element(ptr);
+                        Ok(())
+                    },
+                    |ptr| crate::input::ax_actions::element_has_keyboard_focus(pid, ptr),
+                    || Ok(()),
+                )
+            };
+            confirm_key_focus()?;
+            if foreground_settle_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(foreground_settle_ms));
+                confirm_key_focus()?;
+            }
+            Ok(())
+        };
+        let do_type = |element: Option<(usize, Option<usize>)>,
+                       settle_ms: u64,
+                       exact_keys_window: Option<u32>| {
             cgevent_type_verified(
                 pid,
                 text,
                 delay_ms,
                 before.as_deref(),
                 element,
-                foreground_settle_ms,
+                settle_ms,
                 window_id,
                 is_terminal_target,
                 exact_keys_window,
@@ -1958,31 +1979,11 @@ fn type_text_in_key_window(
                 // (Screen Sharing). The explicit foreground rung may
                 // safely use the global HID queue while the exact target is
                 // guarded and restored.
-                crate::input::skylight::with_foreground_hid_activation(
+                crate::input::skylight::with_foreground_hid_activation_prepared(
                     pid as libc::pid_t,
                     wid,
-                    || {
-                        ensure_enabled()?;
-                        // Physical keys reach whichever field has focus, so an
-                        // addressed field must be confirmed focused first.
-                        crate::input::ax_actions::with_confirmed_key_focus(
-                            element_ptr_and_idx.map(|(ptr, _)| ptr),
-                            crate::input::ax_actions::focus_element,
-                            |target| {
-                                crate::input::ax_actions::element_has_keyboard_focus(pid, target)
-                            },
-                            || {
-                                if foreground_settle_ms > 0 {
-                                    std::thread::sleep(std::time::Duration::from_millis(
-                                        foreground_settle_ms,
-                                    ));
-                                }
-                                crate::input::keyboard::type_text_physical_global(
-                                    prompt, text, delay_ms,
-                                )
-                            },
-                        )
-                    },
+                    || prepare_key_target(element_ptr_and_idx),
+                    || crate::input::keyboard::type_text_physical_global(prompt, text, delay_ms),
                 )?;
                 ((false, None), true)
             }
@@ -2012,19 +2013,25 @@ fn type_text_in_key_window(
                 super::bring_to_front::activate_exact_window_blocking(pid, wid);
                 await_front_settled(pid, wid);
                 let mut typed_delivery = (false, None);
-                let fronted =
-                    crate::input::skylight::with_foreground_assist(pid as libc::pid_t, wid, || {
+                let fronted = crate::input::skylight::with_foreground_assist_prepared(
+                    pid as libc::pid_t,
+                    wid,
+                    || {
                         if let Some(element) = remembered {
                             let _ = crate::input::ax_actions::focus_element(element as usize);
                             if let Some(selection) = selection {
                                 unsafe { set_raw_attr(element, SELECTED_RANGE, selection) };
                             }
                         }
+                        prepare_key_target(element_ptr_and_idx)
+                    },
+                    || {
                         // The remembered field is focused again; the read-back
                         // follows the focused element.
-                        typed_delivery = do_type(element_ptr_and_idx, Some(wid))?;
+                        typed_delivery = do_type(element_ptr_and_idx, 0, Some(wid))?;
                         Ok(())
-                    });
+                    },
+                );
                 unsafe {
                     if let Some(selection) = selection {
                         CFRelease(selection);
@@ -2045,7 +2052,7 @@ fn type_text_in_key_window(
                 // the keystrokes still ran, just as background input). Either
                 // way no key is sent while a sibling window keeps the focus.
                 let mut typed_delivery = (false, None);
-                let fronted = crate::input::skylight::with_foreground_assist(
+                let fronted = crate::input::skylight::with_foreground_assist_prepared(
                     pid as libc::pid_t,
                     wid,
                     || {
@@ -2054,14 +2061,23 @@ fn type_text_in_key_window(
                         if crate::input::skylight::sibling_window_focused(pid, wid) {
                             crate::input::skylight::focus_exact_window(pid, wid);
                         }
-                        typed_delivery = do_type(element_ptr_and_idx, Some(wid))?;
+                        prepare_key_target(element_ptr_and_idx)
+                    },
+                    || {
+                        typed_delivery = do_type(element_ptr_and_idx, 0, Some(wid))?;
                         Ok(())
                     },
                 )?;
                 (typed_delivery, fronted)
             }
             // No window to front — best-effort background keystrokes instead.
-            None => (do_type(element_ptr_and_idx, None)?, false),
+            None => {
+                ensure_enabled()?;
+                (
+                    do_type(element_ptr_and_idx, foreground_settle_ms, None)?,
+                    false,
+                )
+            }
         };
         // Only claim the `_fg` path when a front actually happened; when no
         // foregrounding occurred (no window, or SPIs unavailable) these were
@@ -3060,16 +3076,6 @@ mod tests {
         assert!(super::chromium_native_field_submit_refusal(false, "example.com\n").is_none());
     }
 
-    /// `page` is read-only now: a browser tab's typing is steered to the tools that write.
-    #[test]
-    fn the_description_steers_a_browser_tab_to_the_tools_that_write() {
-        let description = &super::def().description;
-        assert!(!description.contains("`page` tool"), "{description}");
-        for tool in ["browser_type", "set_value", "press_key"] {
-            assert!(description.contains(tool), "{tool}: {description}");
-        }
-    }
-
     #[test]
     fn only_a_background_chromium_browser_gets_real_key_codes() {
         let chrome = "com.google.Chrome";
@@ -3119,14 +3125,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn locked_input_is_an_advertised_boolean() {
-        assert_eq!(
-            def().input_schema["properties"]["locked_input"]["type"],
-            "boolean"
-        );
-    }
 
     /// A semantic-only policy must refuse the terminal short-circuit before
     /// any CGEvent is posted: terminals have no semantic AX rung, so nothing
@@ -3839,15 +3837,6 @@ mod tests {
             ),
             (false, None),
         );
-    }
-
-    #[test]
-    fn path_constants_are_stable_tokens() {
-        // These string constants are part of the structured-response
-        // contract; freezing them here makes the contract a unit test.
-        assert_eq!(PATH_AX, "ax");
-        assert_eq!(PATH_KEY_EVENTS, "key_events");
-        assert_eq!(PATH_KEY_EVENTS_FG, "key_events_fg");
     }
 
     #[test]

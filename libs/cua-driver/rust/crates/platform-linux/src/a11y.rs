@@ -280,24 +280,48 @@ mod tests {
     struct PrivateBus {
         child: std::process::Child,
         address: String,
+        _dir: tempfile::TempDir,
     }
 
     impl PrivateBus {
         fn start() -> Option<Self> {
             use std::io::BufRead as _;
-            let mut child = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address"])
+            // Explicit config: a sandbox (Nix) has no session.conf, and then
+            // `dbus-daemon --session` exits without printing an address.
+            let dir = tempfile::tempdir().ok()?;
+            let config = dir.path().join("bus.conf");
+            std::fs::write(
+                &config,
+                format!(
+                    "<busconfig><type>session</type>\
+                     <listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
+                     <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                     <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+                    dir.path().display()
+                ),
+            )
+            .ok()?;
+            let mut child = match std::process::Command::new("dbus-daemon")
+                .arg(format!("--config-file={}", config.display()))
+                .args(["--nofork", "--print-address=1"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .ok()?;
+            {
+                Ok(child) => child,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(error) => panic!("private test bus: {error}"),
+            };
             let mut address = String::new();
             std::io::BufReader::new(child.stdout.take()?)
                 .read_line(&mut address)
                 .ok()?;
+            let address = address.trim().to_owned();
+            assert!(!address.is_empty(), "dbus-daemon printed no address");
             Some(Self {
                 child,
-                address: address.trim().to_owned(),
+                address,
+                _dir: dir,
             })
         }
     }

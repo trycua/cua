@@ -280,7 +280,10 @@ module.exports = {
   },
 
   linux: {
-    executableName: linuxId,
+    // Distinct from `linuxId` so `/usr/bin/cua-spaces-app` does not collide with
+    // the `cua-spaces` CLI on PATH; `StartupWMClass`, desktop entry name, `.deb`
+    // package name, and polkit policy all stay on `linuxId`.
+    executableName: `${linuxId}-app`,
     // 32 to 512 px, symlinks to the Cua Spaces icons so each hicolor size is installed.
     icon: "packaging/linux-icons",
     // The tray glyphs (light for GNOME's dark top bar, dark for a light

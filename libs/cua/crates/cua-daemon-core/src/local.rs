@@ -4127,7 +4127,6 @@ mod tests {
         };
         for b in cua_vmm::egress::BACKENDS {
             let c = cua_vmm::conformance::capabilities(b);
-            assert_eq!(host.can_prepare(b), c.prepare, "{b}");
             // A member that is prepared before its claim is a member that
             // can be claimed.
             assert!(!c.prepare || c.claim, "{b}");

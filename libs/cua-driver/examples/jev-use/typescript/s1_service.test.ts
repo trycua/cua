@@ -5,7 +5,6 @@ import test from 'node:test';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 
-import { parseArgs } from './run_native.js';
 import { chooseS1Service, S1ServiceError, s1ServiceUrl, validateDecision } from './s1_service.js';
 
 const REQUEST = {
@@ -172,18 +171,4 @@ test('chooseS1Service bounds a body that stalls past the timeout', async () => {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
-});
-
-test('the native runner accepts the s1 provider', () => {
-  const args = parseArgs([
-    '--task',
-    'appkit-counter',
-    '--provider',
-    's1',
-    '--pid',
-    '1',
-    '--state-file',
-    's',
-  ]);
-  assert.equal(args.provider, 's1');
 });

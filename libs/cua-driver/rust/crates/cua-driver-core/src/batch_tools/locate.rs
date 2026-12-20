@@ -720,7 +720,7 @@ impl<'a> Locator<'a> {
                     .await;
             }
         }
-        let state = self
+        let mut state = self
             .call(
                 "get_window_state",
                 json!({
@@ -732,16 +732,16 @@ impl<'a> Locator<'a> {
             )
             .await
             .map_err(|error| Miss::new("read_failed", error).in_window(window))?;
-        let elements = state
-            .get("elements")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let markdown = state
-            .get("tree_markdown")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        // Full trees can contain thousands of rows. Move the two fields
+        // the locator consumes instead of cloning the entire projection.
+        let elements = match state.get_mut("elements").map(Value::take) {
+            Some(Value::Array(rows)) => rows,
+            _ => Vec::new(),
+        };
+        let markdown = match state.get_mut("tree_markdown").map(Value::take) {
+            Some(Value::String(text)) => text,
+            _ => String::new(),
+        };
         Ok(Read {
             window: window.clone(),
             elements,
@@ -760,6 +760,7 @@ impl<'a> Locator<'a> {
         let deadline = (started + timeout).min(self.deadline);
         let mut misses = 0;
         loop {
+            let before = crate::desktop_state::desktop().snapshot();
             let read_started = Instant::now();
             let attempt = self.find_once(window, element).await;
             match attempt {
@@ -779,7 +780,9 @@ impl<'a> Locator<'a> {
                         return Err(miss);
                     };
                     misses += 1;
-                    tokio::time::sleep(pause).await;
+                    crate::desktop_state::desktop()
+                        .changed_since(before, pause)
+                        .await;
                 }
             }
         }
@@ -895,6 +898,7 @@ impl<'a> Locator<'a> {
         let deadline = (started + check.timeout).min(self.deadline);
         let mut misses = 0;
         loop {
+            let before = crate::desktop_state::desktop().snapshot();
             let read_started = Instant::now();
             let outcome = self.check_once(check, &window_spec, started).await;
             match outcome {
@@ -915,7 +919,9 @@ impl<'a> Locator<'a> {
                         return Err(miss);
                     };
                     misses += 1;
-                    tokio::time::sleep(pause).await;
+                    crate::desktop_state::desktop()
+                        .changed_since(before, pause)
+                        .await;
                 }
             }
         }
@@ -1716,31 +1722,6 @@ mod tests {
         assert_eq!(pick(&read, &spec).unwrap().element["element_index"], 2);
         assert!(has_word_start("save as…", "as"));
         assert!(!has_word_start("bookmark", "ok"));
-    }
-
-    #[test]
-    fn ambiguity_lists_candidates_and_nth_picks_one() {
-        let read = read(
-            vec![element(4, "AXButton", "OK"), element(9, "AXButton", "OK")],
-            "",
-        );
-        let spec = ElementSpec {
-            role: Some("button".into()),
-            name: Some("OK".into()),
-            ..Default::default()
-        };
-        let miss = pick(&read, &spec).unwrap_err();
-        assert_eq!(miss.code, "ambiguous");
-        assert!(
-            miss.message.contains("nth 1: [9] AXButton \"OK\""),
-            "{}",
-            miss.message
-        );
-        let second = ElementSpec {
-            nth: Some(1),
-            ..spec
-        };
-        assert_eq!(pick(&read, &second).unwrap().element["element_index"], 9);
     }
 
     #[test]

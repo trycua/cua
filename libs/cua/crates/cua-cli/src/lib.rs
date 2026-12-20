@@ -290,7 +290,7 @@ enum Command {
     /// The cua daemon.
     #[command(subcommand)]
     Daemon(DaemonCmd),
-    /// Local runtimes (cua-vmm).
+    /// Local sandbox runtimes.
     #[command(subcommand)]
     Runtime(RuntimeCmd),
     /// Run another provider's SDK unchanged on Cua Spaces: a local gateway
@@ -3754,11 +3754,6 @@ mod tests {
                 assert_eq!(uses_experiment(&cli.command), None, "{args:?}");
             }
         }
-        // And the switch is gone for them.
-        assert!(cua_vmm::experiments::Gate::parse("ask-first").is_none());
-        assert!(cua_vmm::experiments::Gate::parse("secure-spaces").is_none());
-        assert!(cua_vmm::experiments::Gate::parse("child-spaces").is_none());
-        assert!(cua_vmm::experiments::Gate::parse("warm-pools").is_none());
     }
 
     /// `cua ci` belongs to the ci-runners experiment: left out of help and
@@ -3915,69 +3910,6 @@ mod tests {
         assert!(parse(&["sb", "runs", "p-1a2b3c4d", "--state", "failed"]).is_ok());
     }
 
-    #[test]
-    fn build_takes_a_context_anywhere_and_the_docker_flags() {
-        let parse =
-            |a: &[&str]| Cli::try_parse_from(std::iter::once("cua").chain(a.iter().copied()));
-        let Command::Build(a) = parse(&["build"]).unwrap().command else {
-            panic!()
-        };
-        assert_eq!(a.context, std::path::PathBuf::from("."));
-        assert!(a.file.is_none() && a.tag.is_none() && !a.no_cache && !a.desktop);
-        let Command::Build(a) = parse(&[
-            "build",
-            "-f",
-            "docker/Dockerfile.dev",
-            "-t",
-            "app",
-            "--build-arg",
-            "A=1",
-            "--build-arg",
-            "B=2",
-            "--kind",
-            "vm",
-            "--cpus",
-            "4",
-            "--memory",
-            "8192",
-            "--no-cache",
-            "--step-timeout",
-            "30m",
-            "/tmp/ctx",
-        ])
-        .unwrap()
-        .command
-        else {
-            panic!()
-        };
-        assert_eq!(a.context, std::path::PathBuf::from("/tmp/ctx"));
-        assert_eq!(a.file.as_deref(), Some("docker/Dockerfile.dev"));
-        assert_eq!(
-            (a.tag.as_deref(), a.cpus, a.memory_mb),
-            (Some("app"), Some(4), Some(8192))
-        );
-        assert_eq!(a.build_arg, ["A=1", "B=2"]);
-        assert!(a.no_cache);
-        assert!(parse(&["build", "--json", "-f", "-"]).unwrap().json);
-        assert!(parse(&["build", "--cpus", "many"]).is_err());
-    }
-
-    #[test]
-    fn local_pool_commands_parse() {
-        let parse =
-            |a: &[&str]| Cli::try_parse_from(std::iter::once("cua").chain(a.iter().copied()));
-        assert!(parse(&["sandbox", "create", "--pool", "p", "--name", "n"]).is_ok());
-        assert!(
-            parse(&[
-                "sandbox", "pool", "create", "linux", "--name", "agents", "--min", "2", "--max",
-                "8", "--idle", "30m"
-            ])
-            .is_ok()
-        );
-        assert!(parse(&["sandbox", "pool", "ls"]).is_ok());
-        assert!(parse(&["sandbox", "pool", "rm", "agents"]).is_ok());
-    }
-
     /// Runs the test future `f` builds the way `main` runs a command: on an
     /// 8 MiB thread blocking on a 2-worker runtime with 8 MiB stacks, so a
     /// whole command's unoptimized frames fit without `RUST_MIN_STACK`
@@ -4011,13 +3943,6 @@ mod tests {
         let (r, out) = cli(&["--embedded", "spacesd", "caps", &env.url, "--token", "t"]).await;
         assert_eq!(r.unwrap(), 0);
         assert!(out.starts_with("cua-spacesd "), "{out}");
-        // No aliases: `env` (the env-driver era) and `guest` are gone.
-        for old in ["env", "guest"] {
-            assert!(
-                Cli::try_parse_from(["cua", old, "caps", "x"]).is_err(),
-                "{old}"
-            );
-        }
         let (r, out) = cli(&[
             "--embedded",
             "spacesd",

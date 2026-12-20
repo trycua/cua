@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.42.0](https://github.com/trycua/cua/compare/cua-spaces-v0.41.79...cua-spaces-v0.42.0) (2026-12-19)
+
+
+### Features
+
+* **spaces:** prepare installers for cua-spaces CLI and cua-spaces-app GUI ([#9831](https://github.com/trycua/cua/issues/9831)) ([618b5ee](https://github.com/trycua/cua/commit/618b5ee7e4fbf28a22a90fc645048a247b545dc8))
+
+## [0.41.79](https://github.com/trycua/cua/compare/cua-spaces-v0.41.78...cua-spaces-v0.41.79) (2026-12-19)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.31.28 in Cua Spaces ([#9782](https://github.com/trycua/cua/issues/9782)) ([e0180c4](https://github.com/trycua/cua/commit/e0180c42181de5ec7239e2458e1322f104570a30))
+* **spaces-macos:** bundle Cua Driver 0.78.0 in Cua Spaces ([#9637](https://github.com/trycua/cua/issues/9637)) ([040202e](https://github.com/trycua/cua/commit/040202e6f5ce7053bcd77991a141865d216b82f4))
+
+## [0.41.78](https://github.com/trycua/cua/compare/cua-spaces-v0.41.77...cua-spaces-v0.41.78) (2026-12-19)
+
+
+### Bug Fixes
+
+* **deps:** remediate open High/Critical Dependabot alerts (litellm, dhcp) and clear Medium Python lockfile alerts [CUA-5212] ([#9759](https://github.com/trycua/cua/issues/9759)) ([cbc91d3](https://github.com/trycua/cua/commit/cbc91d3ab2a93b615a37df27f266eb955e5ba1df))
+
+## [0.41.77](https://github.com/trycua/cua/compare/cua-spaces-v0.41.76...cua-spaces-v0.41.77) (2026-12-18)
+
+
+### Bug Fixes
+
+* **deps:** upgrade vite to close CVE-2026-140097 ([#9754](https://github.com/trycua/cua/issues/9754)) ([e307416](https://github.com/trycua/cua/commit/e3074163fb2cf10deaa868175044567357d36eab))
+
 ## [0.41.76](https://github.com/trycua/cua/compare/cua-spaces-v0.41.75...cua-spaces-v0.41.76) (2026-12-14)
 
 

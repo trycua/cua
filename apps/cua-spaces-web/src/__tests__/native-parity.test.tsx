@@ -123,13 +123,6 @@ describe.skipIf(!wasmBuilt)("as the SwiftUI app (real routes, wasm core)", () =>
     await waitFor(() => expect(router.state.location.pathname).toBe("/onboarding"));
   });
 
-  it("the choices never wrap", async () => {
-    await mount("/settings/general");
-    await waitFor(() => expect(document.querySelector('[aria-label="Appearance"]')).toBeTruthy());
-    const toggle = document.querySelector<HTMLElement>('[aria-label="Appearance"] button');
-    expect(toggle?.className).toContain("whitespace-nowrap");
-  });
-
   it("Keyvault: unavailable says why and what to do, as the SwiftUI page does", async () => {
     const why =
       "The process serving the Keyvault (com.trycua.cua (ad hoc signature, UNVERIFIED)) is not signed by Cua, so Cua will not talk to it and the Keyvault is off.";

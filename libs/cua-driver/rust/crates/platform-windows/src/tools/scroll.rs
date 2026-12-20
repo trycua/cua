@@ -171,13 +171,11 @@ impl Tool for ScrollTool {
             } else {
                 None
             };
-            let _noact = if delivery.is_background() {
-                Some(crate::input::NoActivateGuard::arm(
-                    windows::Win32::Foundation::HWND(hwnd as *mut _),
-                ))
-            } else {
-                None
-            };
+            let _noact =
+                match super::impl_::background_guard(Some(hwnd), delivery.is_background()).await {
+                    Ok(guard) => guard,
+                    Err(refusal) => return refusal,
+                };
             let direction_for_uia = direction.clone();
             // Shield the host from self-activating while the scroll is handled
             // (same mechanism as the UIA Invoke path). Skipped when the target

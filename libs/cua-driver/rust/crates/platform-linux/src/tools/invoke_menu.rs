@@ -191,7 +191,7 @@ impl Tool for InvokeMenuTool {
         }
 
         if !crate::wayland::is_wayland() && !delivery.is_foreground() {
-            let outcome = tokio::task::spawn_blocking(move || {
+            let outcome = cua_driver_core::desktop_state::spawn_blocking(move || {
                 crate::input::focus_guard::guarded(Some(pid), || {
                     crate::atspi::native::invoke_menu_path_in(
                         pid,

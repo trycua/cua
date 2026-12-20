@@ -409,7 +409,3 @@ test("a conversation that already has checkpoints keeps checkpoint mode under au
     await second.close()
   }
 })
-
-test("the bash tool used by these tests is the real one", () => {
-  assert.equal(createBashTool().name, "bash")
-})

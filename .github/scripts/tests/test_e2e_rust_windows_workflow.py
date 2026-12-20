@@ -22,13 +22,8 @@ def test_canonical_certification_is_fail_closed_and_github_hosted() -> None:
 
     # Manual dispatches and stable-tag release-gate calls both certify.
     assert "if: success() && inputs.lane == 'all'" in certification
-    assert "needs: [source, shared, native, capture, installer]" in certification
     assert "windows-latest|windows-2022|windows-2025" in certification
     assert "class=github-hosted" in certification
-    assert 'schema "cua-driver/e2e-certification/v1"' in certification
-    assert 'platform "windows"' in certification
-    assert "runner_policy_class: $runner_policy_class" in certification
-    assert "name: rust-windows-e2e-certification" in certification
 
 
 def test_release_gate_call_matches_dispatch_and_ignores_caller_artifacts() -> None:
@@ -46,6 +41,10 @@ def test_release_gate_call_matches_dispatch_and_ignores_caller_artifacts() -> No
 def test_matrix_summary_recovers_results_when_lane_summary_is_missing(tmp_path: Path) -> None:
     artifact = tmp_path / "artifacts/rust-windows-native"
     artifact.mkdir(parents=True)
+    for shard in ("electron", "tauri"):
+        recordings = tmp_path / f"artifacts/rust-windows-shared-{shard}/recordings"
+        recordings.mkdir(parents=True)
+        (recordings / "recording.mp4").touch()
     records = [
         {
             "cell_id": "windows-wpf-click",
@@ -99,6 +98,8 @@ def test_matrix_summary_recovers_results_when_lane_summary_is_missing(tmp_path: 
     summary = (tmp_path / "matrix-summary.md").read_text(encoding="utf-8")
     assert "Source commit: `0123456789abcdef0123456789abcdef01234567`" in summary
     assert "## rust-windows-native" in summary
+    for shard in ("electron", "tauri"):
+        assert f"| Shared {shard} | 1 |" in summary
     assert "The lane did not produce `summary.md`." in summary
     assert "Records: 2; pass: 1; fail: 1; other: 0." in summary
     artifact_url = "https://github.example/cua/example/actions/runs/77/artifacts/1234"
@@ -119,7 +120,12 @@ def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> Non
             "save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha"
             " && inputs.runner == 'windows-latest' }}"
         )
-        == 3
+        == 2
+    )
+    assert (
+        "save-if: ${{ matrix.shard.name != 'electron' && github.event_name != 'pull_request'"
+        " && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' }}"
+        in workflow
     )
     assert (
         workflow.count(

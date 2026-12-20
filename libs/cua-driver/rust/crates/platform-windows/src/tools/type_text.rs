@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::TypeTextInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -114,10 +115,8 @@ impl Tool for TypeTextTool {
                     return result;
                 }
             }
-            return match tokio::task::spawn_blocking(move || {
-                crate::input::send_text_synthesized(hwnd, &text)
-            })
-            .await
+            return match spawn_blocking(move || crate::input::send_text_synthesized(hwnd, &text))
+                .await
             {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "Typed {text_len} character(s) into the foreground application (scope:desktop)."
@@ -201,7 +200,7 @@ impl Tool for TypeTextTool {
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows = tokio::task::spawn_blocking({
+                let windows = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -228,12 +227,13 @@ impl Tool for TypeTextTool {
             }
         }
         // SetWindowLongPtr can block on a hung app. Probe before arming this guard.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
-            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(h as *mut _),
-            )),
-            _ => None,
-        };
+        let _noact =
+            match super::impl_::background_guard(hwnd_opt, delivery != DeliveryMode::Foreground)
+                .await
+            {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
             pin_overlay_above(&cursor_key, hwnd);
@@ -244,6 +244,11 @@ impl Tool for TypeTextTool {
                 element_target_rect(Some(element), (0, 0)),
             )
             .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
+            {
+                return refusal;
+            }
             self.state
                 .cursor_registry
                 .update_position(&cursor_key, cx as f64, cy as f64);
@@ -341,7 +346,7 @@ impl Tool for TypeTextTool {
             };
             let text_fg = text.clone();
             let fg_delay_ms = _delay_ms;
-            let r = tokio::task::spawn_blocking({
+            let r = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -399,6 +404,11 @@ impl Tool for TypeTextTool {
                 element_target_rect(Some(element), (0, 0)),
             )
             .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -424,7 +434,7 @@ impl Tool for TypeTextTool {
         //    (most legacy Win32 EDITs consume WM_CHAR fine without focus steal).
         if let Some(idx) = elem_idx {
             let text_for_uia = text.clone();
-            let set_result = tokio::task::spawn_blocking({
+            let set_result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -501,7 +511,7 @@ impl Tool for TypeTextTool {
                 // (works regardless of which window is foreground), proving the
                 // a11y write actually took rather than trusting SetValue's
                 // return alone.
-                let verify = tokio::task::spawn_blocking({
+                let verify = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -621,7 +631,7 @@ impl Tool for TypeTextTool {
         let verify_pid = pid;
         let verify_idx = elem_idx;
         let delay_ms = _delay_ms;
-        let result = tokio::task::spawn_blocking({
+        let result = spawn_blocking({
             let admitted = admitted.clone();
             move || {
                 let _admission = &admitted;
@@ -833,7 +843,7 @@ async fn try_focused_document_route(
         return None;
     }
     let text = text.to_owned();
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = spawn_blocking(move || {
         crate::uia::focused_document::try_type_focused_document_append(hwnd, expected_pid, &text)
     })
     .await
@@ -1333,13 +1343,14 @@ fn classify_value_write_readback(
 }
 
 /// Read a **specific cached element's** text value by its `element_index`,
-/// for type_text read-back verification. Tries `ValuePattern.CurrentValue`
-/// then falls back to `TextPattern` document text. Unlike
+/// for type_text read-back verification. Tries `ValuePattern.CurrentValue`,
+/// then `TextPattern` document text, then `WM_GETTEXT` for non-password native
+/// Win32 `Edit` controls. Unlike
 /// [`read_focused_value_uia`] this is **focus-independent**: it reads the exact
 /// element the caller typed into (by handle, from the per-(pid,window) cache),
 /// so it works whether or not the target is the foreground window. Returns
-/// `None` if the index isn't cached or the element exposes no readable text
-/// pattern. Mirrors the cache-retain + `mem::forget` discipline of the
+/// `None` if the index isn't cached or no text source is available. Mirrors the
+/// cache-retain + `mem::forget` discipline of the
 /// ValuePattern.SetValue path so the cached COM ref isn't released.
 fn read_cached_element_value(
     admitted: &Option<crate::uia::snapshot::RetainedElement>,
@@ -1365,6 +1376,17 @@ fn read_cached_element_value(
                     .and_then(|tp| tp.DocumentRange().ok())
                     .and_then(|r| r.GetText(-1).ok())
                     .map(|b| b.to_string())
+            })
+            .or_else(|| {
+                if elem.CurrentIsPassword().is_ok_and(|flag| flag.as_bool()) {
+                    return None;
+                }
+                let native = elem
+                    .CurrentNativeWindowHandle()
+                    .ok()
+                    .map(|h| h.0 as isize)
+                    .filter(|&h| h != 0)?;
+                crate::uia::read_win32_edit_text(native)
             })
     };
     // The cache guard owns the ref; don't let `elem`'s Drop release it.

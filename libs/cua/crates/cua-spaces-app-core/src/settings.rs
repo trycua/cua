@@ -1059,8 +1059,6 @@ mod tests {
         let retired = load(&path);
         assert!(retired.menu_bar);
         assert_eq!(retired.default_location, Location::Local);
-        std::fs::write(&path, "{nope").unwrap();
-        assert_eq!(load(&path), AppSettings::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 

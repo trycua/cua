@@ -3,7 +3,6 @@
 
 import { mentionAt, rankMentions, type Mentionable } from "../src/features/thread/Composer";
 import { buildRows } from "../src/features/thread/timeline";
-import { toolGroup } from "../src/core/phone";
 import { foldThread } from "../src/data/thread/fold";
 import { entry, ME, CLAUDE, CHECKOUT_TOOL_ROWS_WIRE } from "../src/data/demo/data";
 import { toolRowsFromTool } from "../src/data/thread/phone-protocol";
@@ -31,15 +30,6 @@ describe("the mention picker", () => {
     expect(rankMentions(all, "").map((m) => m.handle)).toEqual(["claude", "reviewer", "sam"]);
     expect(rankMentions(all, "re").map((m) => m.handle)).toEqual(["reviewer"]);
     expect(rankMentions(all, "sa").map((m) => m.handle)).toEqual(["sam"]);
-  });
-});
-
-describe("tool calls read as one muted phrase for the group", () => {
-  it("uses the app core's words (the table of cua-agents' tool_row, checked in Rust)", () => {
-    expect(toolGroup(CHECKOUT_GROUPS[0]!.calls)?.phrase).toBe("Read 2 files, edited 2 files, ran 1 command");
-    const act = { cat: "computer", line: "Clicked" };
-    expect(toolGroup([act, act, act])?.phrase).toBe("Used 3 machine actions");
-    expect(toolGroup([{ cat: "searched", line: "Searched" }])?.phrase).toBe("Searched once");
   });
 });
 

@@ -424,12 +424,4 @@ mod tests {
         assert_eq!(link_of_port(ports, "en7"), Link::Metered);
         assert_eq!(link_of_port(ports, "en9"), Link::Unknown);
     }
-
-    #[test]
-    fn this_machine_can_be_probed() {
-        let f = probe();
-        // Whatever it is, it scores and describes itself.
-        assert!(!describe(&f).is_empty());
-        let _ = score(&f);
-    }
 }

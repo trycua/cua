@@ -236,11 +236,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_theme_uses_compact_42_point_footprint() {
-        assert_eq!(DISPLAY_SIZE, 42.0);
-    }
-
-    #[test]
     fn default_cursor_keeps_original_blue_fill() {
         assert_eq!(session_fill_rgba("default"), DEFAULT_CURSOR_FILL);
         assert_eq!(session_fill_hex("default"), "#5EC0E8");

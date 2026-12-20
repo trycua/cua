@@ -66,10 +66,7 @@ describe.skipIf(!wasmBuilt)("one list of your computers (real routes, wasm core)
     await waitFor(() => expect(q('[data-machine-detail="this-mac"]')).not.toBeNull());
   });
 
-  it("the old Trusted machines tab and an old /driver link land under This Mac", { timeout: 30000 }, async () => {
-    const devices = await mountApp("/settings/devices", demo);
-    await waitFor(() => expect(path(devices.router)).toBe("/spaces/computer/this-mac"));
-    cleanup();
+  it("an old /driver link lands under This Mac", { timeout: 30000 }, async () => {
     const driver = await mountApp("/driver", demo);
     await waitFor(() => expect(path(driver.router)).toBe("/spaces/computer/this-mac/driver"));
   });

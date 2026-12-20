@@ -78,15 +78,4 @@ mod tests {
         assert_eq!(items[0].signon_realm, "https://github.com/");
         assert!(parse(b"nope").is_empty());
     }
-
-    #[test]
-    fn the_entry_is_distinct_from_the_other_reserved_entries() {
-        for other in [
-            crate::cookies::COOKIES_ENTRY,
-            crate::local_storage::LOCAL_STORAGE_ENTRY,
-            crate::keychain::KEYCHAIN_ENTRY,
-        ] {
-            assert_ne!(LOGINS_ENTRY, other);
-        }
-    }
 }

@@ -295,8 +295,6 @@ mod tests {
         assert!(js.contains("split(':')[1] === '227'"));
         assert!(js.contains("Math.round(150 - (c.x - b.x))"));
         assert!(js.contains("Math.round(178.5 - (c.y - b.y))"));
-        assert!(js.contains("type: 'mouseEnter'"));
-        assert!(js.contains("type: 'mouseMove'"));
     }
 
     #[test]

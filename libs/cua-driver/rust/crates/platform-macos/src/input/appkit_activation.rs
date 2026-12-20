@@ -28,7 +28,8 @@
 //! actions of a burst and posts the deactivation when the burst goes quiet,
 //! so the app is never left believing it is active.
 
-use std::sync::{Mutex, OnceLock};
+use cua_driver_core::desktop_state::{desktop, Dispatch};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// `NSEventTypeAppKitDefined`.
@@ -41,9 +42,6 @@ const SUBTYPE_DEACTIVATED: i16 = 2;
 /// sequence of clicks and keys within this window shares one activation; the
 /// deactivation goes out once the target has been idle this long.
 const IDLE_DEACTIVATE: Duration = Duration::from_millis(1500);
-/// Settle after the activation event, so AppKit has handled it before the
-/// first input event arrives.
-const ACTIVATION_SETTLE: Duration = Duration::from_millis(120);
 /// How long to wait for `AXFrontmost` to report the activation.
 const ACTIVATION_CONFIRM: Duration = Duration::from_millis(400);
 
@@ -104,6 +102,8 @@ struct Table {
     generation: u64,
 }
 
+static CHANGED: Condvar = Condvar::new();
+
 fn table() -> &'static Mutex<Table> {
     static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -148,14 +148,17 @@ impl ActivationLease {
                     return Ok(Self { pid });
                 }
                 Decision::Wait => {
-                    drop(t);
                     if Instant::now() >= deadline {
                         return Err(format!(
                             "pid {pid} could not be made active: another app's background input \
                              through the AppKit activation route did not finish in time"
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    drop(
+                        CHANGED
+                            .wait_timeout(t, deadline.saturating_duration_since(Instant::now()))
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
                 }
                 Decision::Activate {
                     deactivate_previous,
@@ -179,11 +182,12 @@ impl ActivationLease {
             post_appkit_event(old_pid, old_wid, SUBTYPE_DEACTIVATED);
         }
         post_appkit_event(pid, window_id, SUBTYPE_ACTIVATED);
-        std::thread::sleep(ACTIVATION_SETTLE);
-        let confirmed = wait_frontmost(pid, true, ACTIVATION_CONFIRM);
+        let deadline = Dispatch::current().limit(Instant::now() + ACTIVATION_CONFIRM);
+        let confirmed = desktop().confirm(deadline, || ax_frontmost(pid) == Some(true));
         let mut t = lock();
         if confirmed {
             t.phase = Phase::Active;
+            CHANGED.notify_all();
             return Ok(Self { pid });
         }
         t.phase = Phase::Deactivating;
@@ -209,6 +213,7 @@ impl Drop for ActivationLease {
             }
             t.holders -= 1;
             t.generation += 1;
+            CHANGED.notify_all();
             if t.holders > 0 {
                 return;
             }
@@ -241,6 +246,7 @@ fn finish_deactivation() {
     let mut t = lock();
     t.pid = None;
     t.phase = Phase::Idle;
+    CHANGED.notify_all();
     t.holders = 0;
     t.generation += 1;
 }
@@ -276,20 +282,6 @@ fn post_appkit_event(pid: i32, window_id: u32, subtype: i16) {
 
 #[cfg(not(target_os = "macos"))]
 fn post_appkit_event(_pid: i32, _window_id: u32, _subtype: i16) {}
-
-/// Wait until `pid`'s `AXFrontmost` reads `want`.
-fn wait_frontmost(pid: i32, want: bool, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if ax_frontmost(pid) == Some(want) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
 
 fn ax_frontmost(pid: i32) -> Option<bool> {
     use crate::ax::bindings::{copy_bool_attr, AXUIElementCreateApplication};

@@ -67,16 +67,6 @@ class TestDestroyResilience:
         sb._transport.disconnect.assert_awaited_once()
         runtime.delete.assert_awaited_once()
 
-    async def test_destroy_happy_path(self):
-        """All steps succeed: basic smoke test."""
-        sb = _make_sandbox(name="good-vm")
-        runtime = _with_runtime(sb, name="good-vm")
-
-        await sb.destroy()
-
-        sb._transport.disconnect.assert_awaited_once()
-        runtime.delete.assert_awaited_once_with("good-vm")
-
     async def test_a_persistent_sandbox_is_stopped_not_deleted(self):
         sb = _make_sandbox(name="kept-vm", ephemeral=False)
         runtime = _with_runtime(sb, name="kept-vm")

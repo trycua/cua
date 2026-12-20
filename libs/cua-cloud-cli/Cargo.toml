@@ -1,0 +1,63 @@
+[package]
+name = "cua-cloud-cli"
+version = "1.0.0-preview.1"
+edition = "2024"
+rust-version = "1.97"
+authors = ["trycua"]
+license = "MIT"
+repository = "https://github.com/trycua/cua"
+description = "Standalone command-line client for Cua Cloud dedicated macOS environments."
+readme = "README.md"
+
+[[bin]]
+name = "cua"
+path = "src/main.rs"
+
+[lib]
+name = "cua_cloud_cli"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+http = "1"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "stream"] }
+rustls = { version = "0.23.42", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-webpki = "0.103.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+toml = "0.8"
+url = "2.5"
+webpki-roots = "1.0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["async-io", "async-secret-service", "crypto-rust"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = "symbols"
+
+[profile.release.build-override]
+strip = "none"
+
+[profile.dev]
+debug = "line-tables-only"

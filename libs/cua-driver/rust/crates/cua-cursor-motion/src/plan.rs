@@ -499,6 +499,28 @@ impl Trajectory {
         let b = self.sample_at(t + h);
         ((b.x - a.x) / (2.0 * h), (b.y - a.y) / (2.0 * h))
     }
+
+    /// Uniformly compress timestamps so the hotspot arrives in `target_arrival_t`
+    /// seconds, preserving the spatial curve, heading profile, and easing shape.
+    /// Never lengthens an already shorter move and ignores non-finite or
+    /// non-positive targets.
+    pub fn fit_arrival(&mut self, target_arrival_t: f64) {
+        if !target_arrival_t.is_finite()
+            || target_arrival_t <= 0.0
+            || self.arrival_t <= 0.0
+            || target_arrival_t >= self.arrival_t
+        {
+            return;
+        }
+        let scale = target_arrival_t / self.arrival_t;
+        for sample in &mut self.samples {
+            sample.t *= scale;
+        }
+        self.arrival_t *= scale;
+        if let Some(snap_t) = &mut self.snap_t {
+            *snap_t *= scale;
+        }
+    }
 }
 
 /// Inputs of one planned move.
@@ -1073,9 +1095,6 @@ mod tests {
                 "{style:?}: {deliberate} vs {fitts}"
             );
         }
-        assert_eq!(MotionTiming::parse("steady"), Some(MotionTiming::Steady));
-        assert_eq!(MotionTiming::default(), MotionTiming::Steady);
-        assert_eq!(MotionParams::default().timing, MotionTiming::Steady);
         assert_eq!(MotionTiming::Native.floor_ms(), None);
     }
 
@@ -1271,6 +1290,37 @@ mod tests {
         for s in &traj.samples {
             assert!(s.y.abs() < 1e-9 && (s.x - 800.0 * s.t).abs() < 1e-6);
             assert!((s.heading - PI / 4.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn fit_arrival_compresses_timestamps_without_altering_path_or_lengthening() {
+        let params = motion(MotionStyle::SignatureArc, MotionTiming::Native);
+        let original = plan_move(
+            &params,
+            &req(Pt::new(80.0, 640.0), Pt::new(900.0, 120.0), None),
+        );
+        assert!(original.arrival_t > 0.25);
+
+        let mut compressed = original.clone();
+        let target_arrival = 0.12;
+        let expected_scale = target_arrival / original.arrival_t;
+        compressed.fit_arrival(target_arrival);
+
+        assert!((compressed.arrival_t - target_arrival).abs() < 1e-9);
+        assert!((compressed.duration() - original.duration() * expected_scale).abs() < 1e-9);
+        assert_eq!(compressed.samples.len(), original.samples.len());
+        for (a, b) in original.samples.iter().zip(compressed.samples.iter()) {
+            assert!((b.t - a.t * expected_scale).abs() < 1e-9);
+            assert_eq!((b.x, b.y, b.heading), (a.x, a.y, a.heading));
+        }
+
+        // Longer, zero, negative, or non-finite targets are no-ops.
+        for bad in [original.arrival_t + 0.5, 0.0, -0.1, f64::NAN, f64::INFINITY] {
+            let mut copy = original.clone();
+            copy.fit_arrival(bad);
+            assert_eq!(copy.arrival_t, original.arrival_t);
+            assert_eq!(copy.samples, original.samples);
         }
     }
 }

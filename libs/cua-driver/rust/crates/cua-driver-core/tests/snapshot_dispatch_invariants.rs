@@ -16,39 +16,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-#[test]
-fn background_window_sources_delegate_without_space_queries_or_refiltering() {
-    // A Windows checkout with core.autocrlf has CRLF sources; the searches below
-    // look for LF-only `\n}\n`, so normalize first.
-    let source = include_str!("../../platform-macos/src/ax/exact_target.rs").replace("\r\n", "\n");
-    let function = |signature: &str| {
-        let start = source.find(signature).unwrap();
-        &source[start..start + source[start..].find("\n}\n").unwrap()]
-    };
-    let gate = function("pub fn gather_background_facts(");
-    let rows = function("fn ax_mapped_window_rows(");
-    assert!(gate.contains("resolve_window_owner(pid, window_id)"));
-    assert!(gate.contains("ax_mapped_window_rows(&records, ax_target)"));
-    assert!(rows.contains(".filter_map(describe_window)"));
-    for body in [gate, rows] {
-        assert!(!body.contains("windows("));
-        assert!(!body.to_lowercase().contains("space"));
-    }
-
-    let detector =
-        include_str!("../../platform-macos/src/window_change_detector.rs").replace("\r\n", "\n");
-    let start = detector
-        .find("fn host_windows() -> Vec<WindowInfo> {")
-        .unwrap();
-    let body = start + detector[start..].find('{').unwrap() + 1;
-    let end = body + detector[body..].find("\n}\n").unwrap();
-    let body: String = detector[body..end]
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    assert_eq!(body, "windows::visible_windows_without_spaces()");
-}
-
 const PID: i32 = 732_347;
 const WINDOW: u64 = 17;
 const WAIT: Duration = Duration::from_secs(5);

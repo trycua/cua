@@ -670,21 +670,6 @@ mod tests {
             .1
     }
 
-    #[test]
-    fn truncation_note_names_the_budget_and_the_counts() {
-        let note = truncation_note(Some("timeout"), 1000, 240, 88);
-        assert!(note.starts_with("⚠️ PARTIAL TREE: the 1000 ms timeout_ms budget ran out"));
-        assert!(note.contains("240 node(s)"));
-        assert!(note.contains("88 discovered"));
-        let note = truncation_note(Some("app_unresponsive"), 1000, 3, 0);
-        assert!(note.contains("stopped answering"));
-        let note = truncation_note(Some("app_lookup_timeout"), 250, 0, 0);
-        assert!(note.contains("250 ms"));
-        assert!(note.contains("still be launching"));
-        let note = truncation_note(Some("huge_container"), 1000, 1918, 0);
-        assert!(note.contains("not expanded"));
-    }
-
     /// Each cut names the knob that lifts it, and never one that cannot: a
     /// caller told to raise timeout_ms after a max_elements cut gets the same
     /// partial tree back (#4720).

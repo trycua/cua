@@ -1190,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agent-setup"
-version = "0.31.27"
+version = "0.32.0"
 dependencies = [
  "base64",
  "chrono",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "cua-cursor-motion"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "aes",
  "anyhow",
@@ -1224,6 +1224,7 @@ dependencies = [
  "base64",
  "cap-fs-ext",
  "cap-std",
+ "core-foundation",
  "cua-agent-setup",
  "cua-driver-contract",
  "cua-driver-core",
@@ -1232,6 +1233,7 @@ dependencies = [
  "cua-telemetry",
  "cursor-overlay",
  "des",
+ "dispatch2",
  "embed-resource",
  "flate2",
  "fs2",
@@ -1262,11 +1264,12 @@ dependencies = [
  "windows 0.61.3",
  "zbus",
  "zeroize",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "cua-driver-bindgen"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "cbindgen",
  "uniffi",
@@ -1274,7 +1277,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-contract"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "schemars",
  "serde",
@@ -1284,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-core"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1304,9 +1307,11 @@ dependencies = [
  "jsonschema",
  "keyring",
  "libc",
+ "memmap2",
  "regex",
  "regorus",
  "rquickjs",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -1326,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-e2e"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "base64",
  "core-foundation",
@@ -1355,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-sdk"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "async-trait",
  "core-foundation",
@@ -1380,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-testkit"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "arbitrary",
  "async-trait",
@@ -1401,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-uia"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "anyhow",
  "cua-driver-core",
@@ -1416,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "cua-home"
-version = "0.31.27"
+version = "0.32.0"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1424,7 +1429,7 @@ dependencies = [
 
 [[package]]
 name = "cua-perception"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64",
  "image",
@@ -1439,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "cua-telemetry"
-version = "0.31.27"
+version = "0.32.0"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -1451,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "cursor-overlay"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "anyhow",
  "cua-cursor-motion",
@@ -1471,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "cursor-theme-cli"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "anyhow",
  "cursor-overlay",
@@ -3502,7 +3507,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-linux"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -3554,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3593,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "platform-windows"
-version = "0.76.5"
+version = "0.79.3"
 dependencies = [
  "anyhow",
  "async-trait",

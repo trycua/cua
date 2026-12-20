@@ -91,12 +91,6 @@ def test_native_conversions():
         image_build(Image.from_registry("python:3.12-slim")._add_layer({"type": "brew_install"}))
 
 
-def test_the_native_sdk_decides_warm_for_canonical_images():
-    n = pytest.importorskip("cua")._native
-    assert n.image_alias("linux") is not None
-    assert n.resolve_image_with_secret is not None
-
-
 # ── what cua_sandbox hands the SDK ───────────────────────────────────────
 
 

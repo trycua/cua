@@ -21,21 +21,6 @@ def load_wrapper_module() -> Any:
     return module
 
 
-def test_get_binary_path():
-    """Test that get_binary_path returns a valid path."""
-    get_binary_path = load_wrapper_module().get_binary_path
-
-    # This will raise FileNotFoundError if binary doesn't exist
-    # In CI, we need to build the package first for this to pass
-    try:
-        binary_path = get_binary_path()
-        assert binary_path.exists()
-        assert binary_path.name in ("cua-driver", "cua-driver.exe")
-    except FileNotFoundError:
-        # Expected in development without building
-        pytest.skip("Binary not bundled yet (run build_wheel.py first)")
-
-
 def _bundle_fake_binary(
     wrapper: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: int
 ) -> Path:

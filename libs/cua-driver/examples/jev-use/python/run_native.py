@@ -34,7 +34,7 @@ from core import (
     validate_choice,
 )
 from decision_models import DecisionRequest, TypeSafeDecisionModel, choose
-from driver_env import driver_environment
+from driver_env import DRIVER_ARGS, driver_environment
 from jev_adapter import choose_mock_for_task
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -374,7 +374,9 @@ async def run_task(args: argparse.Namespace, task: NativeTask) -> str:
     no_progress = NoProgressGuard(task.id)
     label = f"jev-native-python-{uuid.uuid4().hex[:8]}"
     params = StdioServerParameters(
-        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"), args=["mcp"], env=driver_environment()
+        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"),
+        args=DRIVER_ARGS,
+        env=driver_environment(),
     )
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:

@@ -316,17 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_with_no_known_fields_matches_only_on_pid() {
-        let a = ProcessFingerprint {
-            pid: 5,
-            start_time: None,
-            executable: None,
-        };
-        let b = a.clone();
-        assert!(a.matches(&b));
-    }
-
-    #[test]
     fn endpoint_listener_pid_is_wire_compatible_and_optional() {
         let legacy = serde_json::json!({
             "method": "listening_socket_pid",

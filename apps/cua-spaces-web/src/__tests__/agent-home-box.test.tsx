@@ -78,7 +78,6 @@ describe.skipIf(!wasmBuilt)("the box with an agent home", () => {
     const config = (create.args as { config: Record<string, unknown> }).config;
     expect(config).toMatchObject({ image: AGENT_HOME_IMAGE, children: true, name: expect.stringMatching(/^[a-z]+-[a-z]+$/) });
     expect(config.labels).toMatchObject({ "cua.home": "1", "cua.home.agent": "openai-codex" });
-    expect(AGENT_HOME_IMAGE).toBe("ghcr.io/trycua/linux:24.04-slim");
     expect(config).not.toHaveProperty("headless");
     // The agent is a member kept on standby with the model and the briefing; the job is the thread's first message.
     await waitFor(

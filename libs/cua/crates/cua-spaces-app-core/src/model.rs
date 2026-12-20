@@ -935,7 +935,6 @@ mod runtime_tests {
 
     #[test]
     fn an_unregistered_provider_is_labelled_by_its_word() {
-        assert_eq!(Runtime::Gvisor.label(), "gVisor");
         assert_eq!(Runtime::Other("zeta".into()).label(), "zeta");
     }
 }

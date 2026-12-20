@@ -17,7 +17,7 @@ import {
   type Outcome,
   type VisualObservation,
 } from './core.js';
-import { driverEnvironment } from './driver_env.js';
+import { DRIVER_ARGS, driverEnvironment } from './driver_env.js';
 import {
   planGuardedCompletion,
   resolveGuardedCompletion,
@@ -414,7 +414,7 @@ async function run(args: Arguments): Promise<Outcome> {
   const task: Task = new FixtureFormTask(token, args.fixtureUrl, args.maxSteps);
   const transport = new StdioClientTransport({
     command: process.env.CUA_DRIVER_BIN ?? 'cua-driver',
-    args: ['mcp'],
+    args: [...DRIVER_ARGS],
     env: driverEnvironment(),
   });
   const client = new Client({ name: 'cua-driver-jev-use-example', version: '0.1.0' });

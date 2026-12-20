@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use cua_driver_core::tool::DesktopLease;
+use cua_driver_core::desktop_state::Dispatch;
 
 /// One tool call: its deadline, whether its caller stopped waiting, and
 /// the desktop lease of the task that started it.
@@ -33,7 +33,7 @@ pub struct Action {
     /// Held across each admitted send, so [`Action::abandon`] can wait for
     /// one under way after shutting the fenced sockets under `phase`.
     sending: Mutex<()>,
-    _lease: Option<DesktopLease>,
+    watch: Dispatch,
 }
 
 enum ActionPhase {
@@ -55,7 +55,7 @@ impl Action {
             deadline: Instant::now() + budget,
             phase: Mutex::new(ActionPhase::Active(Vec::new())),
             sending: Mutex::new(()),
-            _lease: DesktopLease::current(),
+            watch: Dispatch::current(),
         })
     }
 
@@ -69,6 +69,13 @@ impl Action {
     /// must not block: queue the events and flush them, then wait for the
     /// compositor outside.
     pub fn admit<T>(&self, send: impl FnOnce() -> T) -> Result<T> {
+        self.queue(|| {
+            self.watch.admit()?;
+            Ok(send())
+        })?
+    }
+
+    fn queue<T>(&self, send: impl FnOnce() -> T) -> Result<T> {
         let _sending = lock(&self.sending);
         if self.is_abandoned() || Instant::now() >= self.deadline {
             bail!(
@@ -76,6 +83,7 @@ impl Action {
                 super::foreground::CODE_TIMEOUT
             );
         }
+        self.watch.check()?;
         Ok(send())
     }
 
@@ -155,7 +163,22 @@ pub fn bind(action: Arc<Action>) -> Bound {
 pub fn admit<T>(send: impl FnOnce() -> T) -> Result<T> {
     match current() {
         Some(action) => action.admit(send),
-        None => Ok(send()),
+        None => {
+            Dispatch::current().admit()?;
+            Ok(send())
+        }
+    }
+}
+
+/// Changing focus is subject to cancellation too, but does not count as
+/// native input or require the as-yet-unconfirmed target proof.
+pub(super) fn activate<T>(send: impl FnOnce() -> T) -> Result<T> {
+    match current() {
+        Some(action) => action.queue(send),
+        None => {
+            Dispatch::current().check()?;
+            Ok(send())
+        }
     }
 }
 
@@ -185,8 +208,8 @@ pub async fn spawn_blocking_bounded<T: Send + 'static>(
     let worker = {
         let action = action.clone();
         move || {
-            let _bound = bind(action);
-            f()
+            let _bound = bind(action.clone());
+            action.watch.run(f)
         }
     };
     match tokio::time::timeout(budget, tokio::task::spawn_blocking(worker)).await {
@@ -205,6 +228,25 @@ pub async fn spawn_blocking_bounded<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn x11_workers_keep_the_observer_and_step_role() {
+        use cua_driver_core::step_pacing::{scope, StepPacing, BATCH_REPORT_WINDOW};
+        use cua_driver_core::window_observation::with_observer;
+        let worker = || async {
+            spawn_blocking_bounded("observe", Duration::from_secs(3), || {
+                let timeout = Duration::from_millis(800);
+                Ok(Dispatch::current().report_budget(timeout, timeout))
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let watched = with_observer(scope(StepPacing::Single, worker())).await;
+        assert_eq!(watched, BATCH_REPORT_WINDOW);
+        assert_eq!(scope(StepPacing::Batched, worker()).await, watched);
+        assert_eq!(worker().await, Duration::from_millis(800));
+    }
 
     #[test]
     fn an_abandoned_or_expired_action_admits_nothing() {

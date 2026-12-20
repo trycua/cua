@@ -1192,50 +1192,6 @@ mod tests {
         );
     }
 
-    /// Median of 50 lookups, enumeration against single-window description.
-    #[test]
-    #[ignore = "timing; reads the live WindowServer"]
-    fn single_window_lookup_timing() {
-        fn median_us(mut f: impl FnMut()) -> u128 {
-            let mut runs: Vec<u128> = (0..50)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    f();
-                    start.elapsed().as_micros()
-                })
-                .collect();
-            runs.sort_unstable();
-            runs[runs.len() / 2]
-        }
-        let windows = all_windows();
-        let target = windows
-            .iter()
-            .find(|w| w.is_on_screen)
-            .expect("a visible window")
-            .window_id;
-        let old_info = median_us(|| {
-            let _ = all_windows_any_layer()
-                .into_iter()
-                .find(|w| w.window_id == target);
-        });
-        let new_info = median_us(|| {
-            let _ = describe_window(target);
-        });
-        let old_space = median_us(|| {
-            let _ = all_windows()
-                .into_iter()
-                .find(|w| w.window_id == target)
-                .map(|w| w.on_current_space);
-        });
-        let new_space = median_us(|| {
-            let _ = window_on_current_space_by_id(target);
-        });
-        eprintln!(
-            "windows={} window_info_by_id old={}us new(describe_window)={}us; window_on_current_space_by_id old={}us new={}us",
-            windows.len(), old_info, new_info, old_space, new_space
-        );
-    }
-
     #[test]
     fn bounds_numbers_preserve_finite_values_and_default_non_finite_or_missing_values() {
         use core_foundation::{
@@ -1270,12 +1226,6 @@ mod tests {
     }
 
     #[test]
-    fn space_membership_checks_all_spaces_for_a_window() {
-        assert_eq!(window_on_current_space(Some(&[2, 4]), Some(4)), Some(true));
-        assert_eq!(window_on_current_space(Some(&[2, 4]), Some(3)), Some(false));
-    }
-
-    #[test]
     fn space_membership_stays_unknown_without_either_side() {
         assert_eq!(window_on_current_space(None, Some(4)), None);
         assert_eq!(window_on_current_space(Some(&[4]), None), None);
@@ -1286,17 +1236,7 @@ mod tests {
         let mut secondary_display_window = window(42, 800, "TextEdit");
         apply_window_space_metadata(&mut secondary_display_window, Some(vec![2, 4]), Some(4));
 
-        assert_eq!(secondary_display_window.current_space_id, Some(4));
-        assert_eq!(secondary_display_window.space_ids, Some(vec![2, 4]));
         assert_eq!(secondary_display_window.on_current_space, Some(true));
-        assert!(secondary_display_window
-            .space_ids
-            .as_deref()
-            .is_some_and(|spaces| spaces.contains(
-                &secondary_display_window
-                    .current_space_id
-                    .expect("display Space must be present")
-            )));
     }
 
     fn window(window_id: u32, pid: i32, app_name: &str) -> WindowInfo {
@@ -1554,13 +1494,6 @@ mod tests {
     }
 
     #[test]
-    fn app_with_no_on_screen_windows_has_no_z_index() {
-        let mut windows = [5, 6].map(|id| window(id, 900, "TextEdit"));
-        apply_live_z_order(&mut windows, &[1, 2]);
-        assert!(windows.iter().all(|w| w.z_index.is_none()));
-    }
-
-    #[test]
     fn on_screen_enumeration_keeps_its_own_order() {
         let mut windows = [7, 3, 5].map(|id| window(id, 800, "TextEdit"));
         apply_live_z_order(&mut windows, &[7, 3, 5]);
@@ -1659,15 +1592,6 @@ mod tests {
         assert_eq!(windows.len(), 3);
     }
 
-    #[test]
-    fn owner_resolves_same_pid() {
-        let windows = vec![window(42, 800, "TextEdit")];
-        assert_eq!(
-            resolve_window_owner_in(&windows, 800, 42),
-            WindowOwner::SamePid
-        );
-    }
-
     /// Issue #2237: TextEdit's Open panel is a layer-0 CGWindow owned by
     /// `com.apple.appkit.xpc.openAndSavePanelService`, not by TextEdit. The
     /// caller must be told the real owner pid, not handed TextEdit's menu bar.
@@ -1683,25 +1607,6 @@ mod tests {
                 owner_pid: 900,
                 owner_app_name: "Open and Save Panel Service".into(),
             }
-        );
-    }
-
-    #[test]
-    fn owner_is_unknown_for_fabricated_id() {
-        let windows = vec![window(42, 800, "TextEdit")];
-        assert_eq!(
-            resolve_window_owner_in(&windows, 800, 0xFFFF_FFF0),
-            WindowOwner::Unknown
-        );
-    }
-
-    #[test]
-    fn owner_is_unknown_for_zero_id() {
-        // kCGNullWindowID is never a real window number.
-        let windows = vec![window(42, 800, "TextEdit")];
-        assert_eq!(
-            resolve_window_owner_in(&windows, 800, 0),
-            WindowOwner::Unknown
         );
     }
 

@@ -285,9 +285,31 @@ fn occluding_window(windows: &[WindowInfo], window_id: u32) -> Option<Occluder> 
         })
 }
 
+fn exclude_sharing_indicators(
+    windows: &mut Vec<WindowInfo>,
+    pid: i32,
+    window_id: u32,
+    identify: impl FnOnce() -> std::collections::HashSet<u32>,
+) {
+    if windows
+        .iter()
+        .any(|window| window.pid == pid && window.window_id != window_id)
+    {
+        let indicators = identify();
+        windows.retain(|window| window.pid != pid || !indicators.contains(&window.window_id));
+    }
+}
+
 fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     let mut windows = crate::windows::visible_windows();
     windows.retain(|window| !crate::cursor::overlay::is_overlay_window(window.window_id));
+    let occluder = occluding_window(&windows, window_id);
+    exclude_sharing_indicators(
+        &mut windows,
+        pid,
+        window_id,
+        crate::windows::window_sharing_indicator_ids,
+    );
     let target_visible_ordinary = windows
         .iter()
         .any(|window| window.pid == pid && window.window_id == window_id && window.layer == 0);
@@ -309,7 +331,7 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
         frontmost_ordinary_window_id,
         process_front_window_on_display,
         target_visible_ordinary,
-        occluder: occluding_window(&windows, window_id),
+        occluder,
     }
 }
 
@@ -1088,6 +1110,28 @@ mod tests {
                 contested_observation(Some(7), Some(8), Some(8))
             ),
             ExactOutcome::Partial
+        );
+    }
+
+    #[test]
+    fn an_appkit_sharing_indicator_is_not_a_sibling_but_can_still_obscure_the_target() {
+        let mut windows = vec![
+            window(7, 42, 10, 100.0),
+            window(8, 42, 30, 100.0),
+            window(9, 99, 5, 200.0),
+        ];
+        assert_eq!(occluding_window(&windows, 7).unwrap().window_id, 8);
+        exclude_sharing_indicators(&mut windows, 42, 7, || [8, 9].into());
+        assert_eq!(
+            front_window_of_process_on_target_display(&windows, &[], 42, 7),
+            Some(7)
+        );
+        assert!(windows.iter().any(|window| window.window_id == 9));
+        windows.push(window(10, 42, 20, 100.0));
+        exclude_sharing_indicators(&mut windows, 42, 7, || [8].into());
+        assert_eq!(
+            front_window_of_process_on_target_display(&windows, &[], 42, 7),
+            Some(10)
         );
     }
 

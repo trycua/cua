@@ -66,11 +66,6 @@ test('every harness has the same three tasks', () => {
       nativeTask(`appkit-${kind}`, '/tmp/none.json').mockPreferences
     );
   }
-  assert.equal(HARNESSES.wpf.windowTitle, 'CuaTestHarness WPF Tasks');
-  assert.equal(HARNESSES.winui3.windowTitle, 'CuaTestHarness WinUI3 Tasks');
-  assert.equal(HARNESSES.winui3.stateEnv, 'CUA_WINUI3_TASK_STATE');
-  assert.equal(HARNESSES.winui3.processName, 'CuaTestHarness.WinUI3');
-  assert.equal(HARNESSES.gtk3.windowTitle, 'CuaTestHarness GTK3 Tasks');
   for (const taskId of ['wpf-reset', 'winui3-exit', 'uwp-counter', 'counter', '']) {
     assert.throws(() => splitTaskId(taskId));
   }

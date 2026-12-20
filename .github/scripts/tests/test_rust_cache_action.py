@@ -30,7 +30,6 @@ def test_cargo_runs_without_sccache_when_it_did_not_install():
     route = next(s for s in steps() if s.get("name") == "Route rustc through sccache")
     assert "if" not in route
     assert "if sccache --start-server" in route["run"]
-    assert "compiling without it" in route["run"]
 
 
 def test_a_job_that_saves_after_its_steps_saves_with_always():

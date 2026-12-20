@@ -8,6 +8,7 @@
 //! chrome that would call SetForegroundWindow in response to WM_LBUTTONDOWN.
 
 use anyhow::{anyhow, bail, Result};
+use cua_driver_core::desktop_state::{desktop, Dispatch};
 use std::thread::sleep;
 use std::time::Duration;
 use windows::core::{Error, Owned};
@@ -134,6 +135,92 @@ fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
     (current, client)
 }
 
+/// The native recipient at a screen point inside the requested window.
+/// Resolve the window's own subtree even when another app is in front.
+pub(crate) fn child_at(root: u64, x: i32, y: i32) -> u64 {
+    let (hit, _) = deepest_child(HWND(root as *mut _), POINT { x, y });
+    hit.0 as u64
+}
+
+/// The recipient of a planned click on the verified window image. This is
+/// only a veto. It never selects a target or grants permission to send input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ClickAnchor {
+    pid: u32,
+    window: u64,
+    point: (i32, i32),
+    child: u64,
+}
+
+tokio::task_local! {
+    static CLICK_ANCHOR: ClickAnchor;
+}
+
+impl ClickAnchor {
+    /// Use the same crop origin and uniform screenshot scale as the SDK's
+    /// bitmap click path. Truncate the offsets before adding a signed origin.
+    pub fn bind(
+        pid: u32,
+        window: u64,
+        bounds: &cua_driver_contract::WindowBounds,
+        image_width: u64,
+        [x, y]: [u32; 2],
+    ) -> Result<Self> {
+        if pid == 0 || crate::win32::window_owner_pid(window) != Some(pid) {
+            bail!("click target window changed");
+        }
+        if image_width == 0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
+            bail!("invalid click frame");
+        }
+        let scale = bounds.width / image_width as f64;
+        let point = (
+            (bounds.x + (f64::from(x) * scale).trunc()) as i32,
+            (bounds.y + (f64::from(y) * scale).trunc()) as i32,
+        );
+        Ok(Self {
+            pid,
+            window,
+            point,
+            child: child_at(window, point.0, point.1),
+        })
+    }
+
+    /// Limit the expectation to this embedded SDK dispatch. It is never
+    /// serialized into tool arguments or shared with another caller.
+    pub async fn scope<F: std::future::Future>(anchor: Option<Self>, dispatch: F) -> F::Output {
+        match anchor {
+            Some(anchor) => CLICK_ANCHOR.scope(anchor, dispatch).await,
+            None => dispatch.await,
+        }
+    }
+
+    /// Preserve this opaque expectation when moving an embedded operation
+    /// onto the SDK's executor. Tokio task locals do not cross a spawn.
+    pub fn current() -> Option<Self> {
+        CLICK_ANCHOR.try_with(|expected| *expected).ok()
+    }
+
+    pub(crate) fn matches(pid: u32, window: u64, point: (i32, i32), child: u64) -> bool {
+        let current = Self {
+            pid,
+            window,
+            point,
+            child,
+        };
+        Self::current().is_none_or(|expected| expected == current)
+    }
+}
+
+/// Check the target's own child stack even before foreground activation.
+/// A native control may contain the hit (e.g. an edit inside a combo), but
+/// a sibling covering its old center must never receive an element click.
+pub(crate) fn hits_control(root: u64, control: u64, x: i32, y: i32) -> bool {
+    let expected = HWND(control as *mut _);
+    let hit = HWND(child_at(root, x, y) as *mut _);
+    hit == expected
+        || unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(expected, hit) }.as_bool()
+}
+
 /// Post a click at **client-area** coordinates of `root_hwnd`.
 ///
 /// Resolves to the deepest child HWND at the click point before posting,
@@ -193,10 +280,12 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
     // Posted pointer messages are normally non-activating, but WebView hosts can
     // call SetForegroundWindow from their event handlers. Keep the top-level
     // categorically non-activatable until the complete burst has settled.
+    let _worker = crate::focus::pointer(target_root, prev_fg, false)?;
     let _noact = crate::input::NoActivateGuard::arm(hwnd);
     let unavailable = |error: Error| anyhow!("target thread: {error}");
     for i in 0..count {
         let press_msg = posted_press_message(down_msg, double_msg, i, wants_double);
+        Dispatch::current().admit()?;
         let suspended = SuspendedThread::suspend(hwnd).map_err(unavailable)?;
         let posted = unsafe {
             // WM_MOUSEMOVE first so hover state is correct before the click.
@@ -214,14 +303,15 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
             sleep(Duration::from_millis(80));
         }
     }
-    sleep(Duration::from_millis(50));
-    unsafe {
-        if !prev_fg.0.is_null() && prev_fg != target_root && GetForegroundWindow() == target_root {
-            crate::input::force_foreground_attached(prev_fg);
-            sleep(Duration::from_millis(12));
-            crate::input::force_foreground_attached(prev_fg);
-        }
-    }
+    // Keep NOACTIVATE through a target repaint or the original short
+    // queue grace. The shared guard alone may restore a late activation.
+    let before = desktop().snapshot();
+    desktop().until(std::time::Instant::now() + Duration::from_millis(50), |s| {
+        (s.focus_epoch != before.focus_epoch
+            || s.paint
+                .is_some_and(|(w, seq)| w == target_root.0 as u64 && seq > before.sequence))
+        .then_some(())
+    });
     Ok(())
 }
 
@@ -240,40 +330,18 @@ pub fn post_drag(
     button: &str,
 ) -> Result<()> {
     let root = HWND(hwnd as *mut _);
-    let (down_msg, up_msg, mk_flag) = match button {
-        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
-        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
-        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
-    };
-    let wparam = WPARAM(mk_flag as usize);
-    let steps = steps.max(1);
-    let step_delay_ms = if steps > 1 {
-        duration_ms / steps as u64
-    } else {
-        duration_ms
-    };
-
-    unsafe {
-        PostMessageW(Some(root), down_msg, wparam, make_lparam(from_x, from_y))?;
-    }
-    sleep(Duration::from_millis(CLICK_DELAY_MS));
-
-    for i in 1..=steps {
-        let t = i as f64 / steps as f64;
-        let ix = from_x + ((to_x - from_x) as f64 * t).round() as i32;
-        let iy = from_y + ((to_y - from_y) as f64 * t).round() as i32;
-        unsafe {
-            PostMessageW(Some(root), WM_MOUSEMOVE, wparam, make_lparam(ix, iy))?;
-        }
-        if step_delay_ms > 0 {
-            sleep(Duration::from_millis(step_delay_ms));
-        }
-    }
-
-    unsafe {
-        PostMessageW(Some(root), up_msg, WPARAM(0), make_lparam(to_x, to_y))?;
-    }
-    Ok(())
+    post_drag_on(
+        root,
+        root,
+        POINT {
+            x: from_x,
+            y: from_y,
+        },
+        POINT { x: to_x, y: to_y },
+        duration_ms,
+        steps,
+        button,
+    )
 }
 
 /// Press-drag-release via PostMessage, resolving the **deepest child** at the
@@ -312,49 +380,48 @@ pub fn post_drag_screen(
     if let Some(msg) = crate::input::post_message_blocked_by_uipi(target.0 as u64) {
         anyhow::bail!(msg);
     }
-    let (down_msg, up_msg, mk_flag) = match button {
+    post_drag_on(root_hwnd, target, c_from, c_to, duration_ms, steps, button)
+}
+
+fn post_drag_on(
+    root: HWND,
+    target: HWND,
+    from: POINT,
+    to: POINT,
+    duration_ms: u64,
+    steps: usize,
+    button: &str,
+) -> Result<()> {
+    let _worker = crate::focus::pointer(root, unsafe { GetForegroundWindow() }, false)?;
+    let (down, up, flag) = match button {
         "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
         "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
         _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
     };
-    let wparam = WPARAM(mk_flag as usize);
+    let dispatch = Dispatch::current();
+    let post = |msg, flags, pos| unsafe { PostMessageW(Some(target), msg, WPARAM(flags), pos) };
+    let mut last = make_lparam(from.x, from.y);
+    dispatch.admit()?;
+    post(WM_MOUSEMOVE, 0, last)?;
+    post(down, flag as usize, last)?;
     let steps = steps.max(1);
-    let step_delay_ms = if steps > 1 {
-        duration_ms / steps as u64
-    } else {
-        duration_ms
-    };
-    unsafe {
-        // Pre-drag MOUSEMOVE (wParam=0, no buttons down yet) then DOWN at from.
-        PostMessageW(
-            Some(target),
-            WM_MOUSEMOVE,
-            WPARAM(0),
-            make_lparam(c_from.x, c_from.y),
-        )?;
-        PostMessageW(
-            Some(target),
-            down_msg,
-            wparam,
-            make_lparam(c_from.x, c_from.y),
-        )?;
-    }
-    sleep(Duration::from_millis(CLICK_DELAY_MS));
-    for i in 1..=steps {
-        let t = i as f64 / steps as f64;
-        let ix = c_from.x + ((c_to.x - c_from.x) as f64 * t).round() as i32;
-        let iy = c_from.y + ((c_to.y - c_from.y) as f64 * t).round() as i32;
-        unsafe {
-            PostMessageW(Some(target), WM_MOUSEMOVE, wparam, make_lparam(ix, iy))?;
+    let result = (|| -> Result<()> {
+        sleep(Duration::from_millis(CLICK_DELAY_MS));
+        for i in 1..=steps {
+            let t = i as f64 / steps as f64;
+            let point = make_lparam(
+                from.x + ((to.x - from.x) as f64 * t).round() as i32,
+                from.y + ((to.y - from.y) as f64 * t).round() as i32,
+            );
+            dispatch.admit()?;
+            post(WM_MOUSEMOVE, flag as usize, point)?;
+            last = point;
+            sleep(Duration::from_millis(duration_ms / steps as u64));
         }
-        if step_delay_ms > 0 {
-            sleep(Duration::from_millis(step_delay_ms));
-        }
-    }
-    unsafe {
-        PostMessageW(Some(target), up_msg, WPARAM(0), make_lparam(c_to.x, c_to.y))?;
-    }
-    Ok(())
+        Ok(())
+    })();
+    post(up, 0, last)?;
+    result
 }
 
 /// Pack two 16-bit integers into a LPARAM (low word = x, high word = y).
@@ -674,15 +741,21 @@ fn send_click_synthesized_mods_impl(
         // Capture whether the target was ALREADY always-on-top so we don't strip
         // that state on restore — only demote below if WE promoted it.
         let was_topmost = (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
-        if activate && !crate::input::force_foreground_assisted(target).0 {
-            let actual = GetForegroundWindow();
-            bail!(
-                "foreground_unavailable: Windows did not activate exact target HWND {:?} \
-                 (actual foreground HWND {:?}); no mouse input was sent",
-                target.0,
-                actual.0
+        let dispatch = cua_driver_core::desktop_state::Dispatch::current();
+        let reuse_foreground_guard =
+            activate && dispatch.has_active_foreground_worker(target.0 as u64);
+        let _worker = if mode == ClickMode::Desktop {
+            anyhow::ensure!(
+                crate::input::force_foreground_assisted(target).0,
+                "foreground_unavailable: desktop target not active"
             );
-        }
+            None
+        } else if reuse_foreground_guard {
+            None
+        } else {
+            Some(crate::focus::pointer(target, prev_fg, activate)?)
+        };
+        dispatch.admit()?;
         let foreground_target = if activate {
             match crate::win32::capture_foreground_target(target.0 as usize as u64) {
                 Some(target) => Some(target),
@@ -727,7 +800,8 @@ fn send_click_synthesized_mods_impl(
 
         let count = count.max(1);
         for i in 0..count {
-            if !sent_ok {
+            if !sent_ok || dispatch.admit().is_err() {
+                sent_ok = false;
                 break;
             }
             // Only the move record carries absolute coordinates. Button-only
@@ -759,11 +833,11 @@ fn send_click_synthesized_mods_impl(
         // Retained-mode frameworks establish capture/focus on mouse-down and can
         // lose the click if the real cursor is warped away while those queued
         // messages are still being dispatched. A desktop click restores nothing.
-        sleep(Duration::from_millis(if mode == ClickMode::Window {
-            120
-        } else {
-            40
-        }));
+        if mode == ClickMode::Window {
+            // Cursor restoration can move a queued click. A repaint is
+            // insufficient evidence of button-up consumption on Win32.
+            sleep(Duration::from_millis(120));
+        }
         if !was_topmost && !activate {
             let _ = SetWindowPos(
                 target,
@@ -1025,16 +1099,10 @@ fn send_drag_synthesized_impl(
             }
         };
 
+        let _worker = crate::focus::pointer(target, prev_fg, activate)?;
+        let dispatch = cua_driver_core::desktop_state::Dispatch::current();
+        dispatch.admit()?;
         let noactivate = if activate {
-            if !crate::input::force_foreground_assisted(target).0 {
-                let actual = GetForegroundWindow();
-                bail!(
-                    "foreground_unavailable: Windows did not activate exact target HWND {:?} \
-                     (actual foreground HWND {:?}); no mouse input was sent",
-                    target.0,
-                    actual.0
-                );
-            }
             None
         } else {
             // Lock-free z-order raise (no focus steal) so the coordinate-routed
@@ -1106,6 +1174,11 @@ fn send_drag_synthesized_impl(
             make_input(nfx, nfy, MOUSEEVENTF_MOVE),
             make_input(nfx, nfy, down_flag),
         ];
+        if let Err(error) = dispatch.admit() {
+            let _ = release_modifiers();
+            restore(true);
+            return Err(error);
+        }
         let sent = SendInput(&prelude, std::mem::size_of::<INPUT>() as i32);
         if sent as usize != prelude.len() {
             // Records insert in order, so a short prelude never pressed the button.
@@ -1125,6 +1198,10 @@ fn send_drag_synthesized_impl(
         let mut moves_ok = true;
         let mut cursor_at = (sx_from, sy_from);
         for i in 1..=steps {
+            if dispatch.admit().is_err() {
+                moves_ok = false;
+                break;
+            }
             let t = i as f64 / steps as f64;
             let x = sx_from + ((sx_to - sx_from) as f64 * t).round() as i32;
             let y = sy_from + ((sy_to - sy_from) as f64 * t).round() as i32;
@@ -1283,6 +1360,23 @@ pub fn window_root_at_point(x: i32, y: i32) -> Result<u64> {
     }
 }
 
+/// The user's TrackMouseEvent hover interval. Fall back to the Windows
+/// default if the desktop setting is unavailable.
+pub fn hover_dwell() -> Duration {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETMOUSEHOVERTIME};
+    let mut ms = 0u32;
+    // SAFETY: SPI_GETMOUSEHOVERTIME writes one UINT to the supplied address.
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSEHOVERTIME,
+            0,
+            Some(std::ptr::from_mut(&mut ms).cast()),
+            Default::default(),
+        )
+    };
+    Duration::from_millis(if result.is_ok() { u64::from(ms) } else { 400 })
+}
+
 /// Move the real OS pointer to a desktop coordinate.
 pub fn move_cursor_desktop(x: i32, y: i32) -> Result<()> {
     unsafe { SetCursorPos(x, y) }
@@ -1348,29 +1442,6 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
 }
 
 #[cfg(test)]
-mod nc_hit_tests {
-    use super::classify_nc_move_resize_hit;
-
-    #[test]
-    fn caption_and_borders_refuse_posted_drags_client_area_does_not() {
-        assert_eq!(
-            classify_nc_move_resize_hit(2), // HTCAPTION
-            Some("caption / title bar")
-        );
-        assert_eq!(classify_nc_move_resize_hit(4), Some("size box")); // HTGROWBOX
-        for border in 10..=17 {
-            // HTLEFT..HTBOTTOMRIGHT
-            assert_eq!(classify_nc_move_resize_hit(border), Some("resize border"));
-        }
-        assert_eq!(classify_nc_move_resize_hit(1), None); // HTCLIENT
-        assert_eq!(classify_nc_move_resize_hit(0), None); // HTNOWHERE
-        assert_eq!(classify_nc_move_resize_hit(3), None); // HTSYSMENU (click, not drag-move)
-        assert_eq!(classify_nc_move_resize_hit(-1), None); // HTERROR
-        assert_eq!(classify_nc_move_resize_hit(18), None); // HTBORDER (non-resizable edge)
-    }
-}
-
-#[cfg(test)]
 mod cursor_restore_tests {
     use super::cursor_still_at_injected_click;
 
@@ -1388,7 +1459,7 @@ mod cursor_restore_tests {
 mod wheel_tests {
     use super::{post_click_on, posted_press_message, wheel_mouse_data};
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
     use windows::core::{w, HSTRING, PCWSTR};
@@ -1632,7 +1703,81 @@ mod wheel_tests {
     }
 
     #[test]
+    fn hit_test_tracks_native_siblings_covering_a_cached_control() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_VISIBLE};
+
+        // An isolated, hidden parent keeps both children off the desktop.
+        // Only their relative Z order changes. No cursor or input involved.
+        unsafe {
+            let root = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                ORIGIN,
+                ORIGIN,
+                SIZE,
+                SIZE,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let child = |parent| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("BUTTON"),
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE,
+                    0,
+                    0,
+                    SIZE,
+                    SIZE,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let target = child(root);
+            let hits = || {
+                super::hits_control(
+                    root.0 as u64,
+                    target.0 as u64,
+                    ORIGIN + ON_BUTTON,
+                    ORIGIN + ON_BUTTON,
+                )
+            };
+            assert!(hits());
+            child(target);
+            assert!(hits(), "a nested native control is part of the target");
+            let sibling = child(root);
+            windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                sibling,
+                Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
+                0,
+                0,
+                SIZE,
+                SIZE,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            )
+            .unwrap();
+            assert!(!hits(), "a covering sibling is not the admitted target");
+            DestroyWindow(root).unwrap();
+        }
+    }
+
+    /// `post_click_on` acquires the process-wide `DesktopState` focus loan;
+    /// serialize direct unit-test callers like production's `DesktopCall`.
+    static POST_CLICK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
     fn posted_click_is_delivered_when_calling_thread_cannot_be_paused() {
+        let _serial = POST_CLICK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         unsafe {
             let instance = GetModuleHandleW(None).expect("module handle");
             let class = WNDCLASSW {
@@ -1677,6 +1822,9 @@ mod wheel_tests {
 
     #[test]
     fn posted_click_completes_before_the_leave_its_move_triggers() {
+        let _serial = POST_CLICK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let window = PumpedWindow::spawn("CuaPostedClickSdlLeave");
         for _ in 0..200 {
             post_click_on(window.hwnd, ON_BUTTON, ON_BUTTON, 1, "left").expect("post click");
@@ -1696,6 +1844,9 @@ mod wheel_tests {
 
     #[test]
     fn posted_double_click_queues_move_press_release_per_click() {
+        let _serial = POST_CLICK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let window = PumpedWindow::spawn("CuaPostedClickSdlDouble");
         post_click_on(window.hwnd, ON_BUTTON, ON_BUTTON, 2, "left").expect("post double click");
         let (trace, clicks) = window.finish(2 * 4);

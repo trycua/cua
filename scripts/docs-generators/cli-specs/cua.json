@@ -12392,7 +12392,7 @@
    "usage": "cua daemon [OPTIONS] <COMMAND>"
   },
   {
-   "abstract": "Local runtimes (cua-vmm)",
+   "abstract": "Local sandbox runtimes",
    "aliases": [],
    "arguments": [],
    "flags": [],

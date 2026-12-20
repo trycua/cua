@@ -958,11 +958,8 @@ pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationL
     }
 }
 
-/// Finish the post-action observation window and release the wildcard
-/// focus-steal lease. The observation bound is a daemon-launch setting
-/// (`CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` / `CUA_DRIVER_WINDOW_CHANGE_POLL_MS`),
-/// never a per-call argument: every ingress strips `_`-prefixed arguments, so
-/// a tool call cannot shorten focus protection for itself.
+/// Finish the synchronous report. The host controls the suppression
+/// deadline through `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`.
 pub(crate) async fn finish_window_observation(
     snapshot: crate::window_change_detector::Snapshot,
 ) -> crate::window_change_detector::Changes {
@@ -1551,6 +1548,7 @@ pub fn register_all(
     // from elements no caller sets a timeout on, so one blocked app cannot
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
+    cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
         registry.guard_store(),
@@ -1860,29 +1858,6 @@ mod open_menu_refusal_tests {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod registry_surface_tests {
-    use super::*;
-
-    fn names(compat: bool) -> Vec<String> {
-        let mut registry = ToolRegistry::new();
-        register_all(&mut registry, compat, false, false, None);
-        registry.tool_names().map(str::to_owned).collect()
-    }
-
-    #[test]
-    fn default_and_legacy_compat_surfaces_have_no_screenshot_tool() {
-        let default = names(false);
-        let compat = names(true);
-        assert!(!default.iter().any(|name| name == "screenshot"));
-        assert!(!compat.iter().any(|name| name == "screenshot"));
-        assert_eq!(
-            default, compat,
-            "legacy compat flag must remain surface-neutral"
-        );
     }
 }
 

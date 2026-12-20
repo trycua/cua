@@ -1015,6 +1015,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                                 "authenticated niri IPC pid, window id, and placed rect".to_owned(),
                             ),
                         },
+                        title_shape: NativeTitleShape::Full,
                     });
                 }
             }
@@ -1067,6 +1068,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                         owner_pid: pid,
                         detail: Some("Umbriel IPC pid and rect".to_owned()),
                     },
+                    title_shape: NativeTitleShape::Full,
                 });
             }
             if let Some(window) =

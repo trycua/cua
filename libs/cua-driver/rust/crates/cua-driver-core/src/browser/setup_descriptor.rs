@@ -100,6 +100,8 @@ const DIA: BrowserSetupDescriptor = BrowserSetupDescriptor {
     product: BrowserProduct::Dia,
     product_name: "Dia",
     setup_url: "dia://inspect/#remote-debugging",
+    // Only the Linux AT-SPI proof reads this, and Dia ships only on macOS.
+    document_url: "chrome://inspect/#remote-debugging",
     page_titles: CHROME_TITLES,
     page_heading: "Remote debugging",
     checkbox_label: "Allow remote debugging for this browser instance",

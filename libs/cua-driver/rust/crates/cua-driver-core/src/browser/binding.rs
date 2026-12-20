@@ -377,7 +377,7 @@ pub fn correlate_with_native_windows(
     if window_matching(&edges, Some((requested, selected))).is_some() {
         return original;
     }
-    let representative = window_representatives(&native.title, candidates)
+    let representative = window_representatives(&native.title, native.title_shape, candidates)
         .into_iter()
         .find(|candidate| candidate.cdp_window_id == Some(window_ids[selected]));
     match representative {
@@ -506,7 +506,7 @@ pub fn diagnose_ambiguous_window(
     candidates: &[CdpWindowCandidate],
     tolerance: f64,
 ) -> CorrelationLoss {
-    let frame_matches = window_representatives(&native.title, candidates)
+    let frame_matches = window_representatives(&native.title, native.title_shape, candidates)
         .iter()
         .filter(|candidate| {
             candidate
@@ -694,7 +694,10 @@ mod tests {
             }
             other => panic!("expected the elided title to bind window 1, got {other:?}"),
         }
-        assert_eq!(selected_tab_target_id(ELIDED, &cands, Some(1)), Some("a2"));
+        assert_eq!(
+            selected_tab_target_id(ELIDED, NativeTitleShape::Full, &cands, Some(1)),
+            Some("a2")
+        );
     }
 
     #[test]

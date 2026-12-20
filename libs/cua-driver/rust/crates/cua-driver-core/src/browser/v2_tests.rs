@@ -6103,6 +6103,7 @@ fn same_bounds_peer_fixture(st: &mut FixtureState, peer_title: &str) {
             owner_pid: 1,
             detail: None,
         },
+        title_shape: NativeTitleShape::Full,
     };
     st.native_peers = Some(vec![native(7, "Fixture - Chrome"), native(8, peer_title)]);
 }

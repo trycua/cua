@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.81.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.80.1...cua-driver-rs-v0.81.0) (2026-12-20)
+
+
+### Features
+
+* **cua-driver:** ship slim single-arch CLI archives and split macOS SDK packages ([#9876](https://github.com/trycua/cua/issues/9876)) ([2d781c4](https://github.com/trycua/cua/commit/2d781c4b1d0f4d299a85b50c54242ae90517a2e4))
+
+
+### Bug Fixes
+
+* **cua-driver:** finish Windows background double-click after target self-activation ([#9867](https://github.com/trycua/cua/issues/9867)) ([5ff4814](https://github.com/trycua/cua/commit/5ff481475cb422eebbf53fe3c54c6582db478a39))
+
 ## [0.80.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.80.0...cua-driver-rs-v0.80.1) (2026-12-20)
 
 

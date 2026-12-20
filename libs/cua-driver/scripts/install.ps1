@@ -1338,11 +1338,13 @@ function Test-TransientDownloadFailure($statusCode) {
     return $true
 }
 
-function Get-ReleaseZip([string]$version, [string]$archLabel, [string]$destDir) {
+function Get-ReleaseZip([string]$version, [string]$archLabel, [string]$destDir, [string]$zipName = "") {
     # Returns a structured result so a confirmed missing asset (HTTP 404) is
     # never confused with a transient network, server, or authentication
-    # failure. Only the former may activate baked-version fallback.
-    $zipName = "cua-driver-rs-$version-$archLabel.zip"
+    # failure. Only the former may activate fallback.
+    if ([string]::IsNullOrWhiteSpace($zipName)) {
+        $zipName = "cua-driver-rs-$version-$archLabel.zip"
+    }
     $url     = "$ReleaseDownloadBase/$Script:CuaDriverRsReleaseTag/$zipName"
     $zipPath = Join-Path $destDir $zipName
     $maxAttempts = $Script:ReleaseRetryDelays.Count + 1
@@ -1533,13 +1535,26 @@ function Assert-StagedAuthenticode([string]$stageDir, [string]$version) {
     Write-Step "verified the Authenticode signatures of the staged executables"
 }
 
+function Get-PreferredReleaseZip([string]$version, [string]$archLabel, [string]$destDir) {
+    # Prefer the slim CLI zip (omits SDK DLL/Node addon/ABI header). Fall back
+    # to the legacy zip ONLY on confirmed HTTP 404 (historical releases).
+    $cliZip = "cua-driver-rs-$version-$archLabel-cli.zip"
+    $download = Get-ReleaseZip $version $archLabel $destDir $cliZip
+    if (-not $download.Missing -or $download.ErrorMessage) {
+        return $download
+    }
+    $legacyZip = "cua-driver-rs-$version-$archLabel.zip"
+    Write-Step "slim archive unavailable (HTTP 404); falling back to $legacyZip"
+    return Get-ReleaseZip $version $archLabel $destDir $legacyZip
+}
+
 function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir) {
     # Returns @{ StageDir; Version }. Version can differ from the requested one
     # when a baked version had no downloadable asset and the API named a
     # different published release — so callers must re-read it rather than
     # assuming the version they passed in is what landed on disk.
     $resolvedVersion = $version
-    $download = Get-ReleaseZip $resolvedVersion $archLabel $destDir
+    $download = Get-PreferredReleaseZip $resolvedVersion $archLabel $destDir
     $missingDetail = $null
 
     if ($download.ErrorMessage) {
@@ -1570,7 +1585,7 @@ function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir
             Write-WarningStep "temporary fallback: baked release $TagPrefix$resolvedVersion is missing its $archLabel asset (HTTP 404); installing latest published release $TagPrefix$apiVersion instead"
             $resolvedVersion = $apiVersion
             $Script:CuaDriverRsReleaseTag = "$TagPrefix$resolvedVersion"
-            $download = Get-ReleaseZip $resolvedVersion $archLabel $destDir
+            $download = Get-PreferredReleaseZip $resolvedVersion $archLabel $destDir
             if ($download.ErrorMessage) {
                 if (Test-TransientDownloadFailure $download.StatusCode) {
                     Write-ErrorStep "fallback download failed after $($download.Attempts) attempts for $TagPrefix$resolvedVersion ($archLabel): $($download.ErrorMessage)"
@@ -1607,9 +1622,10 @@ function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir
     }
     Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
 
-    # Directory zip from the CD workflow expands to
-    # cua-driver-rs-<v>-<arch>\cua-driver.exe (+ LICENSE, THIRD_PARTY_NOTICES.md).
-    $stage = "cua-driver-rs-$version-$archLabel"
+    # Directory zip from the CD workflow expands to either
+    # cua-driver-rs-<v>-<arch>-cli\ (slim CLI zip) or
+    # cua-driver-rs-<v>-<arch>\ (legacy zip).
+    $stage = [System.IO.Path]::GetFileNameWithoutExtension($zipName)
     $stageDir = Join-Path $extractDir $stage
     if (-not (Test-Path -LiteralPath (Join-Path $stageDir $BinaryName))) {
         Write-ErrorStep "expected $BinaryName inside $zipName but didn't find it"

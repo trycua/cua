@@ -39,6 +39,27 @@ impl GestureFocus {
     }
 }
 
+/// Decide whether a follow-up tap (`i > 0`) of a multi-click background burst
+/// may continue after `Dispatch::admit` failed solely because click 1 caused
+/// the guarded target itself to call `SetForegroundWindow` (e.g. WebView2 /
+/// Tauri or Chromium click handlers ignoring `WS_EX_NOACTIVATE`).
+///
+/// Any other interruption — request cancellation, target close, modal/menu
+/// opening, or a switch to a third window — must still abort the burst.
+pub(crate) fn allow_target_self_activated_followup(
+    err: &anyhow::Error,
+    target_alive: bool,
+    foreground_matches_target: bool,
+    menu_open: bool,
+) -> bool {
+    target_alive
+        && foreground_matches_target
+        && !menu_open
+        && err
+            .to_string()
+            .contains("focus moved away from the guarded window")
+}
+
 // A user may select the background target itself while a delayed
 // activation is in flight. Only compare a per-session time stamp. Unknown
 // activity cannot authorize changing focus on a passive reaction.
@@ -174,5 +195,46 @@ mod tests {
         assert_eq!(drag.action(1, Some(42)), Action::Restore);
         assert_eq!(drag.action(2, Some(42)), Action::Stop);
         assert_eq!(drag.action(1, Some(7)), Action::Stop);
+    }
+
+    #[test]
+    fn self_activated_followup_only_allows_guarded_target_focus_loss() {
+        let focus_moved =
+            anyhow::anyhow!("input interrupted: focus moved away from the guarded window");
+        assert!(allow_target_self_activated_followup(
+            &focus_moved,
+            true,
+            true,
+            false
+        ));
+        assert!(
+            !allow_target_self_activated_followup(&focus_moved, true, false, false),
+            "switch to a third window must abort"
+        );
+        assert!(
+            !allow_target_self_activated_followup(&focus_moved, false, true, false),
+            "closed or occluded target must abort"
+        );
+        assert!(
+            !allow_target_self_activated_followup(&focus_moved, true, true, true),
+            "open menu must abort"
+        );
+        for other_err in [
+            "input interrupted: request interrupted",
+            "input interrupted: target opened a modal window",
+            "input interrupted: target opened a menu",
+            "input interrupted: target closed",
+            "input interrupted: desktop event stream disconnected",
+        ] {
+            assert!(
+                !allow_target_self_activated_followup(
+                    &anyhow::anyhow!(other_err),
+                    true,
+                    true,
+                    false
+                ),
+                "non-focus interruption must abort: {other_err}"
+            );
+        }
     }
 }

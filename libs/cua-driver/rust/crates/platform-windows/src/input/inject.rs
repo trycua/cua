@@ -419,7 +419,9 @@ fn injection_point(sx: i32, sy: i32) -> (i32, i32) {
 /// (right) click — both for `WM_POINTER`-aware apps (Chromium/WPF/UWP) and via
 /// pen→mouse promotion for legacy Win32. A fresh synthetic pen device is
 /// created and destroyed per tap (right/middle clicks are rare).
-fn pen_taps(sx: i32, sy: i32, barrel: bool, count: usize) -> Result<()> {
+fn pen_taps(target_h: HWND, sx: i32, sy: i32, barrel: bool, count: usize) -> Result<()> {
+    let target_root = root_window(target_h);
+    let (raw_sx, raw_sy) = (sx, sy);
     let (sx, sy) = injection_point(sx, sy);
     unsafe {
         let dev = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)
@@ -458,8 +460,21 @@ fn pen_taps(sx: i32, sy: i32, barrel: bool, count: usize) -> Result<()> {
         let n = count.max(1);
         for i in 0..n {
             if let Err(error) = Dispatch::current().admit() {
-                result = Err(error);
-                break;
+                let target_ok = IsWindow(Some(target_h)).as_bool()
+                    && target_visible_at_point(target_h, raw_sx, raw_sy);
+                let fg_is_target = GetForegroundWindow() == target_root;
+                let menu_open = desktop().snapshot().menu.is_some();
+                if !(i > 0
+                    && crate::focus::allow_target_self_activated_followup(
+                        &error,
+                        target_ok,
+                        fg_is_target,
+                        menu_open,
+                    ))
+                {
+                    result = Err(error);
+                    break;
+                }
             }
             let r1 = InjectSyntheticPointerInput(dev, &[down]);
             sleep(Duration::from_millis(25));
@@ -538,7 +553,7 @@ pub fn inject_click_screen(
     }
     let _worker = crate::focus::pointer(target_h, unsafe { GetForegroundWindow() }, false)?;
     let _noact = NoActivateGuard::arm(target_h);
-    pen_taps(sx, sy, barrel, count)
+    pen_taps(target_h, sx, sy, barrel, count)
 }
 
 /// True when `target`'s top-level root is the window actually visible at screen

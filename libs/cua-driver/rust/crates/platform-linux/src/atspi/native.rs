@@ -10488,6 +10488,10 @@ mod coord_tests {
         assert_eq!(activation_index("checkbox", &uncheck), Some(0));
         assert_eq!(activation_index("toggle button", &check), Some(0));
         assert_eq!(activation_index("toggle button", &uncheck), Some(0));
+        // Chromium exposes only `check` on an unchecked radio button.
+        assert_eq!(activation_index("radio button", &check), Some(0));
+        assert_eq!(activation_index("radio button", &uncheck), Some(0));
+        assert_eq!(activation_index("menu item", &check), None);
         assert_eq!(activation_index("push button", &check), None);
         assert_eq!(activation_index("text", &check), None);
         assert_eq!(activation_index("entry", &uncheck), None);

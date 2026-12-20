@@ -61,6 +61,10 @@ env:
   # Failed cases are rerun once inside the gate; a pass on the rerun is
   # reported as flaky, two failures fail. See scripts/ci/lib/e2e-retry-once.sh.
   CUA_E2E_RETRY_ONCE: "1"
+  CUA_E2E_WARM_FIXTURES: "1"
+  # Preserve structured evidence on every attempt. Encode video on retries
+  # and in tests that check frames, or opt into every clip for diagnostics.
+  CUA_E2E_VIDEO: ${{ vars.CUA_E2E_VIDEO || 'retry' }}
   # Cua programs and packages run here never send usage telemetry.
   CUA_TELEMETRY: "0"
   DO_NOT_TRACK: "1"
@@ -589,7 +593,7 @@ jobs:
                   evidence="[$evidence]($artifact_url)"
                 fi
                 echo "| $cell | $status | $observed | $message | $evidence |" >> "$summary_path"
-              done < <(jq -r 'select(.test_status != "pass") | [.cell_id // "(missing cell_id)", .test_status // "unknown", .observed_behavior // "unknown", ((.message // "-") | if . == "" then "-" else . end), (.evidence.video // "-")] | @tsv' "$results")
+              done < <(jq -r 'select(.test_status != "pass") | [.cell_id // "(missing cell_id)", .test_status // "unknown", .observed_behavior // "unknown", ((.message // "-") | if . == "" then "-" else . end), (.evidence.video // .evidence.trajectory // "-")] | @tsv' "$results")
             else
               echo >> "$summary_path"
               echo "All recovered behavioral records passed; the lane failed before its Markdown report was produced." >> "$summary_path"
@@ -604,7 +608,7 @@ jobs:
             echo
             echo "## Trajectory videos"
             echo
-            echo "Full-desktop MP4s are retained for 14 days inside each lane artifact."
+            echo "Each lane retains trajectories for 14 days. Retries and video checks also include MP4s."
             echo
             echo "| Lane | Videos | Artifact |"
             echo "| --- | ---: | --- |"
@@ -635,7 +639,7 @@ jobs:
           )
           {
             echo
-            echo "Each evidence link opens its owning lane artifact; the row text is the exact \`recordings/<cell-label>-pid<pid>-<sequence>/recording.mp4\` path, with an adjacent \`trajectory.json\`."
+            echo "Each evidence link opens the lane artifact containing the indicated trajectory or video."
             scripts/ci/summarize-flaky-cases.sh artifacts
           } >> "$summary_path"
           cat "$summary_path" >> "$GITHUB_STEP_SUMMARY"

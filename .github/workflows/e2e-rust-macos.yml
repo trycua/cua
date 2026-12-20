@@ -68,6 +68,10 @@ env:
   # Failed cases are rerun once inside the gate; a pass on the rerun is
   # reported as flaky, two failures fail. See scripts/ci/lib/e2e-retry-once.sh.
   CUA_E2E_RETRY_ONCE: "1"
+  CUA_E2E_WARM_FIXTURES: "1"
+  # Preserve structured evidence on every attempt. Encode video on retries
+  # and in tests that check frames, or opt into every clip for diagnostics.
+  CUA_E2E_VIDEO: ${{ vars.CUA_E2E_VIDEO || 'retry' }}
   # Cua programs and packages run here never send usage telemetry.
   CUA_TELEMETRY: "0"
   DO_NOT_TRACK: "1"
@@ -208,7 +212,7 @@ jobs:
         # Full certification shards the serial browser suite (chrome, edge, helium)
         # and shared web suite (electron+wkwebview vs tauri) in parallel so a release
         # gate does not wait 105+ minutes for one serial browser job.
-        shard: ${{ fromJSON(inputs.mode == 'live' && '[{"name":"live","lane":"live","harness_filter":"","browser_product":""}]' || inputs.quick && '[{"name":"shared","lane":"shared","harness_filter":"electron,wkwebview","browser_product":""},{"name":"native","lane":"native","harness_filter":"","browser_product":""}]' || '[{"name":"shared-electron-wkwebview","lane":"shared","harness_filter":"electron,wkwebview","browser_product":""},{"name":"shared-tauri","lane":"shared","harness_filter":"tauri","browser_product":""},{"name":"native","lane":"native","harness_filter":"","browser_product":""},{"name":"capture","lane":"capture","harness_filter":"","browser_product":""},{"name":"browser-chrome","lane":"browser","harness_filter":"","browser_product":"chrome"},{"name":"browser-edge","lane":"browser","harness_filter":"","browser_product":"edge"},{"name":"browser-helium","lane":"browser","harness_filter":"","browser_product":"helium"}]') }}
+        shard: ${{ fromJSON(inputs.mode == 'live' && '[{"name":"live","lane":"live","harness_filter":"","browser_product":""}]' || inputs.quick && '[{"name":"shared","lane":"shared","harness_filter":"electron,wkwebview","browser_product":""},{"name":"native","lane":"native","harness_filter":"","browser_product":""}]' || '[{"name":"shared-electron-wkwebview","lane":"shared","harness_filter":"electron,wkwebview","browser_product":""},{"name":"shared-tauri","lane":"shared","harness_filter":"tauri","browser_product":""},{"name":"native","lane":"native","harness_filter":"","browser_product":""},{"name":"capture","lane":"capture","harness_filter":"","browser_product":""},{"name":"browser-chrome-first","lane":"browser","harness_filter":"","browser_product":"chrome"},{"name":"browser-edge-first","lane":"browser","harness_filter":"","browser_product":"edge"},{"name":"browser-helium","lane":"browser","harness_filter":"","browser_product":"helium"}]') }}
     env:
       CUA_E2E_SOURCE_SHA: ${{ inputs.source_sha }}
       CUA_E2E_WORKFLOW_SHA: ${{ github.sha }}
@@ -221,7 +225,7 @@ jobs:
       # the WKWebView path (Electron refuses background AX type_text by design). The native lane
       # always runs whole, because launch_app, focus and installed-app tests live there
       # (#8220 shipped broken because no PR lane ran them). Full runs shard shared into
-      # electron+wkwebview and tauri, and shard browser into chrome, edge, and helium.
+      # electron+wkwebview and tauri, and alternate Chrome and Edge cases. Helium runs separately.
       CUA_E2E_HARNESS_FILTER: ${{ matrix.shard.harness_filter }}
       CUA_E2E_BROWSER_PRODUCT: ${{ matrix.shard.browser_product }}
 
@@ -371,7 +375,7 @@ jobs:
               lanes: (if $quick == "true" then ["shared", "native"]
                 else ["shared", "native", "capture", "browser"] end),
               shards: (if $quick == "true" then ["shared", "native"]
-                else ["shared-electron-wkwebview", "shared-tauri", "native", "capture", "browser-chrome", "browser-edge", "browser-helium"] end),
+                else ["shared-electron-wkwebview", "shared-tauri", "native", "capture", "browser-chrome-first", "browser-edge-first", "browser-helium"] end),
               standalone_browser: true,
               quick: ($quick == "true"),
               passed: ($probe == "success" and $matrix == "success")}' \

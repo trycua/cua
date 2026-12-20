@@ -72,6 +72,10 @@ env:
   # Failed cases are rerun once inside the gate; a pass on the rerun is
   # reported as flaky, two failures fail. See scripts/ci/lib/e2e-retry-once.sh.
   CUA_E2E_RETRY_ONCE: "1"
+  CUA_E2E_WARM_FIXTURES: "1"
+  # Preserve structured evidence on every attempt. Encode video on retries
+  # and in tests that check frames, or opt into every clip for diagnostics.
+  CUA_E2E_VIDEO: ${{ vars.CUA_E2E_VIDEO || 'retry' }}
   # Cua programs and packages run here never send usage telemetry.
   CUA_TELEMETRY: "0"
   DO_NOT_TRACK: "1"
@@ -121,6 +125,8 @@ jobs:
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
       CUA_E2E_RETRY_ONCE: "0"
+      CUA_E2E_VIDEO: always
+      CUA_E2E_WARM_FIXTURES: "0"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -474,7 +480,7 @@ jobs:
             echo
             echo "## Trajectory videos"
             echo
-            echo "Full-desktop MP4s are retained for 14 days inside each lane artifact."
+            echo "Each lane retains trajectories for 14 days. Retries and video checks also include MP4s."
             echo
             echo "| Lane | Videos | Artifact |"
             echo "| --- | ---: | --- |"
@@ -505,7 +511,7 @@ jobs:
           )
           {
             echo
-            echo "Each evidence link opens its owning lane artifact; the row text is the exact \`recordings/<cell-label>-pid<pid>-<sequence>/recording.mp4\` path, with an adjacent \`trajectory.json\`."
+            echo "Each evidence link opens the lane artifact containing the indicated trajectory or video."
             scripts/ci/summarize-flaky-cases.sh artifacts
           } >> "$summary_path"
           cat "$summary_path" >> "$GITHUB_STEP_SUMMARY"

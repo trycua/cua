@@ -68,6 +68,8 @@ rm -f "${SUMMARY_FILE}"
 export CUA_E2E_DECLARATIONS_FILE="${DECLARATIONS_FILE}"
 export CUA_E2E_ENVIRONMENT_FILE="${ENVIRONMENT_FILE}"
 export CUA_E2E_RESULTS_FILE="${RESULTS_FILE}"
+evidence_flag=--require-video
+if [[ "${CUA_E2E_VIDEO:-}" == retry ]]; then evidence_flag=--require-trajectory; fi
 export CUA_E2E_RECORDINGS_ROOT="${RECORDING_ROOT}"
 # Cells that retain their own raw evidence files (for example the Wayland
 # presentation latency rows) write them under this directory.
@@ -227,7 +229,7 @@ run_report() {
     --environment "${ENVIRONMENT_FILE}" \
     --results "${RESULTS_FILE}" \
     --artifact-root "${ARTIFACT_DIR}" \
-    --require-video \
+    "${evidence_flag}" \
     --output "${SUMMARY_FILE}")
 }
 

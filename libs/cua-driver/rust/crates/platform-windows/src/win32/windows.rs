@@ -18,8 +18,9 @@
 //!
 //! Both sources require a visible window. Titled windows from `EnumWindows`
 //! remain addressable when minimized, cloaked, owned, or zero-area (reported
-//! off-screen); untitled top-level windows are included only when on-screen,
-//! unowned, non-tool, and not desktop/taskbar shell chrome.
+//! off-screen). A pid-scoped listing also includes untitled top-level windows
+//! when they are on-screen, unowned, non-tool, and not desktop/taskbar shell
+//! chrome.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -63,6 +64,12 @@ impl WindowFilter {
             // A blocking dialog can live in a different process.
             Self::OwnedBy(hwnd) => owner() == Some(hwnd),
         }
+    }
+
+    /// Only a pid-scoped listing admits untitled windows; the unfiltered
+    /// desktop listing and owned-window walks stay titled-only.
+    fn allows_untitled(self) -> bool {
+        matches!(self, Self::Process(Some(_)))
     }
 }
 
@@ -512,7 +519,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let minimized = IsIconic(hwnd).0 != 0;
 
     let title = read_window_title(hwnd);
-    let allow_untitled = matches!(state.filter, WindowFilter::Process(_));
+    let allow_untitled = state.filter.allows_untitled();
     if title.is_empty() && (!allow_untitled || minimized || !untitled_hwnd_allowed(hwnd)) {
         return TRUE;
     }
@@ -794,7 +801,7 @@ mod exact_window_tests {
         exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
         owner_chain_reaches_target, post_action_foreground_allowed, target_dismissed,
         untitled_window_is_listable, window_is_on_screen, PidWindowLookup,
-        PostActionForegroundRelation, WindowInfo,
+        PostActionForegroundRelation, WindowFilter, WindowInfo,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW};
@@ -997,6 +1004,13 @@ mod exact_window_tests {
         assert!(!window_is_on_screen(false, Some(false), 396, 0));
         assert!(!window_is_on_screen(false, Some(false), 0, 100));
         assert!(!window_is_on_screen(false, Some(false), -1, 100));
+    }
+
+    #[test]
+    fn only_pid_scoped_listing_allows_untitled_windows() {
+        assert!(WindowFilter::Process(Some(42)).allows_untitled());
+        assert!(!WindowFilter::Process(None).allows_untitled());
+        assert!(!WindowFilter::OwnedBy(7).allows_untitled());
     }
 
     #[test]

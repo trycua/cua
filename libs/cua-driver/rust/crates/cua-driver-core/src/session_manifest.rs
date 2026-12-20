@@ -112,6 +112,11 @@ impl SessionManifest {
             .any(|root| path_within(path, root) || path_within(root, path))
     }
 
+    /// Whether the manifest grants whole-display observation and input.
+    pub fn grants_desktop_display(&self) -> bool {
+        self.desktop_display
+    }
+
     pub fn counts(&self) -> (usize, usize, usize) {
         (self.allow.len(), self.deny.len(), self.ask.len())
     }

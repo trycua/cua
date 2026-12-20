@@ -355,6 +355,12 @@ fn needs_edit_review(data: &Value) -> bool {
         )
 }
 
+fn click_after_edit(action: &program::Action, next: Option<&program::Action>) -> bool {
+    use program::Action;
+    matches!(action, Action::Set(_) | Action::Type(_) | Action::Insert(_))
+        && matches!(next, Some(Action::Click(_) | Action::DoubleClick(_)))
+}
+
 // A plan's original pixels can only be verified before its first input.
 // A leading expectation is read-only. Later points still need a fresh
 // authorized frame (including cross-process modal checks). A long edit
@@ -1014,6 +1020,24 @@ impl Live {
                     log.push(pending);
                 }
             }
+            // A delayed prompt can block a submit without invalidating the
+            // edit receipt. Count time already spent on the edit, and run
+            // all normal preflight checks again before the click.
+            if click_after_edit(action, actions.get(n)) {
+                let until = (started + os::edit_window_wait()).min(deadline);
+                if Instant::now() < until {
+                    let now = self
+                        .wait(Some(camera), program::WaitFor::Window, until, log)
+                        .await?;
+                    if !stable(&self.windows, &now, view.window) {
+                        log.fail(format!(
+                            "Stopped before action {}: window changed after edit.",
+                            n + 1
+                        ));
+                        break;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1402,6 +1426,26 @@ mod tests {
         turn.wait_ms = 0;
         turn.wait_for = Some(program::WaitFor::Window);
         assert!(!needs_hover_dwell(&turn, 2, true));
+    }
+
+    #[test]
+    fn only_a_click_immediately_after_an_edit_watches_for_a_prompt() {
+        let turn: Turn = serde_json::from_value(json!({"actions":[
+            {"set":{"row":0,"value":"Ada"}}, {"set":{"row":1,"value":"Lima"}},
+            {"click":{"row":2}}, {"click":{"row":3}},
+            {"type":{"name":"Name","value":"Ana"}}, {"double_click":{"name":"Review"}},
+            {"hover":[5,8]}, {"click":{"name":"Edit"}},
+            {"insert":"one"}, {"click":{"point":[4,9]}}, {"insert":"two"}
+        ]}))
+        .unwrap();
+        let actions = &turn.actions;
+        let before_click: Vec<_> = actions
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| click_after_edit(a, actions.get(i + 1)))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(before_click, [1, 4, 8]);
     }
 
     #[test]

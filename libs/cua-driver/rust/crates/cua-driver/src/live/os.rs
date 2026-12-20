@@ -59,6 +59,18 @@ pub fn move_dwell_ms() -> Option<u64> {
     }
 }
 
+/// On X11 a field can read back immediately and still post a validation
+/// dialog on a later event-loop turn. Respect a shorter host observation
+/// budget, including zero.
+pub fn edit_window_wait() -> Duration {
+    #[cfg(target_os = "linux")]
+    if !platform_linux::wayland::is_wayland() {
+        return cua_driver_core::window_observation::window_change_timeout()
+            .min(Duration::from_millis(300));
+    }
+    Duration::ZERO
+}
+
 /// The budget of the single read-only retry after a cold accessibility
 /// provider returned no control within the default walk. The first Windows
 /// UIA call can still be loading COM or connecting to the provider.

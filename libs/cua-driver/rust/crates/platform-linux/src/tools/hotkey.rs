@@ -36,13 +36,10 @@ impl Tool for HotkeyTool {
     fn def(&self) -> &ToolDef {
         HOTKEY_DEF.get_or_init(|| ToolDef {
             name: "hotkey".into(),
-            description: "Press a combination of keys simultaneously, e.g. [\"ctrl\",\"c\"] for Copy. \
-                Delivered to the target window without focus steal (real key events from a virtual \
-                master keyboard on X11); target does NOT need to be frontmost. Window-manager chords \
-                cannot reach the WM that way: alt+F4 on a window target closes that window through \
-                the WM (_NET_CLOSE_WINDOW, effect confirmed when it unmaps); super+*, alt+tab, \
-                ctrl+alt+* and other WM bindings are refused with code wm_chord_unavailable — use \
-                bring_to_front / list_windows / kill_app or delivery_mode:\"foreground\" instead.".into(),
+            description: "Send a chord such as [\"ctrl\",\"c\"]. X11 background input uses a virtual keyboard. \
+                Window-targeted Alt+F4 asks the window manager to close the window and checks for \
+                unmapping. Other window manager shortcuts such as Alt+Tab and Super combinations return \
+                wm_chord_unavailable in background mode.".into(),
             input_schema: json!({
                 "type":"object","required":["keys"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),

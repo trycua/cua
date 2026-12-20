@@ -38,15 +38,13 @@ const MAX_SESSIONS: usize = 256;
 
 /// The hint text. Short, so it costs few tokens, and it names the read it
 /// saves: the agent's next move after an action is usually a re-read.
-pub const NUDGE: &str = "Send known next actions in one run_steps call with observe:{} \
-     (no separate read): it runs them in order, stops at the first failure and returns \
-     what changed.";
+pub const NUDGE: &str = "Batch known actions with run_steps and observe:{} for a final diff.";
 
 /// [`NUDGE`] with a ready call for the window the action targeted.
 fn nudge_for(pid: Option<&Value>, window_id: Option<&Value>) -> String {
     match (pid.filter(|v| v.is_i64()), window_id.filter(|v| v.is_u64())) {
         (Some(pid), Some(window_id)) => format!(
-            "{NUDGE} Ready: run_steps({{pid:{pid},window_id:{window_id},\
+            "{NUDGE} run_steps({{pid:{pid},window_id:{window_id},\
              steps:[{{click:{{role,name}}}},{{type_text:{{text}}}}],observe:{{}}}})"
         ),
         _ => NUDGE.to_owned(),

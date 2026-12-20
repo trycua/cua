@@ -35,45 +35,21 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "hotkey".into(),
-        description:
-            "Press a key combination — e.g. `[\"cmd\", \"c\"]` for Copy, \
-             `[\"cmd\", \"shift\", \"4\"]` for screenshot selection. Follows the same \
-             `delivery_mode` ladder as click/type_text — it does NOT raise the \
-             window by default:\n\
-             • `background` (default): post the combo to the target pid WITHOUT \
-               fronting or raising it — uses the macOS 14+ auth-message envelope. \
-               Chromium/Electron renderers often drop it anyway; an unverifiable \
-               result for one carries `escalation.recommended: \"foreground\"`. With an AX target, \
-               focus that exact element first. No top-level focus steal. \
-               `window_id` here only targets the combo; it does not raise. Background \
-               key events never reach a native app's menus, so when the combo is a \
-               menu item's key equivalent (cmd+s, cmd+w, ...) and the app is not in \
-               front, that menu item runs through accessibility instead (a disabled \
-               Save is saved through the app's scripting interface using Apple Events \
-               and verified on disk; this requires per-app Automation consent and \
-               may show macOS’s first-use consent prompt; denied permission refuses the save); \
-               a menu item macOS keeps disabled in the background is refused \
-               with `background_unavailable`. With serve --no-automation-prompts, \
-               scripting without granted consent refuses with `automation_consent_required`, \
-               without keyboard fallback.\n\
-             • `foreground`: briefly front the window (NSMenu path, < 1 ms via \
-               SLPSSetFrontProcessWithOptions) so native menu key-equivalents \
-               (Cmd+Z, Cmd+W) dispatch, then restore the prior frontmost — the \
-               explicit escalation for menu-bar shortcuts on non-Chromium apps that \
-               ignore a background combo. With an AX target or x,y, the focused field \
-               receives the chord through the foreground HID queue (needed by native \
-               Chromium fields such as the omnibox). Requires window_id.\n\n\
-             A combo is never driver-verifiable (no read-back) → effect:\"unverifiable\"; \
-             confirm via screenshot. NOTE: a keyboard combo does NOT focus a text \
-             field — to type into a backgrounded Electron input, establish real \
-             renderer focus with a PIXEL click first, then `type_text`. If an app only \
-             accepts paste, call `clipboard_write`, then `clipboard_read` and verify its \
-             types (and text when applicable) before selecting or replacing editor content; \
-             only then send Cmd+V.\n\n\
-             Recognized modifiers: cmd/command, shift, option/alt, ctrl/control, fn. \
-             Non-modifier keys use the same vocabulary as `press_key`. Order: \
-             modifiers first, one non-modifier last."
-            .into(),
+        description: "Send a shortcut such as [\"cmd\",\"s\"]. Put modifiers (cmd/command, shift, option/alt, \
+            ctrl/control, fn) before the key. Background targets the pid without raising the window. \
+            An AX token targets the field. Renderers may drop posted keys. Foreground requires \
+            window_id, fronts the window and attempts to restore focus.\n\
+            \n\
+            Background native shortcuts use accessible menu items. Saving through Apple Events \
+            requires per-app Automation consent and may show macOS’s first-use consent prompt. The \
+            driver verifies scripted saves on disk, and denied permission refuses the save. With \
+            --no-automation-prompts, missing consent returns automation_consent_required without \
+            keyboard fallback. For a menu item macOS keeps disabled in the background, expect \
+            background_unavailable.\n\
+            \n\
+            Check an unverifiable chord before retrying. Use a pixel click for renderer focus before \
+            type_text. For paste, verify clipboard_write with clipboard_read (types and text when \
+            applicable) before selecting or replacing content, then send Cmd+V.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "required": ["keys"],

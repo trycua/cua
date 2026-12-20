@@ -77,23 +77,10 @@ pub fn delivery_mode_schema() -> Value {
     // builder so it can never drift from the consistency gate, while keeping the
     // Windows-specific prose (UIA Invoke / PostMessage / background_unavailable).
     cua_driver_core::tool_schema::delivery_mode_schema_with(
-        "Input delivery mode. 'background' (default) never swaps foreground: \
-         it routes through UIA Invoke / PostMessage and the window is never \
-         raised. For targets whose input stack silently drops posted events \
-         (Chromium/Electron content, GTK buttons, VCL/LibreOffice accelerators, \
-         modifier chords such as Ctrl+Z on classic Win32 controls) \
-         the tool returns a structured background_unavailable error rather than \
-         fronting. 'foreground' is the explicit escalation: a brief \
-         SetForegroundWindow swap + SendInput, restoring the prior foreground \
-         afterward. \
-         IMPORTANT: 'background' is not a hint to weigh — it is the mandatory \
-         first attempt. Do NOT pass 'foreground' preemptively because a target \
-         'looks like' GTK/Chromium/Electron; the DRIVER decides when background \
-         is impossible and tells you so via a background_unavailable error (or a \
-         verified no-op). Only THEN re-issue the same action with 'foreground'. \
-         The lists above are the driver's detectors, not a checklist for you to \
-         front on a guess — fronting up-front needlessly steals the user's focus \
-         and is a bug, not a shortcut. Matches the macOS delivery_mode surface.",
+        "Always try background first (default). UIA Invoke or PostMessage keeps the user's \
+         window in front. Only retry with foreground after background_unavailable or a \
+         verified no-op. Never infer this from the app type. Foreground activates the target \
+         for SendInput, then attempts to restore prior focus.",
     )
 }
 

@@ -336,7 +336,7 @@ impl Tool for TypeTextTool {
     fn def(&self) -> &ToolDef {
         TYPE_DEF.get_or_init(|| ToolDef {
             name: "type_text".into(),
-            description: "Type text to a window via XSendEvent (KeyPress/KeyRelease). No focus steal.".into(),
+            description: "Type via AT-SPI or key events. Foreground input can change focus.".into(),
             input_schema: json!({
                 "type":"object","required":["text"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -346,7 +346,7 @@ impl Tool for TypeTextTool {
                     "delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"Milliseconds between characters. Default 0 sends batched key events (up to 16 per batch; Return and Tab stay real key presses). A positive value sends one key per character with this pause, for debounced search boxes and autocomplete."},
                     "literal":{"type":"boolean","description":"Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped."},
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                    "x":{"type":"number","description":"Pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the AX path can't reach. Window-local pixels of the target window's own get_window_state screenshot by default (same convention as click); for get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\") — a bare pid+x/y is otherwise misinterpreted as window-local and can focus the wrong widget."},
+                    "x":{"type":"number","description":"With y and no token, click before typing to focus a rendered field. Use window screenshot pixels. For get_desktop_state pixels set scope:\"desktop\" or coordinate_frame:\"desktop\" to avoid clicking the wrong field."},
                     "y":{"type":"number","description":"Pixel Y of the field (see x)."},
                     "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with no pid to type into the focused application. Default \"window\"."},
                     "coordinate_frame": coordinate_frame_schema(),
@@ -968,8 +968,7 @@ impl Tool for TypeTextTool {
                     extra.insert("characters".into(), json!(text_len));
                     ToolResult::text(format!(
                         "Typed {text_len} character(s) as real key events \
-                         (delivery_mode=foreground, focus_after={}); not verified — \
-                         confirm with a screenshot.{}",
+                         (delivery_mode=foreground, focus_after={}); unconfirmed. Check the image.{}",
                         report.focus_after.as_str(),
                         report.focus_note()
                     ))
@@ -1269,7 +1268,7 @@ fn type_text_mpx_result(
     };
     let mut text = format!(
         "{outcome} as real key events {} (delivery_mode=background); \
-         not verified — confirm with a screenshot.",
+         unconfirmed. Check the image.",
         report.route_phrase()
     );
     if !report.skipped_characters.is_empty() {

@@ -44,18 +44,10 @@ pub fn delivery_mode_schema() -> Value {
     // (the gate compares shape only — descriptions may vary per platform). The
     // `default` advertisement is additive on top of the canon shape.
     let mut v = cua_driver_core::tool_schema::delivery_mode_schema_with(
-        "Input delivery mode. 'background' (default) never activates or raises \
-         the target window. On X11 it injects via XTEST / the XInput2 master \
-         pointer (no focus steal). On Wayland it goes through libei + \
-         xdg-desktop-portal, which injects to the compositor's input focus — \
-         Wayland's security model has no per-window background targeting, so a \
-         specific non-focused window cannot be aimed at; when no libei backend \
-         is available the tool returns a structured background_unavailable \
-         error. 'foreground' is the explicit escalation: activate the target \
-         (X11 _NET_ACTIVE_WINDOW; Wayland compositor activate), inject, then \
-         restore the prior active window — a brief focus swap unless the \
-         target was already active. Matches the macOS / Windows delivery_mode \
-         surface.",
+        "Background (default) avoids raising the window. X11 uses XTEST or a separate \
+         XInput2 pointer. Wayland portal input goes to compositor focus and cannot target \
+         an unfocused window. Missing libei returns background_unavailable. Explicit \
+         foreground activates the target, sends input and attempts to restore prior focus.",
     );
     v["default"] = serde_json::json!("background");
     v

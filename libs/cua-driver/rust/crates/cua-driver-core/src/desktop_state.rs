@@ -9,8 +9,8 @@ mod focus;
 mod watch;
 use focus::Loan;
 pub use focus::{
-    request, spawn_blocking, Dispatch, Mode, OnDialog, PendingRelease, Release, Worker,
-    MAX_BORROW_DURATION, MAX_IDLE_GAP,
+    request, spawn_blocking, Dispatch, FocusCleanupError, Mode, OnDialog, PendingRelease, Release,
+    Worker, MAX_BORROW_DURATION, MAX_IDLE_GAP,
 };
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};

@@ -6,6 +6,7 @@
 //! means the SDK returned OK, not that the app achieved the intended effect.
 
 use super::{program::Action, text, Camera, View};
+use cua_driver_contract::{ActionCommit, ActionEffect, ActionEvidenceKind, ActionResult};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::Instant};
@@ -25,6 +26,7 @@ pub(super) struct Journal {
     requested: usize,
     start: Instant,
     steps: Vec<Step>,
+    unconfirmed: bool,
     window_change_ms: Option<u64>,
     pub history: Option<Value>,
 }
@@ -38,6 +40,7 @@ impl Journal {
             failed: false,
             start: Instant::now(),
             steps: vec![],
+            unconfirmed: false,
             window_change_ms: None,
             history: None,
         }
@@ -92,6 +95,55 @@ impl Journal {
         }
     }
 
+    /// Only the typed SDK result can confirm an effect. In particular, a
+    /// successful run_steps envelope alone says nothing about readback.
+    pub fn action(&mut self, action: &Action, result: Option<&ActionResult>, step: &Value) {
+        let commit = step["committed"].as_str().and_then(ActionCommit::from_wire);
+        let (status, unconfirmed) = match (result.map(|r| r.effect), commit) {
+            _ if matches!(action, Action::Expect(_)) => ("ok", false),
+            (_, Some(ActionCommit::NotCommitted)) => ("sent (not committed)", true),
+            (_, Some(ActionCommit::Unproven)) => ("sent (commit unproven)", true),
+            (Some(ActionEffect::SuspectedNoop), _) => ("sent (possible no-op)", true),
+            (Some(ActionEffect::Confirmed), Some(ActionCommit::Committed)) => {
+                ("ok (committed)", false)
+            }
+            (Some(ActionEffect::Confirmed), _) => {
+                if result
+                    .and_then(|r| r.evidence.as_ref())
+                    .is_some_and(|evidence| {
+                        evidence
+                            .iter()
+                            .any(|e| e.kind == ActionEvidenceKind::ValueReadback)
+                    })
+                {
+                    ("ok (read back)", false)
+                } else {
+                    ("ok", false)
+                }
+            }
+            _ => ("sent", true),
+        };
+        self.unconfirmed |= unconfirmed;
+        let row = action.row().map(|i| format!(" [{i}]")).unwrap_or_default();
+        let refound = if step["refound"].is_string() {
+            " (target re-resolved)"
+        } else {
+            ""
+        };
+        self.push(format!(
+            "{}. {}{row} {status}{refound}",
+            self.steps.len(),
+            action.name()
+        ));
+    }
+
+    pub fn completed_input(&self) -> bool {
+        !self.failed
+            && self.steps.len() == self.requested
+            && self.steps.iter().all(|step| step.ok == Some(true))
+            && self.steps.iter().any(|step| step.action != "expect")
+    }
+
     pub fn finish(mut self, ready: Option<(&View, &Camera)>) -> Value {
         let attempted = self.steps.len();
         let completed = self
@@ -101,23 +153,29 @@ impl Journal {
             .count();
         let missing = self.steps.last().is_some_and(|step| step.ok.is_none());
         let unattempted = self.requested - attempted;
-        if self.failed && self.requested > 0 {
-            let status = if missing {
-                "Last dispatch has no reliable receipt and may have run."
-            } else if completed < attempted {
-                "Check the failed step's receipt before retrying."
-            } else if completed == 0 {
-                "No actions sent."
+        if self.unconfirmed {
+            let advice = if ready.is_some() {
+                "Sent = outcome unconfirmed. Check the attached view. Do not repeat one-time actions."
             } else {
-                "Check earlier effects before retrying."
+                "Outcome unconfirmed. Do not repeat one-time actions."
             };
-            self.content.insert(
-                0,
-                text(format!(
-                    "{completed} of {} steps returned OK, {unattempted} unattempted. {status}",
+            self.content.insert(0, text(advice));
+        }
+        if self.failed && self.requested > 0 {
+            let status = if attempted == 0 {
+                "No actions sent.".to_owned()
+            } else {
+                let caution = if missing {
+                    "Missing receipt. Last action may have run."
+                } else {
+                    "Check effects before retrying."
+                };
+                format!(
+                    "{completed}/{} OK, {unattempted} unattempted. {caution}",
                     self.requested
-                )),
-            );
+                )
+            };
+            self.content.insert(0, text(status));
         }
         // Some clients replace all text blocks with structuredContent.
         // Keep receipts, control indices and image labels in content.
@@ -139,6 +197,42 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipts_use_typed_evidence_and_never_echo_platform_success_messages() {
+        let readback: ActionResult = serde_json::from_value(json!({
+            "effect":"confirmed", "route":"accessibility",
+            "evidence":[{"kind":"value_readback","detail":"private value"}]
+        }))
+        .unwrap();
+        let edit: Action =
+            serde_json::from_value(json!({"set":{"row":0,"value":"private value"}})).unwrap();
+        let mut log = Journal::new(5);
+        for (result, verdict) in [
+            (Some(&readback), None),
+            (Some(&readback), Some("committed")),
+            (Some(&readback), Some("not_committed")),
+            (Some(&readback), Some("unproven")),
+            (None, None),
+        ] {
+            log.begin(&edit);
+            log.action(
+                &edit,
+                result,
+                &json!({"message":"private value","committed":verdict}),
+            );
+            log.receipt(true);
+        }
+        assert_eq!(log.content[0]["text"], "1. set [0] ok (read back)");
+        assert_eq!(log.content[1]["text"], "2. set [0] ok (committed)");
+        assert_eq!(log.content[2]["text"], "3. set [0] sent (not committed)");
+        assert_eq!(log.content[3]["text"], "4. set [0] sent (commit unproven)");
+        assert_eq!(log.content[4]["text"], "5. set [0] sent");
+        let reply = log.finish(None).to_string();
+        assert!(!reply.contains("private value"));
+        assert_eq!(reply.matches("Do not repeat").count(), 1);
+        assert!(!reply.contains("attached view"));
+    }
 
     #[test]
     fn failure_after_dispatch_keeps_receipts_and_separates_unknown_from_unsent() {

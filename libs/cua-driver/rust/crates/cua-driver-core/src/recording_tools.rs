@@ -48,79 +48,28 @@ impl Tool for StartRecordingTool {
     fn def(&self) -> &ToolDef {
         START_REC_DEF.get_or_init(|| ToolDef {
             name: "start_recording".into(),
-            description: "Start trajectory recording for the calling session. Each action-tool \
-                invocation (click, right_click, scroll, type_text, press_key, hotkey, \
-                set_value) from that session writes a turn folder under `output_dir`. \
-                Without `session`, every call on the same connection is recorded, \
-                including named-session calls. Other connections and session lifecycle \
-                calls (`start_session` / `end_session`) are not recorded. CLI recordings started with \
-                `cua-driver recording start` are daemon-wide.\n\n\
-                Each turn folder holds:\n\n\
-                - `before_state.json` / `after_state.json` — application AX/UIA/AT-SPI \
-                  state immediately before and after the action.\n\
-                - `before.png` / `after.png` — target-window screenshots immediately \
-                  before and after the action.\n\
-                - `evidence.json` — capture status and a stable classification when an \
-                  expected artifact could not be captured.\n\
-                - `app_state.json` — post-action AX/UIA snapshot for the target pid.\n\
-                - `screenshot.png` — compatibility alias of `after.png`.\n\
-                - `action.json` — tool name, full input arguments, result summary, \
-                  result-error flag, pid, click point (when applicable), ISO-8601 \
-                  timestamp.\n\
-                - `click.png` — for dispatched click-family actions only, `before.png` \
-                  with a red marker at the click point. A call refused before target \
-                  resolution is explicitly not applicable instead.\n\n\
-                The per-turn accessibility walk is bounded like `get_window_state`: \
-                `state_timeout_ms` (default 1000) caps each before/after walk, a walk \
-                that runs out of budget records the PARTIAL tree, and `evidence.json` \
-                carries `truncated`, `truncation_reason`, `nodes_visited`, \
-                `nodes_pending` and `timeout_ms` for that phase. A provider that stops \
-                answering is abandoned after the budget plus a short grace and the \
-                phase is classified `state_capture_timeout`. Actions refused before \
-                dispatch (for example an unknown or expired `capture_id`) skip the \
-                state walk; their state is classified `not_applicable` / \
-                `action_refused_before_dispatch`. Pass `include_accessibility_tree: \
-                false` to record screenshots and actions without state.\n\n\
-                Pass `redact_values` with any secret the session will type (for \
-                example a password): each occurrence in a turn's text files is \
-                replaced with `[redacted]`, and such turns are not replayed.\n\n\
-                Turn folders are named `turn-00001/`, `turn-00002/`, etc.  Turn \
-                numbering restarts at 1 each time recording is (re-)started.\n\n\
-                `<output_dir>/session.json` describes the whole recording: \
-                `schema_version`, `started_at_unix_ms` (the wall-clock start in \
-                Unix epoch milliseconds, unchanged when recording stops), `video` \
-                and `cursor`. `started_at_monotonic_ms` holds the same value for \
-                older readers; it is not a monotonic clock reading.\n\n\
-                **Video is off by default.** Pass `record_video: true` to also \
-                capture the main display to `<output_dir>/recording.mp4` (H.264 / \
-                30 fps) for the lifetime of the session. The recording is torn \
-                down automatically when the MCP client disconnects.\n\n\
-                **macOS uses native ScreenCaptureKit** (daemon-owned SCStream + \
-                SCRecordingOutput) under the daemon's Screen Recording grant, \
-                with no ffmpeg subprocess. Requires macOS 15.0+. On macOS 26 \
-                (Tahoe), the first direct capture can also show a one-time \
-                consent asking to let Cua Driver bypass the system private \
-                window picker and directly access your screen and audio; \
-                choose Allow, or run `cua-driver permissions grant` beforehand \
-                to answer it up front. The recorder captures screen video only \
-                and does not enable system-audio capture.\n\n\
-                **Windows + Linux X11 use an ffmpeg subprocess** (`gdigrab` / \
-                `x11grab` + libx264). Requires ffmpeg on PATH (winget install \
-                Gyan.FFmpeg / apt install ffmpeg); when ffmpeg is missing or \
-                fails on startup the per-turn capture (screenshots + \
-                action.json) still runs and the session's `last_error` field \
-                carries the diagnostic.\n\n\
-                **Linux Wayland routes by compositor**: GNOME uses the trusted \
-                Shell helper's frames, wlroots compositors use `wf-recorder`, \
-                and compositors without wlr-screencopy (KDE/KWin) record the \
-                monitor the user grants through the xdg-desktop-portal \
-                ScreenCast (one consent dialog per install; requires a build \
-                with the `portal-capture` feature and ffmpeg on PATH). \
-                Unsupported combinations report the exact limitation in \
-                `last_error`.\n\n\
-                State persists for the life of the daemon; a restart \
-                resets to disabled with no on-disk state. Call `stop_recording` to \
-                disable + finalize the mp4."
+            description: "Record actions in this session to output_dir. Omitting session covers all sessions on this \
+                connection. Other connections and session lifecycle calls are excluded. CLI recording is \
+                daemon-wide. Supply redact_values for secrets in text files. Redacted turns are skipped on \
+                replay. Screenshots and video can still show secrets.\n\
+                \n\
+                Each turn-00001/ etc. stores action.json (arguments, result, pid, point and timestamp), \
+                before/after screenshots and accessibility state, evidence.json for missing or partial \
+                captures, and click.png for dispatched clicks. app_state.json and screenshot.png provide \
+                compatibility copies. A stalled provider gives state_capture_timeout. A pre-dispatch \
+                refusal skips capture (action_refused_before_dispatch). Numbering restarts at 1. \
+                session.json includes schema_version, video, cursor and started_at_unix_ms (also the \
+                legacy started_at_monotonic_ms).\n\
+                \n\
+                Optional recording.mp4 captures the main display (H.264, 30 fps). macOS 15+ uses \
+                ScreenCaptureKit under the daemon's Screen Recording grant without system audio. macOS 26 \
+                may show a one-time direct capture prompt. See `cua-driver permissions grant`. Windows and \
+                X11 require ffmpeg. Wayland uses the trusted GNOME helper, wf-recorder on wlroots or a \
+                user-granted portal monitor (portal-capture build and ffmpeg). Video failure leaves turn \
+                capture running. Check last_error.\n\
+                \n\
+                Call stop_recording to finalize video. Disconnect stops capture and daemon restart \
+                disables recording."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -133,32 +82,19 @@ impl Tool for StartRecordingTool {
                     },
                     "record_video": {
                         "type": "boolean",
-                        "description": "Capture the main display to <output_dir>/recording.mp4. \
-                            Default: false. Set to true to also capture the main \
-                            display to recording.mp4 (otherwise only the per-turn \
-                            screenshots + JSON are recorded). On macOS this uses native \
-                            ScreenCaptureKit (macOS 15.0+); macOS 26 can show a one-time \
-                            direct screen-capture consent on first use (see \
-                            `cua-driver permissions grant`). On Windows + Linux it \
-                            requires ffmpeg on PATH."
+                        "description": "Also capture the main display to recording.mp4. Default false."
                     },
                     "state_timeout_ms": {
                         "type": "integer",
                         "minimum": crate::tool_schema::TIMEOUT_MS_MIN,
                         "maximum": crate::tool_schema::TIMEOUT_MS_MAX,
                         "default": crate::recording::TURN_STATE_TIMEOUT_MS_DEFAULT,
-                        "description": "Wall-clock budget in milliseconds for EACH per-turn \
-                            before/after accessibility walk (same default and bounds as \
-                            get_window_state's timeout_ms). A walk that runs out records \
-                            the partial tree and marks it truncated in evidence.json."
+                        "description": "Budget in ms for each before/after tree walk. Timeouts record a partial tree and flag truncation in evidence.json."
                     },
                     "include_accessibility_tree": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Default true. Set false to skip the per-turn \
-                            before/after accessibility walks entirely; screenshots, \
-                            click markers and action.json are still recorded and state \
-                            is classified `state_capture_disabled`."
+                        "description": "Default true. False skips both walks (state_capture_disabled) and keeps screenshots, click markers and action.json."
                     },
                     "redact_values": {
                         "type": "array",

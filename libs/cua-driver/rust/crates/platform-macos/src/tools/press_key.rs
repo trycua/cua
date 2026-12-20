@@ -325,13 +325,15 @@ fn delivery_failed(error: anyhow::Error) -> ToolResult {
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "press_key".into(),
-        description: "Press and release one key. `delivery_mode` as in click/type_text.\n\
-            - `background` (default): posts to the pid without raising the window; with `element_token` it focuses that element first. A menu key equivalent (cmd+a, cmd+s) in a native background app runs that menu item or is refused, as in `hotkey`.\n\
-            - `foreground`: fronts the exact window (needs `window_id`), sends a real HID key transition (Chromium content, inline editors, menu equivalents), then restores the prior app.\n\
+        description: "Press and release one key (return, tab, escape, arrows, space, delete, home, end, pageup, \
+            pagedown, f1–f12, letter or digit). Background posts to the pid or uses hotkey menu \
+            handling. Foreground requires window_id and sends HID events.\n\
             \n\
-            An element target whose focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key dispatched.\n\
-            In the background, up, down, space or return on a closed popup button (the element_token, or the window's focused element) whose window another app's window covers is refused with `background_unavailable`, reason `popup_menu_would_raise_window`: it would open the menu and raise the window. Choose the item with `set_value`.\n\
-            Confirmed only when a native AX value/selection read-back changes; otherwise `effect:\"unverifiable\"` (not a delivery failure). Keys: return, tab, escape, up/down/left/right, space, delete, home, end, pageup, pagedown, f1-f12, any letter or digit.".into(),
+            An element_token focuses that element first. target_focus_unconfirmed means no key was \
+            sent. On covered popup buttons, background up, down, space or return can fail with \
+            background_unavailable (popup_menu_would_raise_window). Use set_value for the option. A \
+            native AX value or selection change confirms the key. Otherwise the effect is \
+            unverifiable.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "required": ["key"],

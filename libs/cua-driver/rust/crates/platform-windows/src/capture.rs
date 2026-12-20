@@ -842,6 +842,110 @@ unsafe fn window_is_opaque(window: HWND) -> bool {
         && GetWindowRgnBox(window, &mut region) == RGN_ERROR
 }
 
+fn scale_logical_dims(
+    w: i32,
+    h: i32,
+    window_dpi: u32,
+    monitor_dpi: (u32, u32),
+) -> Option<(i32, i32)> {
+    let (mon_x, mon_y) = monitor_dpi;
+    if w <= 0
+        || h <= 0
+        || window_dpi == 0
+        || mon_x == 0
+        || mon_y == 0
+        || (window_dpi == mon_x && window_dpi == mon_y)
+    {
+        return None;
+    }
+    let scale = |v: i32, den: u32| -> Option<i32> {
+        let s = (u64::from(v as u32) * u64::from(window_dpi) + u64::from(den) / 2) / u64::from(den);
+        i32::try_from(s.max(1)).ok()
+    };
+    let (lw, lh) = (scale(w, mon_x)?, scale(h, mon_y)?);
+    (lw != w || lh != h).then_some((lw, lh))
+}
+
+/// Logical `(width, height)` that `PrintWindow` renders into for a DPI-virtualized
+/// window (`DPI_AWARENESS_UNAWARE`, including `UNAWARE_GDISCALED`, or
+/// `DPI_AWARENESS_SYSTEM_AWARE` with `window_dpi != monitor_dpi`) when called from
+/// a Per-Monitor aware thread.
+unsafe fn print_window_logical_size(hwnd: HWND, w: i32, h: i32) -> Option<(i32, i32)> {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{
+        GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetDpiForWindow,
+        GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
+        DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
+        MDT_EFFECTIVE_DPI,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+
+    if GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())
+        != DPI_AWARENESS_PER_MONITOR_AWARE
+    {
+        return None;
+    }
+    if !matches!(
+        GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)),
+        DPI_AWARENESS_UNAWARE | DPI_AWARENESS_SYSTEM_AWARE
+    ) {
+        return None;
+    }
+    let root = GetAncestor(hwnd, GA_ROOT);
+    let monitor = MonitorFromWindow(
+        if root.is_invalid() { hwnd } else { root },
+        MONITOR_DEFAULTTONEAREST,
+    );
+    if monitor.is_invalid() {
+        return None;
+    }
+    let (mut mon_x, mut mon_y) = (0u32, 0u32);
+    GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut mon_x, &mut mon_y).ok()?;
+    scale_logical_dims(w, h, GetDpiForWindow(hwnd), (mon_x, mon_y))
+}
+
+/// Rescale a DPI-virtualized `PrintWindow` BGRA buffer to physical `GetWindowRect`
+/// dimensions before applying the physical DWM extended-frame crop.
+fn rescale_and_crop_print_window_bgra(
+    pixels: Vec<u8>,
+    cap_w: i32,
+    cap_h: i32,
+    geometry: FrameGeometry,
+    cropped: FrameGeometry,
+) -> Result<(Vec<u8>, i32, i32)> {
+    let (pixels, w, h) = if cap_w != geometry.width || cap_h != geometry.height {
+        // Bilinear (`Triangle`) matches DWM scaling without border ringing and
+        // interpolates all four BGRA bytes independently (even with GDI A=0).
+        let src = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
+            u32::try_from(cap_w)?,
+            u32::try_from(cap_h)?,
+            pixels,
+        )
+        .ok_or_else(|| anyhow::anyhow!("invalid BGRA buffer ({cap_w}x{cap_h})"))?;
+        let resized = image::imageops::resize(
+            &src,
+            u32::try_from(geometry.width)?,
+            u32::try_from(geometry.height)?,
+            image::imageops::FilterType::Triangle,
+        );
+        (resized.into_raw(), geometry.width, geometry.height)
+    } else {
+        (pixels, geometry.width, geometry.height)
+    };
+    if cropped == geometry {
+        return Ok((pixels, w, h));
+    }
+    let out = crop_bgra(
+        &pixels,
+        u32::try_from(w)?,
+        u32::try_from(h)?,
+        geometry,
+        cropped,
+    )
+    .ok_or_else(|| anyhow::anyhow!("DWM crop outside captured window frame"))?;
+    Ok((out, cropped.width, cropped.height))
+}
+
 /// True when `window` is visible, not minimized and not cloaked by DWM.
 unsafe fn window_is_shown(window: HWND) -> bool {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -965,27 +1069,37 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
     // correctly.
     //
     // Under Per-Monitor V2 DPI awareness, GetWindowRect returns PHYSICAL
-    // pixels — the same unit GetWindowDC and PrintWindow/BitBlt work in.
-    // Use the dimensions as-is; scaling by DPI/96 would allocate an
-    // oversized bitmap with the content in its top-left corner and a
-    // black margin around it (issue #1879). It also kept the
-    // DWMWA_EXTENDED_FRAME_BOUNDS crop below (physical pixels) from
-    // matching the bitmap.
+    // pixels — the same unit GetWindowDC and PrintWindow/BitBlt work in for
+    // non-virtualized windows. Use those dimensions as-is for non-virtualized
+    // windows; scaling by DPI/96 would allocate an oversized bitmap with the
+    // content in its top-left corner and a black margin around it (issue #1879).
+    // It also kept the DWMWA_EXTENDED_FRAME_BOUNDS crop below (physical pixels)
+    // from matching the bitmap.
+    // For DPI-virtualized windows (issue #9832), PrintWindow renders at
+    // window_dpi rather than monitor_dpi; capture at logical dimensions and
+    // rescale to physical GetWindowRect pixels before the physical DWM crop.
     let mut win_rect = RECT::default();
     GetWindowRect(hwnd, &mut win_rect)?;
     let geometry =
         FrameGeometry::from_bounds((win_rect.left, win_rect.top, win_rect.right, win_rect.bottom))
             .ok_or_else(|| anyhow::anyhow!("Window has invalid bounds"))?;
-    let w = geometry.width;
-    let h = geometry.height;
+    let (mut w, mut h) = print_window_logical_size(hwnd, geometry.width, geometry.height)
+        .unwrap_or((geometry.width, geometry.height));
 
     let screen_dc = GetWindowDC(Some(hwnd));
     let mem_dc = CreateCompatibleDC(Some(screen_dc));
-    let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
-    let old_bitmap = SelectObject(mem_dc, bitmap.into());
+    let mut bitmap = CreateCompatibleBitmap(screen_dc, w, h);
+    let mut old_bitmap = SelectObject(mem_dc, bitmap.into());
 
     let pw_ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
     if !pw_ok.as_bool() {
+        if w != geometry.width || h != geometry.height {
+            SelectObject(mem_dc, old_bitmap);
+            let _ = DeleteObject(bitmap.into());
+            (w, h) = (geometry.width, geometry.height);
+            bitmap = CreateCompatibleBitmap(screen_dc, w, h);
+            old_bitmap = SelectObject(mem_dc, bitmap.into());
+        }
         BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY)?;
     }
 
@@ -1063,24 +1177,8 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
     // edge is window-frame chrome, not content.
     let cropped_geometry =
         geometry.cropped(dwm_rect.map(|dwm| (dwm.left, dwm.top, dwm.right, dwm.bottom)));
-    let (pixels, w, h) = if cropped_geometry != geometry {
-        let off_x = cropped_geometry.left - geometry.left;
-        let off_y = cropped_geometry.top - geometry.top;
-        let crop_w = cropped_geometry.width;
-        let crop_h = cropped_geometry.height;
-        let stride_full = (w * 4) as usize;
-        let stride_crop = (crop_w * 4) as usize;
-        let mut cropped = vec![0u8; (crop_w * crop_h * 4) as usize];
-        for row in 0..crop_h as usize {
-            let src_row = (off_y as usize + row) * stride_full + (off_x as usize) * 4;
-            let dst_row = row * stride_crop;
-            cropped[dst_row..dst_row + stride_crop]
-                .copy_from_slice(&pixels[src_row..src_row + stride_crop]);
-        }
-        (cropped, crop_w, crop_h)
-    } else {
-        (pixels, w, h)
-    };
+    let (pixels, w, h) =
+        rescale_and_crop_print_window_bgra(pixels, w, h, geometry, cropped_geometry)?;
 
     // CUA-542: detect the all-black bitmap PrintWindow returns for
     // DirectComposition-backed UWP / WinUI3 surfaces. Recovery order:
@@ -1453,5 +1551,54 @@ mod wgc_validation_tests {
             error.to_string(),
             "WGC returned an entirely RGB-black frame"
         );
+    }
+}
+
+#[cfg(test)]
+mod dpi_virtualized_capture_tests {
+    use super::{rescale_and_crop_print_window_bgra, scale_logical_dims, FrameGeometry};
+
+    #[test]
+    fn logical_dims_scale_for_mismatched_dpi() {
+        assert_eq!(
+            scale_logical_dims(1100, 575, 96, (120, 120)),
+            Some((880, 460))
+        );
+        assert_eq!(
+            scale_logical_dims(800, 600, 144, (96, 96)),
+            Some((1200, 900))
+        );
+        assert_eq!(scale_logical_dims(1080, 564, 120, (120, 120)), None);
+        assert_eq!(scale_logical_dims(i32::MAX, 575, 192, (96, 96)), None);
+    }
+
+    #[test]
+    fn dpi_virtualized_capture_aligns_after_rescale_and_dwm_crop() {
+        // 125% normal window (#9832): 1100x575 physical, 880x460 logical, 1080x564 DWM-cropped.
+        let geometry = FrameGeometry::from_bounds((100, 100, 1200, 675)).unwrap();
+        let cropped = geometry.cropped(Some((109, 100, 1191, 666)));
+        let (lw, lh) = scale_logical_dims(geometry.width, geometry.height, 96, (120, 120)).unwrap();
+        let mut bgra = vec![20u8; (lw * lh * 4) as usize];
+        let marker = [30, 180, 240, 0]; // A=0 matches GDI PrintWindow output.
+        for y in 160..180 {
+            for x in 80..120 {
+                let off = (y * lw as usize + x) * 4;
+                bgra[off..off + 4].copy_from_slice(&marker);
+            }
+        }
+        let (out, w, h) =
+            rescale_and_crop_print_window_bgra(bgra, lw, lh, geometry, cropped).unwrap();
+        assert_eq!((w, h), (1080, 564));
+        let (sx, sy) = cropped.local_point(225, 312).unwrap();
+        let off = (sy as usize * w as usize + sx as usize) * 4;
+        assert_eq!(&out[off..off + 4], &marker);
+
+        // Non-virtualized capture passes through without resampling.
+        let g = FrameGeometry::from_bounds((10, 20, 18, 26)).unwrap();
+        let c = g.cropped(Some((11, 20, 17, 25)));
+        let raw: Vec<u8> = (0..48u8).flat_map(|i| [i, i * 2, i * 3, 255]).collect();
+        let (out, w, h) = rescale_and_crop_print_window_bgra(raw.clone(), 8, 6, g, c).unwrap();
+        assert_eq!((w, h), (4, 3));
+        assert_eq!(&out[..4], &raw[10 * 4..10 * 4 + 4]);
     }
 }

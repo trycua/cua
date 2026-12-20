@@ -32,8 +32,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowTextW,
-    GetWindowThreadProcessId, IsChild, IsWindow, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN,
-    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetWindowThreadProcessId, IsChild, IsWindow, IsWindowVisible, PostMessageW, GUITHREADINFO,
+    WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::typing_turn::{restores_previous, ForegroundNotRestored, TypingTurn};
@@ -322,6 +322,48 @@ fn focused_descendant(parent: HWND) -> Option<HWND> {
     best.map(|(_, focused)| focused)
 }
 
+fn is_editor_child_class(class: &str) -> bool {
+    crate::win32::edit::is_edit_class(class)
+        || ["RichEdit20W", "RICHEDIT50W", "RichEditD2DPT", "Scintilla"]
+            .iter()
+            .any(|known| class.eq_ignore_ascii_case(known))
+}
+
+fn sole_visible_editor_descendant(parent: HWND) -> Option<HWND> {
+    if parent.0.is_null() {
+        return None;
+    }
+
+    unsafe extern "system" fn collect(child: HWND, lparam: LPARAM) -> BOOL {
+        let found = &mut *(lparam.0 as *mut Vec<HWND>);
+        if IsWindowVisible(child).as_bool()
+            && class_name(child).is_some_and(|class| is_editor_child_class(&class))
+        {
+            found.push(child);
+        }
+        TRUE
+    }
+
+    let mut found: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(parent),
+            Some(collect),
+            LPARAM(&mut found as *mut Vec<HWND> as isize),
+        );
+    }
+    match found.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+fn keyboard_target(parent: HWND) -> HWND {
+    focused_descendant(parent)
+        .or_else(|| sole_visible_editor_descendant(parent))
+        .unwrap_or(parent)
+}
+
 /// Wait for an element-focused embedded renderer to expose its child HWND.
 /// UIA SetFocus can complete before WebView2 updates GUITHREADINFO; polling the
 /// observable focus target avoids posting the key to the native frame in that
@@ -341,7 +383,7 @@ pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
     // Retarget to the focused child if any — top-level WindowProcs typically
     // don't forward WM_CHAR to embedded editor children (Scintilla, RichEdit).
     let h_parent = HWND(hwnd as *mut _);
-    let h = focused_descendant(h_parent).unwrap_or(h_parent);
+    let h = keyboard_target(h_parent);
     let code = ch as u32 as usize;
     unsafe {
         PostMessageW(Some(h), WM_CHAR, WPARAM(code), LPARAM(1))?;
@@ -418,7 +460,7 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
     let h_parent = HWND(hwnd as *mut _);
     // Resolve focused-child once at entry — re-querying per-character would
     // race with text-insertion side effects on the focus.
-    let h = focused_descendant(h_parent).unwrap_or(h_parent);
+    let h = keyboard_target(h_parent);
     post_text_messages(h, text, inter_char_ms)
 }
 
@@ -559,7 +601,7 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
     // Posting only to the top-level frame reports success but never reaches
     // the renderer; mirror the WM_CHAR path and retarget to that child when
     // the target thread exposes one.
-    let target = focused_descendant(hwnd_win).unwrap_or(hwnd_win);
+    let target = keyboard_target(hwnd_win);
     post_key_messages(target, key, modifiers)
 }
 

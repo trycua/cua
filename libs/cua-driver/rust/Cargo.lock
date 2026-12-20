@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "cua-cursor-motion"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "aes",
  "anyhow",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-bindgen"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "cbindgen",
  "uniffi",
@@ -1277,7 +1277,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-contract"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "schemars",
  "serde",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-core"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-e2e"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "base64",
  "core-foundation",
@@ -1360,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-sdk"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "async-trait",
  "core-foundation",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-testkit"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "arbitrary",
  "async-trait",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-uia"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "anyhow",
  "cua-driver-core",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "cursor-overlay"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "anyhow",
  "cua-cursor-motion",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "cursor-theme-cli"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "anyhow",
  "cursor-overlay",
@@ -3507,7 +3507,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-linux"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -3559,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3598,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "platform-windows"
-version = "0.81.1"
+version = "0.81.2"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -283,7 +283,7 @@ class BenchAdapter:
                     return
             except Exception as error:  # noqa: BLE001 - still starting
                 last = repr(error)[:200]
-            if asyncio.get_running_loop().time() > deadline:
+            if asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError(
                     f"{self.id}: server :{server.port}{path} not healthy after {self.health_timeout:.0f}s ({last})"
                 )

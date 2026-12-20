@@ -30,7 +30,8 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 /// `WaitNamedPipeW` without waiting: `Ok` when an instance of `path` is free
 /// to connect, without consuming it.
 pub(crate) fn wait_named_pipe(path: &str) -> std::io::Result<()> {
-    let wide: Vec<u16> = std::ffi::OsStr::new(path)
+    let path = crate::paths::normalize_socket_path(path);
+    let wide: Vec<u16> = std::ffi::OsStr::new(&path)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -51,6 +52,7 @@ pub(super) struct PipeStream {
 impl PipeStream {
     /// Open `path` once.
     pub(super) fn connect(path: &str) -> std::io::Result<Self> {
+        let path = crate::paths::normalize_socket_path(path);
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

@@ -70,7 +70,7 @@ fn def() -> &'static ToolDef {
              accepts paste, call `clipboard_write`, then `clipboard_read` and verify its \
              types (and text when applicable) before selecting or replacing editor content; \
              only then send Cmd+V.\n\n\
-             Recognized modifiers: cmd/command, shift, option/alt, ctrl/control, fn. \
+             For private plain text use [\"session\", \"c\"] (copy), x (cut), or v (paste) in the same session, targeting a background window or element. No system clipboard or key fallback. Native Cmd shortcuts use the system clipboard. Recognized modifiers: cmd/command, shift, option/alt, ctrl/control, fn. \
              Non-modifier keys use the same vocabulary as `press_key`. Order: \
              modifiers first, one non-modifier last."
             .into(),
@@ -185,6 +185,9 @@ impl Tool for HotkeyTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        if let Some(edit) = cua_driver_core::session_clipboard::Edit::from_args(&args) {
+            return super::session_clipboard::invoke(&self.state, &args, edit).await;
+        }
         use cua_driver_core::tool_args::ArgsExt;
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()

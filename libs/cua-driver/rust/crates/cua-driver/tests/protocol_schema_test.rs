@@ -478,3 +478,34 @@ fn cursor_motion_knobs_are_applied() {
     );
     assert_eq!(structured["motion"]["idle_hide_ms"].as_f64(), Some(5000.0));
 }
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn session_clipboard_refuses_before_native_key_delivery() {
+    // The testkit isolates the daemon's config. No real desktop target is
+    // needed because the virtual modifier must refuse before native routing.
+    let mut driver = McpDriver::spawn_with_env(&[
+        ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
+        ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
+    ])
+    .expect("spawn isolated driver");
+    for (tool, args) in [
+        (
+            "hotkey",
+            serde_json::json!({"pid":2147483647,"window_id":1,"keys":["session","c"]}),
+        ),
+        (
+            "press_key",
+            serde_json::json!({"pid":2147483647,"window_id":1,"key":"v","modifiers":["session"]}),
+        ),
+    ] {
+        let result = driver.call(tool, args);
+        assert!(result.is_error());
+        assert_eq!(
+            result.structured()["code"],
+            "session_clipboard_unsupported",
+            "{tool}: {}",
+            result.text()
+        );
+    }
+}

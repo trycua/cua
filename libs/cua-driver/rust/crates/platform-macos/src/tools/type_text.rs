@@ -2654,7 +2654,7 @@ fn single_line_submit_body<'a>(role: &str, text: &'a str) -> Option<&'a str> {
 ///
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
-unsafe fn selected_range(element: AXUIElementRef) -> Option<(usize, usize)> {
+pub(super) unsafe fn selected_range(element: AXUIElementRef) -> Option<(usize, usize)> {
     use crate::ax::bindings::{kAXValueCFRangeType, AXValueGetValue, AXValueRef};
     #[repr(C)]
     struct CfRange {
@@ -2717,7 +2717,7 @@ fn replace_utf16_range(value: &str, location: usize, length: usize, body: &str) 
 /// Whether an `AXSelectedText` write is safe for an app built on `toolkit`.
 /// LibreOffice's VCL aborts in `ImpEditEngine::ImpInsertText` on such a write
 /// (#7552), so it takes typed keys instead.
-fn ax_selected_text_insert_is_safe(
+pub(super) fn ax_selected_text_insert_is_safe(
     toolkit: Option<crate::input::pointer_toolkit::PointerReadingToolkit>,
 ) -> bool {
     toolkit != Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl)

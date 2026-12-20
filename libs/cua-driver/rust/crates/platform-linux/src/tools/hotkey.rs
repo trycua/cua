@@ -62,6 +62,9 @@ impl Tool for HotkeyTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        if cua_driver_core::session_clipboard::Edit::from_args(&args).is_some() {
+            return cua_driver_core::session_clipboard::refusal("session_clipboard_unsupported");
+        }
         use cua_driver_core::tool_args::ArgsExt;
         if args.opt_str("scope").as_deref() == Some("desktop") && args.get("pid").is_none() {
             let input = match parse_typed_projection::<HotkeyInput>("hotkey", &args) {

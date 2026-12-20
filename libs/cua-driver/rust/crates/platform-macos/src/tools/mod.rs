@@ -23,6 +23,7 @@ mod menu_raise;
 mod press_key;
 mod right_click;
 mod scroll;
+mod session_clipboard;
 mod set_value;
 pub(crate) mod set_window_frame;
 mod type_text;

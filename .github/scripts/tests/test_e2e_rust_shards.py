@@ -44,6 +44,70 @@ def test_shared_shards_cover_every_host_once(platform: str) -> None:
         assert "inputs.cell_filter == ''" in jobs["certify"]["if"]
 
 
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_desktop_jobs_read_the_shared_cache_without_competing_for_writes(platform: str) -> None:
+    jobs = yaml.safe_load((WORKFLOWS / f"e2e-rust-{platform}.yml").read_text())["jobs"]
+    for name in ("shared", "native", "capture", "installer"):
+        cache = next(step["with"] for step in jobs[name]["steps"]
+                     if step.get("uses") == "./.github/actions/rust-cache")
+        assert cache["shared-key"] == "cua-driver-e2e-shared"
+        assert "key" not in cache
+        if name != "shared":
+            assert cache["save-if"] == "false"
+        else:
+            assert "matrix.shard.name != 'electron'" in cache["save-if"]
+        assert cache["fast-link"] == "${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}"
+    for event in ("pull_request", "merge_group"):
+        assert f"github.event_name != '{event}'" in jobs["certify"]["if"]
+
+
+@pytest.mark.parametrize("platform,producer", [("linux", "installer"), ("windows", "desktop-driver")])
+def test_native_and_capture_consume_the_same_run_driver(platform: str, producer: str) -> None:
+    jobs = yaml.safe_load((WORKFLOWS / f"e2e-rust-{platform}.yml").read_text())["jobs"]
+    uploads = [s["with"] for s in jobs[producer]["steps"] if "upload-artifact@" in s.get("uses", "")]
+    bundle = next(u for u in uploads if u["name"].startswith("desktop-"))
+    assert bundle["name"] == f"desktop-{platform}-" + "${{ needs.source.outputs.sha }}"
+    assert bundle["retention-days"] == 1 and bundle["if-no-files-found"] == "error"
+    assert bundle["overwrite"] is True
+    for name in ("native", "capture"):
+        job = jobs[name]
+        assert producer in job["needs"]
+        assert "!failure()" in job["if"] and "!cancelled()" in job["if"]
+        download = next(s for s in job["steps"] if s.get("uses") == "./.github/actions/download-fresh-artifact")
+        assert download["with"]["name"] == bundle["name"]
+        assert download["with"]["path"] == str(Path(bundle["path"]).parent.as_posix())
+        assert "inputs.lane == 'all'" in download["if"]
+        assert download["if"] in job["env"]["CUA_E2E_PREBUILT_DRIVER"]
+        if platform == "linux":
+            assert any(s.get("run") == "chmod +x " + bundle["path"] for s in job["steps"])
+        else:
+            assert "inputs.runner == 'windows-latest'" in download["if"]
+    shared = next(s["with"] for s in jobs["shared"]["steps"] if "upload-artifact@" in s.get("uses", ""))
+    for folder in ("history-product-bin", "history-product-home/packages"):
+        assert f"!artifacts/cua-driver/{platform}/{folder}/**" in shared["path"]
+
+
+def test_fast_link_is_opt_in_and_macos_requires_a_quick_dispatch() -> None:
+    action = yaml.safe_load((ROOT / ".github/actions/rust-cache/action.yml").read_text())
+    assert action["inputs"]["fast-link"]["default"] == "false"
+    step = next(s for s in action["runs"]["steps"] if "CARGO_PROFILE_RELEASE_LTO" in s.get("run", ""))
+    assert step["if"] == "inputs.fast-link == 'true'"
+    assert "CARGO_PROFILE_RELEASE_LTO=off" in step["run"]
+    assert "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" in step["run"]
+    jobs = yaml.safe_load((WORKFLOWS / "e2e-rust-macos.yml").read_text())["jobs"]
+    cache = next(s["with"] for s in jobs["matrix"]["steps"] if s.get("id") == "rust-cache")
+    assert cache["fast-link"] == "${{ github.event_name == 'workflow_dispatch' && inputs.quick && inputs.mode == 'hosted' }}"
+
+
+def test_macos_reuses_only_the_verified_hosted_build() -> None:
+    hosted = (ROOT / "scripts/ci/macos/run-hosted-rust-e2e.sh").read_text()
+    assert hosted.index("refusing to reuse Cargo target directory") < hosted.index("scripts/install-local.sh")
+    assert hosted.index("installed daemon did not report the requested source SHA") < hosted.index("export CUA_E2E_SKIP_BUILD=1")
+    assert hosted.index("export CUA_E2E_SKIP_BUILD=1") < hosted.index("run-rust-standalone-browser-e2e.sh")
+    runner = (ROOT / "scripts/ci/macos/run-rust-e2e.sh").read_text()
+    assert runner.index("CUA_E2E_SKIP_BUILD") < runner.index("cargo build --release") < runner.index("tests/fixtures/build/macos.sh")
+
+
 def test_linux_browsers_share_one_build() -> None:
     jobs = yaml.safe_load((WORKFLOWS / "e2e-rust-standalone-browsers.yml").read_text())["jobs"]
     build, browser = jobs["build-linux"], jobs["browser"]

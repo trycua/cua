@@ -378,6 +378,23 @@ def test_workflow_mode_writes_the_skip_output(tmp_path):
     assert decide('ci-test-python.yml', []) == 'false'
 
 
+def test_driver_platform_requires_an_exclusive_rust_source_diff():
+    prefix = "libs/cua-driver/rust/crates/"
+    windows = prefix + "platform-windows/src/input/mouse.rs"
+    for platform in ("linux", "macos", "windows"):
+        path = prefix + f"platform-{platform}/src/input.rs"
+        assert scope.driver_platform([path]) == platform
+    # The launch_app change also updated its generated CLI spec and reference.
+    spec = "scripts/docs-generators/cli-specs/cua-driver-mcp-windows.json"
+    assert scope.driver_platform([windows, spec, "docs/apps.mdx"]) == "windows"
+    for other in ("libs/cua-driver/rust/Cargo.lock", prefix + "platform-windows/Cargo.toml",
+                  prefix + "platform-linux/src/focus.rs", prefix + "cua-driver-core/src/input.rs",
+                  "scripts/ci/linux/run-rust-e2e.sh", ".github/workflows/ci-quick.yml", "unknown"):
+        assert scope.driver_platform([windows] * 301 + [other]) == "all"
+    for files in ([], [spec], ["docs/news.md"]):
+        assert scope.driver_platform(files) == "all"
+
+
 def test_merge_queue_runs_only_the_queue_workflows(tmp_path):
     out = tmp_path / 'out'
     def decide(workflow, files):

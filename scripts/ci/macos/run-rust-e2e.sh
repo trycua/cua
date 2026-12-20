@@ -317,7 +317,9 @@ command -v ffprobe >/dev/null || { echo "ffprobe is required for E2E trajectory 
 command -v jq >/dev/null || { echo "jq is required for E2E ownership validation" >&2; exit 1; }
 
 if [[ "${BUILD_FIXTURES}" == 1 ]]; then
-  cargo build --release -p cua-driver --manifest-path "${RUST_ROOT}/Cargo.toml"
+  if [[ "${CUA_E2E_SKIP_BUILD:-0}" != 1 ]]; then
+    cargo build --release -p cua-driver --manifest-path "${RUST_ROOT}/Cargo.toml"
+  fi
   bash "${DRIVER_ROOT}/tests/fixtures/build/macos.sh"
 fi
 

@@ -1441,7 +1441,7 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 """
 
 
-def install_hook(force: bool) -> int:
+def install_hook(force: bool, quick: bool = False) -> int:
     hooks = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()) / "hooks"
     hooks.mkdir(exist_ok=True)
     hook = hooks / "pre-push"
@@ -1452,7 +1452,9 @@ def install_hook(force: bool) -> int:
             return 1
         hook.rename(chained)
         print(f"bin/ci: kept your existing pre-push hook as {chained}; it still runs first")
-    hook.write_text(HOOK_SCRIPT)
+    # Keep explicit CUA_LOCAL_CI_ARGS overrides working in shared checkouts.
+    script = HOOK_SCRIPT.replace("${CUA_LOCAL_CI_ARGS:-}", "${CUA_LOCAL_CI_ARGS:---quick}") if quick else HOOK_SCRIPT
+    hook.write_text(script)
     hook.chmod(0o755)
     print(f"bin/ci: installed {hook}")
     hooks_path = git("config", "--get", "core.hooksPath").strip()
@@ -1593,7 +1595,7 @@ def main(argv: Sequence[str]) -> int:
     if args.verify_sync:
         return verify_sync()
     if args.install_hook:
-        return install_hook(args.force)
+        return install_hook(args.force, args.quick)
     if args.uninstall_hook:
         return uninstall_hook()
     if args.hook:

@@ -1,7 +1,7 @@
 name: "E2E: Cua Driver release gate"
 
 # The desktop E2E lanes the stable tag gate runs (Linux, Windows, macOS hosted
-# native, standalone browsers), WITHOUT publishing anything. Two sizes:
+# native, standalone browsers), WITHOUT publishing anything. Three sizes:
 #
 #   full   Linux, Windows and macOS full matrices and the standalone browser
 #          lanes (26 to 47 min per lane). Runs after merge and at release:
@@ -11,14 +11,18 @@ name: "E2E: Cua Driver release gate"
 #            - a manual dispatch,
 #            - and the stable tag run in cd-rust-cua-driver.yml, which reruns
 #              every lane on the exact release commit and blocks publishing.
-#   quick  The PR lane. The core paths on each OS, on the Electron harness (hosted macOS adds WKWebView):
+#   quick  The PR lane. The core paths on affected OSes, on the Electron harness (hosted macOS adds WKWebView):
 #          the shared Windows lane, the shared Linux lane and the hosted macOS
 #          shared lane (click, type, scroll, drag, focus and background input)
 #          plus its native lane (launch_app, focus, installed apps),
 #          plus the Linux verification-skill proof that E2E: Rust Linux
-#          interactive already runs on PRs. The Tauri, WebView2, WPF, WinUI3
+#          interactive already runs on PRs. Windows-only PRs also run Tauri. WebView2, WPF, WinUI3
 #          and GTK harnesses, the capture and installer lanes and the standalone
 #          browser lanes wait for the full run after merge.
+#
+#   queue  Linux and Windows on the merged tree. A single-platform Rust change
+#          runs that platform. Hosted macOS cannot fit in the queue, so macOS
+#          changes retain the normal queue checks.
 #
 # A PR gets the quick lane when the `e2e-gate` label is present or it touches the
 # gated paths (.github/scripts/cua_driver_e2e_gate_paths.py: any driver crate,
@@ -96,6 +100,7 @@ jobs:
       mode: ${{ steps.decide.outputs.mode }}
       reason: ${{ steps.decide.outputs.reason }}
       lanes: ${{ steps.decide.outputs.lanes }}
+      platform: ${{ steps.decide.outputs.platform }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -108,6 +113,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PLATFORM: ${{ needs.quick.outputs.driver_platform }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
@@ -123,13 +130,14 @@ jobs:
           # 60-minute timeout), full everywhere else.
           emit() {
             { echo "run=$1"; echo "mode=$2"; echo "reason=$3"; echo "lanes=${4:-full}"; } >> "$GITHUB_OUTPUT"
-            echo "gate: run=$1 mode=$2 lanes=${4:-full} ($3)"
+            echo "platform=${5:-all}" >> "$GITHUB_OUTPUT"
+            echo "gate: run=$1 mode=$2 lanes=${4:-full} platform=${5:-all} ($3)"
           }
           # The files two commits differ in, or nothing when that cannot be read in full: an API error on
           # any page, or 300 files, where the compare API stops listing them.
           compare_files() {
             local out
-            out=$(gh api --paginate "repos/$REPO/compare/$1...$2" --jq '.files[].filename' 2>/dev/null) || return 0
+            out=$(gh api --paginate "repos/$REPO/compare/$1...$2" --jq '.files[] | .filename, (.previous_filename // empty)' 2>/dev/null) || return 0
             (( $(grep -c . <<< "$out") < 300 )) || return 0
             printf '%s\n' "$out"
           }
@@ -174,6 +182,10 @@ jobs:
             if reason=$(release_skip); then
               emit false queue "$reason"; exit 0
             fi
+            # The base selector saw the complete --no-renames diff of this exact merge.
+            case "${PLATFORM:-}" in
+              linux|windows) emit true queue "platform source" queue "$PLATFORM"; exit 0 ;;
+            esac
             files=$(compare_files "$QUEUE_BASE" "$QUEUE_HEAD")
             if [[ -z "$files" || ! -f .github/scripts/cua_driver_e2e_gate_paths.py ]]; then
               emit true queue "merge queue, changed files unreadable" queue; exit 0
@@ -200,11 +212,19 @@ jobs:
             # Add the e2e-gate label to run the lanes on a release PR anyway.
             emit false pr "$reason"; exit 0
           fi
-          files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
+          # Never select just a hosted macOS job that a fork cannot dispatch.
+          case "${PLATFORM:-}" in
+            linux|windows) emit true pr "platform source" quick "$PLATFORM"; exit 0 ;;
+            macos)
+              if [[ "${SAME_REPO:-}" == true ]]; then
+                emit true pr "platform source" quick macos; exit 0
+              fi ;;
+          esac
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')
           if [[ ! -f .github/scripts/cua_driver_e2e_gate_paths.py ]]; then
             # Bootstrap: the base branch does not carry the path script until
             # this workflow merges. Label, schedule and release PRs still gate.
-            emit false pr "path script not on the default branch yet"; exit 0
+            emit true pr "path script not on the default branch yet" quick; exit 0
           fi
           matched=$(python3 .github/scripts/cua_driver_e2e_gate_paths.py <<< "$files" | head -n 5)
           if [[ -n "$matched" ]]; then
@@ -215,7 +235,7 @@ jobs:
   linux:
     name: "gate / Linux E2E"
     needs: [quick, decide]
-    if: ${{ !failure() && !cancelled() && needs.decide.outputs.run == 'true' && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && needs.decide.outputs.run == 'true' && needs.quick.outputs.skip != 'true' && (needs.decide.outputs.platform == 'all' || needs.decide.outputs.platform == 'linux') }}
     permissions:
       actions: read
       contents: read
@@ -229,17 +249,17 @@ jobs:
   windows:
     name: "gate / Windows E2E"
     needs: [quick, decide]
-    if: ${{ !failure() && !cancelled() && needs.decide.outputs.run == 'true' && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && needs.decide.outputs.run == 'true' && needs.quick.outputs.skip != 'true' && (needs.decide.outputs.platform == 'all' || needs.decide.outputs.platform == 'windows') }}
     permissions:
       actions: read
       contents: read
     uses: ./.github/workflows/e2e-rust-windows.yml
     with:
       ref: ${{ github.sha }}
-      # Queue: every lane but the shared Electron + Tauri one (up to 54 minutes), which the PR's
-      # quick lane ran and the full run after merge runs.
+      # Both hosts share a single build on Windows-only PRs. The full matrix
+      # keeps separate shards and includes the embedded WebView2 route.
       lane: ${{ needs.decide.outputs.lanes == 'quick' && 'shared' || needs.decide.outputs.lanes == 'queue' && 'native,capture,installer' || 'all' }}
-      harness_filter: ${{ needs.decide.outputs.lanes == 'quick' && 'electron' || '' }}
+      harness_filter: ${{ needs.decide.outputs.lanes == 'quick' && (needs.decide.outputs.platform == 'windows' && 'electron,tauri' || 'electron') || '' }}
 
   # Hosted macOS seeds TCC state, so it never runs on pull_request events
   # (the probe rejects them). PRs use `macos-pr` below instead.
@@ -262,7 +282,7 @@ jobs:
   macos-pr:
     name: "gate / macOS hosted E2E (dispatched)"
     needs: [quick, decide]
-    if: ${{ !failure() && !cancelled() && needs.decide.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && needs.decide.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.quick.outputs.skip != 'true' && (needs.decide.outputs.platform == 'all' || needs.decide.outputs.platform == 'macos') }}
     runs-on: ubuntu-latest
     # Hosted macOS runners queue for an hour or more under load, and the queue
     # time sits inside the dispatched run, so it counts against the wait below.
@@ -365,6 +385,8 @@ jobs:
         env:
           RUN: ${{ needs.decide.outputs.run }}
           LANES_SIZE: ${{ needs.decide.outputs.lanes }}
+          PLATFORM: ${{ needs.decide.outputs.platform }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           EVENT: ${{ github.event_name }}
           DECIDE: ${{ needs.decide.result }}
           LANES: ${{ toJSON(needs) }}
@@ -373,14 +395,33 @@ jobs:
           if [[ "$DECIDE" != success ]]; then
             echo "::error::gate decision job ${DECIDE}"; exit 1
           fi
-          if [[ "$RUN" != true ]]; then
+          if [[ "$RUN" == false ]]; then
             echo "Release-gate lanes not required for this change." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          bad=$(jq -r 'to_entries[] | select(.key != "decide") | select(.value.result != "success") | select((.key != "quick" or .value.result != "skipped" or env.EVENT == "pull_request" or env.EVENT == "merge_group") and (.key != "macos" or .value.result != "skipped" or (env.EVENT != "pull_request" and env.LANES_SIZE != "queue")) and (.key != "macos-pr" or .value.result != "skipped") and (.key != "browsers" or .value.result != "skipped" or (env.LANES_SIZE != "quick" and env.LANES_SIZE != "queue"))) | "\(.key)=\(.value.result)"' <<< "$LANES")
-          if [[ -n "$bad" ]]; then
-            echo "::error::release-gate lanes not green: $bad"; exit 1
-          fi
+          [[ "$RUN" == true ]] || { echo "::error::missing run decision"; exit 1; }
+          # A missing selector, an unexpected skip or any failed job fails the gate.
+          case "$EVENT/$LANES_SIZE/$PLATFORM" in
+            pull_request/quick/all)
+              required=(quick linux windows)
+              if [[ "$SAME_REPO" == true ]]; then required+=(macos-pr); fi ;;
+            pull_request/quick/macos)
+              [[ "$SAME_REPO" == true ]] || exit 1
+              required=(quick macos-pr) ;;
+            merge_group/queue/all) required=(quick linux windows) ;;
+            pull_request/quick/linux|pull_request/quick/windows|merge_group/queue/linux|merge_group/queue/windows)
+              required=(quick "$PLATFORM") ;;
+            push/full/all|schedule/full/all|workflow_dispatch/full/all)
+              required=(linux windows macos browsers) ;;
+            *) echo "::error::unexpected E2E selection"; exit 1 ;;
+          esac
+          for lane in "${required[@]}"; do
+            status=$(jq -r --arg lane "$lane" '.[$lane].result // "missing"' <<< "$LANES")
+            if [[ "$status" != success ]]; then
+              echo "::error::required lane $lane=$status"; exit 1
+            fi
+          done
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$LANES" >/dev/null
           echo "All release-gate lanes passed." | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Nightly and post-merge full runs: keep ONE tracking issue up to date (same

@@ -146,9 +146,18 @@ command -v ffprobe >/dev/null || { echo "ffprobe is required for E2E trajectory 
 command -v jq >/dev/null || { echo "jq is required for E2E ownership validation" >&2; exit 1; }
 
 if [[ "${BUILD_FIXTURES}" == 1 ]]; then
-  cargo build --release -p cua-driver \
-    "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
-    --manifest-path "${RUST_ROOT}/Cargo.toml"
+  if [[ "${CUA_E2E_PREBUILT_DRIVER:-0}" == 1 ]]; then
+    [[ ( "$SUITE" == native || "$SUITE" == capture ) && -z "${WAYLAND_DISPLAY:-}" && -x "$CUA_TEST_DRIVER_BIN" ]] ||
+      { echo "Expected the X11 desktop driver for $SUITE" >&2; exit 1; }
+  else
+    # Match the history installer's package set and Cargo configuration. Keep
+    # the Wayland portal feature independent of the default X11 install.
+    packages=(-p cua-driver)
+    if [[ "${RUN_SHARED_CHECKS}" == 1 && ${#CARGO_DRIVER_FEATURE_ARGS[@]} == 0 ]]; then
+      packages+=(-p cursor-theme-cli)
+    fi
+    (cd "${RUST_ROOT}" && cargo build --release "${packages[@]}" "${CARGO_DRIVER_FEATURE_ARGS[@]}")
+  fi
   case "${SUITE}" in
     shared)
       # Preflight and the foreground sentinel always use Electron.

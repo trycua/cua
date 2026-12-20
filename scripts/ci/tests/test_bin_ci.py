@@ -218,6 +218,18 @@ class Hook(unittest.TestCase):
         self.assertEqual(out.returncode, 3)
         self.assertIn("guard-ran", out.stdout)
 
+    def test_quick_hook_default_and_explicit_override(self):
+        ci.install_hook(force=False, quick=True)
+        stub = self.repo / "bin/ci"
+        stub.parent.mkdir()
+        stub.write_text('#!/bin/sh\necho "$@"\n')
+        stub.chmod(0o755)
+        for override, expected in [("", "--quick"), ("--full", "--full")]:
+            out = subprocess.run(sh_script(self.hooks / "pre-push"), cwd=self.repo,
+                                 env={**os.environ, "CUA_LOCAL_CI_ARGS": override, "CUA_SKIP_LOCAL_CI": "0"},
+                                 input="refs/heads/x 1 refs/heads/x 0\n", text=True, capture_output=True, check=True)
+            self.assertEqual(out.stdout.strip(), "--hook " + expected)
+
     def test_skip_variable(self):
         ci.install_hook(force=False)
         out = subprocess.run(sh_script(self.hooks / "pre-push") + ["origin", "url"], input="", capture_output=True, text=True,

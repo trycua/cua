@@ -326,16 +326,17 @@ if body is None:
     sys.exit(1)
 if jq is None:
     print(json.dumps(body))
-elif jq == ".files[].filename":
-    print("\\n".join(f["filename"] for f in body["files"]))
-elif jq == ".[].filename":
-    print("\\n".join(f["filename"] for f in body))
+elif jq in (".files[] | .filename, (.previous_filename // empty)", ".[] | .filename, (.previous_filename // empty)"):
+    for f in body["files"] if jq.startswith(".files") else body:
+        print(f["filename"])
+        if "previous_filename" in f:
+            print(f["previous_filename"])
 else:
     sys.exit(f"unsupported jq {jq}")
 """
 
 
-def run_decide(event, responses, *, cwd=ROOT):
+def run_decide(event, responses, *, cwd=ROOT, **extra):
     """Run the workflow's decide step with a `gh` stub that answers from `responses`."""
     with tempfile.TemporaryDirectory() as d:
         fixtures = Path(d) / "responses.json"
@@ -347,10 +348,62 @@ def run_decide(event, responses, *, cwd=ROOT):
         out.touch()
         env = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(out),
                "GITHUB_REF_NAME": "main", "GH_STUB_RESPONSES": str(fixtures), "PR_DRAFT": "false",
-               "PR_LABELS": "[]", **env_for(event)}
+               "PR_LABELS": "[]", **env_for(event), **extra}
         res = subprocess.run(["bash", "-c", decide_step_script()], cwd=cwd, env=env, capture_output=True, text=True)
         assert res.returncode == 0, res.stderr
         return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+class PlatformGate(unittest.TestCase):
+    def test_scope_applies_only_to_runnable_lanes(self):
+        for event in EVENTS:
+            for platform in ("linux", "windows", "macos"):
+                path = f"libs/cua-driver/rust/crates/platform-{platform}/src/input.rs"
+                out = run_decide(event, world(event, files=[path]), PLATFORM=platform, SAME_REPO="true")
+                self.assertEqual(out["run"], "true")
+                full = event == "push" or (platform == "macos" and event == "merge_group")
+                self.assertEqual(out["platform"], "all" if full else platform)
+                self.assertEqual(out["lanes"], {"push": "full", "pull_request": "quick", "merge_group": "queue"}[event])
+
+    def test_label_fork_and_rename_fallbacks(self):
+        event = "pull_request"
+        responses = world(event, files=["libs/cua-driver/rust/crates/platform-macos/src/input.rs"])
+        for extra in ({"PLATFORM": "macos", "SAME_REPO": "false"},
+                      {"PLATFORM": "linux", "PR_LABELS": '["e2e-gate"]'}, {}):
+            self.assertEqual(run_decide(event, responses, **extra)["platform"], "all")
+        responses = world(event, files=["docs/moved.md"])
+        responses[f"repos/{REPO}/pulls/{PR}/files?per_page=100&page=1"][0]["previous_filename"] = (
+            "libs/cua-driver/rust/crates/cua-driver-core/src/input.rs"
+        )
+        self.assertEqual(run_decide(event, responses)["run"], "true")
+
+    def test_result_rejects_missing_required_lanes_and_unexpected_failures(self):
+        import yaml
+        script = yaml.safe_load(GATE)["jobs"]["result"]["steps"][0]["run"]
+        for event, size, platform, required in (
+            ("pull_request", "quick", "linux", ["quick", "linux"]),
+            ("pull_request", "quick", "windows", ["quick", "windows"]),
+            ("pull_request", "quick", "macos", ["quick", "macos-pr"]),
+            ("pull_request", "quick", "all", ["quick", "linux", "windows", "macos-pr"]),
+            ("merge_group", "queue", "windows", ["quick", "windows"]),
+            ("merge_group", "queue", "all", ["quick", "linux", "windows"]),
+            ("push", "full", "all", ["linux", "windows", "macos", "browsers"]),
+        ):
+            lanes = {key: {"result": "success" if key in required else "skipped"}
+                     for key in ("linux", "windows", "quick", "macos", "macos-pr", "browsers")}
+
+            def check():
+                env = dict(os.environ, EVENT=event, LANES_SIZE=size, PLATFORM=platform, SAME_REPO="true",
+                           DECIDE="success", RUN="true", LANES=json.dumps(lanes), GITHUB_STEP_SUMMARY=os.devnull)
+                return subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
+
+            self.assertEqual(check(), 0, (event, platform))
+            for lane in required:
+                lanes[lane]["result"] = "skipped"
+                self.assertNotEqual(check(), 0, (event, platform, lane))
+                lanes[lane]["result"] = "success"
+            lanes["browsers"]["result"] = "failure"
+            self.assertNotEqual(check(), 0)
 
 
 class ReleasePleaseSkipInTheWorkflow(unittest.TestCase):

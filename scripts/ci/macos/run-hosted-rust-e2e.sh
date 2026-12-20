@@ -551,6 +551,9 @@ WATCHDOG_PID=$!
 
 export CUA_E2E_INSTALLED_DRIVER_BIN="${INSTALLED_BIN}"
 export CUA_E2E_MACOS_DAEMON_SOCKET="${DAEMON_SOCKET}"
+# install-local already built this exact SHA in the job's fresh target dir.
+# The signed daemon is running and its source SHA was checked above.
+export CUA_E2E_SKIP_BUILD=1
 export CUA_E2E_FRESH_FIXTURE_STATE=1
 mark_phase "matrix-${LANE}"
 echo "[E2E] Running hosted macOS ${LANE} lane"

@@ -81,7 +81,8 @@ concurrency:
 jobs:
   quick:
     name: quick
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    # The release gate already ran quick before calling this workflow.
+    if: inputs.ref == '' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     uses: ./.github/workflows/ci-quick.yml
 
   source:
@@ -108,7 +109,7 @@ jobs:
           echo "sha=${sha,,}" >> "$GITHUB_OUTPUT"
 
   verify-skill:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == '' || inputs.lane == 'verify') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && (inputs.lane == '' || inputs.lane == 'verify') && needs.quick.outputs.skip != 'true' && needs.quick.outputs.driver_platform != 'windows' && needs.quick.outputs.driver_platform != 'macos' }}
     name: "Linux / verification skill proof"
     needs: [quick, source]
     runs-on: ubuntu-latest
@@ -125,6 +126,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-e2e-shared
           save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
@@ -180,6 +182,7 @@ jobs:
       # so its release driver and Tauri units missed on every run.
       - uses: ./.github/actions/rust-cache
         with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-e2e-shared
           # Tauri also builds the Electron preflight fixture. Let it warm the full cache.
@@ -210,7 +213,11 @@ jobs:
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
         with:
           name: rust-linux-shared-${{ matrix.shard.name }}
-          path: artifacts/cua-driver/linux
+          # The isolated history install contains copies of the driver, not evidence.
+          path: |
+            artifacts/cua-driver/linux
+            !artifacts/cua-driver/linux/history-product-home/packages/**
+            !artifacts/cua-driver/linux/history-product-bin/**
           if-no-files-found: ignore
           compression-level: 0
           retention-days: 14
@@ -218,21 +225,32 @@ jobs:
   native:
     if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'native') && needs.quick.outputs.skip != 'true' }}
     name: "Linux / GTK3 + GTK4 native harnesses"
-    needs: [quick, source]
+    needs: [quick, source, installer]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
+      CUA_E2E_PREBUILT_DRIVER: ${{ inputs.lane == 'all' && '1' || '0' }}
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
+      - name: Restore this run's desktop driver
+        if: inputs.lane == 'all'
+        uses: ./.github/actions/download-fresh-artifact
+        with:
+          name: desktop-linux-${{ needs.source.outputs.sha }}
+          path: libs/cua-driver/rust/target/release
+      - name: Restore executable mode
+        if: inputs.lane == 'all'
+        run: chmod +x libs/cua-driver/rust/target/release/cua-driver
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
-          key: e2e-native
-          save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+          shared-key: cua-driver-e2e-shared
+          save-if: "false"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -268,21 +286,32 @@ jobs:
   capture:
     if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'capture') && needs.quick.outputs.skip != 'true' }}
     name: "Linux / capture and desktop scope"
-    needs: [quick, source]
+    needs: [quick, source, installer]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
+      CUA_E2E_PREBUILT_DRIVER: ${{ inputs.lane == 'all' && '1' || '0' }}
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
+      - name: Restore this run's desktop driver
+        if: inputs.lane == 'all'
+        uses: ./.github/actions/download-fresh-artifact
+        with:
+          name: desktop-linux-${{ needs.source.outputs.sha }}
+          path: libs/cua-driver/rust/target/release
+      - name: Restore executable mode
+        if: inputs.lane == 'all'
+        run: chmod +x libs/cua-driver/rust/target/release/cua-driver
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
-          key: e2e-capture
-          save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+          shared-key: cua-driver-e2e-shared
+          save-if: "false"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -330,9 +359,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
-          key: e2e-installer
-          save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+          shared-key: cua-driver-e2e-shared
+          save-if: "false"
       - name: Install Rust build dependencies
         uses: ./.github/actions/apt-install
         with:
@@ -367,6 +397,15 @@ jobs:
           "$installed" --socket "$socket" call get_config '{}' \
             | tee "$RUNNER_TEMP/cua-driver-local-config.json"
           grep -Fq "$CUA_DRIVER_SOURCE_SHA" "$RUNNER_TEMP/cua-driver-local-config.json"
+      - name: Share the exact desktop driver for native and capture
+        if: inputs.lane == 'all'
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: desktop-linux-${{ needs.source.outputs.sha }}
+          path: libs/cua-driver/rust/target/release/cua-driver
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Upload installer evidence
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
@@ -479,7 +518,7 @@ jobs:
     # combined with the lane=='all' check this keeps certification fail-closed
     # against both lane failures and diagnostic-lane dispatches. Manual
     # dispatches and release-gate calls certify the same complete matrix.
-    if: ${{ !failure() && !cancelled() && inputs.lane == 'all' && inputs.harness_filter == '' && inputs.cell_filter == '' && needs.source.result == 'success' && needs.shared.result == 'success' && needs.native.result == 'success' && needs.capture.result == 'success' && needs.installer.result == 'success' && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && inputs.lane == 'all' && github.event_name != 'merge_group' && github.event_name != 'pull_request' && inputs.harness_filter == '' && inputs.cell_filter == '' && needs.source.result == 'success' && needs.shared.result == 'success' && needs.native.result == 'success' && needs.capture.result == 'success' && needs.installer.result == 'success' && needs.quick.outputs.skip != 'true' }}
     needs: [quick, source, shared, native, capture, installer]
     name: "Linux / canonical certification"
     runs-on: ubuntu-latest

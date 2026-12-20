@@ -83,21 +83,37 @@ Remove-Item Env:CUA_E2E_EXPECTED_MIN_CELLS -ErrorAction SilentlyContinue
 if ($shared -and [string]::IsNullOrWhiteSpace($env:CUA_E2E_CELL_FILTER)) {
     if ($env:CUA_E2E_SHARED_SHARD -in @("electron", "tauri")) {
         $env:CUA_E2E_EXPECTED_MIN_CELLS = "40"
-    } elseif ([string]::IsNullOrWhiteSpace($env:CUA_E2E_HARNESS_FILTER)) {
+    } elseif ([string]::IsNullOrWhiteSpace($env:CUA_E2E_HARNESS_FILTER) -or
+              ((Test-HarnessWanted "electron") -and (Test-HarnessWanted "tauri"))) {
         $env:CUA_E2E_EXPECTED_MIN_CELLS = "80"
     }
 }
 
 if (-not $NoBuild) {
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & cargo build --release -p cua-driver --manifest-path (Join-Path $rustRoot "Cargo.toml")
-        $buildExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
+    if ($env:CUA_E2E_PREBUILT_DRIVER -eq "1") {
+        if ($suite -notin @("native", "capture") -or -not (Test-Path -LiteralPath $env:CUA_TEST_DRIVER_BIN -PathType Leaf)) {
+            throw "Expected the desktop driver for $suite"
+        }
+    } else {
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            # Match install-local.ps1's directory (including .cargo/config.toml)
+            # and package set so the later isolated history install reuses this link.
+            $packages = @("-p", "cua-driver")
+            if ($runSharedChecks) { $packages += @("-p", "cua-driver-uia", "-p", "cursor-theme-cli") }
+            Push-Location $rustRoot
+            try {
+                & cargo build --release @packages
+                $buildExit = $LASTEXITCODE
+            } finally {
+                Pop-Location
+            }
+        } finally {
+            $ErrorActionPreference = $previousPreference
+        }
+        if ($buildExit -ne 0) { throw "Rust driver build failed" }
     }
-    if ($buildExit -ne 0) { throw "Rust driver build failed" }
     $fixtureTargets = switch ($suite) {
         # Preflight and the foreground sentinel always use Electron.
         "shared" {

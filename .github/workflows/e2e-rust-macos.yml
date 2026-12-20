@@ -220,6 +220,7 @@ jobs:
         id: rust-cache
         uses: ./.github/actions/rust-cache
         with:
+          fast-link: ${{ github.event_name == 'workflow_dispatch' && inputs.quick && inputs.mode == 'hosted' }}
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-macos-e2e-${{ matrix.shard.lane == 'browser' && 'browser' || 'desktop' }}
           save-always: "true"

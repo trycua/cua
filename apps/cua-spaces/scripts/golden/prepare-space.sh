@@ -605,6 +605,15 @@ defaults write com.unity3d.UnityEditor5.x MCPForUnity.HttpUrl -string "http://12
 echo "wrote MCP-for-Unity + FishNet EditorPrefs"
 
 # --------------------------------------------------------------------------
+# 5. Browsers: no first-run / sign-in / default-browser / Safe Storage panel.
+# --------------------------------------------------------------------------
+# Policy and Keychain items survive the browser self-updating over the wrapper
+# flags install-chrome.sh adds; see browser-first-run.sh for the full list.
+if [ -x "$HOME/.cua/browser-first-run.sh" ]; then
+  "$HOME/.cua/browser-first-run.sh" 2>&1 | sed 's/^/  browser: /'
+fi
+
+# --------------------------------------------------------------------------
 # 6. Applications are NOT launched here.
 # --------------------------------------------------------------------------
 # This section used to launch Unity Hub and Blender at every boot of every

@@ -10,7 +10,7 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 
 use super::impl_::{
-    is_chromium_browser_target, restore_foreground_polling_best_effort, split_launchable_target,
+    is_chromium_browser_target, restore_foreground_after_launch, split_launchable_target,
 };
 
 /// Index of the first URL not already consumed as the primary shell target.
@@ -259,6 +259,7 @@ impl Tool for LaunchAppTool {
         // for the multi-threaded tokio runtime if held across `.await`.
         let foreground_before_addr: usize =
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize };
+        let hwnds_before_launch = std::sync::Arc::new(super::impl_::top_level_hwnds());
 
         // Pure-function decision on whether to fire the post-launch
         // restore. Shape mirrors the resolved params — see
@@ -715,9 +716,10 @@ impl Tool for LaunchAppTool {
             let spawned_pid_for_restore = pid;
             let target_foreground_addr = foreground_before_addr;
             tokio::spawn(async move {
-                restore_foreground_polling_best_effort(
+                restore_foreground_after_launch(
                     target_foreground_addr,
                     spawned_pid_for_restore,
+                    hwnds_before_launch,
                 )
                 .await;
             });

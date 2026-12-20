@@ -675,7 +675,7 @@ fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
     )
 }
 
-fn parse_windows_command_line(command_line: &str) -> Vec<String> {
+pub(crate) fn parse_windows_command_line(command_line: &str) -> Vec<String> {
     let chars = command_line.chars().collect::<Vec<_>>();
     let mut args = Vec::new();
     let mut index = 0;

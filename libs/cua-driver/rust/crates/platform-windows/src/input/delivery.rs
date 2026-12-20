@@ -409,10 +409,11 @@ fn refusal_with_cause(
 ///
 /// This is a 5-point `WindowFromPoint` sampling heuristic (reusing
 /// `capture::sample_window_visibility`) rather than full z-order region
-/// subtraction, and it does not inspect launch flags: driver-launched Chromium
-/// windows started with `--disable-features=CalculateNativeWinOcclusion` are
-/// treated the same. Erring toward occluded is safe because no input is sent
-/// and the caller is told to uncover the window.
+/// subtraction. Windows whose owning process was started with
+/// `--disable-features=CalculateNativeWinOcclusion` (as `launch_app` does) keep
+/// rendering and accepting UIA writes while covered, so they are exempt.
+/// Erring toward occluded is safe because no input is sent and the caller is
+/// told to uncover the window.
 pub fn chromium_window_is_occluded(hwnd: u64) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -428,14 +429,77 @@ pub fn chromium_window_is_occluded(hwnd: u64) -> bool {
     if !crate::input::is_chromium_target_window(root.0 as u64) {
         return false;
     }
-    if !unsafe { IsWindowVisible(root) }.as_bool()
+    let occluded = !unsafe { IsWindowVisible(root) }.as_bool()
         || unsafe { IsIconic(root) }.as_bool()
         || crate::win32::windows::window_is_cloaked(root) == Some(true)
-    {
-        return true;
+        || unsafe { crate::capture::sample_window_visibility(root) }
+            .is_some_and(|(exposed, _)| exposed == 0);
+    occluded && !window_process_disables_native_occlusion(root)
+}
+
+fn window_process_disables_native_occlusion(root: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
+    use windows::Win32::Foundation::{CloseHandle, UNICODE_STRING};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    const PROCESS_COMMAND_LINE_INFORMATION: PROCESSINFOCLASS = PROCESSINFOCLASS(60);
+
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
+    if pid == 0 {
+        return false;
     }
-    unsafe { crate::capture::sample_window_visibility(root) }
-        .is_some_and(|(exposed, _)| exposed == 0)
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return false;
+    };
+    let command_line = (|| {
+        let mut needed = 0u32;
+        let _ = unsafe {
+            NtQueryInformationProcess(
+                process,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if (needed as usize) < std::mem::size_of::<UNICODE_STRING>() {
+            return None;
+        }
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if status.is_err() {
+            return None;
+        }
+        let text = unsafe { &*buffer.as_ptr().cast::<UNICODE_STRING>() };
+        if text.Buffer.is_null() {
+            return None;
+        }
+        let units =
+            unsafe { std::slice::from_raw_parts(text.Buffer.0, usize::from(text.Length) / 2) };
+        Some(String::from_utf16_lossy(units))
+    })();
+    let _ = unsafe { CloseHandle(process) };
+    command_line.is_some_and(|line| {
+        args_disable_native_occlusion(&crate::browser_platform::parse_windows_command_line(&line))
+    })
+}
+
+fn args_disable_native_occlusion(args: &[String]) -> bool {
+    args.iter()
+        .filter_map(|arg| arg.strip_prefix("--disable-features="))
+        .flat_map(|features| features.split(','))
+        .any(|feature| feature.trim() == "CalculateNativeWinOcclusion")
 }
 
 /// Build the structured `background_occluded` refusal for an occluded
@@ -469,6 +533,32 @@ pub fn background_occluded_chromium_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn occlusion_disabled(command_line: &str) -> bool {
+        args_disable_native_occlusion(&crate::browser_platform::parse_windows_command_line(
+            command_line,
+        ))
+    }
+
+    #[test]
+    fn native_occlusion_exemption_requires_the_exact_disabled_feature() {
+        assert!(occlusion_disabled(
+            "chrome.exe --disable-features=CalculateNativeWinOcclusion"
+        ));
+        assert!(occlusion_disabled(
+            "chrome.exe --disable-features=Foo,CalculateNativeWinOcclusion"
+        ));
+        assert!(occlusion_disabled(
+            r#"chrome.exe "--disable-features=Foo, CalculateNativeWinOcclusion""#
+        ));
+        assert!(!occlusion_disabled("chrome.exe --no-first-run"));
+        assert!(!occlusion_disabled(
+            "chrome.exe --disable-features=CalculateNativeWinOcclusionV2"
+        ));
+        assert!(!occlusion_disabled(
+            "chrome.exe --enable-features=CalculateNativeWinOcclusion"
+        ));
+    }
 
     #[test]
     fn detects_tk_toplevel_classes_without_matching_unrelated_windows() {

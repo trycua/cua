@@ -98,6 +98,82 @@ pub fn parse_legacy_click_input(
     parse_typed_input("click", Value::Object(projected))
 }
 
+/// Parse an optional `max_image_dimension` long-edge cap (`0` or omitted => `None`).
+///
+/// Rejects negative numbers, non-integers, and values above `u32::MAX` with a
+/// typed `invalid_arguments` refusal instead of silently ignoring them.
+pub fn parse_optional_max_image_dimension(
+    tool_name: &str,
+    args: &Value,
+) -> Result<Option<u32>, ToolResult> {
+    match args.get("max_image_dimension") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => match value.as_u64().and_then(|dim| u32::try_from(dim).ok()) {
+            Some(0) => Ok(None),
+            Some(cap) => Ok(Some(cap)),
+            None => {
+                let detail = format!(
+                    "max_image_dimension must be an integer from 0 to {}, got {value}",
+                    u32::MAX
+                );
+                Err(
+                    ToolResult::error(format!("{tool_name}: {detail}")).with_structured(json!({
+                        "code": "invalid_arguments",
+                        "tool": tool_name,
+                        "detail": detail,
+                    })),
+                )
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod max_image_dimension_tests {
+    use super::parse_optional_max_image_dimension;
+    use serde_json::json;
+
+    #[test]
+    fn parses_absent_null_zero_and_positive_caps_and_rejects_invalid_values() {
+        assert_eq!(
+            parse_optional_max_image_dimension("zoom", &json!({})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_optional_max_image_dimension("zoom", &json!({"max_image_dimension": null}))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_optional_max_image_dimension("zoom", &json!({"max_image_dimension": 0})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_optional_max_image_dimension("zoom", &json!({"max_image_dimension": 1568}))
+                .unwrap(),
+            Some(1568)
+        );
+        for invalid in [
+            json!(-1),
+            json!(1.5),
+            json!("1568"),
+            json!(true),
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            let err = parse_optional_max_image_dimension(
+                "zoom",
+                &json!({"max_image_dimension": invalid}),
+            )
+            .unwrap_err();
+            assert_eq!(err.is_error, Some(true));
+            assert_eq!(
+                err.structured_content.as_ref().unwrap()["code"],
+                "invalid_arguments"
+            );
+        }
+    }
+}
+
 /// Remove transport-reserved arguments supplied by a public caller. Trusted
 /// ingress code calls this before injecting session or approval context, so a
 /// tool request cannot forge underscore-prefixed transport evidence.

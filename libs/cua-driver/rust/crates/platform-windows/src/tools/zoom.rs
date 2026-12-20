@@ -34,7 +34,8 @@ impl Tool for ZoomTool {
                 Corners, not a size: x1,y1 is the top-left and x2,y2 the bottom-right (x,y,width,height is also accepted and converted). \
                 Coordinates `x1, y1, x2, y2` are in the same pixel space as the screenshot \
                 returned by `get_window_state` (i.e. the resized image if `max_image_dimension` \
-                is active). The maximum zoom region width is 500 px in scaled-image coordinates.\n\n\
+                is active). The maximum zoom region width is 500 px in scaled-image coordinates, \
+                and optional `max_image_dimension` also caps the output JPEG's long edge (0 = no extra cap).\n\n\
                 A 20% padding is automatically added on every side of the requested region so \
                 the target remains visible even if the caller's coordinates are slightly off.\n\n\
                 After a zoom, pass `from_zoom=true` to click/type_text to auto-translate \
@@ -53,7 +54,8 @@ impl Tool for ZoomTool {
                     "x1":{"type":"number","description":"Left edge of the region (resized-image pixels)."},
                     "y1":{"type":"number","description":"Top edge of the region (resized-image pixels)."},
                     "x2":{"type":"number","description":"Right edge of the region (resized-image pixels)."},
-                    "y2":{"type":"number","description":"Bottom edge of the region (resized-image pixels)."}
+                    "y2":{"type":"number","description":"Bottom edge of the region (resized-image pixels)."},
+                    "max_image_dimension": cua_driver_core::tool_schema::zoom_max_image_dimension_schema()
                 },"additionalProperties":false
             }),
             // Swift annotation: idempotent: false.
@@ -92,6 +94,12 @@ impl Tool for ZoomTool {
             ));
         }
 
+        let max_image_dimension =
+            match cua_driver_core::tool_args::parse_optional_max_image_dimension("zoom", &args) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+
         // Issue #1880: the caller's coordinates are in the (possibly downscaled)
         // screenshot space of the last `get_window_state` call, but the crop below
         // runs on a fresh native-resolution capture. Scale by the stored resize
@@ -116,7 +124,15 @@ impl Tool for ZoomTool {
         let state = self.state.clone();
         let result = tokio::task::spawn_blocking(move || {
             let png = crate::capture::screenshot_window_bytes(hwnd)?;
-            cursor_overlay::capture_utils::crop_png_to_jpeg(&png, nx1, ny1, nx2, ny2, 500)
+            cursor_overlay::capture_utils::crop_png_to_jpeg_with_max_dim(
+                &png,
+                nx1,
+                ny1,
+                nx2,
+                ny2,
+                500,
+                max_image_dimension,
+            )
         })
         .await;
 
@@ -129,7 +145,8 @@ impl Tool for ZoomTool {
                         screenshot,
                         origin_x: crop.origin_x,
                         origin_y: crop.origin_y,
-                        scale_inv: crop.scale_inv,
+                        scale_inv_x: crop.scale_inv_x,
+                        scale_inv_y: crop.scale_inv_y,
                     },
                 ) {
                     return refusal;
@@ -176,6 +193,33 @@ mod snapshot_coordinate_tests {
         let required = tool.def().input_schema["required"].as_array().unwrap();
         assert!(!required.iter().any(|field| field == "pid"));
         assert!(tool.def().input_schema["properties"].get("pid").is_some());
+        let cap = &tool.def().input_schema["properties"]["max_image_dimension"];
+        assert_eq!(cap["type"], "integer");
+        assert_eq!(cap["minimum"], 0);
+    }
+
+    #[tokio::test]
+    async fn invoke_rejects_invalid_max_image_dimension_before_snapshot_lookup() {
+        let tool = ZoomTool {
+            state: ToolState::new(None),
+        };
+        for invalid in [serde_json::json!(-1), serde_json::json!("1568")] {
+            let res = tool
+                .invoke(serde_json::json!({
+                    "window_id": 1,
+                    "x1": 0,
+                    "y1": 0,
+                    "x2": 100,
+                    "y2": 100,
+                    "max_image_dimension": invalid,
+                }))
+                .await;
+            assert_eq!(res.is_error, Some(true));
+            assert_eq!(
+                res.structured_content.as_ref().unwrap()["code"],
+                "invalid_arguments"
+            );
+        }
     }
 
     #[test]

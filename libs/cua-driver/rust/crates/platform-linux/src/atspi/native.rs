@@ -6620,6 +6620,50 @@ where
     Ok(())
 }
 
+/// The `ActionProxy` and index of the action that scrolls `proxies`' element
+/// in `direction`, if it has one.
+async fn directional_scroll_action<'a>(
+    proxies: &atspi::proxy::proxy_ext::Proxies<'a>,
+    direction: &str,
+) -> Option<(atspi::proxy::action::ActionProxy<'a>, i32)> {
+    let wanted = match direction {
+        "up" => ["scrollup", "scrollbackward"],
+        "left" => ["scrollleft", "scrollbackward"],
+        "right" => ["scrollright", "scrollforward"],
+        _ => ["scrolldown", "scrollforward"],
+    };
+    let action = proxies.action().await.ok()?;
+    let count = call(action.n_actions())
+        .await
+        .and_then(|result| result.ok())
+        .unwrap_or(0);
+    for action_index in 0..count {
+        if let Some(Ok(name)) = call(action.get_name(action_index)).await {
+            let normalized: String = name
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .flat_map(|ch| ch.to_lowercase())
+                .collect();
+            if wanted.iter().any(|candidate| *candidate == normalized) {
+                return Some((action, action_index));
+            }
+        }
+    }
+    None
+}
+
+/// `target`'s ancestors, nearest first, from the walk's [`true_parents`]:
+/// the chain stops at its top-level, never crossing into another frame.
+fn ancestor_chain(parents: &[Option<usize>], target: usize) -> Vec<usize> {
+    let mut ancestors = Vec::new();
+    let mut next = parents.get(target).copied().flatten();
+    while let Some(index) = next {
+        ancestors.push(index);
+        next = parents.get(index).copied().flatten();
+    }
+    ancestors
+}
+
 fn descendant_indices(depths: impl Iterator<Item = usize>, target: usize) -> Vec<usize> {
     let depths: Vec<_> = depths.collect();
     ((target + 1)..depths.len())
@@ -6689,6 +6733,29 @@ impl PageMotion {
 mod page_scroll_tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn ancestors_are_the_true_parent_chain_nearest_first() {
+        let parents = |nodes: &[(usize, usize)]| {
+            let mut chain = ParentChain::default();
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(pos, (depth, frame))| chain.next(pos, *depth, *frame))
+                .collect::<Vec<_>>()
+        };
+        // 0 frame, 1 document, 2 section, 3 sibling button, 4 target button.
+        let page = parents(&[(0, 0), (1, 0), (2, 0), (3, 0), (3, 0)]);
+        assert_eq!(ancestor_chain(&page, 4), vec![2, 1, 0]);
+        // A sibling subtree before the target is not an ancestor.
+        let sibling = parents(&[(0, 0), (1, 0), (2, 0), (3, 0), (1, 0), (2, 0)]);
+        assert_eq!(ancestor_chain(&sibling, 5), vec![4, 0]);
+        // Ancestry never crosses into an earlier top-level frame.
+        let frames = parents(&[(0, 0), (1, 0), (2, 0), (1, 1), (2, 1)]);
+        assert_eq!(ancestor_chain(&frames, 4), vec![3]);
+        assert!(ancestor_chain(&page, 0).is_empty());
+        assert!(ancestor_chain(&page, 9).is_empty());
+    }
 
     #[test]
     fn probes_are_bounded_descendants_in_preorder() {
@@ -6888,10 +6955,12 @@ async fn sample_page_probes(
     Ok(sample)
 }
 
-/// Invoke the original target's semantic actions, pacing multi-page requests
-/// with descendant motion. `Err` means no mutation was attempted; an incomplete
-/// `ScrollProgress` preserves uncertainty after an attempted mutation. An
-/// identity the fresh walk no longer has is [`CachedElementGone`].
+/// Invoke the original target's semantic scroll action, its Value, or else
+/// the nearest ancestor's scroll action, pacing multi-page requests with the
+/// scrolled node's descendant motion. `Err` means no mutation was attempted;
+/// an incomplete `ScrollProgress` preserves uncertainty after an attempted
+/// mutation. An identity the fresh walk no longer has is
+/// [`CachedElementGone`].
 pub fn scroll_element(
     pid: u32,
     element: &WindowElement,
@@ -6917,52 +6986,48 @@ pub fn scroll_element(
                 )
                 .into(),
             })?;
-            let proxies = target
+            let target_proxies = target
                 .acc
                 .proxies()
                 .await
                 .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let wanted = match direction {
-                "up" => ["scrollup", "scrollbackward"],
-                "left" => ["scrollleft", "scrollbackward"],
-                "right" => ["scrollright", "scrollforward"],
-                _ => ["scrolldown", "scrollforward"],
-            };
-            let mut selected = None;
-            let mut action_proxy = None;
-            if let Ok(action) = proxies.action().await {
-                let count = call(action.n_actions())
-                    .await
-                    .and_then(|result| result.ok())
-                    .unwrap_or(0);
-                for action_index in 0..count {
-                    if let Some(Ok(name)) = call(action.get_name(action_index)).await {
-                        let normalized: String = name
-                            .chars()
-                            .filter(|ch| ch.is_ascii_alphanumeric())
-                            .flat_map(|ch| ch.to_lowercase())
-                            .collect();
-                        if wanted.iter().any(|candidate| *candidate == normalized) {
-                            selected = Some(action_index);
-                            break;
-                        }
+            let target_index = visited
+                .iter()
+                .position(|node| std::ptr::eq(node, target))
+                .expect("target found in this walk");
+            // The element's own directional scroll action, else its Value
+            // (a scroll bar or slider), else the nearest ancestor that scrolls
+            // in that direction: what a wheel turned over the element moves.
+            // Chromium gives a page's controls no scroll actions of their own;
+            // only the document and scrollable regions carry them.
+            let mut host = None;
+            if let Some(found) = directional_scroll_action(&target_proxies, direction).await {
+                host = Some((target_index, target_proxies.clone(), found));
+            } else if !target.has_value {
+                for index in ancestor_chain(&true_parents(&visited), target_index) {
+                    let Some(Ok(proxies)) = call(visited[index].acc.proxies()).await else {
+                        continue;
+                    };
+                    if let Some(found) = directional_scroll_action(&proxies, direction).await {
+                        dlog!(
+                            "scroll_element: element has no scroll route; scrolling ancestor {index}"
+                        );
+                        host = Some((index, proxies, found));
+                        break;
                     }
                 }
-                action_proxy = Some(action);
             }
 
-            if let (Some(action), Some(action_index)) = (action_proxy, selected) {
+            if let Some((host_index, proxies, (action, action_index))) = host {
                 let mut observation = None;
                 if by == cua_driver_contract::ScrollBy::Page && amount > 1 {
+                    // Probe the node that actually scrolls: its descendants
+                    // move relative to its own extents.
                     let component = proxies.component().await?;
-                    let target_index = visited
-                        .iter()
-                        .position(|node| std::ptr::eq(node, target))
-                        .unwrap();
                     let mut probes = Vec::new();
                     // Fix probe identities before dispatch; never replace vanished descendants.
                     for index in
-                        descendant_indices(visited.iter().map(|node| node.depth), target_index)
+                        descendant_indices(visited.iter().map(|node| node.depth), host_index)
                     {
                         if !visited[index].has_component {
                             continue;
@@ -7027,7 +7092,7 @@ pub fn scroll_element(
             }
 
             if target.has_value {
-                let value = proxies
+                let value = target_proxies
                     .value()
                     .await
                     .map_err(|e| anyhow!("Value interface unavailable: {e}"))?;
@@ -7065,7 +7130,8 @@ pub fn scroll_element(
             }
 
             Err(anyhow!(
-                "the element exposes neither directional scroll actions nor Value"
+                "neither the element nor any ancestor exposes a directional scroll action, \
+                 and the element has no Value"
             ))
         },
         || Err(anyhow!("scroll_element timed out for pid {pid}")),

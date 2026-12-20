@@ -19,6 +19,7 @@
 //! Win32-only so the unit tests don't depend on UIA initialisation.
 
 use anyhow::{bail, Result};
+use cua_driver_core::desktop_state::{desktop, Dispatch};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
@@ -28,12 +29,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     VIRTUAL_KEY,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowTextW,
     GetWindowThreadProcessId, IsChild, IsWindow, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN,
     WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 use crate::typing_turn::{restores_previous, ForegroundNotRestored, TypingTurn};
 use crate::win32::{foreground_matches_target_or_owned_window, windows::ForegroundTarget};
@@ -327,16 +328,9 @@ fn focused_descendant(parent: HWND) -> Option<HWND> {
 /// short interval.
 pub fn wait_for_focused_descendant(hwnd: u64, timeout: Duration) -> Option<u64> {
     let parent = HWND(hwnd as *mut _);
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(target) = focused_descendant(parent) {
-            return Some(target.0 as usize as u64);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        sleep(Duration::from_millis(10));
-    }
+    desktop().until(Instant::now() + timeout, |_| {
+        focused_descendant(parent).map(|target| target.0 as u64)
+    })
 }
 
 /// Post a Unicode character as WM_CHAR.
@@ -715,6 +709,7 @@ pub fn send_key_synthesized_after_focus(
     }
 
     with_confirmed_foreground(target, "key delivery", focus, |_, _, turn| unsafe {
+        Dispatch::current().admit()?;
         let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
         if sent > 0 {
             *turn = TypingTurn::Undrained;
@@ -811,6 +806,7 @@ pub fn send_text_synthesized_paced_after_focus(
                     ));
                 }
                 let events = batch_events(batch);
+                Dispatch::current().admit()?;
                 let read = att.send_and_await_read(&events, Duration::from_secs(2));
                 *turn = match read {
                     UnitRead::Read => TypingTurn::Drained,
@@ -866,6 +862,7 @@ pub fn send_text_synthesized_paced_after_focus(
         for unit in &units {
             events.extend_from_slice(&unit_events(unit)[..2]);
         }
+        Dispatch::current().admit()?;
         let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
         if sent > 0 {
             *turn = TypingTurn::Undrained;
@@ -885,16 +882,10 @@ pub fn send_text_synthesized_paced_after_focus(
 }
 
 fn wait_for_exact_foreground(target: HWND, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if unsafe { GetForegroundWindow() } == target {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        sleep(Duration::from_millis(10));
-    }
+    desktop().confirm(
+        Dispatch::current().limit(Instant::now() + timeout),
+        || unsafe { GetForegroundWindow() == target },
+    )
 }
 
 /// The active and focus HWNDs of `hwnd`'s GUI thread, as that thread's own
@@ -927,16 +918,9 @@ fn thread_activation_processed(foreground: HWND) -> bool {
 }
 
 fn wait_for_thread_activation(foreground: HWND, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if thread_activation_processed(foreground) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        sleep(Duration::from_millis(10));
-    }
+    desktop().confirm(Dispatch::current().limit(Instant::now() + timeout), || {
+        thread_activation_processed(foreground)
+    })
 }
 
 fn activation_not_processed_error(
@@ -970,12 +954,12 @@ fn with_confirmed_foreground<T>(
     body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
 ) -> Result<T> {
     let previous = unsafe { GetForegroundWindow() };
-    let _ = unsafe { crate::input::force_foreground_assisted(target) };
+    let worker = crate::focus::begin(target, previous, true)?;
+    if worker.first && previous != target {
+        let _ = unsafe { crate::input::force_foreground_assisted(target) };
+    }
     if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
         let actual = unsafe { GetForegroundWindow() };
-        if !previous.0.is_null() && previous != target {
-            let _ = unsafe { SetForegroundWindow(previous) };
-        }
         bail!(
             "foreground_unavailable: Windows did not confirm exact target HWND {:?} for {operation} \
              within 500 ms (actual foreground HWND {:?}). Windows refused the foreground \
@@ -989,17 +973,11 @@ fn with_confirmed_foreground<T>(
     // the foreground pointer. Confirm it without attaching.
     if !wait_for_thread_activation(target, Duration::from_millis(500)) {
         let error = activation_not_processed_error(target, target, operation);
-        if !previous.0.is_null() && previous != target {
-            let _ = unsafe { SetForegroundWindow(previous) };
-        }
         return Err(error);
     }
 
     let Some(foreground_target) = crate::win32::capture_foreground_target(target.0 as usize as u64)
     else {
-        if !previous.0.is_null() && previous != target {
-            let _ = unsafe { SetForegroundWindow(previous) };
-        }
         bail!(
             "foreground_unavailable: exact target HWND {:?} disappeared before {operation}; \
              no input was sent",
@@ -1010,21 +988,25 @@ fn with_confirmed_foreground<T>(
     let mut attachment: Option<InputQueueAttachment> = None;
     let mut turn = TypingTurn::NotSent;
     let mut result = (|| {
+        // Confirm exact target foreground before `focus()` so any nested
+        // click fallback inside `focus_cached_element_for_foreground` can
+        // reuse this active foreground guard in `Phase::Holding`.
+        worker.validate(|| {
+            anyhow::ensure!(
+                unsafe { GetForegroundWindow() } == target && thread_activation_processed(target),
+                "foreground_unavailable: target lost foreground before element focus"
+            );
+            Ok(())
+        })?;
         focus()?;
-        let deadline = Instant::now() + Duration::from_millis(250);
-        let actual = loop {
-            let actual = unsafe { GetForegroundWindow() };
-            if foreground_matches_target_or_owned_window(
-                foreground_target,
-                actual.0 as usize as u64,
-            ) {
-                break actual;
-            }
-            if Instant::now() >= deadline {
-                break actual;
-            }
-            sleep(Duration::from_millis(10));
-        };
+        let deadline = Dispatch::current().limit(Instant::now() + Duration::from_millis(250));
+        let actual = desktop()
+            .until(deadline, |_| {
+                let actual = unsafe { GetForegroundWindow() };
+                foreground_matches_target_or_owned_window(foreground_target, actual.0 as u64)
+                    .then_some(actual)
+            })
+            .unwrap_or_default();
         if !foreground_matches_target_or_owned_window(foreground_target, actual.0 as usize as u64) {
             bail!(
                 "foreground_unavailable: exact target HWND {:?} or a verified same-process \
@@ -1042,6 +1024,18 @@ fn with_confirmed_foreground<T>(
         }
         // Attach before inserting anything: attaching resets the shared key
         // state, which must not race with modifiers the body is about to send.
+        worker.validate(|| {
+            anyhow::ensure!(
+                unsafe { GetForegroundWindow() } == actual
+                    && thread_activation_processed(actual)
+                    && foreground_matches_target_or_owned_window(
+                        foreground_target,
+                        actual.0 as u64
+                    ),
+                "foreground_unavailable: target changed during queue attachment"
+            );
+            Ok(())
+        })?;
         attachment = InputQueueAttachment::attach(actual);
         body(attachment.as_ref(), foreground_target, &mut turn)
     })();
@@ -1077,12 +1071,11 @@ fn with_confirmed_foreground<T>(
     }
     drop(attachment);
     if !restores_previous(turn) {
+        worker
+            .leave_focus("Windows lost the foreground or did not confirm the input queue drained");
         // Marked even when the target was already in front: a caller that
         // fronted it (browser setup) must not restore its own prior window.
         return result.map_err(|error| ForegroundNotRestored { error, turn }.into());
-    }
-    if !previous.0.is_null() && previous != target {
-        let _ = unsafe { SetForegroundWindow(previous) };
     }
     result
 }
@@ -1380,7 +1373,6 @@ impl InputQueueAttachment {
         let sentinel = [sentinel_key_input(false), sentinel_key_input(true)];
         let sent = unsafe { SendInput(&sentinel, std::mem::size_of::<INPUT>() as i32) };
         if sent as usize != sentinel.len() {
-            sleep(Duration::from_millis(40));
             return false;
         }
         let deadline = Instant::now() + timeout;

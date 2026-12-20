@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use core_foundation::base::CFRelease;
 use cua_driver_contract::PressKeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     action_record::{
         ActionEffect, ActionEscalation, ActionEvidence, ActionExecutionRecord, ActionTransport,
@@ -381,7 +382,7 @@ impl Tool for PressKeyTool {
             let key_for_input = key.clone();
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::keyboard::press_key_global(prompt, &key_for_input, &modifier_refs)
             })
@@ -463,7 +464,7 @@ impl Tool for PressKeyTool {
             if key_may_open_background_popup(fg, px.is_some(), &key, &modifier_refs) {
                 let target = pre_focus_guard.clone();
                 let doing = format!("pressing \"{display_key}\"");
-                let refusal = tokio::task::spawn_blocking(move || {
+                let refusal = spawn_blocking(move || {
                     popup_key_refusal(
                         pid,
                         wid,
@@ -613,7 +614,7 @@ impl Tool for PressKeyTool {
         // or the window centre, so a keyboard-first session stays visible.
         if !px_focus {
             let element_center = match pre_focus_guard.clone() {
-                Some(guard) => tokio::task::spawn_blocking(move || unsafe {
+                Some(guard) => spawn_blocking(move || unsafe {
                     crate::ax::bindings::element_screen_center(
                         guard.as_ptr() as crate::ax::bindings::AXUIElementRef
                     )
@@ -645,11 +646,11 @@ impl Tool for PressKeyTool {
         let prompt = PromptInput::from_args(&args);
 
         let result = focus_guard::with_focus_suppressed(
-            Some(pid),
+            (!fg).then_some(pid),
             prior_front,
             "press_key.CGEvent",
             || async move {
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     let pre_focus_ptr = pre_focus_guard.as_ref().map(|guard| guard.as_ptr());
                     let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                     // Foreground rung: keep the exact target frontmost through a genuine
@@ -659,6 +660,7 @@ impl Tool for PressKeyTool {
                     // is accepted by both. Skipped when px-focus already handled the
                     // target-specific foreground transition.
                     if fg && !px_focus {
+                        crate::focus_arbiter::note_intentional();
                         let wid = window_id.ok_or_else(|| {
                             anyhow::anyhow!(
                                 "delivery_mode=foreground requires window_id for press_key"
@@ -762,11 +764,9 @@ impl Tool for PressKeyTool {
                 let chromium_embedder = !fg
                     && !confirmed
                     && !under_lock
-                    && tokio::task::spawn_blocking(move || {
-                        super::type_text::is_chromium_embedder(pid)
-                    })
-                    .await
-                    .unwrap_or(false);
+                    && spawn_blocking(move || super::type_text::is_chromium_embedder(pid))
+                        .await
+                        .unwrap_or(false);
                 let mut structured = delivered_structured(confirmed, fg, chromium_embedder);
                 changes.add_window_identity(&mut structured);
                 let note = if under_lock {

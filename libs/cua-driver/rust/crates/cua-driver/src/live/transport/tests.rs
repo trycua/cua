@@ -37,9 +37,9 @@ async fn encoded_frames_keep_their_dimensions_and_exact_bytes_across_sizes() {
         out.update(preview::Update::Preview(Some(preview::Frame {
             window: 9,
             sequence: width.into(),
-            at: tokio::time::Instant::now(),
+            at: tokio::time::Instant::now().into_std(),
             repaints: 0,
-            image: Arc::new(
+            payload: Arc::new(
                 json!({"type":"image","mimeType":"image/jpeg","data":STANDARD.encode(&jpeg)}),
             ),
         })))
@@ -87,9 +87,9 @@ async fn only_descriptors_cross_the_socket_and_mcp_round_trips_exactly() {
     out.update(preview::Update::Preview(Some(preview::Frame {
         window: 7,
         sequence: 8,
-        at: tokio::time::Instant::now(),
+        at: tokio::time::Instant::now().into_std(),
         repaints: 2,
-        image: Arc::new(image.clone()),
+        payload: Arc::new(image.clone()),
     })))
     .unwrap();
     let record = input.receive().await.unwrap().unwrap();

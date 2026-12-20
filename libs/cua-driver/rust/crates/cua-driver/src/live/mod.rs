@@ -611,7 +611,10 @@ impl Live {
                 Ok(steps) => match camera.as_mut().filter(|c| !c.ended()) {
                     None => log.fail("View expired before input."),
                     Some(camera) => {
-                        self.run_plan(&view, camera, &turn, steps, log).await?;
+                        cua_driver_core::desktop_state::request(
+                            self.run_plan(&view, camera, &turn, steps, log),
+                        )
+                        .await??;
                         now = self.windows(log).await?;
                     }
                 },
@@ -764,22 +767,31 @@ impl Live {
         let Some(camera) = camera else {
             return self.windows(log).await;
         };
-        // A new modal need not damage its parent. Check the authorized
-        // window list while waiting without walking the AX tree.
+        // Subscribe before the authoritative window read. A modal can
+        // open without repainting its parent.
+        let mut events = cua_driver_core::desktop_state::desktop().subscribe();
         loop {
-            let slice = end
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(120));
-            let changed = match until {
-                program::WaitFor::Change => camera.wait_for_change(slice).await,
-                program::WaitFor::Window => {
-                    tokio::time::sleep(slice).await;
-                    camera.ended()
-                }
-            };
             let now = self.windows(log).await?;
-            if changed || !stable(&self.windows, &now, camera.window) || Instant::now() >= end {
+            if !stable(&self.windows, &now, camera.window)
+                || camera.ended()
+                || Instant::now() >= end
+            {
                 return Ok(now);
+            }
+            let ready = tokio::select! {
+                _ = events.structure_changed(Duration::from_millis(120)) => false,
+                _ = tokio::time::sleep_until(end) => true,
+                _ = async {
+                    match until {
+                        program::WaitFor::Change => {
+                            camera.wait_for_change(end.saturating_duration_since(Instant::now())).await;
+                        }
+                        program::WaitFor::Window => camera.wait_for_end().await,
+                    }
+                } => true,
+            };
+            if ready {
+                return self.windows(log).await;
             }
         }
     }

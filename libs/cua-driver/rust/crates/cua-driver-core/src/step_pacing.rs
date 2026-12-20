@@ -7,19 +7,15 @@
 //! (see [`glide_wait_limit`]): the cursor glides and retargets smoothly on its
 //! render thread without ever stalling input execution.
 //!
-//! For the post-action window-change observation that reports a menu, dialog,
-//! or new window an action opened, `run_steps` and `run_script` mark non-final
-//! steps with [`StepPacing::Batched`] so platform adapters shorten that
-//! observation window (see [`BATCH_REPORT_WINDOW`]). The window watch keeps
-//! running detached. Without a continuous observer, direct calls and the
-//! last step of a known batch keep the full report window. The shared
-//! [observation context](crate::window_observation) owns both scopes.
+//! The SDK marks intermediate steps and calls from a live observer. A
+//! shorter report only limits what that response can include. The same
+//! desktop subscription observes later changes, and the registry scopes
+//! them to the caller and process. Native focus checks are independent.
 //!
-//! The marker is a task-local set by the batch executors. Callers cannot set it
-//! through arguments, and a daemon operator can turn the window-watch
-//! shortening off with [`BATCH_PACING_ENV`]. See `Skills/cua-driver/EMBEDDING.md`.
+//! Only the host can request full report budgets with [`BATCH_PACING_ENV`].
+//! See `Skills/cua-driver/EMBEDDING.md`.
 
-use crate::window_observation::ObservationContext;
+use crate::desktop_state::Dispatch;
 use std::future::Future;
 use std::time::Duration;
 
@@ -32,10 +28,9 @@ pub const BATCH_PACING_ENV: &str = "CUA_DRIVER_BATCH_PACING";
 /// that inspect the constant.
 pub const BATCH_GLIDE_WAIT: Duration = Duration::ZERO;
 
-/// How long a batched step waits for a window change to show before it returns.
-/// The watch continues detached for the rest of its deadline, and a late change
-/// is reported on the next action's result.
-pub const BATCH_REPORT_WINDOW: Duration = Duration::from_millis(100);
+/// Upper bound for reporting a window change during a batched step.
+/// AppKit can post a menu on a later run-loop turn.
+pub const BATCH_REPORT_WINDOW: Duration = Duration::from_millis(65);
 
 /// The role of the action being dispatched within the current tool call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,7 +53,7 @@ impl StepPacing {
 
 /// Run `future` with `pacing` as the pacing of every action it dispatches.
 pub async fn scope<F: Future>(pacing: StepPacing, future: F) -> F::Output {
-    let mut context = ObservationContext::current();
+    let mut context = Dispatch::current();
     context.step = Some(pacing);
     context.scope(future).await
 }
@@ -66,13 +61,13 @@ pub async fn scope<F: Future>(pacing: StepPacing, future: F) -> F::Output {
 /// Whether the action being dispatched is a step of a `run_steps` batch or a
 /// `run_script` program, as opposed to a call the agent made directly.
 pub fn in_batch() -> bool {
-    ObservationContext::current().step.is_some()
+    Dispatch::current().step.is_some()
 }
 
 /// The pacing of the action being dispatched. [`StepPacing::Single`] outside a
 /// batch or active observer, and whenever the operator set [`BATCH_PACING_ENV`] to `full`.
 pub fn current() -> StepPacing {
-    ObservationContext::current().pacing(std::env::var(BATCH_PACING_ENV).ok().as_deref())
+    Dispatch::current().pacing(std::env::var(BATCH_PACING_ENV).ok().as_deref())
 }
 
 /// Apply the operator switch to a step's pacing. Pure, so tests do not touch

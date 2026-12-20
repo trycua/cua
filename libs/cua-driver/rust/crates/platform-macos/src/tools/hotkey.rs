@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::HotkeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -211,7 +212,7 @@ impl Tool for HotkeyTool {
             let display = raw_keys.join("+");
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::keyboard::press_key_global(prompt, &key, &modifier_refs)
             })
@@ -356,7 +357,7 @@ impl Tool for HotkeyTool {
         // window's focused field is positively browser chrome.
         if !fg && px.is_none() && element_index.is_none() && is_paste_combo(&modifiers, &key) {
             if let Some(wid) = window_id {
-                let chrome = tokio::task::spawn_blocking(move || {
+                let chrome = spawn_blocking(move || {
                     super::type_text::is_browser_pid(pid)
                         && super::type_text::window_focus_is_browser_chrome_field(pid, wid)
                 })
@@ -480,7 +481,7 @@ impl Tool for HotkeyTool {
         // window centre, so a keyboard-first session stays visible.
         if !coordinate_focus {
             let element_center = match element_guard.clone() {
-                Some(guard) => tokio::task::spawn_blocking(move || unsafe {
+                Some(guard) => spawn_blocking(move || unsafe {
                     crate::ax::bindings::element_screen_center(
                         guard.as_ptr() as crate::ax::bindings::AXUIElementRef
                     )
@@ -514,7 +515,7 @@ impl Tool for HotkeyTool {
             prior_front,
             "hotkey.CGEvent",
             || async move {
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
                     let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                     match (fg, coordinate_focus, window_id, element_ptr) {
@@ -591,11 +592,9 @@ impl Tool for HotkeyTool {
                     ""
                 };
                 let chromium_embedder = !fg
-                    && tokio::task::spawn_blocking(move || {
-                        super::type_text::is_chromium_embedder(pid)
-                    })
-                    .await
-                    .unwrap_or(false);
+                    && spawn_blocking(move || super::type_text::is_chromium_embedder(pid))
+                        .await
+                        .unwrap_or(false);
                 let structured = delivered_structured(fg, chromium_embedder);
                 let note = if structured.get("escalation").is_some() {
                     format!(" {}", super::CHROMIUM_BACKGROUND_KEY_NOTE)

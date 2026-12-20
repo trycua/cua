@@ -194,6 +194,7 @@ impl Drop for PidLane {
 struct DesktopLane {
     lock: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<LaneState>>,
+    orphaned: Arc<tokio::sync::Notify>,
     generations: AtomicU64,
     stale_wait: Duration,
 }
@@ -232,6 +233,7 @@ impl DesktopLane {
         Self {
             lock: Arc::new(tokio::sync::Mutex::new(())),
             state: Arc::new(Mutex::new(LaneState::Free)),
+            orphaned: Arc::default(),
             generations: AtomicU64::new(0),
             stale_wait,
         }
@@ -252,28 +254,43 @@ impl DesktopLane {
                 let wait = self.lock.clone().lock_owned();
                 tokio::pin!(wait);
                 loop {
-                    // Read the state on every pass, the first one before any
-                    // wait included: a stale worker seen earlier may have
-                    // stopped, and its successor be a call still running.
-                    if let LaneState::Orphaned { since, .. } = *lock_state(&self.state) {
+                    // The call can drop just before we park. Register
+                    // first and wait for a real release or orphan deadline.
+                    let dropped = self.orphaned.notified();
+                    let state = *lock_state(&self.state);
+                    if let LaneState::Orphaned { since, .. } = state {
                         if tokio::time::Instant::now() >= since + self.stale_wait {
                             return Err(Lane::Desktop.busy_refusal());
                         }
-                    }
-                    tokio::select! {
-                        guard = &mut wait => break guard,
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        tokio::select! {
+                            guard = &mut wait => break guard,
+                            _ = tokio::time::sleep_until(since + self.stale_wait) => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            guard = &mut wait => break guard,
+                            _ = dropped => {}
+                        }
                     }
                 }
             }
         };
+        let lease = self.hold(guard);
+        if std::ptr::eq(self, desktop_lane()) {
+            crate::desktop_state::desktop().supersede();
+        }
+        Ok(DesktopCall(Some(lease)))
+    }
+
+    fn hold(&self, guard: tokio::sync::OwnedMutexGuard<()>) -> DesktopLease {
         let gen = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         *lock_state(&self.state) = LaneState::Held { gen };
-        Ok(DesktopCall(Some(DesktopLease(Arc::new(HeldLane {
+        DesktopLease(Arc::new(HeldLane {
             state: self.state.clone(),
+            orphaned: self.orphaned.clone(),
             gen,
             _guard: guard,
-        })))))
+        }))
     }
 
     #[cfg(test)]
@@ -284,6 +301,7 @@ impl DesktopLane {
 
 struct HeldLane {
     state: Arc<Mutex<LaneState>>,
+    orphaned: Arc<tokio::sync::Notify>,
     gen: u64,
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
@@ -310,6 +328,16 @@ impl Drop for HeldLane {
 pub struct DesktopLease(Arc<HeldLane>);
 
 impl DesktopLease {
+    /// Late background reactions may act only on a still-idle desktop.
+    pub(crate) fn try_claim() -> Option<Self> {
+        let lane = desktop_lane();
+        lane.lock
+            .clone()
+            .try_lock_owned()
+            .ok()
+            .map(|g| lane.hold(g))
+    }
+
     /// The lease of the desktop action this task runs, if it holds one.
     pub fn current() -> Option<Self> {
         DESKTOP_LEASE.try_with(Clone::clone).ok()
@@ -343,7 +371,7 @@ impl Drop for DesktopCall {
         let Some(DesktopLease(held)) = self.0.take() else {
             return;
         };
-        let (state, gen) = (held.state.clone(), held.gen);
+        let (state, gen, orphaned) = (held.state.clone(), held.gen, held.orphaned.clone());
         // If this was the hold's last lease, the lane is free now, and a
         // successor may already hold it. If it was not, a worker still holds
         // the lane, unless it stopped since: then its drop freed it.
@@ -354,6 +382,7 @@ impl Drop for DesktopCall {
                 gen,
                 since: tokio::time::Instant::now(),
             };
+            orphaned.notify_waiters();
         }
     }
 }
@@ -1452,7 +1481,7 @@ impl TrustedInvocationEvidence {
 
 /// Thread-safe collection of all registered tools.
 pub struct ToolRegistry {
-    late_reports: crate::window_observation::LateReports,
+    action_cursor: crate::window_observation::ActionCursor,
     tools: HashMap<String, Box<dyn Tool>>,
     /// Ordered list of tool names for `tools/list`.
     order: Vec<String>,
@@ -1620,7 +1649,7 @@ impl ToolRegistry {
             token_window_resolver: None,
             window_identity_resolver: None,
             app_identities: Arc::new(Mutex::new(HashMap::new())),
-            late_reports: Default::default(),
+            action_cursor: Default::default(),
         }
     }
 
@@ -2198,21 +2227,38 @@ impl ToolRegistry {
             "type_text_chars" => "type_text",
             other => renamed_tool(other).unwrap_or(other),
         };
-        let wait =
-            crate::window_observation::ObservationContext::current().action_wait(tool, &args);
+        let wait = crate::desktop_state::Dispatch::current().action_wait(tool, &args);
         let delta_target = (!in_batch && crate::fast_path::wire::returns_delta(tool))
             .then(|| crate::fast_path::wire::delta_target(&args, &self.guard_store))
             .flatten();
-        let mut result = match wait {
-            Ok(wait) => {
-                crate::post_action_wait::scope(
-                    wait,
-                    self.invoke_authorized_unannotated(name, args, context, evidence),
-                )
-                .await
+        // Nested SDK plans can reenter this path. Keep a single copy of
+        // the registry future off the native executor's stack.
+        let invoke = Box::pin(async {
+            let result = match wait {
+                Ok(wait) => {
+                    crate::post_action_wait::scope(
+                        wait,
+                        self.invoke_authorized_unannotated(name, args, context, evidence),
+                    )
+                    .await
+                }
+                Err((message, structured)) => {
+                    ToolResult::error(message).with_structured(structured)
+                }
+            };
+            if result.is_error == Some(true) && is_physical_desktop_action(tool) {
+                crate::desktop_state::Dispatch::current().action_failed();
             }
-            Err((message, structured)) => ToolResult::error(message).with_structured(structured),
-        };
+            result
+        });
+        let mut result =
+            if is_physical_desktop_action(tool) || matches!(tool, "run_steps" | "run_script") {
+                crate::desktop_state::request(invoke)
+                    .await
+                    .unwrap_or_else(|error| ToolResult::error(error.to_string()))
+            } else {
+                invoke.await
+            };
         // Fast path `on` (CUA-3102): a direct action returns the window's
         // delta in the same result, so the agent needs no separate re-read.
         if let Some((pid, window_id)) = delta_target.filter(|_| result.is_error != Some(true)) {
@@ -2789,11 +2835,34 @@ impl ToolRegistry {
                     | "end_session"
             );
         let private_consent_turn = is_existing_profile_prepare(resolved_name, &args);
-        let lane_refusal = if requires_desktop_coordination(
-            resolved_name,
-            &args,
-            tool.has_independent_input_lane(&args),
-        ) {
+        let dispatch = crate::desktop_state::Dispatch::current();
+        let target = crate::desktop_state::Window {
+            pid: args["pid"]
+                .as_u64()
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or_default(),
+            id: args["window_id"].as_u64().unwrap_or_default(),
+        };
+        if is_physical_desktop_action(resolved_name) {
+            let foreground =
+                args["delivery_mode"] == "foreground" || args["dispatch"] == "foreground";
+            match dispatch.prepare(target, foreground).await {
+                Ok(retained) => {
+                    input_admission.desktop = retained.map(|lease| DesktopCall(Some(lease)))
+                }
+                Err(error) => {
+                    return ToolResult::error(error.to_string()).with_structured(
+                        serde_json::json!({"code":"input_interrupted","status":"refused"}),
+                    )
+                }
+            }
+        }
+        let lane_refusal = if input_admission.desktop.is_none()
+            && requires_desktop_coordination(
+                resolved_name,
+                &args,
+                tool.has_independent_input_lane(&args),
+            ) {
             input_admission.admit(Lane::Desktop).await.err()
         } else {
             None
@@ -2858,14 +2927,24 @@ impl ToolRegistry {
             crate::tool_activity::note_tool_activity();
         }
         let invoke = async {
-            let invoke = tool.invoke(args.clone());
-            if cua_driver_contract::is_desktop_action_result_tool(resolved_name) {
-                self.late_reports
-                    .observe(identity.owner(), args["pid"].as_u64(), invoke)
-                    .await
-            } else {
-                invoke.await
+            if is_physical_desktop_action(resolved_name) {
+                crate::desktop_state::desktop().watch(target);
+            } else if resolved_name == "get_window_state" {
+                crate::desktop_state::desktop().observe_target(target);
             }
+            dispatch
+                .for_target(target)
+                .scope(async {
+                    let invoke = tool.invoke(args.clone());
+                    if cua_driver_contract::is_desktop_action_result_tool(resolved_name) {
+                        self.action_cursor
+                            .observe(identity.owner(), args["pid"].as_u64(), invoke)
+                            .await
+                    } else {
+                        invoke.await
+                    }
+                })
+                .await
         };
         let mut result =
             crate::recording::scope_dispatch_click_capture(pending_turn.as_ref(), async {

@@ -3,7 +3,6 @@
 
 //! Real Windows tool implementations (compiled only on Windows).
 
-use super::gesture_focus::GestureFocus;
 use async_trait::async_trait;
 
 /// Pin the agent-cursor overlay above `hwnd` in the z-order, normalising to
@@ -1178,7 +1177,9 @@ where
     }
 
     let set_focus = set_focus();
-    if set_focus.is_ok() && wait_for_focus(std::time::Duration::from_millis(350)) {
+    // Stay below DesktopState's 250 ms idle handback cap while waiting for UIA
+    // `SetFocus` so a fallback click can still execute under the active loan.
+    if set_focus.is_ok() && wait_for_focus(std::time::Duration::from_millis(180)) {
         return Ok(());
     }
 
@@ -1237,13 +1238,11 @@ pub(crate) async fn chromium_click_short_circuit(
     // Capture the pre-click foreground so the poller can restore it even if
     // Chromium re-activates itself from a renderer-side handler (same pattern
     // and rationale as the ClickTool Chromium branch).
-    let focus = GestureFocus::capture(hwnd, pid);
     let button_owned = button.to_string();
-    let send_result = tokio::task::spawn_blocking(move || {
+    let send_result = cua_driver_core::desktop_state::spawn_blocking(move || {
         crate::input::send_click_synthesized(hwnd, sx, sy, count, &button_owned)
     })
     .await;
-    focus.restore_after_gesture();
     Some(match send_result {
         Ok(Ok(())) => ToolResult::text(format!(
             "✅ Sent {gesture} via SendInput to pid {pid} at screen ({sx},{sy}) (Chromium target)."

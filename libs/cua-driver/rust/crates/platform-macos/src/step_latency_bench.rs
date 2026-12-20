@@ -8,7 +8,7 @@
 //! It runs the driver's own waits with no accessibility or screen-recording
 //! permission and no window: the glide time comes from the cursor planner with
 //! the default `steady` timing, the arrival is delivered when that glide ends,
-//! and the window watch polls a synthetic window list that never changes (an
+//! and the window watch reads a synthetic window list that never changes (an
 //! action that opens nothing). Run it on any macOS host:
 //!
 //! ```sh
@@ -28,7 +28,6 @@ use cua_cursor_motion::{plan_move, MotionParams, MoveRequest, Pt};
 use cua_driver_core::step_pacing::{
     report_window, scope, StepPacing, BATCH_GLIDE_WAIT, BATCH_REPORT_WINDOW,
 };
-use cua_driver_core::window_observation::WindowObservationBounds;
 
 use crate::cursor::overlay::await_arrival;
 use crate::window_change_detector::{observe_quiet_window_list, DIRECT_REPORT_WINDOW};
@@ -81,14 +80,8 @@ fn watch_hold_up(pacing: StepPacing) -> Duration {
         .build()
         .unwrap();
     let report = runtime.block_on(scope(pacing, async { report_window(DIRECT_REPORT_WINDOW) }));
-    let bounds = WindowObservationBounds::from_raw(
-        None,
-        None,
-        Duration::from_millis(1000),
-        Duration::from_millis(25),
-    );
     let started = Instant::now();
-    observe_quiet_window_list(bounds, report);
+    observe_quiet_window_list(Duration::from_secs(1), report);
     started.elapsed()
 }
 

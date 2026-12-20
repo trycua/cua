@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::PressKeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -157,7 +158,7 @@ impl Tool for PressKeyTool {
             };
             position_keyboard_cursor(&self.state, &args, hwnd, None).await;
             let key_display = key.clone();
-            return match tokio::task::spawn_blocking(move || {
+            return match spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
                 crate::input::send_key_synthesized(hwnd, &key, &modifiers)
             })
@@ -236,7 +237,7 @@ impl Tool for PressKeyTool {
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows = tokio::task::spawn_blocking({
+                let windows = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -287,7 +288,7 @@ impl Tool for PressKeyTool {
         let background_webview_focus = elem_idx.is_some()
             && delivery.is_background()
             && crate::input::has_chromium_descendant(hwnd)
-            && tokio::task::spawn_blocking({
+            && spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let native = admitted
@@ -359,7 +360,7 @@ impl Tool for PressKeyTool {
                 let point = admitted.as_ref().map(|element| element.center);
                 (idx, point)
             });
-            let send_result = tokio::task::spawn_blocking({
+            let send_result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -388,7 +389,7 @@ impl Tool for PressKeyTool {
                 return refusal;
             }
         }
-        let result = tokio::task::spawn_blocking({
+        let result = spawn_blocking({
             let admitted = admitted.clone();
             move || {
                 let _admission = &admitted;

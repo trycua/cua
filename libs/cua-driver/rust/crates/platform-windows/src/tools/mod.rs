@@ -23,8 +23,6 @@ mod debug_window_info;
 mod double_click;
 #[cfg(target_os = "windows")]
 mod drag;
-#[cfg(any(target_os = "windows", test))]
-mod gesture_focus;
 #[cfg(target_os = "windows")]
 mod get_accessibility_tree;
 #[cfg(target_os = "windows")]
@@ -82,7 +80,10 @@ pub fn build_registry_with_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 ) -> ToolRegistry {
     #[cfg(target_os = "windows")]
-    return impl_::build_registry_with_provider(compat, provider);
+    {
+        cua_driver_core::desktop_state::desktop().install(crate::events::watch);
+        impl_::build_registry_with_provider(compat, provider)
+    }
 
     #[cfg(not(target_os = "windows"))]
     {

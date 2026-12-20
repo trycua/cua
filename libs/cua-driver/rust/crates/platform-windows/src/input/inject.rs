@@ -32,6 +32,7 @@
 
 use anyhow::{bail, Result};
 use core::ffi::c_void;
+use cua_driver_core::desktop_state::{desktop, Dispatch};
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
@@ -49,8 +50,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
 };
 use windows::Win32::UI::Input::Pointer::{
-    InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
-    POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+    InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
+    POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO,
+    POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -158,20 +160,35 @@ pub(crate) fn answers_within(window: HWND, timeout_ms: u32) -> bool {
 /// key grants this process the most-recent-input token. The key has no
 /// application meaning; the retry count keeps the transition bounded.
 pub(crate) unsafe fn force_foreground_assisted(target: HWND) -> (bool, bool) {
+    let dispatch = Dispatch::current();
+    if dispatch.check().is_err() {
+        return (false, false);
+    }
     if unsafe { force_foreground_attached(target) } {
         return (true, false);
     }
 
+    if dispatch.check().is_err() {
+        return (false, false);
+    }
     const VK_NONAME: u8 = 0xFC;
     unsafe {
         keybd_event(VK_NONAME, 0, KEYBD_EVENT_FLAGS(0), 0);
         keybd_event(VK_NONAME, 0, KEYEVENTF_KEYUP, 0);
     }
     for _ in 0..3 {
+        if dispatch.check().is_err() {
+            break;
+        }
         if unsafe { force_foreground_attached(target) } {
             return (true, true);
         }
-        sleep(Duration::from_millis(25));
+        if desktop().confirm(
+            dispatch.limit(std::time::Instant::now() + Duration::from_millis(25)),
+            || unsafe { GetForegroundWindow() } == target,
+        ) {
+            return (true, true);
+        }
     }
     (false, true)
 }
@@ -211,16 +228,24 @@ impl NoActivateGuard {
     /// register it before the next action. Never sleep while holding a style
     /// change and never move a window between desktops.
     pub(crate) async fn for_action(window: u64) -> Result<Self> {
-        let (guard, desktop) = Self::arm_now(HWND(window as *mut _));
-        if desktop != Desktop::Pending {
+        let (guard, assignment) = Self::arm_now(HWND(window as *mut _));
+        if assignment != Desktop::Pending {
             return Ok(guard);
         }
         let root = guard.root_addr as u64;
         let Some(pid) = crate::win32::window_owner_pid(root) else {
             bail!("background window closed");
         };
-        for _ in 0..4 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let end = std::time::Instant::now() + Duration::from_millis(80);
+        while std::time::Instant::now() < end {
+            let before = desktop().snapshot();
+            desktop()
+                .changed_since(
+                    before,
+                    end.saturating_duration_since(std::time::Instant::now()),
+                )
+                .await;
+            Dispatch::current().check()?;
             if crate::win32::window_owner_pid(root) != Some(pid)
                 || root_window(HWND(window as *mut _)).0 as u64 != root
             {
@@ -432,6 +457,10 @@ fn pen_taps(sx: i32, sy: i32, barrel: bool, count: usize) -> Result<()> {
         let mut result: Result<()> = Ok(());
         let n = count.max(1);
         for i in 0..n {
+            if let Err(error) = Dispatch::current().admit() {
+                result = Err(error);
+                break;
+            }
             let r1 = InjectSyntheticPointerInput(dev, &[down]);
             sleep(Duration::from_millis(25));
             let r2 = InjectSyntheticPointerInput(dev, &[up]);
@@ -507,28 +536,9 @@ pub fn inject_click_screen(
              no-foreground contract). Escalate to delivery_mode:\"foreground\"."
         );
     }
-    // Remember who the user had in front so we can re-assert it below.
-    let prev_fg = unsafe { GetForegroundWindow() };
-    // Make the target non-activatable for the click so click-activation can't
-    // steal foreground. No z-order raise.
-    let result = {
-        let _noact = NoActivateGuard::arm(target_h);
-        // One synthetic device does all `count` taps (single/double/triple click).
-        pen_taps(sx, sy, barrel, count)
-    };
-    // `WS_EX_NOACTIVATE` is NOT categorical against a Chromium/Electron content
-    // window that calls `SetForegroundWindow(self)` from its (async) click
-    // handler. Re-assert the USER's foreground (this restores focus where the
-    // user left it — it never raises the target). Short settle + repeat to win
-    // the race against the async self-activation.
-    unsafe {
-        if result.is_ok() && !prev_fg.0.is_null() && prev_fg != target_h {
-            force_foreground_attached(prev_fg);
-            sleep(Duration::from_millis(12));
-            force_foreground_attached(prev_fg);
-        }
-    }
-    result
+    let _worker = crate::focus::pointer(target_h, unsafe { GetForegroundWindow() }, false)?;
+    let _noact = NoActivateGuard::arm(target_h);
+    pen_taps(sx, sy, barrel, count)
 }
 
 /// True when `target`'s top-level root is the window actually visible at screen
@@ -834,36 +844,50 @@ fn pen_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize, barrel: bool) 
                 },
             },
         };
-        // Press at the start.
-        let down = mk(
-            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-            sx0,
-            sy0,
-        );
-        let mut res = InjectSyntheticPointerInput(dev, &[down]);
-        // Interpolated in-contact moves so frameworks that gate drag-tracking on
-        // motion (rather than a single down→up) see a continuous stroke.
-        let steps = steps.max(1);
-        for i in 1..=steps {
-            sleep(Duration::from_millis(8));
-            let t = i as f64 / steps as f64;
-            let x = sx0 + ((sx1 - sx0) as f64 * t).round() as i32;
-            let y = sy0 + ((sy1 - sy0) as f64 * t).round() as i32;
-            let mv = mk(
-                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                x,
-                y,
-            );
-            res = res.and(InjectSyntheticPointerInput(dev, &[mv]));
-        }
-        // Release at the end.
-        sleep(Duration::from_millis(8));
-        let up = mk(POINTER_FLAG_UP, sx1, sy1);
-        res = res.and(InjectSyntheticPointerInput(dev, &[up]));
+        let result = stroke(dev, mk, (sx0, sy0), (sx1, sy1), steps.max(1), 8);
         DestroySyntheticPointerDevice(dev);
-        res.map_err(|e| StrokeInterrupted(format!("InjectSyntheticPointerInput(pen drag): {e}")))?;
+        result?;
     }
     Ok(())
+}
+
+/// The pen and touch devices differ in lifetime and cadence, but both
+/// must stop moving on interruption and lift at the last accepted point.
+fn stroke(
+    device: HSYNTHETICPOINTERDEVICE,
+    packet: impl Fn(POINTER_FLAGS, i32, i32) -> POINTER_TYPE_INFO,
+    from: (i32, i32),
+    to: (i32, i32),
+    steps: usize,
+    interval_ms: u64,
+) -> Result<()> {
+    let send = |flags, (x, y)| {
+        // SAFETY: the caller owns a live device for the full stroke.
+        unsafe { InjectSyntheticPointerInput(device, &[packet(flags, x, y)]) }
+            .map_err(|e| StrokeInterrupted(format!("InjectSyntheticPointerInput(drag): {e}")))
+    };
+    let dispatch = Dispatch::current();
+    let held = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+    let mut last = from;
+    dispatch.admit()?;
+    send(POINTER_FLAG_DOWN | held, from)?;
+    let moves = (|| -> Result<()> {
+        for i in 1..=steps {
+            sleep(Duration::from_millis(interval_ms));
+            let t = i as f64 / steps as f64;
+            let point = (
+                from.0 + ((to.0 - from.0) as f64 * t).round() as i32,
+                from.1 + ((to.1 - from.1) as f64 * t).round() as i32,
+            );
+            dispatch.admit()?;
+            send(POINTER_FLAG_UPDATE | held, point)?;
+            last = point;
+        }
+        sleep(Duration::from_millis(interval_ms));
+        Ok(())
+    })();
+    send(POINTER_FLAG_UP, last)?;
+    moves
 }
 
 /// A **persistent** synthetic touch digitizer, created once and never
@@ -942,28 +966,7 @@ fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()
         // straight line between them), so a few in-contact frames with a tiny
         // dwell is plenty — and the shorter the stroke, the briefer the cursor
         // excursion before we snap it back.
-        let down = mk(
-            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-            sx0,
-            sy0,
-        );
-        let mut res = InjectSyntheticPointerInput(dev, &[down]);
-        let steps = steps.clamp(1, 3);
-        for i in 1..=steps {
-            sleep(Duration::from_millis(2));
-            let t = i as f64 / steps as f64;
-            let x = sx0 + ((sx1 - sx0) as f64 * t).round() as i32;
-            let y = sy0 + ((sy1 - sy0) as f64 * t).round() as i32;
-            let mv = mk(
-                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                x,
-                y,
-            );
-            res = res.and(InjectSyntheticPointerInput(dev, &[mv]));
-        }
-        sleep(Duration::from_millis(2));
-        let up = mk(POINTER_FLAG_UP, sx1, sy1);
-        res = res.and(InjectSyntheticPointerInput(dev, &[up]));
+        let result = stroke(dev, mk, (sx0, sy0), (sx1, sy1), steps.clamp(1, 3), 2);
         // Snap the cursor back to where the user left it. The OS processes the
         // promoted mouse messages slightly after injection, so a single restore
         // right after the `up` can be overrun by that late move — settle briefly,
@@ -975,9 +978,7 @@ fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()
             let _ = SetCursorPos(cpos.x, cpos.y);
         }
         // device intentionally NOT destroyed — see TOUCH_DEV.
-        res.map_err(|e| {
-            StrokeInterrupted(format!("InjectSyntheticPointerInput(touch drag): {e}"))
-        })?;
+        result?;
     }
     Ok(())
 }
@@ -1036,28 +1037,13 @@ pub fn inject_drag_screen(
              — it is occluded by another window. Escalate to delivery_mode:\"foreground\"."
         );
     }
-    let prev_fg = unsafe { GetForegroundWindow() };
-    // Left drag → touch contact (coordinate-routed). Right/barrel drag has no
-    // touch equivalent, so fall back to a pen (rare).
-    let stroke = |()| {
-        if barrel {
-            pen_drag(sx0, sy0, sx1, sy1, steps, true)
-        } else {
-            touch_drag(sx0, sy0, sx1, sy1, steps)
-        }
-    };
-    // Chromium/GTK: pointer-aware, process injection in the background — hold
-    // non-activatable (no raise), inject, then re-assert the user's foreground.
-    let r = {
-        let _noact = NoActivateGuard::arm(target_h);
-        stroke(())
-    };
-    unsafe {
-        if !prev_fg.0.is_null() && prev_fg != target_h {
-            force_foreground_attached(prev_fg);
-        }
+    let _worker = crate::focus::pointer(target_h, unsafe { GetForegroundWindow() }, false)?;
+    let _noact = NoActivateGuard::arm(target_h);
+    if barrel {
+        pen_drag(sx0, sy0, sx1, sy1, steps, true)
+    } else {
+        touch_drag(sx0, sy0, sx1, sy1, steps)
     }
-    r
 }
 
 #[cfg(test)]

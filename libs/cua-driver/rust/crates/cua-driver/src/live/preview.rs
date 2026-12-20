@@ -8,19 +8,13 @@
 
 use cua_driver_core::protocol::{Request, Response};
 use serde_json::{json, Value};
+#[cfg(test)]
 use std::sync::Arc;
 use tokio::{sync::watch, time::Instant};
 
 pub(super) const URI: &str = "cua://live/preview";
 
-#[derive(Clone)]
-pub struct Frame {
-    pub window: u64,
-    pub sequence: u64,
-    pub repaints: u64,
-    pub at: Instant,
-    pub image: Arc<Value>,
-}
+pub type Frame = cua_driver_core::desktop_state::FrameHandle<Value>;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Demand {
@@ -241,7 +235,7 @@ impl Viewer {
         Response::ok(
             id,
             json!({"contents":[{
-                "uri":URI, "mimeType":frame.image["mimeType"], "blob":frame.image["data"],
+                "uri":URI, "mimeType":frame.payload["mimeType"], "blob":frame.payload["data"],
                 "_meta":{"window":frame.window,"sequence":frame.sequence,"repaints":frame.repaints,
                     "age_ms":frame.at.elapsed().as_millis(),"display_only":true}
             }]}),
@@ -326,14 +320,14 @@ mod tests {
             window: 7,
             sequence: 4,
             repaints: 6,
-            at: Instant::now(),
-            image: Arc::new(json!({"data":"abc"})),
+            at: Instant::now().into_std(),
+            payload: Arc::new(json!({"data":"abc"})),
         }));
         let Update::Preview(Some(frame)) = viewer.notification().await else {
             panic!("missing pushed frame")
         };
         assert_eq!((frame.window, frame.sequence), (7, 4));
-        assert_eq!(*frame.image, json!({"data":"abc"}));
+        assert_eq!(*frame.payload, json!({"data":"abc"}));
         let mut unsubscribe = req;
         unsubscribe.method = "resources/unsubscribe".into();
         viewer.request(&unsubscribe, json!(2));
@@ -368,8 +362,8 @@ mod tests {
                 window: 13,
                 sequence: n,
                 repaints: n * 2,
-                at: Instant::now(),
-                image: Arc::new(json!({"mimeType":"image/png","data":n.to_string()})),
+                at: Instant::now().into_std(),
+                payload: Arc::new(json!({"mimeType":"image/png","data":n.to_string()})),
             }));
         }
         assert!(matches!(viewer.notification().await, Update::Preview(None)));

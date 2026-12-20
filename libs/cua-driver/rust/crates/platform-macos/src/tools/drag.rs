@@ -12,6 +12,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::{ClickButton, DragInput};
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -173,7 +174,7 @@ impl Tool for DragTool {
                 cursor_overlay::OverlayCommand::SetPressed(true),
             );
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::mouse::drag_at_xy_foreground_observed(
                     prompt,
@@ -385,24 +386,24 @@ impl Tool for DragTool {
         let _key_focus = if fg {
             None
         } else {
-            tokio::task::spawn_blocking(move || crate::key_focus_guard::protect(pid))
+            spawn_blocking(move || crate::key_focus_guard::protect(pid))
                 .await
                 .ok()
                 .flatten()
         };
         let prior_key_wid = match prior_front {
-            Some(prior) if !fg && prior != pid => tokio::task::spawn_blocking(move || {
-                crate::input::skylight::key_window_of_pid(prior)
-            })
-            .await
-            .ok()
-            .flatten(),
+            Some(prior) if !fg && prior != pid => {
+                spawn_blocking(move || crate::input::skylight::key_window_of_pid(prior))
+                    .await
+                    .ok()
+                    .flatten()
+            }
             _ => None,
         };
         let focus_without_raise = if fg {
             false
         } else {
-            match tokio::task::spawn_blocking(move || {
+            match spawn_blocking(move || {
                 crate::input::mouse::prepare_background_pixel_click(pid, wid)
             })
             .await
@@ -441,7 +442,7 @@ impl Tool for DragTool {
             prior_front,
             "drag.CGEvent",
             || async move {
-                tokio::task::spawn_blocking(move || -> anyhow::Result<BackgroundDrag> {
+                spawn_blocking(move || -> anyhow::Result<BackgroundDrag> {
                     let m: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
                     let observe = move |x: f64, y: f64| {
                         crate::cursor::overlay::send_command(
@@ -641,7 +642,7 @@ impl DragTool {
         wid: u32,
         prior_front: Option<i32>,
     ) -> ToolResult {
-        let pointer_before = tokio::task::spawn_blocking(super::cursor_tools::pointer_location)
+        let pointer_before = spawn_blocking(super::cursor_tools::pointer_location)
             .await
             .ok()
             .flatten();
@@ -660,11 +661,9 @@ impl DragTool {
         // drop has finished, see `await_drag_session_end`); this step promised
         // to hand it back, so put it where the user left it.
         if let Some((x, y)) = pointer_before {
-            let _ =
-                tokio::task::spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y))
-                    .await;
+            let _ = spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y)).await;
         }
-        let pointer_after = tokio::task::spawn_blocking(super::cursor_tools::pointer_location)
+        let pointer_after = spawn_blocking(super::cursor_tools::pointer_location)
             .await
             .ok()
             .flatten();

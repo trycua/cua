@@ -1029,17 +1029,19 @@ print_downgrade_notice() {
 
 # Tarball selection:
 #
-# macOS — fetch the directory tarball (cua-driver-rs-vN-darwin-universal.tar.gz).
-#   The directory layout includes `CuaDriver.app/` alongside the bare
-#   binary, which we need to install into /Applications so the TCC
-#   auto-relaunch path in `cua-driver-rs mcp` can launch the installed
-#   `com.trycua.driver` app by its exact path. The
-#   directory variant carries the same universal binary as the
-#   bare-binary tarball, so users on both Apple Silicon and Intel
-#   get a working install from one download.
+# Prefer the slim architecture-matched CLI archive (`*-<label>-cli.tar.gz`):
+#   macOS — single-arch signed/notarized `CuaDriver.app/` + notices (omits the
+#     SDK dylib, Node addon, duplicate bare CLI binary, and unused CPU arch).
+#   Linux — standalone `cua-driver`, `cua-cursor-theme`, `wayland-helper`, and
+#     notices (omits the SDK library, Node addon, and ABI header).
 #
-# Linux / Windows-via-WSL — use the bare-binary tarball. No bundle on
-#   these platforms, no TCC, no need to unpack a directory.
+# When the slim archive returns HTTP 404 (historical releases before slim
+# packaging, or mirrors carrying only legacy assets), fall back to the legacy
+# tarball: `darwin-universal.tar.gz` on macOS, `<label>-binary.tar.gz` on Linux.
+release_cli_tarball_name() {
+    printf 'cua-driver-rs-%s-%s-cli.tar.gz' "$1" "$LABEL"
+}
+
 release_tarball_name() {
     case "$LABEL" in
         darwin-*) printf 'cua-driver-rs-%s-darwin-universal.tar.gz' "$1" ;;
@@ -1086,18 +1088,39 @@ fetch_release_url() {
     done
 }
 
-# Fetches one release tarball into $TMP_DIR. A confirmed HTTP 404 returns 44;
-# every other failure returns 1 after fetch_release_url's retries. This
-# distinction is load-bearing: only a missing baked asset may trigger release
-# fallback. A timeout, TLS failure, rate limit, or server error must never
-# silently install an older version.
+# Fetches one release tarball into $TMP_DIR, preferring the slim `-cli` asset
+# and falling back to the legacy asset ONLY on a confirmed HTTP 404. Sets
+# DOWNLOADED_TARBALL to the filename that landed in $TMP_DIR. A confirmed
+# HTTP 404 for both candidates returns 44; every other failure returns 1 after
+# fetch_release_url's retries. This distinction is load-bearing: only a
+# missing asset may trigger fallback. A timeout, TLS failure, rate limit, or
+# server error must never silently install a different asset or older version.
 download_release_tarball() {
-    local version="$1" tarball url status=0
-    tarball="$(release_tarball_name "$version")"
-    url="$RELEASE_DOWNLOAD_BASE/${TAG}/$tarball"
+    local version="$1" cli_tarball legacy_tarball url status=0
+    DOWNLOADED_TARBALL=""
+    cli_tarball="$(release_cli_tarball_name "$version")"
+    url="$RELEASE_DOWNLOAD_BASE/${TAG}/$cli_tarball"
     log "downloading $url"
-    fetch_release_url "$url" "$TMP_DIR/$tarball" || status=$?
-    (( status == 0 || status == 44 )) && return "$status"
+    fetch_release_url "$url" "$TMP_DIR/$cli_tarball" || status=$?
+    if (( status == 0 )); then
+        DOWNLOADED_TARBALL="$cli_tarball"
+        return 0
+    fi
+    if (( status != 44 )); then
+        err "download failed after $RELEASE_ATTEMPTS attempt(s) (HTTP ${RELEASE_HTTP_CODE:-unknown}, curl exit $RELEASE_CURL_STATUS); refusing to fall back to an older release"
+        return 1
+    fi
+
+    legacy_tarball="$(release_tarball_name "$version")"
+    url="$RELEASE_DOWNLOAD_BASE/${TAG}/$legacy_tarball"
+    log "slim archive unavailable (HTTP 404); downloading $url"
+    status=0
+    fetch_release_url "$url" "$TMP_DIR/$legacy_tarball" || status=$?
+    if (( status == 0 )); then
+        DOWNLOADED_TARBALL="$legacy_tarball"
+        return 0
+    fi
+    (( status == 44 )) && return 44
     err "download failed after $RELEASE_ATTEMPTS attempt(s) (HTTP ${RELEASE_HTTP_CODE:-unknown}, curl exit $RELEASE_CURL_STATUS); refusing to fall back to an older release"
     return 1
 }
@@ -1256,7 +1279,7 @@ if (( DOWNLOAD_STATUS != 0 )); then
         exit 1
     fi
 fi
-TARBALL="$(release_tarball_name "$VERSION")"
+TARBALL="${DOWNLOADED_TARBALL:-$(release_tarball_name "$VERSION")}"
 verify_release_tarball "$VERSION" "$TARBALL"
 print_downgrade_notice
 
@@ -1264,22 +1287,33 @@ log "extracting"
 tar -xzf "$TMP_DIR/$TARBALL" -C "$TMP_DIR"
 
 # Layout detection:
-#   macOS dir tarball expands to:
+#   macOS slim CLI tarball expands to:
+#     cua-driver-rs-${VERSION}-${LABEL}-cli/
+#       ├── CuaDriver.app/     (single-arch signed/notarized bundle)
+#       ├── LICENSE
+#       └── THIRD_PARTY_NOTICES.md
+#   macOS legacy dir tarball expands to:
 #     cua-driver-rs-${VERSION}-darwin-universal/
 #       ├── cua-driver           (bare universal binary)
 #       ├── CuaDriver.app/     (minimal bundle; copy of the same binary
 #       │                         lives at Contents/MacOS/cua-driver)
 #       ├── LICENSE
 #       └── THIRD_PARTY_NOTICES.md
-#   Linux bare-runtime tarball expands to:
-#     cua-driver and libcua_driver_sdk.so at the archive root. The installer
-#     consumes the CLI; SDK packaging consumes the colocated library.
+#   Linux slim CLI and legacy bare-runtime tarballs expand to archive root:
+#     cua-driver, cua-cursor-theme, and wayland-helper/ at the root.
 case "$LABEL" in
     darwin-*)
-        STAGE="cua-driver-rs-${VERSION}-darwin-universal"
-        SRC="$TMP_DIR/$STAGE/$BINARY_NAME"
-        SRC_THEME="$TMP_DIR/$STAGE/cua-cursor-theme"
-        SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
+        if [[ "$TARBALL" == *-cli.tar.gz ]]; then
+            STAGE="cua-driver-rs-${VERSION}-${LABEL}-cli"
+            SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
+            SRC="$SRC_APP/Contents/MacOS/$BINARY_NAME"
+            SRC_THEME="$SRC_APP/Contents/MacOS/cua-cursor-theme"
+        else
+            STAGE="cua-driver-rs-${VERSION}-darwin-universal"
+            SRC="$TMP_DIR/$STAGE/$BINARY_NAME"
+            SRC_THEME="$TMP_DIR/$STAGE/cua-cursor-theme"
+            SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
+        fi
         ;;
     *)
         SRC="$TMP_DIR/$BINARY_NAME"

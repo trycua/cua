@@ -1,8 +1,10 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
+import pytest
 import yaml
 
 
@@ -36,6 +38,35 @@ def test_release_gate_call_matches_dispatch_and_ignores_caller_artifacts() -> No
     assert 'default: "windows-latest"' in call
     assert "github.event.inputs" not in workflow
     assert "pattern: rust-windows-*" in workflow
+
+
+def test_video_ownership_accepts_trajectory_rows_under_strict_mode(tmp_path: Path) -> None:
+    runner = (ROOT / "scripts/ci/windows/run-rust-e2e.ps1").read_text(encoding="utf-8")
+    start = runner.index("    $ownedVideos = @{}")
+    ownership = runner[start:runner.index("    foreach ($video in $videos)", start)]
+    assert "$result.evidence.video" not in ownership
+    assert "$ownedVideos.ContainsKey($relative)" in runner
+    if not shutil.which("pwsh"):
+        pytest.skip("PowerShell is installed on hosted runners")
+    rows = [
+        {"evidence": {"trajectory": "recordings/first/trajectory.json"}},
+        {"evidence": {"video": None}},
+        {"evidence": {"video": r"recordings\retry\recording.mp4"}},
+    ]
+    (tmp_path / "results.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    script = """
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = "Stop"
+        $resultsPath = "results.jsonl"
+    """ + ownership + """
+        if ($ownedVideos.Count -ne 1 -or !$ownedVideos.ContainsKey("recordings/retry/recording.mp4")) {
+            throw "Expected exactly the recorded retry to own a clip"
+        }
+    """
+    subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+                   cwd=tmp_path, check=True)
 
 
 def test_matrix_summary_recovers_results_when_lane_summary_is_missing(tmp_path: Path) -> None:

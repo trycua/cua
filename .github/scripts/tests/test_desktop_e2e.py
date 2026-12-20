@@ -190,3 +190,88 @@ def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypat
     monkeypatch.setenv("CUA_E2E_SOURCE_SHA", "b" * 40)
     with pytest.raises(ValueError, match="checkout"):
         desktop.transfer("restore", "driver", "all")
+
+
+def test_hosted_recording_and_retry_policy(tmp_path):
+    for os_name in ("linux", "windows", "macos", "standalone-browsers"):
+        workflow = yaml.safe_load((ROOT / f".github/workflows/e2e-rust-{os_name}.yml").read_text())
+        assert workflow["env"]["CUA_E2E_VIDEO"] == "${{ vars.CUA_E2E_VIDEO || 'retry' }}"
+        if os_name != "standalone-browsers":
+            assert workflow["env"]["CUA_E2E_WARM_FIXTURES"] == "1"
+        if os_name == "linux":
+            assert workflow["jobs"]["verify-skill"]["env"]["CUA_E2E_VIDEO"] == "always"
+    if not shutil.which("jq"):
+        pytest.skip("retry bookkeeping needs jq")
+    subprocess.run(["bash", "-euc", r"""
+        source "$1"
+        cd "$2"
+        export CUA_E2E_RESULTS_FILE="$PWD/results.jsonl" CUA_E2E_DECLARATIONS_FILE="$PWD/cases.jsonl"
+        export CUA_E2E_VIDEO=retry CUA_E2E_RETRY_ONCE=1 CUA_E2E_RECORDINGS_ROOT="$PWD/recordings"
+        mkdir recordings
+        touch results.jsonl cases.jsonl
+        attempt() {
+            echo "$CUA_E2E_VIDEO" >> results.jsonl
+            mkdir "recordings/$CUA_E2E_VIDEO"
+            test "$CUA_E2E_VIDEO" = always
+        }
+        cua_e2e_run_case example example.log "$PWD" attempt
+        test "$CUA_E2E_VIDEO" = retry
+        test "$(cat retried-attempts/example/results.jsonl)" = retry
+        test -d retried-attempts/example/recordings/retry
+        test "$(cat results.jsonl)" = always
+        test -d recordings/always
+    """, "_", ROOT / "scripts/ci/lib/e2e-retry-once.sh", tmp_path], check=True)
+
+
+def test_browser_shards_keep_each_product_and_case_once(tmp_path):
+    jobs = yaml.safe_load((ROOT / ".github/workflows/e2e-rust-standalone-browsers.yml").read_text())["jobs"]
+    windows = jobs["browser-windows"]
+    assert windows["env"]["CUA_E2E_BROWSER_SHARD"] == "${{ matrix.products }}"
+    assert [x["products"] for x in windows["strategy"]["matrix"]["include"]] == ["chrome", "edge"]
+    ps = (ROOT / "scripts/ci/windows/run-rust-standalone-browser-e2e.ps1").read_text()
+    assert '"chrome" { "edge" }' in ps and '"edge" { "chrome" }' in ps
+    assert "github.run_attempt > 1 && 'always'" in windows["env"]["CUA_E2E_VIDEO"]
+    assert "if ($testExit -ne 0)" in ps and "$failureCount++" in ps
+    assert "No result for $testName" in ps
+
+    # Exercise the actual Darwin loop without a desktop, including exact
+    # selection, the mandatory report and the zero-match failure path.
+    runner = (ROOT / "scripts/ci/run-rust-standalone-browser-e2e.sh").read_text()
+    start = runner.index('if [[ "${HOST_OS}" == Linux && "${CUA_E2E_WAYLAND_SESSION:-}"')
+    selection = runner[start:runner.index("# shellcheck source=lib/e2e-retry-once.sh")]
+    loop = runner[runner.index("failure_count=0"):]
+    script = r"""
+        HOST_OS=Darwin
+        ARTIFACT_DIR="$PWD"
+        export CUA_E2E_BROWSER_SHARD="$1"
+        export CUA_E2E_RESULTS_FILE="$PWD/results" CUA_E2E_DECLARATIONS_FILE="$PWD/cases"
+        export CUA_E2E_ENVIRONMENT_FILE="$PWD/environment"
+        : > results
+        evidence_flag=--require-trajectory
+        test_dir="$PWD"
+        report_dir="$PWD"
+        test_cmd=(test-bin)
+        report_cmd=(report)
+        report() { [[ " $* " == *" --require-trajectory "* ]]; }
+        cua_e2e_run_case() {
+            [[ "$*" == *" --ignored --exact --nocapture --test-threads=1" ]] || return 1
+            if [[ "$2" != *"$skip"* ]]; then echo "$1 $CUA_E2E_BROWSER_PRODUCTS" >> results; fi
+        }
+        skip="$2"
+    """ + selection + loop
+
+    def invoke(product, skip="none", check=True):
+        return subprocess.run(["bash", "-euc", script, "_", product, skip],
+                              cwd=tmp_path, capture_output=True, text=True, check=check)
+
+    rows = []
+    for product in ("chrome", "edge"):
+        invoke(product)
+        group = [line.split() for line in (tmp_path / "results").read_text().splitlines()]
+        assert len(group) >= 27 and group[0][1] == product
+        assert {p for _, p in group} == {"chrome", "edge"}
+        rows.extend((name, p) for name, p in group)
+    assert len(rows) == len(set(rows))
+    assert set(rows) == {(name, p) for name, _ in rows for p in ("chrome", "edge")}
+    assert invoke("safari", check=False).returncode != 0
+    assert invoke("chrome", "standalone_browser_dialogs", check=False).returncode != 0

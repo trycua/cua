@@ -15,7 +15,7 @@ LANE="${CUA_E2E_INTERNAL_LANE:-}"
 BOOTSTRAP_DIR="${REPO_ROOT}/artifacts/cua-driver/macos-hosted-bootstrap"
 BROWSER_ARTIFACT_DIR="${REPO_ROOT}/artifacts/cua-driver/macos-standalone-browser"
 # The browser lane certifies every installed product the Lume seed carries,
-# or one product when sharded via CUA_E2E_BROWSER_PRODUCT (chrome|edge|helium).
+# or an explicit shard. Chrome and Edge are both installed on the hosted image.
 BROWSER_PRODUCT="${CUA_E2E_BROWSER_PRODUCT:-}"
 STANDALONE_BROWSER_PRODUCTS="chrome,edge"
 # app path|code-signing identifier|vendor team, matching the driver's pid-free
@@ -206,13 +206,10 @@ if [[ -n "${BROWSER_PRODUCT}" ]]; then
   [[ "${LANE}" == browser ]] \
     || fail "CUA_E2E_BROWSER_PRODUCT is valid only for the browser lane"
   case "${BROWSER_PRODUCT}" in
-    chrome)
-      STANDALONE_BROWSER_PRODUCTS="chrome"
-      STANDALONE_BROWSER_APPS=("/Applications/Google Chrome.app|com.google.Chrome|EQHXZ8M8AV")
-      ;;
-    edge)
-      STANDALONE_BROWSER_PRODUCTS="edge"
-      STANDALONE_BROWSER_APPS=("/Applications/Microsoft Edge.app|com.microsoft.edgemac|UBF8T346G9")
+    chrome|edge)
+      # Verify both vendor installations before alternating products. Each
+      # product has a different first case on the two independent desktops.
+      export CUA_E2E_BROWSER_SHARD="${BROWSER_PRODUCT}"
       ;;
     helium)
       [[ "${CUA_E2E_INCLUDE_HELIUM:-0}" == 1 ]] \

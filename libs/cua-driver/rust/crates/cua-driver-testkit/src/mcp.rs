@@ -35,6 +35,7 @@ pub struct McpDriver {
     recording_dir: Option<PathBuf>,
     recording_state_timeout_ms: Option<u64>,
     behavior_video: BehaviorVideo,
+    record_video: bool,
 }
 
 /// Where the per-cell behavioral clip is in its lifecycle.
@@ -81,6 +82,15 @@ fn call_timeout(recording_started: bool, tool: &str, is_macos: bool) -> Duration
 
 fn timeout_error_message(tool: &str, timeout: Duration) -> String {
     format!("TIMEOUT (>{}s) on {tool}", timeout.as_secs())
+}
+
+fn needs_video(mode: Option<&str>, label: &str) -> bool {
+    // Both rows inspect the actual frames. Unknown settings fail closed.
+    mode != Some("retry")
+        || matches!(
+            label,
+            "environment-preflight" | "window-agent-cursor-first-actions-video"
+        )
 }
 
 impl McpDriver {
@@ -299,6 +309,7 @@ impl McpDriver {
             recording_dir: None,
             recording_state_timeout_ms: None,
             behavior_video: BehaviorVideo::NotStarted,
+            record_video: true,
         };
         d.initialize();
         if prepare_recording {
@@ -359,6 +370,7 @@ impl McpDriver {
             .unwrap_or("unnamed-test")
             .to_owned();
         let label = recording_label(explicit_label.unwrap_or(&thread_name));
+        self.record_video = needs_video(std::env::var("CUA_E2E_VIDEO").ok().as_deref(), &label);
         let output_dir =
             PathBuf::from(root).join(format!("{label}-pid{}-{sequence:03}", std::process::id()));
         std::fs::create_dir_all(&output_dir).unwrap_or_else(|error| {
@@ -375,8 +387,9 @@ impl McpDriver {
             "sequence": sequence,
             "behavior_video": {
                 "status": "pending",
-                "baseline_settle_ms": 300,
-                "minimum_duration_ms": MIN_BEHAVIOR_RECORDING_DURATION.as_millis() as u64
+                "requested": self.record_video,
+                "baseline_settle_ms": if self.record_video { 300 } else { 0 },
+                "minimum_duration_ms": if self.record_video { MIN_BEHAVIOR_RECORDING_DURATION.as_millis() as u64 } else { 0 }
             },
             "hosted_runner_console": {
                 "status": runner_console_status
@@ -395,6 +408,28 @@ impl McpDriver {
         if let Err(error) = runner_console {
             panic!("hosted-runner console cleanup failed before fixture setup: {error}");
         }
+    }
+
+    /// Close this cell before any reset calls. Never let setup for a new
+    /// document append to the previous cell's transcript or recording.
+    pub fn finish_cell(&mut self) {
+        let Some(dir) = self.recording_dir.clone() else {
+            return;
+        };
+        let _ = self.stop_e2e_recording();
+        assert!(
+            !dir.join("recording-error.txt").exists(),
+            "failed to close trajectory {}",
+            dir.display()
+        );
+        self.recording_dir = None;
+        self.recording_state_timeout_ms = None;
+        self.behavior_video = BehaviorVideo::NotStarted;
+    }
+
+    pub fn prepare_next_cell(&mut self, label: &str) {
+        assert!(self.recording_dir.is_none());
+        self.prepare_e2e_recording(Some(label));
     }
 
     /// Configure the per-turn application-state budget before behavioral capture starts.
@@ -430,7 +465,7 @@ impl McpDriver {
         }
         let mut args = serde_json::json!({
             "output_dir": output_dir.to_string_lossy(),
-            "record_video": true,
+            "record_video": self.record_video,
             "include_accessibility_tree": include_accessibility_tree
         });
         if let Some(timeout_ms) = self.recording_state_timeout_ms {
@@ -440,10 +475,13 @@ impl McpDriver {
         let video_active = response.structured()["video_active"]
             .as_bool()
             .unwrap_or(false);
-        if response.is_error() || !video_active {
+        if response.is_error()
+            || response.structured()["enabled"] != true
+            || self.record_video != video_active
+        {
             update_behavior_video_status(&output_dir, "error");
             panic!(
-                "E2E behavioral video did not start after setup: {}; structured={}",
+                "E2E trajectory did not start after setup: {}; structured={}",
                 response.text(),
                 response.structured()
             );
@@ -453,10 +491,12 @@ impl McpDriver {
             declare_accessibility_tree_disabled(&output_dir);
         }
         update_behavior_video_status(&output_dir, "started");
-        std::thread::sleep(Duration::from_millis(300));
+        if self.record_video {
+            std::thread::sleep(Duration::from_millis(300));
+        }
         mark_behavior_video_baseline_ready(&output_dir);
         eprintln!(
-            "[testkit] behavioral E2E video started at {}",
+            "[testkit] behavioral E2E trajectory started at {}",
             output_dir.display()
         );
     }
@@ -481,13 +521,18 @@ impl McpDriver {
             BehaviorVideo::Recording(started_at) => started_at,
         };
         let remaining = remaining_behavior_recording_time(started_at.elapsed());
-        if !remaining.is_zero() {
+        if self.record_video && !remaining.is_zero() {
             std::thread::sleep(remaining);
         }
         self.behavior_video = BehaviorVideo::Stopped;
         let response = self.call("stop_recording", serde_json::json!({}));
+        if !self.record_video && !response.is_error() && response.structured()["enabled"] == false {
+            update_behavior_video_status(&output_dir, "finalized");
+            return None;
+        }
         let video_path = output_dir.join("recording.mp4");
-        let valid_video = !response.is_error()
+        let valid_video = self.record_video
+            && !response.is_error()
             && response.structured()["last_video_path"].as_str().is_some()
             && std::fs::metadata(&video_path)
                 .map(|metadata| metadata.len() > 0)
@@ -499,7 +544,7 @@ impl McpDriver {
         }
 
         let message = format!(
-            "E2E video failed to finalize at {}: {}",
+            "E2E trajectory failed to finalize at {}: {}",
             video_path.display(),
             response.text()
         );
@@ -738,6 +783,20 @@ mod tests {
     use crate::CALL_TIMEOUT;
     use std::time::Duration;
 
+    #[test]
+    fn only_ordinary_first_attempts_skip_encoding() {
+        assert!(!super::needs_video(Some("retry"), "shared-click"));
+        for label in [
+            "environment-preflight",
+            "window-agent-cursor-first-actions-video",
+        ] {
+            assert!(super::needs_video(Some("retry"), label));
+        }
+        for mode in [None, Some("always"), Some("typo")] {
+            assert!(super::needs_video(mode, "shared-click"));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn transcript_retains_timeout_request_and_elides_images() {
@@ -762,6 +821,7 @@ mod tests {
             recording_dir: Some(dir.path().to_owned()),
             recording_state_timeout_ms: None,
             behavior_video: BehaviorVideo::NotStarted,
+            record_video: true,
         };
         tx.send(
             serde_json::json!({"result": {"content": [

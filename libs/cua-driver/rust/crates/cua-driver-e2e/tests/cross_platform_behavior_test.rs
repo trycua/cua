@@ -233,12 +233,67 @@ fn run_host_case_with_outcome<F>(
 where
     F: FnOnce(&mut Fixture) -> Observation,
 {
+    run_cell(case, spec, &mut HostSession::default(), test)
+}
+
+#[derive(Default)]
+struct HostSession {
+    warm: bool,
+    cached: Option<(Fixture, serde_json::Value)>,
+}
+
+impl HostSession {
+    fn for_matrix() -> Self {
+        Self {
+            warm: std::env::var("CUA_E2E_WARM_FIXTURES").as_deref() == Ok("1")
+                && std::env::var_os("WAYLAND_DISPLAY").is_none(),
+            cached: None,
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        spec: &HostSpec,
+        label: &str,
+        evidence: &mut Evidence,
+    ) -> (Fixture, Option<serde_json::Value>) {
+        if let Some((mut fixture, initial)) = self.cached.take() {
+            if fixture.reset_document(&initial) {
+                fixture.driver.prepare_next_cell(label);
+                *evidence = evidence_for_driver(&fixture.driver);
+                eprintln!("[REUSE] {label} pid={} window={}", fixture.pid, fixture.wid);
+                return (fixture, Some(initial));
+            }
+            // A missing acknowledgement, stale AX tree or uncertain focus
+            // disqualifies this host for reuse. Still execute every cell.
+            eprintln!(
+                "[COLD] {} could not verify a clean document for {label}",
+                spec.name
+            );
+            self.warm = false;
+        }
+        let fixture = launch_host_with_evidence(spec, label, evidence, self.warm);
+        // Always compare against the cold launch, never a later snapshot.
+        let initial = self.warm.then(|| fixture.journal.snapshot());
+        (fixture, initial)
+    }
+}
+
+fn run_cell<F>(
+    case: CaseSpec,
+    spec: &HostSpec,
+    session: &mut HostSession,
+    test: F,
+) -> Option<Box<dyn Any + Send>>
+where
+    F: FnOnce(&mut Fixture) -> Observation,
+{
     write_declaration_from_env(&case).expect("write E2E case declaration");
     let started = Instant::now();
     let mut evidence = Evidence::default();
     let delivery = case.delivery;
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut fixture = launch_host_with_evidence(spec, &case.cell_id, &mut evidence);
+        let (mut fixture, initial) = session.acquire(spec, &case.cell_id, &mut evidence);
         let sentinel = if delivery == Delivery::Background {
             let mut sentinel = ForegroundSentinel::launch(&mut fixture.driver);
             if let Some(dir) = fixture.driver.recording_dir() {
@@ -285,6 +340,11 @@ where
             test(&mut fixture)
         };
         drop(sentinel);
+        if let Some(initial) = initial {
+            fixture.persist_state();
+            fixture.driver.finish_cell();
+            session.cached = Some((fixture, initial));
+        }
         observation.evidence = evidence.clone();
         observation
     }));
@@ -292,7 +352,8 @@ where
         Ok(observation) => {
             let result = CaseResult::evaluate(case, observation, started.elapsed());
             write_result_from_env(&result).expect("write E2E case result");
-            if result.test_status == cua_driver_testkit::e2e::TestStatus::Fail {
+            if result.test_status != cua_driver_testkit::e2e::TestStatus::Pass {
+                session.cached = None;
                 return Some(Box::new(result.message));
             }
             None
@@ -375,6 +436,51 @@ fn tee_stderr(stderr: std::process::ChildStderr) -> StderrTail {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        self.persist_state();
+    }
+}
+
+impl Fixture {
+    fn reset_document(&mut self, initial: &serde_json::Value) -> bool {
+        // The foreground sentinel just exited. The OS may still be
+        // transferring activation. Retry only this between-cell setup.
+        let target = serde_json::json!({"pid": self.pid, "window_id": self.wid});
+        if self
+            .driver
+            .call("bring_to_front", target.clone())
+            .is_error()
+        {
+            thread::sleep(Duration::from_millis(250));
+            let raised = self.driver.call("bring_to_front", target);
+            if raised.is_error() {
+                eprintln!("[RESET] could not focus fixture: {}", raised.text());
+                return false;
+            }
+        }
+        self.journal.request_new_document();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if self.journal.matches_focused_document(initial) {
+                let state = window_state(self);
+                if !state.is_error()
+                    && state.tree_text().contains("WEB_HARNESS_MARKER_v1")
+                    && self.journal.matches_focused_document(initial)
+                {
+                    assert_laid_out(self);
+                    return true;
+                }
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        eprintln!(
+            "[RESET] timed out verifying fixture (state matches: {}, focused and clean: {})",
+            self.journal.snapshot() == *initial,
+            self.journal.matches_focused_document(initial)
+        );
+        false
+    }
+
+    fn persist_state(&self) {
         if let Some(dir) = self.driver.recording_dir() {
             std::fs::write(
                 dir.join("fixture-state.json"),
@@ -404,7 +510,12 @@ fn accessibility_readiness_timeout(host_name: &str) -> Duration {
     }
 }
 
-fn launch_host_with_evidence(spec: &HostSpec, scenario: &str, evidence: &mut Evidence) -> Fixture {
+fn launch_host_with_evidence(
+    spec: &HostSpec,
+    scenario: &str,
+    evidence: &mut Evidence,
+    reusable: bool,
+) -> Fixture {
     if !spec.path.exists() {
         panic!(
             "{} fixture is required but was not staged at {:?}",
@@ -425,7 +536,14 @@ fn launch_host_with_evidence(spec: &HostSpec, scenario: &str, evidence: &mut Evi
     let mut command = Command::new(&spec.path);
     command
         .args(&spec.args)
-        .env("CUA_E2E_FIXTURE_JOURNAL_URL", journal.url())
+        .env(
+            "CUA_E2E_FIXTURE_JOURNAL_URL",
+            if reusable {
+                format!("{}?reuse", journal.url())
+            } else {
+                journal.url().to_owned()
+            },
+        )
         .stdout(Stdio::inherit())
         .stderr(if spec.name == "tauri" {
             Stdio::piped()
@@ -2538,6 +2656,9 @@ fn shared_web_action_matrix_is_state_verified() {
                 failure = result;
             }
         }
+        // Keep SDK lifecycle, child windows and persisted editor state cold.
+        // The other cells get a new document, recording and sentinel each.
+        let mut session = HostSession::for_matrix();
         for (action, tool, marker) in [
             ("left_click", "click", "last_action=left_click"),
             ("right_click", "right_click", "last_action=right_click"),
@@ -2550,7 +2671,7 @@ fn shared_web_action_matrix_is_state_verified() {
                         continue;
                     }
                     selected += 1;
-                    let result = run_host_case_with_outcome(case, &spec, |fixture| {
+                    let result = run_cell(case, &spec, &mut session, |fixture| {
                         run_pointer_action(fixture, tool, addressing, delivery, marker)
                     });
                     if failure.is_none() {
@@ -2585,6 +2706,9 @@ fn shared_web_action_matrix_is_state_verified() {
                 run_child_window_action as fn(&mut Fixture, &str, &str) -> Observation,
             ),
         ] {
+            if action == "child_window" {
+                session = HostSession::default();
+            }
             for addressing in ["ax", "px"] {
                 for delivery in ["background", "foreground"] {
                     let case = shared_case(&spec, action, addressing, delivery);
@@ -2592,7 +2716,7 @@ fn shared_web_action_matrix_is_state_verified() {
                         continue;
                     }
                     selected += 1;
-                    let result = run_host_case_with_outcome(case, &spec, |fixture| {
+                    let result = run_cell(case, &spec, &mut session, |fixture| {
                         run(fixture, addressing, delivery)
                     });
                     if failure.is_none() {

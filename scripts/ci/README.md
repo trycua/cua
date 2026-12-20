@@ -501,6 +501,16 @@ duplicate installer packages and visible binary copies.
 
 A failed full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)" (the title predates the post-merge run). The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. A break the quick lane could not see, a Windows break included, is already on `main` when the full run finds it, so it is **fixed forward** with a new PR; the stable tag gate blocks a release until `main` is green again.
 
-**Retry once.** Inside each lane a failed case is rerun once (`lib/e2e-retry-once.sh`, and `Invoke-CargoTest` in the Windows runner). A pass on the retry is flaky: it is listed under "Flaky cases" in the job summary and in the tracking issue, and does not fail the gate. Two failures are a real failure. The first attempt's rows, videos and log are kept under `retried-attempts/` in the lane artifact.
+**Retry once.** In lanes with retry enabled a failed case is rerun once (`lib/e2e-retry-once.sh`, and `Invoke-CargoTest` in the Windows runner). A pass on the retry is flaky: it is listed under "Flaky cases" in the job summary and in the tracking issue, and does not fail the gate. Two failures are a real failure. The first attempt's rows, trajectory and log are kept under `retried-attempts/` in the lane artifact. Windows standalone browser failures remain fatal. This lane records video on a GitHub rerun of the job and schedules no extra tests.
+
+Hosted jobs default to `CUA_E2E_VIDEO=retry`. Preflight and frame assertions
+still record video on the first attempt. Other cells retain structured
+evidence and encode video on replay. Set the repository variable
+`CUA_E2E_VIDEO=always` for first-attempt video on every cell.
+
+On hosted Windows and macOS the two existing Chrome and Edge runners
+alternate products in opposite order. Each standalone test runs once per
+product before retries. Linux keeps its product-specific installations and
+the hosted macOS Helium lane stays separate.
 
 **Required check.** Branch protection cannot require a check by path, so the workflow always runs and `E2E gate / result` is the one check to require on `main`. It is green when the lanes are not needed. A repository admin has to add it under Settings, Branches. Until then the gate is advisory on pull requests; the label, path and release-PR triggers still run the quick lanes. Compare the slowest required job and total runner time separately when evaluating changes.

@@ -264,8 +264,8 @@ def test_hosted_macos_full_matrix_shards_browser_and_shared_lanes_in_parallel() 
         '"name":"shared-tauri"',
         '"name":"native"',
         '"name":"capture"',
-        '"name":"browser-chrome"',
-        '"name":"browser-edge"',
+        '"name":"browser-chrome-first"',
+        '"name":"browser-edge-first"',
         '"name":"browser-helium"',
     ):
         assert shard in workflow

@@ -163,6 +163,8 @@ foreach ($fixture in $requiredFixtures) {
     if (-not (Test-Path $fixture)) { throw "Required fixture was not built: $fixture" }
 }
 
+$evidenceFlag = if ($env:CUA_E2E_VIDEO -eq "retry") { "--require-trajectory" } else { "--require-video" }
+
 function Invoke-E2eReport {
     Push-Location $rustRoot
     try {
@@ -174,7 +176,7 @@ function Invoke-E2eReport {
                 --environment $environmentPath `
                 --results $resultsPath `
                 --artifact-root $artifactDir `
-                --require-video `
+                $evidenceFlag `
                 --output $summaryPath 2>&1) | ForEach-Object {
                     if ($_ -is [System.Management.Automation.ErrorRecord]) {
                         $_.Exception.Message
@@ -278,7 +280,13 @@ function Invoke-CargoTest {
         Set-Content -Path $casesPath -Value ($caseRows | Select-Object -First $caseLines)
         Get-ChildItem -Path $recordingRoot -Directory | Where-Object { $beforeDirs -notcontains $_.FullName } |
             ForEach-Object { Move-Item $_.FullName (Join-Path $quarantine "recordings") }
-        $secondExit = Invoke-CargoTestAttempt -Arguments $Arguments -LogPath $logPath
+        $previousVideo = $env:CUA_E2E_VIDEO
+        try {
+            $env:CUA_E2E_VIDEO = "always"
+            $secondExit = Invoke-CargoTestAttempt -Arguments $Arguments -LogPath $logPath
+        } finally {
+            $env:CUA_E2E_VIDEO = $previousVideo
+        }
         if ($secondExit -eq 0) {
             Write-Host "[FLAKY] $Name failed once (exit $exitCode) then passed; not failing the gate"
             $record = [ordered]@{ case = $Name; platform = "windows"; first_attempt_exit = $exitCode; second_attempt = "passed" }
@@ -429,8 +437,11 @@ function Test-E2eRecordings {
     $ownedVideos = @{}
     Get-Content $resultsPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
         $result = $_ | ConvertFrom-Json
-        if ($null -ne $result.evidence.video) {
-            $ownedVideos[$result.evidence.video.Replace("\", "/")] = $true
+        # Serde omits the optional key on trajectory-only rows. Direct
+        # member access throws under StrictMode before the Rust report runs.
+        $videoProperty = $result.evidence.PSObject.Properties['video']
+        if ($null -ne $videoProperty -and $null -ne $videoProperty.Value) {
+            $ownedVideos[$videoProperty.Value.Replace("\", "/")] = $true
         }
     }
     foreach ($video in $videos) {

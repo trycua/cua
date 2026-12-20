@@ -164,7 +164,7 @@ def thief():
 t = threading.Thread(target=thief)
 t.start()
 err, text = d.call(
-    "type_text_chars",
+    "type_text",
     {
         "pid": A["pid"],
         "window_id": A["window_id"],

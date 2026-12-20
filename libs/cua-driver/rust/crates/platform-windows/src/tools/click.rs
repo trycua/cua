@@ -574,8 +574,7 @@ impl Tool for ClickTool {
 
         // ── Window-less screen-absolute branch (desktop target) ───────────────
         // When the caller gives x,y with NO pid/window_id, treat x,y as TRUE
-        // SCREEN pixels. The core registry has already enforced the session's
-        // effective capture scope; this local check validates the action form.
+        // SCREEN pixels only for an explicit desktop target.
         let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
         let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
         let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)

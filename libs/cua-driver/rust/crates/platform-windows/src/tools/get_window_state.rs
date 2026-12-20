@@ -322,7 +322,6 @@ impl Tool for GetWindowStateTool {
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "pid":{"type":"integer","description":"Process ID from `list_apps`."},
                 "window_id":{"type":"integer","description":"HWND of the target window. Must belong to `pid`. Enumerate via `list_windows` or read from `launch_app`'s `windows` array."},
-                "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
                 "include_accessibility_tree":{"type":"boolean","description":"Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required."},
                 "include_screenshot":{"type":"boolean","description":"Default true. False returns the tree only."},
                 "screenshot_out_file":{"type":"string","description":"When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead."},
@@ -330,8 +329,7 @@ impl Tool for GetWindowStateTool {
                 "max_elements":{"type":"integer","minimum":1,"description":"Walk limit (default 250 or saved setting, 5000 with full_output). With query, limits matching rows instead (default 5000). timeout_ms bounds the search."},
                 "max_depth":{"type":"integer","minimum":1,"description":"UIA depth excluding anonymous Group/Pane/Custom wrappers. Raw depth capped at 25. Saved default applies without query or full_output."},
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
-                "max_image_dimension":{"type":"integer","minimum":0,"description":"Override the screenshot long-edge limit in pixels. 0 gives native resolution."},
-                "max_dimension":{"type":"integer","minimum":1,"description":"Legacy optional cap on the returned screenshot's long edge, in pixels (aspect ratio preserved). Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted; the tighter wins."}
+                "max_image_dimension":{"type":"integer","minimum":0,"description":"Override the screenshot long-edge limit in pixels. 0 gives native resolution."}
             },"additionalProperties":false})),
             // Swift annotation: idempotent: false (each call is a fresh snapshot).
             read_only: true, destructive: false, idempotent: false, open_world: false,
@@ -400,9 +398,8 @@ impl Tool for GetWindowStateTool {
         .ok()
         .flatten();
         use cua_driver_core::tool_args::ArgsExt;
-        // The canonical per-call value overrides all configured limits,
-        // including `0` for native resolution. The legacy field retains its
-        // previous cap-folding behavior when the canonical field is omitted.
+        // The per-call value overrides configured limits, including `0`
+        // for native resolution.
         let max_image_dimension = match args.get("max_image_dimension") {
             Some(value) => match value.as_u64().and_then(|v| u32::try_from(v).ok()) {
                 Some(value) => Some(value),
@@ -414,27 +411,8 @@ impl Tool for GetWindowStateTool {
             },
             None => None,
         };
-        let max_dimension = args
-            .get("max_dimension")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok())
-            .map(|v| v.max(1));
-        let max_dim = {
-            let cfg = self.state.config.read().unwrap();
-            cua_driver_core::image_utils::ImageDimensionLimits {
-                configured: cfg.max_image_dimension,
-                legacy_max_dimension: max_dimension,
-                max_image_dimension,
-            }
-            .resolve()
-        };
-        // `capture_mode` is DEPRECATED and ignored — get_window_state always
-        // returns BOTH the UIA tree and a screenshot now, so the agent grounds on
-        // both and cross-checks (the UIA tree lies often enough that a grounding
-        // screenshot should always be present). The modality is chosen at action
-        // time: an element ax action (element_index) or an element px action (x,y).
-        // We don't read the arg; it stays in the schema only so old callers don't
-        // trip additionalProperties:false.
+        let max_dim = max_image_dimension
+            .unwrap_or_else(|| self.state.config.read().unwrap().max_image_dimension);
         let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
             Ok(view) => view,
             Err(refusal) => return refusal,

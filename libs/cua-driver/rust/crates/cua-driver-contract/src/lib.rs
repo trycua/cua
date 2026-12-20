@@ -54,12 +54,12 @@ pub use cursor::{
     CursorReducedMotion, CursorSemantics, CursorTarget, CursorThemeSelection,
 };
 pub use inputs::{
-    ActionTarget, CaptureScope, ClickButton, ClickInput, ClickPosition, ClipboardReadInput,
-    ClipboardWriteInput, CursorBadgeSelection, CursorMotionSelection, DesktopScope, DragInput,
-    EndSessionInput, GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput,
-    GetScreenSizeInput, GetSessionInput, HotkeyInput, InputDeliveryMode, InvokeMenuInput,
-    LegacyClickInput, ListSessionsInput, MoveCursorInput, PressKeyInput, ScrollBy, ScrollDirection,
-    ScrollInput, SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
+    ActionTarget, ClickButton, ClickInput, ClickPosition, ClipboardReadInput, ClipboardWriteInput,
+    CursorBadgeSelection, CursorMotionSelection, DragInput, EndSessionInput,
+    GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput, GetScreenSizeInput,
+    GetSessionInput, HotkeyInput, InputDeliveryMode, InvokeMenuInput, LegacyClickInput,
+    ListSessionsInput, MoveCursorInput, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput,
+    SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
     SetAgentCursorThemeInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
     MULTI_CALL_SESSION_DESCRIPTION,
 };
@@ -70,7 +70,7 @@ pub use outputs::{
     ActionEvidenceKind, ActionNextCall, ActionResult, ActionResultValidationError, ActionRoute,
     AgentOverlayCapture, AgentOverlayCaptureStatus, ClipboardReadOutput, ClipboardWriteOutput,
     CursorBadgeOutput, CursorMotionOutput, CursorPointOutput, CursorPositionOutput,
-    CursorThemeOutput, CursorVisualOutput, DesktopStateOutput, EffectiveScope, EndSessionOutput,
+    CursorThemeOutput, CursorVisualOutput, DesktopStateOutput, EndSessionOutput,
     GetAgentCursorStateOutput, ListSessionsOutput, ScreenSizeOutput, SessionClientKindOutput,
     SessionLifecycleState, SessionOutput, SessionStateOutput, SessionTransportOutput,
     SetAgentCursorBadgeOutput, SetAgentCursorEnabledOutput, SetAgentCursorMotionOutput,
@@ -119,7 +119,6 @@ pub const ACTION_RESULT_TOOLS: &[&str] = &[
     "mouse_button_down",
     "mouse_button_up",
     "type_text",
-    "type_text_chars",
     "press_key",
     "hotkey",
     "set_value",
@@ -781,18 +780,7 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect::<Vec<_>>();
-        assert_eq!(
-            required,
-            [
-                "session",
-                "capture_scope",
-                "effective_scope",
-                "desktop_capture_authorized",
-                "desktop_unlocked",
-                "active",
-                "revived",
-            ]
-        );
+        assert_eq!(required, ["session", "active", "revived"]);
     }
 
     #[test]

@@ -86,9 +86,6 @@ def test_native_and_capture_consume_the_same_run_driver(platform: str, producer:
             assert job["env"]["CUA_E2E_DESKTOP"] == "${{ needs.source.outputs.desktop }}"
             assert "needs.desktop-build.result == 'success'" in job["if"]
             assert "windows-latest" in str(jobs["source"]["steps"])
-    shared = next(s["with"] for s in jobs["shared"]["steps"] if "upload-artifact@" in s.get("uses", ""))
-    for folder in ("history-product-bin", "history-product-home/packages"):
-        assert f"!artifacts/cua-driver/{platform}/{folder}/**" in shared["path"]
 
 
 def test_fast_link_is_opt_in_and_macos_requires_a_quick_dispatch() -> None:
@@ -245,13 +242,3 @@ def test_quick_build_cannot_write_the_release_cache(tmp_path: Path) -> None:
                    RUNNER_TEMP=str(tmp_path), PR_SAVE="false", SAVE_IF="true", FAST_LINK=fast)
         subprocess.run(["bash", "-c", plan["run"]], env=env, check=True)
         assert dict(row.split("=", 1) for row in out.read_text().splitlines())["save"] == save
-
-
-def test_history_build_matches_windows_installer_flags_and_packages() -> None:
-    runner = (ROOT / "scripts/ci/windows/run-rust-e2e.ps1").read_text()
-    installer = (ROOT / "libs/cua-driver/scripts/install-local.ps1").read_text()
-    packages = re.search(r"& cargo build --release (.*)", installer)[1].split()
-    args = re.findall(r'"([^"]+)"', runner.split("$packages = @(", 1)[1].split("$previousPreference", 1)[0])
-    assert args == packages
-    assert runner.index("Push-Location -LiteralPath $rustRoot") < runner.index("& cargo build --release @packages")
-    assert "target-feature=+crt-static" in (ROOT / RUST / ".cargo/config.toml").read_text()

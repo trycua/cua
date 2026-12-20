@@ -43,17 +43,15 @@ describe("pointer settings from the driver's get_config", () => {
       show: true,
       style: "signature_arc",
       float: null,
-      marks: null,
       rotate: null,
       nameTag: "minimal",
     });
-    expect(pointerSettings({ cursor: { float: "on", marks: "off", rotate: false } })).toMatchObject({ show: null, float: true, marks: false, rotate: false });
-    expect(pointerSettings(null)).toEqual({ show: null, style: null, float: null, marks: null, rotate: null, nameTag: null });
+    expect(pointerSettings({ cursor: { float: "on", rotate: false } })).toMatchObject({ show: null, float: true, rotate: false });
+    expect(pointerSettings(null)).toEqual({ show: null, style: null, float: null, rotate: null, nameTag: null });
   });
 
   it("map each change to its set_config key", () => {
     expect(pointerChange("float", false)).toEqual({ "cursor.float": "off" });
-    expect(pointerChange("marks", true)).toEqual({ "cursor.marks": "on" });
     expect(pointerChange("style", "magnetic")).toEqual({ "cursor.motion.style": "magnetic" });
     expect(pointerChange("nameTag", "off")).toEqual({ "cursor.badges": "off" });
     expect(pointerChange("show", false)).toEqual({ "agent_cursor.enabled": false });

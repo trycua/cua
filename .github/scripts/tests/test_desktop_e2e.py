@@ -36,8 +36,6 @@ def test_batched_targets_match_the_runner(desktop, monkeypatch, windows):
         required = {"cua-driver-sdk"}
         assert script.count("& $testRunner @testPrefix") == 3
         assert "restore driver" in script and "local tests" in script
-        history = (ROOT / "libs/cua-driver/scripts/install-local.ps1").read_text()
-        assert "verify driver" in history and "-not $NoAutoStart -or -not $NoPathUpdate" in history
     else:
         script = (ROOT / "scripts/ci/macos/run-rust-e2e.sh").read_text()
         script += (ROOT / "scripts/ci/run-rust-standalone-browser-e2e.sh").read_text()
@@ -51,7 +49,6 @@ def test_batched_targets_match_the_runner(desktop, monkeypatch, windows):
         shared, queue = (set(desktop.targets(lane)[0]) for lane in ("shared", "queue"))
         assert shared | queue == set(tests)
         assert shared & queue == {"e2e_environment_preflight_test"}
-        assert "computer_history_cross_platform_test" in shared
         assert "cua-driver-sdk" in desktop.targets("queue")[1]
     else:
         quick = desktop.targets("quick")[0]
@@ -158,9 +155,10 @@ def test_libtest_arguments_exit_and_empty_selections(desktop, monkeypatch):
 
 
 @pytest.mark.skipif(not shutil.which("zstd"), reason="requires hosted image compression tool")
-def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypatch):
+@pytest.mark.parametrize("windows", [False, True])
+def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypatch, windows):
     real_run = subprocess.run
-    monkeypatch.setattr(desktop, "WINDOWS", True)
+    monkeypatch.setattr(desktop, "WINDOWS", windows)
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "a" * 40)
     release = desktop.TARGET / "release"
     release.mkdir(parents=True)
@@ -169,9 +167,12 @@ def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypat
         if args[0] != "cargo":
             return real_run(args, **kwargs)
         assert kwargs["cwd"] == desktop.RUST
-        assert args == "cargo build --release --locked -p cua-driver -p cua-driver-uia -p cursor-theme-cli".split()
-        for name in ("cua-driver", "cua-driver-uia", "cua-cursor-theme"):
-            (release / (name + desktop.EXE)).write_bytes(b"binary")
+        expected = "cargo build --release --locked -p cua-driver".split()
+        if not windows:
+            expected.extend(["-p", "cursor-theme-cli"])
+            (release / ("cua-cursor-theme" + desktop.EXE)).write_bytes(b"cursor")
+        assert args == expected
+        (release / ("cua-driver" + desktop.EXE)).write_bytes(b"binary")
 
     monkeypatch.setattr(subprocess, "run", build)
     desktop.transfer("build", "driver", "all")
@@ -183,10 +184,13 @@ def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypat
     (release.parent.parent / "desktop-driver.tar").unlink()
     monkeypatch.setenv("GITHUB_RUN_ID", "123")
     desktop.transfer("restore", "driver", "all")
-    desktop.transfer("verify", "driver", "all")
-    (release / ("cua-driver" + desktop.EXE)).write_bytes(b"corrupt")
+    assert (release / ("cua-driver" + desktop.EXE)).read_bytes() == b"binary"
+    if not windows:
+        assert (release / ("cua-cursor-theme" + desktop.EXE)).read_bytes() == b"cursor"
+    shutil.rmtree(release)
+    monkeypatch.setattr(shutil, "copyfileobj", lambda src, dest: dest.write(b"corrupt"))
     with pytest.raises(ValueError, match="corrupt"):
-        desktop.transfer("verify", "driver", "all")
+        desktop.transfer("restore", "driver", "all")
     monkeypatch.setenv("CUA_E2E_SOURCE_SHA", "b" * 40)
     with pytest.raises(ValueError, match="checkout"):
         desktop.transfer("restore", "driver", "all")

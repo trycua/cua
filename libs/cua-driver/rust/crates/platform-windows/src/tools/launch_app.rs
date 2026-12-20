@@ -283,11 +283,6 @@ impl Tool for LaunchAppTool {
                     .collect()
             })
             .unwrap_or_default();
-        if args.get("cdp_debugging_port").is_some() {
-            return ToolResult::error(
-                cua_driver_core::launch_guard::CDP_DEBUGGING_PORT_LAUNCH_REFUSAL,
-            );
-        }
         if launch_path_opt
             .as_deref()
             .into_iter()

@@ -738,7 +738,6 @@ impl Tool for GetWindowStateTool {
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "pid":{"type":"integer","description":"Process ID that owns the window."},
                 "window_id":{"type":"integer","description":"ID from list_windows or popup.window_id from a click. Defaults to the open popup, then the focused, active or largest window of pid."},
-                "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
                 "include_accessibility_tree":{"type":"boolean",
                     "description":"Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required."},
                 "include_screenshot":{"type":"boolean",
@@ -749,7 +748,6 @@ impl Tool for GetWindowStateTool {
                 "max_elements":{"type":"integer","minimum":1,"description":"Walk limit (default 250 or saved setting, 5000 with full_output). With query, limits matching rows instead (default 5000). timeout_ms bounds the search."},
                 "max_depth":{"type":"integer","minimum":1,"description":"AT-SPI depth excluding anonymous wrappers. Uncapped unless a default is saved for reads without query or full_output."},
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
-                "max_dimension":{"type":"integer","minimum":1,"description":"Legacy optional cap on the returned screenshot's long edge. Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted."},
                 "max_image_dimension":{"type":"integer","minimum":0,"description":"Override the screenshot long-edge limit in pixels. 0 gives native resolution."}
             },"additionalProperties":false})),
             read_only: true, destructive: false, idempotent: false, open_world: false,
@@ -811,12 +809,6 @@ impl Tool for GetWindowStateTool {
                 }
             }
         };
-        // Retain the legacy additive cap, but let the canonical per-call field
-        // replace the configured ceiling entirely (including 0 = native size).
-        let max_dimension = args
-            .get("max_dimension")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.max(1) as u32);
         let max_image_dimension = match args.get("max_image_dimension") {
             None => None,
             Some(value) => match value.as_u64().and_then(|value| u32::try_from(value).ok()) {
@@ -830,22 +822,8 @@ impl Tool for GetWindowStateTool {
             },
         };
         let explicit_max_image_dimension = max_image_dimension.is_some();
-        let max_dim = {
-            let cfg = self.state.config.read().unwrap();
-            cua_driver_core::image_utils::ImageDimensionLimits {
-                configured: cfg.max_image_dimension,
-                legacy_max_dimension: max_dimension,
-                max_image_dimension,
-            }
-            .resolve()
-        };
-        // `capture_mode` is DEPRECATED and ignored — get_window_state always
-        // returns BOTH the AT-SPI tree and a screenshot now, so the agent grounds
-        // on both and cross-checks (the tree lies often enough that a grounding
-        // screenshot should always be present). The modality is chosen at action
-        // time: an element ax action (element_token) or element px action (x,y).
-        // We don't even read the arg; it stays in the schema only so old callers
-        // don't trip additionalProperties:false.
+        let max_dim = max_image_dimension
+            .unwrap_or_else(|| self.state.config.read().unwrap().max_image_dimension);
         let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
             Ok(view) => view,
             Err(refusal) => return refusal,

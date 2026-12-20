@@ -1,6 +1,6 @@
 ---
 title: "Batch, recording and settings"
-description: "Run several actions in one call, record and replay trajectories, and configuration and maintenance."
+description: "Run several actions in one call, record trajectories and configure the driver."
 ---
 
 {/*
@@ -18,8 +18,6 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`start_recording`](#start_recording) | Record actions in this session to output_dir. | macOS, Linux, Windows |
 | [`stop_recording`](#stop_recording) | Stop trajectory recording. | macOS, Linux, Windows |
 | [`get_recording_state`](#get_recording_state) | Report the current trajectory recorder state: whether recording is enabled, the output directory (when enabled), and the 1-based counter for the next turn folder that will be written. | macOS, Linux, Windows |
-| [`replay_trajectory`](#replay_trajectory) | DEPRECATED, removed in the first release after 26 Nov 2026. | macOS, Linux, Windows |
-| [`install_ffmpeg`](#install_ffmpeg) | DEPRECATED, removed in the first release after 26 Nov 2026. | macOS, Linux, Windows |
 | [`get_config`](#get_config) | Return the current cua-driver-rs configuration. | macOS, Linux, Windows |
 | [`set_config`](#set_config) | Update cua-driver-rs configuration. | macOS, Linux, Windows |
 | [`check_permissions`](#check_permissions) | Report TCC permission status for Accessibility and Screen Recording. | macOS, Linux, Windows |
@@ -106,11 +104,11 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 
 ## Recording tools
 
-Record and replay trajectories.
+Record trajectories.
 
 ### `start_recording`
 
-Record actions in this session to output_dir. Omitting session covers all sessions on this connection. Other connections and session lifecycle calls are excluded. CLI recording is daemon-wide. Supply redact_values for secrets in text files. Redacted turns are skipped on replay. Screenshots and video can still show secrets.
+Record actions in this session to output_dir. Omitting session covers all sessions on this connection. Other connections and session lifecycle calls are excluded. CLI recording is daemon-wide. Supply redact_values for secrets in text files. Screenshots and video can still show secrets.
 
 Each turn-00001/ etc. stores action.json (arguments, result, pid, point and timestamp), before/after screenshots and accessibility state, evidence.json for missing or partial captures, and click.png for dispatched clicks. app_state.json and screenshot.png provide compatibility copies. A stalled provider gives state_capture_timeout. A pre-dispatch refusal skips capture (action_refused_before_dispatch). Numbering restarts at 1. session.json includes schema_version, video, cursor and started_at_unix_ms (also the legacy started_at_monotonic_ms).
 
@@ -125,7 +123,7 @@ Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 | <span id="start_recording--include_accessibility_tree"></span>`include_accessibility_tree` | `boolean` | `true` | Default true. False skips both walks (state_capture_disabled) and keeps screenshots, click markers and action.json. |
 | <span id="start_recording--output_dir"></span>`output_dir` | `string` | required | Absolute or ~-rooted directory where turn folders and (when enabled) the video file are written. |
 | <span id="start_recording--record_video"></span>`record_video` | `boolean` |  | Also capture the main display to recording.mp4. Default false. |
-| <span id="start_recording--redact_values"></span>`redact_values` | `string[]` |  | Secret values, such as passwords or tokens, that must never be written to the recording. Every occurrence in a turn's action.json and state files is replaced with `[redacted]`, and the turn is marked `redacted: true` so replay_trajectory skips it. The values are held in memory only, never written, and cleared when recording stops. Screenshots and video are not altered. Items: 1 to 64. |
+| <span id="start_recording--redact_values"></span>`redact_values` | `string[]` |  | Secret values, such as passwords or tokens, that must never be written to the recording. Every occurrence in a turn's action.json and state files is replaced with `[redacted]`, and the turn is marked `redacted: true`. The values are held in memory only, never written, and cleared when recording stops. Screenshots and video are not altered. Items: 1 to 64. |
 | <span id="start_recording--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="start_recording--state_timeout_ms"></span>`state_timeout_ms` | `integer` | `1000` | Budget in ms for each before/after tree walk. Timeouts record a partial tree and flag truncation in evidence.json. Range: 100 to 120000. |
 
@@ -159,41 +157,6 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 | --- | --- | --- | --- |
 | <span id="get_recording_state--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 
-### `replay_trajectory`
-
-DEPRECATED, removed in the first release after 26 Nov 2026. Instead: call the recorded steps yourself with run_steps (replay clicks blindly from old coordinates; keep start_recording for recording). Replay a recorded trajectory by re-invoking every turn's tool call in lexical order. `dir` must point at a directory previously written by `start_recording`. Each `turn-NNNNN/` is parsed for `action.json`, and the recorded tool is called with its recorded `arguments` via the same dispatch path an MCP / CLI call uses.
-
-Caveats:
-- Element-token actions (`click({pid, element_token})` etc.) will fail because element tokens are per-snapshot and don't survive across sessions. Pixel clicks (`click({pid, x, y})`) and all keyboard tools replay cleanly. Failures are reported but don't stop replay unless `stop_on_error` is true.
-- `get_window_state` and other read-only tools are NOT currently recorded, so replays do not re-populate the per-(pid, window_id) element cache.
-- If recording is ENABLED while replay runs, the replay itself is recorded into the currently configured output directory.  That's deliberate: recording a replay against a new build and diffing the two trajectories is the regression-test workflow.
-
-Effect: destructive. Platforms: macOS, Linux, Windows.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="replay_trajectory--delay_ms"></span>`delay_ms` | `integer` |  | Milliseconds to sleep between turns, for human-observable pacing. Default 500. Range: 0 to 10000. |
-| <span id="replay_trajectory--dir"></span>`dir` | `string` | required | Trajectory directory previously written by `start_recording`. Absolute or ~-rooted. |
-| <span id="replay_trajectory--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-| <span id="replay_trajectory--stop_on_error"></span>`stop_on_error` | `boolean` |  | Stop replay on the first tool-call error. Default true: set false to best-effort through the full trajectory. |
-
-**Example arguments**
-
-```json
-{"dir":"<dir>"}
-```
-
-### `install_ffmpeg`
-
-DEPRECATED, removed in the first release after 26 Nov 2026. Instead: install ffmpeg with your package manager (brew install ffmpeg, winget install Gyan.FFmpeg, or apt/dnf/pacman install ffmpeg). Install the ffmpeg binary used by start_recording's video capture (Linux/Windows; macOS records natively and needs no ffmpeg). Two-step and confirmed: called without `confirm` it only REPORTS the exact install command for this platform's package manager; pass `confirm: true` to actually run it. No-op if ffmpeg is already on PATH. ffmpeg is run as a separate process, never linked into the driver.
-
-Effect: destructive. Platforms: macOS, Linux, Windows.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="install_ffmpeg--confirm"></span>`confirm` | `boolean` |  | Run the install command. Without it, only the planned command is reported. |
-| <span id="install_ffmpeg--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-
 ## Configuration and maintenance tools
 
 Configuration, permissions, health, updates, extensions and on-demand guides.
@@ -226,12 +189,9 @@ Current schema (Windows):
     "version": "&lt;crate version&gt;",
     "source_sha": "&lt;maintainer build commit or null&gt;",
     "platform": "windows",
-    "capture_mode": "ax" | "vision" (DEPRECATED, ignored),
     "max_image_dimension": 0,
     "get_window_state": &#123;"max_elements": 250, "max_depth": 25, "saved": &#123;"max_elements": null, "max_depth": null&#125;&#125;
-  &#125;
-
-`capture_mode` is deprecated and no longer affects behavior: `get_window_state` always returns both the UIA tree and a screenshot.
+  &#125;.
 
 </Tab>
 </Tabs>
@@ -251,13 +211,11 @@ Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 
 Update cua-driver-rs configuration. Changes to max_image_dimension take effect immediately.
 
-Note: capture_mode is a per-call param (on get_window_state / click), not a stored setting. Capture modality is selected by each action's target; the old capture_scope config key is retired.
-
 Cursor motion defaults: cursor.motion.style, cursor.motion.timing and cursor.motion.effects.&lt;trail|glow|magnet|ripple|squish&gt; are saved to ~/.cua-driver/config.json and seed sessions started afterwards. start_session cursor_motion and set_agent_cursor_motion override them; reduced motion always wins.
 
 Agent cursor badge: cursor.badges is minimal (default), verbose or off, saved to ~/.cua-driver/config.json and applied to every cursor at once.
 
-Agent cursor extras: cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on (default), off or default; cursor.rotate is heading (default), lean, off or default. The cursor never draws action marks (cursor.marks is retired and ignored). All are saved to ~/.cua-driver/config.json and applied to every cursor at once.
+Agent cursor extras: cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on (default), off or default; cursor.rotate is heading (default), lean, off or default. All are saved to ~/.cua-driver/config.json and applied to every cursor at once.
 
 get_window_state walk defaults: get_window_state.max_elements (1 to 2000) and get_window_state.max_depth (1 to 25) replace the built-in 250 nodes and 25 levels on reads that omit the argument and pass no query or full_output; 0 clears them. A per-call argument always wins. Saved to ~/.cua-driver/config.json and applied to every session at once.
 
@@ -271,15 +229,15 @@ get_window_state walk defaults: get_window_state.max_elements (1 to 2000) and ge
 </Tab>
 <Tab value="Linux">
 
-Update cua-driver-rs configuration. capture_mode / max_image_dimension take effect immediately.
+Update cua-driver-rs configuration. Changes to max_image_dimension take effect immediately.
 
-Pass each setting as its own field: `{"capture_mode": "som", "max_image_dimension": 0}`.
+Pass each setting as its own field, e.g. `{"max_image_dimension": 0}`.
 
 `cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. `cursor.motion: "default"` clears every saved cursor motion default.
 
 `cursor.badges` (`minimal` default, `verbose`, or `off`) sets the agent cursor badge for every cursor at once.
 
-`cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, `off` or `default`. All apply to every cursor at once. The cursor never draws action marks (`cursor.marks` is retired and ignored).
+`cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, `off` or `default`. All apply to every cursor at once.
 
 `get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` (1 or more), or `0` to clear, are saved defaults for `get_window_state` reads that omit the argument and pass no `query` or `full_output`. A per-call argument always wins. They apply to every session at once.
 
@@ -287,7 +245,6 @@ Pass each setting as its own field: `{"capture_mode": "som", "max_image_dimensio
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="set_config--linux--capture_mode"></span>`capture_mode` | `"ax" \| "vision"` |  | Default capture mode for get_window_state. ("som"/"screenshot" still decode as deprecated aliases.). |
 | <span id="set_config--linux--get_window_state-max_depth"></span>`get_window_state.max_depth` | `integer` |  | Saved get_window_state depth cap for reads that omit max_depth and pass no query or full_output: 1 or more, or 0 to clear it and use no depth cap. A max_depth passed on the call always wins. Saved to ~/.cua-driver/config.json and applied at once. Minimum: 0. |
 | <span id="set_config--linux--get_window_state-max_elements"></span>`get_window_state.max_elements` | `integer` |  | Saved get_window_state node budget for reads that omit max_elements and pass no query or full_output: 1 to 5000 (the full_output budget), or 0 to clear it and use 250. A max_elements passed on the call always wins. Saved to ~/.cua-driver/config.json and applied at once. Range: 0 to 5000. |
 
@@ -297,11 +254,10 @@ Pass each setting as its own field: `{"capture_mode": "som", "max_image_dimensio
 Write a setting into the persistent driver config. Values take effect immediately. Pass each setting as its own field.
 
 Known keys:
-- `capture_mode` (string: `vision` | `ax` | `som`); DEPRECATED and ignored; `get_window_state` always returns both the UIA tree and a screenshot. Still accepted/persisted for back-compat but has no effect.
 - `max_image_dimension` (integer)
 - `cursor.motion.style`, `cursor.motion.timing`, `cursor.motion.effects.<name>` (`on`, `off`, or `default`): saved default cursor motion for sessions started afterwards. `cursor.motion: "default"` clears every saved cursor motion default.
 - `cursor.badges` (`minimal` default, `verbose`, or `off`): agent cursor badge; applies to every cursor at once.
-- `cursor.float` (float at rest and while moving), `cursor.halo` (soft glow): `on` (default), `off`, or `default`. `cursor.rotate`: `heading` (default), `lean`, `off`, or `default`. All apply to every cursor at once. The cursor never draws action marks (`cursor.marks` is retired and ignored).
+- `cursor.float` (float at rest and while moving), `cursor.halo` (soft glow): `on` (default), `off`, or `default`. `cursor.rotate`: `heading` (default), `lean`, `off`, or `default`. All apply to every cursor at once.
 - `get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` (1 to 25), or `0` to clear: saved defaults for `get_window_state` reads that omit the argument and pass no `query` or `full_output`. A per-call argument always wins. Applies to every session at once.
 
 Returns the full updated config in the same shape as `get_config`.
@@ -310,7 +266,6 @@ Returns the full updated config in the same shape as `get_config`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="set_config--windows--capture_mode"></span>`capture_mode` | `"ax" \| "vision"` |  | DEPRECATED and ignored: get_window_state always returns both the UIA tree and a screenshot. Still accepted/persisted for back-compat but has no effect. ("som"/"screenshot" still decode as deprecated aliases.). |
 | <span id="set_config--windows--get_window_state-max_depth"></span>`get_window_state.max_depth` | `integer` |  | Saved get_window_state depth cap for reads that omit max_depth and pass no query or full_output: 1 to 25, or 0 to clear it and use 25. A max_depth passed on the call always wins. Saved to ~/.cua-driver/config.json and applied at once. Range: 0 to 25. |
 | <span id="set_config--windows--get_window_state-max_elements"></span>`get_window_state.max_elements` | `integer` |  | Saved get_window_state node budget for reads that omit max_elements and pass no query or full_output: 1 to 5000 (the full_output budget), or 0 to clear it and use 250. A max_elements passed on the call always wins. Saved to ~/.cua-driver/config.json and applied at once. Range: 0 to 5000. |
 
@@ -324,7 +279,6 @@ Returns the full updated config in the same shape as `get_config`.
 | <span id="set_config--cursor-badges"></span>`cursor.badges` | `"minimal" \| "verbose" \| "off" \| "default"` |  | Agent cursor badge. minimal (default): no badge at rest; a brief chip for a foreground moment or a key combo, and the session name on hover or when two or more agent cursors are on screen. verbose: the earlier badge with the session name and delivery/target chips on every action. off: no badge. Applies immediately to every cursor. |
 | <span id="set_config--cursor-float"></span>`cursor.float` | `"on" \| "off" \| "default"` |  | Agent cursor float: a slow four-second sway, bob and slight tilt, at rest and while moving, that eases to zero on every arrival and holds there for the click, drag, drop, scroll or typing, so they land exactly upright on the hotspot. on (default). off: the cursor never floats and a resting overlay stops redrawing. Applies immediately to every cursor. |
 | <span id="set_config--cursor-halo"></span>`cursor.halo` | `"on" \| "off" \| "default"` |  | Agent cursor halo: a soft glow in the cursor's colour behind the arrow, so it is easier to follow on any background. on (default). off: no halo. Applies immediately to every cursor. |
-| <span id="set_config--cursor-marks"></span>`cursor.marks` | `"on" \| "off" \| "default"` |  | Retired and ignored: the agent cursor never draws action marks, so it is always a plain arrow whatever the agent does. Still accepted so existing configs and callers keep working. |
 | <span id="set_config--cursor-motion"></span>`cursor.motion` | `"default"` |  | Pass `default` to clear every saved cursor motion default. |
 | <span id="set_config--cursor-motion-effects-glow"></span>`cursor.motion.effects.glow` | `"on" \| "off" \| "default"` |  | Saved default for the `glow` cursor effect: on, off, or default (the style's own). Omit the key to leave it unchanged. |
 | <span id="set_config--cursor-motion-effects-magnet"></span>`cursor.motion.effects.magnet` | `"on" \| "off" \| "default"` |  | Saved default for the `magnet` cursor effect: on, off, or default (the style's own). Omit the key to leave it unchanged. |

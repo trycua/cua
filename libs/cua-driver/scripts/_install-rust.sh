@@ -1,18 +1,12 @@
 #!/usr/bin/env bash
 # _install-rust.sh — private helper invoked by libs/cua-driver/scripts/install.sh
-# (the canonical user-facing installer) for the default Rust implementation.
-# Not intended for direct
-# invocation; user-facing one-liners always go through the parent
-# install.sh, which forwards args + sets up the lockfile.
+# (the canonical user-facing installer).
 #
 # Downloads the latest cua-driver-rs release tarball from GitHub Releases
 # and drops the binary into ~/.local/bin (or a path given via --bin-dir /
 # CUA_DRIVER_RS_INSTALL_DIR). Sudo-free.
 #
-# This is the cross-platform cua-driver implementation for macOS / Linux /
-# Windows via WSL or git-bash. The retired Swift implementation (macOS
-# only) still ships separately under tag prefix `cua-driver-v*`; this
-# helper is hard-pinned to `cua-driver-rs-v*` and will never pick it up.
+# Use the Rust release tag prefix on macOS, Linux and Windows via WSL or Git Bash.
 #
 # Canonical user-facing invocation (forwards here by default):
 #   /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
@@ -52,7 +46,6 @@
 #                                        pin an exact nightly release
 #   CUA_DRIVER_RS_INSTALL_DIR=PATH       same as --bin-dir; sets the visible
 #                                        binary location
-#   CUA_DRIVER_RS_BIN_DIR=PATH           legacy alias for INSTALL_DIR
 #   CUA_DRIVER_RS_HOME=PATH              package home for versioned installs
 #                                        (default ~/.cua-driver). Holds
 #                                        packages/releases/<v>-<target>/ and
@@ -151,16 +144,7 @@ RELEASE_DOWNLOAD_BASE="${RELEASE_DOWNLOAD_BASE%/}"
 BINARY_NAME="cua-driver"
 TAG_PREFIX="cua-driver-rs-v"
 NIGHTLY_TAG_PREFIX="nightly-cua-driver-rs-v"
-# CUA_DRIVER_RS_INSTALL_DIR is the documented name; CUA_DRIVER_RS_BIN_DIR is
-# the legacy alias kept for users with the old env in their shell rc.
-BIN_DIR="${CUA_DRIVER_RS_INSTALL_DIR:-${CUA_DRIVER_RS_BIN_DIR:-$HOME/.local/bin}}"
-# Canonical home is ~/.cua-driver (renamed from ~/.cua-driver-rs in v0.2.16 /
-# PR #1644). The local installer (_install-local-rust.sh) and the runtime
-# already default here; this release installer was missed in that rename and
-# kept writing to the legacy ~/.cua-driver-rs, which is the root cause of the
-# install collision (release wrote one home, install-local + runtime used the
-# other). Reconcile the default here, keep accepting the CUA_DRIVER_RS_HOME
-# override for back-compat, and sweep the stale legacy dir post-install below.
+BIN_DIR="${CUA_DRIVER_RS_INSTALL_DIR:-$HOME/.local/bin}"
 HOME_DIR="${CUA_DRIVER_RS_HOME:-$HOME/.cua-driver}"
 # Pre-v0.2.16 home this installer used to write to. Swept after the new
 # install is staged so a single rooted home (~/.cua-driver) is left behind.
@@ -190,7 +174,12 @@ APP_DEST="/Applications/$APP_NAME"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --bin-dir) BIN_DIR="$2"; shift 2 ;;
+        --bin-dir)
+            if [[ -z "${2:-}" || "${2:0:1}" == "-" ]]; then
+                printf 'error: --bin-dir requires a value\n' >&2
+                exit 2
+            fi
+            BIN_DIR="$2"; shift 2 ;;
         --bin-dir=*) BIN_DIR="${1#*=}"; shift ;;
         --no-modify-path) NO_MODIFY_PATH=1; shift ;;
         --channel)
@@ -200,7 +189,8 @@ while [[ $# -gt 0 ]]; do
         --require-signature) REQUIRE_SIGNATURE=1; shift ;;
         --no-connect) NO_CONNECT=1; shift ;;
         --no-test) NO_TEST=1; shift ;;
-        *) shift ;;
+        --) shift ;;
+        *) printf 'error: unknown option: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
 

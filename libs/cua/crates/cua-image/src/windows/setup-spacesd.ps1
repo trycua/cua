@@ -84,7 +84,7 @@ foreach ($rule in @(@{ Name = 'cua-spacesd-tcp'; Protocol = 'TCP'; Port = $Port 
 $Launcher = Join-Path $InstallDir 'start-spacesd.ps1'
 @"
 `$ErrorActionPreference = 'Stop'
-foreach (`$name in @('CUA_DRIVER_POLICY_FILE', 'CUA_DRIVER_SESSION_POLICY_FILE')) { Remove-Item "Env:`$name" -ErrorAction SilentlyContinue }
+foreach (`$name in @('CUA_DRIVER_POLICY_FILE', 'CUA_DRIVER_CAPABILITY_MANIFEST_FILE', 'CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED')) { Remove-Item "Env:`$name" -ErrorAction SilentlyContinue }
 & '$Exe' serve --listen 0.0.0.0:$Port --insecure-bootstrap --token-file '$TokenFile'
 exit `$LASTEXITCODE
 "@ | Set-Content -Path $Launcher -Encoding UTF8

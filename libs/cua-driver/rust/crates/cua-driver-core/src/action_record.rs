@@ -246,7 +246,6 @@ pub enum EscalationKind {
     RefreshPageState,
     RequestPermission,
     ElevateAccess,
-    ExpandCaptureScope,
     PrepareSession,
     RetryWithForegroundDelivery,
 }
@@ -442,10 +441,6 @@ impl ActionExecutionRecord {
                         ActionEscalationTarget::Session,
                         ActionEscalationReason::PermissionRequired,
                     ),
-                    EscalationKind::ExpandCaptureScope => (
-                        ActionEscalationTarget::Session,
-                        ActionEscalationReason::RouteUnavailable,
-                    ),
                     EscalationKind::PrepareSession => (
                         ActionEscalationTarget::Session,
                         ActionEscalationReason::RouteUnavailable,
@@ -547,7 +542,7 @@ impl ActionExecutionRecord {
                 Some("foreground") => Some(EscalationKind::RetryWithForegroundDelivery),
                 Some("px" | "pixel") => Some(EscalationKind::RetryWithPixelTarget),
                 Some("page") => Some(EscalationKind::RetryWithPageAction),
-                Some("session") => Some(EscalationKind::ExpandCaptureScope),
+                Some("session") => Some(EscalationKind::PrepareSession),
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -701,7 +696,7 @@ fn legacy_effect(structured: &serde_json::Value) -> ActionEffect {
 /// explicit accessibility read-back evidence, as the macOS collection-item
 /// selection fallback does after observing `AXSelected`.
 fn legacy_has_publishable_readback(tool_name: &str, structured: &serde_json::Value) -> bool {
-    let value_readback_tool = matches!(tool_name, "type_text" | "type_text_chars" | "set_value");
+    let value_readback_tool = matches!(tool_name, "type_text" | "set_value");
     let click_selection_readback = tool_name == "click"
         && structured
             .get("evidence")
@@ -730,19 +725,19 @@ fn transport_from_legacy(
     let transport = match path {
         "ax" | "ax_fg" => {
             if cfg!(target_os = "macos") {
-                if matches!(tool_name, "type_text" | "type_text_chars" | "set_value") {
+                if matches!(tool_name, "type_text" | "set_value") {
                     ActionTransport::MacosAxValue
                 } else {
                     ActionTransport::MacosAxAction
                 }
             } else if cfg!(target_os = "windows") {
-                if matches!(tool_name, "type_text" | "type_text_chars" | "set_value") {
+                if matches!(tool_name, "type_text" | "set_value") {
                     ActionTransport::WindowsUiaValue
                 } else {
                     ActionTransport::WindowsUiaInvoke
                 }
             } else {
-                if matches!(tool_name, "type_text" | "type_text_chars" | "set_value") {
+                if matches!(tool_name, "type_text" | "set_value") {
                     ActionTransport::LinuxAtSpiValue
                 } else {
                     ActionTransport::LinuxAtSpiAction
@@ -857,11 +852,7 @@ fn transport_from_legacy(
                 ActionTransport::LinuxXTest
             }
         }
-        "" if matches!(
-            tool_name,
-            "type_text" | "type_text_chars" | "press_key" | "hotkey"
-        ) =>
-        {
+        "" if matches!(tool_name, "type_text" | "press_key" | "hotkey") => {
             if cfg!(target_os = "macos") {
                 ActionTransport::MacosCgEventPid
             } else if cfg!(target_os = "windows") {
@@ -1061,7 +1052,6 @@ fn escalation_kind_name(kind: EscalationKind) -> &'static str {
         EscalationKind::RefreshPageState => "refresh_page_state",
         EscalationKind::RequestPermission => "request_permission",
         EscalationKind::ElevateAccess => "elevate_access",
-        EscalationKind::ExpandCaptureScope => "expand_capture_scope",
         EscalationKind::PrepareSession => "prepare_session",
         EscalationKind::RetryWithForegroundDelivery => "retry_with_foreground_delivery",
     }
@@ -1441,11 +1431,6 @@ mod tests {
                 EscalationKind::RequestPermission,
                 ActionEscalationTarget::Session,
                 ActionEscalationReason::PermissionRequired,
-            ),
-            (
-                EscalationKind::ExpandCaptureScope,
-                ActionEscalationTarget::Session,
-                ActionEscalationReason::RouteUnavailable,
             ),
             (
                 EscalationKind::PrepareSession,
@@ -2123,7 +2108,6 @@ mod tests {
             "mouse_button_down",
             "mouse_button_up",
             "type_text",
-            "type_text_chars",
             "press_key",
             "hotkey",
             "set_value",

@@ -883,11 +883,11 @@ fn harness_gtk3_invoke_menu_waits_for_desktop_lane() {
 
 #[test]
 #[ignore]
-fn harness_gtk3_type_text_chars_waits_for_desktop_lane() {
+fn harness_gtk3_type_text_waits_for_desktop_lane() {
     run_case(
         native_foreground_case(
             "gtk3",
-            "type_text_chars_desktop_lane",
+            "type_text_desktop_lane",
             Targeting::Ax,
             DriverRoute::LinuxAtSpiValue,
         ),
@@ -896,7 +896,7 @@ fn harness_gtk3_type_text_chars_waits_for_desktop_lane() {
                 pid,
                 window_id,
                 driver,
-                "type_text_chars",
+                "type_text",
                 |state| {
                     serde_json::json!({
                         "pid": pid, "window_id": window_id,

@@ -350,9 +350,7 @@ deadlines, and a sacrificial binary proves the temporary identity works before
 the release build begins. The certificate is trusted only on that ephemeral
 runner and its removal is attempted with a bounded cleanup. The lane is
 supplemental while the hosted image and temporary identity differ from the
-release-parity Lume seed; it does not replace the Lume gate. Hosted jobs omit the
-Lume-only encrypted history gate and `--experimental-history`; the desktop
-behavior matrix does not depend on them.
+release-parity Lume seed. It does not replace the Lume gate.
 
 Run the Wayland wrapper through `nix develop .#cua-driver-wayland-e2e`. It
 creates a pure Wayland session with Xwayland disabled and delegates every
@@ -384,8 +382,7 @@ not offer.
 Every Wayland mode unsets inherited `WAYLAND_SOCKET`, `NIRI_SOCKET`,
 `SWAYSOCK`, `I3SOCK`, `HYPRLAND_INSTANCE_SIGNATURE`,
 `DBUS_SESSION_BUS_ADDRESS`, and `AT_SPI_BUS_ADDRESS` before it starts its
-compositor, then starts its own session bus, AT-SPI bus, and Secret Service
-with keyrings under its runtime directory. It asks the AT-SPI launcher for
+compositor, then starts its own session bus and AT-SPI bus. It asks the AT-SPI launcher for
 dbus-daemon through `ATSPI_DBUS_IMPLEMENTATION`, because inside a systemd user
 unit a launcher built to prefer dbus-broker would activate services through
 the host's systemd user manager. at-spi2-core 2.60.1 in the Nix shells honours

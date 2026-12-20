@@ -182,7 +182,7 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
     for (name, arguments) in [
         ("get_config", json!({})),
         ("get_config", json!([])),
-        ("run_actions", json!({})),
+        ("run_steps", json!({})),
     ] {
         for meta in [None, Some(&modern)] {
             let mut params = json!({"name":name,"arguments":arguments});

@@ -1,4 +1,4 @@
-# Recording and replay
+# Recording
 
 Record only when the user requests it. Keep the recording controls and actions
 on one persistent MCP connection; see [RUNTIME.md](RUNTIME.md). When the actions
@@ -130,23 +130,10 @@ recording:
   duration and finalization.
 - `cursor`: whether `cursor.jsonl` was sampled and how many samples landed.
 
-## Replay is a new action sequence
+## Repeating a sequence
 
-`replay_trajectory` is deprecated and will be removed in the first Cua Driver
-release after 26 Nov 2026; prefer calling the steps again yourself with
-`run_steps`, which re-checks each target against fresh state. Recording stays.
-Until then, it invokes recorded arguments in turn order; it is not a semantic
-task planner. It accepts `dir`, `delay_ms`, and `stop_on_error`. Read its live
-schema before use, and obtain authorization for the actions being replayed.
-
-Recorded PIDs, window IDs, element tokens, browser refs, and geometry can all
-be stale. Read-only snapshots are not part of the action sequence, so replay
-does not automatically refresh element handles. Pixel/key actions also need
-the original target identity, layout, and focus; they are not portable merely
-because they lack an element token.
-
-Use trajectories as evidence unless current targets and preconditions are
-independently established. Never replay canceled, partial, or unknown actions
-to discover whether they originally landed. If recording remains enabled
-during replay, the replay itself may produce new turns; keep source and output
-directories distinct.
+Use the recording as evidence. Before repeating any action, read the current
+window or desktop state. Process IDs, window IDs, element tokens, browser
+references, and coordinates can all change. Use `run_steps` with fresh targets
+and verify the result. For a canceled, partial, or unknown action, first
+check whether the original action took effect.

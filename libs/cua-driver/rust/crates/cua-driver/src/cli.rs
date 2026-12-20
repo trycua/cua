@@ -88,9 +88,6 @@ pub enum Command {
         no_automation_prompts: bool,
         /// Repeatable trusted launch grants.
         grants: Vec<String>,
-        /// Admit the encrypted local Computer History early preview for this
-        /// daemon generation. Capture still requires separate persisted opt-in.
-        experimental_history: bool,
     },
     Stop {
         socket: Option<String>,
@@ -115,13 +112,6 @@ pub enum Command {
         subcommand: String,
         args: Vec<String>,
         socket: Option<String>,
-    },
-    History {
-        subcommand: String,
-        args: Vec<String>,
-        socket: Option<String>,
-        json: bool,
-        confirmed: bool,
     },
     DumpDocs {
         pretty: bool,
@@ -276,11 +266,6 @@ const VALUE_FLAGS: &[&str] = &[
     "--archive",
     "--image",
     "--capture",
-    // Removed picture-in-picture preview: `--experimental-pip` and
-    // `--experimental-pip-geometry WxH` are still accepted and ignored for
-    // one release so existing launch configs keep working. The geometry
-    // flag takes a value, so it must stay listed here.
-    "--experimental-pip-geometry",
     // `cursor motion` options.
     "--style",
     "--timing",
@@ -303,36 +288,6 @@ const SERVE_ONLY_AUTHORIZATION_FLAGS: &[&str] = &[
     "--no-permissions-gate",
     "--no-automation-prompts",
 ];
-
-/// Options that were removed, each with what to do instead. Passing one fails
-/// with that message rather than being ignored or reported as unknown.
-const REMOVED_OPTIONS: &[(&str, &str)] = &[
-    (
-        "--session-policy",
-        "use `cua-driver serve --capability-manifest <path>` instead",
-    ),
-    (
-        "--approve-session-policy",
-        "use `cua-driver serve --approve-capability-manifest` instead",
-    ),
-    (
-        "--claude-code-computer-use-compat",
-        "it had no effect on the tool surface. Remove it and register the server as plain `cua-driver mcp` (see \"Claude Code registration\" in the Cua Driver README, or run `cua-driver mcp-config --client claude`)",
-    ),
-];
-
-fn removed_option_error(args: &[String]) -> Option<String> {
-    REMOVED_OPTIONS.iter().find_map(|(flag, instead)| {
-        args.iter()
-            .any(|arg| {
-                arg == flag
-                    || arg
-                        .strip_prefix(flag)
-                        .is_some_and(|remainder| remainder.starts_with('='))
-            })
-            .then(|| format!("cua-driver: {flag} was removed; {instead}."))
-    })
-}
 
 fn serve_only_authorization_flag(args: &[String]) -> Option<&'static str> {
     SERVE_ONLY_AUTHORIZATION_FLAGS.iter().copied().find(|flag| {
@@ -410,7 +365,6 @@ fn finite_command_name_from_args(args: &[String]) -> Option<&'static str> {
         Some("status") => Some("status"),
         Some("sessions") => Some("sessions"),
         Some("recording") => Some("recording"),
-        Some("history") => Some("history"),
         Some("dump-docs") => Some("dump_docs"),
         Some("update") => Some("update"),
         Some("check-update") => Some("check_update"),
@@ -479,18 +433,6 @@ fn finite_operation_from_args(args: &[String]) -> &'static str {
             "stop" => "stop",
             "status" => "status",
             "render" => "render",
-            _ => "other",
-        },
-        Some("history") => match subcommand.unwrap_or("status") {
-            "enable" => "enable",
-            "disable" => "disable",
-            "pause" => "pause",
-            "resume" => "resume",
-            "status" => "status",
-            "flush" => "flush",
-            "list" => "list",
-            "show" => "show",
-            "delete" => "delete",
             _ => "other",
         },
         Some("permissions") => match subcommand.unwrap_or("status") {
@@ -725,11 +667,6 @@ pub fn parse_command() -> Command {
             }
         }
     }
-    if let Some(error) = removed_option_error(&args) {
-        eprintln!("{error}");
-        process::exit(64);
-    }
-
     // Handle --version / -V before any other parsing so they are never
     // silently stripped as "bare flags" and swallowed by MCP mode.
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -933,16 +870,6 @@ pub fn parse_command() -> Command {
         println!();
         println!("doctor options:");
         println!("  --json                  Emit the probe report as JSON for scripting.");
-        println!();
-        println!("experimental options (default: off):");
-        println!(
-            "  --experimental-history      Admit encrypted local Computer History (deprecated; removal after 26 Nov 2026)."
-        );
-        println!(
-            "                              Capture remains off until `cua-driver history enable`."
-        );
-        println!("  cua-driver history enable   Opt in and initialize encrypted local history.");
-        println!("  cua-driver history status|pause|resume|flush|list|show|disable|delete");
         std::process::exit(0);
     }
 
@@ -1064,7 +991,6 @@ pub fn parse_command() -> Command {
             no_permissions_gate: args.iter().any(|a| a == "--no-permissions-gate"),
             no_automation_prompts: args.iter().any(|a| a == "--no-automation-prompts"),
             grants,
-            experimental_history: args.iter().any(|a| a == "--experimental-history"),
         },
         Some("stop") => Command::Stop {
             socket,
@@ -1104,17 +1030,6 @@ pub fn parse_command() -> Command {
                 subcommand,
                 args: rest,
                 socket,
-            }
-        }
-        Some("history") => {
-            let subcommand = pos.next().unwrap_or("status").to_string();
-            let rest: Vec<String> = pos.map(str::to_owned).collect();
-            Command::History {
-                subcommand,
-                args: rest,
-                socket,
-                json: args.iter().any(|arg| arg == "--json"),
-                confirmed: args.iter().any(|arg| arg == "--yes"),
             }
         }
         Some("dump-docs") => {
@@ -1462,13 +1377,6 @@ const SELF_PARSING_COMMANDS: &[&str] = &["extension", "perception", "cursor-them
 const UNLISTED_OPTIONS: &[(&str, &str, bool)] = &[
     // Internal embedded-host lifetime contract (`EmbeddedCuaDriverHost`).
     ("serve", "--parent-liveness-stdio", false),
-    // Removed picture-in-picture preview, still accepted and ignored.
-    ("serve", "--experimental-pip", false),
-    ("serve", "--experimental-pip-geometry", true),
-    // Accepted before the check landed, and still passed by the hosted macOS
-    // release gate (`--socket S permissions status --json`). The status
-    // command does not read it, so it is accepted and ignored.
-    ("permissions", "--socket", true),
     // Earlier spelling of the live surface, accepted silently.
     ("mcp", "--live", false),
     // Direct MCP owns a runtime and reads these through `CursorConfig`.
@@ -1817,25 +1725,6 @@ impl std::fmt::Display for LaunchDaemonError {
 
 impl std::error::Error for LaunchDaemonError {}
 
-pub fn launch_daemon_and_wait(
-    socket_path: &str,
-    timeout_secs: u64,
-    grants: &[String],
-    experimental_history: bool,
-) -> Result<(), LaunchDaemonError> {
-    let state = crate::history_runtime::DaemonLaunchState {
-        grants: grants.to_vec(),
-        ..Default::default()
-    };
-    launch_daemon_with_state_and_wait(
-        socket_path,
-        timeout_secs,
-        &state,
-        experimental_history,
-        true,
-    )
-}
-
 fn wait_for_daemon_listening(socket_path: &str, timeout_secs: u64) -> bool {
     use std::time::{Duration, Instant};
 
@@ -1851,20 +1740,17 @@ fn wait_for_daemon_listening(socket_path: &str, timeout_secs: u64) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn launch_daemon_with_state_and_wait(
+pub fn launch_daemon_and_wait(
     socket_path: &str,
     timeout_secs: u64,
-    state: &crate::history_runtime::DaemonLaunchState,
-    experimental_history: bool,
-    allow_managed_restart: bool,
+    grants: &[String],
 ) -> Result<(), LaunchDaemonError> {
     use std::process::{Command as Cmd, Stdio};
 
     // Starting the installed LaunchAgent keeps its `serve` flags; opening the
     // bundle would start a second daemon in the default mode.
-    if allow_managed_restart
-        && socket_path == crate::serve::default_socket_path()
-        && restart_managed_daemon_if_present(&state.grants)?
+    if socket_path == crate::serve::default_socket_path()
+        && restart_managed_daemon_if_present(grants)?
     {
         if wait_for_daemon_listening(socket_path, timeout_secs) {
             return Ok(());
@@ -1895,10 +1781,7 @@ fn launch_daemon_with_state_and_wait(
     // than one copy is registered (for example `/Applications` and
     // `~/Applications`), LaunchServices may otherwise pick a different copy
     // than the one this CLI belongs to, with different TCC grants.
-    let open_args = daemon_launch_arguments(&app_path, socket_path, state, experimental_history);
-    // `daemon_launch_arguments` keeps forwarding the legacy compatibility flag
-    // so existing launch configurations behave the same across proxy and
-    // in-process paths. It currently has no tool-surface effect.
+    let open_args = daemon_launch_arguments(&app_path, socket_path, grants);
     let status = Cmd::new("/usr/bin/open")
         // `-n` forces a new instance: CuaDriver.app might already be
         // running from a previous MCP session, and without `-n`, `open
@@ -1955,23 +1838,20 @@ fn launch_daemon_with_state_and_wait(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn launch_daemon_with_state_and_wait(
+pub fn launch_daemon_and_wait(
     socket_path: &str,
     timeout_secs: u64,
-    state: &crate::history_runtime::DaemonLaunchState,
-    experimental_history: bool,
-    allow_managed_restart: bool,
+    grants: &[String],
 ) -> Result<(), LaunchDaemonError> {
     let executable = std::env::current_exe().map_err(|error| LaunchDaemonError {
         kind: LaunchDaemonErrorKind::Failed,
         reason: LaunchDaemonReason::ExecutableUnavailable,
         message: format!("current Cua Driver executable is unavailable: {error}"),
     })?;
-    let managed = allow_managed_restart
-        && socket_path == crate::serve::default_socket_path()
+    let managed = socket_path == crate::serve::default_socket_path()
         && restart_managed_daemon_if_present(&executable);
     if !managed {
-        let arguments = daemon_process_arguments(socket_path, state, experimental_history);
+        let arguments = daemon_process_arguments(socket_path, grants);
         cua_driver_core::process::ManagedChild::builder()
             .detached()
             .spawn(&executable, &arguments)
@@ -1992,17 +1872,14 @@ fn launch_daemon_with_state_and_wait(
     })
 }
 
-#[cfg(not(target_os = "macos"))]
-fn daemon_process_arguments(
-    socket_path: &str,
-    state: &crate::history_runtime::DaemonLaunchState,
-    experimental_history: bool,
-) -> Vec<String> {
+fn daemon_process_arguments(socket_path: &str, grants: &[String]) -> Vec<String> {
     let mut args = vec!["serve".to_owned()];
     if socket_path != crate::serve::default_socket_path() {
         args.extend(["--socket".to_owned(), socket_path.to_owned()]);
     }
-    append_daemon_launch_state(&mut args, state, experimental_history);
+    for grant in grants {
+        args.extend(["--grant".to_owned(), grant.clone()]);
+    }
     args
 }
 
@@ -2122,55 +1999,15 @@ fn restart_managed_daemon_if_present(grants: &[String]) -> Result<bool, LaunchDa
 }
 
 #[cfg(target_os = "macos")]
-fn daemon_launch_arguments(
-    app: &str,
-    socket_path: &str,
-    state: &crate::history_runtime::DaemonLaunchState,
-    experimental_history: bool,
-) -> Vec<String> {
+fn daemon_launch_arguments(app: &str, socket_path: &str, grants: &[String]) -> Vec<String> {
     let mut args = vec![
         "-n".to_owned(),
         "-g".to_owned(),
         app.to_owned(),
         "--args".to_owned(),
-        "serve".to_owned(),
     ];
-    if socket_path != crate::serve::default_socket_path() {
-        args.extend(["--socket".to_owned(), socket_path.to_owned()]);
-    }
-    append_daemon_launch_state(&mut args, state, experimental_history);
+    args.extend(daemon_process_arguments(socket_path, grants));
     args
-}
-
-fn append_daemon_launch_state(
-    args: &mut Vec<String>,
-    state: &crate::history_runtime::DaemonLaunchState,
-    experimental_history: bool,
-) {
-    if let Some(mode) = &state.permission_mode {
-        args.extend(["--permission-mode".to_owned(), mode.clone()]);
-    }
-    if state.dangerously_bypass_approvals {
-        args.push("--dangerously-bypass-approvals".to_owned());
-    }
-    if let Some(manifest) = &state.capability_manifest {
-        args.extend(["--capability-manifest".to_owned(), manifest.clone()]);
-    }
-    if state.approve_capability_manifest {
-        args.push("--approve-capability-manifest".to_owned());
-    }
-    if state.no_permissions_gate {
-        args.push("--no-permissions-gate".to_owned());
-    }
-    if state.no_automation_prompts {
-        args.push("--no-automation-prompts".to_owned());
-    }
-    if experimental_history {
-        args.push("--experimental-history".to_owned());
-    }
-    for grant in &state.grants {
-        args.extend(["--grant".to_owned(), grant.clone()]);
-    }
 }
 
 /// Run the MCP proxy path: ensure a daemon is up (spawning via
@@ -2278,7 +2115,7 @@ pub(crate) fn ensure_mcp_daemon(
             );
         }
         #[cfg(target_os = "macos")]
-        let experimental_history = {
+        {
             let app_name = crate::bundle::app_name();
             eprintln!(
                 "{}: mcp launched without {app_name}.app's TCC grants; \
@@ -2286,25 +2123,20 @@ pub(crate) fn ensure_mcp_daemon(
                  and proxying MCP requests through it.",
                 crate::bundle::cli_name()
             );
-            crate::history_runtime::preview_admitted_preference()
-        };
-        #[cfg(not(target_os = "macos"))]
-        let experimental_history = {
-            if !crate::history_runtime::preview_admitted_preference() {
-                if let Some(on_startup) = on_startup.take() {
-                    on_startup(McpDaemonStartup::UnsupportedRelaunch, false, "none");
-                }
-                anyhow::bail!(
-                    "no Cua Driver daemon listening on {socket_path}. Start one in \
+        }
+        if !cfg!(target_os = "macos") {
+            if let Some(on_startup) = on_startup.take() {
+                on_startup(McpDaemonStartup::UnsupportedRelaunch, false, "none");
+            }
+            anyhow::bail!(
+                "no Cua Driver daemon listening on {socket_path}. Start one in \
                      your interactive session — on Windows run \
                      `cua-driver autostart enable && cua-driver autostart kick`; \
                      on Linux run `cua-driver serve &` in the user's session. \
                      Then re-run `cua-driver mcp`."
-                );
-            }
-            true
-        };
-        if let Err(error) = launch_daemon_and_wait(socket_path, 10, grants, experimental_history) {
+            );
+        }
+        if let Err(error) = launch_daemon_and_wait(socket_path, 10, grants) {
             if let Some(on_startup) = on_startup.take() {
                 on_startup(
                     if error.kind == LaunchDaemonErrorKind::Timeout {
@@ -2448,7 +2280,6 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--no-automation-prompts", "type": "flag", "description": "Refuse scripting actions without granted macOS Automation consent." },
                   { "name": "--embedded", "type": "flag", "description": "Run embedded inside a host app: inherit the host's TCC grants, never prompt or relaunch. Also CUA_DRIVER_EMBEDDED=1." },
                   { "name": "--host-bundle-id", "type": "string", "description": "Advisory host bundle id label echoed in check_permissions output." }
-                  ,{ "name": "--experimental-history", "type": "flag", "description": "Admit the encrypted local Computer History early preview for this daemon launch." }
               ] },
             { "name": "stop",
               "description": "Stop a running daemon by sending it a shutdown request.",
@@ -2507,14 +2338,6 @@ pub fn build_manifest() -> serde_json::Value {
               "args": [
                   { "name": "subcommand", "type": "positional-string", "description": "One of: start, stop, status, render. Default: status." },
                   { "name": "--socket", "type": "string", "description": "Override the daemon socket path." }
-              ] },
-            { "name": "history",
-              "description": "Encrypted, metadata-only Computer History early-preview lifecycle and local inspection controls.",
-              "args": [
-                  { "name": "subcommand", "type": "positional-string", "description": "enable | disable | pause | resume | status | flush | list [limit] | show <sequence> | delete --yes" },
-                  { "name": "--socket", "type": "string", "description": "Override the daemon socket path." },
-                  { "name": "--json", "type": "flag", "description": "Emit machine-readable output." },
-                  { "name": "--yes", "type": "flag", "description": "Confirm irreversible deletion of encrypted chunks and their native credential-store key." }
               ] },
             { "name": "dump-docs",
               "description": "Dump every registered tool's docs as one document (markdown by default, JSON with --type json).",
@@ -3288,315 +3111,6 @@ fn render_call_stdout(
     } else {
         Some(text_blocks.join("\n"))
     }
-}
-
-/// Operator-only lifecycle and inspection surface for encrypted Computer
-/// History. Mutation is sent over a daemon-private method and is never
-/// registered as an MCP tool.
-pub fn run_history_cmd(
-    subcommand: &str,
-    args: &[String],
-    socket: Option<&str>,
-    json: bool,
-    confirmed: bool,
-) {
-    let mut enabled_preview_for_this_command = false;
-    let mut prior_daemon_was_running = false;
-    let mut prior_daemon_state = crate::history_runtime::DaemonLaunchState::default();
-    let prior_preview_admitted_preference = crate::history_runtime::preview_admitted_preference();
-    let valid = matches!(
-        subcommand,
-        "enable" | "disable" | "pause" | "resume" | "status" | "flush" | "list" | "show" | "delete"
-    );
-    if !valid {
-        eprintln!("Unknown history subcommand '{subcommand}'. Valid: enable, disable, pause, resume, status, flush, list, show <sequence>, delete --yes");
-        process::exit(64);
-    }
-    if subcommand == "enable" {
-        eprintln!("notice: Computer History is deprecated and will be removed in the release after 26 Nov 2026. Use `cua-driver history delete --yes` to remove stored history.");
-    }
-    if subcommand == "delete" && !confirmed {
-        eprintln!("history delete destroys the encrypted files and their native credential-store key. Re-run with --yes.");
-        process::exit(64);
-    }
-    let socket_path = socket
-        .map(str::to_owned)
-        .unwrap_or_else(crate::serve::default_socket_path);
-
-    if subcommand == "enable" {
-        let admitted = history_daemon_status(&socket_path)
-            .and_then(|value| value.get("admitted").and_then(serde_json::Value::as_bool))
-            == Some(true);
-        if !admitted {
-            #[cfg(target_os = "macos")]
-            if crate::bundle::is_local_installation() {
-                eprintln!(
-                    "This local-development daemon is not admitted for Computer History. Restart it with:\n  {} serve --experimental-history\nThen run `{} history enable` again.",
-                    crate::bundle::cli_name(),
-                    crate::bundle::cli_name(),
-                );
-                process::exit(1);
-            }
-            if let Err(error) = crate::history_runtime::verify_installed_product_for_history() {
-                eprintln!("history enable: installed product verification failed: {error}");
-                process::exit(1);
-            }
-            if crate::serve::is_daemon_listening(&socket_path) {
-                prior_daemon_was_running = true;
-                prior_daemon_state = match history_daemon_relaunch_state(&socket_path) {
-                    Ok(state) => state,
-                    Err(error) => {
-                        eprintln!(
-                            "history enable: cannot preserve the running daemon mode: {error}. Stop the daemon and retry."
-                        );
-                        process::exit(1);
-                    }
-                };
-            }
-            if let Err(error) = crate::history_runtime::set_preview_admitted_preference(true) {
-                eprintln!("history enable: could not persist preview admission: {error}");
-                process::exit(1);
-            }
-            enabled_preview_for_this_command = true;
-            if crate::serve::is_daemon_listening(&socket_path) {
-                if let Err(error) = stop_history_daemon(&socket_path) {
-                    let _ = crate::history_runtime::set_preview_admitted_preference(false);
-                    eprintln!(
-                        "history enable: could not stop the existing daemon for preview admission: {error}"
-                    );
-                    process::exit(1);
-                }
-            }
-            if let Err(error) = launch_daemon_with_state_and_wait(
-                &socket_path,
-                15,
-                &prior_daemon_state,
-                true,
-                false,
-            ) {
-                rollback_history_preview(
-                    &socket_path,
-                    prior_daemon_was_running,
-                    &prior_daemon_state,
-                    prior_preview_admitted_preference,
-                );
-                eprintln!("history enable: could not relaunch the installed daemon with preview admission: {error}");
-                process::exit(1);
-            }
-        }
-    }
-
-    if !crate::serve::is_daemon_listening(&socket_path) {
-        eprintln!(
-            "Cua Driver daemon is not running. Start it with: {} serve{}",
-            crate::bundle::cli_name(),
-            if crate::history_runtime::preview_admitted_preference() {
-                " --experimental-history"
-            } else {
-                ""
-            }
-        );
-        process::exit(1);
-    }
-    if let Err(error) = ensure_compatible_daemon(&socket_path) {
-        if enabled_preview_for_this_command {
-            rollback_history_preview(
-                &socket_path,
-                prior_daemon_was_running,
-                &prior_daemon_state,
-                prior_preview_admitted_preference,
-            );
-        }
-        eprintln!("Cua Driver daemon on {socket_path} is incompatible: {error}");
-        process::exit(1);
-    }
-
-    let mut request_args = serde_json::json!({"operation": subcommand});
-    if subcommand == "list" {
-        if let Some(limit) = args.first().and_then(|value| value.parse::<u64>().ok()) {
-            request_args["limit"] = serde_json::json!(limit);
-        }
-    }
-    if subcommand == "show" {
-        let Some(sequence) = args.first().and_then(|value| value.parse::<u64>().ok()) else {
-            eprintln!(
-                "Usage: {} history show <sequence>",
-                crate::bundle::cli_name()
-            );
-            process::exit(64);
-        };
-        request_args["sequence"] = serde_json::json!(sequence);
-    }
-    let request = crate::serve::DaemonRequest {
-        method: "history_control".to_owned(),
-        name: None,
-        args: Some(request_args),
-        session_id: None,
-        observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
-        client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
-    };
-    match crate::serve::send_request(&socket_path, &request) {
-        Ok(response) if response.ok => {
-            let value = response.result.unwrap_or_else(|| serde_json::json!({}));
-            if json || matches!(subcommand, "list" | "show") {
-                println!("{}", serde_json::to_string_pretty(&value).unwrap());
-            } else if subcommand == "enable" {
-                println!("Computer History preview enabled.");
-                println!("Stored fields: time, opaque session/action ids, fixed capability, app name/bundle id, and fixed action outcome metadata.");
-                println!("Never stored: screenshots, typed text, clipboard contents, raw arguments/results, accessibility trees, paths, titles, URLs, or free-form diagnostics.");
-                println!(
-                    "Encryption: CBOR Sequence + COSE_Encrypt0 (ChaCha20-Poly1305), with the key protected by {}.",
-                    crate::history_runtime::platform_key_store_name()
-                );
-                println!(
-                    "Retention: {} days. Quota: {} MiB.",
-                    value
-                        .get("retention_days")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(7),
-                    value
-                        .get("quota_bytes")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0)
-                        / 1024
-                        / 1024
-                );
-                println!(
-                    "Controls: history pause | resume | status | list | disable | delete --yes"
-                );
-                // An MCP host that connected while history was unadmitted owns a
-                // direct in-process runtime for its whole lifetime, and that
-                // runtime never registers the history hook. Its actions are
-                // dropped silently while every status surface reports ready, so
-                // say so here rather than let the operator infer it. See #3220.
-                println!(
-                    "Reconnect any agent session that was already connected: sessions started before now do not record actions."
-                );
-            } else {
-                println!("{}", serde_json::to_string_pretty(&value).unwrap());
-            }
-        }
-        Ok(response) => {
-            if enabled_preview_for_this_command {
-                rollback_history_preview(
-                    &socket_path,
-                    prior_daemon_was_running,
-                    &prior_daemon_state,
-                    prior_preview_admitted_preference,
-                );
-            }
-            eprintln!(
-                "history {subcommand}: {}",
-                response
-                    .error
-                    .unwrap_or_else(|| "operation failed".to_owned())
-            );
-            process::exit(response.exit_code.unwrap_or(1));
-        }
-        Err(error) => {
-            if enabled_preview_for_this_command {
-                rollback_history_preview(
-                    &socket_path,
-                    prior_daemon_was_running,
-                    &prior_daemon_state,
-                    prior_preview_admitted_preference,
-                );
-            }
-            eprintln!("history {subcommand}: {error}");
-            process::exit(1);
-        }
-    }
-}
-
-fn rollback_history_preview(
-    socket_path: &str,
-    prior_daemon_was_running: bool,
-    prior_daemon_state: &crate::history_runtime::DaemonLaunchState,
-    prior_preview_admitted_preference: bool,
-) {
-    let _ =
-        crate::history_runtime::set_preview_admitted_preference(prior_preview_admitted_preference);
-    let _ = stop_history_daemon(socket_path);
-    if prior_daemon_was_running && !crate::serve::is_daemon_listening(socket_path) {
-        let _ =
-            launch_daemon_with_state_and_wait(socket_path, 15, prior_daemon_state, false, false);
-    }
-}
-
-fn stop_history_daemon(socket_path: &str) -> Result<(), String> {
-    if !crate::serve::is_daemon_listening(socket_path) {
-        return Ok(());
-    }
-    let response = crate::serve::send_request(
-        socket_path,
-        &crate::serve::DaemonRequest {
-            method: "shutdown".to_owned(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    if !response.ok {
-        return Err(response
-            .error
-            .unwrap_or_else(|| "daemon refused shutdown".to_owned()));
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        if !crate::serve::is_daemon_listening(socket_path) {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    Err("daemon did not stop within 2 seconds".to_owned())
-}
-
-fn history_daemon_relaunch_state(
-    socket_path: &str,
-) -> Result<crate::history_runtime::DaemonLaunchState, String> {
-    let response = crate::serve::send_request(
-        socket_path,
-        &crate::serve::DaemonRequest {
-            method: "history_relaunch_state".to_owned(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
-            client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    if !response.ok {
-        return Err(response
-            .error
-            .unwrap_or_else(|| "daemon refused relaunch-state inspection".to_owned()));
-    }
-    serde_json::from_value(
-        response
-            .result
-            .ok_or_else(|| "daemon omitted relaunch-state metadata".to_owned())?,
-    )
-    .map_err(|error| format!("invalid relaunch-state metadata: {error}"))
-}
-
-fn history_daemon_status(socket_path: &str) -> Option<serde_json::Value> {
-    if !crate::serve::is_daemon_listening(socket_path) {
-        return None;
-    }
-    let request = crate::serve::DaemonRequest {
-        method: "history_control".to_owned(),
-        name: None,
-        args: Some(serde_json::json!({"operation": "status"})),
-        session_id: None,
-        observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
-        client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
-    };
-    crate::serve::send_request(socket_path, &request)
-        .ok()?
-        .result
 }
 
 /// `cua-driver recording <start|stop|status>` — wrapper around
@@ -4767,14 +4281,7 @@ fn run_permissions_grant() {
                 "A small window walks you through two switches in System Settings: \
                  Accessibility, then Screen Recording. This command continues by itself."
             );
-            // Preserve explicit Computer History admission across the
-            // permission host's daemon launch cycle.
-            if let Err(e) = launch_daemon_and_wait(
-                &socket,
-                180,
-                &[],
-                crate::history_runtime::preview_admitted_preference(),
-            ) {
+            if let Err(e) = launch_daemon_and_wait(&socket, 180, &[]) {
                 eprintln!("\nCua Driver didn't start: {e}");
                 eprintln!(
                     "Turn on Cua Driver under Accessibility and Screen Recording in \
@@ -5116,7 +4623,6 @@ const HELP_SUBCOMMANDS: &[&str] = &[
     "cursor-theme",
     "cursor",
     "sessions",
-    "history",
     "connect",
     "mcp-config",
     "test",
@@ -5267,7 +4773,6 @@ fn render_command_help(command: &serde_json::Value, path: &str) -> String {
 /// dispatcher's `subcommand.unwrap_or(..)`), for the generated reference.
 const CLI_DEFAULT_SUBCOMMANDS: &[(&str, &str)] = &[
     ("sessions", "list"),
-    ("history", "status"),
     ("permissions", "status"),
     ("recording", "status"),
     ("config", "show"),
@@ -5375,7 +4880,6 @@ fn cli_docs_literal() -> serde_json::Value {
                     {"name":"no-automation-prompts","short_name":null,"help":"Refuse scripting actions without granted macOS Automation consent.","default_value":false},
                     {"name":"embedded","short_name":null,"help":"Run embedded inside a host app: inherit the host's TCC grants, never prompt or relaunch. Also CUA_DRIVER_EMBEDDED=1.","default_value":false},
                     {"name":"no-overlay","short_name":null,"help":"Disable the agent cursor overlay for this daemon.","default_value":false},
-                    {"name":"experimental-history","short_name":null,"help":"Admit the encrypted local Computer History early preview for this daemon launch.","default_value":false}
                 ],
                 "subcommands": no_subcommands
             },
@@ -5426,25 +4930,6 @@ fn cli_docs_literal() -> serde_json::Value {
                 "flags": [{"name": "json", "short_name": null, "help": "Emit the machine-readable session summary.", "default_value": false}],
                 "subcommands": [
                     {"name": "list", "abstract": "List live sessions. The default subcommand.", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []}
-                ]
-            },
-            {
-                "name": "history",
-                "abstract": "Encrypted, metadata-only Computer History early preview: lifecycle and local inspection.",
-                "discussion": "The daemon must be admitted for the preview (`cua-driver serve --experimental-history`); `enable` restarts a local daemon with it when needed.",
-                "arguments": no_args,
-                "options": [{"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}],
-                "flags": [{"name": "json", "short_name": null, "help": "Emit machine-readable output.", "default_value": false}],
-                "subcommands": [
-                    {"name": "enable", "abstract": "Turn on the Computer History preview (admits it on a local daemon if needed).", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []},
-                    {"name": "disable", "abstract": "Turn Computer History off; recorded chunks stay until deleted.", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []},
-                    {"name": "pause", "abstract": "Pause recording without turning the preview off.", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []},
-                    {"name": "resume", "abstract": "Resume recording after pause.", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []},
-                    {"name": "status", "abstract": "Print the Computer History state. The default subcommand.", "discussion": "", "arguments": [], "options": [], "flags": [{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}], "subcommands": []},
-                    {"name": "flush", "abstract": "Seal the current chunk to disk now.", "discussion": "", "arguments": [], "options": [], "flags": [], "subcommands": []},
-                    {"name": "list", "abstract": "List recent metadata-only events.", "discussion": "", "arguments": [{"name": "limit", "help": "Most events to print.", "type": "Number", "is_optional": true}], "options": [], "flags": [{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}], "subcommands": []},
-                    {"name": "show", "abstract": "Print one event by its sequence number.", "discussion": "", "arguments": [{"name": "sequence", "help": "Event sequence number.", "type": "Number", "is_optional": false}], "options": [], "flags": [{"name":"json","short_name":null,"help":"Emit machine-readable output.","default_value":false}], "subcommands": []},
-                    {"name": "delete", "abstract": "Delete the encrypted chunks and their native credential-store key. Needs --yes.", "discussion": "", "arguments": [], "options": [], "flags": [{"name":"yes","short_name":null,"help":"Confirm irreversible deletion of encrypted chunks and their native credential-store key.","default_value":false}], "subcommands": []}
                 ]
             },
             {
@@ -5777,16 +5262,6 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ("status", &[("cua-driver status", "Check whether the daemon is running")]),
     ("sessions", &[("cua-driver sessions --json", "List live sessions as JSON")]),
     ("sessions list", &[("cua-driver sessions list", "List live sessions")]),
-    ("history", &[("cua-driver history", "Print the Computer History state")]),
-    ("history enable", &[("cua-driver history enable", "Turn on the Computer History preview")]),
-    ("history disable", &[("cua-driver history disable", "Turn Computer History off")]),
-    ("history pause", &[("cua-driver history pause", "Pause recording")]),
-    ("history resume", &[("cua-driver history resume", "Resume recording")]),
-    ("history status", &[("cua-driver history status --json", "Print the state as JSON")]),
-    ("history flush", &[("cua-driver history flush", "Seal the current chunk now")]),
-    ("history list", &[("cua-driver history list 20", "List the 20 most recent events")]),
-    ("history show", &[("cua-driver history show 42 --json", "Print event 42 as JSON")]),
-    ("history delete", &[("cua-driver history delete --yes", "Delete every recorded chunk and its key")]),
     ("permissions", &[("cua-driver permissions", "Report Accessibility and Screen Recording status")]),
     ("permissions status", &[("cua-driver permissions status --json", "Report the grants as JSON")]),
     ("permissions grant", &[("cua-driver permissions grant", "Request the grants for CuaDriver.app")]),
@@ -6357,16 +5832,10 @@ pub fn run_config_cmd(
                 Some(k) => k,
                 None => {
                     eprintln!("Usage: cua-driver config get <key>");
-                    eprintln!("Keys: capture_mode, max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, cursor.motion.style, cursor.motion.timing, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                    eprintln!("Keys: max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, cursor.motion.style, cursor.motion.timing, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
                     process::exit(64);
                 }
             };
-            if key == "capture_scope" {
-                eprintln!(
-                    "config key 'capture_scope' is retired; select a window or desktop target on each action"
-                );
-                process::exit(64);
-            }
             let config = get_config();
             // Support dotted key paths like "agent_cursor.enabled".
             let v = if key.contains('.') {
@@ -6386,7 +5855,7 @@ pub fn run_config_cmd(
                 );
             } else {
                 eprintln!("Unknown config key: {key}");
-                eprintln!("Available keys: capture_mode, max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, agent_cursor.enabled, cursor.motion.style, cursor.motion.timing, cursor.motion.effects, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                eprintln!("Available keys: max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, agent_cursor.enabled, cursor.motion.style, cursor.motion.timing, cursor.motion.effects, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
                 process::exit(64);
             }
         }
@@ -6399,12 +5868,6 @@ pub fn run_config_cmd(
                     process::exit(64);
                 }
             };
-            if key == "capture_scope" {
-                eprintln!(
-                    "config key 'capture_scope' is retired; select a window or desktop target on each action"
-                );
-                process::exit(64);
-            }
             let value = match value {
                 Some(v) => v,
                 None => {
@@ -6427,14 +5890,12 @@ pub fn run_config_cmd(
         }
 
         "reset" => {
-            // Reset to defaults by calling set_config with empty args.
             // The set_config tool keeps existing values if keys are absent,
             // so we send the known defaults explicitly.
             let defaults = serde_json::json!({
-                "capture_mode": "ax",
                 "max_image_dimension": 0
             });
-            call("set_config", defaults);
+            exit_on_tool_error(&call("set_config", defaults));
             // Also clear the saved cursor motion defaults, badge mode,
             // opt-in cursor extras and get_window_state walk defaults.
             exit_on_tool_error(&call(
@@ -7139,58 +6600,18 @@ mod tests {
     }
 
     #[test]
-    fn history_relaunch_preserves_authorization_mode_and_every_grant() {
+    fn daemon_launch_preserves_every_grant_and_custom_socket() {
         let grants = args(&["capability:a", "capability:b"]);
-        let state = crate::history_runtime::DaemonLaunchState {
-            permission_mode: Some("bounded".to_owned()),
-            dangerously_bypass_approvals: false,
-            capability_manifest: Some("/tmp/capabilities.yaml".to_owned()),
-            approve_capability_manifest: true,
-            no_permissions_gate: true,
-            no_automation_prompts: true,
-            grants,
-        };
-        #[cfg(target_os = "macos")]
-        let launch = daemon_launch_arguments(
-            "/Applications/CuaDriver.app",
-            "/tmp/history-test.sock",
-            &state,
-            true,
-        );
-        #[cfg(not(target_os = "macos"))]
-        let launch = daemon_process_arguments("history-test.sock", &state, true);
-        assert!(launch
-            .windows(2)
-            .any(|pair| pair == ["--permission-mode", "bounded"]));
-        assert!(launch
-            .windows(2)
-            .any(|pair| { pair == ["--capability-manifest", "/tmp/capabilities.yaml"] }));
-        assert!(launch.contains(&"--approve-capability-manifest".to_owned()));
-        assert!(launch.contains(&"--no-permissions-gate".to_owned()));
-        assert!(launch.contains(&"--no-automation-prompts".to_owned()));
-        let encoded = serde_json::to_value(&state).unwrap();
-        let restored: crate::history_runtime::DaemonLaunchState =
-            serde_json::from_value(encoded.clone()).unwrap();
-        assert!(restored.no_automation_prompts);
-        let mut legacy = encoded;
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("no_automation_prompts");
-        let restored: crate::history_runtime::DaemonLaunchState =
-            serde_json::from_value(legacy).unwrap();
-        assert!(!restored.no_automation_prompts);
-        assert!(launch.contains(&"--experimental-history".to_owned()));
+        let launch = daemon_process_arguments("/tmp/driver-test.sock", &grants);
         assert!(launch
             .windows(2)
             .any(|pair| pair == ["--grant", "capability:a"]));
         assert!(launch
             .windows(2)
             .any(|pair| pair == ["--grant", "capability:b"]));
-        #[cfg(target_os = "macos")]
         assert!(launch
             .windows(2)
-            .any(|pair| pair == ["--socket", "/tmp/history-test.sock"]));
+            .any(|pair| pair == ["--socket", "/tmp/driver-test.sock"]));
     }
 
     /// The daemon must be launched from the exact installed bundle path. `open -a
@@ -7203,8 +6624,7 @@ mod tests {
         let launch = daemon_launch_arguments(
             "/Applications/CuaDriver.app",
             &crate::serve::default_socket_path(),
-            &crate::history_runtime::DaemonLaunchState::default(),
-            false,
+            &[],
         );
         assert_eq!(
             launch,
@@ -7240,19 +6660,11 @@ mod tests {
                 "--dangerously-bypass-approvals",
                 "--no-overlay",
             ],
-            // append_daemon_launch_state.
             &[
                 "serve",
                 "--no-automation-prompts",
-                "--experimental-history",
                 "--grant",
                 "existing-profile",
-            ],
-            &[
-                "serve",
-                "--experimental-pip",
-                "--experimental-pip-geometry",
-                "320x200",
             ],
             &["serve", "-psn_0_12345"],
             &[
@@ -7315,12 +6727,8 @@ mod tests {
                 "--no-zoom",
                 "--fast-forward",
             ],
-            &["history", "delete", "--yes"],
-            &["history", "show", "42", "--json"],
             &["permissions", "--json"],
-            // The hosted macOS release gate polls the daemon this way.
-            &["--socket", "/s", "permissions", "status", "--json"],
-            &["permissions", "status", "--socket", "/s", "--json"],
+            &["permissions", "status", "--json"],
             &[
                 "permissions",
                 "vnc",
@@ -7564,23 +6972,6 @@ mod tests {
     }
 
     #[test]
-    fn history_relaunch_preserves_explicit_unrestricted_approval() {
-        let state = crate::history_runtime::DaemonLaunchState {
-            permission_mode: Some("unrestricted".to_owned()),
-            dangerously_bypass_approvals: true,
-            ..Default::default()
-        };
-        let mut launch = vec!["serve".to_owned()];
-        append_daemon_launch_state(&mut launch, &state, true);
-        assert!(launch
-            .windows(2)
-            .any(|pair| { pair == ["--permission-mode", "unrestricted"] }));
-        assert!(launch.contains(&"--dangerously-bypass-approvals".to_owned()));
-        assert!(!state.no_automation_prompts);
-        assert!(!launch.contains(&"--no-automation-prompts".to_owned()));
-    }
-
-    #[test]
     fn expected_pid_keeps_stop_as_the_subcommand() {
         let argv = args(&["--expected-pid", "42", "stop"]);
         assert_eq!(positional_args(&argv), vec!["stop"]);
@@ -7688,15 +7079,6 @@ mod tests {
         assert_eq!(
             finite_operation_from_args(&args(&["channel", "set", "private-value"])),
             "set"
-        );
-        assert_eq!(finite_operation_from_args(&args(&["history"])), "status");
-        assert_eq!(
-            finite_operation_from_args(&args(&["history", "show", "private-value"])),
-            "show"
-        );
-        assert_eq!(
-            finite_operation_from_args(&args(&["history", "private-value"])),
-            "other"
         );
         assert_eq!(
             finite_operation_from_args(&args(&["doctor", "private-value"])),

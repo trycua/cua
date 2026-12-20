@@ -560,9 +560,9 @@ async fn the_batch_itself_needs_the_manifest_to_allow_it() {
 
 #[cfg(feature = "yaml")]
 #[tokio::test]
-async fn a_manifest_that_allows_run_actions_allows_run_steps() {
+async fn a_manifest_that_allows_a_batch_still_checks_each_step() {
     let harness = Harness::new();
-    let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_actions, click]\n";
+    let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_steps, click]\n";
     let result = harness
         .registry
         .invoke_with_context(

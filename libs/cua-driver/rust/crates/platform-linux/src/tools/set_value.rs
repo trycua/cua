@@ -12,11 +12,12 @@ use std::sync::Arc;
 use crate::atspi::native::{OptionPick, OptionPickSent};
 
 use super::impl_::{
-    attach_focus_guard, background_virtual_key, background_virtual_text, foreground_budget,
-    input_error_result, non_ax_escalation, position_named_session_keyboard_cursor,
-    prove_token_element, refuse_if_disabled, resolve_cursor_key, resolve_element_local_coords,
-    spawn_blocking_bounded, stale_observed_element, values_agree, window_local_to_screen,
-    with_cleanup_warning, x11_pixel_click_no_focus_steal, ToolState,
+    atspi_write, attach_focus_guard, background_virtual_key, background_virtual_text,
+    foreground_budget, input_error_result, non_ax_escalation,
+    position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
+    resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
+    stale_observed_element, values_agree, window_local_to_screen, with_cleanup_warning,
+    x11_pixel_click_no_focus_steal, ToolState,
 };
 
 // ── set_value ─────────────────────────────────────────────────────────────────
@@ -99,12 +100,21 @@ impl Tool for SetValueTool {
         .await;
         // 1. Focus-free accessibility write on the exact snapshot object.
         let target = token.clone();
-        let ax = spawn_blocking_bounded("set_value", foreground_budget(0), move || {
-            crate::atspi::write_token_value(pid, &target, &value_for_task)
-        })
-        .await;
+        let (ax, guard) = match atspi_write(
+            "set_value",
+            foreground_budget(0),
+            delivery,
+            pid,
+            xid,
+            move || crate::atspi::write_token_value(pid, &target, &value_for_task),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => return error,
+        };
         let ax_error = match ax {
-            Ok(Ok(option)) => {
+            Ok(option) => {
                 let target = token.clone();
                 let readback =
                     tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&target))
@@ -116,22 +126,21 @@ impl Tool for SetValueTool {
                     option.as_deref().unwrap_or(&value),
                     "ax",
                     readback,
-                    None,
+                    guard.as_ref(),
                 );
             }
-            Ok(Err(error)) if crate::atspi::native::is_no_value_route(&error) => error,
-            Ok(Err(error)) if crate::atspi::native::is_no_such_option(&error) => {
+            Err(error) if crate::atspi::native::is_no_value_route(&error) => error,
+            Err(error) if crate::atspi::native::is_no_such_option(&error) => {
                 return no_such_option_result(idx, &error)
             }
-            Ok(Err(error)) if error.is::<OptionPickSent>() => {
+            Err(error) if error.is::<OptionPickSent>() => {
                 let readback = read_back(token).await;
                 return pick_sent_result(idx, &value, "ax", readback, &error);
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 return stale_observed_element("set_value", idx, &error)
                     .unwrap_or_else(|| input_error_result(error))
             }
-            Err(error) => return ToolResult::error(format!("Task error: {error}")),
         };
         // 2. No accessibility write route. A combo box is opened with a click
         //    and the option picked from its popup (whose items only exist and

@@ -226,7 +226,7 @@ transient-panel AX discovery gap.
 | --- | --- | --- | --- |
 | Electron | `cross_platform_behavior_test.rs` | X11, hosted Sway, and nested niri | Shared web action matrix |
 | Tauri | `cross_platform_behavior_test.rs` | X11, hosted Sway, and nested niri | Shared web action matrix |
-| GTK3 | `harness_gtk3_test.rs` | X11/AT-SPI and Wayland/AT-SPI where configured | Native GTK controls and input |
+| GTK3 | `harness_gtk3_test.rs` | X11/AT-SPI and Wayland/AT-SPI where configured | Native GTK controls and input, including an exposed Xvfb drag and an Openbox delayed modal with zero transient raises |
 | Desktop target | `desktop_scope_linux_test.rs` | X11/Wayland | Per-call window/desktop modality, screen-absolute action delivery, and strict rejection |
 | Wayland presentation | `wayland_presentation_latency_test.rs` | Hosted Sway (native Wayland only) | Causal latency attribution across the presentation boundary: input received, state changed, surface commit, compositor `presented`/`discarded`, Driver return |
 

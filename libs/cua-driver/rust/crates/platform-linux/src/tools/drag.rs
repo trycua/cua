@@ -191,9 +191,9 @@ impl Tool for DragTool {
         DRAG_DEF.get_or_init(|| ToolDef {
             name: "drag".into(),
             description: "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) \
-                holds the button through the path. Another app covering the point causes target_occluded. \
-                A covering dialog in this app can receive the gesture. Headless X11 may use XSendEvent or \
-                refuse with background_unavailable if the app drops synthetic input.".into(),
+                holds the button through the path. A covering app causes target_occluded. A dialog in this app \
+                can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. \
+                Unsupported background input returns background_unavailable.".into(),
             input_schema: json!({"type":"object","required":["from_x","from_y","to_x","to_y"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},
@@ -300,6 +300,11 @@ impl Tool for DragTool {
         };
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         let isolated_background = isolated_hyprland_background(delivery);
+        let gtk3_drag = !delivery.is_foreground()
+            && modifiers.is_empty()
+            && args.str_or("button", "left") == "left"
+            && crate::input::gtk3_drag_available()
+            && crate::input::targeted::synthetic_input_ignored_by(pid) == Some("GTK3");
         let native_refusal = if !isolated_background {
             if crate::wayland::is_wayland() && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
@@ -310,8 +315,10 @@ impl Tool for DragTool {
             if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
                 return refusal;
             }
-            if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
-                return refusal;
+            if !gtk3_drag {
+                if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
+                    return refusal;
+                }
             }
             unavailable_wayland_focused_input_background(delivery, true)
         } else {
@@ -726,12 +733,10 @@ impl Tool for DragTool {
             };
         }
 
-        // Background X11 drag. With a real Xorg server and /dev/uinput the
-        // gesture is a held press + interpolated motion + release on the
-        // session's MPX virtual master pointer (GTK/VCL/Qt/Chromium drop the
-        // synthetic XSendEvent gesture below); the target's screen points are
-        // resolved once and the agent cursor tracks the glide.
-        if crate::input::real_pointer_input_available() {
+        // Both X11 routes use a separate master pointer. Xorg uses a
+        // uinput slave. GTK3 on a supported Xvfb desktop can instead read
+        // XI2-only events from that master's own XTEST slave.
+        if gtk3_drag || crate::input::real_pointer_input_available() {
             let screen_points = tokio::task::spawn_blocking(move || {
                 Ok::<_, anyhow::Error>((
                     window_local_to_screen(xid, from_x, from_y)?,
@@ -754,19 +759,21 @@ impl Tool for DragTool {
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
                 move || {
                     let (outcome, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-                        Ok(crate::input::send_virtual_pointer_drag(
-                            &cursor_id_for_task,
-                            &crate::input::VirtualPointerDrag {
-                                target_window: xid,
-                                button,
-                                path: vec![
-                                    (sfx.round() as i32, sfy.round() as i32),
-                                    (stx.round() as i32, sty.round() as i32),
-                                ],
-                                duration_ms,
-                                steps,
-                            },
-                        ))
+                        let drag = crate::input::VirtualPointerDrag {
+                            target_window: xid,
+                            button,
+                            path: vec![
+                                (sfx.round() as i32, sfy.round() as i32),
+                                (stx.round() as i32, sty.round() as i32),
+                            ],
+                            duration_ms,
+                            steps,
+                        };
+                        Ok(if gtk3_drag {
+                            crate::input::send_gtk3_drag(pid, &cursor_id_for_task, &drag)
+                        } else {
+                            crate::input::send_virtual_pointer_drag(&cursor_id_for_task, &drag)
+                        })
                     })?;
                     outcome.map(|mut effect| {
                         effect.focus_guard = guard;

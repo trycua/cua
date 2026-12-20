@@ -476,7 +476,20 @@ The stable tag run certifies the exact tag commit with every desktop E2E lane (L
 - **Merge queue checks** exercise the merged tree on Linux and on the Windows native, capture and installer lanes. Windows-only and Linux-only changes select that OS. The queue retains both for macOS changes because the hosted macOS matrix exceeds the queue timeout.
 - **Full runs** cover every platform after merge, nightly and at release. Only PR, queue and hosted quick jobs opt into faster release linking. A fast build cannot produce a release certification.
 
-The native and capture jobs in a full matrix consume a driver from the same run and commit. Linux uses the installer smoke build. Windows uses a separate build so migration tests can run in parallel. Transfer artifacts expire after one day. If a later retry needs an expired driver, rerun its producing job too. The shared evidence bundles exclude local installer packages and visible binary copies. Tests still retain logs, results and recordings. The shared harnesses use the history installer's Cargo configuration, and hosted macOS uses the fresh build whose installed daemon already reported the requested SHA.
+On hosted Windows and macOS, two jobs build the release driver and the selected
+debug test binaries in parallel. The test job uses one Cargo test invocation
+with `--no-run`. Filtered Windows PRs do that work in the shared job without an
+upload. The Windows installer and migration smoke still build independently.
+Each hosted Mac stages and signs its own install, seeds permissions and checks
+the daemon SHA. The Tauri shard builds its packaged custom-protocol fixture.
+Linux native and capture use the same run's installer smoke build.
+
+The transfer archives expire after one day. Rerun the build jobs as well if
+a retry needs expired artifacts. Consumers check the run, commit, OS, CPU,
+workspace, target path and executable digests before running any transferred
+test. The absolute paths matter because Cargo embeds them in test binaries.
+Shared evidence retains results, logs and recordings for 14 days and excludes
+duplicate installer packages and visible binary copies.
 
 | Trigger | When | Size | Result |
 | --- | --- | --- | --- |

@@ -143,9 +143,62 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  matrix:
-    if: inputs.mode != 'lume'
+  # Only the current workflow's source knows the transfer protocol. Historical
+  # rebuilds and the live smoke retain their original, per-VM installation.
+  build:
+    if: inputs.mode != 'lume' && inputs.mode != 'live' && inputs.source_sha == github.sha
     needs: probe
+    name: hosted build ${{ matrix.part }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [driver, tests]
+    env:
+      CUA_E2E_SOURCE_SHA: ${{ inputs.source_sha }}
+      CUA_E2E_DESKTOP: ${{ inputs.quick && 'quick' || 'all' }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      # Keep the existing release and debug cache families, one writer each.
+      - name: Restore Rust sccache
+        id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          fast-link: ${{ github.event_name == 'workflow_dispatch' && inputs.quick && inputs.mode == 'hosted' }}
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: cua-driver-macos-e2e-${{ matrix.part == 'driver' && 'browser' || 'desktop' }}
+          save-always: "true"
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha && !inputs.quick }}
+
+      - name: Compile desktop binaries for this run
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cua-driver-target
+        run: python3 scripts/ci/lib/desktop_e2e.py build ${{ matrix.part }}
+      - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.2
+        with:
+          name: desktop-macos-${{ inputs.source_sha }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/desktop-${{ matrix.part }}.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - name: Save Rust sccache
+        if: ${{ always() && steps.rust-cache.outputs.save == 'true' }}
+        uses: ./.github/actions/rust-cache-save
+        with:
+          key: ${{ steps.rust-cache.outputs.key }}
+          dir: ${{ steps.rust-cache.outputs.dir }}
+          exact-hit: ${{ steps.rust-cache.outputs.exact-hit }}
+
+  matrix:
+    if: >-
+      !failure() && !cancelled() && needs.probe.result == 'success' && inputs.mode != 'lume' &&
+      (needs.build.result == 'success' || inputs.mode == 'live' || inputs.source_sha != github.sha)
+    needs: [probe, build]
     name: hosted ${{ matrix.shard.name }} lane
     runs-on: macos-26
     timeout-minutes: 180
@@ -160,6 +213,7 @@ jobs:
       CUA_E2E_SOURCE_SHA: ${{ inputs.source_sha }}
       CUA_E2E_WORKFLOW_SHA: ${{ github.sha }}
       CUA_E2E_REBUILD: ${{ inputs.rebuild_of_released_source && 'true' || 'false' }}
+      CUA_E2E_DESKTOP: ${{ needs.build.result == 'success' && (inputs.quick && 'quick' || 'all') || '' }}
       CUA_E2E_INTERNAL_LANE: ${{ matrix.shard.lane }}
       CUA_E2E_SHARD_NAME: ${{ matrix.shard.name }}
       # The PR quick lane runs the Electron (Chromium engine) and WKWebView cells of the shared
@@ -208,26 +262,17 @@ jobs:
             echo "hosted macOS E2E requires a clean checkout" >&2
             exit 2
           fi
-          target_dir="${RUNNER_TEMP}/cua-driver-target-${CUA_E2E_SHARD_NAME}"
+          # Same absolute path on separate fresh VMs (embedded in test binaries).
+          target_dir="${RUNNER_TEMP}/cua-driver-target"
           echo "CARGO_TARGET_DIR=${target_dir}" >> "${GITHUB_ENV}"
 
-      # Two families by build profile: browser shards compile the standalone
-      # browser tests in release, while the shared, native, capture, and live
-      # shards compile the E2E test binaries in debug. Both also compile the
-      # release driver (install-local.sh --release). A shared family would let
-      # whichever shard saves first lock the other profile out of the day's
-      # entry. One designated shard per family saves it, only on main at the
-      # workflow's own SHA; every other shard restores only. sccache routes
-      # rustc through $RUNNER_TEMP/sccache without pre-creating CARGO_TARGET_DIR.
-      - name: Restore Rust sccache
-        id: rust-cache
-        uses: ./.github/actions/rust-cache
+      - name: Download this run's desktop binaries
+        if: env.CUA_E2E_DESKTOP != ''
+        uses: ./.github/actions/download-fresh-artifact
         with:
-          fast-link: ${{ github.event_name == 'workflow_dispatch' && inputs.quick && inputs.mode == 'hosted' }}
-          workspaces: "libs/cua-driver/rust -> target"
-          shared-key: cua-driver-macos-e2e-${{ matrix.shard.lane == 'browser' && 'browser' || 'desktop' }}
-          save-always: "true"
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha && inputs.mode != 'live' && (matrix.shard.name == 'shared-electron-wkwebview' || matrix.shard.name == 'browser-chrome') }}
+          pattern: desktop-macos-${{ inputs.source_sha }}-*
+          path: ${{ runner.temp }}
+          merge-multiple: "true"
 
       - name: Install missing test dependencies
         shell: bash
@@ -290,14 +335,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
-
-      - name: Save Rust sccache
-        if: ${{ always() && steps.rust-cache.outputs.save == 'true' }}
-        uses: ./.github/actions/rust-cache-save
-        with:
-          key: ${{ steps.rust-cache.outputs.key }}
-          dir: ${{ steps.rust-cache.outputs.dir }}
-          exact-hit: ${{ steps.rust-cache.outputs.exact-hit }}
 
   certify:
     if: ${{ always() && inputs.mode != 'lume' && inputs.mode != 'live' }}

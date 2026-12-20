@@ -118,7 +118,7 @@ def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> Non
     assert len(save_guards) == 5
     assert save_guards.count('          save-if: "false"') == 4
     assert (
-        "save-if: ${{ matrix.shard.name != 'electron' && github.event_name != 'pull_request'"
+        "save-if: ${{ matrix.part == 'tests' && github.event_name != 'pull_request'"
         " && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' }}"
         in workflow
     )

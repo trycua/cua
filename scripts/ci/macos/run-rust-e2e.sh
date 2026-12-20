@@ -12,6 +12,10 @@ DRIVER_ROOT="${REPO_ROOT}/libs/cua-driver"
 RUST_ROOT="${DRIVER_ROOT}/rust"
 SUITE="${CUA_E2E_INTERNAL_LANE:-all}"
 BUILD_FIXTURES=1
+test_runner=(cargo)
+if [[ -n "${CUA_E2E_DESKTOP:-}" ]]; then
+  test_runner=(python3 "${REPO_ROOT}/scripts/ci/lib/desktop_e2e.py" run)
+fi
 
 usage() {
   cat <<'EOF'
@@ -206,7 +210,7 @@ run_appkit_cells() {
     if filter_contains_exact "${CUA_E2E_HARNESS_FILTER:-}" appkit \
         && filter_contains_exact "${CUA_E2E_CELL_FILTER:-}" "${cell}"; then
       NATIVE_FILTER_MATCHES=$((NATIVE_FILTER_MATCHES + 1))
-      run_test "appkit-${test_name}" cargo test -p cua-driver-e2e --test harness_appkit_test -- \
+      run_test "appkit-${test_name}" "${test_runner[@]}" test -p cua-driver-e2e --test harness_appkit_test -- \
         --ignored --exact "${test_name}" --nocapture --test-threads=1
     fi
   done < "${SCRIPT_DIR}/appkit-cells.tsv"
@@ -316,11 +320,18 @@ command -v ffmpeg >/dev/null || { echo "ffmpeg is required for E2E trajectory vi
 command -v ffprobe >/dev/null || { echo "ffprobe is required for E2E trajectory validation" >&2; exit 1; }
 command -v jq >/dev/null || { echo "jq is required for E2E ownership validation" >&2; exit 1; }
 
+fixture_args=()
+if [[ -n "${CUA_E2E_DESKTOP:-}" ]] && {
+  [[ "${SUITE}" != shared && "${SUITE}" != all ]] ||
+    ! filter_contains_exact "${CUA_E2E_HARNESS_FILTER:-}" tauri
+}; then
+  fixture_args=(--skip tauri)
+fi
 if [[ "${BUILD_FIXTURES}" == 1 ]]; then
   if [[ "${CUA_E2E_SKIP_BUILD:-0}" != 1 ]]; then
     cargo build --release -p cua-driver --manifest-path "${RUST_ROOT}/Cargo.toml"
   fi
-  bash "${DRIVER_ROOT}/tests/fixtures/build/macos.sh"
+  bash "${DRIVER_ROOT}/tests/fixtures/build/macos.sh" ${fixture_args[@]+"${fixture_args[@]}"}
 fi
 
 if [[ ! -x "${CUA_TEST_DRIVER_BIN}" ]]; then
@@ -340,10 +351,10 @@ fi
 required_fixtures=()
 required_fixtures+=("${CUA_TEST_APPS_ROOT}/harness-electron/CuaTestHarness.Electron.app")
 if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
-  required_fixtures+=(
-    "${CUA_TEST_APPS_ROOT}/harness-tauri/CuaTestHarness.Tauri.app"
-    "${CUA_TEST_APPS_ROOT}/harness-wkwebview/CuaTestHarness.WKWebView.app"
-  )
+  if [[ ${#fixture_args[@]} == 0 ]]; then
+    required_fixtures+=("${CUA_TEST_APPS_ROOT}/harness-tauri/CuaTestHarness.Tauri.app")
+  fi
+  required_fixtures+=("${CUA_TEST_APPS_ROOT}/harness-wkwebview/CuaTestHarness.WKWebView.app")
 fi
 if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
   required_fixtures+=(
@@ -356,7 +367,7 @@ for fixture in "${required_fixtures[@]}"; do
 done
 
 run_report() {
-  (cd "${RUST_ROOT}" && cargo run -p cua-driver-testkit --bin cua-e2e-report -- \
+  (cd "${RUST_ROOT}" && "${test_runner[@]}" run -p cua-driver-testkit --bin cua-e2e-report -- \
     --declarations "${DECLARATIONS_FILE}" \
     --environment "${ENVIRONMENT_FILE}" \
     --results "${RESULTS_FILE}" \
@@ -367,7 +378,7 @@ run_report() {
 
 echo "[PREFLIGHT] macOS daemon identity, fixture, AX, capture, and video"
 set +e
-(cd "${RUST_ROOT}" && cargo test -p cua-driver-e2e --test e2e_environment_preflight_test -- \
+(cd "${RUST_ROOT}" && "${test_runner[@]}" test -p cua-driver-e2e --test e2e_environment_preflight_test -- \
   --ignored --exact canonical_e2e_environment_is_ready --nocapture --test-threads=1) \
   2>&1 | tee "${ARTIFACT_DIR}/environment-preflight.log"
 PREFLIGHT_EXIT=${PIPESTATUS[0]}
@@ -384,36 +395,36 @@ if [[ "${PREFLIGHT_EXIT}" != 0 ]]; then
 fi
 
 if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
-  run_test protected-permission-prompt-socket cargo test -p cua-driver \
+  run_test protected-permission-prompt-socket "${test_runner[@]}" test -p cua-driver \
     --test permission_prompt_authorization_test -- --test-threads=1
-  run_test protected-host-self-launch cargo test -p platform-macos \
-    launch_app::tests -- --test-threads=1
-  run_test sdk-runtime-contract cargo test -p cua-driver-sdk --lib -- --test-threads=1
-  run_test sdk-runtime-configuration cargo test -p cua-driver-sdk \
+  run_test protected-host-self-launch "${test_runner[@]}" test -p platform-macos \
+    --lib launch_app::tests -- --test-threads=1
+  run_test sdk-runtime-contract "${test_runner[@]}" test -p cua-driver-sdk --lib -- --test-threads=1
+  run_test sdk-runtime-configuration "${test_runner[@]}" test -p cua-driver-sdk \
     --test runtime_configuration -- --test-threads=1
-  run_test private-worker-lifecycle cargo test -p cua-driver \
+  run_test private-worker-lifecycle "${test_runner[@]}" test -p cua-driver \
     --test private_worker_test -- --test-threads=1
   # macOS private workers host the agent-cursor overlay window, so these rows
   # are ignored under plain `cargo test` and run only on this desktop.
-  run_test private-worker-overlay cargo test -p cua-driver \
+  run_test private-worker-overlay "${test_runner[@]}" test -p cua-driver \
     --test private_worker_test -- --ignored --exact \
     private_worker_owns_one_runtime_without_a_reconnect_endpoint \
     dropping_the_host_closes_and_terminates_the_private_worker \
     private_worker_owns_the_macos_cursor_overlay_facility --test-threads=1
-  run_test shared-app-matrix cargo test -p cua-driver-e2e --test cross_platform_behavior_test -- \
+  run_test shared-app-matrix "${test_runner[@]}" test -p cua-driver-e2e --test cross_platform_behavior_test -- \
     --ignored --exact shared_web_action_matrix_is_state_verified \
     --nocapture --test-threads=1
-  run_test embedded-browser-routes cargo test -p cua-driver-e2e --test cross_platform_behavior_test -- \
+  run_test embedded-browser-routes "${test_runner[@]}" test -p cua-driver-e2e --test cross_platform_behavior_test -- \
     --ignored --exact embedded_browser_routes_are_exact_or_refused \
     --nocapture --test-threads=1
-  run_test webkit-background-paste cargo test -p cua-driver-e2e --test cross_platform_behavior_test -- \
+  run_test webkit-background-paste "${test_runner[@]}" test -p cua-driver-e2e --test cross_platform_behavior_test -- \
     --ignored --exact webkit_background_paste_runs_the_edit_menu_item \
     --nocapture --test-threads=1
 fi
 if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
   NATIVE_FILTER_MATCHES=0
   if ! native_retry_filter_active; then
-    run_test agent-cursor-showcase cargo test -p cua-driver-e2e \
+    run_test agent-cursor-showcase "${test_runner[@]}" test -p cua-driver-e2e \
       --test agent_cursor_showcase_test -- \
       --ignored --nocapture --test-threads=1
   fi
@@ -422,7 +433,7 @@ if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
   while IFS='|' read -r swiftui_cell swiftui_test; do
     if native_swiftui_test_selected "${swiftui_cell}"; then
       NATIVE_FILTER_MATCHES=$((NATIVE_FILTER_MATCHES + 1))
-      run_test "swiftui-${swiftui_test}" cargo test -p cua-driver-e2e --test harness_swiftui_test -- \
+      run_test "swiftui-${swiftui_test}" "${test_runner[@]}" test -p cua-driver-e2e --test harness_swiftui_test -- \
         --ignored --exact "${swiftui_test}" --nocapture --test-threads=1
     fi
   done <<'EOF'
@@ -443,62 +454,62 @@ EOF
       note_lane_failure native-filter-selection
     fi
   else
-    run_test installed-app-launch cargo test -p cua-driver-e2e --test installed_app_launch_macos_test -- \
+    run_test installed-app-launch "${test_runner[@]}" test -p cua-driver-e2e --test installed_app_launch_macos_test -- \
       --ignored --nocapture --test-threads=1
-    run_test installed-app-textedit cargo test -p cua-driver-e2e --test installed_app_textedit_macos_test -- \
+    run_test installed-app-textedit "${test_runner[@]}" test -p cua-driver-e2e --test installed_app_textedit_macos_test -- \
       --ignored --exact background_type_on_native_cocoa_is_ax_verified \
       --nocapture --test-threads=1
-    run_test installed-app-textedit-hotkey cargo test -p cua-driver-e2e --test installed_app_textedit_macos_test -- \
+    run_test installed-app-textedit-hotkey "${test_runner[@]}" test -p cua-driver-e2e --test installed_app_textedit_macos_test -- \
       --ignored --exact foreground_window_hotkey_selects_all_behind_another_app \
       --nocapture --test-threads=1
-    run_test installed-app-textedit-hotkey-sibling cargo test -p cua-driver-e2e --test installed_app_textedit_macos_test -- \
+    run_test installed-app-textedit-hotkey-sibling "${test_runner[@]}" test -p cua-driver-e2e --test installed_app_textedit_macos_test -- \
       --ignored --exact foreground_window_hotkey_reaches_an_unfocused_sibling_of_the_frontmost_app \
       --nocapture --test-threads=1
-    run_test installed-app-textedit-type-text-sibling cargo test -p cua-driver-e2e --test installed_app_textedit_macos_test -- \
+    run_test installed-app-textedit-type-text-sibling "${test_runner[@]}" test -p cua-driver-e2e --test installed_app_textedit_macos_test -- \
       --ignored --exact foreground_window_type_text_never_lands_in_the_focused_sibling \
       --nocapture --test-threads=1
     run_test installed-app-calculator env -u CUA_E2E_RECORDINGS_ROOT \
-      cargo test -p cua-driver-e2e --test installed_app_calculator_macos_test -- \
+      "${test_runner[@]}" test -p cua-driver-e2e --test installed_app_calculator_macos_test -- \
       --ignored --nocapture --test-threads=1
-    run_test installed-app-screen-sharing cargo test -p cua-driver-e2e --test screen_sharing_macos_test -- \
+    run_test installed-app-screen-sharing "${test_runner[@]}" test -p cua-driver-e2e --test screen_sharing_macos_test -- \
       --ignored --exact foreground_type_text_reaches_a_minimized_screen_sharing_window \
       --nocapture --test-threads=1
     # These rows assert through System Events and CoreGraphics oracles rather
     # than typed matrix results, so they must not leave unowned trajectories.
     run_test bring-to-front env -u CUA_E2E_RECORDINGS_ROOT \
-      cargo test -p cua-driver-e2e --test bring_to_front_macos_test -- \
+      "${test_runner[@]}" test -p cua-driver-e2e --test bring_to_front_macos_test -- \
       --ignored --nocapture --test-threads=1
     run_test frontmost-app env -u CUA_E2E_RECORDINGS_ROOT \
-      cargo test -p cua-driver-e2e --test frontmost_app_macos_test -- \
+      "${test_runner[@]}" test -p cua-driver-e2e --test frontmost_app_macos_test -- \
       --ignored --nocapture --test-threads=1
     # Tk derives click locations from the hardware pointer. The rows skip with
     # an explicit reason when python3 lacks tkinter (hosted images may not ship
     # it); set CUA_TEST_REQUIRE_TK=1 where Tk is provisioned.
     run_test tk-pointer-click env -u CUA_E2E_RECORDINGS_ROOT \
-      cargo test -p cua-driver-e2e --test tk_pointer_click_macos_test -- \
+      "${test_runner[@]}" test -p cua-driver-e2e --test tk_pointer_click_macos_test -- \
       --ignored --nocapture --test-threads=1
     run_test java-awt-click env -u CUA_E2E_RECORDINGS_ROOT \
-      cargo test -p cua-driver-e2e --test java_awt_click_macos_test -- \
+      "${test_runner[@]}" test -p cua-driver-e2e --test java_awt_click_macos_test -- \
       --ignored --nocapture --test-threads=1
-    run_test tk-pointer-toolkit-detect cargo test -p platform-macos --lib \
+    run_test tk-pointer-toolkit-detect "${test_runner[@]}" test -p platform-macos --lib \
       input::pointer_toolkit::tests:: -- --ignored --nocapture --test-threads=1
   fi
 fi
 if [[ "${SUITE}" == capture || "${SUITE}" == all ]]; then
-  run_test capture-contract cargo test -p cua-driver-e2e --test capture_contract_test -- \
+  run_test capture-contract "${test_runner[@]}" test -p cua-driver-e2e --test capture_contract_test -- \
     --ignored --nocapture --test-threads=1
   run_test capture-environment env CUA_TEST_DRIVER_BIN="${MACOS_DAEMON_BIN}" \
-    cargo test -p cua-driver-e2e --test macos_capture_environment_test -- \
+    "${test_runner[@]}" test -p cua-driver-e2e --test macos_capture_environment_test -- \
     --ignored --nocapture --test-threads=1
-  run_test desktop-scope cargo test -p cua-driver-e2e --test desktop_scope_macos_test -- \
+  run_test desktop-scope "${test_runner[@]}" test -p cua-driver-e2e --test desktop_scope_macos_test -- \
     --ignored --nocapture --test-threads=1
-  run_test observer-native-snapshot cargo test -p cua-driver-testkit --lib \
+  run_test observer-native-snapshot "${test_runner[@]}" test -p cua-driver-testkit --lib \
     observer::macos::tests:: -- --ignored --nocapture --test-threads=1
   # Runs a dedicated instance of the installed app with an isolated extension
   # home, so the shared daemon never gains the developer-only E2E extension or
   # the published cua-perception release. The published-catalog row downloads
   # the pinned release assets and needs python3 with tkinter.
-  run_test perception-capture-loop cargo test -p cua-driver-e2e \
+  run_test perception-capture-loop "${test_runner[@]}" test -p cua-driver-e2e \
     --test perception_capture_loop_test -- \
     --ignored --nocapture --test-threads=1
 fi

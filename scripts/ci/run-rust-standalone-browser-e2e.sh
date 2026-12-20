@@ -188,6 +188,12 @@ if [[ -n "${PREBUILT_DIR}" ]]; then
   # Match cargo test's working directory and manifest environment.
   test_cmd=(env "CARGO_MANIFEST_DIR=${test_dir}" "${test_exe}")
   report_cmd=(env "CARGO_MANIFEST_DIR=${report_dir}" "${report_exe}")
+elif [[ "${HOST_OS}" == Darwin && -n "${CUA_E2E_DESKTOP:-}" ]]; then
+  test_dir="${RUST_ROOT}"
+  report_dir="${RUST_ROOT}"
+  runner=(python3 "${SCRIPT_DIR}/lib/desktop_e2e.py" run)
+  test_cmd=("${runner[@]}" test -p cua-driver-e2e --test standalone_browser_behavior_test --)
+  report_cmd=("${runner[@]}" run -p cua-driver-testkit --bin cua-e2e-report --)
 else
   test_dir="${RUST_ROOT}"
   report_dir="${RUST_ROOT}"

@@ -358,6 +358,7 @@ ${command}
 // Overlay cursor management
 const CURSOR_SOCKET = '/tmp/cuabot-overlay-cursor.sock';
 let maskPollingInterval: ReturnType<typeof setInterval> | null = null;
+let maskPollInFlight = false;
 let lastCursorPos = { x: 0, y: 0 };
 
 async function sendCursorCommand(cmd: Record<string, unknown>): Promise<void> {
@@ -482,6 +483,8 @@ function computeAABBs(ops: AABBOp[]): AABB[] {
 }
 
 async function updateCursorMasks(): Promise<void> {
+  if (maskPollInFlight) return;
+  maskPollInFlight = true;
   try {
     const windows = await openWindows();
     const cursorName = sessionName || 'cuabot';
@@ -543,6 +546,8 @@ async function updateCursorMasks(): Promise<void> {
     await sendCursorCommand({ type: 'masked', value: isInMask });
   } catch (e) {
     // Silently ignore errors
+  } finally {
+    maskPollInFlight = false;
   }
 }
 

@@ -1,4 +1,7 @@
 name: "E2E: Rust macOS hosted"
+# Give PR checks a distinct identity. A live smoke or Lume registration for
+# the same head cannot satisfy the hosted quick gate.
+run-name: ${{ inputs.mode == 'hosted' && inputs.quick && format('Hosted quick {0}', inputs.source_sha) || github.workflow }}
 
 on:
   # Stable Cua Driver tag runs call the hosted matrix as a release gate. A

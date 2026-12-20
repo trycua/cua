@@ -219,6 +219,11 @@ class ReleasePleaseSkip(unittest.TestCase):
         self.assertEqual(verdict("pull_request", pr=release_pr(changed_files=len(RELEASE) + 1)), "run")
         self.assertEqual(verdict("pull_request", pr=release_pr(changed_files=None)), "run")
 
+    def test_a_release_filename_cannot_hide_a_moved_source_file(self):
+        with self.assertRaises(skipper.Refuse):
+            skipper._filenames([{"filename": skipper.VERSION_FILE, "previous_filename":
+                                 "libs/cua-driver/rust/crates/platform-windows/src/input.rs"}], "rename")
+
     def test_api_errors_run(self):
         paths = {
             "pull_request": [f"repos/{REPO}/pulls/{PR}", f"repos/{REPO}/pulls/{PR}/files?per_page=100&page=1"],
@@ -371,11 +376,41 @@ class PlatformGate(unittest.TestCase):
         for extra in ({"PLATFORM": "macos", "SAME_REPO": "false"},
                       {"PLATFORM": "linux", "PR_LABELS": '["e2e-gate"]'}, {}):
             self.assertEqual(run_decide(event, responses, **extra)["platform"], "all")
-        responses = world(event, files=["docs/moved.md"])
-        responses[f"repos/{REPO}/pulls/{PR}/files?per_page=100&page=1"][0]["previous_filename"] = (
+        responses = world("push", files=["docs/moved.md"])
+        responses[f"repos/{REPO}/compare/{BEFORE}...{AFTER}"]["files"][0]["previous_filename"] = (
             "libs/cua-driver/rust/crates/cua-driver-core/src/input.rs"
         )
-        self.assertEqual(run_decide(event, responses)["run"], "true")
+        self.assertEqual(run_decide("push", responses)["run"], "true")
+
+    def test_only_an_explicit_trusted_path_decision_skips_unrelated_changes(self):
+        for event in ("pull_request", "merge_group"):
+            # An API list that omits a source path cannot narrow the Git decision.
+            responses = world(event, files=["docs/readme.md"])
+            for gated in ("", "true", "unknown", "false"):
+                out = run_decide(event, responses, DRIVER_GATED=gated)
+                self.assertEqual(out["run"], "false" if gated == "false" else "true")
+
+    def test_broadening_windows_keeps_tauri_and_restores_the_linux_proof(self):
+        import yaml
+        out = run_decide("pull_request", {}, PLATFORM="windows", PR_LABELS='["e2e-gate"]')
+        self.assertEqual((out["platform"], out["lanes"]), ("all", "quick"))
+        jobs = yaml.safe_load(GATE)["jobs"]
+        self.assertIn("needs.quick.outputs.driver_platform == 'windows' && 'electron,tauri'",
+                      jobs["windows"]["with"]["harness_filter"])
+        proof = jobs["linux"]["with"]["verify_skill"]
+        linux = yaml.safe_load((WF / "e2e-rust-linux.yml").read_text())["jobs"]
+        self.assertIn("inputs.verify_skill", linux["verify-skill"]["if"])
+        for platform in ("windows", "macos"):
+            self.assertIn(f"needs.quick.outputs.driver_platform == '{platform}'", proof)
+            self.assertIn(f"needs.quick.outputs.driver_platform != '{platform}'", linux["verify-skill"]["if"])
+
+    def test_mac_dispatch_cannot_reuse_a_live_smoke_for_the_same_head(self):
+        import yaml
+        mac = yaml.safe_load((WF / "e2e-rust-macos.yml").read_text())
+        self.assertIn("inputs.mode == 'hosted' && inputs.quick && format('Hosted quick {0}', inputs.source_sha)",
+                      mac["run-name"])
+        dispatch = yaml.safe_load(GATE)["jobs"]["macos-pr"]["steps"][0]["run"]
+        self.assertIn(r'.headSha==\"$HEAD_SHA\" and .displayTitle==\"Hosted quick $HEAD_SHA\"', dispatch)
 
     def test_result_rejects_missing_required_lanes_and_unexpected_failures(self):
         import yaml

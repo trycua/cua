@@ -147,7 +147,8 @@ command -v jq >/dev/null || { echo "jq is required for E2E ownership validation"
 
 if [[ "${BUILD_FIXTURES}" == 1 ]]; then
   if [[ "${CUA_E2E_PREBUILT_DRIVER:-0}" == 1 ]]; then
-    [[ ( "$SUITE" == native || "$SUITE" == capture ) && -z "${WAYLAND_DISPLAY:-}" && -x "$CUA_TEST_DRIVER_BIN" ]] ||
+    [[ ( "$SUITE" == native || "$SUITE" == capture ) && -z "${WAYLAND_DISPLAY:-}" &&
+       ${#CARGO_DRIVER_FEATURE_ARGS[@]} == 0 && -x "$CUA_TEST_DRIVER_BIN" ]] ||
       { echo "Expected the X11 desktop driver for $SUITE" >&2; exit 1; }
   else
     # Match the history installer's package set and Cargo configuration. Keep

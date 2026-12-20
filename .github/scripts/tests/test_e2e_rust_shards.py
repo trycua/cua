@@ -206,3 +206,48 @@ def test_linux_browser_bundle_runs_the_same_cases_without_cargo(tmp_path: Path) 
     (bundle / "test-apps/harness-electron/CuaTestHarness.Electron.bin").unlink()
     env["CUA_E2E_ARTIFACT_DIR"] = str(tmp_path / "missing")
     assert subprocess.run([runner], env=env).returncode != 0
+
+
+@pytest.mark.parametrize("platform,selection", [
+    ("linux", "shared"), ("windows", "shared"), ("windows", "native,capture,installer"),
+    ("linux", "all"), ("windows", "all"),
+])
+def test_matrix_summary_rejects_skipped_requested_jobs(platform: str, selection: str) -> None:
+    jobs = yaml.safe_load((WORKFLOWS / f"e2e-rust-{platform}.yml").read_text())["jobs"]
+    step = next(s for s in jobs["summary"]["steps"] if s.get("name") == "Require every requested lane")
+    assert step["if"] == "always()"
+    required = {"source", *(["shared", "native", "capture", "installer"] if selection == "all" else selection.split(","))}
+    results = {key: {"result": "success" if key in required else "skipped"} for key in jobs["summary"]["needs"]}
+
+    def check():
+        env = dict(os.environ, RESULTS=json.dumps(results), REQUESTED=selection)
+        return subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True).returncode
+
+    assert check() == 0
+    for lane in required:
+        results[lane]["result"] = "skipped"
+        assert check() != 0
+        results[lane]["result"] = "success"
+
+
+def test_quick_build_cannot_write_the_release_cache(tmp_path: Path) -> None:
+    action = yaml.safe_load((ROOT / ".github/actions/rust-cache/action.yml").read_text())
+    plan = next(s for s in action["runs"]["steps"] if s.get("id") == "plan")
+    assert plan["env"]["FAST_LINK"] == "${{ inputs.fast-link }}"
+    out = tmp_path / "plan"
+    for fast, save in (("true", "false"), ("false", "true")):
+        env = dict(os.environ, GITHUB_OUTPUT=str(out), WORKSPACES="", SHARED="cua-driver-e2e-shared",
+                   REF="refs/heads/main", EVENT="workflow_dispatch", RUNNER_OS="Linux", RUNNER_ARCH="X64",
+                   RUNNER_TEMP=str(tmp_path), PR_SAVE="false", SAVE_IF="true", FAST_LINK=fast)
+        subprocess.run(["bash", "-c", plan["run"]], env=env, check=True)
+        assert dict(row.split("=", 1) for row in out.read_text().splitlines())["save"] == save
+
+
+def test_history_build_matches_windows_installer_flags_and_packages() -> None:
+    runner = (ROOT / "scripts/ci/windows/run-rust-e2e.ps1").read_text()
+    installer = (ROOT / "libs/cua-driver/scripts/install-local.ps1").read_text()
+    packages = re.search(r"& cargo build --release (.*)", installer)[1].split()
+    args = re.findall(r'"([^"]+)"', runner.split("$packages = @(", 1)[1].split("$previousPreference", 1)[0])
+    assert args == packages
+    assert runner.index("Push-Location -LiteralPath $rustRoot") < runner.index("& cargo build --release @packages")
+    assert "target-feature=+crt-static" in (ROOT / RUST / ".cargo/config.toml").read_text()

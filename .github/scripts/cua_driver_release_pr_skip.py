@@ -153,6 +153,8 @@ def check_scope(files: list[str]) -> None:
 def _filenames(entries: object, what: str) -> list[str]:
     if not isinstance(entries, list):
         raise Refuse(f"{what} is not a list")
+    if any(_get(e, "previous_filename") or _get(e, "status") == "renamed" for e in entries):
+        raise Refuse(f"{what} contains a rename")
     names = [_get(e, "filename") for e in entries]
     if not all(isinstance(n, str) and n for n in names):
         raise Refuse(f"{what} has an entry without a filename")

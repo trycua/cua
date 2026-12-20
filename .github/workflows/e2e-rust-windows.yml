@@ -485,7 +485,7 @@ jobs:
             echo
             echo "Source commit: \`$SOURCE_SHA\`"
             echo
-            echo "The lane jobs above are independent; a failure in one lane does not hide the others."
+            echo "Native and capture share a desktop build in a full hosted run."
             echo
           } > "$summary_path"
           artifacts_json=$(gh api \
@@ -610,6 +610,19 @@ jobs:
           name: rust-windows-matrix-summary
           path: matrix-summary.md
           if-no-files-found: error
+      - name: Require every requested lane
+        if: always()
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.lane }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          if [[ "$REQUESTED" == all ]]; then REQUESTED=shared,native,capture,installer; fi
+          jq -e --arg requested "$REQUESTED" '
+            . as $jobs | (["source"] + ($requested | split(","))) |
+            all(.[]; $jobs[.].result == "success")
+          ' <<< "$RESULTS"
 
   certify:
     # success() requires every job this one depends on to have succeeded;

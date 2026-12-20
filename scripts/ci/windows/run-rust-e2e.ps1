@@ -95,22 +95,19 @@ if (-not $NoBuild) {
             throw "Expected the desktop driver for $suite"
         }
     } else {
+        # Use install-local.ps1's package set and workspace .cargo/config.toml
+        # (+crt-static) so the isolated history install reuses this link.
+        $packages = @("-p", "cua-driver")
+        if ($runSharedChecks) { $packages += @("-p", "cua-driver-uia", "-p", "cursor-theme-cli") }
         $previousPreference = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
+        Push-Location -LiteralPath $rustRoot
         try {
-            # Match install-local.ps1's directory (including .cargo/config.toml)
-            # and package set so the later isolated history install reuses this link.
-            $packages = @("-p", "cua-driver")
-            if ($runSharedChecks) { $packages += @("-p", "cua-driver-uia", "-p", "cursor-theme-cli") }
-            Push-Location $rustRoot
-            try {
-                & cargo build --release @packages
-                $buildExit = $LASTEXITCODE
-            } finally {
-                Pop-Location
-            }
+            $ErrorActionPreference = "Continue"
+            & cargo build --release @packages
+            $buildExit = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $previousPreference
+            Pop-Location
         }
         if ($buildExit -ne 0) { throw "Rust driver build failed" }
     }

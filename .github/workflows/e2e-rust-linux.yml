@@ -20,6 +20,10 @@ on:
         required: false
         type: string
         default: all
+      verify_skill:
+        description: "Include the Linux proof when the gate broadens a platform-only PR."
+        type: boolean
+        default: false
       cell_filter:
         description: "Optional shared-cell substring for targeted diagnostics"
         required: false
@@ -109,7 +113,7 @@ jobs:
           echo "sha=${sha,,}" >> "$GITHUB_OUTPUT"
 
   verify-skill:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == '' || inputs.lane == 'verify') && needs.quick.outputs.skip != 'true' && needs.quick.outputs.driver_platform != 'windows' && needs.quick.outputs.driver_platform != 'macos' }}
+    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' && (inputs.verify_skill || inputs.lane == 'verify' || (inputs.lane == '' && needs.quick.outputs.driver_platform != 'windows' && needs.quick.outputs.driver_platform != 'macos')) }}
     name: "Linux / verification skill proof"
     needs: [quick, source]
     runs-on: ubuntu-latest
@@ -443,7 +447,7 @@ jobs:
           {
             echo "# CUA Rust Linux E2E matrix"
             echo
-            echo "The lane jobs above are independent; a failure in one lane does not hide the others."
+            echo "Native and capture share the installer build in a full run."
             echo
           } > "$summary_path"
           artifacts_json=$(gh api \
@@ -512,6 +516,19 @@ jobs:
           name: rust-linux-matrix-summary
           path: matrix-summary.md
           if-no-files-found: error
+      - name: Require every requested lane
+        if: always()
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.lane }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          if [[ "$REQUESTED" == all ]]; then REQUESTED=shared,native,capture,installer; fi
+          jq -e --arg requested "$REQUESTED" '
+            . as $jobs | (["source"] + ($requested | split(","))) |
+            all(.[]; $jobs[.].result == "success")
+          ' <<< "$RESULTS"
 
   certify:
     # success() requires every job this one depends on to have succeeded;

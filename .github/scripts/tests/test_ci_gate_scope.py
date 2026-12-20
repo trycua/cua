@@ -395,6 +395,31 @@ def test_driver_platform_requires_an_exclusive_rust_source_diff():
         assert scope.driver_platform(files) == "all"
 
 
+def test_driver_path_and_platform_share_the_complete_base_diff(tmp_path, monkeypatch):
+    quick = yaml.safe_load((scope.WORKFLOWS / 'ci-quick.yml').read_text())
+    steps = quick['jobs']['scope']['steps']
+    assert '/.github/scripts/cua_driver_e2e_gate_paths.py' in steps[0]['with']['sparse-checkout']
+    assert 'diff --name-only --no-renames "$BASE_SHA" HEAD' in steps[-1]['run']
+    out = tmp_path / 'out'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(out))
+    windows = 'libs/cua-driver/rust/crates/platform-windows/src/input.rs'
+    linux = windows.replace('windows', 'linux')
+    for files, platform, gated in [
+        ([windows], 'windows', 'true'),
+        ([windows, linux], 'all', 'true'),  # both sides of a move
+        (['docs/readme.md'] * 3001 + [windows, linux], 'all', 'true'),
+        ([windows, 'docs/moved.md'], 'windows', 'true'),
+        (['docs/readme.md'], 'all', 'false'),
+        (['"quoted"'], 'all', 'true'),
+        ([], 'all', 'true'),
+    ]:
+        out.write_text('')
+        scope.decide_workflow('e2e-cua-driver-release-gate.yml', files, CFG, GRAPH)
+        result = dict(line.split('=', 1) for line in out.read_text().splitlines())
+        assert result['driver_platform'] == platform
+        assert result['driver_gated'] == gated
+
+
 def test_merge_queue_runs_only_the_queue_workflows(tmp_path):
     out = tmp_path / 'out'
     def decide(workflow, files):

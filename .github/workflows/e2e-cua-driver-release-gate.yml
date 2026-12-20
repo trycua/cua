@@ -114,6 +114,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PLATFORM: ${{ needs.quick.outputs.driver_platform }}
+          DRIVER_GATED: ${{ needs.quick.outputs.driver_gated }}
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -186,15 +187,10 @@ jobs:
             case "${PLATFORM:-}" in
               linux|windows) emit true queue "platform source" queue "$PLATFORM"; exit 0 ;;
             esac
-            files=$(compare_files "$QUEUE_BASE" "$QUEUE_HEAD")
-            if [[ -z "$files" || ! -f .github/scripts/cua_driver_e2e_gate_paths.py ]]; then
-              emit true queue "merge queue, changed files unreadable" queue; exit 0
-            fi
-            matched=$(python3 .github/scripts/cua_driver_e2e_gate_paths.py <<< "$files" | head -n 5)
-            if [[ -n "$matched" ]]; then
-              emit true queue "merge queue touching gated paths, e.g. $(head -n 1 <<< "$matched")" queue
-            else
+            if [[ "${DRIVER_GATED:-}" == false ]]; then
               emit false queue "merge queue without gated paths"
+            else
+              emit true queue "merge queue touching gated paths or unknown scope" queue
             fi
             exit 0
           fi
@@ -220,17 +216,13 @@ jobs:
                 emit true pr "platform source" quick macos; exit 0
               fi ;;
           esac
-          files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')
-          if [[ ! -f .github/scripts/cua_driver_e2e_gate_paths.py ]]; then
-            # Bootstrap: the base branch does not carry the path script until
-            # this workflow merges. Label, schedule and release PRs still gate.
-            emit true pr "path script not on the default branch yet" quick; exit 0
+          # A base that predates the selector has no output. Never skip on
+          # missing information or consult a possibly newer PR head's file list.
+          if [[ "${DRIVER_GATED:-}" == false ]]; then
+            emit false pr "no gated paths and no e2e-gate label"
+          else
+            emit true pr "gated paths or unknown scope" quick
           fi
-          matched=$(python3 .github/scripts/cua_driver_e2e_gate_paths.py <<< "$files" | head -n 5)
-          if [[ -n "$matched" ]]; then
-            emit true pr "gated paths, e.g. $(head -n 1 <<< "$matched")" quick; exit 0
-          fi
-          emit false pr "no gated paths and no e2e-gate label"
 
   linux:
     name: "gate / Linux E2E"
@@ -242,6 +234,9 @@ jobs:
     uses: ./.github/workflows/e2e-rust-linux.yml
     with:
       ref: ${{ github.sha }}
+      # A label or a macOS fork can broaden a platform-only change. Run the
+      # proof here exactly when the standalone Linux workflow would omit it.
+      verify_skill: ${{ needs.decide.outputs.lanes == 'quick' && (needs.quick.outputs.driver_platform == 'windows' || needs.quick.outputs.driver_platform == 'macos') }}
       # Quick (PR): the shared lane on the Electron harness. Full: every lane.
       lane: ${{ needs.decide.outputs.lanes == 'quick' && 'shared' || 'all' }}
       harness_filter: ${{ needs.decide.outputs.lanes == 'quick' && 'electron' || '' }}
@@ -256,10 +251,10 @@ jobs:
     uses: ./.github/workflows/e2e-rust-windows.yml
     with:
       ref: ${{ github.sha }}
-      # Both hosts share a single build on Windows-only PRs. The full matrix
+      # Keep Tauri even if a label broadens the selected platforms. The full matrix
       # keeps separate shards and includes the embedded WebView2 route.
       lane: ${{ needs.decide.outputs.lanes == 'quick' && 'shared' || needs.decide.outputs.lanes == 'queue' && 'native,capture,installer' || 'all' }}
-      harness_filter: ${{ needs.decide.outputs.lanes == 'quick' && (needs.decide.outputs.platform == 'windows' && 'electron,tauri' || 'electron') || '' }}
+      harness_filter: ${{ needs.decide.outputs.lanes == 'quick' && (needs.quick.outputs.driver_platform == 'windows' && 'electron,tauri' || 'electron') || '' }}
 
   # Hosted macOS seeds TCC state, so it never runs on pull_request events
   # (the probe rejects them). PRs use `macos-pr` below instead.
@@ -308,8 +303,8 @@ jobs:
           # early). Only a SHA with neither gets a new dispatch.
           find_run() {
             gh run list -R "$REPO" --workflow "$LANE" --event workflow_dispatch --branch "$HEAD_REF" --limit 50 \
-              --json databaseId,headSha,status,conclusion \
-              --jq "[.[]|select(.headSha==\"$HEAD_SHA\")] | (map(select(.conclusion==\"success\"))[0] // map(select(.status!=\"completed\"))[0]) | .databaseId // empty"
+              --json databaseId,headSha,displayTitle,status,conclusion \
+              --jq "[.[]|select(.headSha==\"$HEAD_SHA\" and .displayTitle==\"Hosted quick $HEAD_SHA\")] | (map(select(.conclusion==\"success\"))[0] // map(select(.status!=\"completed\"))[0]) | .databaseId // empty"
           }
           run_id=$(find_run)
           if [[ -n "$run_id" ]]; then

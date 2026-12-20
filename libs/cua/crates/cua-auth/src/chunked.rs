@@ -71,12 +71,23 @@ pub fn set<S: Slots>(s: &S, account: &str, text: &str) -> Result<(), S::Err> {
     } else {
         let pieces = split(text);
         // Pieces first, header last: a failure midway leaves the previous
-        // value readable.
+        // value readable and removes any newly added chunks beyond `old` so
+        // an already-full Credential Manager is not polluted with orphans.
         for (i, p) in pieces.iter().enumerate() {
-            s.write(&chunk_name(account, i), p)?;
+            if let Err(e) = s.write(&chunk_name(account, i), p) {
+                for j in old..i {
+                    let _ = s.remove(&chunk_name(account, j));
+                }
+                return Err(e);
+            }
         }
         let header = format!("{PREFIX}{}:{}", pieces.len(), text.encode_utf16().count());
-        s.write(account, &header)?;
+        if let Err(e) = s.write(account, &header) {
+            for j in old..pieces.len() {
+                let _ = s.remove(&chunk_name(account, j));
+            }
+            return Err(e);
+        }
         pieces.len()
     };
     for i in new..old {
@@ -227,5 +238,7 @@ mod tests {
         set(&f, "a", "old").unwrap();
         assert!(set(&f, "a", &big(4000)).is_err());
         assert_eq!(get(&f, "a").unwrap().as_deref(), Some("old"));
+        // Partial chunks written before the failure were cleaned up.
+        assert_eq!(f.0.0.borrow().len(), 1);
     }
 }

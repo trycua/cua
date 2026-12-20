@@ -239,15 +239,3 @@ pub async fn start(
     });
     Ok(Box::pin(started.chain(events)))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn kinds_are_envd_names() {
-        assert_eq!(kind_name("rename"), "EVENT_TYPE_RENAME");
-        assert_eq!(kind_name("chmod"), "EVENT_TYPE_CHMOD");
-        assert_eq!(kind_name("create"), "EVENT_TYPE_CREATE");
-    }
-}

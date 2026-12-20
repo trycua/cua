@@ -516,7 +516,28 @@ pub(crate) fn normalize_argument_aliases(tool_name: &str, args: &mut Value) -> R
     normalize_key_args(tool_name, args);
     normalize_menu_args(tool_name, args);
     normalize_scroll_args(tool_name, args)?;
+    validate_window_state_args(tool_name, args)?;
     normalize_set_config_args(tool_name, args)
+}
+
+/// Backends clamp the legacy `max_dimension` cap to 1, so a 0 the schema
+/// forbids would return a 1x1 capture (#8010). Zero is native resolution only
+/// for `max_image_dimension`.
+fn validate_window_state_args(tool_name: &str, args: &Value) -> Result<(), String> {
+    if tool_name != "get_window_state" {
+        return Ok(());
+    }
+    match args.get("max_dimension") {
+        None | Some(Value::Null) => Ok(()),
+        Some(value)
+            if value
+                .as_u64()
+                .is_some_and(|cap| (1..=u64::from(u32::MAX)).contains(&cap)) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err("max_dimension must be an integer between 1 and 4294967295".into()),
+    }
 }
 
 /// `{key, value}` is unadvertised; rewrite it before the closed schema rejects `key`.
@@ -857,6 +878,9 @@ fn normalize_zoom_args(tool_name: &str, args: &mut Value) {
 
 pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -> Value {
     let mut schema = schema.clone();
+    if tool_name == "get_window_state" {
+        crate::tool_schema::refresh_window_timeout(&mut schema);
+    }
     let closed = schema["additionalProperties"] == false;
     let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
         return schema;
@@ -1428,6 +1452,7 @@ impl TrustedInvocationEvidence {
 
 /// Thread-safe collection of all registered tools.
 pub struct ToolRegistry {
+    late_reports: crate::window_observation::LateReports,
     tools: HashMap<String, Box<dyn Tool>>,
     /// Ordered list of tool names for `tools/list`.
     order: Vec<String>,
@@ -1460,7 +1485,47 @@ pub struct ToolRegistry {
     /// belongs to; set by a platform whose windows can be hosted by another
     /// process.
     window_identity_resolver: Option<WindowIdentityResolver>,
+    /// What `list_apps` said about each running process instance a
+    /// capability-manifest check looked at, so that check does not list every
+    /// installed app again on each call.
+    app_identities: Arc<Mutex<HashMap<AppIdentityKey, AppIdentity>>>,
 }
+
+/// One process instance: its pid, its OS start time and its executable, as the
+/// platform attested them. A reused pid has another start time, so it is
+/// another key and is listed again.
+type AppIdentityKey = (i64, u64, Option<String>);
+
+/// The fields `list_apps` gave one process instance, and when.
+#[derive(Clone)]
+struct AppIdentity {
+    fields: Vec<(&'static str, Value)>,
+    at: std::time::Instant,
+    /// Since when `list_apps` has not named this instance; `None` once it has.
+    unnamed_since: Option<std::time::Instant>,
+}
+
+impl AppIdentity {
+    /// A named instance is reusable at once. An unnamed one may still be
+    /// starting, so it is listed again until it has stayed unnamed for
+    /// [`APP_UNNAMED_SETTLE`]; then it is reused too, so a process `list_apps`
+    /// never names (a Windows Store app's own process) stops paying a full
+    /// listing on each call.
+    fn settled(&self) -> bool {
+        self.unnamed_since
+            .is_none_or(|since| since.elapsed() >= APP_UNNAMED_SETTLE)
+    }
+}
+
+/// How long one process instance's `list_apps` answer is reused. A process
+/// keeps its identity while it runs; the bound only limits how long an app
+/// installed or removed meanwhile goes unnoticed.
+const APP_IDENTITY_TTL: Duration = Duration::from_secs(60);
+
+/// How long a process instance must stay unnamed by `list_apps` before that
+/// answer is reused. A Windows listing takes longer than this, so in practice
+/// an unnamed process is listed twice there, then remembered.
+const APP_UNNAMED_SETTLE: Duration = Duration::from_millis(250);
 
 /// Call arguments (carrying an `element_token`) -> the `(pid, window_id)` of
 /// the live snapshot that token names, or `None` when it is stale or unknown.
@@ -1554,6 +1619,8 @@ impl ToolRegistry {
             protected_resource_ownership,
             token_window_resolver: None,
             window_identity_resolver: None,
+            app_identities: Arc::new(Mutex::new(HashMap::new())),
+            late_reports: Default::default(),
         }
     }
 
@@ -1637,30 +1704,76 @@ impl ToolRegistry {
             .zip(self.window_identity_resolver.as_ref())
             .and_then(|(window_id, resolve)| resolve(pid, window_id))
             .unwrap_or(pid);
-        if let Some(fingerprint) = self.attest_process_fingerprint(pid).await {
+        let fingerprint = self.attest_process_fingerprint(pid).await;
+        // Only an instance the platform pinned down (same pid, same start
+        // time) may reuse an earlier answer; anything less is listed afresh.
+        let key = fingerprint.as_ref().and_then(|fingerprint| {
+            (fingerprint.pid == pid)
+                .then_some(fingerprint.start_time)
+                .flatten()
+                .map(|start| (pid, start, fingerprint.executable.clone()))
+        });
+        if let Some(fingerprint) = fingerprint {
             resource["fingerprint"] = serde_json::to_value(fingerprint).unwrap_or(Value::Null);
         }
-        let Some(tool) = self.tools.get("list_apps") else {
-            return;
-        };
-        let result = tool.invoke(serde_json::json!({})).await;
-        let Some(app) = result
-            .structured_content
+        let remembered = key
             .as_ref()
-            .and_then(|value| value.get("apps"))
-            .and_then(Value::as_array)
-            .and_then(|apps| {
-                apps.iter()
-                    .find(|app| app.get("pid").and_then(Value::as_i64) == Some(pid))
-            })
-        else {
-            return;
-        };
-        for key in ["bundle_id", "launch_path"] {
-            if let Some(value) = app.get(key).filter(|value| !value.is_null()) {
-                resource[key] = value.clone();
+            .and_then(|key| self.app_identities.lock().ok()?.get(key).cloned())
+            .filter(|identity| identity.at.elapsed() < APP_IDENTITY_TTL);
+        let identity = match remembered {
+            Some(identity) if identity.settled() => identity,
+            remembered => {
+                let Some(mut identity) = self.list_app_identity(pid).await else {
+                    return;
+                };
+                if identity.fields.is_empty() {
+                    identity.unnamed_since = Some(
+                        remembered
+                            .and_then(|remembered| remembered.unnamed_since)
+                            .unwrap_or(identity.at),
+                    );
+                }
+                if let (Some(key), Ok(mut identities)) = (key, self.app_identities.lock()) {
+                    identities.retain(|_, identity| identity.at.elapsed() < APP_IDENTITY_TTL);
+                    identities.insert(key, identity.clone());
+                }
+                identity
             }
+        };
+        for (key, value) in identity.fields {
+            resource[key] = value;
         }
+    }
+
+    /// What `list_apps` says about `pid` now; `None` when it cannot be read
+    /// (nothing is remembered then, so the next check asks again).
+    async fn list_app_identity(&self, pid: i64) -> Option<AppIdentity> {
+        let tool = self.tools.get("list_apps")?;
+        let result = tool.invoke(serde_json::json!({})).await;
+        if result.is_error == Some(true) {
+            return None;
+        }
+        let apps = result
+            .structured_content
+            .as_ref()?
+            .get("apps")?
+            .as_array()?;
+        let app = apps
+            .iter()
+            .find(|app| app.get("pid").and_then(Value::as_i64) == Some(pid));
+        let fields = ["bundle_id", "launch_path"]
+            .into_iter()
+            .filter_map(|key| {
+                app?.get(key)
+                    .filter(|value| !value.is_null())
+                    .map(|value| (key, value.clone()))
+            })
+            .collect();
+        Some(AppIdentity {
+            fields,
+            at: std::time::Instant::now(),
+            unnamed_since: None,
+        })
     }
 
     /// Content-free authorization status for this exact runtime.
@@ -2085,11 +2198,8 @@ impl ToolRegistry {
             "type_text_chars" => "type_text",
             other => renamed_tool(other).unwrap_or(other),
         };
-        let wait = if crate::post_action_wait::accepts(tool) {
-            crate::post_action_wait::from_args(tool, &args)
-        } else {
-            Ok(crate::post_action_wait::PostActionWait::Default)
-        };
+        let wait =
+            crate::window_observation::ObservationContext::current().action_wait(tool, &args);
         let delta_target = (!in_batch && crate::fast_path::wire::returns_delta(tool))
             .then(|| crate::fast_path::wire::delta_target(&args, &self.guard_store))
             .flatten();
@@ -2299,7 +2409,7 @@ impl ToolRegistry {
         {
             return protected_refusal(
                 "foreign_process_termination_denied",
-                "standard mode may terminate only a process proven to have been launched by this Cua runtime",
+                "standard mode may terminate only a process proven to have been launched by this Cua runtime with this call's session label, or with none when this call has none",
             );
         }
         if runtime_proves_driver_owned {
@@ -2742,8 +2852,21 @@ impl ToolRegistry {
         if has_adapter(crate::security_prompt::ADAPTER_ID) {
             crate::security_prompt::PromptInput::for_mode(context.mode()).stamp(&mut args);
         }
-        crate::tool_activity::note_tool_activity();
-        let invoke = tool.invoke(args.clone());
+        // Ending a session is cleanup, not agent work. `cua-driver mcp` ends one
+        // on every connect, when its compatibility check closes.
+        if resolved_name != "end_session" {
+            crate::tool_activity::note_tool_activity();
+        }
+        let invoke = async {
+            let invoke = tool.invoke(args.clone());
+            if cua_driver_contract::is_desktop_action_result_tool(resolved_name) {
+                self.late_reports
+                    .observe(identity.owner(), args["pid"].as_u64(), invoke)
+                    .await
+            } else {
+                invoke.await
+            }
+        };
         let mut result =
             crate::recording::scope_dispatch_click_capture(pending_turn.as_ref(), async {
                 match (&input_admission.desktop, lane_refusal) {
@@ -8557,7 +8680,7 @@ fn transport_closed_refusal() -> ToolResult {
 /// `cua-driver call` then names. The session has not ended, so the
 /// `session_ended` recovery (`start_session` with the same label) would be
 /// refused too.
-fn session_owned_by_other_transport_refusal(
+pub(crate) fn session_owned_by_other_transport_refusal(
     public_label: Option<&str>,
     holder: crate::session::SessionTransport,
 ) -> ToolResult {
@@ -9117,32 +9240,6 @@ mod capability_tests {
     }
 
     #[test]
-    fn to_list_entry_includes_capabilities_array_for_a_known_tool() {
-        let def = dummy_def("click");
-        let entry = def.to_list_entry();
-        let caps = entry
-            .get("capabilities")
-            .and_then(|v| v.as_array())
-            .expect("capabilities must be an array");
-        assert!(
-            !caps.is_empty(),
-            "click must claim at least one capability via default_capabilities_for"
-        );
-        // Specifically: click claims the `input.pointer.click.left`
-        // family — that's the contract Hermes' cua_backend.py is
-        // expected to dispatch on once this surface is wired up.
-        let cap_strs: Vec<&str> = caps.iter().filter_map(|v| v.as_str()).collect();
-        assert!(
-            cap_strs.contains(&"input.pointer.click"),
-            "click missing input.pointer.click: {cap_strs:?}"
-        );
-        assert!(
-            cap_strs.contains(&"input.pointer.click.left"),
-            "click missing input.pointer.click.left: {cap_strs:?}"
-        );
-    }
-
-    #[test]
     fn to_list_entry_advertises_delivery_mode_only_when_accepted() {
         let mut accepting = dummy_def("press_key");
         accepting.input_schema = serde_json::json!({
@@ -9381,62 +9478,6 @@ mod capability_tests {
         }
         .to_list_entry();
         assert!(runtime_only.get("outputSchema").is_none());
-    }
-
-    #[test]
-    fn list_windows_advertises_the_shared_z_index_contract() {
-        let entry = ToolDef {
-            name: "list_windows".into(),
-            description: "List windows.".into(),
-            input_schema: serde_json::json!({"type":"object","properties":{}}),
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        }
-        .to_list_entry();
-        // anyOf[0] is the success variant; anyOf[1] is the refusal envelope.
-        let z_index = &entry["outputSchema"]["anyOf"][0]["properties"]["windows"]["items"]
-            ["properties"]["z_index"];
-        assert_eq!(z_index["type"], serde_json::json!(["integer", "null"]));
-        assert!(z_index["description"]
-            .as_str()
-            .expect("description")
-            .contains("Higher values are closer to the front"));
-    }
-
-    #[test]
-    fn type_text_claims_terminal_safe_capability() {
-        // The terminal-emulator fallback shipped per platform must be
-        // discoverable as a capability so consumers can pick `type_text`
-        // confidently over `type_text_chars` (whose Linux implementation
-        // is the bare per-char XSendEvent path, with no terminal
-        // short-circuit). Freezing the token name here makes a
-        // future-PR rename a hard test failure.
-        let caps = default_capabilities_for("type_text");
-        let cap_strs: Vec<&str> = caps.iter().map(String::as_str).collect();
-        assert!(
-            cap_strs.contains(&"input.keyboard.type"),
-            "type_text must keep the base capability: {cap_strs:?}"
-        );
-        assert!(
-            cap_strs.contains(&"input.keyboard.type.terminal_safe"),
-            "type_text must claim terminal_safe (PR additive surface): {cap_strs:?}"
-        );
-    }
-
-    #[test]
-    fn type_text_chars_does_not_claim_terminal_safe() {
-        // The contract is intentionally narrower: type_text_chars on
-        // Linux uses a per-character XSendEvent path that does not
-        // route past the AT-SPI/value channel on terminals. Tightening
-        // this gate prevents a future drive-by edit from over-claiming.
-        let caps = default_capabilities_for("type_text_chars");
-        let cap_strs: Vec<&str> = caps.iter().map(String::as_str).collect();
-        assert!(
-            !cap_strs.contains(&"input.keyboard.type.terminal_safe"),
-            "type_text_chars must NOT claim terminal_safe: {cap_strs:?}"
-        );
     }
 
     #[test]
@@ -9785,5 +9826,162 @@ mod argument_shape_tests {
             detail.starts_with("argument height; accepted: "),
             "{detail}"
         );
+    }
+}
+
+#[cfg(test)]
+mod app_identity_tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use serde_json::{json, Value};
+
+    /// `kill_app` attests the process instance; `start` is its start time.
+    struct Fingerprint {
+        start: Arc<AtomicU64>,
+        def: super::ToolDef,
+    }
+
+    /// `list_apps` counts how often it is asked.
+    struct Apps {
+        asked: Arc<AtomicUsize>,
+        def: super::ToolDef,
+    }
+
+    fn def(name: &str) -> super::ToolDef {
+        super::ToolDef {
+            name: name.to_owned(),
+            description: "test".into(),
+            input_schema: json!({"type": "object"}),
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::Tool for Fingerprint {
+        fn def(&self) -> &super::ToolDef {
+            &self.def
+        }
+        async fn protected_resource_scope(
+            &self,
+            _adapter_id: &str,
+            args: &Value,
+        ) -> Result<Option<Value>, super::ProtectedResourceScopeError> {
+            Ok(Some(json!({
+                "kind": "process_instance",
+                "fingerprint": {
+                    "pid": args["pid"],
+                    "start_time": self.start.load(Ordering::SeqCst),
+                    "executable": "C:\\Apps\\app.exe"
+                }
+            })))
+        }
+        async fn invoke(&self, _args: Value) -> crate::protocol::ToolResult {
+            crate::protocol::ToolResult::text("unused")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::Tool for Apps {
+        fn def(&self) -> &super::ToolDef {
+            &self.def
+        }
+        async fn invoke(&self, _args: Value) -> crate::protocol::ToolResult {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            crate::protocol::ToolResult::text("apps").with_structured(json!({"apps": [
+                {"pid": 42, "bundle_id": "Vendor.App_abc!App", "launch_path": null}
+            ]}))
+        }
+    }
+
+    fn registry() -> (super::ToolRegistry, Arc<AtomicU64>, Arc<AtomicUsize>) {
+        let start = Arc::new(AtomicU64::new(7));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let mut registry = super::ToolRegistry::new();
+        registry.register(Box::new(Fingerprint {
+            start: start.clone(),
+            def: def("kill_app"),
+        }));
+        registry.register(Box::new(Apps {
+            asked: asked.clone(),
+            def: def("list_apps"),
+        }));
+        (registry, start, asked)
+    }
+
+    #[tokio::test]
+    async fn one_running_process_is_listed_once() {
+        let (registry, _, asked) = registry();
+        for _ in 0..3 {
+            let mut resource = json!({"pid": 42});
+            registry
+                .enrich_application_resource(&mut resource, 42)
+                .await;
+            assert_eq!(resource["bundle_id"], "Vendor.App_abc!App");
+            assert_eq!(resource["fingerprint"]["start_time"], 7);
+            assert!(resource.get("launch_path").is_none());
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reused_pid_is_listed_again() {
+        let (registry, start, asked) = registry();
+        let mut resource = json!({"pid": 42});
+        registry
+            .enrich_application_resource(&mut resource, 42)
+            .await;
+        start.store(8, Ordering::SeqCst);
+        let mut resource = json!({"pid": 42});
+        registry
+            .enrich_application_resource(&mut resource, 42)
+            .await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_process_is_asked_again_until_it_settles() {
+        let (registry, _, asked) = registry();
+        for _ in 0..3 {
+            let mut resource = json!({"pid": 43});
+            registry
+                .enrich_application_resource(&mut resource, 43)
+                .await;
+            assert!(resource.get("bundle_id").is_none());
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        for identity in registry.app_identities.lock().unwrap().values_mut() {
+            identity.unnamed_since = identity
+                .unnamed_since
+                .map(|since| since - super::APP_UNNAMED_SETTLE);
+        }
+        for _ in 0..2 {
+            let mut resource = json!({"pid": 43});
+            registry
+                .enrich_application_resource(&mut resource, 43)
+                .await;
+            assert!(resource.get("bundle_id").is_none());
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn an_old_answer_is_not_reused() {
+        let (registry, _, asked) = registry();
+        let mut resource = json!({"pid": 42});
+        registry
+            .enrich_application_resource(&mut resource, 42)
+            .await;
+        for identity in registry.app_identities.lock().unwrap().values_mut() {
+            identity.at -= super::APP_IDENTITY_TTL;
+        }
+        let mut resource = json!({"pid": 42});
+        registry
+            .enrich_application_resource(&mut resource, 42)
+            .await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 }

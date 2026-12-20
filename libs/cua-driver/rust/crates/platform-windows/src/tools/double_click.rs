@@ -9,11 +9,11 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use super::gesture_focus::GestureFocus;
 use super::impl_::{
-    bitmap_to_screen, chromium_click_short_circuit, element_target_rect, overlay_glide_to,
-    overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, restore_foreground_polling_best_effort, screenshot_scale,
-    winui3_background_gesture, ToolState,
+    bitmap_to_screen, chromium_click_short_circuit, element_target_rect, overlay_glide_to_target,
+    pin_overlay_above, prepare_pixel_click, resolve_cursor_key, resolve_onscreen_point_with_scroll,
+    screenshot_scale, winui3_background_gesture, ToolState,
 };
 
 // ── double_click ──────────────────────────────────────────────────────────────
@@ -153,6 +153,11 @@ impl Tool for DoubleClickTool {
                 ),
             )
             .await;
+            if let Some(refusal) =
+                super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "double_click")
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -208,9 +213,12 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"foreground" — route through SendInput at the cached coords.
             if delivery == DeliveryMode::Foreground {
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
+                if let Some(refusal) =
+                    super::impl_::refuse_covered_control(hwnd, idx, admitted.as_ref(), cx, cy)
+                {
+                    return refusal;
+                }
+                let focus = GestureFocus::capture(hwnd, pid);
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
@@ -226,7 +234,7 @@ impl Tool for DoubleClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                focus.restore_after_gesture();
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
@@ -285,8 +293,11 @@ impl Tool for DoubleClickTool {
             // `bitmap_to_screen` doc for why ClientToScreen is wrong).
             let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
             let (sx, sy) = (sx_i as f64, sy_i as f64);
-            pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to(&cursor_key, sx, sy).await;
+            if let Some(refusal) =
+                prepare_pixel_click(pid, hwnd, &cursor_key, (sx_i, sy_i), "double_click").await
+            {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
@@ -329,9 +340,7 @@ impl Tool for DoubleClickTool {
             }
             // delivery_mode:"foreground" — SendInput at screen coords with FG swap.
             if delivery == DeliveryMode::Foreground {
-                let prev_fg_addr = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-                };
+                let focus = GestureFocus::capture(hwnd, pid);
                 let send_result = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
@@ -347,7 +356,7 @@ impl Tool for DoubleClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                focus.restore_after_gesture();
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Sent double-click via SendInput to pid {pid} at screen ({sx_i},{sy_i}) (delivery_mode:foreground)."

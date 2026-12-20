@@ -20,7 +20,7 @@ crates.
 | Prefix | Purpose |
 | --- | --- |
 | `protocol_*_test.rs` | MCP/CLI protocol and schema behavior |
-| `session_capture_scope_test.rs` | Per-session policy isolation, escalation, lifecycle, and retired config key |
+| `session_capture_scope_test.rs` | Per-session policy isolation, lifecycle, and retired config key |
 | `schema_*_test.rs` | Generated schema consistency |
 | `*_cli_test.rs` | CLI verbs driven through the built binary |
 

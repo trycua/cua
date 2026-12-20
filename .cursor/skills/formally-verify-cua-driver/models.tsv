@@ -1,8 +1,4 @@
-# Every TLA+ check, one row each. check-models.sh runs them all and compares.
-# expect: "pass", or the one invariant that must fail first. A row that names
-# an invariant is either a finding on main or an able-to-fail variant (the
-# code with one guard removed); the SKILL.md table says which.
-# spec	config (both in models/ beside this file)	expect
+# spec (optionally prefixed by driver crate)	config	expected TLC result
 token.tla	token.cfg	pass
 token.tla	token_agedout.cfg	R4
 token.tla	token_rowrepoint.cfg	R3
@@ -26,3 +22,55 @@ invoke_menu_cancel.tla	invoke_menu_cancel_fixed.cfg	pass
 invoke_menu_cancel.tla	invoke_menu_cancel_pre6953.cfg	MC1
 windows_typing.tla	windows_typing.cfg	pass
 windows_typing.tla	windows_typing_always.cfg	NoLateKeystroke
+platform-linux/virtual_keyboard.tla	virtual_keyboard.cfg	pass
+platform-linux/virtual_keyboard.tla	virtual_keyboard_before.cfg	ReadyIsClean
+cua-driver/live_select.tla	live_select.cfg	pass
+cua-driver/live_select.tla	live_select_scoped.cfg	pass
+cua-driver/live_select.tla	live_select_cancel_continues.cfg	NoLateInput
+cua-driver/live_select.tla	live_select_keep_preview.cfg	NoFrameLeak
+cua-driver/live_select.tla	live_select_keep_view.cfg	ViewOfTarget
+cua-driver/live_select.tla	live_select_no_recheck.cfg	IdentityBound
+cua-driver/live_select.tla	live_select_reset_ids.cfg	NoCrossApp
+cua-driver/live_select.tla	live_select_scoped_select.cfg	ScopeLocked
+cua-driver/live_session.tla	live_session.cfg	pass
+cua-driver/live_session.tla	live_session_anchor_every.cfg	NoFalseRefusal
+cua-driver/live_session.tla	live_session_fault_ends_watch.cfg	NoFalseRefusal
+cua-driver/live_session.tla	live_session_no_anchor.cfg	AnchorGuarded
+cua-driver/live_session.tla	live_session_no_pid.cfg	IdentityBound
+cua-driver/live_session.tla	live_session_no_structure.cfg	StructureGuarded
+cua-driver/live_session.tla	live_session_no_surface.cfg	SurfaceGuarded
+cua-driver/live_session.tla	live_session_no_teardown.cfg	StoppedIsClean
+cua-driver/live_session.tla	live_session_reuse.cfg	SingleUse
+cua-driver/live_session.tla	live_session_title_guard.cfg	NoFalseRefusal
+cua-driver/live_stream.tla	live_stream.cfg	pass
+cua-driver/live_stream.tla	live_stream_authority.cfg	DisplayOnly
+cua-driver/live_stream.tla	live_stream_cancel.cfg	NoLateInput
+cua-driver/live_stream.tla	live_stream_eof.cfg	NoLateInput
+cua-driver/live_stream.tla	live_stream_interrupt.cfg	StructuralOnly
+cua-driver/live_stream.tla	live_stream_leak.cfg	NoLeak
+cua-driver/live_stream.tla	live_stream_miss.cfg	StructuralOnly
+cua-driver/live_stream.tla	live_stream_modal.cfg	NoLateInput
+cua-driver/live_stream.tla	live_stream_spam.cfg	ChangedOnly
+cua-driver/live_stream.tla	live_stream_stale.cfg	FreshAnchor
+cua-driver/observation.tla	observation.cfg	pass
+cua-driver/observation.tla	observation_always_batch.cfg	DirectPreserved
+cua-driver/observation.tla	observation_credit_late.cfg	NoLateCredit
+cua-driver/observation.tla	observation_ignore_full.cfg	FullPreserved
+cua-driver/observation.tla	observation_ignore_grab.cfg	DeliveryBound
+cua-driver/observation.tla	observation_ignore_timeout.cfg	HostDeadline
+cua-driver/observation.tla	observation_lose_late.cfg	LateReported
+cua-driver/observation.tla	observation_lose_scope.cfg	FastBound
+cua-driver/observation.tla	observation_no_guard.cfg	TargetGuarded
+cua-driver/observation.tla	observation_skip_focus.cfg	FocusChecked
+cua-driver/observation.tla	observation_trust_damage.cfg	DamageIsNotEvidence
+cua-driver/daemon_lanes.tla	daemon_lanes.cfg	pass
+cua-driver/daemon_lanes.tla	daemon_lanes_skip_auth.cfg	Authenticated
+cua-driver/daemon_lanes.tla	daemon_lanes_leak.cfg	Clean
+cua-driver/daemon_lanes.tla	daemon_lanes_reorder.cfg	Ordered
+cua-driver/daemon_lanes.tla	daemon_lanes_queue_stop.cfg	StopReady
+cua-driver/daemon_lanes.tla	daemon_lanes_fifo.cfg	Independent
+cua-driver/daemon_lanes.tla	daemon_lanes_late.cfg	NoLateReceipt
+cua-driver/daemon_lanes.tla	daemon_lanes_wait_reader.cfg	WriterReady
+cua-driver/daemon_lanes.tla	daemon_lanes_wrong_slot.cfg	DropOldest
+cua-driver/daemon_lanes.tla	daemon_lanes_no_recheck.cfg	Coherent
+cua-driver/daemon_lanes.tla	daemon_lanes_stuck.cfg	Progress

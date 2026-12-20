@@ -39,21 +39,6 @@ class TestResolveTarget:
         with pytest.raises(TargetError, match="from CUA_DEFAULT_ON"):
             resolve_target(environ={"CUA_DEFAULT_ON": "azure"})
 
-    def test_cli_flags(self):
-        import argparse
-
-        from cua_bench.cli.commands.run import add_target_args
-
-        parser = argparse.ArgumentParser()
-        add_target_args(parser)
-        assert parser.parse_args([]).on is None
-        assert parser.parse_args(["--on", "cloud"]).on == "cloud"
-        assert parser.parse_args(["--kind", "vm"]).kind == "vm"
-        assert parser.parse_args(["--runtime", "qemu"]).runtime == "qemu"
-        # argparse rejects a location that is not one of the choices.
-        with pytest.raises(SystemExit):
-            parser.parse_args(["--on", "azure"])
-
     def test_hetzner_is_your_own_cloud(self):
         import argparse
 

@@ -3,8 +3,8 @@ name: "Smoke: Cua Driver live agent loop"
 # Builds cua-driver from the checked-out commit and drives a real GUI window on
 # Windows and on Linux (Xvfb): the lean get_window_state default and
 # full_output, `since` diffs, act-by-element_token (with and without pid),
-# run_steps, run_script, and set_value on combo boxes (background, foreground and an
-# unknown option). The checks live in scripts/ci/cua-driver-live-smoke/smoke.py.
+# run_steps, run_script, set_value on combo boxes (background, foreground and an
+# unknown option) and, on Windows, on a multiline native edit. The checks live in scripts/ci/cua-driver-live-smoke/smoke.py.
 
 on:
   workflow_dispatch:
@@ -12,6 +12,12 @@ on:
     paths:
       - ".github/workflows/smoke-cua-driver-live.yml"
       - "scripts/ci/cua-driver-live-smoke/**"
+      - "libs/cua-driver/rust/crates/cua-driver/src/live/**"
+      - "libs/cua-driver/rust/crates/cua-driver/src/cli.rs"
+      - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard/**"
+      - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard.rs"
+      - "libs/cua-driver/rust/crates/platform-windows/src/wgc.rs"
+      - "libs/cua-driver/rust/crates/platform-windows/src/wgc/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/src/window_state_view.rs"
       - "libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools.rs"
       - "libs/cua-driver/rust/crates/cua-driver-core/src/script_tool.rs"
@@ -22,6 +28,7 @@ on:
       - "libs/cua-driver/rust/crates/cua-driver-core/src/window_target.rs"
       - "libs/cua-driver/rust/crates/platform-windows/src/tools/*.rs"
       - "libs/cua-driver/rust/crates/platform-windows/src/win32/combo.rs"
+      - "libs/cua-driver/rust/crates/platform-windows/src/win32/edit.rs"
       - "libs/cua-driver/rust/crates/platform-linux/src/tools/*.rs"
       - "libs/cua-driver/rust/crates/platform-linux/src/atspi/**"
 
@@ -63,7 +70,7 @@ jobs:
         run: |
           xvfb-run -a --server-args="-screen 0 1920x1080x24" \
             dbus-run-session -- bash -c \
-            "openbox >/tmp/openbox.log 2>&1 & sleep 2; python3 scripts/ci/cua-driver-live-smoke/smoke.py --driver libs/cua-driver/rust/target/release/cua-driver --out artifacts/live-smoke/linux"
+            "openbox >/tmp/openbox.log 2>&1 & sleep 2; python3 scripts/ci/cua-driver-live-smoke/smoke.py --check-live --driver libs/cua-driver/rust/target/release/cua-driver --out artifacts/live-smoke/linux"
       - name: Upload smoke evidence
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
@@ -89,7 +96,7 @@ jobs:
         run: cargo build --release --locked -p cua-driver --manifest-path libs/cua-driver/rust/Cargo.toml
       - name: Run live smoke
         shell: pwsh
-        run: python scripts/ci/cua-driver-live-smoke/smoke.py --driver libs/cua-driver/rust/target/release/cua-driver.exe --out artifacts/live-smoke/windows
+        run: python scripts/ci/cua-driver-live-smoke/smoke.py --check-live --driver libs/cua-driver/rust/target/release/cua-driver.exe --out artifacts/live-smoke/windows
       - name: Upload smoke evidence
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4

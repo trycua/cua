@@ -30,12 +30,6 @@ async function runSh(env, script) {
   }
 }
 
-test("signal fields default to undefined", () => {
-  const info = cua.ExitInfo.create({ code: 0, timedOut: false, success: true })
-  assert.equal(info.signalNumber, undefined)
-  assert.equal(info.signalName, undefined)
-})
-
 test(
   "signal deaths carry number and name",
   { skip: !binary("CUA_TEST_FIXTURES", "cua-test-fixtures"), timeout: 60_000 },

@@ -24,7 +24,12 @@ fi
 # KWin renders window captures on the GPU; the driver suite reads one before
 # its pixel click.
 if [ -e /dev/dri ]; then
-  args+=(--device /dev/dri --group-add keep-groups)
+  args+=(--device /dev/dri)
+  # keep-groups is Podman's rootless host-group passthrough; Docker fails on it
+  # ("Unable to find group keep-groups").
+  case "$engine" in
+    *podman*) args+=(--group-add keep-groups) ;;
+  esac
 fi
 exec "$engine" run "${args[@]}" -e LANG=C.UTF-8 "$image" \
   dbus-run-session -- bash /helper/tests/session.sh

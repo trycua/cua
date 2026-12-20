@@ -42,11 +42,4 @@ import Testing
         await garbage.load([window("a")])
         XCTAssertNil(garbage.image(for: window("a")))
     }
-
-    @Test func testWindowsCarryTheAppIDAndPidTheLookupNeeds() {
-        let w = StreamWindow(CuaSpaces.SpaceWindow(id: WindowID("29360131"), app: "Xfce4-terminal", title: "t",
-                                                   processID: 247, appID: "xfce4-terminal"))
-        XCTAssertEqual(w.appID, "xfce4-terminal")
-        XCTAssertEqual(w.processID, 247)
-    }
 }

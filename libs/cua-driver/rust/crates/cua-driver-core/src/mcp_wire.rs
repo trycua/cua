@@ -46,10 +46,21 @@ fn invalid_params(req: &Request, message: &str) -> Response {
     Response::error(req.id.clone().unwrap_or(Value::Null), -32602, message)
 }
 
-fn valid_request_id(req: &Request) -> bool {
-    req.id
+/// A multiplexed request must have a usable correlation key, even in the
+/// legacy protocol era. Notifications are handled separately.
+pub fn validate_request_envelope(req: &Request) -> Result<(), Response> {
+    let valid_id = req
+        .id
         .as_ref()
-        .is_some_and(|id| id.is_string() || id.as_i64().is_some() || id.as_u64().is_some())
+        .is_some_and(|id| id.is_string() || id.as_i64().is_some() || id.as_u64().is_some());
+    if req.jsonrpc != "2.0" || !valid_id {
+        return Err(Response::error(
+            Value::Null,
+            -32600,
+            "Invalid JSON-RPC request",
+        ));
+    }
+    Ok(())
 }
 
 /// Classify an individual request, retaining legacy compatibility for embedders.
@@ -65,13 +76,7 @@ pub fn classify_request(req: &Request) -> Result<ProtocolEra, Response> {
         }
         return Ok(ProtocolEra::Legacy);
     }
-    if req.jsonrpc != "2.0" || !valid_request_id(req) {
-        return Err(Response::error(
-            Value::Null,
-            -32600,
-            "Invalid JSON-RPC request",
-        ));
-    }
+    validate_request_envelope(req)?;
     if !req.params.as_ref().is_some_and(Value::is_object) {
         return Err(invalid_params(req, "MCP params must be an object"));
     }
@@ -133,7 +138,9 @@ pub fn finish_response(era: ProtocolEra, method: &str, mut response: Response) -
                 }
                 meta["io.modelcontextprotocol/serverInfo"] =
                     json!({"name": "cua-driver", "version": env!("CARGO_PKG_VERSION")});
+                // The Skills extension requires cache hints on skills/get too.
                 if method == "server/discover"
+                    || method == "skills/get"
                     || method.ends_with("/list")
                     || method.ends_with("/read")
                 {
@@ -307,6 +314,46 @@ mod tests {
         assert_eq!(result["structuredContent"], structured);
         assert_eq!(result["resultType"], "complete");
         assert!(result.get("ttlMs").is_none());
+    }
+
+    #[test]
+    fn skills_results_carry_required_cache_hints_only_when_modern() {
+        for (method, params) in [
+            ("skills/list", json!({})),
+            ("skills/get", json!({"uri": "skill://cua-driver/SKILL.md"})),
+        ] {
+            let req: Request = serde_json::from_value(
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            )
+            .unwrap();
+            let finish = |era| {
+                let response = finish_response(
+                    era,
+                    method,
+                    handle_metadata_request(&req, json!(1)).unwrap(),
+                );
+                serde_json::to_value(response).unwrap()["result"].clone()
+            };
+            let modern = finish(ProtocolEra::Modern);
+            assert_eq!(modern["resultType"], "complete", "{method}");
+            assert_eq!(modern["ttlMs"], 0, "{method}");
+            assert_eq!(modern["cacheScope"], "private", "{method}");
+            let legacy = finish(ProtocolEra::Legacy);
+            for key in ["resultType", "ttlMs", "cacheScope", "_meta"] {
+                assert!(legacy.get(key).is_none(), "{method} legacy {key}");
+            }
+            let skill = if method == "skills/list" {
+                &modern["skills"][0]
+            } else {
+                &modern["skill"]
+            };
+            let bare = if method == "skills/list" {
+                &legacy["skills"][0]
+            } else {
+                &legacy["skill"]
+            };
+            assert_eq!(skill, bare, "{method} entry must not change by era");
+        }
     }
 
     #[test]

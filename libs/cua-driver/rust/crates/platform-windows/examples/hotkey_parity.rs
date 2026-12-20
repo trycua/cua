@@ -71,6 +71,7 @@ fn main() {
     println!("Missing-keys err OK: {e2:?}");
 
     // 3. Real hotkey against Chrome — ctrl+end (scroll to bottom; harmless).
+    // Foreground: a background chord is refused on these targets (#7711).
     let lw = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{}}"#,
@@ -97,7 +98,7 @@ fn main() {
         .and_then(|n| n.as_u64())
         .unwrap();
     let hk = format!(
-        r#"{{"method":"call","name":"hotkey","args":{{"pid":{pid},"window_id":{wid},"keys":["ctrl","end"]}}}}"#
+        r#"{{"method":"call","name":"hotkey","args":{{"pid":{pid},"window_id":{wid},"keys":["ctrl","end"],"delivery_mode":"foreground"}}}}"#
     );
     let r3 = req(&mut pipe, &hk);
     let v3: serde_json::Value = serde_json::from_str(r3.trim()).unwrap();

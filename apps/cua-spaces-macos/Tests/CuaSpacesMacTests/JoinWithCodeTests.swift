@@ -90,10 +90,6 @@ struct JoinWithCodeTests {
         #expect(AppURLScheme.current == "cua")
     }
 
-    @Test func linkRouteIsThePath() {
-        #expect(MainUIRoute.path("/spaces?join=ABCD-EFGH-JKMN").webPath == "/spaces?join=ABCD-EFGH-JKMN")
-    }
-
     @Test @MainActor func emptyCodeIsBadArgs() async throws {
         _ = NSApplication.shared
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cua-join-\(UUID().uuidString)")

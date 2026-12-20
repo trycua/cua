@@ -25,7 +25,7 @@ Confirm that:
 Release Please maps `fix` to a patch and `feat` to a minor. A breaking marker
 uses the configured pre-1.0 policy. Non-releasing types such as `docs`, `test`,
 `chore`, and `ci` do not create a component release entry. See the release-title policy in
-[`AGENTS.md`](../AGENTS.md#pull-request-titles-and-component-releases).
+[CONTRIBUTING.md](../.github/CONTRIBUTING.md#agent-assisted-contributions).
 
 Never move, replace, or delete a release tag. If tagged product code is wrong,
 fix it in a new pull request and release a new version.

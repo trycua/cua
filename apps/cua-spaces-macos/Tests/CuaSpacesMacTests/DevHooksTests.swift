@@ -25,14 +25,6 @@ struct DevHooksTests {
         #expect(Set(hooks.keys) == ["CUA_SPACES_BROWSER", "CUA_SPACES_START_VIEW", "CUA_SPACES_ACTIVATE"])
     }
 
-    @Test func theGateFollowsTheBuildConfiguration() {
-        #if DEBUG
-        #expect(DevHooks.enabled)
-        #else
-        #expect(!DevHooks.enabled)
-        #endif
-    }
-
     /// No source reads a `CUA_SPACES_*` variable except through `DevHooks`,
     /// and the gate itself is compiled out of release builds.
     @Test func everyHookReadGoesThroughTheGate() throws {

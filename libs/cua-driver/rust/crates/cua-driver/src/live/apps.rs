@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! `apps` on the desktop surface: list the apps with visible windows,
+//! launch one, or select the process `computer` acts on. Selection uses the
+//! session's own delivery and policy, and discards the old app's view,
+//! watch and preview (`models/live_select.tla`, `Select`).
+
+use super::{invoke, structured, Live};
+use anyhow::{ensure, Context, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Request {
+    select: Option<u32>,
+    launch: Option<String>,
+}
+
+pub fn tool(launch: bool) -> Value {
+    let mut properties = json!({
+        "select":{"type":"integer","minimum":1,
+            "description":"Process ID from the list. computer then acts on this app."}
+    });
+    let mut description = String::from(
+        "List the apps with visible windows ({}), or select one for computer ({\"select\":PID}).",
+    );
+    if launch {
+        properties["launch"] = json!({"type":"string","minLength":1,
+            "description":"App name to launch and select."});
+        description.push_str(" Launch and select one with {\"launch\":\"name\"}.");
+    }
+    description.push_str(" Selecting an app ends the current view.");
+    json!({
+        "name":"apps",
+        "description":description,
+        "inputSchema":{"type":"object","additionalProperties":false,"properties":properties}
+    })
+}
+
+struct App {
+    name: String,
+    windows: usize,
+    // The frontmost window's stacking rank and title.
+    front: (i64, String),
+}
+
+/// Apps with at least one visible ordinary window, by process.
+fn visible(data: &Value) -> Result<BTreeMap<u32, App>> {
+    let mut apps = BTreeMap::<u32, App>::new();
+    for w in data["windows"].as_array().context("invalid window list")? {
+        let Some(pid) = w["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()) else {
+            continue;
+        };
+        if pid == 0
+            || pid == std::process::id()
+            || w["is_on_screen"] == false
+            || w["window_id"].as_u64().unwrap_or(0) == 0
+            || w["kind"] == cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR
+        {
+            continue;
+        }
+        let rank = w["z_index"].as_i64().unwrap_or(i64::MIN);
+        let title = w["title"].as_str().unwrap_or_default();
+        let app = apps.entry(pid).or_insert_with(|| App {
+            name: w["app_name"].as_str().unwrap_or_default().to_owned(),
+            windows: 0,
+            front: (i64::MIN, String::new()),
+        });
+        app.windows += 1;
+        if app.windows == 1 || rank > app.front.0 {
+            app.front = (rank, title.chars().take(80).collect());
+        }
+    }
+    Ok(apps)
+}
+
+impl Live {
+    async fn visible(&self) -> Result<BTreeMap<u32, App>> {
+        let reply = invoke(&self.driver, "list_windows", json!({"on_screen_only":true})).await?;
+        ensure!(!reply.is_error, "window discovery failed: {}", reply.text);
+        visible(&structured(&reply)?)
+    }
+
+    fn selected(&self) -> Option<u32> {
+        let usable = !matches!(self.state, super::State::Stopped);
+        (usable && self.driver.target.verify().is_ok()).then_some(self.driver.target.pid)
+    }
+
+    async fn list(&self) -> Result<String> {
+        let apps = self.visible().await?;
+        let mut rows: Vec<_> = apps.iter().collect();
+        rows.sort_by(|a, b| b.1.front.0.cmp(&a.1.front.0).then(a.0.cmp(b.0)));
+        let rows: Vec<_> = rows
+            .into_iter()
+            .take(50)
+            .map(|(pid, app)| json!({"pid":pid,"app":app.name,"windows":app.windows,"title":app.front.1}))
+            .collect();
+        Ok(format!(
+            "Apps with visible windows, frontmost first: {}. Selected: {}. Select one with {{\"select\":PID}}.",
+            json!(rows),
+            self.selected().map_or("none".to_owned(), |pid| pid.to_string())
+        ))
+    }
+
+    async fn select(&mut self, pid: u32) -> Result<String> {
+        ensure!(pid != std::process::id(), "cannot select the driver itself");
+        let apps = self.visible().await?;
+        let app = apps
+            .get(&pid)
+            .context("no visible window for that process. Call apps to list apps")?;
+        let name = app.name.clone();
+        self.bind(pid).await?;
+        Ok(format!(
+            "Selected {name} (pid {pid}). Observe it with computer({{}})."
+        ))
+    }
+
+    async fn launch(&mut self, name: &str) -> Result<String> {
+        ensure!(!name.trim().is_empty(), "empty app name");
+        let reply = invoke(&self.driver, "launch_app", json!({"name":name})).await?;
+        let receipt: String = reply.text.chars().take(300).collect();
+        ensure!(!reply.is_error, "launch failed: {receipt}");
+        let pid = structured(&reply)
+            .ok()
+            .and_then(|data| data["pid"].as_u64())
+            .and_then(|pid| u32::try_from(pid).ok());
+        let Some(pid) = pid else {
+            return Ok(format!(
+                "{receipt} No process to select yet. Call apps to list apps."
+            ));
+        };
+        // A new app can map its first window after launch_app returns.
+        for delay in [0, 250, 500, 1000, 2000] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            if self.visible().await?.contains_key(&pid) {
+                break;
+            }
+        }
+        self.select(pid).await
+    }
+
+    pub async fn apps(&mut self, request: Request) -> Result<String> {
+        match (request.select, request.launch) {
+            (None, None) => self.list().await,
+            (Some(pid), None) => self.select(pid).await,
+            (None, Some(name)) => self.launch(&name).await,
+            (Some(_), Some(_)) => anyhow::bail!("use either select or launch"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_visible_ordinary_windows_of_other_processes_are_listed() {
+        let me = std::process::id();
+        let data = json!({"windows":[
+            {"pid":7,"window_id":1,"app_name":"Notes","title":"Back","is_on_screen":true,"z_index":1},
+            {"pid":7,"window_id":2,"app_name":"Notes","title":"Front","is_on_screen":true,"z_index":5},
+            {"pid":8,"window_id":3,"app_name":"Hidden","title":"","is_on_screen":false,"z_index":9},
+            {"pid":9,"window_id":4,"app_name":"Shared","title":"","is_on_screen":true,"z_index":9,
+             "kind":cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR},
+            {"pid":me,"window_id":5,"app_name":"cua-driver","title":"","is_on_screen":true,"z_index":9},
+            {"pid":null,"window_id":6,"app_name":"","title":"","is_on_screen":true,"z_index":9},
+            {"pid":10,"window_id":0,"app_name":"Ghost","title":"","is_on_screen":true,"z_index":9}
+        ]});
+        let apps = visible(&data).unwrap();
+        assert_eq!(apps.keys().copied().collect::<Vec<_>>(), [7]);
+        assert_eq!(apps[&7].windows, 2);
+        assert_eq!(apps[&7].front, (5, "Front".to_owned()));
+    }
+
+    #[test]
+    fn requests_name_exactly_one_operation() {
+        let parse = |args: Value| serde_json::from_value::<Request>(args);
+        assert!(parse(json!({})).is_ok());
+        assert!(parse(json!({"select":7})).is_ok());
+        assert!(parse(json!({"launch":"Notes"})).is_ok());
+        for bad in [
+            json!({"pid":7}),
+            json!({"select":"7"}),
+            json!({"select":-1}),
+            json!({"select":7,"foreground":true}),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
+        assert_eq!(
+            tool(false)["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["select"]
+        );
+        assert!(tool(true)["inputSchema"]["properties"]["launch"].is_object());
+    }
+}

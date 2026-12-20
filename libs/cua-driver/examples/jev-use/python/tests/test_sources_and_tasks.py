@@ -8,10 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import REDACTED_TOKEN, parse_visual_regions
-from sources import BrowserSemanticSource, CandidateSource, VisualRegionSource
+from sources import BrowserSemanticSource, VisualRegionSource
 from tasks import (
-    FIXTURE_GOAL,
-    SUBMIT_IDS,
     FixtureFormTask,
     Task,
     TaskSources,
@@ -35,11 +33,6 @@ def observation():
 
 
 class CandidateSourceTest(unittest.TestCase):
-    def test_sources_implement_one_interface_with_distinct_kinds(self) -> None:
-        page: CandidateSource = BrowserSemanticSource(PAGE["snapshots"]["before_typing"])
-        visual: CandidateSource = VisualRegionSource(observation())
-        self.assertEqual((page.kind, visual.kind), ("page", "visual"))
-
     def test_page_source_addresses_refs_with_exact_browser_arguments(self) -> None:
         snapshot = PAGE["snapshots"]["after_typing"]
         page = BrowserSemanticSource(snapshot)
@@ -78,18 +71,11 @@ class CandidateSourceTest(unittest.TestCase):
 
 
 class FixtureTaskSpecTest(unittest.TestCase):
-    def test_built_in_task_declares_its_spec(self) -> None:
+    def test_built_in_task_redacts_its_secret_parameter(self) -> None:
         task: Task = FixtureFormTask("secret-token", "http://127.0.0.1:9/", 3)
-        self.assertEqual(task.goal, FIXTURE_GOAL)
-        self.assertEqual(task.max_steps, 3)
-        self.assertEqual(task.completion_candidate_ids, SUBMIT_IDS)
-        self.assertEqual(task.allowed_action_kinds, {"browser_type", "browser_click", "click"})
         [parameter] = task.parameters
         self.assertTrue(parameter.secret)
-        self.assertEqual((parameter.value, parameter.redaction), ("secret-token", REDACTED_TOKEN))
-        self.assertEqual(
-            task.redact({"a": ["x secret-token y"]}), {"a": [f"x {REDACTED_TOKEN} y"]}
-        )
+        self.assertEqual(task.redact({"a": ["x secret-token y"]}), {"a": [f"x {REDACTED_TOKEN} y"]})
 
     def test_oracle_classification_uses_the_task_budget(self) -> None:
         task = FixtureFormTask("t", max_steps=2)

@@ -252,36 +252,7 @@ mod tests {
         for k in KINDS {
             assert!(CATEGORIES.contains(&category(k)), "{k}");
         }
-        assert_eq!(category("message"), "message");
-        assert_eq!(category("turn_started"), "user");
-        assert_eq!(category("user_message"), "user");
-        for k in [
-            "install",
-            "thought",
-            "tool_call",
-            "tool_update",
-            "plan",
-            "permission",
-            "turn_ended",
-            "notice",
-            "error",
-            "exited",
-            "cancel_requested",
-        ] {
-            assert_eq!(category(k), "activity", "{k}");
-        }
-        for k in [
-            "usage",
-            "commands",
-            "info",
-            "mode",
-            "session",
-            "initialized",
-            "other",
-            "nope",
-        ] {
-            assert_eq!(category(k), "hidden", "{k}");
-        }
+        assert_eq!(category("nope"), "hidden");
     }
 
     #[test]

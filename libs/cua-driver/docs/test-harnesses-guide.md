@@ -73,7 +73,8 @@ and backend provenance; an X11 run does not establish native Hyprland coverage.
 Environment failures and failed cells remain failures, not permission to skip
 tests or change expected results. In the same desktop, also run
 `cargo test -p cua-driver-e2e --test hyprland_foreground_test -- --ignored --test-threads=1`
-and the same command for `hyprland_native_observation_test`. No automated lane
+and the same command for `hyprland_native_observation_test` and
+`hyprland_user_admission_test` (which needs `python3` with PyQt6). No automated lane
 runs these foreground-safety and exact-identity rows, so
 `tests/manual-e2e-allowlist.txt` records them as a manual native-Hyprland gate.
 
@@ -236,8 +237,7 @@ The fuzz smoke test drives the target bodies in
 `cua_driver_testkit::boundary_fuzz` (JSON-RPC parsing, reserved-argument
 stripping, argument normalisation, authorization, typed contract inputs, and
 `ToolRegistry` dispatch against stubs). The same bodies run under libFuzzer
-from `rust/fuzz/`; see `rust/fuzz/README.md` and
-`docs/2026-09-04-tool-call-boundary-fuzzing-design.md`.
+from `rust/fuzz/`; see `rust/fuzz/README.md`.
 
 ### Harness E2E Tests
 

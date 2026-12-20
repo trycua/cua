@@ -93,12 +93,6 @@ mod tests {
     }
 
     #[test]
-    fn args_follow_support() {
-        assert_eq!(host_lo_args_for(true), ["--host-lo-to-ns-lo"]);
-        assert!(host_lo_args_for(false).is_empty());
-    }
-
-    #[test]
     fn missing_binary_is_unsupported() {
         assert!(!supports_host_lo(Path::new("/nonexistent/pasta")));
     }

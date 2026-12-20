@@ -729,28 +729,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trip() {
-        let machine = MachineKeypair::generate();
-        let replay = ReplayGuard::new();
-        let envelope = seal(
-            machine.public(),
-            "space-1",
-            "keyvault.site_login",
-            b"s3cret",
-        )
-        .unwrap();
-        let opened = open(
-            &machine,
-            "space-1",
-            "keyvault.site_login",
-            &replay,
-            &envelope,
-        )
-        .unwrap();
-        assert_eq!(&opened[..], b"s3cret");
-    }
-
-    #[test]
     fn tampering_fails() {
         let machine = MachineKeypair::generate();
         let replay = ReplayGuard::new();

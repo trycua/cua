@@ -37,6 +37,10 @@ pub(crate) enum UpdateOwner {
     /// installer would add a second driver beside it.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     HostApp(String),
+    /// The `cua-driver` Python package, which carries its own executable. The
+    /// standalone installer writes somewhere else, so it would report success
+    /// while the package's copy, usually first on PATH, stays old.
+    PythonPackage,
 }
 
 impl UpdateOwner {
@@ -54,6 +58,13 @@ impl UpdateOwner {
                  stable/nightly channel switching are disabled, so a second driver is never \
                  installed beside it."
             ),
+            Self::PythonPackage => {
+                "This Cua Driver was installed as a Python package. Update it in the same Python \
+                 environment with `python -m pip install --upgrade cua-driver`. The standalone \
+                 installer and stable/nightly channel switching are disabled, because they would \
+                 add a second driver and leave this one unchanged."
+                    .to_owned()
+            }
         }
     }
 }
@@ -61,6 +72,9 @@ impl UpdateOwner {
 /// Only positive ownership disables the upstream updater. Missing pacman,
 /// failed queries, and unresolved paths retain unmanaged behavior.
 pub(crate) fn update_owner() -> Option<UpdateOwner> {
+    if in_python_package(&std::env::current_exe().ok()?) {
+        return Some(UpdateOwner::PythonPackage);
+    }
     #[cfg(target_os = "macos")]
     {
         let executable = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
@@ -69,8 +83,12 @@ pub(crate) fn update_owner() -> Option<UpdateOwner> {
     #[cfg(target_os = "linux")]
     {
         let executable = std::env::current_exe().ok()?;
-        pacman_owns_executable(&executable, std::path::Path::new("/usr/bin/pacman"))
-            .then_some(UpdateOwner::Pacman)
+        pacman_owns_executable(
+            &executable,
+            std::path::Path::new("/usr/bin/pacman"),
+            PACMAN_QUERY_TIMEOUT,
+        )
+        .then_some(UpdateOwner::Pacman)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -90,18 +108,43 @@ fn host_app(path: &std::path::Path) -> Option<String> {
     (helpers == "Helpers" && contents == "Contents" && !app.is_empty()).then(|| app.to_owned())
 }
 
+/// Whether this is `cua_driver/bin/<executable>` of an importable package.
+fn in_python_package(executable: &std::path::Path) -> bool {
+    let Some(bin) = executable.parent() else {
+        return false;
+    };
+    let Some(package) = bin.parent() else {
+        return false;
+    };
+    bin.file_name().is_some_and(|name| name == "bin")
+        && package.file_name().is_some_and(|name| name == "cua_driver")
+        && package.join("__init__.py").is_file()
+}
+
+/// How long one ownership query may run before the install counts as unmanaged.
 #[cfg(any(target_os = "linux", all(test, unix)))]
-fn pacman_owns_executable(executable: &std::path::Path, pacman: &std::path::Path) -> bool {
-    if pacman_owns_path(executable, pacman) {
+const PACMAN_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn pacman_owns_executable(
+    executable: &std::path::Path,
+    pacman: &std::path::Path,
+    timeout: std::time::Duration,
+) -> bool {
+    if pacman_owns_path(executable, pacman, timeout) {
         return true;
     }
-    executable
-        .canonicalize()
-        .is_ok_and(|resolved| resolved != executable && pacman_owns_path(&resolved, pacman))
+    executable.canonicalize().is_ok_and(|resolved| {
+        resolved != executable && pacman_owns_path(&resolved, pacman, timeout)
+    })
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
-fn pacman_owns_path(path: &std::path::Path, pacman: &std::path::Path) -> bool {
+fn pacman_owns_path(
+    path: &std::path::Path,
+    pacman: &std::path::Path,
+    timeout: std::time::Duration,
+) -> bool {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -127,7 +170,7 @@ fn pacman_owns_path(path: &std::path::Path, pacman: &std::path::Path) -> bool {
             Err(_) => return false,
         }
     };
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
@@ -245,6 +288,10 @@ mod tests {
                 UpdateOwner::HostApp("Other".to_owned()),
                 "part of Other and updates with it",
             ),
+            (
+                UpdateOwner::PythonPackage,
+                "python -m pip install --upgrade cua-driver",
+            ),
         ] {
             let error = run_install_script_with_owner("0.24.0", Some(owner)).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
@@ -281,6 +328,11 @@ mod tests {
         }
     }
 
+    /// Room for a fake pacman to answer on a loaded test host. The shipped
+    /// bound is checked by the hung-query case below.
+    #[cfg(unix)]
+    const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
     #[cfg(unix)]
     fn fake_pacman(root: &std::path::Path, script: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -300,11 +352,13 @@ mod tests {
         );
         assert!(pacman_owns_executable(
             std::path::Path::new("/usr/bin/driver ; $(false)"),
-            &pacman
+            &pacman,
+            ANSWER_TIMEOUT
         ));
         assert!(!pacman_owns_executable(
             std::path::Path::new("/usr/bin/unmanaged"),
-            &pacman
+            &pacman,
+            ANSWER_TIMEOUT
         ));
     }
 
@@ -320,7 +374,7 @@ mod tests {
             root.path(),
             "case \"$3\" in */packaged-driver) exit 0;; *) exit 1;; esac",
         );
-        assert!(pacman_owns_executable(&link, &pacman));
+        assert!(pacman_owns_executable(&link, &pacman, ANSWER_TIMEOUT));
     }
 
     #[cfg(unix)]
@@ -330,13 +384,22 @@ mod tests {
         let executable = root.path().join("missing-driver");
         assert!(!pacman_owns_executable(
             &executable,
-            &root.path().join("missing-pacman")
+            &root.path().join("missing-pacman"),
+            ANSWER_TIMEOUT
         ));
         let pacman = fake_pacman(root.path(), "exit 2");
-        assert!(!pacman_owns_executable(&executable, &pacman));
+        assert!(!pacman_owns_executable(
+            &executable,
+            &pacman,
+            ANSWER_TIMEOUT
+        ));
         fake_pacman(root.path(), "while :; do :; done");
         let started = std::time::Instant::now();
-        assert!(!pacman_owns_executable(&executable, &pacman));
+        assert!(!pacman_owns_executable(
+            &executable,
+            &pacman,
+            PACMAN_QUERY_TIMEOUT
+        ));
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

@@ -1140,7 +1140,7 @@ pub(crate) fn hostname() -> String {
     {
         return v.trim().to_string();
     }
-    std::process::Command::new("hostname")
+    service::no_window(&mut std::process::Command::new("hostname"))
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -3996,7 +3996,7 @@ mod tests {
             h.instructions
                 .contains("Privacy & Security → Local Network")
         );
-        assert!(h.instructions.contains("`cua daemon stop`"));
+        assert!(h.instructions.contains("`cua-spaces daemon stop`"));
     }
 
     #[test]

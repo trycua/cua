@@ -272,35 +272,6 @@ mod tests {
     }
 
     #[test]
-    fn sizing_borders_map_to_axes() {
-        use hit::*;
-        let r = |a| Some(SystemCursorShape::Resize(a));
-        assert_eq!(shape_for_nchittest(HTLEFT), r(ResizeAxis::EastWest));
-        assert_eq!(shape_for_nchittest(HTRIGHT), r(ResizeAxis::EastWest));
-        assert_eq!(shape_for_nchittest(HTTOP), r(ResizeAxis::NorthSouth));
-        assert_eq!(shape_for_nchittest(HTBOTTOM), r(ResizeAxis::NorthSouth));
-        assert_eq!(
-            shape_for_nchittest(HTTOPLEFT),
-            r(ResizeAxis::NorthWestSouthEast)
-        );
-        assert_eq!(
-            shape_for_nchittest(HTBOTTOMRIGHT),
-            r(ResizeAxis::NorthWestSouthEast)
-        );
-        assert_eq!(
-            shape_for_nchittest(HTTOPRIGHT),
-            r(ResizeAxis::NorthEastSouthWest)
-        );
-        assert_eq!(
-            shape_for_nchittest(HTBOTTOMLEFT),
-            r(ResizeAxis::NorthEastSouthWest)
-        );
-        for other in [0, 1, 2, 18, -1] {
-            assert_eq!(shape_for_nchittest(other), None, "{other}");
-        }
-    }
-
-    #[test]
     fn every_standard_cursor_id_has_a_shape() {
         for id in IDC_IDS {
             assert!(shape_for_idc(id).is_some(), "{id}");

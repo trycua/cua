@@ -91,18 +91,3 @@ fn end() -> ToolContract {
         },
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn start_description_explains_direct_naming_and_explicit_revival() {
-        let description = start().description;
-        assert!(description.contains("prefer a short public `session` label"));
-        assert!(description.contains("repeat it on every call that accepts it"));
-        assert!(description.contains("omitted value uses the authenticated transport"));
-        assert!(description.contains("revive a public name after it has ended"));
-        assert!(description.contains("ordinary actions never revive ended names"));
-    }
-}

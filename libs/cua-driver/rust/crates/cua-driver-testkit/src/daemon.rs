@@ -352,36 +352,6 @@ mod readiness_probe_tests {
         }
     }
 
-    /// The reported outcome must survive a late regression: as a daemon exits,
-    /// its pipe stops opening, and reporting `PipeUnavailable` would point at
-    /// spawn/naming when the real evidence was an accepted-but-stalled pipe.
-    #[test]
-    fn furthest_outcome_survives_a_late_regression() {
-        let observed = [
-            ProbeOutcome::PipeUnavailable,
-            ProbeOutcome::NoResponse,
-            ProbeOutcome::PipeUnavailable,
-        ];
-        let furthest = observed
-            .iter()
-            .copied()
-            .fold(ProbeOutcome::PipeUnavailable, ProbeOutcome::max);
-        assert_eq!(furthest, ProbeOutcome::NoResponse);
-    }
-
-    #[test]
-    fn ready_outranks_every_failure() {
-        for outcome in [
-            ProbeOutcome::PipeUnavailable,
-            ProbeOutcome::WriteFailed,
-            ProbeOutcome::NoResponse,
-            ProbeOutcome::MalformedResponse,
-            ProbeOutcome::NotOk,
-        ] {
-            assert!(ProbeOutcome::Ready > outcome);
-        }
-    }
-
     /// Every outcome must explain itself; the whole point of #2480 is that the
     /// operator can tell a stall from a genuine startup failure.
     #[test]

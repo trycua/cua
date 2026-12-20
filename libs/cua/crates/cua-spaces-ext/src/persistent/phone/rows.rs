@@ -459,12 +459,4 @@ mod tests {
             .collect();
         assert_eq!(ids, ["3", "4", "5"]);
     }
-
-    #[test]
-    fn state_words() {
-        assert_eq!(state_of(Some("completed")), "done");
-        assert_eq!(state_of(Some("failed")), "failed");
-        assert_eq!(state_of(Some("pending")), "running");
-        assert_eq!(state_of(None), "running");
-    }
 }

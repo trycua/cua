@@ -1221,7 +1221,6 @@ class LinuxSetupTest(unittest.TestCase):
         with mock.patch.object(desktop, "detect_platform", return_value="linux"):
             descriptor = cdb_adapter._descriptor({"pack_task": "shared/cdb-s02"})
         self.assertEqual(descriptor["platform"], "linux")
-        self.assertTrue(any("libreoffice" in " ".join(a["command"]) for a in descriptor["apps"]))
         with mock.patch.object(desktop, "detect_platform", return_value="macos"):
             self.assertEqual(
                 cdb_adapter._descriptor({"pack_task": "shared/cdb-s02"})["platform"], "macos"

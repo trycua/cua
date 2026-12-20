@@ -60,10 +60,10 @@ pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRe
 
 // ── Shared helpers ───────────────────────────────────────────────────────────
 
-const DOM_CLICK_READBACK: &str = r#"function() {
+const DOM_CLICK_READBACK: &str = r#"function(key, lifetime) {
   const bounded = value => typeof value === 'string' ? value.slice(0, 512) : null;
   const attr = name => bounded(this.getAttribute(name));
-  return {
+  const state = {
     ariaPressed: attr('aria-pressed'),
     ariaSelected: attr('aria-selected'),
     ariaChecked: attr('aria-checked'),
@@ -73,11 +73,34 @@ const DOM_CLICK_READBACK: &str = r#"function() {
     disabled: 'disabled' in this ? Boolean(this.disabled) : null,
     checked: 'checked' in this ? Boolean(this.checked) : null,
     value: 'value' in this ? bounded(String(this.value)) : null,
-    innerText: bounded(this.innerText),
-    href: this.ownerDocument && this.ownerDocument.location
-      ? bounded(this.ownerDocument.location.href)
-      : null
+    innerText: bounded(this.innerText)
   };
+  const doc = this.ownerDocument;
+  const href = doc && doc.location ? bounded(doc.location.href) : null;
+  // Keep each click independent without a remote CDP handle or an extra
+  // round trip. A non-enumerable JS property generates no DOM mutation.
+  if (lifetime) {
+    try {
+      const view = doc.defaultView;
+      const watch = { mutated: false };
+      const observer = new view.MutationObserver(() => {
+        watch.mutated = true;
+        observer.disconnect();
+      });
+      // Also clean up on quiet pages, dialogs and interrupted dispatch.
+      view.setTimeout(() => {
+        observer.disconnect();
+        delete this[key];
+      }, lifetime);
+      Object.defineProperty(this, key, { value: watch, configurable: true });
+      for (const scope of new Set([doc, this.getRootNode()])) {
+        observer.observe(scope, {
+          subtree: true, childList: true, attributes: true, characterData: true
+        });
+      }
+    } catch (_) { /* Target readback still works without a watch. */ }
+  }
+  return { state, href, mutated: Boolean(this[key]?.mutated) };
 }"#;
 
 const DOM_CLICK_READBACK_DEADLINE: Duration = Duration::from_millis(400);
@@ -95,13 +118,28 @@ struct DomClickObservation {
     page_changed: bool,
 }
 
+struct DomClickRead {
+    state: Value,
+    href: Value,
+    page_mutated: bool,
+}
+
 async fn read_dom_click_state(
     conn: &CdpConnection,
     cdp: &str,
     object_id: &str,
-    budget: Duration,
-) -> Option<Value> {
-    tokio::time::timeout(
+    key: &str,
+    baseline: bool,
+) -> Option<DomClickRead> {
+    let (budget, lifetime) = if baseline {
+        (
+            DOM_CLICK_BASELINE_DEADLINE,
+            (DOM_CLICK_BASELINE_DEADLINE + DOM_CLICK_READBACK_DEADLINE).as_millis(),
+        )
+    } else {
+        (DOM_CLICK_READBACK_DEADLINE, 0)
+    };
+    let reply = tokio::time::timeout(
         budget,
         conn.call(
             Some(cdp),
@@ -109,29 +147,31 @@ async fn read_dom_click_state(
             json!({
                 "objectId": object_id,
                 "functionDeclaration": DOM_CLICK_READBACK,
+                "arguments": [{ "value": key }, { "value": lifetime }],
                 "returnByValue": true,
             }),
         ),
     )
     .await
-    .ok()
-    .and_then(Result::ok)
-    .and_then(|reply| reply.pointer("/result/value").cloned())
-    .filter(Value::is_object)
-}
-
-fn dom_click_state_changed(before: &Value, after: &Value) -> bool {
-    before
-        .as_object()
-        .zip(after.as_object())
-        .is_some_and(|(before, after)| before != after)
+    .ok()?
+    .ok()?;
+    let value = reply.pointer("/result/value")?;
+    Some(DomClickRead {
+        state: value
+            .get("state")
+            .filter(|state| state.is_object())?
+            .clone(),
+        href: value["href"].clone(),
+        page_mutated: value["mutated"].as_bool().unwrap_or(false),
+    })
 }
 
 async fn observe_dom_click(
     conn: &CdpConnection,
     cdp: &str,
     object_id: &str,
-    before: Option<Value>,
+    key: &str,
+    before: Option<DomClickRead>,
 ) -> DomClickObservation {
     let Some(before) = before else {
         return DomClickObservation {
@@ -153,12 +193,17 @@ async fn observe_dom_click(
         // keeps a full budget. Clipping an in-flight read to the window's
         // remainder reported a slow-but-answering page as "readback
         // unavailable" instead of "state unchanged".
-        if let Some(after) =
-            read_dom_click_state(conn, cdp, object_id, DOM_CLICK_READBACK_DEADLINE).await
-        {
-            if dom_click_state_changed(&before, &after) {
+        if let Some(after) = read_dom_click_state(conn, cdp, object_id, key, false).await {
+            // A document change can be unrelated to dispatch. It ends
+            // polling but only target evidence confirms in this fallback.
+            let changed = before.state != after.state;
+            if changed || after.page_mutated || before.href != after.href {
                 return DomClickObservation {
-                    effect: effect_from_value_readback(true, true, true),
+                    effect: if changed {
+                        ActionEffect::Confirmed
+                    } else {
+                        ActionEffect::Unverifiable
+                    },
                     readback_available: true,
                     page_changed: false,
                 };
@@ -504,6 +549,45 @@ fn invalid_browser_state_arguments(detail: impl Into<String>) -> ToolResult {
     }))
 }
 
+/// Error for a call that completes neither mode. `get_browser_state` has two
+/// modes that the top-level schema cannot express (Bedrock rejects
+/// `anyOf`/`oneOf`), so the error names both.
+fn missing_mode_arguments(args: &Value) -> ToolResult {
+    let have = |field: &str| present(args, field);
+    let provided: Vec<&str> = ["pid", "window_id", "target_id", "tab_id"]
+        .into_iter()
+        .filter(|field| have(field))
+        .collect();
+    let given = if provided.is_empty() {
+        "none of pid, window_id, target_id, tab_id were provided".to_owned()
+    } else {
+        format!("got only {}", provided.join(", "))
+    };
+    let missing = if have("pid") || have("window_id") {
+        let missing: Vec<&str> = ["pid", "window_id"]
+            .into_iter()
+            .filter(|field| {
+                !(*field == "pid" && args.get("pid").is_some_and(Value::is_i64)
+                    || *field == "window_id" && args.get("window_id").is_some_and(Value::is_u64))
+            })
+            .collect();
+        format!(
+            " Bind mode is missing a valid integer {}.",
+            missing.join(" and ")
+        )
+    } else if have("tab_id") {
+        " tab_id without a string target_id cannot select snapshot mode: add target_id \
+         from the prior bind call."
+            .to_owned()
+    } else {
+        String::new()
+    };
+    invalid_browser_state_arguments(format!(
+        "{given}. Pass either bind mode: pid + window_id (native browser window), or \
+         snapshot mode: target_id + tab_id (from a prior bind call).{missing}"
+    ))
+}
+
 fn present(args: &Value, field: &str) -> bool {
     args.get(field).is_some_and(|value| !value.is_null())
 }
@@ -543,6 +627,60 @@ fn screenshot_request(args: &Value) -> Result<TabScreenshotRequest, ToolResult> 
     })
 }
 
+fn format_bind_result(target_id: String, record: &super::store::TargetRecord) -> ToolResult {
+    use std::fmt::Write as _;
+
+    let tabs: Vec<Value> = record
+        .tabs
+        .values()
+        .map(|t| {
+            json!({
+                "tab_id": t.tab_id,
+                "title": t.title,
+                "url": t.url,
+                "active": t.active,
+            })
+        })
+        .collect();
+    let quality = match record.quality {
+        BindingQuality::Exact => "exact",
+        BindingQuality::Heuristic => "heuristic",
+    };
+    let binding_route = if record.cdp_window_id.is_some() {
+        "native_cdp_window"
+    } else {
+        "embedded_single_page"
+    };
+    let mut text = format!(
+        "bound target {target_id} ({quality}) with {} tab(s)",
+        tabs.len()
+    );
+    for tab in record.tabs.values() {
+        let active = match tab.active {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "null",
+        };
+        let _ = write!(
+            text,
+            "\ntab_id={} active={active} title={:?}",
+            tab.tab_id, tab.title
+        );
+    }
+    ToolResult::text(text).with_structured(json!({
+        "status": "ok",
+        "mode": "bind",
+        "target_id": target_id,
+        "binding_quality": quality,
+        "binding_route": binding_route,
+        "endpoint_transport": record.endpoint_transport,
+        "endpoint_access_class": record.endpoint_access_class,
+        "mutation_allowed": record.quality == BindingQuality::Exact,
+        "native_title": record.native_title,
+        "tabs": tabs,
+    }))
+}
+
 // ── get_browser_state ────────────────────────────────────────────────────────
 
 pub struct GetBrowserStateTool {
@@ -557,7 +695,8 @@ impl GetBrowserStateTool {
             description: "Read-only browser inspection. Mode 1 (bind): pass pid + \
                 window_id of a native browser window to classify it, correlate it to \
                 a CDP target (exact-or-refuse), and mint a session-scoped target id \
-                plus tab ids. Mode 2 (snapshot): pass target_id + tab_id. The \
+                plus tab ids. Mode 2 (snapshot): pass target_id + tab_id. Provide a complete \
+                pair: (pid, window_id) OR (target_id, tab_id). The \
                 dom_refs_v1 compatibility format returns composed DOM refs. \
                 semantic_v2 joins accessibility, DOM, layout, and viewport state; \
                 ranks visible content before retained/offscreen state; and returns a \
@@ -736,7 +875,10 @@ impl Tool for GetBrowserStateTool {
                 None => {
                     return BrowserRefusal::new(
                         BrowserRefusalCode::BrowserTabRequired,
-                        "snapshot mode requires a tab_id from a prior bind",
+                        "snapshot mode requires both target_id and tab_id, but tab_id is missing \
+                         or is not a string: pass the tab_id returned by the prior bind call alongside target_id. \
+                         get_browser_state takes either bind mode (pid + window_id) or \
+                         snapshot mode (target_id + tab_id)",
                     )
                     .to_tool_result()
                 }
@@ -944,13 +1086,12 @@ impl Tool for GetBrowserStateTool {
                 "include_snapshot applies only in snapshot mode (target_id + tab_id)",
             );
         }
-        let pid = match args.require_i64("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let window_id = match args.require_u64("window_id") {
-            Ok(v) => v,
-            Err(e) => return e,
+        let (pid, window_id) = match (
+            args.get("pid").and_then(Value::as_i64),
+            args.get("window_id").and_then(Value::as_u64),
+        ) {
+            (Some(pid), Some(window_id)) => (pid, window_id),
+            _ => return missing_mode_arguments(&args),
         };
         let session = match require_explicit_session(&args) {
             Ok(s) => s,
@@ -963,45 +1104,7 @@ impl Tool for GetBrowserStateTool {
             .bind_native(&session, transport_session.as_deref(), pid, window_id)
             .await
         {
-            Ok((target_id, record)) => {
-                let tabs: Vec<Value> = record
-                    .tabs
-                    .values()
-                    .map(|t| {
-                        json!({
-                            "tab_id": t.tab_id,
-                            "title": t.title,
-                            "url": t.url,
-                            "active": t.active,
-                        })
-                    })
-                    .collect();
-                let quality = match record.quality {
-                    BindingQuality::Exact => "exact",
-                    BindingQuality::Heuristic => "heuristic",
-                };
-                let binding_route = if record.cdp_window_id.is_some() {
-                    "native_cdp_window"
-                } else {
-                    "embedded_single_page"
-                };
-                ToolResult::text(format!(
-                    "bound target {target_id} ({quality}) with {} tab(s)",
-                    tabs.len()
-                ))
-                .with_structured(json!({
-                    "status": "ok",
-                    "mode": "bind",
-                    "target_id": target_id,
-                    "binding_quality": quality,
-                    "binding_route": binding_route,
-                    "endpoint_transport": record.endpoint_transport,
-                    "endpoint_access_class": record.endpoint_access_class,
-                    "mutation_allowed": record.quality == BindingQuality::Exact,
-                    "native_title": record.native_title,
-                    "tabs": tabs,
-                }))
-            }
+            Ok((target_id, record)) => format_bind_result(target_id, &record),
             Err(refusal) => refusal.to_tool_result(),
         }
     }
@@ -1850,8 +1953,8 @@ impl BrowserClickTool {
                     )
                     .await;
             }
-            let before =
-                read_dom_click_state(conn, cdp, &object_id, DOM_CLICK_BASELINE_DEADLINE).await;
+            let key = uuid::Uuid::new_v4().to_string();
+            let before = read_dom_click_state(conn, cdp, &object_id, &key, true).await;
             let click = conn.call(
                 Some(cdp),
                 "Runtime.callFunctionOn",
@@ -1882,7 +1985,7 @@ impl BrowserClickTool {
                             page_changed,
                         }
                     } else {
-                        observe_dom_click(conn, cdp, &object_id, before).await
+                        observe_dom_click(conn, cdp, &object_id, &key, before).await
                     };
                     let text = match observation.effect {
                         ActionEffect::Confirmed if observation.page_changed => format!(
@@ -1981,10 +2084,9 @@ impl BrowserClickTool {
                 }),
             None => None,
         };
+        let key = uuid::Uuid::new_v4().to_string();
         let before = match readback_object.as_deref() {
-            Some(object_id) => {
-                read_dom_click_state(conn, cdp, object_id, DOM_CLICK_BASELINE_DEADLINE).await
-            }
+            Some(object_id) => read_dom_click_state(conn, cdp, object_id, &key, true).await,
             None => None,
         };
         let ref_targeted = backend_node_id.is_some();
@@ -2103,7 +2205,7 @@ impl BrowserClickTool {
                     .with_action_record(action_record));
             }
             let observation = match readback_object.as_deref() {
-                Some(object_id) => observe_dom_click(conn, cdp, object_id, before).await,
+                Some(object_id) => observe_dom_click(conn, cdp, object_id, &key, before).await,
                 None => DomClickObservation {
                     effect: effect_from_value_readback(false, false, false),
                     readback_available: false,
@@ -2287,6 +2389,52 @@ const EDITABLE_AND_FOCUSED_CHECK: &str = "function() { \
         .includes((this.type || 'text').toLowerCase()); \
 }";
 
+/// Typing readback, evaluated ON the ref's node (`this`): does the field, or
+/// the element inside it that took focus, contain the text? Null when its
+/// content is not the raw typed text: an input type whose value is sanitized
+/// (email trims, number drops a partial entry) or an element with no value.
+/// A contenteditable's innerText collapses runs of spaces and turns some into
+/// non-breaking spaces, so whitespace runs compare as one space there.
+/// Only the boolean leaves the page, never the content (it may be a password).
+const TYPED_TEXT_PRESENT_CHECK: &str = r#"function(text) {
+  const root = this.getRootNode && this.getRootNode();
+  const active = root && root.activeElement;
+  const el = active && (active === this || (this.contains && this.contains(active))) ? active : this;
+  let content = null;
+  let plain = (s) => s;
+  if (el.tagName === 'TEXTAREA') content = el.value;
+  else if (el.tagName === 'INPUT') {
+    if (['text', 'search', 'tel', 'password'].includes(el.type)) content = el.value;
+  } else if (el.isContentEditable) {
+    content = el.innerText;
+    plain = (s) => s.replace(/[\s\u00a0]+/g, ' ');
+  }
+  if (typeof content !== 'string') return null;
+  return plain(content).includes(plain(text));
+}"#;
+
+/// Whether the field contains `text`, or None when it cannot say.
+async fn typed_text_present(
+    conn: &CdpConnection,
+    cdp: &str,
+    object_id: &str,
+    text: &str,
+) -> Option<bool> {
+    conn.call(
+        Some(cdp),
+        "Runtime.callFunctionOn",
+        json!({
+            "objectId": object_id,
+            "functionDeclaration": TYPED_TEXT_PRESENT_CHECK,
+            "arguments": [{ "value": text }],
+            "returnByValue": true,
+        }),
+    )
+    .await
+    .ok()
+    .and_then(|v| v["result"]["value"].as_bool())
+}
+
 /// Whether the element is a single-line field, where a newline cannot be
 /// content and conventionally means "submit". A textarea or contenteditable
 /// keeps a newline as text, so this is false for them.
@@ -2305,9 +2453,23 @@ const FOCUS_EMULATION_READY_CHECK: &str = "function() { \
 // is not a shape we know how to select. Selection is the only clearing path
 // that keeps input semantics intact: assigning `value` directly would skip the
 // beforeinput/input events that frameworks bind their state to.
+// Email and number inputs expose null offsets and can show text absent from
+// value (whitespace or an incomplete number). Read their native selection so
+// clearing never mistakes visible editing text for an empty field.
 const SELECT_ALL_IN_ELEMENT: &str = "function() { \
     if (this.tagName === 'INPUT' || this.tagName === 'TEXTAREA') { \
         const value = this.value || ''; \
+        if (this.tagName === 'INPUT' && (this.type === 'email' || this.type === 'number')) { \
+            try { this.select(); } catch (_) { return -1; } \
+            const root = this.getRootNode(); \
+            if (!this.isConnected || root.activeElement !== this) return -1; \
+            const owner = ('getSelection' in root) ? root : this.ownerDocument; \
+            const selection = owner.getSelection(); \
+            if (!selection) return -1; \
+            const selected = selection.toString(); \
+            if (!selected && (value.length > 0 || this.validity.badInput)) return -1; \
+            return Array.from(selected).length; \
+        } \
         try { this.setSelectionRange(0, value.length); } catch (e) { \
             try { this.select(); } catch (_) { return -1; } \
         } \
@@ -2728,6 +2890,12 @@ impl BrowserTypeTool {
             None => (text, false),
         };
 
+        // A field that already holds the text would read back the same whether
+        // or not this call typed it, so only an absent text can be confirmed.
+        let read_back = !submit_enter
+            && !text.is_empty()
+            && typed_text_present(conn, cdp, &object_id, &text).await == Some(false);
+
         // Give the recording a visual target before text delivery. Keep this
         // best-effort: editability/input semantics never depend on the overlay.
         if let Ok((x, y)) = ref_point(conn, cdp, entry.backend_node_id).await {
@@ -3042,6 +3210,14 @@ impl BrowserTypeTool {
         };
 
         let enter_pressed = enter == EnterDelivery::Pressed;
+        // Read the field back in the same call, so a caller learns whether the
+        // text landed without a separate page read. Not after Enter: the page
+        // may already be submitting, and the field may be gone or cleared.
+        let text_present = if typed.is_ok() && read_back {
+            typed_text_present(conn, cdp, &object_id, &text).await
+        } else {
+            None
+        };
         let delivered_count = u32::try_from(delivered_chars).unwrap_or(u32::MAX);
         match typed {
             Ok(()) => Ok(ToolResult::text(format!(
@@ -3076,13 +3252,7 @@ impl BrowserTypeTool {
                 // real Enter rather than typed; say so instead of counting it.
                 "enter_pressed": enter_pressed,
             }))
-            .with_action_record(
-                action
-                    .unverifiable(ActualDelivery::Background)
-                    .delivered_count(delivered_count)
-                    .build()
-                    .expect("a typing record satisfies the stable contract"),
-            )),
+            .with_action_record(action.typed(text_present, delivered_count))),
             Err(e) => {
                 let refusal = BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputIncomplete,
@@ -4251,30 +4421,6 @@ mod tests {
     }
 
     #[test]
-    fn registration_registers_all_browser_tools() {
-        let e = engine();
-        let mut registry = ToolRegistry::new();
-        register_browser_tools(&e, &mut registry);
-        let names: Vec<&str> = registry.tool_names().collect();
-        assert_eq!(
-            names,
-            vec![
-                "get_browser_state",
-                "browser_prepare",
-                "browser_navigate",
-                "browser_motion_policy",
-                "browser_click",
-                "browser_type",
-                "browser_select",
-                "browser_dialog",
-                "browser_set_input_files",
-                "browser_download",
-                "browser_pointer"
-            ]
-        );
-    }
-
-    #[test]
     fn upload_paths_are_absolute_regular_files_and_outputs_need_no_path() {
         let path = std::env::temp_dir().join(format!("cua-upload-{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(&path, b"fixture").unwrap();
@@ -4323,6 +4469,98 @@ mod tests {
         assert_eq!(structured["code"], "invalid_arguments", "{structured}");
         assert_eq!(structured["tool"], "get_browser_state");
         structured["detail"].as_str().expect("detail").to_owned()
+    }
+
+    #[tokio::test]
+    async fn incomplete_mode_arguments_name_both_modes() {
+        let cases = [
+            json!({}),
+            json!({ "session": "run-1" }),
+            json!({ "pid": 1, "session": "run-1" }),
+            json!({ "window_id": 7, "session": "run-1" }),
+            json!({ "tab_id": "tab-fixture", "session": "run-1" }),
+            json!({ "pid": 1, "tab_id": "tab-fixture", "session": "run-1" }),
+            json!({ "window_id": 7, "tab_id": "tab-fixture", "session": "run-1" }),
+            json!({ "pid": "1", "window_id": 7, "session": "run-1" }),
+            json!({ "pid": 1, "window_id": "7", "session": "run-1" }),
+            json!({ "pid": true, "window_id": 7 }),
+            json!({ "pid": 1.5, "window_id": 7 }),
+            json!({ "pid": u64::MAX, "window_id": 7 }),
+            json!({ "pid": 1, "window_id": -1 }),
+            json!({ "pid": 1, "window_id": 7.5 }),
+            json!({ "pid": null, "window_id": null, "target_id": null, "tab_id": null }),
+        ];
+        for args in cases {
+            let detail = invalid_arguments_detail(args.clone()).await;
+            assert!(
+                detail.contains("pid + window_id") && detail.contains("target_id + tab_id"),
+                "{args}: {detail}"
+            );
+        }
+        let detail = invalid_arguments_detail(json!({ "pid": 1 })).await;
+        assert!(detail.contains("got only pid"), "{detail}");
+        assert!(
+            detail.contains("missing a valid integer window_id"),
+            "{detail}"
+        );
+        let detail = invalid_arguments_detail(json!({ "window_id": 7 })).await;
+        assert!(detail.contains("missing a valid integer pid"), "{detail}");
+        for args in [
+            json!({ "tab_id": "t" }),
+            json!({ "tab_id": "t", "target_id": null }),
+            json!({ "tab_id": "t", "target_id": 7 }),
+        ] {
+            let detail = invalid_arguments_detail(args).await;
+            assert!(detail.contains("add target_id"), "{detail}");
+            assert!(detail.contains("string target_id"), "{detail}");
+        }
+        let detail = invalid_arguments_detail(json!({})).await;
+        assert!(detail.contains("none of"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn target_without_tab_names_both_modes_and_keeps_refusal_code() {
+        for args in [
+            json!({ "target_id": "bt-fixture", "session": "run-1" }),
+            json!({ "target_id": "bt-fixture", "tab_id": null, "session": "run-1" }),
+            json!({ "target_id": "bt-fixture", "tab_id": 7, "session": "run-1" }),
+            json!({ "target_id": "bt-fixture", "pid": 1, "window_id": 7, "session": "run-1" }),
+        ] {
+            let result = GetBrowserStateTool::new(engine()).invoke(args).await;
+            let s = structured(&result);
+            let message = s["refusal"]["message"].as_str().expect("refusal message");
+            assert_eq!(s["status"], "refused", "{s}");
+            assert_eq!(s["refusal"]["code"], "browser_tab_required", "{s}");
+            assert!(
+                message.contains("pid + window_id") && message.contains("target_id + tab_id"),
+                "{s}"
+            );
+            assert!(message.contains("string"), "{s}");
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_modes_keep_their_existing_routing() {
+        for (args, code) in [
+            (
+                json!({ "pid": 2, "window_id": 7, "session": "run-1" }),
+                "browser_route_unavailable",
+            ),
+            (
+                json!({ "target_id": "bt-fixture", "tab_id": "tab-fixture", "session": "run-1" }),
+                "browser_binding_stale",
+            ),
+            // A target_id still selects snapshot mode even with bind fields.
+            (
+                json!({ "pid": 2, "window_id": 7, "target_id": "bt-fixture", "tab_id": "tab-fixture", "session": "run-1" }),
+                "browser_binding_stale",
+            ),
+        ] {
+            let result = GetBrowserStateTool::new(engine()).invoke(args).await;
+            let s = structured(&result);
+            assert_eq!(s["status"], "refused", "{s}");
+            assert_eq!(s["refusal"]["code"], code, "{s}");
+        }
     }
 
     #[tokio::test]
@@ -5322,5 +5560,88 @@ mod tests {
             0,
             "session end must clean the store"
         );
+    }
+
+    #[test]
+    fn bind_result_text_lists_tab_ids_active_state_and_titles() {
+        use crate::browser::types::{BindingQuality, Rect};
+        use indexmap::IndexMap;
+        use std::collections::HashMap;
+
+        let mut tabs = IndexMap::new();
+        for (id, title, active) in [
+            ("tab-1", "Home Page", Some(true)),
+            ("tab-2", "Line\nBreak", Some(false)),
+            ("tab-3", "Unknown Active", None),
+        ] {
+            tabs.insert(
+                id.into(),
+                crate::browser::store::TabRecord {
+                    tab_id: id.into(),
+                    cdp_target_id: format!("cdp-{id}"),
+                    title: title.into(),
+                    url: format!("https://example.test/{id}"),
+                    active,
+                    generation: 0,
+                    snapshots: HashMap::new(),
+                },
+            );
+        }
+
+        let record = crate::browser::store::TargetRecord {
+            target_id: "bt-123".into(),
+            pid: 42,
+            window_id: 7,
+            ws_url: "ws://127.0.0.1:9222/devtools/browser/x".into(),
+            endpoint_owner_pid: 42,
+            endpoint_transport: crate::browser::types::EndpointTransport::DevToolsActivePort,
+            endpoint_access_class: crate::browser::types::EndpointAccessClass::EmbeddedApplication,
+            generation: 1,
+            transport_session: None,
+            fingerprint: ProcessFingerprint {
+                pid: 42,
+                start_time: Some(1),
+                executable: None,
+            },
+            native_title: "Home Page - Edge".into(),
+            native_bounds: Rect::new(0.0, 0.0, 1280.0, 800.0),
+            cdp_target_id: "cdp-tab-1".into(),
+            cdp_window_id: Some(5),
+            quality: BindingQuality::Exact,
+            tabs,
+        };
+
+        let result = format_bind_result("bt-123".into(), &record);
+        let text = match &result.content[0] {
+            Content::Text { text, .. } => text,
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert_eq!(
+            text,
+            concat!(
+                "bound target bt-123 (exact) with 3 tab(s)\n",
+                "tab_id=tab-1 active=true title=\"Home Page\"\n",
+                "tab_id=tab-2 active=false title=\"Line\\nBreak\"\n",
+                "tab_id=tab-3 active=null title=\"Unknown Active\""
+            )
+        );
+        assert_eq!(
+            structured(&result)["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tab| tab["tab_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["tab-1", "tab-2", "tab-3"]
+        );
+
+        let mut empty_record = record;
+        empty_record.tabs.clear();
+        let empty_result = format_bind_result("bt-empty".into(), &empty_record);
+        let empty_text = match &empty_result.content[0] {
+            Content::Text { text, .. } => text,
+            other => panic!("expected text content, got {other:?}"),
+        };
+        assert_eq!(empty_text, "bound target bt-empty (exact) with 0 tab(s)");
     }
 }

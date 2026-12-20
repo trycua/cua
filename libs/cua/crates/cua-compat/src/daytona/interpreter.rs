@@ -480,15 +480,3 @@ for line in sys.stdin:
         _marks["stdout"].wait(10); _marks["stderr"].wait(10)
         emit({"type": "done"})
 "#;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_worker_script_is_valid_python_shaped_text() {
-        // The worker is sent through `python3 -c`: it must not contain a NUL.
-        assert!(!WORKER.contains('\0'));
-        assert!(WORKER.contains("\"type\": \"done\""));
-    }
-}

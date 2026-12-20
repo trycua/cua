@@ -96,7 +96,10 @@ function validateElements(value: unknown): CompactElement[] {
     if (!exactKeys(raw, ['label', 'role_class', 'state'])) {
       throw new Error('element may contain only role_class, label, and state');
     }
-    if (typeof raw.role_class !== 'string' || !(ROLE_CLASSES as readonly string[]).includes(raw.role_class)) {
+    if (
+      typeof raw.role_class !== 'string' ||
+      !(ROLE_CLASSES as readonly string[]).includes(raw.role_class)
+    ) {
       throw new Error('element role_class is not a supported role class');
     }
     if (typeof raw.state !== 'string' || !ELEMENT_STATES.has(raw.state)) {
@@ -243,9 +246,7 @@ export function validateRequest(value: unknown): ValidatedRequest {
       ...('selected_id' in raw
         ? { selected_id: identifier(raw.selected_id, 'history selected_id') }
         : {}),
-      ...('outcome' in raw
-        ? { outcome: boundedString(raw.outcome, 'history outcome', 128) }
-        : {}),
+      ...('outcome' in raw ? { outcome: boundedString(raw.outcome, 'history outcome', 128) } : {}),
     };
   });
 
@@ -342,8 +343,7 @@ export async function chooseRequest(
   let result: ProviderChoice;
   if (options.mock) {
     const selectedId =
-      Object.keys(criteria).find((id) => id !== 'reobserve' && id !== 'abstain') ??
-      'reobserve';
+      Object.keys(criteria).find((id) => id !== 'reobserve' && id !== 'abstain') ?? 'reobserve';
     result = {
       selectedId,
       model: 'mock',

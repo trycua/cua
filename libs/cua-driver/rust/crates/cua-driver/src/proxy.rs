@@ -12,13 +12,15 @@
 //! private service explicitly. The MCP client never sees that ownership
 //! boundary — it receives the same JSON-RPC envelope.
 //!
-//! Why this lives in `cua-driver` and not `mcp-server`:
-//!   `cua_driver_core::server` defines the shared JSON-RPC protocol. The
-//!   proxy speaks that protocol on the client side, while the server side is the daemon's
-//!   line-delimited JSON UDS protocol, owned by `crate::serve`.
-//!   Putting the proxy here avoids `mcp-server → cua-driver` reverse
-//!   coupling.
+//! v1 carries requests, replies and events on one connection. The
+//! unversioned control socket + one-shot calls below only support released
+//! daemons. Neither path retries a possibly executed tool call.
 
+pub(crate) mod stream;
+
+use cua_driver_core::ipc::lanes::{Client, Surface};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use cua_driver_core::mcp_wire::{self, ProtocolSession};
@@ -31,9 +33,7 @@ use cua_driver_core::server::{
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::{debug, error, warn};
 
-use crate::serve::{
-    is_daemon_listening, send_request, DaemonRequest, DaemonResponse, ToolObservationOrigin,
-};
+use crate::serve::{send_request, DaemonRequest, DaemonResponse, ToolObservationOrigin};
 
 /// Run stdio MCP directly over an SDK-owned runtime.
 ///
@@ -45,12 +45,8 @@ pub async fn run_direct(
     driver: Arc<cua_driver_sdk::CuaDriver>,
     text_only: bool,
 ) -> anyhow::Result<()> {
-    // Direct stdio is an action endpoint just like `serve`; enforce the same
-    // admin lock, bounded-manifest approval/expiry, and legacy-approval
-    // consistency before the first request can be read.
-    cua_driver_core::authorization::validate_startup_authorization()?;
-    validate_configured_policy()?;
-    let sdk = crate::sdk_adapter::SdkAdapter::load(driver.clone()).await?;
+    let direct = DirectTransport::open(driver).await?;
+    let sdk = direct.sdk.clone();
     if crate::mcp_envelope::configured()? {
         let result = crate::mcp_envelope::run(
             sdk.clone(),
@@ -68,20 +64,6 @@ pub async fn run_direct(
     let mut line = String::new();
     let mut session_observed = false;
     let mut protocol_session = ProtocolSession::default();
-    let transport_session = format!("mcp-{}", uuid::Uuid::new_v4());
-    struct DirectTransportCleanup {
-        sdk: Arc<crate::sdk_adapter::SdkAdapter>,
-        transport_session: String,
-    }
-    impl Drop for DirectTransportCleanup {
-        fn drop(&mut self) {
-            self.sdk.end_transport_sessions(&self.transport_session);
-        }
-    }
-    let _cleanup = DirectTransportCleanup {
-        sdk: sdk.clone(),
-        transport_session: transport_session.clone(),
-    };
 
     loop {
         line.clear();
@@ -98,19 +80,8 @@ pub async fn run_direct(
                 Response::parse_error()
             }
             Ok(request) if request.is_notification() => continue,
-            Ok(mut request) => {
-                let admission = protocol_session.validate(&request).and_then(|era| {
-                    if request.method == "tools/call" {
-                        mcp_wire::validate_tool_call(
-                            &request,
-                            request.id.clone().unwrap_or_default(),
-                            era,
-                            &sdk.tools_list(),
-                        )?;
-                    }
-                    Ok(era)
-                });
-                if let Err(response) = admission {
+            Ok(request) => {
+                if let Err(response) = protocol_session.validate(&request) {
                     writer
                         .write_all(serde_json::to_string(&response)?.as_bytes())
                         .await?;
@@ -118,47 +89,13 @@ pub async fn run_direct(
                     writer.flush().await?;
                     continue;
                 }
-                if text_only {
-                    cua_driver_core::text_only::prepare_tool_call(&mut request, &sdk.tools_list());
-                }
-                apply_direct_session_identity(&mut request, &transport_session);
                 let initialize_metadata = (!session_observed)
                     .then(|| request.initialize_metadata())
                     .flatten();
-                let session_context = request.tool_call().ok().and_then(|call| {
-                    sdk.begin_tool_call(
-                        &call.name,
-                        &call.args,
-                        cua_driver_core::session::SessionTransport::McpStdio,
-                        cua_driver_core::session::SessionClientKind::Mcp,
-                    )
-                });
-                let timer = tool_observation_timer(
-                    &request,
-                    |name| sdk.is_known_tool(name),
-                    StdioExecutionPath::DirectDaemon,
-                );
-                let id = request.id.clone().unwrap_or(serde_json::Value::Null);
-                let mut response = cua_driver_core::server::handle_request_with_transport_session(
-                    request,
-                    id,
-                    sdk.as_ref(),
-                    &transport_session,
-                )
-                .await;
-                if text_only {
-                    cua_driver_core::text_only::strip_images(&mut response);
-                }
+                let response = direct.call(request, text_only).await;
                 if let Some(metadata) = initialize_metadata {
                     observe_proxy_session_started(metadata);
                     session_observed = true;
-                }
-                if let Some(timer) = timer {
-                    let outcome = timer.finish(&response);
-                    if let Some(context) = session_context {
-                        context.complete(&outcome);
-                    }
-                    observe_proxy_tool_completed(outcome);
                 }
                 response
             }
@@ -176,13 +113,177 @@ pub async fn run_direct(
     sdk.shutdown().await.map_err(anyhow::Error::msg)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Registry {
+    Mcp { text_only: bool },
+    Cli,
+}
+
+/// The canonical registry behind one stdio connection. Every request gets
+/// this connection's session identity and observations. Dropping it ends
+/// the sessions the connection created.
+pub(crate) struct DirectTransport {
+    pub sdk: Arc<crate::sdk_adapter::SdkAdapter>,
+    session: String,
+}
+
+impl DirectTransport {
+    pub async fn open(driver: Arc<cua_driver_sdk::CuaDriver>) -> anyhow::Result<Self> {
+        // Direct stdio is an action endpoint just like `serve`; enforce the same
+        // admin lock, bounded-manifest approval/expiry, and legacy-approval
+        // consistency before the first request can be read.
+        cua_driver_core::authorization::validate_startup_authorization()?;
+        validate_configured_policy()?;
+        Ok(Self {
+            sdk: crate::sdk_adapter::SdkAdapter::load(driver).await?,
+            session: format!("mcp-{}", uuid::Uuid::new_v4()),
+        })
+    }
+
+    /// Attach a fresh transport session to an already-loaded daemon adapter.
+    pub fn from_adapter(sdk: Arc<crate::sdk_adapter::SdkAdapter>) -> Self {
+        Self {
+            sdk,
+            session: format!("mcp-{}", uuid::Uuid::new_v4()),
+        }
+    }
+
+    /// The connection's transport session id.
+    pub fn transport(&self) -> &str {
+        &self.session
+    }
+
+    /// Run one admitted request as a call on this connection.
+    pub async fn call(&self, mut request: Request, text_only: bool) -> Response {
+        let sdk = &self.sdk;
+        if text_only {
+            cua_driver_core::text_only::prepare_tool_call(&mut request, sdk.inventory());
+        }
+        apply_direct_session_identity(&mut request, &self.session);
+        let id = request.id.clone().unwrap_or_default();
+        let admitted = match cua_driver_core::server::admit_request(request, id, sdk.as_ref()) {
+            Ok(admitted) => admitted,
+            Err(response) => return response,
+        };
+        let request = admitted.request();
+        let session_context = request.tool_call().ok().and_then(|call| {
+            sdk.begin_tool_call(
+                &call.name,
+                &call.args,
+                cua_driver_core::session::SessionTransport::McpStdio,
+                cua_driver_core::session::SessionClientKind::Mcp,
+            )
+        });
+        let timer = tool_observation_timer(
+            request,
+            |name| sdk.is_known_tool(name),
+            StdioExecutionPath::DirectDaemon,
+        );
+        let mut response = admitted.dispatch(Some(&self.session)).await;
+        if text_only {
+            cua_driver_core::text_only::strip_images(&mut response);
+        }
+        if let Some(timer) = timer {
+            let outcome = timer.finish(&response);
+            if let Some(context) = session_context {
+                context.complete(&outcome);
+            }
+            observe_proxy_tool_completed(outcome);
+        }
+        response
+    }
+
+    /// The daemon owns admission, tool observations, the session and all
+    /// authorization. No client-supplied identity can reach the dispatcher.
+    pub(crate) async fn daemon_call(&self, mut request: Request, registry: Registry) -> Response {
+        let text_only = matches!(registry, Registry::Mcp { text_only: true });
+        let id = request.id.clone().unwrap_or_default();
+        let inventory = self.sdk.inventory();
+        if text_only {
+            cua_driver_core::text_only::prepare_tool_call(&mut request, inventory);
+        }
+        let Ok(mut call) = request.tool_call() else {
+            return Response::error(id, -32602, "Invalid tool call");
+        };
+        cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
+        let cli = matches!(registry, Registry::Cli);
+        // Match released CLI ownership: explicit labels persist across
+        // processes, anonymous calls have a disposable connection owner.
+        let named = cli
+            && call
+                .args
+                .get("session")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| !name.is_empty() && name != "default");
+        let owner = if named { "cli-explicit" } else { &self.session };
+        let result = crate::serve::invoke_daemon_tool(
+            &self.sdk,
+            DaemonRequest {
+                method: "call".into(),
+                name: Some(call.name.clone()),
+                args: Some(call.args),
+                session_id: Some(owner.to_owned()),
+                observation_origin: Some(if cli {
+                    ToolObservationOrigin::Direct
+                } else {
+                    ToolObservationOrigin::McpProxy
+                }),
+                client_kind: cli.then_some(cua_driver_core::daemon::DaemonClientKind::Cli),
+            },
+        )
+        .await;
+        if cli {
+            // DirectTransport::drop owns anonymous cleanup. An ordinary
+            // CLI exits after its receipt, but a persistent caller can use
+            // more than one command without hitting its own tombstone.
+            return if result.ok {
+                Response::ok(id, result.result.unwrap_or_default())
+            } else {
+                Response::error(
+                    id,
+                    i64::from(result.exit_code.unwrap_or(1)),
+                    result.error.unwrap_or_default(),
+                )
+            };
+        }
+        let mut reply = proxy_tool_result_response(
+            id,
+            daemon_response_to_tool_result(
+                &call.name,
+                result,
+                proxy_output_schema(inventory, &call.name),
+            ),
+        );
+        if text_only {
+            cua_driver_core::text_only::strip_images(&mut reply);
+        }
+        reply
+    }
+}
+
+impl Drop for DirectTransport {
+    fn drop(&mut self) {
+        self.sdk.end_transport_sessions(&self.session);
+    }
+}
+
 pub(crate) fn apply_direct_session_identity(request: &mut Request, transport_session: &str) {
-    let Some(arguments) = request
+    if let Some(arguments) = request
         .params
         .as_mut()
         .and_then(|params| params.get_mut("arguments"))
-        .and_then(serde_json::Value::as_object_mut)
-    else {
+    {
+        stamp_direct_session_identity(arguments, transport_session);
+    }
+}
+
+/// Mark tool arguments as a call on one direct stdio connection. The call
+/// acts for its own `session` label, else for the connection.
+pub(crate) fn stamp_direct_session_identity(
+    arguments: &mut serde_json::Value,
+    transport_session: &str,
+) {
+    let Some(arguments) = arguments.as_object_mut() else {
         return;
     };
     let effective = arguments
@@ -198,108 +299,104 @@ pub(crate) fn apply_direct_session_identity(request: &mut Request, transport_ses
     );
 }
 
-/// Run the MCP stdio proxy. Reads JSON-RPC lines from stdin, forwards
-/// the body of each `tools/list` / `tools/call` to the daemon at
-/// `socket_path`, and writes the daemon's response back as a proper
-/// JSON-RPC envelope.
-///
-/// Implements the core protocol's EOF, parse-error, notification, and
-/// response rules while forwarding method dispatch to the daemon.
-///
-/// Fails fast if the daemon isn't reachable, so MCP clients see a
-/// clear startup error instead of a "successful" handshake that
-/// advertises zero tools and then errors on every call. Matches
-/// Swift `makeProxy`'s `fetchProxyToolList` pre-check.
-pub async fn run_proxy(socket_path: String, text_only: bool) -> anyhow::Result<()> {
+/// Select the session protocol before forwarding any action.
+pub async fn run_proxy(
+    socket_path: String,
+    text_only: bool,
+    grants: &[String],
+) -> anyhow::Result<()> {
     validate_configured_policy()?;
-    if !is_daemon_listening(&socket_path) {
-        anyhow::bail!(
-            "cua-driver-rs daemon not reachable on {socket_path}. Start it \
-             with `cua-driver permissions grant` and retry."
-        );
-    }
-    // A selected service may outlive the CLI package that launched this
-    // proxy. Refuse an incompatible contract before creating the control
-    // binding or forwarding any action.
-    let compatibility_client = cua_driver_sdk::CuaDriver::connect(Some(socket_path.clone()))?;
-    compatibility_client.metadata().await?;
+    check_compatibility(&socket_path).await?;
     if crate::mcp_envelope::configured()? {
         return crate::mcp_envelope::proxy(&socket_path).await;
     }
 
-    // Mint this MCP session's identity once at proxy startup. One proxy process
-    // == one MCP session; the daemon outlives it. We stamp this id on every
-    // forwarded request so the daemon can OWN and CLEAN UP this session's
-    // state (recording, config overrides) and tear it down on disconnect via
-    // a `session_end` signal. Dep-free `pid + start-nanos` is sufficient for
-    // daemon-local uniqueness over this proxy's lifetime (no `uuid` crate dep
-    // for one mint).
-    let session_id = mint_session_id();
-    debug!(session_id = %session_id, "proxy session minted");
+    let surface = Surface::Tools { text_only };
+    if let Some(client) = Client::connect(&socket_path, surface).await? {
+        return stream::relay(&socket_path, surface, client, grants).await;
+    }
 
-    // Open ONE long-lived "control" connection to the daemon and hold it open
-    // for this proxy's entire lifetime (separate from the per-call connections
-    // that `send_request` opens and closes per tool call). It sends a single
-    // `session_begin` line and then parks reading — it never writes again and
-    // never closes until this process dies.
-    //
-    // This is the reaper: when the proxy exits (graceful stdin EOF) OR is
-    // SIGKILLed/crashes, the kernel closes this socket; the daemon's
-    // per-connection reader hits EOF and fires `session_end` for `session_id`,
-    // tearing down every piece of state this session owns (overlay cursor,
-    // config overrides, recording). Liveness is connection-based, so an
-    // alive-but-idle session — one issuing zero tool calls — is never reaped:
-    // its control connection stays parked open.
-    //
-    // The daemon must acknowledge `session_begin` before the proxy accepts tool
-    // calls. Besides lifecycle cleanup, that registered control channel is the
-    // trust boundary used by destructive `browser_prepare` calls.
-    let (control_ready_tx, control_ready_rx) = tokio::sync::oneshot::channel();
-    let control = run_control_connection(socket_path.clone(), session_id.clone(), control_ready_tx);
-    tokio::pin!(control);
-    supervise_control_connection(&mut control, async {
-        tokio::time::timeout(std::time::Duration::from_secs(4), control_ready_rx)
-            .await
-            .map_err(|_| anyhow::anyhow!("daemon did not acknowledge the MCP control session"))?
-            .map_err(|_| anyhow::anyhow!("daemon control session closed before acknowledgement"))
-    })
-    .await?;
-
-    // Cache the tool list once at startup. The daemon's registry is
-    // static for the lifetime of the daemon, so polling on every
-    // `tools/list` would waste a round-trip per call. Swift does the
-    // same caching in `fetchProxyToolList`.
-    let (cached_tools_list, daemon_observes_tool_calls) =
-        fetch_tools_list_from_daemon(&socket_path, &session_id)?;
-    let cached_tools_list = Arc::new(cached_tools_list);
-
-    let stdin = tokio::io::stdin();
-    let stdout = tokio::io::stdout();
-    supervise_control_connection(
-        &mut control,
-        run_proxy_io(
-            BufReader::new(stdin),
-            tokio::io::BufWriter::new(stdout),
-            &socket_path,
-            &cached_tools_list,
-            &session_id,
-            daemon_observes_tool_calls,
-            text_only,
-        ),
+    let session = DaemonSession::open(&socket_path).await?;
+    run_proxy_io(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::BufWriter::new(tokio::io::stdout()),
+        &socket_path,
+        session,
+        text_only,
+        || async {
+            let path = socket_path.clone();
+            let grants = grants.to_vec();
+            tokio::task::spawn_blocking(move || {
+                crate::cli::ensure_mcp_daemon(&path, &grants, |_, _, _| {})
+            })
+            .await??;
+            check_compatibility(&socket_path).await?;
+            DaemonSession::open(&socket_path).await
+        },
     )
     .await
 }
 
-/// Keep the MCP transport alive only while its daemon-owned identity is live.
-/// Dropping the scoped control future also closes its socket on stdin EOF,
-/// startup failure, or cancellation; no detached task can retain the session.
+async fn check_compatibility(socket_path: &str) -> anyhow::Result<()> {
+    // A selected service may outlive the CLI package that launched this
+    // proxy. Refuse an incompatible contract before creating the control
+    // binding or forwarding any action.
+    cua_driver_sdk::CuaDriver::connect(Some(socket_path.to_owned()))?
+        .metadata()
+        .await?;
+    Ok(())
+}
+
+/// All daemon-owned state is replaced together after a disconnect. The
+/// control socket owns the session lifetime, including cleanup on stdin EOF.
+struct DaemonSession {
+    id: String,
+    tools: Arc<serde_json::Value>,
+    observes_calls: bool,
+    control: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl DaemonSession {
+    async fn open(socket_path: &str) -> anyhow::Result<Self> {
+        let session_id = mint_session_id();
+        let (control_ready_tx, control_ready_rx) = tokio::sync::oneshot::channel();
+        let mut control = Box::pin(run_control_connection(
+            socket_path.to_owned(),
+            session_id.clone(),
+            control_ready_tx,
+        ));
+        supervise_control_connection(&mut control, async {
+            tokio::time::timeout(std::time::Duration::from_secs(4), control_ready_rx)
+                .await
+                .map_err(|_| anyhow::anyhow!("daemon did not acknowledge the MCP control session"))?
+                .map_err(|_| {
+                    anyhow::anyhow!("daemon control session closed before acknowledgement")
+                })
+        })
+        .await?;
+
+        let path = socket_path.to_owned();
+        let id = session_id.clone();
+        let (tools, observes_calls) = supervise_control_connection(&mut control, async {
+            tokio::task::spawn_blocking(move || fetch_tools_list_from_daemon(&path, &id)).await?
+        })
+        .await?;
+        Ok(Self {
+            id: session_id,
+            tools: Arc::new(tools),
+            observes_calls,
+            control: Some(control),
+        })
+    }
+}
+
 async fn supervise_control_connection<T>(
     control: impl std::future::Future<Output = ()>,
     work: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
     tokio::select! {
         biased;
-        _ = control => anyhow::bail!("daemon control session closed; reconnect the MCP client"),
+        _ = control => anyhow::bail!("daemon control session closed during setup"),
         result = work => result,
     }
 }
@@ -309,29 +406,40 @@ async fn supervise_control_connection<T>(
 /// A clean reader EOF must return `Ok(())` promptly. The caller then drops the
 /// persistent control connection, allowing the daemon to reap the MCP session
 /// and its recording, preview, and overlay state (issue #2002).
-async fn run_proxy_io<R, W>(
-    mut reader: R,
+async fn run_proxy_io<R, W, F>(
+    reader: R,
     mut writer: W,
     socket_path: &str,
-    cached_tools_list: &Arc<serde_json::Value>,
-    session_id: &str,
-    daemon_observes_tool_calls: bool,
+    mut session: DaemonSession,
     text_only: bool,
+    mut reconnect: impl FnMut() -> F,
 ) -> anyhow::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
+    F: Future<Output = anyhow::Result<DaemonSession>>,
 {
-    let mut line = String::new();
+    let mut lines = reader.lines();
     let mut session_observed = false;
     let mut protocol_session = ProtocolSession::default();
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            break; // EOF — MCP client disconnected (stdin closed).
-        }
+        // next_line is cancellation safe: losing control in the middle of
+        // a JSON frame must not discard its prefix. Prefer EOF over a queued
+        // request so it never gets dispatched under an ended identity.
+        let line = if let Some(control) = &mut session.control {
+            tokio::select! {
+                biased;
+                () = control => {
+                    session.control = None;
+                    continue;
+                }
+                line = lines.next_line() => line?,
+            }
+        } else {
+            lines.next_line().await?
+        };
+        let Some(line) = line else { break };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -347,23 +455,37 @@ where
                 // Notifications are intentionally dropped by the stdio adapter.
                 continue;
             }
-            Ok(mut req) => {
-                let admission = protocol_session.validate(&req).and_then(|era| {
-                    mcp_wire::validate_tool_call(
-                        &req,
-                        req.id.clone().unwrap_or_default(),
-                        era,
-                        cached_tools_list,
-                    )?;
-                    Ok(era)
-                });
-                if let Err(response) = admission {
-                    writer
-                        .write_all(serde_json::to_string(&response)?.as_bytes())
-                        .await?;
-                    writer.write_all(b"\n").await?;
-                    writer.flush().await?;
-                    continue;
+            Ok(mut req) => 'request: {
+                let era = match protocol_session.validate(&req) {
+                    Ok(era) => era,
+                    Err(response) => break 'request response,
+                };
+                // Local metadata requests can still be served during an outage.
+                // Never replay a dispatched call: its side effects may have run.
+                if session.control.is_none()
+                    && matches!(req.method.as_str(), "tools/list" | "tools/call")
+                {
+                    match reconnect().await {
+                        Ok(new_session) => session = new_session,
+                        Err(error) => {
+                            break 'request Response::error(
+                                req.id.unwrap_or_default(),
+                                -32603,
+                                format!("reconnecting to daemon: {error}"),
+                            );
+                        }
+                    }
+                }
+                let cached_tools_list = &session.tools;
+                let session_id = &session.id;
+                let daemon_observes_tool_calls = session.observes_calls;
+                if let Err(response) = mcp_wire::validate_tool_call(
+                    &req,
+                    req.id.clone().unwrap_or_default(),
+                    era,
+                    cached_tools_list,
+                ) {
+                    break 'request response;
                 }
                 if text_only {
                     cua_driver_core::text_only::prepare_tool_call(&mut req, cached_tools_list);
@@ -398,6 +520,7 @@ where
                 let mut response = handle_proxy_request(
                     req,
                     id,
+                    era,
                     socket_path,
                     cached_tools_list,
                     session_id,
@@ -434,14 +557,6 @@ where
         writer.flush().await?;
     }
 
-    // Reached on a clean stdin EOF (the `n == 0` break above) — the normal
-    // "MCP client disconnected" seam. Session teardown is NO LONGER done here:
-    // it's fully subsumed by the persistent control connection spawned at
-    // startup. On any proxy exit — graceful stdin EOF (this path), an I/O
-    // error propagated via `?`, OR a SIGKILL/crash — the kernel closes the
-    // control socket, the daemon's reader hits EOF, and it fires
-    // `session_end(session_id)` once (idempotent). That single path reliably
-    // covers the ungraceful-death case the old best-effort exit hook missed.
     Ok(())
 }
 
@@ -467,9 +582,7 @@ fn proxy_knows_tool(cached_tools_list: &serde_json::Value, name: &str) -> bool {
 /// `session_begin` and fires `session_end` when this connection EOFs — which
 /// the kernel triggers on proxy exit AND on kill -9.
 ///
-/// On EOF/error (daemon-side close, broken pipe), this future completes and
-/// its supervisor closes the MCP proxy. Per-call connections must never keep
-/// serving the ended identity. Startup connection failures follow the same path.
+/// EOF invalidates this identity. The stdio loop reconnects on demand.
 async fn run_control_connection(
     socket_path: String,
     session_id: String,
@@ -776,25 +889,19 @@ fn daemon_owns_tool_observation(result: &serde_json::Value) -> bool {
 /// `cua_driver_core::server::handle_request`:
 /// - `initialize` → static `initialize_result()` (same envelope as the core
 ///   protocol server; the daemon's identity is hidden from the MCP client).
-/// - `tools/list` → return the cached daemon tool list.
+/// - `tools/list` → fetch the current daemon tool list.
 /// - `tools/call` → forward to the daemon and reshape the response into MCP's
 ///   `CallTool.Result`.
 /// - other → method-not-found.
 async fn handle_proxy_request(
     req: Request,
     id: serde_json::Value,
+    era: mcp_wire::ProtocolEra,
     socket_path: &str,
     cached_tools_list: &Arc<serde_json::Value>,
     session_id: &str,
     daemon_observes_tool_calls: bool,
 ) -> Response {
-    let era = match mcp_wire::classify_request(&req) {
-        Ok(era) => era,
-        Err(response) => return response,
-    };
-    if let Err(response) = mcp_wire::validate_tool_call(&req, id.clone(), era, cached_tools_list) {
-        return response;
-    }
     let method = req.method.clone();
     let response = if let Some(response) = mcp_wire::handle_metadata_request(&req, id.clone()) {
         response
@@ -827,7 +934,19 @@ async fn handle_proxy_tool_request(
             Response::ok(id, initialize_result())
         }
 
-        "tools/list" => Response::ok(id, (**cached_tools_list).clone()),
+        "tools/list" => {
+            let socket = socket_path.to_owned();
+            let session = session_id.to_owned();
+            match tokio::task::spawn_blocking(move || {
+                fetch_tools_list_from_daemon(&socket, &session)
+            })
+            .await
+            {
+                Ok(Ok((list, _))) => Response::ok(id, list),
+                Ok(Err(error)) => Response::error(id, -32603, error.to_string()),
+                Err(error) => Response::error(id, -32603, format!("listing daemon tools: {error}")),
+            }
+        }
 
         "tools/call" => match req.tool_call() {
             Err(e) => Response::error(id, -32602, format!("Invalid params: {e}")),
@@ -1001,9 +1120,14 @@ mod tests {
                 "resources/read",
                 json!({"uri":"skill://cua-driver/SKILL.md"}),
             ),
-            (4, "tools/call", json!({"name":"get_config","arguments":[]})),
             (
-                5,
+                4,
+                "skills/get",
+                json!({"uri":"skill://cua-driver/SKILL.md"}),
+            ),
+            (5, "tools/call", json!({"name":"get_config","arguments":[]})),
+            (
+                6,
                 "tools/call",
                 json!({"name":"unknown_tool","arguments":{"session":"must-not-start"}}),
             ),
@@ -1022,10 +1146,9 @@ mod tests {
             BufReader::new(input.as_slice()),
             &mut output,
             "unreachable-test-endpoint",
-            &inventory,
-            "modern-test",
+            test_session(inventory),
             false,
-            false,
+            unexpected_reconnect,
         )
         .await
         .unwrap();
@@ -1034,7 +1157,7 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(replies.len(), 5);
+        assert_eq!(replies.len(), 6);
         assert_eq!(
             replies[0]["result"]["supportedVersions"],
             json!(["2026-07-28"])
@@ -1047,11 +1170,16 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("---"));
-        for reply in &replies[..3] {
+        assert_eq!(
+            replies[3]["result"]["skill"], replies[1]["result"]["skills"][0],
+            "skills/get returns the listed entry"
+        );
+        for reply in &replies[..4] {
             assert_eq!(reply["result"]["resultType"], "complete");
+            assert_eq!(reply["result"]["ttlMs"], 0);
             assert_eq!(reply["result"]["cacheScope"], "private");
         }
-        for reply in &replies[3..] {
+        for reply in &replies[4..] {
             assert_eq!(reply["error"]["code"], -32602);
         }
     }
@@ -1061,21 +1189,48 @@ mod tests {
     /// returns one anyway.
     #[cfg(unix)]
     #[tokio::test]
-    async fn text_only_session_forwards_no_screenshot_request_and_returns_no_image() {
+    async fn reconnected_text_only_session_uses_fresh_identity_and_inventory() {
         use serde_json::json;
-        use tokio::io::AsyncReadExt as _;
 
         let directory = cua_driver_testkit::socket_tempdir().expect("temporary socket directory");
         let socket = directory.path().join("daemon.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind test daemon");
         let daemon = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept proxy call");
-            let mut request = Vec::new();
-            while !request.ends_with(b"\n") {
-                let mut byte = [0u8; 1];
-                stream.read_exact(&mut byte).await.expect("read call");
-                request.push(byte[0]);
-            }
+            let mut control = BufReader::new(listener.accept().await.unwrap().0);
+            let mut line = String::new();
+            control.read_line(&mut line).await.unwrap();
+            let begin: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(begin["method"], "session_begin");
+            assert_ne!(begin["session_id"], "test-session");
+            control
+                .get_mut()
+                .write_all(b"{\"ok\":true,\"result\":{\"session_begin\":true}}\n")
+                .await
+                .unwrap();
+
+            let mut list = BufReader::new(listener.accept().await.unwrap().0);
+            line.clear();
+            list.read_line(&mut line).await.unwrap();
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], "list");
+            assert_eq!(request["session_id"], begin["session_id"]);
+            let inventory = json!({"ok":true,"result":{"tools":[{
+                "name":"get_window_state",
+                "input_schema":{"type":"object","properties":{
+                    "pid":{"type":"integer"},
+                    "window_id":{"type":"integer"},
+                    "include_screenshot":{"type":"boolean"}
+                }}
+            }]}});
+            list.get_mut()
+                .write_all(format!("{inventory}\n").as_bytes())
+                .await
+                .unwrap();
+            drop(list);
+
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            line.clear();
+            stream.read_line(&mut line).await.unwrap();
             let reply = json!({"ok": true, "result": {
                 "content": [
                     {"type": "text", "text": "snapshot_id=s1"},
@@ -1084,16 +1239,20 @@ mod tests {
                 "structuredContent": {"snapshot_id": "s1"}
             }});
             stream
+                .get_mut()
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
-                .expect("write reply");
-            serde_json::from_slice::<serde_json::Value>(&request).expect("daemon request")
+                .unwrap();
+            let forwarded: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(forwarded["session_id"], begin["session_id"]);
+            forwarded
         });
 
         let mut input = Vec::new();
         for request in [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
                 "name":"get_window_state",
                 "arguments":{"pid":7,"window_id":9,"include_screenshot":true}
             }}),
@@ -1101,33 +1260,41 @@ mod tests {
             serde_json::to_writer(&mut input, &request).unwrap();
             input.push(b'\n');
         }
-        let inventory = Arc::new(json!({"tools":[{
-            "name":"get_window_state",
-            "inputSchema":{"type":"object","properties":{
-                "pid":{"type":"integer"},
-                "window_id":{"type":"integer"},
-                "include_screenshot":{"type":"boolean"}
-            }}
-        }]}));
+        let mut session = test_session(Arc::new(json!({"tools": []})));
+        session.control = Some(Box::pin(std::future::ready(())));
         let mut output = Vec::new();
-        run_proxy_io(
+        let path = socket.to_str().unwrap();
+        let mut first = true;
+        let proxy = run_proxy_io(
             BufReader::new(input.as_slice()),
             &mut output,
-            socket.to_str().unwrap(),
-            &inventory,
-            "text-only-test",
-            false,
+            path,
+            session,
             true,
-        )
-        .await
-        .unwrap();
-
-        let forwarded = daemon.await.expect("test daemon");
+            || {
+                let unavailable = std::mem::take(&mut first);
+                async move {
+                    if unavailable {
+                        anyhow::bail!("daemon restarting");
+                    }
+                    DaemonSession::open(path).await
+                }
+            },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), proxy)
+            .await
+            .expect("proxy did not recover")
+            .unwrap();
+        let forwarded = tokio::time::timeout(std::time::Duration::from_secs(5), daemon)
+            .await
+            .expect("no call after restart")
+            .expect("test daemon");
         assert_eq!(forwarded["args"]["include_screenshot"], false);
         let output = String::from_utf8(output).unwrap();
         assert!(!output.contains("SCREENSHOTDATA"), "{output}");
         let reply: serde_json::Value =
-            serde_json::from_str(output.lines().nth(1).expect("tool reply")).unwrap();
+            serde_json::from_str(output.lines().nth(2).expect("tool reply")).unwrap();
+        assert_eq!(reply["id"], 3);
         let content = reply["result"]["content"].as_array().unwrap();
         assert_eq!(content[0]["text"], "snapshot_id=s1");
         assert_eq!(
@@ -1179,6 +1346,7 @@ mod tests {
         let response = handle_proxy_request(
             request,
             serde_json::json!(19),
+            mcp_wire::ProtocolEra::Legacy,
             socket.to_str().unwrap(),
             &cached_tools,
             "refusal-test-session",
@@ -1207,84 +1375,79 @@ mod tests {
             .contains("explicitly denied"));
     }
 
-    #[test]
-    fn control_disconnect_exits_with_stdin_open() {
-        const CHILD_ENV: &str = "CUA_TEST_MCP_CONTROL_STDIN_CHILD";
-        if std::env::var_os(CHILD_ENV).is_some() {
-            let result = crate::cli::run_mcp_runtime(async {
-                let cached_tools = Arc::new(serde_json::json!({"tools": []}));
-                supervise_control_connection(
-                    // Let run_proxy_io park in the real blocking stdin read.
-                    tokio::time::sleep(std::time::Duration::from_millis(100)),
-                    run_proxy_io(
-                        BufReader::new(tokio::io::stdin()),
-                        tokio::io::sink(),
-                        "unused.sock",
-                        &cached_tools,
-                        "disconnect",
-                        false,
-                        false,
-                    ),
-                )
-                .await
-            });
-            assert!(result.is_err());
-            return;
-        }
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "proxy::tests::control_disconnect_exits_with_stdin_open",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "MCP runtime subprocess failed: {:?}",
-                    child.wait_with_output().unwrap()
-                );
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("control disconnect left the MCP process waiting for client stdin EOF");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+    fn test_session(tools: Arc<serde_json::Value>) -> DaemonSession {
+        DaemonSession {
+            id: "test-session".into(),
+            tools,
+            observes_calls: false,
+            control: Some(Box::pin(std::future::pending())),
         }
     }
 
+    async fn unexpected_reconnect() -> anyhow::Result<DaemonSession> {
+        panic!("live control session should not reconnect")
+    }
+
     #[tokio::test]
-    async fn control_disconnect_ends_idle_proxy() {
-        let (control, daemon) = tokio::io::duplex(64);
-        let control = async move {
-            let mut reader = BufReader::new(control);
-            let mut line = String::new();
-            let _ = reader.read_line(&mut line).await;
-        };
-        let proxy =
-            supervise_control_connection(control, std::future::pending::<anyhow::Result<()>>());
-        tokio::pin!(proxy);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(25), &mut proxy)
-                .await
-                .is_err(),
-            "an idle live control connection must remain usable"
+    async fn control_loss_preserves_partial_request_and_retries_on_demand() {
+        use serde_json::json;
+        let (mut input, reader) = tokio::io::duplex(1024);
+        let (writer, output) = tokio::io::duplex(4096);
+        let mut replies = BufReader::new(output).lines();
+        let (disconnect, closed) = tokio::sync::oneshot::channel();
+        let mut session = test_session(Arc::new(json!({"tools": []})));
+        session.control = Some(Box::pin(async move { closed.await.unwrap() }));
+        let mut attempts = 0;
+        let proxy = run_proxy_io(
+            BufReader::new(reader),
+            writer,
+            "unused.sock",
+            session,
+            false,
+            || {
+                attempts += 1;
+                std::future::ready(Err(anyhow::anyhow!("daemon unavailable")))
+            },
         );
-        drop(daemon);
-        let error = tokio::time::timeout(std::time::Duration::from_millis(250), proxy)
-            .await
-            .expect("control EOF must end the proxy promptly")
-            .unwrap_err();
-        assert!(error.to_string().contains("reconnect the MCP client"));
+        let client = async move {
+            input
+                .write_all(b"{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"initialize\"}\n{\"id\":2,")
+                .await
+                .unwrap();
+            let reply = replies.next_line().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&reply).unwrap()["id"],
+                1
+            );
+            disconnect.send(()).unwrap();
+            input
+                .write_all(b"\"jsonrpc\":\"2.0\",\"method\":\"tools/list\"}\n")
+                .await
+                .unwrap();
+            for id in 2..=3 {
+                let line = replies.next_line().await.unwrap().unwrap();
+                let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(reply["id"], id);
+                assert_eq!(reply["error"]["code"], -32603);
+                assert_eq!(
+                    reply["error"]["message"],
+                    "reconnecting to daemon: daemon unavailable"
+                );
+                if id == 2 {
+                    input
+                        .write_all(b"{\"id\":3,\"jsonrpc\":\"2.0\",\"method\":\"tools/list\"}\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(proxy, client)
+        })
+        .await
+        .expect("proxy must answer after disconnect");
+        result.unwrap();
+        assert_eq!(attempts, 2);
     }
 
     #[tokio::test]
@@ -1297,17 +1460,15 @@ mod tests {
         };
         let cached_tools = Arc::new(serde_json::json!({"tools": []}));
         let mut writer = Vec::new();
-        supervise_control_connection(
-            control,
-            run_proxy_io(
-                BufReader::new(&b""[..]),
-                &mut writer,
-                "unused.sock",
-                &cached_tools,
-                "eof",
-                false,
-                false,
-            ),
+        let mut session = test_session(cached_tools);
+        session.control = Some(Box::pin(control));
+        run_proxy_io(
+            BufReader::new(&b""[..]),
+            &mut writer,
+            "unused.sock",
+            session,
+            false,
+            unexpected_reconnect,
         )
         .await
         .unwrap();
@@ -1335,63 +1496,6 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert!(!dispatched.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn proxy_loop_returns_promptly_on_clean_eof() {
-        let reader = BufReader::new(&b""[..]);
-        let mut writer = Vec::new();
-        let cached_tools = Arc::new(serde_json::json!({"tools": []}));
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            run_proxy_io(
-                reader,
-                &mut writer,
-                "unused.sock",
-                &cached_tools,
-                "eof-test-session",
-                false,
-                false,
-            ),
-        )
-        .await
-        .expect("clean EOF must return promptly");
-
-        assert!(result.is_ok(), "clean EOF must not error: {result:?}");
-        assert!(writer.is_empty(), "no request means no output");
-    }
-
-    #[tokio::test]
-    async fn proxy_loop_serves_initialize_before_eof() {
-        let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n";
-        let reader = BufReader::new(&input[..]);
-        let mut writer = Vec::new();
-        let cached_tools = Arc::new(serde_json::json!({"tools": []}));
-
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            run_proxy_io(
-                reader,
-                &mut writer,
-                "unused.sock",
-                &cached_tools,
-                "initialize-test-session",
-                false,
-                false,
-            ),
-        )
-        .await
-        .expect("initialize followed by EOF must return promptly");
-
-        assert!(
-            result.is_ok(),
-            "initialize exchange must not error: {result:?}"
-        );
-        let response: serde_json::Value =
-            serde_json::from_slice(&writer).expect("response must be JSON");
-        assert_eq!(response["id"], 1);
-        assert!(response.get("result").is_some());
     }
 
     #[test]

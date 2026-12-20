@@ -395,7 +395,7 @@ impl From<cua_sandbox_core::Error> for Error {
             },
             E::ProviderNotConfigured(p) => Error::ProviderNotConfigured(match p {
                 cua_sandbox_core::ProviderKind::Local => {
-                    "local runtimes are not available in this build yet (cua-vmm)".into()
+                    "local runtimes are not available in this build yet".into()
                 }
                 cua_sandbox_core::ProviderKind::Direct
                 | cua_sandbox_core::ProviderKind::Contrib => m,

@@ -24,9 +24,20 @@ const EXPECTED_TOOLS = sorted([
 ]);
 const EXPECTED_OUTPUT_SCHEMA_COUNT =
   EXPECTED.outputSchemaCountByPlatform[process.platform];
-const DRIVER_ARGS = [
-  "mcp",
-  "--direct",
+// The registry itself, and the default packed surface over the same registry.
+const SURFACES = [
+  {
+    label: "legacy",
+    args: ["mcp", "--direct", "--legacy-mcp"],
+    tools: EXPECTED_TOOLS,
+    outputSchemas: EXPECTED_OUTPUT_SCHEMA_COUNT,
+  },
+  {
+    label: "packed",
+    args: ["mcp", "--direct"],
+    tools: sorted(EXPECTED.packedTools),
+    outputSchemas: 0,
+  },
 ];
 const PROBE_ENV = {
   ...process.env,
@@ -73,16 +84,16 @@ function sorted(values) {
   return [...values].sort();
 }
 
-function assertExactTools(label, tools) {
+function assertExactTools(label, tools, surface) {
   const names = sorted(tools.map((tool) => tool.name));
   assert.deepEqual(
     names,
-    EXPECTED_TOOLS,
-    `${label} did not load the exact expected Cua Driver tool roster`,
+    surface.tools,
+    `${label} did not load the exact expected ${surface.label} Cua Driver tool roster`,
   );
 }
 
-function assertWireSchemas(label, tools) {
+function assertWireSchemas(label, tools, surface) {
   let outputSchemaCount = 0;
   for (const tool of tools) {
     assert.equal(
@@ -101,7 +112,7 @@ function assertWireSchemas(label, tools) {
   }
   assert.equal(
     outputSchemaCount,
-    EXPECTED_OUTPUT_SCHEMA_COUNT,
+    surface.outputSchemas,
     `${label}: outputSchema coverage changed without updating the compatibility manifest`,
   );
 }
@@ -125,8 +136,8 @@ function run(command, args, options = {}) {
   return result;
 }
 
-async function rawPackagedProbe() {
-  const child = spawn(DRIVER, DRIVER_ARGS, {
+async function rawPackagedProbe(surface) {
+  const child = spawn(DRIVER, surface.args, {
     env: PROBE_ENV,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -185,19 +196,19 @@ async function rawPackagedProbe() {
     assert(!message.error, `raw MCP tools/list failed: ${JSON.stringify(message.error)}`);
     const tools = message.result?.tools;
     assert(Array.isArray(tools), "raw MCP tools/list did not return result.tools");
-    assertExactTools("raw packaged candidate", tools);
-    assertWireSchemas("raw packaged candidate", tools);
-    console.log(`raw packaged candidate: ${tools.length} tools loaded`);
+    assertExactTools("raw packaged candidate", tools, surface);
+    assertWireSchemas("raw packaged candidate", tools, surface);
+    console.log(`raw packaged candidate (${surface.label}): ${tools.length} tools loaded`);
   } finally {
     stdout.close();
     child.kill("SIGTERM");
   }
 }
 
-async function officialSdkProbe() {
+async function officialSdkProbe(surface) {
   const transport = new StdioClientTransport({
     command: DRIVER,
-    args: DRIVER_ARGS,
+    args: surface.args,
     env: PROBE_ENV,
     stderr: "pipe",
   });
@@ -210,15 +221,17 @@ async function officialSdkProbe() {
     assert.equal(client.getServerVersion()?.name, EXPECTED.serverName);
     assert.equal(client.getServerVersion()?.version, EXPECTED_VERSION);
     const result = await client.listTools();
-    assertExactTools("official TypeScript MCP SDK", result.tools);
-    assertWireSchemas("official TypeScript MCP SDK", result.tools);
-    console.log(`official TypeScript MCP SDK: ${result.tools.length} tools loaded`);
+    assertExactTools("official TypeScript MCP SDK", result.tools, surface);
+    assertWireSchemas("official TypeScript MCP SDK", result.tools, surface);
+    console.log(
+      `official TypeScript MCP SDK (${surface.label}): ${result.tools.length} tools loaded`,
+    );
   } finally {
     await client.close();
   }
 }
 
-async function claudeCodeProbe() {
+async function claudeCodeProbe(surface) {
   const configDir = await mkdtemp(join(tmpdir(), "cua-claude-mcp-"));
   const debugFile = join(configDir, "mcp-debug.log");
   const env = { ...PROBE_ENV, CLAUDE_CONFIG_DIR: configDir };
@@ -238,7 +251,7 @@ async function claudeCodeProbe() {
       "cua-driver",
       "--",
       DRIVER,
-      ...DRIVER_ARGS,
+      ...surface.args,
     ],
     { env },
   );
@@ -254,17 +267,19 @@ async function claudeCodeProbe() {
     debug,
     new RegExp(`"name":"${EXPECTED.serverName}","version":"${EXPECTED_VERSION.replaceAll(".", "\\.")}"`),
   );
-  console.log(`Claude Code ${pinned}: connected and accepted the complete tool schema set`);
+  console.log(
+    `Claude Code ${pinned} (${surface.label}): connected and accepted the complete tool schema set`,
+  );
 }
 
-async function codexProbe() {
+async function codexProbe(surface) {
   const codexHome = await mkdtemp(join(tmpdir(), "cua-codex-mcp-"));
   const env = { ...PROBE_ENV, CODEX_HOME: codexHome };
   const version = run(process.execPath, [CODEX_SCRIPT, "--version"], { env });
   assert.match(version.stdout, /0\.146\.1/);
 
   const commandConfig = `mcp_servers.cua_driver.command=${JSON.stringify(DRIVER)}`;
-  const argsConfig = `mcp_servers.cua_driver.args=${JSON.stringify(DRIVER_ARGS)}`;
+  const argsConfig = `mcp_servers.cua_driver.args=${JSON.stringify(surface.args)}`;
   const child = spawn(
     process.execPath,
     [
@@ -335,8 +350,8 @@ async function codexProbe() {
     assert.equal(server.serverInfo?.name, EXPECTED.serverName);
     assert.equal(server.serverInfo?.version, EXPECTED_VERSION);
     const tools = Object.values(server.tools ?? {});
-    assertExactTools("Codex", tools);
-    console.log(`Codex 0.146.1: ${tools.length} tools loaded`);
+    assertExactTools("Codex", tools, surface);
+    console.log(`Codex 0.146.1 (${surface.label}): ${tools.length} tools loaded`);
   } finally {
     stdout.close();
     child.kill("SIGTERM");
@@ -349,10 +364,12 @@ assert.match(
   new RegExp(`\\b${EXPECTED_VERSION.replaceAll(".", "\\.")}\\b`),
   "the extracted candidate version did not match the release version",
 );
-await rawPackagedProbe();
-await officialSdkProbe();
-await claudeCodeProbe();
-await codexProbe();
+for (const surface of SURFACES) {
+  await rawPackagedProbe(surface);
+  await officialSdkProbe(surface);
+  await claudeCodeProbe(surface);
+  await codexProbe(surface);
+}
 console.log(
   `MCP release compatibility passed for Cua Driver ${EXPECTED_VERSION}`,
 );

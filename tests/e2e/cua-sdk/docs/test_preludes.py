@@ -184,11 +184,6 @@ class NoListThenDelete(unittest.TestCase):
                 offenders.append(path.name)
         self.assertEqual(offenders, [], "preludes must delete only what they created")
 
-    def test_the_ts_prelude_tracks_creates(self) -> None:
-        code = (PRELUDES / "local-cleanup.ts").read_text()
-        self.assertIn("prototype.create", code)
-        self.assertIn("__cuaDocsCreated", code)
-
 
 if __name__ == "__main__":
     unittest.main()

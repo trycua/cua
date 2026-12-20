@@ -45,7 +45,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use cua_driver_core::window_observation::WindowObservationBounds;
+use cua_driver_core::window_observation::{ObservationContext, WindowObservationBounds};
 
 use crate::apps;
 use crate::focus_arbiter;
@@ -187,6 +187,11 @@ impl Changes {
             suffix.push_str(
                 "\n\n🔀 After the previous action returned, a different app became frontmost.",
             );
+        }
+        // run_steps keeps only the first line of a receipt. Keep the
+        // previous watch's note on that line, including for a live step.
+        if !suffix.is_empty() && cua_driver_core::step_pacing::in_batch() {
+            suffix = format!(" {}", suffix.trim_start());
         }
         if self.deferred {
             suffix.push_str(DEFERRED_NOTE);
@@ -446,7 +451,8 @@ impl Snapshot {
         bounds: WindowObservationBounds,
         observe: impl FnMut() -> (Vec<WindowInfo>, Option<i32>) + Send + 'static,
     ) -> Changes {
-        self.detect_bounded_reporting(bounds, REPORT_WINDOW, observe)
+        let plan = ObservationContext::current().plan(bounds, REPORT_WINDOW);
+        self.detect_bounded_reporting(plan.bounds, plan.report, observe)
     }
 
     /// [`detect_bounded_with`](Self::detect_bounded_with) with an explicit
@@ -518,25 +524,11 @@ impl Snapshot {
         self,
         settled: impl FnMut() -> bool + Send + 'static,
     ) -> Changes {
-        // A step of a batch returns after a shorter report window, because
-        // the next step follows at once. The pacing is read here: a blocking
-        // thread does not inherit the task's batch marker.
-        // `post_action_wait: "none"` skips the wait altogether.
-        let report_window = match cua_driver_core::post_action_wait::current() {
-            cua_driver_core::post_action_wait::PostActionWait::None => Duration::ZERO,
-            cua_driver_core::post_action_wait::PostActionWait::Default => {
-                cua_driver_core::step_pacing::report_window(REPORT_WINDOW)
-            }
-        };
+        let plan = ObservationContext::current().plan(host_observation_bounds(), REPORT_WINDOW);
         // Move the Snapshot (and its embedded lease) onto the blocking
         // thread; the lease's Drop runs there when detect_with returns.
         tokio::task::spawn_blocking(move || {
-            self.detect_bounded_until(
-                host_observation_bounds(),
-                report_window,
-                observe_host,
-                settled,
-            )
+            self.detect_bounded_until(plan.bounds, plan.report, observe_host, settled)
         })
         .await
         .unwrap_or_else(|_| Changes::not_polled())
@@ -573,7 +565,9 @@ impl Snapshot {
         settled: &mut impl FnMut() -> bool,
     ) -> Result<Changes, Self> {
         loop {
-            std::thread::sleep(poll_interval);
+            std::thread::sleep(
+                poll_interval.min(deadline.saturating_duration_since(Instant::now())),
+            );
             if let Some(changes) = self.observe_once(observe) {
                 return Ok(changes);
             }
@@ -603,7 +597,9 @@ impl Snapshot {
             .name("cua-window-watch".into())
             .spawn(move || {
                 loop {
-                    std::thread::sleep(poll_interval);
+                    std::thread::sleep(
+                        poll_interval.min(deadline.saturating_duration_since(Instant::now())),
+                    );
                     if !still_mine() {
                         return;
                     }

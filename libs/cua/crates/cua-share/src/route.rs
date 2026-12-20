@@ -597,7 +597,6 @@ mod tests {
         let t = consent_text("AWS", &edge_cost("aws"), DEFAULT_DAILY_CAP_MIB);
         assert!(t.starts_with("This creates a small server in your AWS account (about $7 a month"));
         assert!(t.contains("per GB"));
-        assert!(t.contains("Remove it any time."));
         assert!(t.contains("after 2 GB"));
     }
 

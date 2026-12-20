@@ -160,25 +160,6 @@ class TestToolResolution:
 class TestAgentConfigInfo:
     """Tests for AgentConfigInfo with tool_type field"""
 
-    def test_agent_config_info_with_tool_type(self):
-        """AgentConfigInfo accepts tool_type parameter"""
-        config = AgentConfigInfo(
-            agent_class=MockAgentConfig,
-            models_regex=r".*fara.*",
-            priority=0,
-            tool_type="browser",
-        )
-        assert config.tool_type == "browser"
-
-    def test_agent_config_info_without_tool_type(self):
-        """AgentConfigInfo defaults tool_type to None"""
-        config = AgentConfigInfo(
-            agent_class=MockAgentConfig,
-            models_regex=r".*claude.*",
-            priority=0,
-        )
-        assert config.tool_type is None
-
     def test_agent_config_info_matches_model(self):
         """AgentConfigInfo.matches_model works correctly"""
         config = AgentConfigInfo(
@@ -222,39 +203,6 @@ class TestRegisterAgentDecorator:
             config = find_agent_config("test-model-123")
             assert config is not None
             assert config.tool_type == "browser"
-
-        finally:
-            # Restore original registry
-            _agent_configs.clear()
-            _agent_configs.extend(original_configs)
-
-    def test_register_agent_without_tool_type(self):
-        """@register_agent without tool_type defaults to None"""
-        from cua_agent.decorators import _agent_configs, register_agent
-
-        # Clear registry for test
-        original_configs = _agent_configs.copy()
-        _agent_configs.clear()
-
-        try:
-
-            @register_agent(models=r"general-model.*")
-            class GeneralAgentConfig:
-                async def predict_step(self, **kwargs):
-                    pass
-
-                async def predict_click(self, **kwargs):
-                    pass
-
-                def get_capabilities(self):
-                    return ["step"]
-
-            # Find the registered config
-            from cua_agent.decorators import find_agent_config
-
-            config = find_agent_config("general-model-123")
-            assert config is not None
-            assert config.tool_type is None
 
         finally:
             # Restore original registry

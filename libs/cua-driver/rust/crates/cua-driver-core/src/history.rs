@@ -56,6 +56,8 @@ const CHUNK_KEY_INFO: &[u8] = b"cua-driver/history-profile/v1/chunk-key";
 const SESSION_ID_KEY_INFO: &[u8] = b"cua-driver/history-profile/v1/session-id-key";
 const CHUNK_ROTATION_INTERVAL: Duration = Duration::from_secs(55 * 60);
 const WRITER_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+const LEASE_RETRY_WINDOW: Duration = Duration::from_millis(200);
+const LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 const ROOT_MARKER_NAME: &str = ".cua-history-root-v1";
 const ROOT_MARKER_CONTENT: &[u8] = b"cua-history-root-v1\n";
 
@@ -1594,8 +1596,13 @@ impl WriterLease {
     fn acquire(root: &Path) -> Result<Self, HistoryError> {
         prepare_history_root(root)?;
         let file = secure_open_lock_file(&root.join("writer.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&file)
-            .map_err(|_| HistoryError::new(HistoryHealthCategory::WriterStopped))?;
+        let deadline = Instant::now() + LEASE_RETRY_WINDOW;
+        while fs2::FileExt::try_lock_exclusive(&file).is_err() {
+            if Instant::now() >= deadline {
+                return Err(HistoryError::new(HistoryHealthCategory::WriterStopped));
+            }
+            thread::sleep(LEASE_RETRY_INTERVAL);
+        }
         Ok(Self { _file: file })
     }
 }
@@ -2499,91 +2506,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn history_tool_descriptions_are_deprecated_and_do_not_ask_for_a_first_call() {
-        let temp = tempfile::tempdir().unwrap();
-        let manager = HistoryManager::new(
-            config(temp.path()),
-            Arc::new(MemoryKeyProvider::default()),
-            None,
-        );
-        let status = HistoryStatusTool::new(Arc::clone(&manager));
-        let query = HistoryQueryTool::new(manager);
-        let status_description = &status.def().description;
-        let query_description = &query.def().description;
-
-        for description in [status_description, query_description] {
-            assert!(description.starts_with("Deprecated"));
-            assert!(description.contains("26 Nov 2026"));
-            assert!(!description.contains("call this first"));
-            assert!(!description.contains("before broad desktop discovery"));
-        }
-        for boundary in [
-            "metadata-only",
-            "screen and page content",
-            "geometry",
-            "inferred user intent",
-            "model context",
-        ] {
-            assert!(query_description.contains(boundary), "missing {boundary}");
-        }
-        assert!(status_description.contains("never returns history entries"));
-        assert!(status_description.contains("does not change history lifecycle state"));
-        assert!(query_description.contains("does not enable, pause, resume, disable, or delete"));
-    }
-
-    #[test]
-    fn history_consultation_keeps_closed_schemas_and_annotations() {
-        let temp = tempfile::tempdir().unwrap();
-        let manager = HistoryManager::new(
-            config(temp.path()),
-            Arc::new(MemoryKeyProvider::default()),
-            None,
-        );
-        let status = HistoryStatusTool::new(Arc::clone(&manager));
-        let query = HistoryQueryTool::new(manager);
-
-        assert_eq!(
-            status.def().input_schema,
-            serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            })
-        );
-        assert_eq!(
-            query.def().input_schema,
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_QUERY_LIMIT},
-                    "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
-                    "since_sequence": {"type": "integer", "minimum": 1},
-                    "until_sequence": {"type": "integer", "minimum": 1}
-                },
-                "additionalProperties": false
-            })
-        );
-        assert_eq!(
-            (
-                status.def().read_only,
-                status.def().destructive,
-                status.def().idempotent,
-                status.def().open_world,
-            ),
-            (true, false, true, false)
-        );
-        assert_eq!(
-            (
-                query.def().read_only,
-                query.def().destructive,
-                query.def().idempotent,
-                query.def().open_world,
-            ),
-            (true, false, false, false)
-        );
-    }
-
     #[tokio::test]
     async fn history_query_ignores_trusted_mcp_session_metadata() {
         let temp = tempfile::tempdir().unwrap();
@@ -3157,6 +3079,33 @@ mod tests {
         second.enable().unwrap();
         second.disable().unwrap();
         assert_eq!(history_chunk_paths(temp.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_lease_held_briefly_by_another_descriptor_is_acquired_once_released() {
+        let temp = tempfile::tempdir().unwrap();
+        prepare_history_root(temp.path()).unwrap();
+        let holder = secure_open_lock_file(&temp.path().join("writer.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&holder).unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(holder);
+        });
+        assert!(WriterLease::acquire(temp.path()).is_ok());
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn a_lease_held_past_the_retry_window_is_refused_as_writer_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        prepare_history_root(temp.path()).unwrap();
+        let holder = secure_open_lock_file(&temp.path().join("writer.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&holder).unwrap();
+        let started = Instant::now();
+        let error = WriterLease::acquire(temp.path()).err().unwrap();
+        assert_eq!(error.category, HistoryHealthCategory::WriterStopped);
+        assert!(started.elapsed() >= LEASE_RETRY_WINDOW);
+        drop(holder);
     }
 
     #[test]

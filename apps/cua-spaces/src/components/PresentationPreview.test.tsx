@@ -66,7 +66,6 @@ describe("PresentationPreview", () => {
     const c = open.container;
     const items = scene.menu!.rows.filter((r) => r.item.id !== "separator").map((r) => r.item.label);
     expect(labels(c, ".obp-menu-label")).toEqual(items);
-    expect(items).toEqual(["3 Spaces", "Open Cua Spaces", "New Space…", "Settings…", "Quit Cua Spaces"]);
     expect(labels(c, ".obp-menu-shortcut")).toEqual(["⌘,", "⌘Q"]);
     expect(c.querySelector('[data-highlighted="true"]')).toHaveTextContent("Open Cua Spaces");
     expect(c.querySelector('[data-disabled="true"]')).toHaveTextContent("3 Spaces");

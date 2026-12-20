@@ -241,7 +241,12 @@ python3 run_bench.py preflight --bench-v2 --build-dir WORK/build            # fu
 python3 run_bench.py run --bench-v2 --condition background --run-id RUN ... # see ../../README.md
 touch WORK/runs/RUN/STOP                                                    # end after the current trial
 python3 tools/analyze_v2.py WORK/runs/RUN --md report.md
+python3 tools/analyze_v2.py --paired-base WORK/runs/BASE --paired-candidate WORK/runs/CAND  # opt-in paired report
 ```
+
+The paired report (`tools/paired_v2.py`) compares two run sets of different Cua Driver revisions trial by trial and
+refuses duplicate, unknown or incompatible pairing keys; its docstring defines the keys and metrics. It is additive and
+not a registered result.
 
 Tests: `python3 -m pytest tests probes/tests swift/tests` (no GUI, no model).
 `--claude-bin PATH` substitutes a stand-in `claude` binary for runner tests.

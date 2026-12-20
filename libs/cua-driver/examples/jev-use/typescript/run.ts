@@ -17,7 +17,7 @@ import {
   type Outcome,
   type VisualObservation,
 } from './core.js';
-import { driverEnvironment } from './driver_env.js';
+import { DRIVER_ARGS, driverEnvironment } from './driver_env.js';
 import {
   planGuardedCompletion,
   resolveGuardedCompletion,
@@ -145,9 +145,10 @@ export class Driver {
       const escalation = data?.escalation as Record<string, unknown> | undefined;
       // A present canonical target wins; never turn an invalid/session target
       // into a legacy foreground hint.
-      const target = escalation && Object.prototype.hasOwnProperty.call(escalation, 'target')
-        ? escalation.target
-        : escalation?.recommended;
+      const target =
+        escalation && Object.prototype.hasOwnProperty.call(escalation, 'target')
+          ? escalation.target
+          : escalation?.recommended;
       const recommended = typeof target === 'string' && target ? target : undefined;
       const message = failed
         ? `${name} failed: ${JSON.stringify(result.content)}`
@@ -413,7 +414,7 @@ async function run(args: Arguments): Promise<Outcome> {
   const task: Task = new FixtureFormTask(token, args.fixtureUrl, args.maxSteps);
   const transport = new StdioClientTransport({
     command: process.env.CUA_DRIVER_BIN ?? 'cua-driver',
-    args: ['mcp'],
+    args: [...DRIVER_ARGS],
     env: driverEnvironment(),
   });
   const client = new Client({ name: 'cua-driver-jev-use-example', version: '0.1.0' });

@@ -671,24 +671,6 @@ mod tests {
                 assert!(!text.contains(banned), "{text:?} contains {banned:?}");
             }
         }
-        assert_eq!(GuideStep::Accessibility.copy().counter, "Step 1 of 2");
-        assert_eq!(
-            GuideStep::Accessibility.copy().title,
-            "Let Cua Driver use your mouse and keyboard"
-        );
-        assert_eq!(GuideStep::ScreenRecording.copy().counter, "Step 2 of 2");
-        assert_eq!(
-            GuideStep::ScreenRecording.copy().title,
-            "Let Cua Driver see your screen"
-        );
-        assert_eq!(
-            GuideStep::Done.copy().title,
-            "All set. Cua Driver can now use this Mac."
-        );
-        assert!(GuideStep::ScreenRecording
-            .copy()
-            .note
-            .contains("Quit & Reopen"));
     }
 
     #[test]

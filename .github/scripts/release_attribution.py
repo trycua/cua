@@ -598,6 +598,11 @@ def pull_commit_email_logins(github: Any, repository: str, number: int) -> dict[
         commits = fetch(repository, number)
     except (ReleaseError, OSError, ValueError):
         return {}
+    return commit_email_logins(commits)
+
+
+def commit_email_logins(commits: Iterable[Mapping[str, Any]]) -> dict[str, str]:
+    """Map each commit email GitHub links to an account in commits-API items."""
     logins: dict[str, str] = {}
     for item in commits:
         commit = item.get("commit") or {}
@@ -696,11 +701,13 @@ def resolve_login(
     email: str,
     linked_login: str = "",
     github: Any = None,
+    email_logins: Mapping[str, str] | None = None,
 ) -> str | None:
     return (
         linked_login
         or _normalized_map(config, "coauthorOverrides").get(f"{name.strip()} <{email}>".lower())
         or login_from_email(email, _normalized_map(config, "identityOverrides"))
+        or (email_logins or {}).get(email)
         or lookup_email_login(github, email)
         or None
     )
@@ -720,9 +727,15 @@ def unsigned_cla_contributors(
     ignored = _normalized_set(config, "ignoredCoauthorEmails")
     unsigned: dict[str, set[int]] = defaultdict(set)
 
-    def add(number: int, name: str, email: str, linked_login: str = "") -> None:
+    def add(
+        number: int,
+        name: str,
+        email: str,
+        linked_login: str = "",
+        email_logins: Mapping[str, str] | None = None,
+    ) -> None:
         email = email.strip().lower()
-        login = resolve_login(config, name, email, linked_login, github)
+        login = resolve_login(config, name, email, linked_login, github, email_logins)
         if email in ignored or (login and (is_bot(login, bots) or login.lower() in signed)):
             return
         person = f"@{login}" if login else f"{name.strip()} <{email}> (no GitHub login)"
@@ -733,6 +746,10 @@ def unsigned_cla_contributors(
     ) -> set[int]:
         add(number, "", "", str((source.get("user") or {}).get("login") or ""))
         sources = set(source_pull_numbers(str(source.get("body") or ""), repository))
+        items = list(items)
+        # A trailer email that a commit in this pull request links to an account
+        # is that account, as in release attribution.
+        email_logins = commit_email_logins(items)
         for item in items:
             commit = item.get("commit") or {}
             author = commit.get("author") or {}
@@ -742,7 +759,7 @@ def unsigned_cla_contributors(
             )
             message = str(commit.get("message") or "")
             for match in COAUTHOR_RE.finditer(message):
-                add(number, match.group("name"), match.group("email"))
+                add(number, match.group("name"), match.group("email"), "", email_logins)
             sources.update(source_pull_numbers(message, repository))
         return sources
 

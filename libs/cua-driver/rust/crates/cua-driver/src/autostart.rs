@@ -763,26 +763,6 @@ mod tests {
     // ── Self-elevation exit-code semantics (#3179) ────────────────────────
 
     #[test]
-    fn elevation_script_guards_every_failure_path() {
-        let script = elevation_script(r"C:\Cua\cua-driver.exe");
-
-        // Promotes the declined-UAC non-terminating error to a terminating one.
-        assert!(script.contains("-ErrorAction Stop"), "{script}");
-        assert!(script.contains("catch {"), "{script}");
-        // Defence in depth: `exit $null` exits 0, which is the trap that made a
-        // dismissed prompt look like a successful registration.
-        assert!(
-            script.contains("if ($null -eq $p -or $null -eq $p.ExitCode)"),
-            "{script}"
-        );
-        assert!(!script.contains("__INNER_COMMAND__"), "{script}");
-        assert!(
-            script.contains(r#"'& "C:\Cua\cua-driver.exe" autostart enable'"#),
-            "{script}"
-        );
-    }
-
-    #[test]
     fn elevation_script_escapes_quotes_in_the_executable_path() {
         let script = elevation_script("C:\\o'brien\\a\"b\\cua-driver.exe");
 

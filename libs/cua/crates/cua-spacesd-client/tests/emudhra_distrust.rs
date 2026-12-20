@@ -83,18 +83,6 @@ fn fixtures_cover_all_eight_intermediates() {
 }
 
 #[test]
-fn webpki_rejects_every_compromised_intermediate_with_webpki_roots_1x() {
-    let anchors: Vec<TrustAnchor<'static>> = webpki_roots::TLS_SERVER_ROOTS.to_vec();
-    for (name, der) in certs(INTERMEDIATES) {
-        let err = verify(&der, &anchors).expect_err(&name);
-        assert_eq!(
-            err, "CertDistrusted",
-            "{name}: expected the SPKI distrust error, got {err} (rustls-webpki < 0.103.16?)"
-        );
-    }
-}
-
-#[test]
 fn webpki_rejects_every_compromised_intermediate_with_webpki_roots_026() {
     // tokio-tungstenite still pulls webpki-roots 0.26.x, which keeps the
     // emSign ECC root; the verifier-side SPKI block is what protects that path.

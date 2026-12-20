@@ -135,7 +135,7 @@ jobs:
     steps:
       - name: Skip when this commit already passed
         id: marker
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/ci-quick-pass
           key: ci-quick-pass-${{ github.sha }}
@@ -181,7 +181,7 @@ jobs:
         run: echo "${{ github.sha }}" > "${{ runner.temp }}/ci-quick-pass"
       - name: Remember that this commit passed
         if: steps.marker.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/ci-quick-pass
           key: ci-quick-pass-${{ github.sha }}

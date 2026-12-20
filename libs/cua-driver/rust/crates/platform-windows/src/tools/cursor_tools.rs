@@ -244,13 +244,12 @@ impl Tool for GetAgentCursorStateV2Tool {
         .into_iter()
         .flatten()
         .collect();
-        // The last point this session's cursor was placed at, `null` until
-        // it first moves (same registry source as macOS).
-        let position = self
+        let remembered = self
             .state
             .cursor_registry
             .get(&session)
-            .and_then(|cursor| cursor.x.zip(cursor.y))
+            .and_then(|cursor| cursor.x.zip(cursor.y));
+        let position = crate::overlay::session_hotspot(&session, remembered)
             .map(|(x, y)| json!({"x": x, "y": y}));
         ToolResult::text(format!("Agent cursor state for session '{session}'.")).with_structured(
             json!({

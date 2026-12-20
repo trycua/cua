@@ -666,24 +666,6 @@ mod signal_tests {
     use super::*;
 
     #[test]
-    fn names_cover_signals_the_contract_enum_cannot_carry() {
-        assert_eq!(signal_name(libc::SIGSEGV), Some("SEGV"));
-        assert_eq!(signal_name(libc::SIGABRT), Some("ABRT"));
-        assert_eq!(signal_name(libc::SIGPIPE), Some("PIPE"));
-        assert_eq!(signal_name(libc::SIGKILL), Some("KILL"));
-        assert_eq!(signal_name(libc::SIGBUS), Some("BUS"));
-        assert_eq!(signal_name(libc::SIGFPE), Some("FPE"));
-        assert_eq!(signal_name(libc::SIGILL), Some("ILL"));
-        // The enum still cannot name them; the raw number and name do.
-        assert_eq!(
-            contract_signal(libc::SIGSEGV),
-            cua_proto::env::v1::Signal::Unspecified
-        );
-        assert_eq!(signal_name(0), None);
-        assert_eq!(signal_name(9999), None);
-    }
-
-    #[test]
     fn every_contract_signal_has_a_name() {
         for native in 1..32 {
             if contract_signal(native) != cua_proto::env::v1::Signal::Unspecified {

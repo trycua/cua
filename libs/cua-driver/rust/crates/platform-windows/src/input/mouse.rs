@@ -287,16 +287,34 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
         let press_msg = posted_press_message(down_msg, double_msg, i, wants_double);
         if let Err(error) = Dispatch::current().admit() {
             let target_alive = unsafe { IsWindow(Some(hwnd)).as_bool() };
-            let fg_is_target = unsafe { GetForegroundWindow() == target_root };
-            let menu_open = desktop().snapshot().menu.is_some();
+            let fg_id = unsafe { GetForegroundWindow().0 as u64 };
+            let snapshot = desktop().snapshot();
+            let snapshot_focus_id = snapshot.focus.map(|w| w.id);
+            let menu_open = snapshot.menu.is_some();
             if !(i > 0
                 && crate::focus::allow_target_self_activated_followup(
                     &error,
                     target_alive,
-                    fg_is_target,
+                    fg_id,
+                    snapshot_focus_id,
+                    target_root.0 as u64,
+                    prev_fg.0 as u64,
                     menu_open,
                 ))
             {
+                if i > 0 {
+                    tracing::warn!(
+                        click_index = i,
+                        target_alive,
+                        fg_id,
+                        ?snapshot_focus_id,
+                        target_root = target_root.0 as u64,
+                        prev_fg = prev_fg.0 as u64,
+                        menu_open,
+                        %error,
+                        "post_click_on aborting follow-up click"
+                    );
+                }
                 return Err(error);
             }
         }

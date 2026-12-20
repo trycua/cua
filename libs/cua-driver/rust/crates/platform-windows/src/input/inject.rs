@@ -419,7 +419,14 @@ fn injection_point(sx: i32, sy: i32) -> (i32, i32) {
 /// (right) click — both for `WM_POINTER`-aware apps (Chromium/WPF/UWP) and via
 /// pen→mouse promotion for legacy Win32. A fresh synthetic pen device is
 /// created and destroyed per tap (right/middle clicks are rare).
-fn pen_taps(target_h: HWND, sx: i32, sy: i32, barrel: bool, count: usize) -> Result<()> {
+fn pen_taps(
+    target_h: HWND,
+    prev_fg: HWND,
+    sx: i32,
+    sy: i32,
+    barrel: bool,
+    count: usize,
+) -> Result<()> {
     let target_root = root_window(target_h);
     let (raw_sx, raw_sy) = (sx, sy);
     let (sx, sy) = injection_point(sx, sy);
@@ -462,16 +469,34 @@ fn pen_taps(target_h: HWND, sx: i32, sy: i32, barrel: bool, count: usize) -> Res
             if let Err(error) = Dispatch::current().admit() {
                 let target_ok = IsWindow(Some(target_h)).as_bool()
                     && target_visible_at_point(target_h, raw_sx, raw_sy);
-                let fg_is_target = GetForegroundWindow() == target_root;
-                let menu_open = desktop().snapshot().menu.is_some();
+                let fg_id = GetForegroundWindow().0 as u64;
+                let snapshot = desktop().snapshot();
+                let snapshot_focus_id = snapshot.focus.map(|w| w.id);
+                let menu_open = snapshot.menu.is_some();
                 if !(i > 0
                     && crate::focus::allow_target_self_activated_followup(
                         &error,
                         target_ok,
-                        fg_is_target,
+                        fg_id,
+                        snapshot_focus_id,
+                        target_root.0 as u64,
+                        prev_fg.0 as u64,
                         menu_open,
                     ))
                 {
+                    if i > 0 {
+                        tracing::warn!(
+                            click_index = i,
+                            target_ok,
+                            fg_id,
+                            ?snapshot_focus_id,
+                            target_root = target_root.0 as u64,
+                            prev_fg = prev_fg.0 as u64,
+                            menu_open,
+                            %error,
+                            "pen_taps aborting follow-up tap"
+                        );
+                    }
                     result = Err(error);
                     break;
                 }
@@ -551,9 +576,10 @@ pub fn inject_click_screen(
              no-foreground contract). Escalate to delivery_mode:\"foreground\"."
         );
     }
-    let _worker = crate::focus::pointer(target_h, unsafe { GetForegroundWindow() }, false)?;
+    let prev_fg = unsafe { GetForegroundWindow() };
+    let _worker = crate::focus::pointer(target_h, prev_fg, false)?;
     let _noact = NoActivateGuard::arm(target_h);
-    pen_taps(target_h, sx, sy, barrel, count)
+    pen_taps(target_h, prev_fg, sx, sy, barrel, count)
 }
 
 /// True when `target`'s top-level root is the window actually visible at screen

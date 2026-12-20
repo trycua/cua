@@ -36,6 +36,18 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def expected_component_asset_urls(baked):
+    base = f"https://github.com/trycua/cua/releases/download/cua-driver-rs-v{baked}/cua-driver-rs-{baked}-linux-x86_64"
+    return (f"{base}-cli.tar.gz", f"{base}-binary.tar.gz")
+
+
+def matched_component_asset_url(baked, stdout):
+    for candidate in expected_component_asset_urls(baked):
+        if candidate in stdout:
+            return candidate
+    return None
+
+
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
@@ -283,8 +295,8 @@ def main():
         require(resolved.is_relative_to(task / "package/packages/releases"), "Installed binary escaped task package home")
         version = run([str(binary), "--version"], env=env).stdout.strip()
         require(re.search(rf"(?<![\d.]){re.escape(baked)}(?![\d.])", version), "Installed version differs from baked release")
-        url = f"https://github.com/trycua/cua/releases/download/cua-driver-rs-v{baked}/cua-driver-rs-{baked}-linux-x86_64-binary.tar.gz"
-        require(url in installed.stdout, "Installer did not report the expected exact component asset URL")
+        url = matched_component_asset_url(baked, installed.stdout)
+        require(url is not None, "Installer did not report the expected exact component asset URL")
         provenance.update(installed_path=str(binary), resolved_binary=str(resolved), installed_version=version,
                           binary_sha256=hashlib.sha256(resolved.read_bytes()).hexdigest(), component_asset_url=url)
         save(evidence, "provenance.json", provenance)

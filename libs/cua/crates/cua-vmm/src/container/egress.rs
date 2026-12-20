@@ -379,10 +379,16 @@ pub(crate) fn mac_for(name: &str) -> String {
     egress::engine_mac(&format!("{}:{name}", super::home_tag()))
 }
 
-/// The engine-host script that reports the bridge's MAC address (`gw=`),
-/// the host end of container process `$2`'s `eth0` (`veth=`, when `$2` is
-/// not 0), and whether nft is there (`nft=missing`).
-const PROBE: &str = r#"br="$1"; pid="$2"
+/// The engine-host script that reports the bridge's name (`br=`) and MAC
+/// address (`gw=`), the host end of container process `$2`'s `eth0`
+/// (`veth=`, when `$2` is not 0), and whether nft is there (`nft=missing`).
+/// `$3` is the network's gateway, which names the bridge when the engine
+/// does not call it `br-<network id>` (Podman: `podman0`).
+const PROBE: &str = r#"br="$1"; pid="$2"; gw_ip="$3"
+if [ -n "$gw_ip" ] && ! ip -o link show dev "$br" >/dev/null 2>&1; then
+  br=$(ip -o addr show | awk -v a="$gw_ip" '{ sub(/\/.*/, "", $4) } $4 == a { sub(/@.*/, "", $2); print $2; exit }')
+fi
+echo "br=$br"
 ip -o link show dev "$br" 2>/dev/null | sed -n 's/.*link\/ether \([0-9a-fA-F:]*\).*/gw=\1/p'
 if [ "$pid" != 0 ]; then
   idx=$(nsenter -t "$pid" -n ip -o link show dev eth0 2>/dev/null | sed -n 's/^[0-9]*: eth0@if\([0-9]*\):.*/\1/p')
@@ -572,8 +578,9 @@ impl ContainerRuntime {
         Ok(())
     }
 
-    /// The bridge device of Docker network `net` (`docker0` for `bridge`).
-    async fn bridge_device(&self, net: &str) -> Result<String> {
+    /// The bridge device of Docker network `net` (`docker0` for `bridge`)
+    /// and the gateway address on it, when the network has one.
+    async fn bridge_device(&self, net: &str) -> Result<(String, Option<String>)> {
         let n = self
             .docker
             .inspect_network(net, None)
@@ -601,7 +608,13 @@ impl ContainerRuntime {
                 "network {net}: unexpected bridge name {dev:?}"
             )));
         }
-        Ok(dev)
+        let gateway = n
+            .ipam
+            .and_then(|i| i.config)
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|c| c.gateway);
+        Ok((dev, gateway))
     }
 
     /// The Docker network of `name`'s tree, created when missing (a
@@ -930,18 +943,26 @@ impl ContainerRuntime {
                      recreate it"
             ))
         })?;
-        let bridge = self.bridge_device(&net).await?;
+        let (bridge, gateway) = self.bridge_device(&net).await?;
         let pid = if running {
             i.state.as_ref().and_then(|s| s.pid).unwrap_or(0)
         } else {
             0
         };
-        let out = self.engine_sh(PROBE, &[&bridge, &pid.to_string()]).await?;
+        let out = self
+            .engine_sh(
+                PROBE,
+                &[&bridge, &pid.to_string(), gateway.as_deref().unwrap_or("")],
+            )
+            .await?;
         let field = |k: &str| {
             out.stdout
                 .lines()
                 .find_map(|l| l.strip_prefix(&format!("{k}=")).map(str::to_string))
         };
+        let bridge = field("br")
+            .filter(|b| egress::valid_ifname(b))
+            .unwrap_or(bridge);
         if field("nft").as_deref() == Some("missing") {
             return Err(VmmError::missing(
                 "nft (nftables) on the container engine's host",
@@ -1416,7 +1437,7 @@ mod tests {
     fn the_probe_and_apply_scripts_take_their_arguments_positionally() {
         // Nothing of the caller's is pasted into the scripts: names and
         // the ruleset arrive as $1/$2.
-        assert!(PROBE.contains(r#"br="$1"; pid="$2""#));
+        assert!(PROBE.contains(r#"br="$1"; pid="$2"; gw_ip="$3""#));
         assert!(APPLY.contains(r#""$1""#));
     }
 

@@ -1911,12 +1911,13 @@ fn shared_case_with_native_hyprland(
         // unfocused toplevel. Focus-free AT-SPI button actions are the
         // exception, by element or (on X11) at the button's pixel: they are
         // externally verified by the fixture and the focus/z-order/leak
-        // sentinels.
+        // sentinels. A scroll by element fires the element's (or its nearest
+        // scrollable ancestor's) AT-SPI scroll action, also focus-free.
         if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
             Vec::new()
         } else {
             match (action, targeting) {
-                ("left_click" | "child_window", Targeting::Ax) => Vec::new(),
+                ("left_click" | "child_window" | "scroll", Targeting::Ax) => Vec::new(),
                 ("left_click" | "child_window", Targeting::Px) if linux_x11 => Vec::new(),
                 _ => vec![RefusalCode::BackgroundUnavailable],
             }

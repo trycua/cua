@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.80.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.80.0...cua-driver-rs-v0.80.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cua-driver:** a macOS desktop click waits for the warped cursor to read at the target, not a fixed 40 ms ([#9696](https://github.com/trycua/cua/issues/9696)) ([f8795a6](https://github.com/trycua/cua/commit/f8795a65eb39343f0ee6b3daadf0ee10883ae985))
+
 ## [0.80.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.3...cua-driver-rs-v0.80.0) (2026-12-20)
 
 

@@ -10,7 +10,8 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 
 use super::impl_::{
-    is_chromium_browser_target, restore_foreground_after_launch, split_launchable_target,
+    capture_foreground_before_launch, is_chromium_browser_target, restore_foreground_after_launch,
+    split_launchable_target,
 };
 
 /// Index of the first URL not already consumed as the primary shell target.
@@ -243,24 +244,6 @@ impl Tool for LaunchAppTool {
             std::sync::Arc::new(std::collections::HashSet::new())
         };
 
-        // Capture the foreground window BEFORE any launch path runs so the
-        // post-spawn polling restore (below) has a target HWND to flip back
-        // to. Mirrors the macOS `FocusRestoreGuard` behavior. Best-effort —
-        // see `restore_foreground_polling_best_effort` for the actual
-        // restoration semantics.
-        //
-        // The UWP/AUMID path already restores foreground synchronously
-        // (see `launch_uwp::restore_foreground_best_effort`), so this only
-        // gates the legacy ShellExecuteExW path. We capture early so the
-        // value is consistent regardless of which sub-path runs.
-        //
-        // Stored as `usize` (not `HWND`) so this `invoke` future stays
-        // `Send` — `HWND` wraps `*mut c_void` and would taint the future
-        // for the multi-threaded tokio runtime if held across `.await`.
-        let foreground_before_addr: usize =
-            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize };
-        let hwnds_before_launch = std::sync::Arc::new(super::impl_::top_level_hwnds());
-
         // Pure-function decision on whether to fire the post-launch
         // restore. Shape mirrors the resolved params — see
         // `should_restore_foreground_after_launch` for the rule.
@@ -480,7 +463,7 @@ impl Tool for LaunchAppTool {
         // ShellExecuteExW. Both branches still need to handle `urls`
         // (additional URLs always go through ShellExecuteExW since the
         // Start Menu doesn't activate by URL).
-        let pid = if let Some(aumid) = aumid_for_uwp.clone() {
+        let (pid, foreground_before) = if let Some(aumid) = aumid_for_uwp.clone() {
             let aumid_clone = aumid.clone();
             let args_clone = extra_joined.clone();
             let activation = tokio::task::spawn_blocking(move || {
@@ -488,7 +471,7 @@ impl Tool for LaunchAppTool {
             })
             .await;
             match activation {
-                Ok(Ok(p)) => p,
+                Ok(Ok(p)) => (p, None),
                 Ok(Err(e)) => {
                     return ToolResult::error(format!(
                         "Failed to activate packaged app {aumid:?}: {e}"
@@ -509,6 +492,7 @@ impl Tool for LaunchAppTool {
             let target_for_shell = target_file_opt.clone();
             let extra_for_shell = extra_joined.clone();
             let n_show_for_shell = n_show;
+            let restore_for_shell = restore_foreground;
             let direct_minimized_exe = start_minimized
                 && target_for_shell.as_deref().is_some_and(|target| {
                     std::path::Path::new(target).is_file()
@@ -525,7 +509,7 @@ impl Tool for LaunchAppTool {
             // UI so that case fails fast with an error code; the timeout is the
             // backstop for any *other* blocking broker dialog (SmartScreen, an
             // elevation/consent surface) so a bad target can't hang the daemon.
-            let launch = tokio::task::spawn_blocking(move || -> anyhow::Result<u32> {
+            let launch = tokio::task::spawn_blocking(move || -> anyhow::Result<(u32, _)> {
                 use windows::core::{PCWSTR, PWSTR};
                 use windows::Win32::Foundation::CloseHandle;
                 use windows::Win32::System::Threading::{
@@ -549,6 +533,10 @@ impl Tool for LaunchAppTool {
                 let args_w = to_wide(&extra_for_shell);
 
                 use crate::standard_user_launch::AppLaunchToken;
+                // The post-launch restore flips back to this window, so it
+                // is read right before the launch call, after name lookup.
+                // See `restore_foreground_after_launch`.
+                let foreground = restore_for_shell.then(capture_foreground_before_launch);
                 let pid = if direct_minimized_exe {
                     let target = target_for_shell
                         .as_deref()
@@ -666,7 +654,7 @@ impl Tool for LaunchAppTool {
                     }
                 }
 
-                Ok(pid)
+                Ok((pid, foreground))
             });
             // 15s is generous: ShellExecuteExW returns once activation starts
             // (process created), not when the window appears, so a healthy
@@ -677,7 +665,7 @@ impl Tool for LaunchAppTool {
             let result = tokio::time::timeout(std::time::Duration::from_secs(15), launch).await;
 
             match result {
-                Ok(Ok(Ok(p))) => p,
+                Ok(Ok(Ok(launched))) => launched,
                 Ok(Ok(Err(e))) if name_lookup_missed => {
                     return ToolResult::error(format!(
                         "App {:?} was not found in shell:AppsFolder or by Windows PATH/association lookup: {e}",
@@ -701,28 +689,20 @@ impl Tool for LaunchAppTool {
         };
 
         // Best-effort foreground-restore for the legacy ShellExecuteExW
-        // path. The UWP/AUMID branch already restores foreground
-        // synchronously inside `launch_uwp::launch_uwp`, so we only spawn
-        // the polling task when we went through the ShellExecuteExW
-        // branch. URLs-only invocations are excluded via `restore_foreground`
-        // (see `should_restore_foreground_after_launch`).
-        //
-        // `HWND` wraps a raw `*mut c_void` which is `!Send`, so we marshal
-        // the foreground handle across the spawn boundary as a `usize` and
-        // reconstruct the `HWND` only inside the synchronous probes (see
-        // `restore_foreground_polling_best_effort`). Mirrors how
-        // `launch_uwp.rs` carries its restore target.
-        if aumid_for_uwp.is_none() && restore_foreground {
-            let spawned_pid_for_restore = pid;
-            let target_foreground_addr = foreground_before_addr;
-            tokio::spawn(async move {
-                restore_foreground_after_launch(
-                    target_foreground_addr,
-                    spawned_pid_for_restore,
-                    hwnds_before_launch,
-                )
-                .await;
-            });
+        // path, mirroring the macOS `FocusRestoreGuard`. The UWP/AUMID branch
+        // already restores foreground synchronously inside
+        // `launch_uwp::launch_uwp` and captures nothing here. URLs-only
+        // invocations are excluded via `restore_foreground` (see
+        // `should_restore_foreground_after_launch`).
+        if let Some(capture) = foreground_before {
+            let explorer_target = target_file_opt
+                .as_deref()
+                .is_some_and(crate::focus::is_explorer_target);
+            tokio::spawn(restore_foreground_after_launch(
+                capture,
+                pid,
+                explorer_target,
+            ));
         }
 
         // When the packaged path was taken we still need to fan out any

@@ -11,7 +11,7 @@ struct GestureFocus {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Action {
+pub(crate) enum Action {
     Wait,
     Restore,
     Stop,
@@ -39,6 +39,67 @@ impl GestureFocus {
     }
 }
 
+/// A launch has no target HWND, so the guard attributes the new foreground
+/// to the launch only on process evidence (#9223).
+#[derive(Clone, Copy)]
+pub(crate) struct LaunchFocus {
+    pub(crate) prior: u64,
+    pub(crate) spawned_pid: u32,
+    /// The launch target is `explorer.exe`, whose stub hands the request to
+    /// the running shell.
+    pub(crate) explorer_target: bool,
+}
+
+/// The current foreground as the launch guard observed it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LaunchForeground {
+    pub(crate) hwnd: u64,
+    pub(crate) owner: u32,
+    /// Absent from a usable pre-launch snapshot.
+    pub(crate) is_new: bool,
+    pub(crate) descendant: bool,
+    pub(crate) shell_owner: bool,
+    pub(crate) cabinet_class: bool,
+}
+
+impl LaunchFocus {
+    pub(crate) fn action(
+        &self,
+        foreground: LaunchForeground,
+        input_changed: bool,
+        prior_valid: bool,
+    ) -> Action {
+        if self.prior == 0 || self.spawned_pid == 0 || input_changed {
+            return Action::Stop;
+        }
+        if foreground.hwnd == 0 || foreground.hwnd == self.prior || foreground.owner == 0 {
+            return Action::Wait;
+        }
+        let handoff = foreground.is_new
+            && (foreground.descendant
+                || (self.explorer_target && foreground.shell_owner && foreground.cabinet_class));
+        if foreground.owner != self.spawned_pid && !handoff {
+            // Another process took the foreground; it is not ours to undo.
+            Action::Wait
+        } else if !prior_valid {
+            Action::Stop
+        } else {
+            Action::Restore
+        }
+    }
+}
+
+/// A failed or empty snapshot proves nothing about which windows are new.
+pub(crate) fn is_new_window(before: Option<&std::collections::HashSet<u64>>, hwnd: u64) -> bool {
+    hwnd != 0 && before.is_some_and(|before| !before.is_empty() && !before.contains(&hwnd))
+}
+
+pub(crate) fn is_explorer_target(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    let basename = lower.rsplit(['\\', '/']).next().unwrap_or("");
+    basename.strip_suffix(".exe").unwrap_or(basename) == "explorer"
+}
+
 /// Decide whether a follow-up tap (`i > 0`) of a multi-click background burst
 /// may continue after `Dispatch::admit` failed solely because click 1 caused
 /// the guarded target itself to call `SetForegroundWindow` (e.g. WebView2 /
@@ -64,7 +125,7 @@ pub(crate) fn allow_target_self_activated_followup(
 // activation is in flight. Only compare a per-session time stamp. Unknown
 // activity cannot authorize changing focus on a passive reaction.
 #[cfg(target_os = "windows")]
-fn last_input() -> Option<u32> {
+pub(crate) fn last_input() -> Option<u32> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut info = LASTINPUTINFO {
         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
@@ -177,6 +238,157 @@ pub(crate) fn pointer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn launch(explorer_target: bool) -> LaunchFocus {
+        LaunchFocus {
+            prior: 1,
+            spawned_pid: 42,
+            explorer_target,
+        }
+    }
+
+    fn shown(hwnd: u64, owner: u32) -> LaunchForeground {
+        LaunchForeground {
+            hwnd,
+            owner,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn launch_restores_a_window_of_the_spawned_pid() {
+        // Kept even when the HWND existed before the launch.
+        assert_eq!(
+            launch(false).action(shown(2, 42), false, true),
+            Action::Restore
+        );
+        assert_eq!(
+            launch(false).action(shown(1, 42), false, true),
+            Action::Wait
+        );
+        assert_eq!(launch(false).action(shown(0, 0), false, true), Action::Wait);
+    }
+
+    #[test]
+    fn launch_restores_a_new_window_of_a_descendant() {
+        let child = LaunchForeground {
+            is_new: true,
+            descendant: true,
+            ..shown(2, 77)
+        };
+        assert_eq!(launch(false).action(child, false, true), Action::Restore);
+        let old = LaunchForeground {
+            is_new: false,
+            ..child
+        };
+        assert_eq!(launch(false).action(old, false, true), Action::Wait);
+    }
+
+    #[test]
+    fn launch_restores_an_explorer_shell_handoff() {
+        let cabinet = LaunchForeground {
+            is_new: true,
+            shell_owner: true,
+            cabinet_class: true,
+            ..shown(2, 900)
+        };
+        assert_eq!(launch(true).action(cabinet, false, true), Action::Restore);
+        // Only an explorer launch hands off to the shell.
+        assert_eq!(launch(false).action(cabinet, false, true), Action::Wait);
+        let other_class = LaunchForeground {
+            cabinet_class: false,
+            ..cabinet
+        };
+        assert_eq!(launch(true).action(other_class, false, true), Action::Wait);
+    }
+
+    #[test]
+    fn launch_ignores_a_new_window_of_an_unrelated_process() {
+        let unrelated = LaunchForeground {
+            is_new: true,
+            ..shown(2, 77)
+        };
+        assert_eq!(launch(true).action(unrelated, false, true), Action::Wait);
+        let unknown_owner = LaunchForeground {
+            is_new: true,
+            descendant: true,
+            shell_owner: true,
+            cabinet_class: true,
+            ..shown(2, 0)
+        };
+        assert_eq!(
+            launch(true).action(unknown_owner, false, true),
+            Action::Wait
+        );
+    }
+
+    #[test]
+    fn launch_ignores_a_pre_existing_shell_window() {
+        let existing: std::collections::HashSet<u64> = [1, 2].into();
+        let cabinet = LaunchForeground {
+            is_new: is_new_window(Some(&existing), 2),
+            shell_owner: true,
+            cabinet_class: true,
+            ..shown(2, 900)
+        };
+        assert!(!cabinet.is_new);
+        assert_eq!(launch(true).action(cabinet, false, true), Action::Wait);
+    }
+
+    #[test]
+    fn launch_ignores_new_windows_without_a_usable_snapshot() {
+        let empty = std::collections::HashSet::new();
+        let existing: std::collections::HashSet<u64> = [1].into();
+        assert!(!is_new_window(None, 2));
+        assert!(!is_new_window(Some(&empty), 2));
+        assert!(!is_new_window(Some(&existing), 0));
+        assert!(is_new_window(Some(&existing), 2));
+        let child = LaunchForeground {
+            is_new: is_new_window(None, 2),
+            descendant: true,
+            ..shown(2, 77)
+        };
+        assert_eq!(launch(false).action(child, false, true), Action::Wait);
+    }
+
+    #[test]
+    fn launch_stops_after_input() {
+        assert_eq!(launch(false).action(shown(2, 42), true, true), Action::Stop);
+        assert_eq!(launch(false).action(shown(1, 42), true, true), Action::Stop);
+    }
+
+    #[test]
+    fn launch_stops_when_the_prior_window_is_gone() {
+        assert_eq!(
+            launch(false).action(shown(2, 42), false, false),
+            Action::Stop
+        );
+        let no_prior = LaunchFocus {
+            prior: 0,
+            ..launch(false)
+        };
+        assert_eq!(no_prior.action(shown(2, 42), false, true), Action::Stop);
+    }
+
+    #[test]
+    fn detects_explorer_targets() {
+        for target in [
+            "explorer",
+            "Explorer.EXE",
+            r"C:\Windows\explorer.exe",
+            "C:/Windows/explorer",
+        ] {
+            assert!(is_explorer_target(target), "{target}");
+        }
+        for target in [
+            "notepad.exe",
+            "iexplorer.exe",
+            r"C:\explorer\notepad.exe",
+            "",
+        ] {
+            assert!(!is_explorer_target(target), "{target}");
+        }
+    }
 
     #[test]
     fn gesture_restores_only_its_own_activation() {

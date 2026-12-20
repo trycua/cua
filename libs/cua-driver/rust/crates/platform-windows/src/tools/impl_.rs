@@ -861,25 +861,140 @@ pub(crate) fn is_chromium_browser_target(target: &str) -> bool {
     )
 }
 
-pub(crate) fn top_level_hwnds() -> std::collections::HashSet<usize> {
+/// Foreground state captured immediately before the shell launch call.
+///
+/// HWNDs are carried as integers because `HWND` wraps `*mut c_void`, which is
+/// `!Send` and would keep the restore future off the multi-threaded runtime.
+pub(crate) struct LaunchForegroundCapture {
+    prior: u64,
+    prior_pid: u32,
+    /// `None` when `EnumWindows` failed or listed nothing.
+    hwnds_before: Option<std::collections::HashSet<u64>>,
+    input: Option<u32>,
+}
+
+pub(crate) fn capture_foreground_before_launch() -> LaunchForegroundCapture {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
-    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow};
 
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let seen = &mut *(lparam.0 as *mut std::collections::HashSet<usize>);
-        seen.insert(hwnd.0 as usize);
+        let seen = &mut *(lparam.0 as *mut std::collections::HashSet<u64>);
+        seen.insert(hwnd.0 as u64);
         TRUE
     }
 
+    let prior = unsafe { GetForegroundWindow() }.0 as u64;
     let mut seen = std::collections::HashSet::new();
-    unsafe {
-        let _ = EnumWindows(
+    let listed = unsafe {
+        EnumWindows(
             Some(collect),
-            LPARAM(&mut seen as *mut std::collections::HashSet<usize> as isize),
-        );
+            LPARAM(&mut seen as *mut std::collections::HashSet<u64> as isize),
+        )
     }
-    seen
+    .is_ok();
+    LaunchForegroundCapture {
+        prior,
+        prior_pid: crate::win32::window_owner_pid(prior).unwrap_or(0),
+        hwnds_before: (listed && !seen.is_empty()).then_some(seen),
+        input: crate::focus::last_input(),
+    }
+}
+
+/// Outcome of one restore attempt.
+enum LaunchRestoreStep {
+    Wait,
+    Stop,
+    Refused,
+}
+
+/// Observe the foreground once and restore the prior window when the launch
+/// took it. Runs on a blocking thread: the assisted path can sleep.
+fn launch_restore_attempt(
+    guard: &crate::focus::LaunchFocus,
+    capture: &mut LaunchForegroundCapture,
+    assist: bool,
+) -> LaunchRestoreStep {
+    use crate::focus::{is_new_window, last_input, Action, LaunchForeground};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetShellWindow,
+    };
+
+    let current = unsafe { GetForegroundWindow() };
+    let hwnd = current.0 as u64;
+    let owner = crate::win32::window_owner_pid(hwnd).unwrap_or(0);
+    let is_new = is_new_window(capture.hwnds_before.as_ref(), hwnd);
+    let foreign = is_new && owner != 0 && owner != guard.spawned_pid;
+    let shell_owner = foreign
+        && guard.explorer_target
+        && crate::win32::window_owner_pid(unsafe { GetShellWindow() }.0 as u64) == Some(owner);
+    let cabinet_class = shell_owner && {
+        let mut buf = [0u16; 32];
+        let n = unsafe { GetClassNameW(current, &mut buf) } as usize;
+        String::from_utf16_lossy(&buf[..n.min(buf.len())]) == "CabinetWClass"
+    };
+    let descendant = foreign && crate::win32::list_descendants(guard.spawned_pid).contains(&owner);
+    let foreground = LaunchForeground {
+        hwnd,
+        owner,
+        is_new,
+        descendant,
+        shell_owner,
+        cabinet_class,
+    };
+    let input_changed = capture.input.is_none() || last_input() != capture.input;
+    let prior = HWND(guard.prior as *mut _);
+    let prior_valid = capture.prior_pid != 0
+        && crate::win32::window_owner_pid(guard.prior) == Some(capture.prior_pid)
+        && unsafe { IsWindowEnabled(prior) }.as_bool();
+    match guard.action(foreground, input_changed, prior_valid) {
+        Action::Wait => return LaunchRestoreStep::Wait,
+        Action::Stop => {
+            tracing::trace!(
+                target: "launch_app.focus_restore",
+                input_changed,
+                prior_valid,
+                "focus-restore guard retired without restoring"
+            );
+            return LaunchRestoreStep::Stop;
+        }
+        Action::Restore => {}
+    }
+    if unsafe { GetForegroundWindow() } != current {
+        return LaunchRestoreStep::Wait;
+    }
+    let (restored, injected) = if assist {
+        unsafe { crate::input::force_foreground_assisted(prior) }
+    } else {
+        (
+            unsafe { crate::input::force_foreground_attached(prior) },
+            false,
+        )
+    };
+    if injected {
+        // The assist key is our own input; later user input still retires.
+        capture.input = last_input();
+    }
+    if restored {
+        tracing::debug!(
+            target: "launch_app.focus_restore",
+            "restored prior foreground HWND 0x{:x} after HWND 0x{:x} (pid {}) activated",
+            guard.prior,
+            hwnd,
+            owner
+        );
+        LaunchRestoreStep::Stop
+    } else {
+        tracing::trace!(
+            target: "launch_app.focus_restore",
+            "foreground restore refused; prior HWND 0x{:x}, spawned pid {}",
+            guard.prior,
+            guard.spawned_pid
+        );
+        LaunchRestoreStep::Refused
+    }
 }
 
 /// Async polling restore of the prior foreground window, used by
@@ -892,54 +1007,25 @@ pub(crate) fn top_level_hwnds() -> std::collections::HashSet<usize> {
 /// 1. Try a short `WaitForInputIdle` on the spawned pid (if the handle
 ///    is openable) — this gets us past the worst of the new app's
 ///    window-creation window before we start sampling foreground state.
-/// 2. Poll every 100ms for up to ~3s; when `GetForegroundWindow()` is no
-///    longer the prior foreground (i.e. the spawned app actually grabbed
-///    focus), call `SetForegroundWindow(prior)`. We avoid restoring
-///    eagerly so we don't race the new app's own activation and lose.
+/// 2. Poll every 100ms for up to ~3s. Restore only when the foreground is
+///    attributable to the launch (see `focus::LaunchFocus`); a refused
+///    restore keeps polling. We avoid restoring eagerly so we don't race the
+///    new app's own activation and lose.
 ///
-/// `SetForegroundWindow` from non-UIAccess processes is restricted by
-/// Windows' foreground-lock; the call may silently fail. We log the
-/// failure at trace level and proceed — no error is surfaced, the launch
-/// itself already succeeded.
-///
-/// Note: `prior_foreground_addr` is the raw HWND value as `usize` (rather
-/// than `HWND` directly) because `HWND` wraps `*mut c_void` which is
-/// `!Send` and would prevent this future from being scheduled on the
-/// multi-threaded tokio runtime.
-pub(crate) async fn restore_foreground_polling_best_effort(
-    prior_foreground_addr: usize,
-    spawned_pid: u32,
-) {
-    restore_foreground_polling(prior_foreground_addr, spawned_pid, None).await
-}
-
+/// The first restore may inject the reserved no-name key so Windows grants
+/// the foreground change; later attempts only attach thread input. Any input
+/// after the launch, including the caller's next action, retires the guard.
 pub(crate) async fn restore_foreground_after_launch(
-    prior_foreground_addr: usize,
+    mut capture: LaunchForegroundCapture,
     spawned_pid: u32,
-    hwnds_before_launch: std::sync::Arc<std::collections::HashSet<usize>>,
+    explorer_target: bool,
 ) {
-    restore_foreground_polling(
-        prior_foreground_addr,
-        spawned_pid,
-        Some(hwnds_before_launch),
-    )
-    .await
-}
-
-async fn restore_foreground_polling(
-    prior_foreground_addr: usize,
-    spawned_pid: u32,
-    hwnds_before_launch: Option<std::sync::Arc<std::collections::HashSet<usize>>>,
-) {
-    use windows::Win32::Foundation::{CloseHandle, HWND};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, WaitForInputIdle, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
-    };
 
-    if prior_foreground_addr == 0 {
+    if capture.prior == 0 {
         tracing::trace!(
             target: "launch_app.focus_restore",
             "no prior foreground HWND to restore — skipping"
@@ -964,104 +1050,62 @@ async fn restore_foreground_polling(
     // window creation. WaitForInputIdle returns when the process pumps
     // its first message — that's typically when the main window has
     // registered. Capped at 1s; the polling loop below covers the rest.
-    if spawned_pid != 0 {
-        // PROCESS_SYNCHRONIZE is required by WaitForInputIdle;
-        // PROCESS_QUERY_LIMITED_INFORMATION is a no-op extra that some
-        // antivirus filters tolerate better than QUERY_INFORMATION.
-        // OpenProcess result is also `!Send` (HANDLE), so do the open +
-        // wait + close in one blocking task.
-        let _ = tokio::task::spawn_blocking(move || unsafe {
-            if let Ok(handle) = OpenProcess(
-                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
-                spawned_pid,
-            ) {
-                if !handle.is_invalid() {
-                    let _ = WaitForInputIdle(handle, 1000);
-                }
-                // Always close the handle, even if `is_invalid()` (cheap;
-                // matches the OpenProcess pairing convention used elsewhere
-                // in this crate).
-                let _ = CloseHandle(handle);
+    //
+    // PROCESS_SYNCHRONIZE is required by WaitForInputIdle;
+    // PROCESS_QUERY_LIMITED_INFORMATION is a no-op extra that some
+    // antivirus filters tolerate better than QUERY_INFORMATION.
+    // OpenProcess result is also `!Send` (HANDLE), so do the open +
+    // wait + close in one blocking task.
+    let _ = tokio::task::spawn_blocking(move || unsafe {
+        if let Ok(handle) = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            spawned_pid,
+        ) {
+            if !handle.is_invalid() {
+                let _ = WaitForInputIdle(handle, 1000);
             }
-            // Silently no-op if OpenProcess failed (target may have already
-            // exited; rare for a fresh launch but not impossible for a
-            // launcher-stub).
-        })
-        .await;
-    }
-
-    // Phase 2: poll for "spawned app became foreground", then flip back.
-    // Reconstruct HWND only inside synchronous probes so the future state
-    // never holds an `!Send` value across an await point.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        if std::time::Instant::now() >= deadline {
-            tracing::trace!(
-                target: "launch_app.focus_restore",
-                "spawned pid {} did not steal foreground within deadline — no restore needed",
-                spawned_pid
-            );
-            return;
+            // Always close the handle, even if `is_invalid()` (cheap;
+            // matches the OpenProcess pairing convention used elsewhere
+            // in this crate).
+            let _ = CloseHandle(handle);
         }
-        // Only restore when the current foreground window is owned by
-        // the spawned pid — otherwise the user may have legitimately
-        // Alt-Tabbed during the polling window and we'd be yanking
-        // focus away from them. Resolves fg_now's owning PID via
-        // GetWindowThreadProcessId and compares against spawned_pid.
-        let activated_then_restored: Option<bool> = {
-            let prior = HWND(prior_foreground_addr as *mut _);
-            let fg_now = unsafe { GetForegroundWindow() };
-            if fg_now == prior {
-                None
-            } else {
-                let mut fg_pid: u32 = 0;
-                let _ = unsafe { GetWindowThreadProcessId(fg_now, Some(&mut fg_pid)) };
-                let created_by_launch = hwnds_before_launch
-                    .as_ref()
-                    .is_some_and(|before| !before.contains(&(fg_now.0 as usize)));
-                if fg_pid != spawned_pid && !created_by_launch {
-                    // Foreground changed but to something we didn't
-                    // spawn (e.g. user Alt-Tabbed). Don't touch it.
-                    None
-                } else if !unsafe { IsWindow(Some(prior)) }.as_bool() {
-                    tracing::trace!(
-                        target: "launch_app.focus_restore",
-                        "prior foreground HWND no longer valid — skipping restore (spawned pid {} owns fg)",
-                        spawned_pid
-                    );
-                    Some(true)
-                } else {
-                    let ok = if hwnds_before_launch.is_some() {
-                        unsafe { crate::input::force_foreground_assisted(prior) }.0
-                    } else {
-                        unsafe { SetForegroundWindow(prior) }.as_bool()
-                    };
-                    if !ok {
-                        tracing::trace!(
-                            target: "launch_app.focus_restore",
-                            "SetForegroundWindow returned FALSE — likely foreground-lock denial; \
-                             prior HWND 0x{:x}, spawned pid {}",
-                            prior_foreground_addr,
-                            spawned_pid
-                        );
-                    } else {
-                        tracing::debug!(
-                            target: "launch_app.focus_restore",
-                            "restored prior foreground HWND 0x{:x} after spawned pid {} activated",
-                            prior_foreground_addr,
-                            spawned_pid
-                        );
-                    }
-                    (ok || hwnds_before_launch.is_none()).then_some(ok)
-                }
-            }
-        };
-        if activated_then_restored.is_some() {
+        // Silently no-op if OpenProcess failed (target may have already
+        // exited; rare for a fresh launch but not impossible for a
+        // launcher-stub).
+    })
+    .await;
+
+    // Phase 2: poll for a launch-caused activation, then flip back.
+    let guard = crate::focus::LaunchFocus {
+        prior: capture.prior,
+        spawned_pid,
+        explorer_target,
+    };
+    let mut assist = true;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        let Ok((returned, step)) = tokio::task::spawn_blocking(move || {
+            let step = launch_restore_attempt(&guard, &mut capture, assist);
+            (capture, step)
+        })
+        .await
+        else {
             return;
+        };
+        capture = returned;
+        match step {
+            LaunchRestoreStep::Stop => return,
+            LaunchRestoreStep::Refused => assist = false,
+            LaunchRestoreStep::Wait => {}
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    tracing::trace!(
+        target: "launch_app.focus_restore",
+        "spawned pid {} did not steal foreground within deadline — no restore needed",
+        spawned_pid
+    );
 }
 
 /// px-focus for the keyboard family (type_text / press_key / hotkey): pixel-click

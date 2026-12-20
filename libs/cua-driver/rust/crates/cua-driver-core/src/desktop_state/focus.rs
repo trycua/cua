@@ -86,8 +86,14 @@ impl Loan {
         if let Phase::Watching(end) = self.phase {
             return Some(end);
         }
-        (self.mode == Mode::Borrowed)
-            .then(|| (self.started + MAX_BORROW_DURATION).min(self.last_input + MAX_IDLE_GAP))
+        (self.mode == Mode::Borrowed).then(|| {
+            let wall = self.started + MAX_BORROW_DURATION;
+            if self.phase == Phase::Acquiring {
+                wall
+            } else {
+                wall.min(self.last_input + MAX_IDLE_GAP)
+            }
+        })
     }
 
     fn revoke(&mut self, why: &'static str) {
@@ -659,13 +665,21 @@ impl Worker {
         let mut state = hub.lock();
         let current = state.view.epoch;
         let loan = state.loan.as_mut().expect("the worker owns a loan");
-        loan.expire(Instant::now());
+        let now = Instant::now();
+        loan.expire(now);
         if let Some(why) = self.owner.stopped.get() {
             bail!("input interrupted: {why}");
         }
         ensure!(epoch == current, "desktop changed during native validation");
+        let acquired = loan.phase == Phase::Acquiring;
+        if acquired {
+            loan.last_input = now;
+        }
         loan.phase = Phase::Holding;
         loan.ticket = epoch;
+        if acquired {
+            hub.changed.notify_all();
+        }
         Ok(())
     }
 }
@@ -906,6 +920,15 @@ mod tests {
         }
         held.expire(start + MAX_BORROW_DURATION);
         assert_eq!(held.phase, Phase::Draining);
+
+        // Busy-target activation stays bounded by MAX_BORROW_DURATION, not
+        // MAX_IDLE_GAP, until validation confirms the target is Holding.
+        let mut acquiring = loan(start);
+        acquiring.phase = Phase::Acquiring;
+        acquiring.expire(start + MAX_IDLE_GAP + Duration::from_millis(100));
+        assert_eq!(acquiring.phase, Phase::Acquiring);
+        acquiring.expire(start + MAX_BORROW_DURATION);
+        assert_eq!(acquiring.phase, Phase::Draining);
     }
 
     #[test]

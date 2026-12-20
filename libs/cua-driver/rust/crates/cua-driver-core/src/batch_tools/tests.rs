@@ -235,6 +235,35 @@ async fn every_step_but_the_last_is_paced_as_a_batched_step() {
 }
 
 #[tokio::test]
+async fn live_receipts_survive_dispatch_without_changing_the_step_report() {
+    let harness = Harness::new();
+    let args = json!({"steps":[{"set_value":{"pid":43,"window_id":7,"value":"new"}}]});
+    let plain = harness.run(args.clone()).await;
+    let (observed, receipt) = super::with_step_result(async {
+        let dispatch = crate::desktop_state::Dispatch::current();
+        tokio::spawn(dispatch.scope(async move { harness.run(args).await }))
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(text(&observed), text(&plain));
+    assert_eq!(observed.structured_content, plain.structured_content);
+    let receipt = receipt.unwrap();
+    assert_eq!(
+        receipt.effect,
+        cua_driver_contract::ActionEffect::Unverifiable
+    );
+    assert_eq!(
+        receipt.committed,
+        Some(cua_driver_contract::ActionCommit::Unproven)
+    );
+    assert!(receipt.summary.is_none());
+    assert!(crate::desktop_state::Dispatch::current()
+        .step_result
+        .is_none());
+}
+
+#[tokio::test]
 async fn an_observer_survives_one_step_batches_without_changing_the_wire_call() {
     use crate::step_pacing::StepPacing::{Batched, Single};
     let harness = Harness::new();

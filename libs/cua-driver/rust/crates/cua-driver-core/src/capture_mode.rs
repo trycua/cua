@@ -27,11 +27,6 @@ pub fn capture_mode_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "string",
         "enum": ["ax", "vision"],
-        "description": "DEPRECATED and ignored. get_window_state always returns \
-            BOTH the element tree and a screenshot — ground on both. The modality \
-            is chosen at action time by how you address the target: an element ax \
-            action (element_token) or an element px action (x,y). \
-            Any value (including the old \"som\"/\"screenshot\" aliases) is \
-            accepted but has no effect."
+        "description": "Deprecated and ignored. Use include_screenshot and include_accessibility_tree to choose what to return."
     })
 }

@@ -722,96 +722,35 @@ impl Tool for GetWindowStateTool {
     fn def(&self) -> &ToolDef {
         GWS_DEF.get_or_init(|| ToolDef {
             name: "get_window_state".into(),
-            description: "Walk a running app's AT-SPI tree and return it ONCE, as \
-                compact Markdown by default (`tree_format:\"markdown\"`). Every actionable \
-                element is tagged `[N]` (an element_index); its element_token is \
-                `<snapshot_id>:N`, where `snapshot_id` is printed in the response header and \
-                returned in structuredContent. A row ends with `@(cx,cy) WxH` when AT-SPI reports usable bounds: the element's centre and size in window screenshot pixels, the x,y that `click` and `move_cursor` take, so a hover target can be addressed from the text alone. Pass `tree_format:\"elements\"` for the \
-                structured `elements` array instead (explicit `element_token`, `role`, \
-                `label`, `value`, `enabled`, `selected`, `actions`, `frame: {x,y,w,h}` when \
-                AT-SPI reports usable bounds, `parent_index`, `depth`), or `\"both\"` for \
-                both (about twice the size). Set `query` to project the tree to matching rows \
-                plus their ancestor chain while preserving original indices; \
-                `total_element_count` reports the complete snapshot.\n\n\
-                Size: a read is bounded by default (`max_elements` 250 actionable nodes, or \
-                the saved `get_window_state.max_elements` from `set_config`; `get_config` \
-                shows it). \
-                When the walk stops at that budget the response says `Tree truncated at \
-                max_elements=…` and `truncated: true`; pass a larger `max_elements`, or \
-                `query` / `max_depth`, to reach the rest. `_note` is omitted unless \
-                `verbose:true`. `full_output:true` restores the previous full response: both \
-                representations, all metadata, and the walker's own limits (≤5 000 nodes).\n\n\
-                DIFF READS: pass `since: <snapshot_id>` from an earlier read of the same window \
-                to get only what changed: `+` added rows, `~` changed rows, `-` removed rows \
-                (their ids are the old snapshot's), or `no change since …`. Rows not listed keep \
-                their previous `[N]` unless a `reindexed:` line says otherwise. The response \
-                carries a NEW snapshot_id: use it in element_tokens. An unknown, expired, \
-                other-window or differently-scoped (query/max_elements/max_depth) `since` falls \
-                back to a full read and `since_status` says why. The focused element is not \
-                reported on Linux yet.\n\n\
-                Always returns BOTH the element tree AND a screenshot — ground on \
-                both and cross-check (the tree lies on some surfaces). Choose the \
-                modality at ACTION time: an element ax action \
-                (element_token → accessibility rung) or an element px \
-                action (x,y → pixel rung off this screenshot). capture_mode is \
-                deprecated and ignored. On Wayland, where output capture cannot prove \
-                the requested surface's identity, the truthful tree is returned without \
-                a screenshot and `screenshot_error.code` is \
-                `surface_identity_unproven`.\n\n\
-                The mirror image: pass `include_accessibility_tree:false` to SKIP \
-                the AT-SPI walk entirely and return just the screenshot plus \
-                window metadata (window_bounds, app_name, window_title) — the \
-                capture-only path for a live window preview / picture-in-picture. \
-                Setting BOTH `include_accessibility_tree:false` and \
-                `include_screenshot:false` is an error. Optional `max_dimension` \
-                caps the returned screenshot's long edge in pixels for a cheap \
-                thumbnail.\n\n\
-                Optional `max_elements` / `max_depth` bound the AT-SPI walk \
-                (Electron / large web apps produce 10k+ element trees). Markdown and \
-                structured elements are truncated identically. Default: `max_elements` 250, \
-                or the saved `get_window_state.max_elements` / `get_window_state.max_depth`.\n\n\
-                TIME BUDGET: `timeout_ms` bounds the whole AT-SPI \
-                walk. Without an explicit or saved timeout, a window's first snapshot gets a 2000 ms \
-                cold-start budget so Chromium/Electron can finish publishing its \
-                initial tree. Explicit values are always honored. Large apps \
-                (LibreOffice, GIMP, file managers) can exceed the budget; \
-                the call then returns the PARTIAL tree with `truncated: true`, \
-                `truncation_reason`, `nodes_visited`/`nodes_pending` and \
-                `elements_complete: false`. Every element listed is real and \
-                clickable; elements after the cut are simply missing. Retry with a \
-                larger `timeout_ms` (e.g. 5000) or narrow with `query`/`max_depth` \
-                when the element you need is absent.\n\n\
-                SCREENSHOT SCALE: the screenshot is delivered at or below 1.15 megapixels \
-                (long edge <= max_image_dimension, 1568 by default), because larger images \
-                are downsized before a model reads them and its pixel coordinates would then \
-                be uniformly short. Element `screenshot_frame`s and x/y for the pointer tools \
-                are pixels of the delivered screenshot (`frame` stays in screen coordinates, \
-                as on every platform); `frame_scale` < 1 reports the downsizing. An \
-                explicit per-call `max_image_dimension` (0 = native) replaces this cap.\n\n\
-                POPUP MENUS: a context menu / popover / combo list is an \
-                override-redirect window that list_windows never shows. A click or \
-                right_click that opened one names it in its result (`popup: \
-                {window_id, bounds, title}`); pass that window_id here to walk the \
-                popup's own AT-SPI toplevel so its menu items get element indices \
-                (then click them by element_token). Omitting window_id while a popup \
-                of this pid is open walks that popup.".into(),
+            description: "Read a window's AT-SPI tree and screenshot. Compare both. For row [N] use element_token \
+                `<snapshot_id>:N`. Each tree read replaces this session's tokens for that window. Use \
+                `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are \
+                partial.\n\
+                \n\
+                `@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and \
+                hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px \
+                and 1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface \
+                cannot be identified.\n\
+                \n\
+                For an open context menu or popover, read the click result's `popup.window_id` to get its \
+                item tokens. These windows are absent from list_windows.".into(),
             input_schema: cua_driver_core::window_state_view::extend_input_schema(json!({"type":"object","required":["pid"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "pid":{"type":"integer","description":"Process ID that owns the window."},
-                "window_id":{"type":"integer","description":"Native window identifier from list_windows, or the `popup.window_id` a click / right_click result named (an open context menu / popover; its menu items then get element indices). Omitted: the pid's open popup menu when one is mapped, else its focused / active / largest window."},
+                "window_id":{"type":"integer","description":"ID from list_windows or popup.window_id from a click. Defaults to the open popup, then the focused, active or largest window of pid."},
                 "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
                 "include_accessibility_tree":{"type":"boolean",
-                    "description":"Default true — walk the AT-SPI tree and return it (per `tree_format`) alongside the screenshot. Set false to SKIP the AT-SPI walk entirely and return just the screenshot plus window metadata (window_bounds, app_name, window_title) — the capture-only path for a live window preview / picture-in-picture. Mirrors include_screenshot. Setting BOTH include_accessibility_tree:false AND include_screenshot:false is an error (nothing to return)."},
+                    "description":"Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required."},
                 "include_screenshot":{"type":"boolean",
-                    "description":"Default true — returns a grounding screenshot alongside the tree. Set false to skip the grab and return tree only (the cheap path for re-indexing before an element ax action)."},
+                    "description":"Default true. False returns the tree only."},
                 "screenshot_out_file":{"type":"string",
                     "description":"When set, write the PNG to this file path (~ expanded) instead of embedding base64 in the response. The structured output carries screenshot_file_path instead."},
-                "query":{"type":"string","description":"Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count. A query that matches nothing says `0 of N elements match`."},
-                "max_elements":{"type":"integer","minimum":1,"description":"Cap on total AT-SPI nodes walked. Default 250, or the saved get_window_state.max_elements (5 000 with full_output:true); the response states when the tree was cut. Raise it to read further into a large window. With query it caps the rows that match instead (default 5 000): rows that do not match cost nothing, and timeout_ms bounds the search."},
-                "max_depth":{"type":"integer","minimum":1,"description":"Cap on the AT-SPI tree walk depth. Anonymous panel/section/filler/grouping/scroll pane wrappers (no name, description, value or action, such as Electron's nested divs) do not count toward it. Omit for the default (uncapped, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deeply nested apps."},
+                "query":{"type":"string","description":"Case-insensitive substring (a|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count."},
+                "max_elements":{"type":"integer","minimum":1,"description":"Walk limit (default 250 or saved setting, 5000 with full_output). With query, limits matching rows instead (default 5000). timeout_ms bounds the search."},
+                "max_depth":{"type":"integer","minimum":1,"description":"AT-SPI depth excluding anonymous wrappers. Uncapped unless a default is saved for reads without query or full_output."},
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
                 "max_dimension":{"type":"integer","minimum":1,"description":"Legacy optional cap on the returned screenshot's long edge. Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted."},
-                "max_image_dimension":{"type":"integer","minimum":0,"description":"Per-call long-edge override. This value wins over configured and legacy limits; 0 returns native-resolution PNG bytes. Omit to preserve configured behavior."}
+                "max_image_dimension":{"type":"integer","minimum":0,"description":"Override the screenshot long-edge limit in pixels. 0 gives native resolution."}
             },"additionalProperties":false})),
             read_only: true, destructive: false, idempotent: false, open_world: false,
         })

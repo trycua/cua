@@ -24,6 +24,8 @@ pub(crate) use transport::to_stdio;
 
 use anyhow::{bail, ensure, Context, Result};
 use camera::{Camera, FrameCheck};
+use cua_driver_contract::ActionEffect;
+use cua_driver_core::desktop_state::FocusCleanupError;
 use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
 use journal::Journal;
 use program::{Turn, View};
@@ -242,6 +244,26 @@ fn select(previous: &Windows, now: &Windows, current: Option<u64>) -> Option<u64
     }
 }
 
+fn list_windows(previous: &Windows, now: &Windows, needs_choice: bool, log: &mut Journal) {
+    if !needs_choice && previous == now {
+        return;
+    }
+    let mut listed = now.clone();
+    for w in listed.values_mut() {
+        let title = w["title"].as_str().unwrap_or_default();
+        w["title"] = json!(title.chars().take(160).collect::<String>());
+    }
+    log.push(format!("Windows: {}", json!(listed)));
+}
+
+fn can_recover(error: &anyhow::Error, log: &Journal) -> bool {
+    log.completed_input()
+        && matches!(
+            error.downcast_ref::<FocusCleanupError>(),
+            Some(FocusCleanupError::Restore(_))
+        )
+}
+
 // A native tooltip window: the authorized parent's own tree names it with
 // the platform's tooltip role, at exactly the popup's bounds.
 fn tooltip(data: &Value, role: &str, pid: u32, parent: u64, bounds: &Value) -> bool {
@@ -301,6 +323,28 @@ fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
     }
 }
 
+fn failure_receipt(code: Option<&str>, step: &Value, fallback: &str) -> String {
+    if let Some(hint) = failure_hint(code, step) {
+        return hint.to_owned();
+    }
+    let details = ["phase", "code", "reason", "type_select"]
+        .iter()
+        .filter_map(|key| step[*key].as_str())
+        .chain(code.filter(|code| step["code"] != *code))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message = step["message"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    let error = if details.is_empty() {
+        message.to_owned()
+    } else {
+        format!("{details}: {message}")
+    };
+    error.chars().take(1100).collect()
+}
+
 fn needs_edit_review(data: &Value) -> bool {
     use cua_driver_contract::ActionCommit;
     let step = &data["steps"][0];
@@ -309,6 +353,12 @@ fn needs_edit_review(data: &Value) -> bool {
             step["committed"].as_str().and_then(ActionCommit::from_wire),
             Some(ActionCommit::Unproven | ActionCommit::NotCommitted)
         )
+}
+
+fn click_after_edit(action: &program::Action, next: Option<&program::Action>) -> bool {
+    use program::Action;
+    matches!(action, Action::Set(_) | Action::Type(_) | Action::Insert(_))
+        && matches!(next, Some(Action::Click(_) | Action::DoubleClick(_)))
 }
 
 // A plan's original pixels can only be verified before its first input.
@@ -455,21 +505,32 @@ impl Live {
         if tree.is_error || !tooltip(&structured(&tree)?, role, pid, parent, bounds) {
             return Ok(None);
         }
+        self.read_only_image(popup, bounds, false).await
+    }
+
+    async fn read_only_image(
+        &self,
+        window: u64,
+        bounds: &Value,
+        foreground: bool,
+    ) -> Result<Option<Value>> {
+        let pid = self.driver.target.pid;
         let image = call(&self.driver, "get_window_state", json!({
-            "pid":pid, "window_id":popup, "session":"live-preview", "display_only":true,
+            "pid":pid, "window_id":window, "session":"live-preview", "display_only":true,
             "include_accessibility_tree":false, "include_screenshot":true,"max_image_dimension":1024
         })).await?;
         let data = structured(&image)?;
         if image.is_error
             || data["display_only"] != true
             || data["pid"] != pid
-            || data["window_id"] != popup
+            || data["window_id"] != window
+            || !bounds.is_object()
             || data["window_bounds"] != *bounds
             || data["screenshot_frame_valid"] != true
         {
             return Ok(None);
         }
-        window_image(popup, &image.images, &data, false).map(Some)
+        window_image(window, &image.images, &data, foreground).map(Some)
     }
 
     async fn dispatch(&self, window: u64, session: &str, step: Value) -> Result<ToolResult> {
@@ -574,6 +635,7 @@ impl Live {
             }
         };
         let current = view.as_ref().map(|v| v.window);
+        let mut recovery = false;
         let selected = if turn.actions.is_empty() {
             if let Some(id) = turn.window {
                 ensure!(now.contains_key(&id), "window outside authorized app");
@@ -611,10 +673,18 @@ impl Live {
                 Ok(steps) => match camera.as_mut().filter(|c| !c.ended()) {
                     None => log.fail("View expired before input."),
                     Some(camera) => {
-                        cua_driver_core::desktop_state::request(
+                        match cua_driver_core::desktop_state::request(
                             self.run_plan(&view, camera, &turn, steps, log),
                         )
-                        .await??;
+                        .await
+                        {
+                            Ok(plan) => plan?,
+                            Err(error) if can_recover(&error, log) => {
+                                log.fail(error.to_string());
+                                recovery = true;
+                            }
+                            Err(error) => return Err(error),
+                        }
                         now = self.windows(log).await?;
                     }
                 },
@@ -653,10 +723,32 @@ impl Live {
                 next = current;
             }
         }
-        self.windows = now;
         if let Some(camera) = camera {
             camera.report(log, turn.replay);
         }
+        if recovery {
+            // No actor snapshot, lease renewal or new input authority after
+            // a failed restore. The outer turn closes the consumed watch.
+            list_windows(&self.windows, &now, next.is_none(), log);
+            if let Some(id) = next {
+                let image = self
+                    .read_only_image(id, &now[&id]["bounds"], self.driver.foreground)
+                    .await?
+                    .context("recovery image unavailable")?;
+                ensure!(
+                    stable(&now, &self.windows(log).await?, id),
+                    "window changed during recovery"
+                );
+                log.push(format!(
+                    "Window {id} (read only). Use {{}} if further input is needed."
+                ));
+                log.content.push(image);
+            } else {
+                log.push("Choose a listed window with {\"window\":ID} before acting.");
+            }
+            return Ok(None);
+        }
+        let previous = std::mem::replace(&mut self.windows, now);
         // Retry only a cold start, never an unsupported surface. Keep the old
         // sampled camera through all input and verification on its view.
         let retry = camera
@@ -733,12 +825,12 @@ impl Live {
                 close(camera).await;
             }
         }
-        let mut listed = self.windows.clone();
-        for w in listed.values_mut() {
-            let title = w["title"].as_str().unwrap_or_default();
-            w["title"] = json!(title.chars().take(160).collect::<String>());
-        }
-        log.push(format!("Windows in authorized app: {}", json!(listed)));
+        list_windows(
+            &previous,
+            &self.windows,
+            observation.is_none() || current.is_none(),
+            log,
+        );
         let Some((id, result, data)) = observation else {
             if next.is_some() {
                 log.fail("Windows are still changing. Observe again before continuing.");
@@ -872,26 +964,33 @@ impl Live {
                 click_anchors.get(i).copied().flatten(),
                 dispatch,
             );
-            let reply = cua_driver_core::window_observation::with_observer(dispatch).await?;
+            let (reply, step_result) = cua_driver_core::window_observation::with_observer(
+                cua_driver_core::batch_tools::with_step_result(dispatch),
+            )
+            .await;
+            let reply = reply?;
             let data = if reply.is_error {
                 structured(&reply).unwrap_or_default()
             } else {
                 structured(&reply)?
             };
             let direct = matches!(action, program::Action::Menu(_));
-            let ok = !reply.is_error && dispatched(direct, &data);
-            let hint = failure_hint(reply.error_code.as_deref(), &data["steps"][0]);
-            if let Some(message) = hint.filter(|_| !ok) {
-                log.push(format!("Action {n}: {message}"));
+            let outcome = reply.action.as_ref().or(step_result.as_ref());
+            let effect = outcome.map(|r| r.effect);
+            let ok = !reply.is_error
+                && dispatched(direct, &data)
+                && !matches!(effect, Some(ActionEffect::Refused | ActionEffect::Partial));
+            let step = &data["steps"][0];
+            if ok {
+                log.action(action, outcome, step);
             } else {
-                let receipt = reply
-                    .text
-                    .strip_prefix("run_steps: 1/1 steps ok\n1. ")
-                    .unwrap_or(&reply.text);
-                log.push(format!(
-                    "Action {n}: {}",
-                    receipt.chars().take(1100).collect::<String>()
-                ));
+                let status = match effect {
+                    Some(ActionEffect::Refused) => "refused",
+                    Some(ActionEffect::Partial) => "partial",
+                    _ => "error",
+                };
+                let receipt = failure_receipt(reply.error_code.as_deref(), step, &reply.text);
+                log.push(format!("{n}. {} {status}: {receipt}", action.name()));
             }
             log.receipt(ok);
             if !ok {
@@ -903,9 +1002,7 @@ impl Live {
                 }
             }
             if n < actions.len() && needs_edit_review(&data) {
-                log.fail(format!(
-                    "Stopped after action {n}: edit sent but not confirmed. Check the rendered value before continuing."
-                ));
+                log.fail(format!("Stopped after action {n}. Check the edited value."));
                 break;
             }
             if action.is_text_block() {
@@ -913,12 +1010,32 @@ impl Live {
                 // type_text returns. Do not blindly advance past that edit.
                 let until = (Instant::now() + Duration::from_millis(1500)).min(deadline);
                 if !camera.response_since(started, until).await {
-                    let pending = format!("Action {n}: text was sent but no new visual response was seen. The result is uncertain.");
+                    let pending = format!(
+                        "Action {n}: text sent without a visual response. Outcome uncertain."
+                    );
                     if n < actions.len() {
                         log.fail(pending);
                         break;
                     }
                     log.push(pending);
+                }
+            }
+            // A delayed prompt can block a submit without invalidating the
+            // edit receipt. Count time already spent on the edit, and run
+            // all normal preflight checks again before the click.
+            if click_after_edit(action, actions.get(n)) {
+                let until = (started + os::edit_window_wait()).min(deadline);
+                if Instant::now() < until {
+                    let now = self
+                        .wait(Some(camera), program::WaitFor::Window, until, log)
+                        .await?;
+                    if !stable(&self.windows, &now, view.window) {
+                        log.fail(format!(
+                            "Stopped before action {}: window changed after edit.",
+                            n + 1
+                        ));
+                        break;
+                    }
                 }
             }
         }
@@ -1019,16 +1136,7 @@ impl Live {
             pixels,
             bounds: serde_json::from_value(data["window_bounds"].clone()).ok(),
         };
-        log.push(format!(
-            "Current view {} · window {id}. {}\n{}",
-            view.id,
-            if log.failed {
-                "Plan stopped. Check the result before continuing."
-            } else {
-                "Check the outcome before claiming success."
-            },
-            tree
-        ));
+        log.push(format!("Current view {} · window {id}\n{tree}", view.id));
         if partial && transient_gap(&r.images, &data) {
             log.push("Accessibility timed out before returning controls. Observe again with {} to refresh them.");
         } else if partial {
@@ -1037,13 +1145,7 @@ impl Live {
         if pixels.is_none() {
             log.push("Image for observation only. Coordinate input unavailable.");
         }
-        if camera.renew(&frame) {
-            log.push(format!(
-                "Watching via {}. {} Use only the current image for input.",
-                camera.backend,
-                self.delivery_notice()
-            ));
-        }
+        camera.renew(&frame);
         log.content.push(frame);
         Ok(view)
     }
@@ -1327,6 +1429,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_click_immediately_after_an_edit_watches_for_a_prompt() {
+        let turn: Turn = serde_json::from_value(json!({"actions":[
+            {"set":{"row":0,"value":"Ada"}}, {"set":{"row":1,"value":"Lima"}},
+            {"click":{"row":2}}, {"click":{"row":3}},
+            {"type":{"name":"Name","value":"Ana"}}, {"double_click":{"name":"Review"}},
+            {"hover":[5,8]}, {"click":{"name":"Edit"}},
+            {"insert":"one"}, {"click":{"point":[4,9]}}, {"insert":"two"}
+        ]}))
+        .unwrap();
+        let actions = &turn.actions;
+        let before_click: Vec<_> = actions
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| click_after_edit(a, actions.get(i + 1)))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(before_click, [1, 4, 8]);
+    }
+
+    #[test]
     fn only_uncertain_replacements_interrupt_a_live_plan() {
         let review = |tool: &str, commit: &str| {
             needs_edit_review(&json!({"ok":true,"steps":[{"tool":tool,"committed":commit}]}))
@@ -1407,6 +1529,53 @@ mod tests {
     }
 
     #[test]
+    fn recovery_requires_drained_cleanup_and_complete_input_receipts() {
+        let restore = anyhow::Error::new(FocusCleanupError::Restore("readback failed".into()));
+        let mut log = Journal::new(2);
+        log.begin(&program::Action::Key("enter".into()));
+        log.receipt(true);
+        assert!(!can_recover(&restore, &log));
+        log.begin(&program::Action::Expect("Done".into()));
+        assert!(!can_recover(&restore, &log));
+        log.receipt(true);
+        assert!(can_recover(&restore, &log));
+        assert!(!can_recover(&FocusCleanupError::Pending.into(), &log));
+        assert!(!can_recover(&FocusCleanupError::Panicked.into(), &log));
+        assert!(!can_recover(&anyhow::Error::msg(restore.to_string()), &log));
+        log.fail(restore.to_string());
+        assert!(!can_recover(&restore, &log));
+        let reply = log.finish(None);
+        let meta = &reply["_meta"]["ai.cua/live"];
+        assert_eq!(reply["isError"], true);
+        assert_eq!(meta["completed"], 2);
+        assert!(meta["view"].is_null());
+        assert!(reply["content"].to_string().contains("readback failed"));
+
+        let mut check = Journal::new(1);
+        check.begin(&program::Action::Expect("Done".into()));
+        check.receipt(true);
+        assert!(!can_recover(&restore, &check));
+    }
+
+    #[test]
+    fn window_choices_are_shown_on_change_or_when_selection_is_needed() {
+        let before = Windows::from([(1, json!({"title":"Document","bounds":{"x":1}}))]);
+        let after = Windows::from([(1, json!({"title":"Saved","bounds":{"x":1}}))]);
+        let mut log = Journal::new(0);
+        list_windows(&Windows::new(), &before, false, &mut log);
+        list_windows(&before, &before, false, &mut log);
+        list_windows(&before, &after, false, &mut log);
+        list_windows(&after, &after, true, &mut log);
+        assert_eq!(log.content.len(), 3);
+        assert!(log.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Document"));
+        assert!(log.content[1]["text"].as_str().unwrap().contains("Saved"));
+        assert_eq!(log.content[1], log.content[2]);
+    }
+
+    #[test]
     fn only_a_refused_lookup_can_suggest_a_new_row() {
         let mut step = json!({"phase":"find","code":"ambiguous"});
         assert_eq!(
@@ -1420,6 +1589,17 @@ mod tests {
         step["phase"] = json!("action");
         assert_eq!(failure_hint(None, &step), None);
         assert_eq!(failure_hint(None, &json!({"message":"ambiguous"})), None);
+        let error = json!({"phase":"action","code":"stale","message":"No input sent."});
+        assert_eq!(
+            failure_receipt(Some("stale"), &error, "batch header"),
+            "action, stale: No input sent."
+        );
+        assert_eq!(
+            failure_receipt(None, &Value::Null, &"é".repeat(1200))
+                .chars()
+                .count(),
+            1100
+        );
     }
 
     #[test]

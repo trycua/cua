@@ -37,36 +37,18 @@ impl Tool for TypeTextTool {
             // Windows uses character-by-character PostMessage(WM_CHAR) to the
             // window's focused child — there's no UIA equivalent of
             // AXSelectedText wired up yet, so it's always the synthesis path.
-            description: "Insert text into the target pid via character-by-character \
-                PostMessage(WM_CHAR) to the focused window. No focus steal.\n\n\
-                Special keys (Return, Escape, arrows, Tab) go through `press_key` / \
-                `hotkey` — they are not text.\n\n\
-                **Routing on Windows.** `element_token` selects a specific UIA element \
-                and writes its ValuePattern value. For no-element foreground typing, a \
-                separate capability-gated path can use the exact focused UIA Document \
-                only when it is writable and empty. \
-                Eligibility depends on control capabilities and live focus, not app names. \
-                Chromium/Electron windows keep their existing boundary because a UIA \
-                value echo does not prove that the renderer accepted the text. The \
-                path reads the value and caret back; after SetValue starts, an \
-                unverifiable result requires a fresh observation before any retry and \
-                is never replayed through native input. This replaces the full \
-                ValuePattern value, so rich-text formatting and native undo behavior \
-                are not guaranteed; single-line Edit controls \
-                keep the existing input route. For other XAML / WinUI3 / UWP cases, \
-                use `element_token` from `get_window_state`; background WM_CHAR does \
-                not reach their CoreInput dispatcher. Native ConsoleHost on Windows ARM64 is \
-                hard-refused because it can \
-                accept synthesized Unicode events without delivering them; use a process \
-                or PTY setup channel instead. Legacy Win32 apps still use the PostMessage \
-                path, preserving the no-focus-steal property.\n\n\
-                `delay_ms` (0–200, default 0) sets the pace on the PostMessage and \
-                SendInput paths. 0 sends text in batches of up to 16 UTF-16 units; Return \
-                and Tab stay real key presses. A positive value sends one key per \
-                character with that pause, for debounced search boxes and \
-                autocomplete. If a target takes only part of a batch, the rest is \
-                retyped one paced key at a time. Ignored on the UIA path (SetValue is \
-                atomic).".into(),
+            description: "Insert text at the focused control, or supply element_token to replace the UIA value. Use \
+                press_key or hotkey for special keys. Background WM_CHAR works on legacy Win32 controls. \
+                Use a token for XAML targets that drop it. Native ConsoleHost on Windows ARM64 refuses \
+                synthesized text.\n\
+                \n\
+                Foreground input can replace the exact focused, writable, empty UIA Document when \
+                supported. This checks value and caret, but may lose formatting or undo history. A browser \
+                echo cannot prove renderer acceptance. After SetValue starts, inspect an unverifiable \
+                outcome before retrying. No automatic native replay.\n\
+                \n\
+                delay_ms=0 batches up to 16 UTF-16 units. A positive delay paces keys for autocomplete. \
+                Remaining text after partial acceptance is paced. UIA writes are atomic.".into(),
             input_schema: json!({
                 "type":"object","required":["text"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -75,7 +57,7 @@ impl Tool for TypeTextTool {
                     "text":{"type":"string","description":"Text to insert at the focused element's cursor."},
                     "literal":{"type":"boolean","description":"Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped."},
                     "window_id":{"type":"integer","description":"HWND of the target window. Omit when element_token is supplied (the token carries it)."},
-                    "element_token":{"type":"string","pattern":"^s[0-9a-f]{8}:[0-9]+$","description":"Opaque element handle from get_window_state. When supplied, type_text writes through UIA ValuePattern and reads that exact element back by handle. The text replaces the element's selection or goes in at its caret, read through TextPattern; if the field already holds text and neither can be read, the text is appended and the result is unverifiable. The shared ActionResult is confirmed only when the complete expected value is synchronously visible. If SetValue succeeds but read-back is stale or unavailable, the result is unverifiable with no escalation; take a fresh snapshot before retrying because deferred providers may publish only after this call returns."},
+                    "element_token":{"type":"string","pattern":"^s[0-9a-f]{8}:[0-9]+$","description":"Target the exact UIA field from get_window_state. Insert at the TextPattern selection or caret. If neither can be read in a nonempty field, append and report unverifiable. Only a synchronous full-value match confirms the write. A stale or missing readback after SetValue is unverifiable. Read again before retrying."},
                     "x":{"type":"number","description":"Window-local screenshot-pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the UIA/WM_CHAR path can't reach. Read straight off the get_window_state PNG, same convention as click."},
                     "y":{"type":"number","description":"Window-local screenshot-pixel Y of the field (see x)."},
                     "delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"Milliseconds between characters. Default 0 sends batched key events; a positive value sends one key per character with this pause."},

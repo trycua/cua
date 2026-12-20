@@ -58,17 +58,11 @@ impl Tool for DragTool {
     fn def(&self) -> &ToolDef {
         DRAG_DEF.get_or_init(|| ToolDef {
             name: "drag".into(),
-            description: "Press-drag-release gesture from (from_x, from_y) to (to_x, to_y) in window-local screenshot pixels. \
-                          duration_ms (default 500) is the wall-clock budget; steps (default 20) interpolates intermediate \
-                          WM_MOUSEMOVE events along the path. Background delivery does not steal focus; delivery_mode:\"foreground\" \
-                          activates the target and refuses with foreground_unavailable, sending nothing, when another window still \
-                          covers the start point. After a zoom call, pass from_zoom=true. \
-                          Drags that start on a window caption / title bar or resize border (i.e. moving or resizing the \
-                          window itself) cannot be delivered in the background — the OS move/resize loop needs real pointer \
-                          input — so they return background_unavailable; re-issue those with delivery_mode:\"foreground\". \
-                          `modifier` holds keys from press to release in delivery_mode:\"foreground\" and scope:\"desktop\" via \
-                          SendInput. Background drags with modifiers return background_unavailable because posted messages and \
-                          pen injection cannot carry live modifier-key state.".into(),
+            description: "Drag between window screenshot points. Use from_zoom:true for zoom pixels. Background \
+                title-bar moves, border resizes and modified drags return background_unavailable. \
+                Foreground activates the window and refuses with foreground_unavailable if the start is \
+                still covered. Foreground and desktop drags use SendInput to hold modifiers through \
+                release.".into(),
             input_schema: json!({"type":"object","required":["from_x","from_y","to_x","to_y"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "scope":{"type":"string","enum":["window","desktop"],"description":"Use desktop with no pid/window_id for screen-absolute coordinates."},

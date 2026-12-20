@@ -30,24 +30,13 @@ impl Tool for SetValueTool {
             // Windows transport (UIA ValuePattern instead of AXValue).
             // Native Win32 combo boxes are handled by crate::win32::combo
             // (the analogue of Swift's AXPopUpButton special case).
-            description: "Set a value on a UIA element via the ValuePattern interface.\n\n\
-                Three semantic modes (the first two match Swift's split):\n\
-                - **Standard input** (text fields, sliders, combo box edit): writes the value \
-                  directly through UIA `IUIAutomationValuePattern::SetValue`. This is the \
-                  canonical Windows write path, equivalent to Swift's `AXValue` write.\n\
-                - **ComboBox**: on a native Win32 combo box (WinForms, MFC, dialogs) selects \
-                  the option whose text matches `value` and sends the app the notifications a \
-                  user's choice sends (CBN_SELENDOK, CBN_SELCHANGE), without focusing the window; \
-                  an editable combo gets the text typed into its edit field. A drop-down list \
-                  without that option is refused with the list of options. Other combo boxes get \
-                  a UIA value write, which the app may not treat as a selection.\n\
-                - **Edit control**: on a native Win32 edit (classic Notepad, dialogs, WinForms \
-                  text boxes, single-line or multiline) replaces the text the way typing does \
-                  (EM_SETSEL + EM_REPLACESEL), so the app gets EN_CHANGE, without focusing the \
-                  window. A multiline edit stores line breaks as CR LF.\n\n\
-                For free-form text entry that the target accepts via keystrokes only, prefer \
-                `type_text` — UIA ValuePattern writes are ignored by some web inputs (same \
-                caveat as Swift's `AXValue`-vs-WebKit).".into(),
+            description: "Set the token's UIA ValuePattern. Native Win32 edits use EM_SETSEL and EM_REPLACESEL to \
+                notify the app (EN_CHANGE) without taking focus. Multiline edits store CR LF. Use \
+                type_text for inputs requiring keystrokes.\n\
+                \n\
+                Native Win32 combos select matching text and send CBN_SELENDOK and CBN_SELCHANGE. Editable \
+                combos accept typed text. Missing list options are refused with available choices. For \
+                other combos a UIA write may leave selection unchanged.".into(),
             input_schema: json!({
                 "type":"object","required":["value"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -313,10 +302,7 @@ fn win32_edit_set_value_result(
     let text = if write.unchanged {
         format!("✅ The {kind} [{idx}] already reads '{seen}'; nothing was sent.")
     } else {
-        format!(
-            "✅ Set the {kind} [{idx}] to '{seen}' (typed over its text with EM_REPLACESEL; \
-             the app gets EN_CHANGE); read back '{seen}'."
-        )
+        format!("✅ Set {kind} [{idx}] (EM_REPLACESEL, EN_CHANGE). Read back '{seen}'.")
     };
     let requested = match args.get("delivery_mode").and_then(Value::as_str) {
         Some("foreground") => RequestedDelivery::Foreground,
@@ -394,7 +380,7 @@ fn win32_combo_set_value_result(
     let text = if unchanged {
         format!("✅ The {kind} [{idx}] already reads '{seen}'; nothing was sent.")
     } else if verified {
-        format!("✅ Set the {kind} [{idx}] to '{seen}' ({how}); read back '{seen}'.")
+        format!("✅ Set {kind} [{idx}] ({how}). Read back '{seen}'.")
     } else {
         format!(
             "Sent '{value}' to the {kind} [{idx}] ({how}), but it reads back '{seen}' \

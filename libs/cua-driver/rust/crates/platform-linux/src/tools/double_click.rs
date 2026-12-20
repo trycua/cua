@@ -43,12 +43,10 @@ impl Tool for DoubleClickTool {
     fn def(&self) -> &ToolDef {
         DCLICK_DEF.get_or_init(|| ToolDef {
             name: "double_click".into(),
-            description: "Double-click at (x,y) or an element_token (AT-SPI bounds). Background \
-                delivery on X11 sends real button events from the session's virtual master pointer \
-                (path mpx_pointer); a point covered by another application's window is refused \
-                (target_occluded), one covered by this app's own dialog is retargeted to it \
-                (retargeted_to). No focus steal. Provide either (window_id + x/y) or (pid + element_token). \
-                After a zoom call, pass from_zoom=true to auto-translate zoom-image coords.".into(),
+            description: "Double-click an element_token or window_id and screenshot x/y. Use from_zoom:true for zoom \
+                pixels. The X11 background virtual pointer (mpx_pointer) refuses points covered by another \
+                app (target_occluded) and redirects to a covering dialog owned by this app \
+                (retargeted_to).".into(),
             input_schema: json!({"type":"object","required":[],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},

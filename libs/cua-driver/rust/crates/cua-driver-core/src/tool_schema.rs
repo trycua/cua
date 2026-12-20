@@ -122,14 +122,9 @@ fn window_timeout_schema(default: u64) -> Value {
         "maximum": TIMEOUT_MS_MAX,
         "default": default,
         "description": format!(
-            "Wall-clock budget in milliseconds for the accessibility-tree walk \
-             (default {default}, min {TIMEOUT_MS_MIN}, max {TIMEOUT_MS_MAX}). \
-             Set get_window_state.timeout_ms to change the default for all reads. \
-             Only when unset does Linux give the first read 2000 ms. \
-             Bounds the WHOLE walk. When the budget runs out the tool returns the PARTIAL tree \
-             it has, flagged with `truncated: true`, `truncation_reason`, `nodes_visited`, \
-             `nodes_pending` and `elements_complete: false`; retry with a larger value \
-             (e.g. 5000) or narrow with `query` / `max_depth`."
+            "Tree walk budget in ms (default {default}, configurable via get_window_state.timeout_ms). \
+             Linux allows 2000 ms on the first read if unset. On timeout the tree is partial \
+             (truncated:true, elements_complete:false). Raise the budget or narrow the read."
         )
     })
 }

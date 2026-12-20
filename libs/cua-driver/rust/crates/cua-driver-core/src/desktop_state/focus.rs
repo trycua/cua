@@ -45,7 +45,19 @@ enum Phase {
 #[derive(Default)]
 struct Owner {
     stopped: OnceLock<&'static str>,
-    failure: OnceLock<String>,
+    failure: OnceLock<FocusCleanupError>,
+}
+
+/// Only a returned restore error proves that the native worker and any
+/// outstanding releases drained and the restore callback finished normally.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum FocusCleanupError {
+    #[error("input may have been sent, but restoring focus failed: {0}")]
+    Restore(String),
+    #[error("input may have been sent; native focus cleanup still pending")]
+    Pending,
+    #[error("input may have been sent, but restoring focus failed: restore panicked")]
+    Panicked,
 }
 
 /// A late reaction can restore only its original target, never a third
@@ -265,6 +277,7 @@ pub struct Dispatch {
     target: Window,
     pub(crate) step: Option<crate::step_pacing::StepPacing>,
     pub(crate) observer: bool,
+    pub(crate) step_result: Option<Arc<OnceLock<cua_driver_contract::ActionResult>>>,
     pub(crate) previous_open: Option<Window>,
     pub(crate) wait: crate::post_action_wait::PostActionWait,
 }
@@ -563,12 +576,12 @@ impl DesktopState {
             }
             // A wedged native call retains the lane. Never admit a
             // successor or claim a successful restore on timeout.
-            tokio::time::timeout_at(end, changed).await.map_err(|_| {
-                anyhow::anyhow!("input may have been sent; native focus cleanup still pending")
-            })?;
+            tokio::time::timeout_at(end, changed)
+                .await
+                .map_err(|_| FocusCleanupError::Pending)?;
         }
         if let Some(error) = owner.failure.get() {
-            bail!("input may have been sent, but restoring focus failed: {error}");
+            return Err(error.clone().into());
         }
         Ok(())
     }
@@ -879,7 +892,10 @@ impl DesktopState {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         restore.map_or(Ok(None), |f| f(release))
                     }))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("restore panicked")));
+                    .map_err(|_| FocusCleanupError::Panicked)
+                    .and_then(|result| {
+                        result.map_err(|e| FocusCleanupError::Restore(e.to_string()))
+                    });
                     state = self.lock();
                     let mut finished = state.loan.take().unwrap();
                     match result {
@@ -890,7 +906,7 @@ impl DesktopState {
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            let _ = finished.owner.failure.set(error.to_string());
+                            let _ = finished.owner.failure.set(error);
                             let _ = finished
                                 .owner
                                 .stopped
@@ -1287,9 +1303,27 @@ mod tests {
             assert!(Dispatch::current().admit().is_err());
         })
         .await;
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("no matching event"));
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("no matching event"));
+        assert!(matches!(
+            error.downcast_ref::<FocusCleanupError>(),
+            Some(FocusCleanupError::Restore(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_release_is_not_a_drained_restore_error() {
+        let hub = DesktopState::default();
+        let mut held = loan(Instant::now());
+        held.phase = Phase::Draining;
+        held.releases = 1;
+        let owner = held.owner.clone();
+        hub.lock().loan = Some(held);
+        let error = hub.drain(&owner).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<FocusCleanupError>(),
+            Some(FocusCleanupError::Pending)
+        ));
+        assert_eq!(hub.lock().loan.as_ref().unwrap().releases, 1);
     }
 }

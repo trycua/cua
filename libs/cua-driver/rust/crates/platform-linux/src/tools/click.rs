@@ -614,13 +614,13 @@ impl ClickTool {
                     Ok(Ok(((), report))) => {
                         let confirmed = report.window_change_confirms();
                         let result = ToolResult::text(format!(
-                            "Clicked element [{idx}] (pid {pid}) with a real pointer click \
+                            "Pointer click on [{idx}] (pid {pid}) \
                              (delivery_mode=foreground, focus_after={}){}{}{}",
                             report.focus_after.as_str(),
                             if confirmed {
                                 format!("; {}.", report.window_change.as_deref().unwrap_or(""))
                             } else {
-                                "; not verified — confirm with a screenshot.".to_owned()
+                                "; unconfirmed. Check the image.".to_owned()
                             },
                             redirect_note
                                 .as_deref()
@@ -726,7 +726,7 @@ impl ClickTool {
                             report.focus_after.as_str(),
                             match &report.window_change {
                                 Some(change) => format!(" {change}."),
-                                None => " Not verified — confirm with a screenshot.".to_owned(),
+                                None => " Unconfirmed. Check the image.".to_owned(),
                             },
                             report.focus_note()
                         ))
@@ -910,35 +910,15 @@ impl Tool for ClickTool {
     fn def(&self) -> &ToolDef {
         CLICK_DEF.get_or_init(|| ToolDef {
             name: "click".into(),
-            description: "Click against a target pid. **Prefer `element_token` over pixel \
-                coordinates** — element_token works on backgrounded / hidden windows, surfaces \
-                a stable handle, and tells you what you're clicking via the cached AT-SPI \
-                element's role + label. Reach for `x, y` only when the target is a canvas / \
-                custom-drawn surface that doesn't appear in the AT-SPI tree.\n\n\
-                Provide either (window_id + x/y) or (pid + element_token). x/y are \
-                WINDOW-LOCAL pixels of window_id (the get_window_state screenshot frame); \
-                a point outside the window is refused (point_outside_window) and every \
-                pixel result reports the resolved window_point / screen_point. Background \
-                delivery first resolves the accessible under the point and fires its action \
-                (the result says `hit: <role> \"<name>\" action=...`; a file / list item is \
-                selected through its container: `selected: ...`), else presses the real \
-                virtual pointer there. A click that opens a popup menu names it (`popup: \
-                {window_id, bounds}`): pass that window_id to get_window_state to index its \
-                items. The token is stale once the next get_window_state of the same \
-                window replaces its snapshot — \
-                re-snapshot every turn before clicking.\n\n\
-                After a zoom call, pass from_zoom=true to auto-translate zoom-image coords \
-                back to full-window space.\n\n\
-                `count`: 1 (default), 2 for a double-click, 3 for a triple-click (selects a \
-                line / paragraph in editors) — one press train with real double-click cadence, \
-                in background and foreground alike; there is no separate triple_click tool.\n\n\
-                button: \"left\" (default), \"right\", or \"middle\". Defaults to left so the \
-                field is fully back-compat. X11: routes through XSendEvent ButtonPress/Release \
-                with the matching button code. Native Wayland: only left-button is supported \
-                via the virtual-pointer protocol — right/middle return an error rather than \
-                silently degrading to left. `modifier` holds ctrl/shift/alt/super for the \
-                click on X11. Native Wayland refuses modified pointer clicks until its input \
-                protocol can carry keyboard modifier state.".into(),
+            description: "Prefer `pid` and `element_token` from the latest window tree. For a missing or \
+                custom-drawn target, use window_id and window screenshot x/y (from_zoom:true for zoom \
+                pixels). Out-of-window points are refused. Check window_point and screen_point in the \
+                result.\n\
+                \n\
+                Background pixel clicks try the accessible action or container selection first, then the \
+                virtual pointer. A newly opened menu returns popup.window_id for get_window_state. X11 \
+                supports left, middle, right and modifiers. Native Wayland accepts only unmodified left \
+                clicks.".into(),
             input_schema: json!({
                 // `pid` is conditionally required (validated in code: needed for
                 // window/element clicks, omitted for windowless scope="desktop"),
@@ -1563,7 +1543,7 @@ impl Tool for ClickTool {
                 Ok(Ok(route)) => {
                     attach_focused_cell(
                         ToolResult::text(format!(
-                            "Clicked element [{idx}] (pid {pid}) with a real pointer click {}",
+                            "Pointer click on [{idx}] (pid {pid}) {}",
                             route.text_suffix(mode_label)
                         ))
                         .with_structured(route.structured(mode_label)),
@@ -2006,8 +1986,7 @@ impl Tool for ClickTool {
                 let mut suffix = match &route {
                     Some(route) => route.text_suffix(mode_label),
                     None => format!(
-                        "(delivery_mode={mode_label}, path={path}); not verified — confirm \
-                         with a screenshot."
+                        "(delivery_mode={mode_label}, path={path}); unconfirmed. Check the image."
                     ),
                 };
                 if let Some(report) = &report {

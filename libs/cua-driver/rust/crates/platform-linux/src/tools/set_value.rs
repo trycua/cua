@@ -467,27 +467,26 @@ fn set_value_result(
         "verified": verified,
         "effect": if verified { "confirmed" } else if readback.is_some() { "suspected_noop" } else { "unverifiable" },
     });
-    let mut text = format!("Set value of element [{idx}] to '{value}' (path={path})");
+    let mut text = format!("Set [{idx}] to '{value}' (path={path})");
     match readback {
         Some(seen) if normalised_path => {
             structured["readback"] = json!(seen);
             text.push_str(&format!(
-                "; the field reads back '{seen}': a file chooser navigated to the path's \
-                 directory and kept the file name (the write committed)."
+                ". File chooser changed directory and kept '{seen}' (committed)."
             ));
         }
-        Some(seen) if verified => text.push_str(&format!("; read back '{seen}'.")),
+        Some(seen) if seen == value => text.push_str(". Readback matched."),
+        Some(seen) if verified => text.push_str(&format!(". Read back '{seen}'.")),
         Some(seen) => {
             structured["readback"] = json!(seen);
             structured["escalation"] = non_ax_escalation();
             text.push_str(&format!(
-                "; but the element reads back '{seen}' — the write may not have committed. \
-                 Confirm with get_window_state or a screenshot."
+                ". Read back '{seen}'. Commit uncertain. Check get_window_state."
             ));
         }
         None => {
             structured["readback"] = Value::Null;
-            text.push_str("; not verified — confirm with get_window_state.");
+            text.push_str(". Unconfirmed. Check get_window_state.");
         }
     }
     attach_focus_guard(ToolResult::text(text).with_structured(structured), guard)

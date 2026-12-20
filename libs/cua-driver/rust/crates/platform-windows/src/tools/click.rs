@@ -536,49 +536,14 @@ impl Tool for ClickTool {
             // window-local pixel coords via PostMessage).  Windows-only schema
             // extras (`button`; `action` limited to "expand"; no
             // `debug_image_out`) apply here.
-            description: "Left-click against a target pid. **Prefer `element_token` over \
-                pixel coordinates** — element_token works on backgrounded / minimized / \
-                hidden / off-desktop windows, surfaces a stable handle that survives \
-                rebuilds, and tells you what you're clicking via the cached element's \
-                role + label. Reach for `x, y` only when the target is a canvas / video / \
-                WebGL / custom-drawn surface that doesn't appear in the UIA tree.\n\n\
-                Two addressing modes:\n\n\
-                - `element_token` (from the last `get_window_state` snapshot \
-                of that window) — performs the UIA Invoke pattern on the cached element via \
-                PostMessage. No cursor move, no focus steal. Requires a prior \
-                `get_window_state(pid, window_id)` in this turn; the token is stale once \
-                the next snapshot of the same window replaces it.\n\n\
-                - `x`, `y` (window-local screenshot pixels, top-left origin of the PNG \
-                returned by `get_window_state`). On `delivery_mode:\"background\"` (the \
-                default), cua-driver FIRST does a UIA hit-test at the resolved \
-                screen position: if the deepest invokable element under that point exposes \
-                `InvokePattern`, it's invoked through the accessibility channel — same \
-                background-safe path as the `element_token` mode, no foreground swap, no \
-                visible flash. **This makes pixel clicks on UWP / WinUI3 / Win11 packaged \
-                apps work flash-free out of the box** — agents should default to \
-                `delivery_mode:\"background\"` even on XAML hosts whose CoreInput dispatcher \
-                drops raw PostMessage. The PostMessage(WM_LBUTTONDOWN/UP) fallback only \
-                runs when the UIA hit-test misses (canvas / video / WebGL / custom-drawn \
-                surfaces with no UIA peer), and on those targets `delivery_mode:\"background\"` \
-                returns a structured `background_unavailable` error if PostMessage is \
-                known to drop too — at which point you switch to `delivery_mode:\"foreground\"`. \
-                **Always try the default `background` click first and let that error be \
-                your signal — do NOT pass `foreground` preemptively because the target \
-                'looks like' GTK/Chromium/etc. The driver decides when background is \
-                impossible; a guessed foreground click needlessly steals the user's focus.** \
-                `count: 2` posts two down/up pairs for a double-click. Pixel clicks need \
-                a visible on-screen window to anchor the coordinate conversion (errors \
-                with `pid X has no on-screen window` otherwise).\n\n\
-                Exactly one of `element_token` or (`x` AND `y`) must be provided. \
-                `pid` is required for window scope and omitted for desktop scope. After a `zoom` call, \
-                pass `from_zoom=true` to auto-translate zoom-image coords back to \
-                full-window space.\n\n\
-                Windows-only convenience: `button: \"left\"|\"right\"|\"middle\"` switches \
-                the mouse button (Swift exposes right-click as a separate `right_click` \
-                tool). `action: \"expand\"` on an `element_token` opens the element \
-                through UIA ExpandCollapsePattern (the dropdown half of an MSAA split \
-                button); other actions use the default invoke. `debug_image_out` isn't \
-                supported yet.".into(),
+            description: "Use an element_token from this turn's latest get_window_state for UIA actions, including \
+                on minimized or hidden windows. Use action:\"expand\" for a dropdown. For custom surfaces \
+                use x/y in the visible window's screenshot (from_zoom:true for zoom pixels). Choose \
+                exactly one addressing mode. Window scope requires pid. Desktop scope omits it.\n\
+                \n\
+                Try background first. Pixel clicks try UIA Invoke before PostMessage. If neither can \
+                deliver, background_unavailable signals that foreground input may be needed. Foreground \
+                clicks can take focus. debug_image_out is unsupported.".into(),
             input_schema: json!({
                 "type":"object","properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),

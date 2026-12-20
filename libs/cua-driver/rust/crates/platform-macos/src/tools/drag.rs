@@ -50,35 +50,15 @@ const DELIVERY_MODE_DESCRIPTION: &str = "Window-scoped drag on macOS: \"backgrou
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "drag".into(),
-        description:
-            "Press-drag-release gesture from (from_x, from_y) to (to_x, to_y) in \
-             window-local screenshot pixels — the same space get_window_state returns. \
-             Top-left origin of the target's window.\n\n\
-             Use for: marquee/lasso selection, drag-and-drop, resizing via a handle, \
-             scrubbing a slider, repositioning a panel.\n\n\
-             `duration_ms` (default 500) is the wall-clock budget for the path between \
-             mouse-down and mouse-up; `steps` (default 20) is the number of intermediate \
-             mouseDragged events linearly interpolated along the path. Increase both for \
-             slower, more human drags; decrease for snap gestures.\n\n\
-             `modifier` keys (cmd/shift/option/ctrl) are held across the entire gesture.\n\n\
-             When `from_zoom` is true, coordinates are in the last zoom image for this \
-             pid; the driver maps them back to window coordinates before dispatching.\n\n\
-             A window-scoped drag (pid + window_id) runs in the background by default: \
-             the gesture is posted to that window, the real pointer does not move, and the \
-             user's frontmost window keeps focus. It works for controls that follow the \
-             drag events: sliders, canvases, and pointer-event widgets on web pages in \
-             Chrome. In an Electron window the driver sends the gesture from the app's \
-             main process, so pointer-capture widgets and HTML5 drag and drop also drop \
-             there. Elsewhere, a drag that starts a macOS drag-and-drop session (reordering a list \
-             by drag and drop, moving a file) holds the drop point until the session ends \
-             there. If the session is still open after that, the drop did not land and the \
-             result is background_unavailable with reason drag_and_drop_session. For a page in a browser \
-             tab already bound with get_browser_state, browser_pointer action:\"drag\" \
-             drives the same gesture through CDP with page refs. The result is not \
-             driver-verified: confirm with a screenshot or the accessibility tree, and only \
-             if nothing changed retry with delivery_mode:\"foreground\", which briefly \
-             fronts the window and moves the physical pointer."
-            .into(),
+        description: "Drag between window screenshot points. Use from_zoom:true for zoom pixels. Modifiers stay \
+            held. Increase duration_ms and steps for a slower, smoother drag.\n\
+            \n\
+            Background window drags leave the physical pointer and frontmost window in place. Electron \
+            uses the app’s main process for pointer capture and HTML5 drops. An unresolved native drag \
+            session returns background_unavailable (drag_and_drop_session). For an already bound \
+            browser tab use browser_pointer with action:\"drag\" and page refs. Check the image or AX \
+            tree before retrying. Retry in foreground only if nothing changed. This fronts the window \
+            and moves the physical pointer.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "required": ["from_x", "from_y", "to_x", "to_y"],

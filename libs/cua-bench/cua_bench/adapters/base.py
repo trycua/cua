@@ -273,7 +273,8 @@ class BenchAdapter:
         if server is None or server.protocol == "tcp" or not callable(getattr(sandbox, "service", None)):
             return
         method, _, path = server.health.partition(" ") if " " in server.health else ("GET", "", server.health)
-        deadline = asyncio.get_running_loop().time() + self.health_timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.health_timeout
         last: Any = None
         while True:
             try:
@@ -283,11 +284,13 @@ class BenchAdapter:
                     return
             except Exception as error:  # noqa: BLE001 - still starting
                 last = repr(error)[:200]
-            if asyncio.get_running_loop().time() >= deadline:
+            remaining = deadline - loop.time()
+            if remaining > 0:
+                await asyncio.sleep(min(2, remaining))
+            if loop.time() >= deadline:
                 raise TimeoutError(
                     f"{self.id}: server :{server.port}{path} not healthy after {self.health_timeout:.0f}s ({last})"
                 )
-            await asyncio.sleep(2)
 
     async def _bounded(self, phase: str, coro: Any) -> Any:
         limit = self.timeouts.get(phase)

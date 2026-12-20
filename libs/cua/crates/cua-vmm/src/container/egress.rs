@@ -379,11 +379,8 @@ pub(crate) fn mac_for(name: &str) -> String {
     egress::engine_mac(&format!("{}:{name}", super::home_tag()))
 }
 
-/// The engine-host script that reports the bridge's name (`br=`) and MAC
-/// address (`gw=`), the host end of container process `$2`'s `eth0`
-/// (`veth=`, when `$2` is not 0), and whether nft is there (`nft=missing`).
-/// `$3` is the network's gateway, which names the bridge when the engine
-/// does not call it `br-<network id>` (Podman: `podman0`).
+/// Probe the bridge (`$1`, or the interface holding gateway `$3` on Podman)
+/// and, for a running container, the host end of process `$2`'s `eth0`.
 const PROBE: &str = r#"br="$1"; pid="$2"; gw_ip="$3"
 if [ -n "$gw_ip" ] && ! ip -o link show dev "$br" >/dev/null 2>&1; then
   br=$(ip -o addr show | awk -v a="$gw_ip" '{ sub(/\/.*/, "", $4) } $4 == a { sub(/@.*/, "", $2); print $2; exit }')
@@ -613,7 +610,9 @@ impl ContainerRuntime {
             .and_then(|i| i.config)
             .unwrap_or_default()
             .into_iter()
-            .find_map(|c| c.gateway);
+            .filter_map(|c| c.gateway)
+            .find_map(|address| address.parse::<IpAddr>().ok())
+            .map(|address| address.to_string());
         Ok((dev, gateway))
     }
 
@@ -960,9 +959,6 @@ impl ContainerRuntime {
                 .lines()
                 .find_map(|l| l.strip_prefix(&format!("{k}=")).map(str::to_string))
         };
-        let bridge = field("br")
-            .filter(|b| egress::valid_ifname(b))
-            .unwrap_or(bridge);
         if field("nft").as_deref() == Some("missing") {
             return Err(VmmError::missing(
                 "nft (nftables) on the container engine's host",
@@ -970,6 +966,13 @@ impl ContainerRuntime {
                  egress policies are enforced there",
             ));
         }
+        let bridge = field("br")
+            .filter(|b| egress::valid_ifname(b))
+            .ok_or_else(|| {
+                VmmError::Engine(format!(
+                    "network {net}: could not resolve bridge {bridge} on the engine's host"
+                ))
+            })?;
         let EngineCaps { bridge_family, fib } = self.engine_caps().await;
         let host_addrs: Vec<std::net::IpAddr> = out
             .stdout
@@ -1435,8 +1438,6 @@ mod tests {
 
     #[test]
     fn the_probe_and_apply_scripts_take_their_arguments_positionally() {
-        // Nothing of the caller's is pasted into the scripts: names and
-        // the ruleset arrive as $1/$2.
         assert!(PROBE.contains(r#"br="$1"; pid="$2"; gw_ip="$3""#));
         assert!(APPLY.contains(r#""$1""#));
     }

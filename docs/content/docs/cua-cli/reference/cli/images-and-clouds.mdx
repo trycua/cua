@@ -765,7 +765,7 @@ cua cloud add aws [OPTIONS]
 | <span id="cua-cloud-add-aws--type"></span>`--type` | string | `c7i.large` | The EC2 instance type. GPU types (g*, p*) only when named here. |
 | <span id="cua-cloud-add-aws--region"></span>`--region` | string |  | Region (default: the connected one). |
 | <span id="cua-cloud-add-aws--ttl-hours"></span>`--ttl-hours` | integer |  | Hours until each host powers off and is terminated (default: the connection's, 8). |
-| <span id="cua-cloud-add-aws--tag"></span>`--tag` | string |  | An extra `key=value` tag on every resource. Repeatable. |
+| <span id="cua-cloud-add-aws--tag"></span>`--tag` | string |  | An extra `key=value` tag on each instance and its root volume. Repeatable. |
 | <span id="cua-cloud-add-aws--disk-gb"></span>`--disk-gb` | integer |  | Root disk in GiB (default 60 for CPU types, 100 for GPU types). |
 | <span id="cua-cloud-add-aws--name"></span>`--name` | string |  | With --down: only this host (`aws-3`). |
 | <span id="cua-cloud-add-aws--no-wait"></span>`--no-wait` | boolean | `false` | Return once the instances exist, without waiting for them to join. |

@@ -17600,7 +17600,7 @@
          "aliases": [],
          "default_value": null,
          "env": null,
-         "help": "An extra `key=value` tag on every resource. Repeatable",
+         "help": "An extra `key=value` tag on each instance and its root volume. Repeatable",
          "hidden": false,
          "is_optional": true,
          "multiple_values": false,

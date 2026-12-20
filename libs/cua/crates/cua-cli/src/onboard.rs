@@ -34,7 +34,7 @@ pub struct AwsArgs {
     /// connection's, 8).
     #[arg(long)]
     pub ttl_hours: Option<u32>,
-    /// An extra `key=value` tag on every resource. Repeatable.
+    /// An extra `key=value` tag on each instance and its root volume. Repeatable.
     #[arg(long = "tag", value_name = "KEY=VALUE")]
     pub tags: Vec<String>,
     /// Root disk in GiB (default 60 for CPU types, 100 for GPU types).

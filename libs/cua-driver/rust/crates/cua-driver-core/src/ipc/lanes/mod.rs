@@ -43,6 +43,10 @@ pub enum Surface {
     Tools {
         text_only: bool,
     },
+    /// Opt-in script adapter. Older peers must refuse this surface.
+    Codemode {
+        foreground: bool,
+    },
     Live {
         pid: Option<u32>,
         foreground: bool,

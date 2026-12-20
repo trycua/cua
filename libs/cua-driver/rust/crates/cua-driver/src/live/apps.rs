@@ -41,11 +41,11 @@ pub fn tool(launch: bool) -> Value {
     })
 }
 
-struct App {
-    name: String,
-    windows: usize,
+pub(super) struct App {
+    pub name: String,
+    pub windows: Vec<(Option<i64>, u64, String)>,
     // The frontmost window's stacking rank and title.
-    front: (i64, String),
+    pub front: (i64, String),
 }
 
 /// Apps with at least one visible ordinary window, by process.
@@ -67,11 +67,15 @@ fn visible(data: &Value) -> Result<BTreeMap<u32, App>> {
         let title = w["title"].as_str().unwrap_or_default();
         let app = apps.entry(pid).or_insert_with(|| App {
             name: w["app_name"].as_str().unwrap_or_default().to_owned(),
-            windows: 0,
+            windows: Vec::new(),
             front: (i64::MIN, String::new()),
         });
-        app.windows += 1;
-        if app.windows == 1 || rank > app.front.0 {
+        app.windows.push((
+            w["z_index"].as_i64(),
+            w["window_id"].as_u64().unwrap(),
+            title.to_owned(),
+        ));
+        if app.windows.len() == 1 || rank > app.front.0 {
             app.front = (rank, title.chars().take(80).collect());
         }
     }
@@ -79,7 +83,7 @@ fn visible(data: &Value) -> Result<BTreeMap<u32, App>> {
 }
 
 impl Live {
-    async fn visible(&self) -> Result<BTreeMap<u32, App>> {
+    pub(super) async fn visible(&self) -> Result<BTreeMap<u32, App>> {
         let reply = invoke(&self.driver, "list_windows", json!({"on_screen_only":true})).await?;
         ensure!(!reply.is_error, "window discovery failed: {}", reply.text);
         visible(&structured(&reply)?)
@@ -97,7 +101,7 @@ impl Live {
         let rows: Vec<_> = rows
             .into_iter()
             .take(50)
-            .map(|(pid, app)| json!({"pid":pid,"app":app.name,"windows":app.windows,"title":app.front.1}))
+            .map(|(pid, app)| json!({"pid":pid,"app":app.name,"windows":app.windows.len(),"title":app.front.1}))
             .collect();
         Ok(format!(
             "Apps with visible windows, frontmost first: {}. Selected: {}. Select one with {{\"select\":PID}}.",
@@ -172,7 +176,7 @@ mod tests {
         ]});
         let apps = visible(&data).unwrap();
         assert_eq!(apps.keys().copied().collect::<Vec<_>>(), [7]);
-        assert_eq!(apps[&7].windows, 2);
+        assert_eq!(apps[&7].windows.len(), 2);
         assert_eq!(apps[&7].front, (5, "Front".to_owned()));
     }
 

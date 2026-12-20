@@ -42,6 +42,9 @@ async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
             {"kind":"live","pid":"invalid","foreground":false}}}),
         json!({"method":"session_begin","args":{"version":1,"surface":
             {"kind":"tools","text_only":false,"trusted":true}}}),
+        json!({"method":"session_begin","args":{"version":1,"surface":
+            {"kind":"codemode","foreground":false,"pid":5}}}),
+        json!({"method":"packed_mcp_stream","args":{"codemode":true}}),
         json!({"method":"packed_mcp_stream","args":{"pid":"invalid"}}),
     ] {
         let mut stream = LocalIpcStream::connect(path, ConnectPolicy::REQUEST)
@@ -109,6 +112,46 @@ async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
         config["result"]["structuredContent"].is_object(),
         "{config}"
     );
+}
+
+#[tokio::test]
+async fn codemode_uses_its_own_session_and_honors_script_admission() {
+    for disabled in [false, true] {
+        let driver = if disabled {
+            CliDriver::with_daemon_env(&[("CUA_DRIVER_DISABLE_RUN_SCRIPT", "1")])
+        } else {
+            CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"))
+        };
+        let mut client = Client::connect(
+            driver.daemon_socket().unwrap(),
+            Surface::Codemode { foreground: false },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for (id, method) in [(1, "initialize"), (2, "tools/list")] {
+            lanes::send(&mut client.writer, &request(id, method))
+                .await
+                .unwrap();
+        }
+        assert!(reply(&mut client, 1).await["result"]["serverInfo"].is_object());
+        let catalog = reply(&mut client, 2).await;
+        let tools = catalog["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), if disabled { 0 } else { 2 });
+        if !disabled {
+            assert_eq!(tools[0]["name"], "computer");
+            assert_eq!(tools[1]["name"], "browser_download");
+        }
+        let mut call = request(3, "tools/call");
+        call["params"] = json!({"name":"computer","arguments":{"script":"const n: number = 5; cua.sleep(1); return n+1"}});
+        lanes::send(&mut client.writer, &call).await.unwrap();
+        let response = reply(&mut client, 3).await;
+        if disabled {
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+        } else {
+            assert_eq!(response["result"]["content"][0]["text"], "6", "{response}");
+        }
+    }
 }
 
 #[tokio::test]

@@ -92,7 +92,7 @@ impl WindowWatch {
             .await
             .context("start timed out")?
             .context("worker exited during startup")?;
-        tokio::time::timeout(Duration::from_secs(2), frames.changed())
+        tokio::time::timeout(super::super::camera::FIRST_FRAME, frames.changed())
             .await
             .context("no usable frame arrived")?
             .context("stream ended before the first frame")?;

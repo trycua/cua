@@ -13,7 +13,7 @@ use tokio::{sync::mpsc, time::Instant};
 
 #[derive(Serialize)]
 struct Step {
-    action: &'static str,
+    action: String,
     start_ms: u64,
     end_ms: Option<u64>,
     ok: Option<bool>,
@@ -77,11 +77,29 @@ impl Journal {
 
     pub fn begin(&mut self, action: &Action) {
         self.steps.push(Step {
-            action: action.name(),
+            action: action.name().into(),
             start_ms: self.elapsed(),
             end_ms: None,
             ok: None,
         });
+    }
+
+    // Scripts discover their steps as they run. A caught exception belongs
+    // in the timeline, but the script itself may still recover successfully.
+    pub fn begin_script(&mut self, op: &str) {
+        self.requested += 1;
+        self.steps.push(Step {
+            action: op.into(),
+            start_ms: self.elapsed(),
+            end_ms: None,
+            ok: None,
+        });
+    }
+
+    pub fn end_script(&mut self, ok: bool) {
+        let failed = self.failed;
+        self.receipt(ok);
+        self.failed = failed;
     }
 
     pub fn receipt(&mut self, ok: bool) {

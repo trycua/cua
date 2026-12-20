@@ -1884,6 +1884,15 @@ impl BrowserClickTool {
                         format!("semantic ref {r} does not declare the click action"),
                     ));
                 }
+                if entry.semantic
+                    && super::ScriptInput::current_click() != ("left", 1, 0)
+                    && !entry.actions.contains(&BrowserActionKind::Pointer)
+                {
+                    return Err(BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserActionUnavailable,
+                        format!("semantic ref {r} does not declare the pointer action"),
+                    ));
+                }
                 let frame_session = self
                     .engine
                     .frame_session_for_mutation(
@@ -2115,18 +2124,28 @@ impl BrowserClickTool {
 
         let mut delivery_error = None;
         let mut opened = None;
-        for (event_type, click_count) in [("mousePressed", 1), ("mouseReleased", 1)] {
-            let press = conn.call(
-                Some(cdp),
-                "Input.dispatchMouseEvent",
-                json!({
-                    "type": event_type,
-                    "x": x,
-                    "y": y,
-                    "button": "left",
-                    "clickCount": click_count,
-                }),
-            );
+        let (button, count, modifiers) = super::ScriptInput::current_click();
+        for (event_type, click_count) in
+            (1..=count).flat_map(|n| [("mousePressed", n), ("mouseReleased", n)])
+        {
+            if opened.is_some() && event_type == "mousePressed" {
+                break;
+            }
+            if click_count > 1 && event_type == "mousePressed" {
+                // A previous click may have moved or removed the node.
+                if let Some(backend) = backend_node_id {
+                    if let Err(refusal) = confirm_ref_point(conn, cdp, backend, (x, y)).await {
+                        return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
+                    }
+                }
+            }
+            let mut event =
+                json!({"type":event_type,"x":x,"y":y,"button":button,"clickCount":click_count});
+            if modifiers != 0 {
+                event["modifiers"] = json!(modifiers)
+            }
+
+            let press = conn.call(Some(cdp), "Input.dispatchMouseEvent", event);
             match call_until_dialog(conn, cdp_target_id, press).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
@@ -2911,13 +2930,14 @@ impl BrowserTypeTool {
                 .await;
         }
 
-        let requested_chars = text.chars().count();
+        let key = super::ScriptInput::current_key();
+        let requested_chars = text.chars().count() + usize::from(key.is_some());
         let mut replaced_chars = 0usize;
         let mut enter = EnterDelivery::NotSent;
         let (typed, delivered_chars) = if mode == "insert_text" {
             // Replacement and the trailing Enter are key-path input, which an
             // inactive tab drops without focus emulation.
-            let emulate_focus = replace || submit_enter;
+            let emulate_focus = replace || submit_enter || key.is_some();
             if emulate_focus {
                 if let Err(detail) =
                     enter_focus_emulation(conn, cdp, entry.backend_node_id, &object_id).await
@@ -2949,7 +2969,18 @@ impl BrowserTypeTool {
             // An empty insertText is a no-op, so "clear the field" needs an
             // explicit deletion of the selection we just made. Delete keeps the
             // same event path as typing; it is not a value assignment.
-            let mut call = if replace && text.is_empty() {
+            let mut call = if let Some(mut key) = key {
+                // A scoped editing key follows the same validated, focused
+                // editable path. Always attempt keyUp, even after a timeout.
+                key["type"] = json!("keyDown");
+                let down = conn
+                    .call(Some(cdp), "Input.dispatchKeyEvent", key.clone())
+                    .await;
+                key["type"] = json!("keyUp");
+                key.as_object_mut().unwrap().remove("text");
+                let up = conn.call(Some(cdp), "Input.dispatchKeyEvent", key).await;
+                down.and(up)
+            } else if replace && text.is_empty() {
                 if replaced_chars == 0 {
                     Ok(json!({}))
                 } else {

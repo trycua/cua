@@ -61,6 +61,12 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 image = { workspace = true }
 # Use image's existing decoder on a borrowed JPEG header in the frame worker.
 zune-jpeg = "0.5.5"
+# The opt-in script adapter uses the TS AST for preflight and type erasure.
+oxc_allocator = "0.158"
+oxc_ast = "0.158"
+oxc_ast_visit = "0.158"
+oxc_parser = { version = "0.158", default-features = false }
+oxc_span = "0.158"
 # RFB client for `permissions vnc`: VNC password (DES) and Apple Remote
 # Desktop (Diffie-Hellman, MD5, AES) authentication.
 des = "0.8"

@@ -65,6 +65,30 @@ impl Target {
         Ok(())
     }
 
+    /// Closing the last window can end the process before its receipt.
+    /// Missing identity or permission to inspect a live PID proves nothing.
+    #[cfg(unix)]
+    pub fn exited(&self) -> bool {
+        use rustix::process::{test_kill_process, Pid};
+        let pid = i32::try_from(self.pid).ok().and_then(Pid::from_raw);
+        // Signal zero checks existence without sending a signal.
+        self.original.is_some()
+            && pid.is_some_and(|pid| test_kill_process(pid) == Err(rustix::io::Errno::SRCH))
+    }
+
+    #[cfg(windows)]
+    pub fn exited(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::{HANDLE, WAIT_OBJECT_0},
+            System::Threading::WaitForSingleObject,
+        };
+        self.original.as_ref().is_some_and(|handle| {
+            // SAFETY: the original process handle stays open during the wait.
+            unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) == WAIT_OBJECT_0 }
+        })
+    }
+
     #[cfg(unix)]
     fn is_current(&self, original: &Lifetime) -> bool {
         lifetime(self.pid).as_ref() == Some(original)
@@ -134,8 +158,11 @@ mod tests {
             .unwrap();
         let target = Target::bind(child.id()).unwrap();
         target.verify().unwrap();
+        assert!(!target.exited());
         // wait() closes the parent end of stdin before reaping the child.
         child.wait().unwrap();
+        assert!(target.exited());
+        assert!(!Target::unbound().exited());
         assert_eq!(
             target.verify().unwrap_err().to_string(),
             "authorized process ended or identity unavailable. Start a new live session"

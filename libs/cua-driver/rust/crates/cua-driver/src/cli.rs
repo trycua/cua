@@ -35,7 +35,7 @@ pub enum Command {
         text_only: bool,
         /// `--pid PID [--foreground]` locks the live `computer` tool to one
         /// process. `--live` or `--foreground` without `--pid` asks for the
-        /// packed desktop surface explicitly.
+        /// packed desktop surface explicitly. `--codemode` selects the script API.
         live: Option<crate::live::Grant>,
         /// `--legacy-mcp`: always serve the full legacy tool surface.
         legacy: bool,
@@ -597,6 +597,7 @@ fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<Strin
         Some(pid) => Some(Ok(crate::live::Grant {
             pid: Some(pid),
             foreground,
+            codemode: false,
         })),
         None => fail("--pid PID is required".into()),
     }
@@ -605,7 +606,7 @@ fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<Strin
 /// `cua-driver mcp` without `--pid`. A direct runtime serves the packed
 /// desktop surface unless `--legacy-mcp`, `--text-only` or MCP envelopes ask
 /// for the legacy one. `--live` and `--foreground` require the packed
-/// surface, so they refuse anything that would select the legacy one.
+/// surface. `--codemode` also accepts an explicit v1 daemon socket.
 fn mcp_command(
     args: &[String],
     socket: Option<String>,
@@ -617,23 +618,25 @@ fn mcp_command(
         return Err("--pid belongs after the mcp subcommand: cua-driver mcp --pid PID".into());
     }
     let foreground = has("--foreground");
-    let explicit = has("--live") || foreground;
+    let codemode = has("--codemode");
+    let explicit = has("--live") || foreground || codemode;
     if explicit {
         if let Some(flag) = ["--legacy-mcp", "--socket", "--text-only", "--embedded"]
             .into_iter()
-            .find(|flag| has(flag))
+            .find(|flag| has(flag) && !(codemode && *flag == "--socket"))
         {
             return Err(live_refusal(flag));
         }
     }
     Ok(Command::Mcp {
         socket,
-        direct: explicit || has("--direct"),
+        direct: (explicit && !codemode) || has("--direct"),
         grants,
         text_only: has("--text-only"),
         live: explicit.then_some(crate::live::Grant {
             pid: None,
             foreground,
+            codemode,
         }),
         legacy: has("--legacy-mcp"),
     })
@@ -800,6 +803,7 @@ pub fn parse_command() -> Command {
         println!("  --pid <pid>             Serve only computer, locked to this process.");
         println!("  --foreground            Let computer change focus and move the real pointer.");
         println!("  --legacy-mcp            Serve the full legacy tool surface.");
+        println!("  --codemode              Serve experimental computer scripts and separate download approval.");
         println!("  --direct                Own the runtime in this MCP process. On macOS this");
         println!("                          deliberately attributes TCC to the invoking host.");
         println!("                          Mutually exclusive with --socket.");
@@ -2265,6 +2269,7 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--grant", "type": "repeatable-string", "description": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Supported value: existing-profile." },
                   { "name": "--pid", "type": "string", "description": "Serve only the live computer tool, locked to this process." },
                   { "name": "--foreground", "type": "flag", "description": "Let computer change focus, move the real pointer and capture screen crops." },
+                  { "name": "--codemode", "type": "flag", "description": "Serve experimental desktop and browser scripts with separate download approval." },
                   { "name": "--legacy-mcp", "type": "flag", "description": "Serve the full legacy tool surface instead of the packed apps and computer surface." }
               ] },
             { "name": "serve",
@@ -4803,7 +4808,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {
                 "name": "mcp",
                 "abstract": "Run the stdio MCP server.",
-                "discussion": "On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. It serves the packed surface: apps selects an app, computer observes and acts on it, and browser and recording appear when policy lists their tools. Unlisted legacy tool names stay callable. --pid PID serves only computer, locked to that process. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity, and serves the legacy tool surface. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint. --legacy-mcp, --socket, --text-only and embedded hosts always get the legacy tool surface.",
+                "discussion": "On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. It serves the packed surface: apps selects an app, computer observes and acts on it, and browser and recording appear when policy lists their tools. Unlisted legacy tool names stay callable. --pid PID serves only computer, locked to that process. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint. An explicit socket defaults to the legacy surface. Use --codemode for desktop and browser scripts with the direct runtime or a compatible daemon. --legacy-mcp, --text-only and embedded hosts select the legacy tool surface.",
                 "arguments": no_args,
                 "options": [
                     {"name":"socket","short_name":null,"help":"Select an explicit daemon socket or named-pipe endpoint.","type":"String","default_value":null,"is_optional":true},
@@ -4818,6 +4823,7 @@ fn cli_docs_literal() -> serde_json::Value {
                     {"name":"embedded","short_name":null,"help":"Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.","default_value":false},
                     {"name":"text-only","short_name":null,"help":"Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.","default_value":false},
                     {"name":"foreground","short_name":null,"help":"Let computer change focus, move the real pointer and capture screen crops. Default delivery is background.","default_value":false},
+                    {"name":"codemode","short_name":null,"help":"Serve experimental desktop and browser scripts with separate download approval.","default_value":false},
                     {"name":"legacy-mcp","short_name":null,"help":"Serve the full legacy tool surface instead of the packed apps and computer surface.","default_value":false}
                 ],
                 "subcommands": no_subcommands
@@ -6482,6 +6488,7 @@ mod tests {
             let grant = Grant {
                 pid: Some(pid),
                 foreground,
+                codemode: false,
             };
             assert_eq!(parse_live(&args(argv)), Some(Ok(grant)), "{argv:?}");
             assert!(is_long_lived_transport_command(&args(argv)), "{argv:?}");
@@ -6493,6 +6500,10 @@ mod tests {
         let pid = "--pid needs a process id from 1 to 2147483647";
         for (argv, error) in [
             (&["live"][..], "--pid PID is required"),
+            (
+                &["mcp", "--codemode", "--pid", "5"],
+                "--codemode is not a live option",
+            ),
             (&["live", "--pid", "0"], pid),
             (&["mcp", "--pid", "2147483648"], pid),
             (&["mcp", "--live", "--pid"], pid),
@@ -6537,6 +6548,25 @@ mod tests {
         for (argv, live, legacy, direct) in [
             (&["mcp"][..], None, false, false),
             (&["mcp", "--direct"], None, false, true),
+            (
+                &["mcp", "--codemode"],
+                Some(Grant {
+                    codemode: true,
+                    ..Grant::default()
+                }),
+                false,
+                false,
+            ),
+            (
+                &["mcp", "--codemode", "--foreground", "--socket", "/tmp/s"],
+                Some(Grant {
+                    codemode: true,
+                    foreground: true,
+                    pid: None,
+                }),
+                false,
+                false,
+            ),
             (&["mcp", "--legacy-mcp"], None, true, false),
             (&["mcp", "--direct", "--legacy-mcp"], None, true, true),
             (
@@ -6544,6 +6574,7 @@ mod tests {
                 Some(Grant {
                     pid: None,
                     foreground: false,
+                    codemode: false,
                 }),
                 false,
                 true,
@@ -6553,6 +6584,7 @@ mod tests {
                 Some(Grant {
                     pid: None,
                     foreground: true,
+                    codemode: false,
                 }),
                 false,
                 true,
@@ -6577,6 +6609,14 @@ mod tests {
             (
                 &["mcp", "--live", "--legacy-mcp"][..],
                 "--legacy-mcp is not a live option",
+            ),
+            (
+                &["mcp", "--codemode", "--legacy-mcp"],
+                "--legacy-mcp is not a live option",
+            ),
+            (
+                &["mcp", "--codemode", "--text-only"],
+                "--text-only is unavailable: live mode returns window images",
             ),
             (
                 &["mcp", "--foreground", "--socket", "/tmp/s"],

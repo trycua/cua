@@ -138,3 +138,60 @@ retrieval, complete resource bytes and hashes, and invalid-request rejection.
 It uses isolated state and makes no model or account calls. CI runs this probe
 on Linux, macOS, and Windows. This proves server/SDK interoperability, not
 native skill activation in a particular host.
+
+## Experimental script tool
+
+Start `cua-driver mcp --codemode` for a `computer` script tool and a separate
+`browser_download` confirmation when policy permits downloads. The default
+packed surface, `--legacy-mcp`, `--pid`, and the SDK keep their existing
+interfaces. The script tool requires an enabled `run_script` and a compatible
+daemon or `--direct`. Use `--foreground` only when the host permits activation,
+pointer movement and screen crops. A background session refuses `win.focus()`.
+
+Send `{}` to list apps. In the next call, send a JavaScript function body
+in `script`. For example, given a PID from the app list, use
+
+```js
+const w = cua.window(1234)
+const fields = w.query({ role: "textbox", name: "Search" })
+if (fields.length === 1) w.type("Berlin", fields[0].row, { replace: true })
+return fields.length
+```
+
+Calls finish in order, with or without `await`. The tool description uses
+[the runtime declaration](../rust/crates/cua-driver/src/live/code/contract.d.ts).
+Rust erases type annotations and checks syntax, known receivers, literal
+option names and arity before execution. Computed values are checked at each
+call. A runtime exception can follow successful input. Inspect the latest
+state before repeating a step. The QuickJS limits apply, with a 16 KiB
+script and a nesting/complexity limit.
+
+The last window supplies a fresh image and tree. Use
+`w.snapshot({ image: false })` for just the tree or
+`w.snapshot({ tree: false, screenshot_format: "png" })` for just the image.
+JPEG is the default. For a native row or window-relative pixel from a reply,
+include its top-level `view` number beside `script` on the next call, or
+take a fresh snapshot in that script. Named controls are resolved again at
+dispatch. Switching windows invalidates the input view.
+
+For web content, call `w.attach()` on a browser window. Attachment uses
+the driver's normal authorization and can refuse setup. A grant must come
+from the host. Use `w.tabs()` and `w.tab(id)` to select a specific tab
+without bringing it forward. Page refs and locators use the bound browser
+tools. After attachment, use `{ native: true, name: "…" }` for browser
+chrome and `w.snapshot({ native: true })` for window pixels. A page
+screenshot cannot authorize native pixel input. DOM keys target editable
+controls.
+
+For a separate driver-owned profile, use the returned handle from
+`const page = w.attach({ profile: { mode: "isolated_new" } })`. This
+requires `--foreground` and a verified system browser. The original
+window stays separate. An `isolated_named` profile also takes a `name`
+and persists after the session.
+
+End a script with `return w.download(ref, { destinationRoot })` to prepare
+one download. This leaves the file untouched. Submit the returned request
+to the destructive `browser_download` tool for host approval, with the
+absolute destination directory. The request belongs to this connection
+and expires on the next script or download attempt. The driver checks the
+page ref again before clicking.

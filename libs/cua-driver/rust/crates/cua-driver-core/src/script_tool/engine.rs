@@ -31,6 +31,7 @@ pub(crate) struct Limits {
     pub max_calls: u32,
     pub memory_bytes: usize,
     pub stack_bytes: usize,
+    pub api: Option<super::adapter::ScriptApi>,
 }
 
 /// One driver operation the script asked for.
@@ -43,7 +44,7 @@ pub(crate) struct HostCall {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct HostError {
+pub struct HostError {
     pub message: String,
     pub code: Option<String>,
 }
@@ -170,6 +171,13 @@ fn run_inner(
     console: &Arc<Mutex<Console>>,
     used: &Arc<AtomicU32>,
 ) -> Result<Value, Failure> {
+    let prepared;
+    let script = if let Some(api) = limits.api {
+        prepared = (api.prepare)(script).map_err(|e| Failure::new(FailureKind::Syntax, e))?;
+        prepared.as_str()
+    } else {
+        script
+    };
     let internal = |error: rquickjs::Error| Failure::new(FailureKind::Internal, error.to_string());
     let runtime = Runtime::new().map_err(internal)?;
     runtime.set_memory_limit(limits.memory_bytes);
@@ -233,6 +241,10 @@ fn run_inner(
         };
         globals.set("__log", log).map_err(internal)?;
 
+        if let Some(api) = limits.api {
+            let factory: Function = ctx.eval(api.factory).map_err(internal)?;
+            globals.set("__api", factory).map_err(internal)?;
+        }
         let mut prelude_options = EvalOptions::default();
         prelude_options.global = true;
         prelude_options.strict = true;

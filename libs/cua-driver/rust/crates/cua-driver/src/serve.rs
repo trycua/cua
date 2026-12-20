@@ -913,7 +913,7 @@ async fn authenticated_connection(
                 match serde_json::from_value::<crate::live::Grant>(
                     req.args.unwrap_or_else(|| serde_json::json!({})),
                 ) {
-                    Ok(grant) => {
+                    Ok(grant) if !grant.codemode => {
                         let surface = lanes::Surface::Live {
                             pid: grant.pid,
                             foreground: grant.foreground,
@@ -923,7 +923,7 @@ async fn authenticated_connection(
                                 .await;
                         return;
                     }
-                    Err(_) => DaemonResponse::err("invalid packed MCP grant", 65),
+                    _ => DaemonResponse::err("invalid packed MCP grant", 65),
                 }
             }
             "metadata" => daemon_metadata_response(&reg),

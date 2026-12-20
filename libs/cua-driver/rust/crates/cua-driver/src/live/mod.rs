@@ -10,6 +10,7 @@
 
 mod apps;
 mod camera;
+mod code;
 mod context;
 mod journal;
 mod os;
@@ -43,6 +44,23 @@ pub struct Grant {
     pub pid: Option<u32>,
     #[serde(default)]
     pub foreground: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codemode: bool,
+}
+
+impl Grant {
+    fn surface(self) -> Surface {
+        if self.codemode {
+            Surface::Codemode {
+                foreground: self.foreground,
+            }
+        } else {
+            Surface::Live {
+                pid: self.pid,
+                foreground: self.foreground,
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -186,6 +204,8 @@ struct Live {
     // Never reset, so no view outlives a switch of app.
     views: u64,
     state: State,
+    selected: Option<code::Window>,
+    pending_download: Option<code::Download>,
     // The host locked the target with --pid. Otherwise apps selects it.
     scoped: bool,
     #[cfg(feature = "experimental-realtime")]
@@ -320,6 +340,8 @@ fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
         && (code == Some("target_occluded") || step["code"] == "target_occluded")
     {
         Some("target_occluded. Choose an exposed path between the same controls. For a vertical drag, try another x within both rows.")
+    } else if step["tool"] == "set_value" && step["code"] == "set_value_unavailable" {
+        Some("No accessibility write route. In Chromium, click the field and type, or attach to the page.")
     } else if step["phase"] == "find" && step["code"] == "ambiguous" {
         Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
     } else {
@@ -562,6 +584,8 @@ impl Live {
             ready.1.close().await;
         }
         self.windows.clear();
+        self.selected = None;
+        self.pending_download = None;
         // A Stop that interrupted a turn dropped its watch without waiting.
         self.preview.latest.send_replace(None);
         self.preview.state.send_replace(None);
@@ -813,6 +837,11 @@ impl Live {
                     // Only repeat the read. The next attempt still verifies the
                     // process, window set, target bounds and stream lifetime.
                     check_surface(id, &data, self.driver.foreground)?;
+                    if result.images.is_empty() {
+                        if let Some(camera) = camera.as_mut() {
+                            camera.first_frame().await;
+                        }
+                    }
                     walk_timeout = retry_walk_timeout(
                         &data,
                         cua_driver_core::walk_defaults::active().timeout_ms,
@@ -1091,6 +1120,36 @@ impl Live {
         Ok(true)
     }
 
+    /// Both MCP surfaces mint an actionable view only from the actor's
+    /// own checked capture. A capture-only read cannot retain earlier rows,
+    /// and an accessibility-only read cannot authorize pixel input.
+    fn action_view(&mut self, window: u64, data: &Value, tree: bool, image: bool) -> View {
+        self.views += 1;
+        View {
+            pid: self.driver.target.pid,
+            id: self.views,
+            window,
+            snapshot: if tree {
+                data["snapshot_id"].as_str().map(str::to_owned)
+            } else {
+                None
+            },
+            rows: if tree {
+                program::rows(data)
+            } else {
+                Vec::new()
+            },
+            pixels: if image && data["screenshot_frame_valid"] == true {
+                data["screenshot_width"]
+                    .as_u64()
+                    .zip(data["screenshot_height"].as_u64())
+            } else {
+                None
+            },
+            bounds: serde_json::from_value(data["window_bounds"].clone()).ok(),
+        }
+    }
+
     fn observe(
         &mut self,
         id: u64,
@@ -1101,14 +1160,7 @@ impl Live {
         log: &mut Journal,
     ) -> Result<View> {
         let frame = window_image(id, &r.images, &data, self.driver.foreground)?;
-        self.views += 1;
-        let pixels = if data["screenshot_frame_valid"] == true {
-            data["screenshot_width"]
-                .as_u64()
-                .zip(data["screenshot_height"].as_u64())
-        } else {
-            None
-        };
+        let view = self.action_view(id, &data, !image_only, true);
         let (tree, partial) = if image_only {
             (
                 "Image only. Observe with {} for numbered controls.".to_owned(),
@@ -1125,28 +1177,13 @@ impl Live {
                 truncated || data["degraded"] == true || data["truncated"] == true,
             )
         };
-        let view = View {
-            pid: self.driver.target.pid,
-            rows: program::rows(&data),
-            id: self.views,
-            window: id,
-            // Some SDKs preserve an earlier snapshot on a capture-only
-            // read. It cannot supply rows for an image-only live view.
-            snapshot: if image_only {
-                None
-            } else {
-                data["snapshot_id"].as_str().map(str::to_owned)
-            },
-            pixels,
-            bounds: serde_json::from_value(data["window_bounds"].clone()).ok(),
-        };
         log.push(format!("Current view {} · window {id}\n{tree}", view.id));
         if partial && transient_gap(&r.images, &data) {
             log.push("Accessibility timed out before returning controls. Observe again with {} to refresh them.");
         } else if partial {
             log.push("Partial accessibility context. Use query to find omitted controls by text.");
         }
-        if pixels.is_none() {
+        if view.pixels.is_none() {
             log.push("Image for observation only. Coordinate input unavailable.");
         }
         camera.renew(&frame);
@@ -1187,7 +1224,14 @@ pub(crate) fn main(grant: Grant, grants: Vec<String>) -> i32 {
     run()
 }
 
-fn run(Grant { pid, foreground }: Grant, grants: &[String]) -> Result<()> {
+fn run(
+    Grant {
+        pid,
+        foreground,
+        codemode,
+    }: Grant,
+    grants: &[String],
+) -> Result<()> {
     // Typed envelopes would bypass this transport's turn and preview rules.
     ensure!(
         !crate::mcp_envelope::configured()?,
@@ -1207,7 +1251,7 @@ fn run(Grant { pid, foreground }: Grant, grants: &[String]) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(driver, pid.is_some()))
+    rt.block_on(session(driver, pid.is_some(), codemode))
 }
 
 fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
@@ -1217,6 +1261,8 @@ fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
         driver,
         windows: Windows::new(),
         views: 0,
+        selected: None,
+        pending_download: None,
         state: if scoped { State::Idle } else { State::Stopped },
         scoped,
         #[cfg(feature = "experimental-realtime")]
@@ -1225,13 +1271,14 @@ fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
     (live, viewer)
 }
 
-async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
+async fn session(mut driver: Driver, scoped: bool, codemode: bool) -> Result<()> {
     // The desktop surface also routes browser, recording and the unlisted
     // legacy tools through the canonical registry of this runtime.
     let desktop = if scoped {
         None
     } else {
-        let desktop = transport::Desktop::load(driver.sdk.clone()).await?;
+        let mut desktop = transport::Desktop::load(driver.sdk.clone()).await?;
+        desktop.codemode = codemode;
         driver.transport = Some(desktop.transport().into());
         Some(desktop)
     };
@@ -1256,6 +1303,7 @@ where
     use crate::serve::DaemonResponse;
     let (pid, foreground) = match surface {
         Surface::Live { pid, foreground } => (pid, foreground),
+        Surface::Codemode { foreground } => (None, foreground),
         Surface::Tools { .. } | Surface::Cli => (None, false),
     };
     let target = match pid {
@@ -1280,7 +1328,11 @@ where
             crate::proxy::Registry::Cli,
         )),
         Surface::Live { .. } if scoped => None,
-        Surface::Live { .. } => Some(transport::Desktop::from_adapter(sdk)),
+        Surface::Live { .. } | Surface::Codemode { .. } => {
+            let mut desktop = transport::Desktop::from_adapter(sdk);
+            desktop.codemode = matches!(surface, Surface::Codemode { .. });
+            Some(desktop)
+        }
     };
     let transport = desktop.as_ref().map(|d| d.transport().to_owned());
     let session = lanes::WindowSessionId(
@@ -1321,14 +1373,12 @@ pub(crate) enum ProxyOutcome {
 /// Both MCP surfaces use the same v1 stdio adapter. Only a confirmed
 /// unversioned daemon can enter the released packed handshake below.
 pub(crate) async fn proxy(socket_path: &str, grant: Grant) -> Result<ProxyOutcome> {
-    let surface = Surface::Live {
-        pid: grant.pid,
-        foreground: grant.foreground,
-    };
+    let surface = grant.surface();
     if let Some(client) = lanes::Client::connect(socket_path, surface).await? {
         crate::proxy::stream::relay(socket_path, surface, client, &[]).await?;
         return Ok(ProxyOutcome::Completed);
     }
+    ensure!(!grant.codemode, "codemode requires a compatible daemon");
     let stream = cua_driver_core::ipc::LocalIpcStream::connect(
         socket_path,
         cua_driver_core::ipc::ConnectPolicy::REQUEST,
@@ -1595,6 +1645,11 @@ mod tests {
 
     #[test]
     fn only_a_refused_lookup_can_suggest_a_new_row() {
+        let set = json!({"tool":"set_value","code":"set_value_unavailable"});
+        assert!(failure_hint(None, &set).unwrap().contains("Chromium"));
+        assert!(failure_hint(Some("background_unavailable"), &set)
+            .unwrap()
+            .contains("host"));
         let mut step = json!({"phase":"find","code":"ambiguous"});
         assert_eq!(
             failure_hint(None, &step),

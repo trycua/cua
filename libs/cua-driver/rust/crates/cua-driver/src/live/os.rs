@@ -19,6 +19,44 @@ pub const PRIMARY: &str = if cfg!(target_os = "macos") {
 /// foreground delivery, and it activates the view's window first.
 pub const HOVER_ACTIVATES: bool = cfg!(target_os = "macos");
 
+/// Check the native receipt for this exact window. On X11, bring_to_front
+/// reports the requested ID and the old active window, so independently
+/// read the keyboard focus (including focused descendants) after the call.
+pub async fn activation_verified(data: &serde_json::Value, pid: u32, id: u64) -> bool {
+    if data["activated"] == true
+        && data["pid"] == pid
+        && data["window_id"] == id
+        && data["exact_window_effect"]["verified"] == true
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use platform_linux::{wayland, x11};
+        if wayland::is_wayland() {
+            return tokio::task::spawn_blocking(move || {
+                wayland::hyprland::is_session()
+                    && wayland::hyprland::target_is_active(id, Some(pid)).unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+        }
+        data["window_id"] == id
+            && tokio::task::spawn_blocking(move || x11::focused_window_among(&[id]) == Some(id))
+                .await
+                .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let expected = format!("0x{id:x}");
+        data["landed_on_target"] == true
+            && data["target_hwnd"] == expected
+            && data["now_fg_hwnd"] == expected
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    false
+}
+
 /// The accessibility role of a native tooltip that is its own window. Its
 /// image is shown read only and never becomes the actor's window.
 pub const TOOLTIP_ROLE: Option<&str> = if cfg!(target_os = "macos") {

@@ -1182,6 +1182,26 @@ fn diff_ops(old: &[Row], new: &[Row]) -> Result<Vec<Op>, DiffError> {
     Ok(ops)
 }
 
+/// Diff an already authorized semantic outline without assigning window
+/// indices to browser rows. The caller supplies fresh page refs separately.
+pub fn outline_diff(previous: &str, current: &str) -> Option<String> {
+    let report = diff_markdown(previous, current).ok()?;
+    if report.is_empty() {
+        return Some("(unchanged)".into());
+    }
+    let mut out = String::new();
+    for (prefix, rows) in [
+        ("+", report.added),
+        ("~", report.changed),
+        ("-", report.removed),
+    ] {
+        for row in rows {
+            out.push_str(&format!("{prefix} {}\n", row.text));
+        }
+    }
+    Some(out)
+}
+
 impl DiffReport {
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()

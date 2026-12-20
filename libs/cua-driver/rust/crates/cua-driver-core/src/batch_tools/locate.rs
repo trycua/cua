@@ -952,8 +952,11 @@ fn next_pause(misses: usize, last_read: Duration, remaining: Duration) -> Option
 /// substring matches; zero-size elements only count when nothing visible
 /// matches.
 pub(crate) fn matches<'r>(read: &'r Read, spec: &ElementSpec) -> Vec<&'r Value> {
-    let by_role: Vec<&Value> = read
-        .elements
+    matching_elements(&read.elements, spec)
+}
+
+fn matching_elements<'r>(elements: &'r [Value], spec: &ElementSpec) -> Vec<&'r Value> {
+    let by_role: Vec<&Value> = elements
         .iter()
         .filter(|element| element.get("display_only").and_then(Value::as_bool) != Some(true))
         .filter(|element| {
@@ -1335,10 +1338,14 @@ fn selected_state(element: &Value) -> Option<bool> {
 /// that match `spec`, parsed into {role, label, value, text}. Scripts read
 /// values such as "Ticket: 4F2K" from these; they cannot be acted on.
 pub(crate) fn display_rows(read: &Read, spec: &ElementSpec) -> Vec<Value> {
+    matching_text(&read.markdown, spec)
+}
+
+fn matching_text(markdown: &str, spec: &ElementSpec) -> Vec<Value> {
     if spec.role.is_none() && spec.name.is_none() && spec.text.is_none() {
         return Vec::new();
     }
-    read.markdown
+    markdown
         .lines()
         .map(str::trim)
         .filter_map(|line| line.strip_prefix("- "))
@@ -1380,6 +1387,28 @@ pub(crate) fn display_rows(read: &Read, spec: &ElementSpec) -> Vec<Value> {
             }))
         })
         .collect()
+}
+
+/// Apply the same selector vocabulary to already-authorized window or tab
+/// rows. This does no discovery and never mints an input capability.
+pub fn query_rows(elements: &[Value], markdown: &str, find: &Value) -> Result<Vec<Value>, String> {
+    let spec = element_spec(find.as_object().ok_or("expected a locator object")?)?;
+    let mut rows: Vec<_> = matching_elements(elements, &spec)
+        .into_iter()
+        .filter(|el| {
+            spec.text.as_deref().is_none_or(|text| {
+                ["label", "value", "text"]
+                    .iter()
+                    .any(|key| text_matches(el.get(key), text))
+            })
+        })
+        .cloned()
+        .collect();
+    rows.extend(matching_text(markdown, &spec));
+    if let Some(n) = spec.nth {
+        return Ok(rows.into_iter().nth(n).into_iter().collect());
+    }
+    Ok(rows)
 }
 
 fn row_matches(row: &str, spec: &ElementSpec) -> bool {

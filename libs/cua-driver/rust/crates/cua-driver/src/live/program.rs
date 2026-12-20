@@ -329,7 +329,6 @@ impl View {
         &self,
         actions: &[Action],
     ) -> Result<Vec<Option<platform_windows::input::mouse::ClickAnchor>>> {
-        use platform_windows::input::mouse::ClickAnchor;
         actions
             .iter()
             .map(|action| {
@@ -339,11 +338,25 @@ impl View {
                     | Action::RightClick(Control::Pixel(point)) => *point,
                     _ => return Ok(None),
                 };
-                let (width, _) = self.frame(point)?;
-                let bounds = self.bounds.as_ref().context("missing click frame bounds")?;
-                ClickAnchor::bind(self.pid, self.window, bounds, width, point).map(Some)
+                self.click_anchor(point).map(Some)
             })
             .collect()
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn click_anchor(
+        &self,
+        point: [u32; 2],
+    ) -> Result<platform_windows::input::mouse::ClickAnchor> {
+        let (width, _) = self.frame(point)?;
+        let bounds = self.bounds.as_ref().context("missing click frame bounds")?;
+        platform_windows::input::mouse::ClickAnchor::bind(
+            self.pid,
+            self.window,
+            bounds,
+            width,
+            point,
+        )
     }
 
     pub fn check_row(&self, index: u32, fresh: &Value) -> Result<()> {
@@ -360,7 +373,11 @@ impl View {
 
     // The actor only supplies window image pixels. Use the capture's own
     // bounds (which may exclude borders) for a host-authorized desktop move.
-    fn hover(&self, [x, y]: [u32; 2], desktop: Option<&ScreenSizeOutput>) -> Result<Value> {
+    pub(super) fn hover(
+        &self,
+        [x, y]: [u32; 2],
+        desktop: Option<&ScreenSizeOutput>,
+    ) -> Result<Value> {
         let (w, h) = self.frame([x, y])?;
         let Some(screen) = desktop else {
             ensure!(
@@ -404,7 +421,7 @@ impl View {
         Ok(args)
     }
 
-    fn frame(&self, [x, y]: [u32; 2]) -> Result<(u64, u64)> {
+    pub(super) fn frame(&self, [x, y]: [u32; 2]) -> Result<(u64, u64)> {
         self.pixels
             .filter(|&(w, h)| u64::from(x) < w && u64::from(y) < h)
             .context("point outside the latest action frame")
@@ -415,7 +432,7 @@ impl View {
         Ok(json!({"x":x,"y":y}))
     }
 
-    fn target(&self, control: &Control) -> Result<Value> {
+    pub(super) fn target(&self, control: &Control) -> Result<Value> {
         Ok(match control {
             Control::Row(row) => {
                 let snapshot = self

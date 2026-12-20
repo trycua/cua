@@ -330,3 +330,86 @@ fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect
     assert!(stop.status.success(), "{stop:?}");
     let _ = daemon.wait();
 }
+
+#[test]
+fn codemode_separates_download_approval_and_preflights_before_any_effect() {
+    let Some(mut client) = Client::start(&["--direct", "--codemode"]) else {
+        return;
+    };
+    let inventory = client.tools();
+    assert_eq!(names(&inventory), ["computer", "browser_download"]);
+    assert_eq!(inventory[1]["annotations"]["destructiveHint"], true);
+    assert_eq!(
+        refusal(&client.call("browser_download", json!({"request":"forged"}))).0,
+        -32602
+    );
+    assert!(inventory[0]["description"]
+        .as_str()
+        .unwrap()
+        .contains("interface Win"));
+    for name in [
+        "apps",
+        "browser",
+        "run_script",
+        "list_windows",
+        "bring_to_front",
+    ] {
+        assert_eq!(refusal(&client.call(name, json!({}))).0, -32602, "{name}");
+    }
+    for request in [
+        json!({"foreground":true}),
+        json!({"script":"return 1","session":"x"}),
+        json!({"actions":[]}),
+    ] {
+        assert_eq!(refusal(&client.call("computer", request)).0, -32602);
+    }
+    for (script, reason) in [
+        ("cua.sleep(0); const w=cua.window(); w.cilck(1)", "cilck"),
+        (
+            "cua.sleep(0); cua.window().snapshot({quailty:85})",
+            "quailty",
+        ),
+        (
+            "cua.sleep(0); cua.window().click(2,{modifer:[]})",
+            "modifer",
+        ),
+        ("cua.sleep(0); const a = ;", "script"),
+    ] {
+        let reply = client.call("computer", json!({"script":script}));
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["_meta"]["ai.cua/live"]["attempted"], 0,
+            "{reply}"
+        );
+        assert!(text(&reply).contains(reason), "{reply}");
+    }
+}
+
+#[test]
+fn codemode_supports_typed_synchronous_and_awaited_calls_and_caught_failures() {
+    let Some(mut client) = Client::start(&["--direct", "--codemode"]) else {
+        return;
+    };
+    let reply = client.call(
+        "computer",
+        json!({"script":r#"
+        type Count = number;
+        const values: Count[] = [1,2,3];
+        const f = (n: number): number => n * 2;
+        cua.sleep(1);
+        await cua.sleep(1);
+        try { cua.sleep(-1); return 'no error'; } catch(e) {
+            return [f(values[1]!), e.name, typeof globalThis.__host, typeof globalThis.__api];
+        }
+    "#}),
+    );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(text(&reply), r#"[4,"CuaError","undefined","undefined"]"#);
+    let receipt = &reply["result"]["_meta"]["ai.cua/live"];
+    assert_eq!(receipt["attempted"], 3, "{reply}");
+    assert_eq!(receipt["completed"], 2, "{reply}");
+    assert_eq!(receipt["timeline"]["steps"][2]["ok"], false);
+    let stale = client.call("computer", json!({"script":"cua.sleep(0)","view":1}));
+    assert_eq!(stale["result"]["isError"], true);
+    assert_eq!(stale["result"]["_meta"]["ai.cua/live"]["attempted"], 0);
+}

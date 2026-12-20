@@ -186,16 +186,18 @@ pub async fn lan_access_now() -> cua_create_failure::local_network::Access {
 /// prompt (or turn the switch on) before it stops with the fix.
 pub const PROMPT_PATIENCE: Duration = Duration::from_secs(30);
 
-/// [`lan_access_now`] again until it is allowed, or `patience` is over (then
-/// the last answer). The first connect raises macOS's prompt; while it waits
-/// for an answer connects fail like a denial, so a "blocked" is only believed
-/// once the prompt had its time. Zero: one probe.
+/// [`lan_access_now`] again while macOS blocks the connect (the prompt may
+/// still be answered), or until `patience` is over (then the last answer).
+/// The first connect raises macOS's prompt; while it waits for an answer
+/// connects fail like a denial, so a "blocked" is only believed once the
+/// prompt had its time. Any other answer cannot change by waiting. Zero: one
+/// probe.
 pub async fn wait_for_lan_access(patience: Duration) -> cua_create_failure::local_network::Access {
     use cua_create_failure::local_network::Access;
     let deadline = tokio::time::Instant::now() + patience;
     loop {
         let access = lan_access_now().await;
-        if access == Access::Allowed || tokio::time::Instant::now() >= deadline {
+        if access != Access::Blocked || tokio::time::Instant::now() >= deadline {
             return access;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -482,6 +484,19 @@ mod tests {
         let link = "    gateway: link#24\n  interface: en0\n";
         assert_eq!(default_gateway(link), None);
         assert_eq!(default_gateway(""), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn an_inconclusive_probe_is_not_waited_on() {
+        let started = std::time::Instant::now();
+        let access = wait_for_lan_access(Duration::from_secs(5)).await;
+        assert_eq!(access, cua_create_failure::local_network::Access::Unknown);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(target_os = "macos")]

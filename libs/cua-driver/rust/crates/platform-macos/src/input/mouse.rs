@@ -21,6 +21,11 @@ use core_graphics::{
 use cua_driver_core::{desktop_state::Dispatch, security_prompt::PromptInput};
 use foreign_types::ForeignType;
 
+/// Bounds on the wait between a desktop click's warp and its press.
+const WARP_SETTLE_CAP: std::time::Duration = std::time::Duration::from_millis(40);
+const WARP_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+const WARP_TOLERANCE: f64 = 0.5;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MousePostMode {
     /// Post the same event through SkyLight and again through the public API.
@@ -235,13 +240,18 @@ fn click_at_xy_desktop_inner(
     // Re-couple cursor + mouse-delta so the synthesized click hit-tests at the
     // warped point, not the pre-warp one.
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
-    // A synchronous Quartz location read observes a successful warp.
-    // Keep the old bound for displays that update the location later.
-    if !CGEvent::new(source.clone())
-        .is_ok_and(|e| e.location().x == point.x && e.location().y == point.y)
-    {
-        std::thread::sleep(std::time::Duration::from_millis(40));
-    }
+    // A synchronous Quartz location read normally observes the warp at once,
+    // so the press goes ahead on the first read at the target. A display that
+    // updates the location later is polled up to the old 40 ms bound.
+    let started = std::time::Instant::now();
+    let _ = cua_driver_core::input_pacing::wait_until_stable(
+        WARP_SETTLE_CAP,
+        WARP_POLL,
+        std::time::Duration::ZERO,
+        || CGEvent::new(source.clone()).is_ok_and(|event| cursor_at(event.location(), point)),
+        || started.elapsed(),
+        std::thread::sleep,
+    );
     let result = super::keyboard::with_global_modifier_keys(modifiers, |flags| {
         // The warp posts no mouse event, so a view that arms a control on
         // pointer movement (Blender's buttons, other hover-gated custom views)
@@ -296,6 +306,11 @@ fn click_at_xy_desktop_inner(
         unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
     }
     result
+}
+
+fn cursor_at(location: CGPoint, target: CGPoint) -> bool {
+    (location.x - target.x).abs() <= WARP_TOLERANCE
+        && (location.y - target.y).abs() <= WARP_TOLERANCE
 }
 
 /// Move the real hardware cursor to a logical desktop point.
@@ -3214,5 +3229,16 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("window_id"));
         assert!(capture.posted().is_empty());
+    }
+
+    #[test]
+    fn a_warp_has_landed_once_the_cursor_reads_within_half_a_point_of_the_target() {
+        let target = CGPoint::new(100.25, 200.75);
+        assert!(cursor_at(target, target));
+        assert!(cursor_at(CGPoint::new(100.5, 200.5), target));
+        assert!(cursor_at(CGPoint::new(99.75, 201.25), target));
+        assert!(!cursor_at(CGPoint::new(101.0, 200.75), target));
+        assert!(!cursor_at(CGPoint::new(100.25, 199.0), target));
+        assert!(!cursor_at(CGPoint::new(0.0, 0.0), target));
     }
 }

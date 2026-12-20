@@ -42,6 +42,20 @@ unsafe extern "system" fn changed(
             return;
         }
     }
+    // WinEvent hooks can deliver `EVENT_SYSTEM_FOREGROUND` on a child HWND
+    // (e.g. Chromium/Electron `Chrome_RenderWidgetHostHWND` during UIA
+    // `SetFocus`). Normalize to the top-level root HWND so it matches the
+    // guarded window returned by `GetForegroundWindow()`.
+    let hwnd = if kind == EVENT_SYSTEM_FOREGROUND {
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        if root.0.is_null() {
+            hwnd
+        } else {
+            root
+        }
+    } else {
+        hwnd
+    };
     let id = hwnd.0 as u64;
     let window = Window {
         id,

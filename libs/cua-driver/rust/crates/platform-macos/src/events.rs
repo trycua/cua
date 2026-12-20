@@ -44,6 +44,8 @@ unsafe extern "C" fn changed(
         .unwrap_or_default()
         .into();
     let window = Window { pid, id };
+    let is_window =
+        || unsafe { bindings::copy_string_attr(element, "AXRole") }.as_deref() == Some("AXWindow");
     desktop().publish(match name.as_str() {
         // A background application can change its key window without
         // acquiring global input. AX sometimes supplies the application
@@ -58,18 +60,31 @@ unsafe extern "C" fn changed(
             };
             Event::Focus(Window { pid, id })
         }
-        "AXFocusedWindowChanged"
-        | "AXApplicationActivated"
-        | "AXApplicationDeactivated"
-        | "AXMoved"
-        | "AXResized" => Event::Configure(window),
+        "AXFocusedWindowChanged" | "AXApplicationActivated" | "AXApplicationDeactivated" => {
+            Event::Configure(Window { pid, id: 0 })
+        }
+        // `_AXUIElementGetWindow` maps child controls (e.g. DOM text nodes
+        // reflowing while typing in Electron) to their enclosing window id.
+        // Only top-level window moves/resizes invalidate window geometry.
+        "AXMoved" | "AXResized" if is_window() => Event::Configure(window),
         "AXWindowCreated"
             if unsafe { bindings::copy_bool_attr(element, "AXModal") } == Some(true) =>
         {
             Event::Modal(window)
         }
         "AXWindowCreated" => Event::Open(window),
-        "AXUIElementDestroyed" => Event::Close(window),
+        // Destroyed child elements also carry the parent window's id; ignore
+        // them while the window itself still exists in WindowServer.
+        "AXUIElementDestroyed" => {
+            if unsafe { bindings::copy_string_attr(element, "AXRole") }
+                .as_deref()
+                .is_some_and(|role| role != "AXWindow")
+                || (id != 0 && crate::windows::describe_window(id as u32).is_some())
+            {
+                return;
+            }
+            Event::Close(window)
+        }
         "AXMenuOpened" => Event::Menu(window, true),
         "AXMenuClosed" => Event::Menu(window, false),
         _ => return,

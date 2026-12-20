@@ -988,6 +988,16 @@ fn with_confirmed_foreground<T>(
     let mut attachment: Option<InputQueueAttachment> = None;
     let mut turn = TypingTurn::NotSent;
     let mut result = (|| {
+        // Confirm exact target foreground before `focus()` so any nested
+        // click fallback inside `focus_cached_element_for_foreground` can
+        // reuse this active foreground guard in `Phase::Holding`.
+        worker.validate(|| {
+            anyhow::ensure!(
+                unsafe { GetForegroundWindow() } == target && thread_activation_processed(target),
+                "foreground_unavailable: target lost foreground before element focus"
+            );
+            Ok(())
+        })?;
         focus()?;
         let deadline = Dispatch::current().limit(Instant::now() + Duration::from_millis(250));
         let actual = desktop()

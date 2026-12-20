@@ -741,16 +741,20 @@ fn send_click_synthesized_mods_impl(
         // Capture whether the target was ALREADY always-on-top so we don't strip
         // that state on restore — only demote below if WE promoted it.
         let was_topmost = (GetWindowLongPtrW(target, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST.0 != 0;
+        let dispatch = cua_driver_core::desktop_state::Dispatch::current();
+        let reuse_foreground_guard =
+            activate && dispatch.has_active_foreground_worker(target.0 as u64);
         let _worker = if mode == ClickMode::Desktop {
             anyhow::ensure!(
                 crate::input::force_foreground_assisted(target).0,
                 "foreground_unavailable: desktop target not active"
             );
             None
+        } else if reuse_foreground_guard {
+            None
         } else {
             Some(crate::focus::pointer(target, prev_fg, activate)?)
         };
-        let dispatch = cua_driver_core::desktop_state::Dispatch::current();
         dispatch.admit()?;
         let foreground_target = if activate {
             match crate::win32::capture_foreground_target(target.0 as usize as u64) {

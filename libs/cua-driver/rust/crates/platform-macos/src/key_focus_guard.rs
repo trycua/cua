@@ -269,6 +269,10 @@ fn revert_self_activation(target: i32, front: i32, watch: &UndoWatch) -> bool {
 /// can raise a window a moment after the call that caused it returns (a
 /// banner, a sheet, or a menu that a renderer process opens later).
 const ORDER_WATCH: Duration = Duration::from_millis(2500);
+/// WindowServer Z-order raises (`orderFront` without activation) emit neither
+/// NSWorkspace nor AXObserver notifications; wake on desktop events and keep
+/// a bounded fallback cadence well below the 100 ms background z-order contract.
+const ORDER_POLL: Duration = Duration::from_millis(20);
 const MAX_RESTORES_PER_WATCH: u32 = 3;
 
 /// One target's watch after a guarded action.
@@ -346,7 +350,8 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
                     return;
                 }
                 drop(map);
-                desktop().until(until, |s| (s.epoch != epoch).then_some(()));
+                let next = until.min(Instant::now() + ORDER_POLL);
+                desktop().until(next, |s| (s.epoch != epoch).then_some(()));
             }
         });
     if spawned.is_err() {
@@ -359,12 +364,23 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
 
 /// Wait until `pid` shows a menu-level window, or `budget` runs out.
 fn wait_for_menu_window(pid: i32, budget: Duration) {
-    desktop().confirm(Instant::now() + budget, || {
+    let deadline = Instant::now() + budget;
+    loop {
         // A menu is above the layer-zero windows in the regular list.
-        crate::windows::all_windows_any_layer()
+        if crate::windows::all_windows_any_layer()
             .iter()
             .any(|w| w.pid == pid && w.layer >= POPUP_MENU_LAYER && w.is_on_screen)
-    });
+        {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let epoch = desktop().snapshot().epoch;
+        let next = deadline.min(now + Duration::from_millis(5));
+        desktop().until(next, |s| (s.epoch != epoch).then_some(()));
+    }
 }
 
 /// CGEvent type of the WindowServer focus notices an app receives.

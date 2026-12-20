@@ -1538,18 +1538,24 @@ pub fn with_foreground_assist(
     with_activation(target_pid, target_wid, false, body)
 }
 
-/// SkyLight may change the front PSN without an NSWorkspace activation.
-/// A focused AX window remains the check for a key-window transition.
+/// SkyLight may change the front PSN without an NSWorkspace activation, and
+/// AXObserver may not yet be attached on the first action for `pid`. Wake
+/// immediately on any desktop event and poll at a short fallback cadence.
 fn await_window_focused(pid: libc::pid_t, window_id: u32) -> bool {
-    let end = desktop().guard_until(std::time::Duration::from_millis(180));
-    let end = if desktop().borrowed() {
-        end
-    } else {
-        std::time::Instant::now() + std::time::Duration::from_millis(400)
-    };
-    desktop().confirm(end, || {
-        crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|w| w.is(window_id))
-    })
+    let end = Dispatch::current()
+        .limit(std::time::Instant::now() + std::time::Duration::from_millis(400));
+    loop {
+        if crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|w| w.is(window_id)) {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return false;
+        }
+        let epoch = desktop().snapshot().epoch;
+        let next = end.min(now + std::time::Duration::from_millis(15));
+        desktop().until(next, |s| (s.epoch != epoch).then_some(()));
+    }
 }
 
 /// Why `target_wid` could not take focus, as a caller-actionable suffix for
@@ -1729,21 +1735,35 @@ fn with_activation(
             {
                 return Ok(());
             }
-            let before = desktop().snapshot();
             let status = unsafe { set(previous.as_ptr().cast(), prior.id as u32, 0x400) };
+            // `_SLPSSetFrontProcessWithOptions` moves the front process, not
+            // AppKit's key window; restoring a sibling window of the same app
+            // must explicitly make and raise the prior window key again.
+            if status == 0 && prior.id != 0 && previous_pid == pid {
+                make_exact_window_key(previous_pid, prior.id as u32);
+                crate::ax::bindings::raise_exact_window_of_pid(previous_pid, prior.id as u32);
+            }
+            let restored = status == 0 && {
+                let end = Instant::now() + Duration::from_millis(250);
+                loop {
+                    let ok = front_psn() == Some(previous)
+                        && (prior.id == 0
+                            || focused_window_id_of_pid(previous_pid)
+                                .is_some_and(|w| w.is(prior.id as u32)));
+                    if ok {
+                        break true;
+                    }
+                    let now = Instant::now();
+                    if now >= end {
+                        break false;
+                    }
+                    let epoch = desktop().snapshot().epoch;
+                    let next = end.min(now + Duration::from_millis(15));
+                    desktop().until(next, |s| (s.epoch != epoch).then_some(()));
+                }
+            };
             anyhow::ensure!(
-                status == 0
-                    && desktop().confirm_focus(
-                        before,
-                        prior,
-                        Instant::now() + Duration::from_millis(80),
-                        || {
-                            front_psn() == Some(previous)
-                                && (prior.id == 0
-                                    || focused_window_id_of_pid(previous_pid)
-                                        .is_some_and(|w| w.is(prior.id as u32)))
-                        }
-                    ),
+                restored,
                 "WindowServer did not confirm the prior foreground window"
             );
             Ok(())
@@ -1758,10 +1778,13 @@ fn with_activation(
         let status = unsafe { set(psn.as_ptr().cast(), wid, 0x400) };
         anyhow::ensure!(status == 0, "WindowServer rejected foreground activation");
         make_exact_window_key(pid, wid);
-        if hid {
+        crate::ax::bindings::raise_exact_window_of_pid(pid, wid);
+        if !await_window_focused(pid, wid) {
+            let _ = unsafe { set(psn.as_ptr().cast(), wid, 0x400) };
+            make_exact_window_key(pid, wid);
             crate::ax::bindings::raise_exact_window_of_pid(pid, wid);
+            await_window_focused(pid, wid);
         }
-        await_window_focused(pid, wid);
     }
     let delivered = deliver_then_repin_overlay(|| {
         worker

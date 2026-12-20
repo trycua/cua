@@ -226,6 +226,14 @@ impl Loan {
                         && (w.pid == 0 || want.pid == 0 || w.pid == want.pid)
                 };
                 if !matches(expected) && !(self.phase == Phase::Acquiring && matches(self.prior)) {
+                    tracing::warn!(
+                        ?w,
+                        ?expected,
+                        prior = ?self.prior,
+                        mode = ?self.mode,
+                        phase = ?self.phase,
+                        "revoking focus loan: focus moved away from guarded window"
+                    );
                     self.revoke("focus moved away from the guarded window");
                 } else if unchanged {
                     self.ticket = epoch;
@@ -375,6 +383,22 @@ impl Dispatch {
             .as_ref()
             .filter(|l| Arc::ptr_eq(owner, &l.owner))
             .map(|l| (l.mode, l.target))
+    }
+
+    /// True when an enclosing worker in this dispatch is actively holding a
+    /// validated foreground guard on `target_id` (e.g. an element-focus click
+    /// fallback running inside an already-guarded foreground keyboard call).
+    pub fn has_active_foreground_worker(&self, target_id: u64) -> bool {
+        let Some(owner) = self.owner.as_ref() else {
+            return false;
+        };
+        desktop().lock().loan.as_ref().is_some_and(|l| {
+            Arc::ptr_eq(owner, &l.owner)
+                && l.busy
+                && l.phase == Phase::Holding
+                && l.mode != Mode::Background
+                && l.target.id == target_id
+        })
     }
 
     /// Check cancellation without extending the native input idle deadline.

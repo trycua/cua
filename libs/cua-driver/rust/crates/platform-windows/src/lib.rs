@@ -31,7 +31,7 @@ mod cmdline_quote;
 pub mod diagnostics;
 #[cfg(target_os = "windows")]
 pub mod dpi;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod events;
 #[cfg(any(target_os = "windows", test))]
 mod focus;

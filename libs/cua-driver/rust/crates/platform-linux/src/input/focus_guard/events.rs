@@ -151,6 +151,16 @@ impl Source {
             .contains(&self.modal)
     }
 
+    fn is_tiny_or_offscreen_helper(&self, id: u32) -> bool {
+        let Ok(cookie) = self.x.conn.get_geometry(id) else {
+            return false;
+        };
+        let Ok(geom) = cookie.reply() else {
+            return false;
+        };
+        is_tiny_or_offscreen_geometry(geom.x, geom.y, geom.width, geom.height)
+    }
+
     fn run(mut self) -> Result<()> {
         desktop().publish(Event::Connected);
         loop {
@@ -185,11 +195,17 @@ impl Source {
                     }
                     continue;
                 }
-                XEvent::MapNotify(e)
-                    if e.override_redirect
-                        && !crate::overlay::is_x11_overlay_window(e.window)
-                        && !self.x.passive_popup(e.window) =>
-                {
+                XEvent::MapNotify(e) if e.override_redirect => {
+                    // Never fall through to Event::Open for override-redirect
+                    // helpers: overlays, tooltips, notifications, DND icons,
+                    // and 1x1 offscreen XDND IPC windows (e.g. GTK3 1x1@-99,-99)
+                    // are neither interactive menus nor managed toplevels.
+                    if crate::overlay::is_x11_overlay_window(e.window)
+                        || self.x.passive_popup(e.window)
+                        || self.is_tiny_or_offscreen_helper(e.window)
+                    {
+                        continue;
+                    }
                     // Some toolkits publish the popup's owner on a child.
                     let popup = Window {
                         id: e.window.into(),
@@ -197,7 +213,14 @@ impl Source {
                     };
                     Event::Menu(popup, true)
                 }
-                XEvent::MapNotify(e) => Event::Open(self.window(e.window)),
+                XEvent::MapNotify(e) => {
+                    if !self.clients.contains_key(&e.window)
+                        && self.is_tiny_or_offscreen_helper(e.window)
+                    {
+                        continue;
+                    }
+                    Event::Open(self.window(e.window))
+                }
                 XEvent::UnmapNotify(e) => Event::Close(self.window(e.window)),
                 XEvent::ConfigureNotify(e) => Event::Configure(self.window(e.window)),
                 XEvent::DamageNotify(e) => {
@@ -212,5 +235,26 @@ impl Source {
             };
             desktop().publish(event);
         }
+    }
+}
+
+fn is_tiny_or_offscreen_geometry(x: i16, y: i16, width: u16, height: u16) -> bool {
+    width < 2
+        || height < 2
+        || i32::from(x) + i32::from(width) <= 0
+        || i32::from(y) + i32::from(height) <= 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_tiny_or_offscreen_geometry;
+
+    #[test]
+    fn filters_gtk_xdnd_tiny_and_offscreen_helpers() {
+        assert!(is_tiny_or_offscreen_geometry(-99, -99, 1, 1));
+        assert!(is_tiny_or_offscreen_geometry(100, 100, 1, 1));
+        assert!(is_tiny_or_offscreen_geometry(-50, 20, 40, 40));
+        assert!(!is_tiny_or_offscreen_geometry(380, 100, 32, 32));
+        assert!(!is_tiny_or_offscreen_geometry(41, 62, 760, 540));
     }
 }

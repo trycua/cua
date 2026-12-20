@@ -154,6 +154,20 @@ mod dxgi_duplication;
 #[cfg(target_os = "windows")]
 pub mod launch_uwp;
 
+/// Hold one process-lifetime COM MTA reference via `CoIncrementMTAUsage` so
+/// retiring Tokio blocking threads cannot tear down the MTA and unload
+/// `uiautomationcore.dll` while retained UIA snapshots are still alive.
+#[cfg(target_os = "windows")]
+pub fn keep_mta_alive() -> windows::core::Result<()> {
+    use std::sync::OnceLock;
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
+
+    static PINNED: OnceLock<windows::core::Result<()>> = OnceLock::new();
+    PINNED
+        .get_or_init(|| unsafe { CoIncrementMTAUsage().map(|_| ()) })
+        .clone()
+}
+
 pub fn register_tools() -> ToolRegistry {
     tools::build_registry(false)
 }

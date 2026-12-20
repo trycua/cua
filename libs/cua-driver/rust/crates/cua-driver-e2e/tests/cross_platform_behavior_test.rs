@@ -442,14 +442,20 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn reset_document(&mut self, initial: &serde_json::Value) -> bool {
-        let raised = self.driver.call(
-            "bring_to_front",
-            serde_json::json!({
-                "pid": self.pid, "window_id": self.wid,
-            }),
-        );
-        if raised.is_error() {
-            return false;
+        // The foreground sentinel just exited. The OS may still be
+        // transferring activation. Retry only this between-cell setup.
+        let target = serde_json::json!({"pid": self.pid, "window_id": self.wid});
+        if self
+            .driver
+            .call("bring_to_front", target.clone())
+            .is_error()
+        {
+            thread::sleep(Duration::from_millis(250));
+            let raised = self.driver.call("bring_to_front", target);
+            if raised.is_error() {
+                eprintln!("[RESET] could not focus fixture: {}", raised.text());
+                return false;
+            }
         }
         self.journal.request_new_document();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -466,6 +472,11 @@ impl Fixture {
             }
             thread::sleep(Duration::from_millis(40));
         }
+        eprintln!(
+            "[RESET] timed out verifying fixture (state matches: {}, focused and clean: {})",
+            self.journal.snapshot() == *initial,
+            self.journal.matches_focused_document(initial)
+        );
         false
     }
 

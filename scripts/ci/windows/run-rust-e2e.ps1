@@ -437,8 +437,11 @@ function Test-E2eRecordings {
     $ownedVideos = @{}
     Get-Content $resultsPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
         $result = $_ | ConvertFrom-Json
-        if ($null -ne $result.evidence.video) {
-            $ownedVideos[$result.evidence.video.Replace("\", "/")] = $true
+        # Serde omits the optional key on trajectory-only rows. Direct
+        # member access throws under StrictMode before the Rust report runs.
+        $videoProperty = $result.evidence.PSObject.Properties['video']
+        if ($null -ne $videoProperty -and $null -ne $videoProperty.Value) {
+            $ownedVideos[$videoProperty.Value.Replace("\", "/")] = $true
         }
     }
     foreach ($video in $videos) {

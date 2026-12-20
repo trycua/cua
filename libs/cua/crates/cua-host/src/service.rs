@@ -1513,6 +1513,10 @@ impl ServiceManager for WindowsTask {
                 )));
             }
             let _ = run(Command::new("schtasks").args(["/End", "/TN", &self.task()]));
+            // `/End` stops only the task's own process (conhost): cmd.exe and
+            // the driver under it can stay alive holding the ports, causing
+            // the restarted task to exit right back to Ready (CUA-1749, #9842).
+            self.kill_home_driver();
             return run(Command::new("schtasks").args(["/Run", "/TN", &self.task()])).map(drop);
         }
         self.start_run_entry()
@@ -1629,19 +1633,41 @@ impl ServiceManager for WindowsTask {
         .output();
         let (installed, text) = match out {
             Ok(o) if o.status.success() && self.task_is_ours() != Some(false) => {
-                (true, String::from_utf8_lossy(&o.stdout).to_string())
+                (true, console_text(&o.stdout))
             }
             _ => (false, String::new()),
         };
-        ServiceState {
-            installed,
-            running: text.contains("Running"),
-            kind: "windows-task".into(),
-            detail: text.trim().to_string(),
-        }
+        let pids = if installed {
+            windows_procs::pids_of(&self.home_driver())
+        } else {
+            Vec::new()
+        };
+        windows_task_state(installed, &text, &pids)
     }
     fn port_free(&self, addr: std::net::SocketAddr, transport: crate::ports::Transport) -> bool {
         crate::ports::os_port_free(addr, transport)
+    }
+}
+
+/// Whether a scheduled-task-backed Windows host is running, decided from
+/// this home's own driver PIDs rather than `schtasks`'s localized status word
+/// (which can also report `Ready` when the detached driver is alive).
+fn windows_task_state(installed: bool, schtasks_output: &str, pids: &[u32]) -> ServiceState {
+    let trimmed = schtasks_output.trim();
+    let detail = if installed {
+        if trimmed.is_empty() {
+            format!("pids {pids:?}")
+        } else {
+            format!("{trimmed}; pids {pids:?}")
+        }
+    } else {
+        trimmed.to_string()
+    };
+    ServiceState {
+        installed,
+        running: installed && !pids.is_empty(),
+        kind: "windows-task".into(),
+        detail,
     }
 }
 
@@ -2838,6 +2864,31 @@ mod tests {
             windows_quote(r"C:\dir with space\"),
             r#""C:\dir with space\\""#
         );
+    }
+
+    #[test]
+    fn windows_task_state_uses_driver_pids() {
+        let ready_but_alive =
+            windows_task_state(true, r#""\Cua\SpacesdHost","N/A","Ready""#, &[4242]);
+        assert!(ready_but_alive.installed);
+        assert!(ready_but_alive.running);
+        assert!(ready_but_alive.detail.contains("Ready"));
+        assert!(ready_but_alive.detail.contains("4242"));
+
+        let running_text_no_pid =
+            windows_task_state(true, r#""\Cua\SpacesdHost","N/A","Running""#, &[]);
+        assert!(running_text_no_pid.installed);
+        assert!(!running_text_no_pid.running);
+        assert!(running_text_no_pid.detail.contains("pids []"));
+
+        let localized_alive =
+            windows_task_state(true, r#""\Cua\SpacesdHost","N/A","実行中""#, &[1234]);
+        assert!(localized_alive.running);
+        assert!(localized_alive.detail.contains("1234"));
+
+        let not_installed = windows_task_state(false, "", &[1234]);
+        assert!(!not_installed.installed);
+        assert!(!not_installed.running);
     }
 
     #[test]

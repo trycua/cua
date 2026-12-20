@@ -2569,10 +2569,13 @@ impl Host {
                 if !manager.state().running {
                     manager.install(&self.service_spec(&config))?;
                     manager.start()?;
+                    confirm_running(manager.as_ref(), &self.paths.log()).await?;
                 }
             }
             _ => {
-                self.manager_for_config(&config).start()?;
+                let manager = self.manager_for_config(&config);
+                manager.start()?;
+                confirm_running(manager.as_ref(), &self.paths.log()).await?;
             }
         }
         config.sharing = true;

@@ -357,13 +357,9 @@ fn is_toggle_press(ax_action: &str, role: &str, advertised: &[String]) -> bool {
 /// that does not advertise AXPress can still accept it as a no-op: an Excel
 /// toolbar group, a Finder list cell or a LibreOffice Calc cell returns
 /// success and nothing changes, which used to come back as a pressed click
-/// (#7086, #4864). Web content (`in_web_content`: the element is or sits
-/// inside an `AXWebArea`) is never pressed, advertised or not: an `AXPress`
-/// drops the coordinates, so a canvas, a caret placement or a pointer handler
-/// never sees the click (#5484). The routed pixel click reaches what is drawn
-/// there, or refuses on a toolkit that cannot take it. The one exception, an
-/// item of an open web popup, is pressed before this check
-/// ([`crate::ax::web_popup`], #7696).
+/// (#7086, #4864). Generic web presses drop the coordinates of a canvas,
+/// caret or pointer handler (#5484). Only popup items and verified Chromium
+/// control centers are handled separately.
 fn hit_test_acts_on(
     focus_only: bool,
     in_web_content: impl FnOnce() -> bool,
@@ -549,6 +545,18 @@ fn settled_value(
         }
         std::thread::sleep(poll);
     }
+}
+
+/// Read the embedded Electron version, independent of the host app's version.
+fn electron_major(pid: i32) -> Option<u32> {
+    use core_foundation::{bundle::CFBundle, string::CFString, url::CFURL};
+    let framework = crate::apps::bundle_path_for_pid(pid)?
+        .join("Contents/Frameworks/Electron Framework.framework");
+    let bundle = CFBundle::new(CFURL::from_path(framework, true)?)?;
+    let info = bundle.info_dictionary();
+    let raw = info.find(CFString::from_static_string("CFBundleVersion"))?;
+    let version = raw.downcast::<CFString>()?.to_string();
+    version.split_once('.')?.0.parse().ok()
 }
 
 fn pixel_activation_policy(
@@ -1771,12 +1779,8 @@ impl ClickTool {
                 .cursor_registry
                 .note_press(&cursor_key, screen_x, screen_y);
 
-            // A background PX action can still use an accessibility delivery
-            // backend after resolving the requested screen point. This keeps
-            // targeting (PX) orthogonal to delivery (AX) and avoids making an
-            // AppKit window key merely to satisfy first-mouse rules. Web
-            // content takes the routed pixel path instead (see
-            // `hit_test_acts_on`).
+            // A routed first mouse event can raise an inactive window.
+            // Prefer an advertised press when it preserves the requested point.
             if let Some(hit_test_wid) = window_id.filter(|_| {
                 !delivery_mode.is_foreground()
                     && button_str == "left"
@@ -1786,7 +1790,8 @@ impl ClickTool {
                 let focus_only = action == "focus";
                 let watch_page = watches_page_after_press();
                 let ax_result = tokio::task::spawn_blocking(move || unsafe {
-                    let Some(element) = element_at_screen_position(pid, screen_x, screen_y) else {
+                    let chromium = !focus_only && super::type_text::is_chromium_embedder(pid);
+                    let Some(element) = background_hit(pid, screen_x, screen_y, chromium) else {
                         return Ok::<HitTestPress, anyhow::Error>(HitTestPress::Missed);
                     };
                     // The pid-scoped hit-test can resolve an element from a
@@ -1805,25 +1810,41 @@ impl ClickTool {
                     let web_path = (!focus_only)
                         .then(|| crate::ax::web_popup::WebPath::read(element))
                         .flatten();
-                    if let Some((item, role)) = web_path.as_ref().and_then(|path| path.popup_item())
-                    {
+                    let popup = web_path.as_ref().and_then(|path| path.popup_item());
+                    let press_target = popup.or_else(|| {
+                        if !chromium {
+                            return None;
+                        }
+                        web_path.as_ref()?.centered_control(screen_x, screen_y)
+                    });
+                    if let Some((item, role)) = press_target {
                         CFRelease(element as _);
                         let item = item.as_ptr() as AXUIElementRef;
                         let page = watch_page
                             .then(|| crate::ax::web_effect::PageProbe::before_press(pid, item))
                             .flatten();
+                        if popup.is_none()
+                            && !same_control_center(pid, hit_test_wid, screen_x, screen_y, item)
+                        {
+                            anyhow::bail!("The centered web control changed. Read the window again.");
+                        }
                         let press = core_foundation::string::CFString::new("AXPress");
                         let pressed_at = std::time::Instant::now();
                         if AXUIElementPerformAction(item, press.as_concrete_TypeRef())
                             != kAXErrorSuccess
                         {
+                            if popup.is_none() {
+                                // The page may have acted before AX returned an error.
+                                anyhow::bail!("Could not confirm the web press. Check the window before retrying.");
+                            }
                             return Ok(HitTestPress::Missed);
                         }
                         let unchanged = page.is_some_and(|page| {
                             page.settle(pressed_at) == crate::ax::web_effect::PageChange::Unchanged
                         });
-                        return Ok(HitTestPress::WebPopupItem {
+                        return Ok(HitTestPress::WebControl {
                             role: role.to_owned(),
+                            popup: popup.is_some(),
                             unchanged,
                         });
                     }
@@ -1877,7 +1898,11 @@ impl ClickTool {
                             &crate::window_change_detector::Changes::no_change(),
                         ));
                     }
-                    Ok(Ok(HitTestPress::WebPopupItem { role, unchanged })) => {
+                    Ok(Ok(HitTestPress::WebControl {
+                        role,
+                        popup,
+                        unchanged,
+                    })) => {
                         crate::cursor::overlay::send_command(
                             cursor_key.clone(),
                             cursor_overlay::OverlayCommand::ClickPulse {
@@ -1886,11 +1911,15 @@ impl ClickTool {
                             },
                         );
                         let suspicion = unchanged.then_some(NoopSuspicion::BackgroundWebUnchanged);
-                        let mut text = format!(
-                            "PX hit-test pressed the {role} under the point via AX: it is an \
+                        let mut text = if popup {
+                            format!(
+                                "PX hit-test pressed the {role} under the point via AX: it is an \
                              item of an open web popup, which a background pointer click \
                              would close without choosing."
-                        );
+                            )
+                        } else {
+                            format!("PX hit-test pressed the {role} at its center via AX.")
+                        };
                         if suspicion.is_some() {
                             text.push_str(BACKGROUND_WEB_NOOP_NOTE);
                         }
@@ -1914,6 +1943,16 @@ impl ClickTool {
                             .with_structured(serde_json::json!({
                                 "code": "background_unavailable"
                             }));
+                    }
+                    Ok(Err(error)) => {
+                        return ToolResult::error(error.to_string())
+                            .with_structured(serde_json::json!({"code":"background_unavailable"}));
+                    }
+                    Err(_) => {
+                        return ToolResult::error(
+                            "Background hit-test interrupted. Check the window before retrying.",
+                        )
+                        .with_structured(serde_json::json!({"code":"background_unavailable"}));
                     }
                     _ => {}
                 }
@@ -1945,8 +1984,23 @@ impl ClickTool {
                     Ok(route) => route,
                     Err(refusal) => return refusal,
                 };
-            let activation_policy =
-                pixel_activation_policy(&button_str, fg, window_id.is_some(), route);
+            // Electron 45 accepts a click posted directly to an inactive renderer.
+            // The activation and primer pair can raise its window. Older releases
+            // vary by patch level (electron/electron#54818).
+            let direct_click = route == PixelClickRoute::BackgroundPid
+                && window_id.is_some()
+                && count == 1
+                && gesture == super::pixel_route::PointerGesture::LeftClick
+                && tokio::task::spawn_blocking(move || {
+                    electron_major(pid).is_some_and(|major| major >= 45)
+                })
+                .await
+                .unwrap_or(false);
+            let activation_policy = if direct_click {
+                PixelActivationPolicy::SuppressTarget
+            } else {
+                pixel_activation_policy(&button_str, fg, window_id.is_some(), route)
+            };
 
             // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
             // A pixel click can land on a "Sign In" button that opens a sheet
@@ -1968,7 +2022,7 @@ impl ClickTool {
 
             // A raw click can open a menu (a popup drawn without AX, a canvas
             // context menu); keep the user's key focus if it does.
-            let _key_focus = if fg {
+            let key_focus = if fg {
                 None
             } else {
                 tokio::task::spawn_blocking(move || crate::key_focus_guard::protect(pid))
@@ -1976,6 +2030,12 @@ impl ClickTool {
                     .ok()
                     .flatten()
             };
+
+            if direct_click {
+                if let Some(lease) = key_focus.as_ref() {
+                    lease.watch_order();
+                }
+            }
 
             // The user's key window, read before the click, so the restore
             // below hands key status back to exactly that window.
@@ -2057,6 +2117,11 @@ impl ClickTool {
                     tokio::task::spawn_blocking(move || {
                         let do_click = move || -> anyhow::Result<()> {
                             let m: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
+                            if let Some(wid) = window_id.filter(|_| direct_click) {
+                                return crate::input::mouse::click_inactive_window(
+                                    pid, wid, (screen_x, screen_y), (win_local_x, win_local_y),
+                                );
+                            }
                             if let (PixelClickRoute::BackgroundAppKitActivated, Some(wid)) =
                                 (route, window_id)
                             {
@@ -2215,16 +2280,53 @@ impl ClickTool {
 
 // ── AX click implementation (blocking) ───────────────────────────────────────
 
+/// Chromium can return its cached hit while asking the renderer. Prime
+/// the requested point again after PageProbe, which hits a different
+/// location to flush the web tree. The caller owns the returned hit.
+unsafe fn background_hit(pid: i32, x: f64, y: f64, chromium: bool) -> Option<AXUIElementRef> {
+    if chromium {
+        let stale = element_at_screen_position(pid, x, y)?;
+        CFRelease(stale as _);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+    element_at_screen_position(pid, x, y)
+}
+
+/// Re-check after reading the page. A moved or obscured control must
+/// never receive the press meant for the original center.
+unsafe fn same_control_center(pid: i32, wid: u32, x: f64, y: f64, control: AXUIElementRef) -> bool {
+    if crate::windows::same_app_surface_over(pid, wid, x, y).is_some()
+        || ensure_sheet_clear(control).is_err()
+        || !crate::ax::exact_target::element_window_id(control).is_some_and(|w| w.is(wid))
+    {
+        return false;
+    }
+    let Some(hit) = background_hit(pid, x, y, true) else {
+        return false;
+    };
+    let path = crate::ax::web_popup::WebPath::read(hit);
+    CFRelease(hit as _);
+    path.is_some_and(|path| {
+        path.popup_item().is_none()
+            && path
+                .centered_control(x, y)
+                .is_some_and(|(el, _)| CFEqual(el.as_ptr() as _, control as _) != 0)
+    })
+}
+
 /// What the background PX hit-test did with the element under the point.
 enum HitTestPress {
     /// Nothing: the routed pixel click takes over.
     Missed,
     /// Pressed or focused the element under the point.
     Acted,
-    /// Pressed an item of an open web popup in place of the pixel click
-    /// (#7696). `unchanged`: the browser window read the same through the
-    /// settle window after the press.
-    WebPopupItem { role: String, unchanged: bool },
+    /// Pressed an open popup item or a centered Chromium control.
+    /// `unchanged` is true only when the page probe observed no change.
+    WebControl {
+        role: String,
+        popup: bool,
+        unchanged: bool,
+    },
 }
 
 /// Why the driver suspects an AX press did nothing.

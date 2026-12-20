@@ -1,0 +1,16 @@
+{
+  "ci.page.title": "CI Runners",
+  "ci.off.title": "CI runners is off",
+  "ci.off.body": "It's an experiment for now. Turn it on with cua experiments enable ci-runners.",
+  "ci.unavailable.title": "Not available here",
+  "ci.unavailable.body": "This window can't reach Cua CI. Open it from the Cua Spaces app.",
+  "ci.error.read_title": "Could not read CI Runners",
+  "ci.autopilot.goal": "Goal",
+  "ci.autopilot.budget": "Budget",
+  "ci.connect.token_placeholder": "github_pat_",
+  "ci.jobs.timeline_aria": "{wait}, {run}",
+  "ci.jobs.reading_log": "Reading the log",
+  "ci.jobs.empty_log": "Nothing was recorded for this job on this computer.",
+  "ci.repositories.hide": "Hide",
+  "ci.repositories.choose": "Choose"
+}

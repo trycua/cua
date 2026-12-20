@@ -9,6 +9,7 @@ import { LoaderCircleIcon } from "lucide-react";
 import { AUTOMATION_PANE, FULL_DISK_ACCESS_PANE, type KvReadiness, type TeleportSetup, type TeleportStore } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { GroupedSection, SettingRow } from "@/components/ui/grouped";
+import { useT } from "@/i18n";
 
 /**
  * Teleport setup: one sheet, shown before a browser's sign-ins are read, that
@@ -19,11 +20,12 @@ import { GroupedSection, SettingRow } from "@/components/ui/grouped";
  * so each row says what to do and a button takes you there.
  */
 export function TeleportSetupSheet({ setup, teleport }: { setup: TeleportSetup; teleport: TeleportStore }) {
+  const t = useT();
   const r = setup.readiness;
   if (!r) {
     return (
       <div className="flex h-full items-center justify-center gap-2 text-[13px] text-muted-foreground" data-teleport-setup="checking">
-        <LoaderCircleIcon className="size-4 animate-spin" /> Checking
+        <LoaderCircleIcon className="size-4 animate-spin" /> {t("teleport.setup.checking")}
       </div>
     );
   }
@@ -32,39 +34,31 @@ export function TeleportSetupSheet({ setup, teleport }: { setup: TeleportSetup; 
   return (
     <div className="space-y-4 px-5 pb-4" data-teleport-setup={setup.blocked ? "blocked" : "ready"} aria-busy={setup.checking || undefined}>
       <p className="text-[13px] text-muted-foreground" data-setup-intro>
-        {setup.blocked
-          ? `${name} cannot be teleported yet. Here is what is missing.`
-          : `Choose the ${name} profile to teleport. Everything it needs is ready.`}
+        {setup.blocked ? t("teleport.setup.intro_blocked", { name }) : t("teleport.setup.intro_ready", { name })}
       </p>
       <GroupedSection>
         <SettingRow
           data-setup-row="keyvault"
-          label="Keyvault"
-          help={r.keyvault_initialized ? null : "Teleport keeps what it moves in your Keyvault. Create it first."}
-          value={state(r.keyvault_initialized ? "Ready" : "Not set up")}
+          label={t("teleport.setup.keyvault_label")}
+          help={r.keyvault_initialized ? null : t("teleport.setup.keyvault_help")}
+          value={state(r.keyvault_initialized ? t("teleport.setup.state_ready") : t("teleport.setup.state_not_set_up"))}
           control={
             r.keyvault_initialized ? null : (
               <Button size="sm" variant="secondary" render={<Link to="/keyvault" onClick={() => teleport.close()} />}>
-                Set up
+                {t("teleport.setup.set_up")}
               </Button>
             )
           }
         />
         <SettingRow
           data-setup-row="files"
-          label="Full Disk Access"
-          help={
-            denied ? (
-              <span data-setup-say="files">{r.files.say}</span>
-            ) : r.profile_empty ? null : (
-              `So Cua can read ${name}'s sign-ins when you approve.`
-            )
-          }
-          value={state(denied ? "Needed" : "Allowed")}
+          label={t("teleport.setup.full_disk_access_label")}
+          help={denied ? <span data-setup-say="files">{r.files.say}</span> : r.profile_empty ? null : t("teleport.setup.full_disk_access_help", { name })}
+          value={state(denied ? t("teleport.setup.state_needed") : t("teleport.setup.state_allowed"))}
           control={
             denied ? (
               <Button size="sm" variant="secondary" onClick={() => void teleport.openPane(FULL_DISK_ACCESS_PANE)}>
-                Open Settings
+                {t("teleport.setup.open_settings")}
               </Button>
             ) : null
           }
@@ -72,24 +66,30 @@ export function TeleportSetupSheet({ setup, teleport }: { setup: TeleportSetup; 
         {denied ? (
           <SettingRow
             data-setup-row="tabs-only"
-            label="Without it"
-            help="Open tabs can still be teleported, signed out."
+            label={t("teleport.setup.without_it_label")}
+            help={t("teleport.setup.without_it_help")}
             control={
               <Button size="sm" variant="secondary" onClick={() => teleport.useTabsOnly()}>
-                Send open tabs only
+                {t("teleport.setup.send_open_tabs_only")}
               </Button>
             }
           />
         ) : null}
         <SettingRow
           data-setup-row="tabs"
-          label="Automation"
-          help={r.tabs.state === "denied" ? <span data-setup-say="tabs">{r.tabs.say}</span> : "macOS asks the first time open tabs are read."}
-          value={state(r.tabs.state === "denied" ? "Needed" : r.tabs.state === "granted" ? "Allowed" : "Asked when needed")}
+          label={t("teleport.setup.automation_label")}
+          help={r.tabs.state === "denied" ? <span data-setup-say="tabs">{r.tabs.say}</span> : t("teleport.setup.automation_help")}
+          value={state(
+            r.tabs.state === "denied"
+              ? t("teleport.setup.state_needed")
+              : r.tabs.state === "granted"
+                ? t("teleport.setup.state_allowed")
+                : t("teleport.setup.state_asked_when_needed"),
+          )}
           control={
             r.tabs.state === "denied" ? (
               <Button size="sm" variant="secondary" onClick={() => void teleport.openPane(AUTOMATION_PANE)}>
-                Open Settings
+                {t("teleport.setup.open_settings")}
               </Button>
             ) : null
           }
@@ -109,12 +109,22 @@ const state = (word: string) => <span data-setup-state={word}>{word}</span>;
 
 /** The browser profile to read: name and account, the last used one marked. */
 function Profiles({ readiness: r, chosen, onChoose }: { readiness: KvReadiness; chosen: string | null; onChoose: (dir: string) => void }) {
+  const t = useT();
   if (!r.profiles.length) return null;
   return (
-    <GroupedSection title="Profile" data-setup-profiles footer={r.profile_empty ? <span data-setup-say="profile">{r.files.say}</span> : null}>
-      <RadioGroup value={chosen ?? ""} onValueChange={(v) => onChoose(String(v))} aria-label="Profile">
+    <GroupedSection
+      title={t("teleport.setup.profile_title")}
+      data-setup-profiles
+      footer={r.profile_empty ? <span data-setup-say="profile">{r.files.say}</span> : null}
+    >
+      <RadioGroup value={chosen ?? ""} onValueChange={(v) => onChoose(String(v))} aria-label={t("teleport.setup.profile_title")}>
         {r.profiles.map((p) => (
-          <label key={p.dir} className="flex min-h-11 cursor-default items-center gap-3 px-4 py-2 text-[13px]" data-setup-profile={p.dir} data-last-used={p.last_used || undefined}>
+          <label
+            key={p.dir}
+            className="flex min-h-11 cursor-default items-center gap-3 px-4 py-2 text-[13px]"
+            data-setup-profile={p.dir}
+            data-last-used={p.last_used || undefined}
+          >
             <Radio.Root
               value={p.dir}
               className="flex size-4 shrink-0 items-center justify-center rounded-full border border-input bg-card shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring/60 data-checked:border-brand data-checked:bg-brand dark:bg-input/30" // design-ok: radio control ring, not a content box
@@ -125,7 +135,7 @@ function Profiles({ readiness: r, chosen, onChoose }: { readiness: KvReadiness; 
               <span className="block truncate">{p.name}</span>
               {p.account ? <span className="block truncate text-xs text-muted-foreground">{p.account}</span> : null}
             </span>
-            {p.last_used ? <span className="shrink-0 text-xs text-muted-foreground">Used last</span> : null}
+            {p.last_used ? <span className="shrink-0 text-xs text-muted-foreground">{t("teleport.setup.used_last")}</span> : null}
           </label>
         ))}
       </RadioGroup>

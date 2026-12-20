@@ -20,6 +20,7 @@ import { CARD, GLASS_CHIP, GREY } from "@/components/first-run-new/hero";
 import { Button } from "@/components/ui/button";
 import { GroupedSection, SettingRow } from "@/components/ui/grouped";
 import { toastError } from "@/components/ui/toast";
+import { useT } from "@/i18n";
 import {
   allowHint,
   localNetworkButton,
@@ -48,6 +49,7 @@ export function PermissionStatus({
   waiting: boolean;
   className?: string;
 }) {
+  useT();
   const status = permissionStatus(permission, waiting);
   if (!status) return null;
   return (
@@ -73,6 +75,7 @@ export function PermissionStatus({
  * button opens the Local Network settings.
  */
 export function LocalNetworkRow({ net, appName }: { net: Pick<LocalNetworkState, "granted" | "waiting" | "denied" | "allow">; appName: string }) {
+  const t = useT();
   const words = localNetworkWords(appName);
   const status = localNetworkStatus(net);
   return (
@@ -100,7 +103,7 @@ export function LocalNetworkRow({ net, appName }: { net: Pick<LocalNetworkState,
         <button
           type="button"
           className={cn(GLASS_CHIP, "h-[30px] shrink-0 px-3.5 text-[13.5px]")}
-          onClick={() => void net.allow().catch(toastError("Couldn't ask macOS"))}
+          onClick={() => void net.allow().catch(toastError(t("onboarding.permissions.ask_macos_failed")))}
         >
           {localNetworkButton(net.denied)}
         </button>
@@ -112,7 +115,7 @@ export function LocalNetworkRow({ net, appName }: { net: Pick<LocalNetworkState,
 export function AppPermissionList({
   perms,
   variant,
-  title = "Permissions",
+  title,
   footer,
   inset,
   extra,
@@ -130,13 +133,14 @@ export function AppPermissionList({
   extra?: ReactNode;
   className?: string;
 }) {
+  const t = useT();
   const data = perms.data;
   if (!data?.permissions.length) return null;
-  const allow = (id: Parameters<typeof perms.allow>[0]) => void perms.allow(id).catch(toastError("Couldn't open System Settings"));
+  const allow = (id: Parameters<typeof perms.allow>[0]) => void perms.allow(id).catch(toastError(t("onboarding.permissions.open_settings_failed")));
 
   if (variant === "settings") {
     return (
-      <GroupedSection title={title} className={cn("mb-8", className)} data-app-permissions="" footer={footer}>
+      <GroupedSection title={title ?? t("onboarding.permissions.section_title")} className={cn("mb-8", className)} data-app-permissions="" footer={footer}>
         {data.permissions.map((p) => {
           const words = permissionWords(p.id, data.appName);
           return (
@@ -145,12 +149,12 @@ export function AppPermissionList({
               data-app-permission={p.id}
               data-granted={p.granted ? "" : undefined}
               label={words.title}
-              help={`${words.sub}.`}
-              value={permissionStatus(p, Boolean(perms.waiting))?.label ?? "Missing"}
+              help={t("onboarding.permissions.help_sentence", { text: words.sub })}
+              value={permissionStatus(p, Boolean(perms.waiting))?.label ?? t("onboarding.permissions.status_missing")}
               control={
                 p.granted || !p.settingsUrl ? undefined : (
                   <Button variant="outline" size="sm" onClick={() => allow(p.id)}>
-                    Allow
+                    {t("onboarding.permissions.allow")}
                   </Button>
                 )
               }
@@ -179,7 +183,7 @@ export function AppPermissionList({
               />
               {!p.granted && p.settingsUrl ? (
                 <button type="button" className={cn(GLASS_CHIP, "h-[30px] shrink-0 px-3.5 text-[13.5px]")} onClick={() => allow(p.id)}>
-                  Allow
+                  {t("onboarding.permissions.allow")}
                 </button>
               ) : null}
             </div>

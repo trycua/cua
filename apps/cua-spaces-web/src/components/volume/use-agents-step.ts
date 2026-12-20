@@ -13,6 +13,7 @@ import {
   type AgentSetupSummary,
   type DriverCopy,
 } from "@/bridge";
+import { useT } from "@/i18n";
 
 export interface AgentsStep {
   copy: DriverCopy;
@@ -43,6 +44,7 @@ export interface AgentsStep {
  * (`agents.setupSummary`).
  */
 export function useAgentsStep(active: boolean): AgentsStep {
+  const t = useT();
   const { core, data } = useBridge();
   const copy = driverCopy(core);
   const [agents, setAgents] = useState<AgentSetupRow[] | null>(null);
@@ -93,10 +95,10 @@ export function useAgentsStep(active: boolean): AgentsStep {
         ticked.map((a) => {
           const s = setupSummary(core, outcomes, a.agent, a.name);
           const detail = rows.find((r) => r.agent === a.agent)?.detail;
-          return { ...s, text: [detail, s.text].filter((t) => t && t !== "nothing to change").join(" · ") || s.text };
+          return { ...s, text: [detail, s.text].filter((text) => text && text !== "nothing to change").join(" · ") || s.text };
         }),
       );
-      if (driverMissing) setError("cua-driver needs the Cua Spaces app on this computer. Set it up later in Settings.");
+      if (driverMissing) setError(t("volume.agents.driver_unsupported"));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {

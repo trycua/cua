@@ -12,6 +12,7 @@ import { GroupedSection, SectionHeading } from "@/components/ui/grouped";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { t, useT } from "@/i18n";
 import { leavesLine } from "@/lib/host-labels";
 import { messageText } from "@/lib/messages";
 import { Segmented } from "@/components/ui/segmented";
@@ -21,11 +22,25 @@ import { TeleportGrid } from "./grid";
 import { TeleportReview } from "./review";
 import { TeleportSetupSheet } from "./setup-sheet";
 
+export function moveLabel(move: TeleportMove, translate: typeof t = t): string {
+  return {
+    app_only: translate("teleport.move.app_only"),
+    app_with_files: translate("teleport.move.app_with_files"),
+    app_with_state: translate("teleport.move.app_with_state"),
+  }[move];
+}
+
 /** What each move is called (the SwiftUI app's `AppTeleportMove.label`, the core's `Move::label`). */
 export const MOVE_LABEL: Record<TeleportMove, string> = {
-  app_only: "Just the app",
-  app_with_files: "The app with files or folders",
-  app_with_state: "The app with its signed-in state",
+  get app_only() {
+    return moveLabel("app_only");
+  },
+  get app_with_files() {
+    return moveLabel("app_with_files");
+  },
+  get app_with_state() {
+    return moveLabel("app_with_state");
+  },
 };
 
 /**
@@ -35,6 +50,7 @@ export const MOVE_LABEL: Record<TeleportMove, string> = {
  * `TeleportPickerSheet` does. A window dragged to the notch stays native.
  */
 export default function TeleportDialog() {
+  const t = useT();
   const { session, images, teleport } = useTeleport();
   useFeatureRecorded("teleport_app_picker", Boolean(session));
   const [explaining, setExplaining] = useState(false);
@@ -57,7 +73,7 @@ export default function TeleportDialog() {
         className={`top-[6vh] flex w-[min(700px,calc(100vw-2rem))] flex-col ${session.setup?.open ? "h-[min(740px,88vh)]" : "h-[min(600px,84vh)]"}`}
       >
         <DialogTitle className="shrink-0 px-5 pt-4 pb-3 text-[15px] font-semibold" data-teleport-title>
-          {title(session)}
+          {title(session, t)}
         </DialogTitle>
         <div className="min-h-0 flex-1 overflow-y-auto">
           {explaining ? <TeleportExplainer /> : <Body session={session} teleport={teleport} images={images} />}
@@ -68,34 +84,36 @@ export default function TeleportDialog() {
   );
 }
 
-function title(s: TeleportSession): string {
-  if (s.setup?.open) return `Set up ${s.setup.readiness?.app_display ?? s.state.entry?.name ?? "teleport"}`;
+function title(s: TeleportSession, t: ReturnType<typeof useT>): string {
+  if (s.setup?.open)
+    return t("teleport.dialog.setup_title", { name: s.setup.readiness?.app_display ?? s.state.entry?.name ?? t("teleport.dialog.setup_fallback") });
   if (s.frame.review) return s.frame.review.title;
   if (s.state.entry) return s.state.entry.name;
-  return `Teleport an app to ${s.spaceName}`;
+  return t("teleport.dialog.title", { spaceName: s.spaceName });
 }
 
 function Body({ session: s, teleport, images }: { session: TeleportSession; teleport: TeleportStore; images: ReadonlyMap<string, string | null> }) {
+  const t = useT();
   switch (s.state.step) {
     case "loading":
-      return <Busy>Loading apps…</Busy>;
+      return <Busy>{t("teleport.dialog.loading_apps")}</Busy>;
     case "planning":
-      return <Busy>Planning…</Busy>;
+      return <Busy>{t("teleport.dialog.planning")}</Busy>;
     case "pick":
       return (
         <div className="flex flex-col gap-3 px-5 pb-4">
           <Segmented
-            aria-label="Show"
+            aria-label={t("teleport.dialog.show_label")}
             className="self-start"
             value={s.tab}
-            options={s.tabs.map((t) => ({ value: t.tab, label: <span data-teleport-tab={t.tab}>{t.label}</span> }))}
+            options={s.tabs.map((tab) => ({ value: tab.tab, label: <span data-teleport-tab={tab.tab}>{tab.label}</span> }))}
             onValueChange={(tab) => teleport.setTab(tab)}
           />
           <div className="relative">
             <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
-              aria-label="Search"
-              placeholder="Search"
+              aria-label={t("teleport.dialog.search")}
+              placeholder={t("teleport.dialog.search")}
               className="pl-8"
               value={s.query}
               onChange={(e) => teleport.setQuery(e.target.value)}
@@ -115,7 +133,7 @@ function Body({ session: s, teleport, images }: { session: TeleportSession; tele
     case "done":
       return (
         <p className="px-5 py-4 text-[13px]" data-teleport-done>
-          Done
+          {t("teleport.dialog.done")}
         </p>
       );
     case "error":
@@ -137,16 +155,17 @@ function Busy({ children }: { children: ReactNode }) {
 
 /** What moves, and the signed-in state move's opt-ins (each unchecked until chosen). */
 function Options({ state, session, teleport }: { state: PickerState; session: TeleportSession; teleport: TeleportStore }) {
+  const t = useT();
   const moves = state.entry?.moves ?? [];
   return (
     <div className="space-y-4 px-5 pb-4">
       <section>
-        <SectionHeading className="mt-0">Move</SectionHeading>
+        <SectionHeading className="mt-0">{t("teleport.options.move")}</SectionHeading>
         <GroupedSection>
           <RadioGroup
             value={state.move ?? "app_only"}
             onValueChange={(v) => teleport.send({ type: "move", move: v as TeleportMove })}
-            aria-label="Move"
+            aria-label={t("teleport.options.move")}
           >
             {moves.map((m) => (
               <label key={m} className="flex cursor-default items-center gap-3 px-4 py-2.5 text-[13px]" data-move={m}>
@@ -156,7 +175,7 @@ function Options({ state, session, teleport }: { state: PickerState; session: Te
                 >
                   <Radio.Indicator className="size-1.5 rounded-full bg-white" />
                 </Radio.Root>
-                {MOVE_LABEL[m]}
+                {moveLabel(m, t)}
               </label>
             ))}
           </RadioGroup>
@@ -166,11 +185,7 @@ function Options({ state, session, teleport }: { state: PickerState; session: Te
         <GroupedSection>
           {session.frame.sensitive.map((o) => (
             <label key={o.group} className="flex cursor-default items-start gap-3 px-4 py-2.5" data-sensitive={o.group} data-checked={o.checked || undefined}>
-              <Checkbox
-                className="mt-0.5"
-                checked={o.checked}
-                onCheckedChange={(value) => teleport.send({ type: "sensitive", group: o.group, value })}
-              />
+              <Checkbox className="mt-0.5" checked={o.checked} onCheckedChange={(value) => teleport.send({ type: "sensitive", group: o.group, value })} />
               <span className="min-w-0">
                 <span className="block text-[13px]" data-sensitive-label>
                   {messageText(o.label)}
@@ -189,7 +204,7 @@ function Options({ state, session, teleport }: { state: PickerState; session: Te
             <div key={f} className="flex items-center justify-between gap-3 px-4 py-2 text-[13px]">
               <span className="min-w-0 truncate font-mono text-xs">{f}</span>
               <Button size="sm" variant="ghost" onClick={() => teleport.send({ type: "remove-file", path: f })}>
-                Remove
+                {t("teleport.options.remove_file")}
               </Button>
             </div>
           ))}
@@ -236,9 +251,10 @@ function Footer({
   onBack: () => void;
   onConfirm: () => void;
 }) {
+  const t = useT();
   const step = s.state.step;
   const setup = step === "consent" && (s.setup?.open || s.setup?.checking) ? s.setup : null;
-  const leaves = step === "consent" && !explaining && !setup ? leavesLine(s.frame.review?.leavesText ?? "") : null;
+  const leaves = step === "consent" && !explaining && !setup ? leavesLine(s.frame.review?.leavesText ?? "", undefined, t) : null;
   return (
     <div /* design-ok: full-width dialog footer */ className="flex shrink-0 items-center gap-2 border-t bg-muted/60 px-5 py-3">
       {leaves ? (
@@ -249,7 +265,7 @@ function Footer({
       <span className="flex-1" />
       {step !== "done" ? (
         <Button variant="secondary" onClick={() => teleport.close()}>
-          Cancel
+          {t("teleport.dialog.cancel")}
         </Button>
       ) : null}
       {step === "pick" ? (
@@ -259,42 +275,42 @@ function Footer({
       ) : step === "options" ? (
         <>
           <Button variant="secondary" onClick={() => teleport.send({ type: "back" })}>
-            Back
+            {t("teleport.dialog.back")}
           </Button>
           <Button data-teleport-plan disabled={!s.frame.canPlan} onClick={() => void teleport.plan()}>
-            Review
+            {t("teleport.dialog.review")}
           </Button>
         </>
       ) : setup ? (
         <>
           <Button variant="secondary" onClick={() => teleport.send({ type: "back" })}>
-            Back
+            {t("teleport.dialog.back")}
           </Button>
           {setup.blocked ? (
             <Button data-setup-recheck disabled={setup.checking} onClick={() => void teleport.recheckSetup()}>
-              Check again
+              {t("teleport.dialog.check_again")}
             </Button>
           ) : (
             <Button data-setup-continue disabled={setup.checking || !setup.readiness} onClick={() => void teleport.finishSetup()}>
-              Continue
+              {t("teleport.dialog.continue")}
             </Button>
           )}
         </>
       ) : step === "consent" ? (
         <>
           <Button variant="secondary" onClick={() => (explaining ? onBack() : teleport.send({ type: "back" }))}>
-            Back
+            {t("teleport.dialog.back")}
           </Button>
           <Button data-teleport-confirm disabled={!s.frame.review?.canConfirm} onClick={onConfirm}>
-            {explaining ? "Continue" : "Teleport"}
+            {explaining ? t("teleport.dialog.continue") : t("teleport.dialog.teleport")}
           </Button>
         </>
       ) : step === "error" ? (
         <Button variant="secondary" onClick={() => teleport.send({ type: "back" })}>
-          Back
+          {t("teleport.dialog.back")}
         </Button>
       ) : step === "done" ? (
-        <Button onClick={() => teleport.close()}>Done</Button>
+        <Button onClick={() => teleport.close()}>{t("teleport.dialog.done")}</Button>
       ) : null}
     </div>
   );

@@ -7,6 +7,7 @@ import type { CiAction, CiJobDetail, CiJobRowView, CiJobsView, CiLog, CiTab } fr
 import { Button } from "@/components/ui/button";
 import { GroupedSection } from "@/components/ui/grouped";
 import { Segmented } from "@/components/ui/segmented";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 /** Columns: job and repository, Wait, Run, Cost, When. */
@@ -136,23 +137,28 @@ function JobDetail({
   onOpen(url: string): void;
   onShowLog(ref: { jobKey: string; pool: string; slot: string }): void;
 }) {
-  const t = detail.timeline;
+  const t = useT();
+  const timeline = detail.timeline;
   return (
     <div className="pr-4 pb-3.5 pl-[3.1rem]" data-ci-detail="">
-      {t ? (
+      {timeline ? (
         <div data-ci-timeline="" className="mb-3">
-          <div className="flex h-1.5 w-full overflow-hidden rounded-lg bg-muted" role="img" aria-label={`${t.waitLabel}, ${t.runLabel}`}>
-            <span className="h-full bg-warning/70" style={{ width: `${t.waitPct}%` }} />
-            <span className="h-full bg-brand" style={{ width: `${t.runPct}%` }} />
+          <div
+            className="flex h-1.5 w-full overflow-hidden rounded-lg bg-muted"
+            role="img"
+            aria-label={t("ci.jobs.timeline_aria", { wait: timeline.waitLabel, run: timeline.runLabel })}
+          >
+            <span className="h-full bg-warning/70" style={{ width: `${timeline.waitPct}%` }} />
+            <span className="h-full bg-brand" style={{ width: `${timeline.runPct}%` }} />
           </div>
           <div className="mt-1.5 flex flex-wrap gap-x-5 gap-y-0.5 text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1.5">
               <span className="size-1.5 rounded-full bg-warning/70" aria-hidden />
-              {t.waitLabel}
+              {timeline.waitLabel}
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="size-1.5 rounded-full bg-brand" aria-hidden />
-              {t.runLabel}
+              {timeline.runLabel}
             </span>
           </div>
         </div>
@@ -181,9 +187,9 @@ function JobDetail({
           {log.error ? (
             <p className="text-xs text-destructive">{log.error}</p>
           ) : log.lines === null ? (
-            <p className="text-xs text-muted-foreground">Reading the log</p>
+            <p className="text-xs text-muted-foreground">{t("ci.jobs.reading_log")}</p>
           ) : log.lines.length === 0 ? (
-            <p className="text-xs text-muted-foreground">Nothing was recorded for this job on this computer.</p>
+            <p className="text-xs text-muted-foreground">{t("ci.jobs.empty_log")}</p>
           ) : (
             <ol className="space-y-0.5 text-xs">
               {log.lines.map((l, i) => (

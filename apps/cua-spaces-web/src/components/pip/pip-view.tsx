@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import type { CuaDesktopBridge } from "@/bridge/detect";
 import { ELECTRON_BRIDGE_CHANNEL } from "@/bridge/electron-channels";
 import { useVideoSlot } from "@/components/video/use-video-slot";
+import { t as tr, useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 /**
@@ -44,16 +45,22 @@ export function pipParams(search: string): PipParams {
 }
 
 /** The status chip's words and colour (`StreamStatusBadge`); null while live. `phase` null: no video here at all. */
-export function pipBadge(phase: "connecting" | "live" | "failed" | null, reason?: string): { text: string; tone: "yellow" | "red" } | null {
+export function pipBadge(phase: "connecting" | "live" | "failed" | null, reason?: string, t: typeof tr = tr): { text: string; tone: "yellow" | "red" } | null {
   if (phase === "live") return null;
-  if (phase === null) return { text: "Live video isn't available here", tone: "red" };
-  if (phase === "failed") return { text: reason ? `Failed: ${reason}` : "Failed", tone: "red" };
-  return { text: "Connecting…", tone: "yellow" };
+  if (phase === null) return { text: t("space_detail.pip.unavailable"), tone: "red" };
+  if (phase === "failed") {
+    return {
+      text: reason ? t("space_detail.pip.failed_reason", { reason }) : t("space_detail.pip.failed"),
+      tone: "red",
+    };
+  }
+  return { text: t("space_detail.pip.connecting"), tone: "yellow" };
 }
 
 const desktop = () => (window as { cuaDesktop?: CuaDesktopBridge }).cuaDesktop;
 
 export function PipView({ params }: { params: PipParams }) {
+  const t = useT();
   const ref = useRef<HTMLDivElement | null>(null);
   const [attempt, setAttempt] = useState(0);
   const slot = useVideoSlot(ref, {
@@ -69,8 +76,8 @@ export function PipView({ params }: { params: PipParams }) {
   });
 
   useEffect(() => {
-    document.title = params.title || params.spaceName || "Cua Spaces";
-  }, [params.title, params.spaceName]);
+    document.title = params.title || params.spaceName || t("common.app_name");
+  }, [params.title, params.spaceName, t]);
 
   // The panel takes the stream's shape once its size is known, and again when it changes.
   const live = slot?.phase === "live";
@@ -88,7 +95,7 @@ export function PipView({ params }: { params: PipParams }) {
 
   const openSpace = () =>
     void desktop()?.invoke(ELECTRON_BRIDGE_CHANNEL, { id: `pip-open-${Date.now()}`, method: "spaces.open", args: { id: params.spaceId } });
-  const badge = pipBadge(slot ? slot.phase : null, slot?.reason);
+  const badge = pipBadge(slot ? slot.phase : null, slot?.reason, t);
   const label = params.title && params.spaceName ? `${params.title} — ${params.spaceName}` : params.title || params.spaceName;
 
   return (
@@ -100,7 +107,7 @@ export function PipView({ params }: { params: PipParams }) {
           {badge.text}
           {slot?.phase === "failed" ? (
             <button type="button" className="ml-1 underline underline-offset-2" onClick={() => setAttempt((a) => a + 1)}>
-              Try again
+              {t("space_detail.pip.try_again")}
             </button>
           ) : null}
         </div>
@@ -109,8 +116,8 @@ export function PipView({ params }: { params: PipParams }) {
         <span className="min-w-0 flex-1 truncate text-xs text-white/90">{label}</span>
         <button
           type="button"
-          title="Open Space"
-          aria-label="Open Space"
+          title={t("space_detail.pip.open_space")}
+          aria-label={t("space_detail.pip.open_space")}
           onClick={openSpace}
           className="grid size-6 place-items-center rounded-lg text-white/80 hover:bg-white/15 hover:text-white"
         >
@@ -118,8 +125,8 @@ export function PipView({ params }: { params: PipParams }) {
         </button>
         <button
           type="button"
-          title="Close"
-          aria-label="Close"
+          title={t("space_detail.pip.close")}
+          aria-label={t("space_detail.pip.close")}
           onClick={() => window.close()}
           className="grid size-6 place-items-center rounded-lg text-white/80 hover:bg-white/15 hover:text-white"
         >

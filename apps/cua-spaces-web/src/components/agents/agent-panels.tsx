@@ -8,8 +8,21 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { t as tr, useT } from "@/i18n";
 
 const WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
+type Weekday = (typeof WEEKDAYS)[number];
+
+const weekdayLabel = (t: typeof tr, day: Weekday): string =>
+  ({
+    mon: t("agents.panels.weekday_mon"),
+    tue: t("agents.panels.weekday_tue"),
+    wed: t("agents.panels.weekday_wed"),
+    thu: t("agents.panels.weekday_thu"),
+    fri: t("agents.panels.weekday_fri"),
+    sat: t("agents.panels.weekday_sat"),
+    sun: t("agents.panels.weekday_sun"),
+  })[day];
 
 /**
  * A persistent agent's Memory, Routines and Access to this machine, as the
@@ -70,6 +83,7 @@ function Memory({ view, detail }: { view: AgentDetailView; detail: AgentDetailHo
 }
 
 function Routines({ view, detail }: { view: AgentDetailView; detail: AgentDetailHook }) {
+  const t = useT();
   const { act, busy } = detail;
   const form = view.form;
   const schedules = view.schedules.map((s) => ({ value: s.id as RoutineScheduleKind, label: s.text }));
@@ -88,17 +102,22 @@ function Routines({ view, detail }: { view: AgentDetailView; detail: AgentDetail
         ))}
       </Section>
       <Section kind="new-routine">
-        <Field label="Title">
+        <Field label={t("agents.panels.routine_title")}>
           <Input value={form.title} onValueChange={(title) => act({ type: "set-title", title })} data-routine-title="" />
         </Field>
-        <Field label="Prompt">
+        <Field label={t("agents.panels.routine_prompt")}>
           <Input value={form.prompt} onValueChange={(prompt) => act({ type: "set-prompt", prompt })} data-routine-prompt="" />
         </Field>
-        <Field label="Schedule">
-          <Select aria-label="Schedule" value={form.schedule} options={schedules} onValueChange={(schedule) => act({ type: "set-schedule", schedule })} />
+        <Field label={t("agents.panels.routine_schedule")}>
+          <Select
+            aria-label={t("agents.panels.routine_schedule")}
+            value={form.schedule}
+            options={schedules}
+            onValueChange={(schedule) => act({ type: "set-schedule", schedule })}
+          />
         </Field>
         {form.schedule === "every" ? (
-          <Field label="Minutes">
+          <Field label={t("agents.panels.routine_minutes")}>
             <Input
               type="number"
               min={1}
@@ -110,16 +129,16 @@ function Routines({ view, detail }: { view: AgentDetailView; detail: AgentDetail
             />
           </Field>
         ) : (
-          <Field label="Time">
+          <Field label={t("agents.panels.routine_time")}>
             <Input type="time" className="w-32" value={form.time} onValueChange={(time) => act({ type: "set-time", time })} data-routine-time="" />
           </Field>
         )}
         {form.schedule === "weekly" ? (
-          <Field label="Day">
+          <Field label={t("agents.panels.routine_day")}>
             <Select
-              aria-label="Day"
+              aria-label={t("agents.panels.routine_day")}
               value={form.weekday}
-              options={WEEKDAYS.map((d) => ({ value: d, label: d }))}
+              options={WEEKDAYS.map((d) => ({ value: d, label: weekdayLabel(t, d) }))}
               onValueChange={(weekday) => act({ type: "set-weekday", weekday })}
             />
           </Field>
@@ -135,6 +154,7 @@ function Routines({ view, detail }: { view: AgentDetailView; detail: AgentDetail
 }
 
 function Access({ view, detail }: { view: AgentDetailView; detail: AgentDetailHook }) {
+  const t = useT();
   const { act, busy, thisMachine } = detail;
   return (
     <>
@@ -152,7 +172,7 @@ function Access({ view, detail }: { view: AgentDetailView; detail: AgentDetailHo
         ) : null}
       </Section>
       {view.audit.length > 0 ? (
-        <Section title="Audit" kind="audit">
+        <Section title={t("agents.panels.audit_title")} kind="audit">
           {view.audit.map((l) => (
             <Line key={l.id} line={l} busy={busy} />
           ))}

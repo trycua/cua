@@ -12,16 +12,18 @@
 
 import { ShieldCheckIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
+import { Trans } from "react-i18next";
 
 import type { MemberEvent, MemberIdentity, RightHolders } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
+import { currentLocale, PSEUDO_LOCALE, t as tr, useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 import { AgentTile, PersonDot, type AvatarSurface } from "./avatar";
 import { harnessLabel } from "./harness-marks";
 import { ProfileTrigger } from "./profile-card";
-import { RIGHT_ROWS } from "./rights";
+import { holdersLabel, RIGHT_ROWS } from "./rights";
 import type { Roster, RosterAgent, RosterAuthor } from "./roster";
 
 /** The look of the quiet tags after a name (AI, JOB): a 15 px fill, no outline, the one 4 px radius. */
@@ -30,18 +32,20 @@ const QUIET_TAG =
 
 /** After an agent's name: says it is an AI. Quiet: a 15 px fill, no outline, the one 4 px radius. */
 export function AiTag({ className }: { className?: string }) {
+  const t = useT();
   return (
-    <span data-ai-tag="" aria-label="AI agent" className={cn(QUIET_TAG, className)}>
-      AI
+    <span data-ai-tag="" aria-label={t("thread.identity.ai_tag_label")} className={cn(QUIET_TAG, className)}>
+      {t("thread.identity.ai_tag")}
     </span>
   );
 }
 
 /** After a job's name in the child Spaces list: says it is a job. Exactly the AI tag's look. */
 export function JobTag({ className }: { className?: string }) {
+  const t = useT();
   return (
-    <span data-job-tag="" aria-label="Job" className={cn(QUIET_TAG, className)}>
-      JOB
+    <span data-job-tag="" aria-label={t("thread.identity.job_tag_label")} className={cn(QUIET_TAG, className)}>
+      {t("thread.identity.job_tag")}
     </span>
   );
 }
@@ -61,24 +65,26 @@ export function OwnerSuffix({ identity }: { identity: MemberIdentity }) {
 /** When it joined: "3 minutes ago", "Today 08:12", "Yesterday 16:05", "Tuesday 09:40", "Oct 3". */
 export function joinedWhen(atMs: number, now = Date.now()): string {
   const mins = Math.round((now - atMs) / 60_000);
-  if (mins < 1) return "Just now";
-  if (mins < 60) return mins === 1 ? "1 minute ago" : `${mins} minutes ago`;
+  if (mins < 1) return tr("thread.identity.just_now");
+  if (mins < 60) return tr("thread.identity.minutes_ago", { count: mins });
   const d = new Date(atMs);
   const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((day(new Date(now)) - day(d)) / 86_400_000);
-  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-  if (days <= 0) return `Today ${time}`;
-  if (days === 1) return `Yesterday ${time}`;
-  if (days < 7) return `${d.toLocaleDateString([], { weekday: "long" })} ${time}`;
-  return d.toLocaleDateString([], { month: "short", day: "numeric" });
+  const locale = currentLocale();
+  const fmtLocale = locale === "en" || locale === PSEUDO_LOCALE ? [] : locale;
+  const time = d.toLocaleTimeString(fmtLocale, { hour: "2-digit", minute: "2-digit", hour12: false });
+  if (days <= 0) return tr("thread.identity.today_time", { time });
+  if (days === 1) return tr("thread.identity.yesterday_time", { time });
+  if (days < 7) return tr("thread.identity.weekday_time", { weekday: d.toLocaleDateString(fmtLocale, { weekday: "long" }), time });
+  return d.toLocaleDateString(fmtLocale, { month: "short", day: "numeric" });
 }
 
 /** How it joined, in words. */
 export function joinedHow(i: MemberIdentity): string {
   const by = i.joined.by?.name ?? i.owner.name;
-  if (i.joined.method === "prompt") return `Connected by ${by} with a prompt`;
-  if (i.joined.method === "setup") return `Set up by ${by}`;
-  return "Started in this Space";
+  if (i.joined.method === "prompt") return tr("thread.identity.joined_prompt", { name: by });
+  if (i.joined.method === "setup") return tr("thread.identity.joined_setup", { name: by });
+  return tr("thread.identity.joined_space");
 }
 
 /** The harness ("Codex CLI 0.61.0"): as a connected agent reported it, or as Cua started it; null when a connected agent didn't say. */
@@ -97,11 +103,14 @@ export function holderNames(ids: readonly string[], i: MemberIdentity | null, ro
 
 /** Who holds a right, in words: a group, or the people by name. */
 export function holdersName(h: RightHolders, i: MemberIdentity | null, roster: Pick<Roster, "people">): string {
-  if (!Array.isArray(h)) return h === "owner" ? "Owner" : h === "admins" ? "Admins" : "Members";
-  return holderNames(h, i, roster) ?? (h.length === 1 ? "1 person" : `${h.length} people`);
+  if (!Array.isArray(h)) return holdersLabel(h);
+  return holderNames(h, i, roster) ?? holdersLabel(h);
 }
 
-const Checked = () => <ShieldCheckIcon role="img" aria-label="Checked by Cua" className="size-3.5 shrink-0 text-success" />;
+function Checked() {
+  const t = useT();
+  return <ShieldCheckIcon role="img" aria-label={t("thread.identity.checked_by_cua")} className="size-3.5 shrink-0 text-success" />;
+}
 
 function Fact({ label, children, title }: { label: string; children: ReactNode; title?: string }) {
   return (
@@ -135,6 +144,7 @@ export function ProvenanceCard({
   /** Opens its DM in the Agents tab (its tasks and posts with you). */
   onActivity?: () => void;
 }) {
+  const t = useT();
   const [busy, setBusy] = useState(false);
   const harness = reportedHarness(i);
   const you = roster.me !== null && i.owner.id === roster.me;
@@ -145,7 +155,7 @@ export function ProvenanceCard({
       () => setBusy(false),
       (e: unknown) => {
         setBusy(false);
-        toast(`Couldn't remove ${i.displayName}`, { description: e instanceof Error ? e.message : String(e), type: "error" });
+        toast(t("thread.identity.remove_failed", { name: i.displayName }), { description: e instanceof Error ? e.message : String(e), type: "error" });
       },
     );
   };
@@ -162,28 +172,34 @@ export function ProvenanceCard({
         </span>
       </div>
       <div className="mt-3">
-        <Fact label="Owner">
+        <Fact label={t("thread.identity.fact_owner")}>
           <PersonDot name={i.owner.name} px={16} />
-          <span className="truncate">{you ? `${i.owner.name} (you)` : i.owner.name}</span>
+          <span className="truncate">{you ? t("thread.identity.owner_you", { name: i.owner.name }) : i.owner.name}</span>
           <Checked />
         </Fact>
-        <Fact label="Posts from">
-          <span className="truncate">{i.device?.name ?? (i.origin === "space" ? "This Space" : "Not known")}</span>
+        <Fact label={t("thread.identity.fact_posts_from")}>
+          <span className="truncate">{i.device?.name ?? (i.origin === "space" ? t("thread.identity.this_space") : t("thread.identity.not_known"))}</span>
           <Checked />
         </Fact>
-        <Fact label="Joined">
+        <Fact label={t("thread.identity.fact_joined")}>
           <span className="truncate">{joinedHow(i)}</span>
         </Fact>
         {i.joined.atMs !== null ? (
-          <Fact label="When" title={new Date(i.joined.atMs).toLocaleString()}>
+          <Fact label={t("thread.identity.fact_when")} title={new Date(i.joined.atMs).toLocaleString()}>
             {joinedWhen(i.joined.atMs)}
           </Fact>
         ) : null}
         <Fact
-          label="Runs in"
-          title={!harness ? `${i.displayName} didn't say which app it runs in` : i.origin === "external" ? `As ${i.displayName} reported it` : "Cua started it"}
+          label={t("thread.identity.fact_runs_in")}
+          title={
+            !harness
+              ? t("thread.identity.runs_in_unknown", { name: i.displayName })
+              : i.origin === "external"
+                ? t("thread.identity.runs_in_reported", { name: i.displayName })
+                : t("thread.identity.runs_in_started")
+          }
         >
-          {harness ? <span className="truncate">{harness}</span> : <span className="text-muted-foreground">Not reported</span>}
+          {harness ? <span className="truncate">{harness}</span> : <span className="text-muted-foreground">{t("thread.identity.not_reported")}</span>}
         </Fact>
       </div>
       {agent ? (
@@ -195,12 +211,12 @@ export function ProvenanceCard({
           ))}
         </div>
       ) : null}
-      <p className="mt-2.5 text-[11.5px] leading-snug text-muted-foreground">The agent sets its own name and icon. Owner and computer are checked by Cua.</p>
+      <p className="mt-2.5 text-[11.5px] leading-snug text-muted-foreground">{t("thread.identity.provenance_note")}</p>
       {onRemove || onActivity ? (
         <div className="mt-3 flex items-center">
           {onActivity ? (
             <Button size="sm" variant="ghost" className="-ml-2" data-agent-activity={i.handle} onClick={onActivity}>
-              Activity
+              {t("thread.identity.activity")}
             </Button>
           ) : null}
           <span className="flex-1" />
@@ -213,7 +229,7 @@ export function ProvenanceCard({
               data-remove-agent={i.handle}
               onClick={remove}
             >
-              {busy ? "Removing…" : "Remove from Space"}
+              {busy ? t("thread.identity.removing") : t("thread.identity.remove_from_space")}
             </Button>
           ) : null}
         </div>
@@ -264,18 +280,24 @@ export function AgentName({
 
 /** A member joined or left, as the thread shows it. Null for events it doesn't draw (the text shows instead). */
 export function MemberEventNote({ event, text, tsMs, surface = "background" }: { event: MemberEvent; text: string; tsMs: number; surface?: AvatarSurface }) {
+  const t = useT();
   const i = event.member;
   if (!i) return null;
   const time = <span className="shrink-0 tabular-nums">{new Date(tsMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>;
   if (event.kind === "member_joined") {
     const by = i.joined.by ?? i.owner;
-    const from = i.device ? ` from ${i.device.name}` : "";
+    const key =
+      i.joined.method === "started" ? "thread.event.joined_started" : i.device ? "thread.event.joined_connected_from" : "thread.event.joined_connected";
     return (
       <div data-member-note="joined" data-member-handle={i.handle} className="my-1 flex items-center justify-center gap-2 text-xs text-muted-foreground">
         <AgentTile harness={i.harness.id} icon={i.icon} name={i.handle} px={16} surface={surface} />
         <span className="min-w-0 truncate">
-          <span className="font-medium text-foreground">{i.displayName}</span> joined. {by.name}{" "}
-          {i.joined.method === "started" ? "started it here" : `connected it${from}`}.
+          <Trans
+            i18nKey={key}
+            ns="thread"
+            values={{ name: i.displayName, by: by.name, ...(i.device ? { device: i.device.name } : {}) }}
+            components={{ name: <span className="font-medium text-foreground" /> }}
+          />
         </span>
         {time}
       </div>
@@ -283,10 +305,16 @@ export function MemberEventNote({ event, text, tsMs, surface = "background" }: {
   }
   if (event.kind === "member_removed") {
     const by = event.by;
+    const noteText = by
+      ? i.origin === "external"
+        ? t("thread.event.removed_external", { by: by.name, name: i.displayName })
+        : t("thread.event.removed", { by: by.name, name: i.displayName })
+      : i.origin === "external"
+        ? t("thread.event.left_external", { name: i.displayName })
+        : t("thread.event.left", { name: i.displayName });
     return (
       <p data-member-note="removed" data-member-handle={i.handle} className="my-1 truncate text-center text-xs text-muted-foreground">
-        {by ? `${by.name} removed ${i.displayName}.` : `${i.displayName} left.`}
-        {i.origin === "external" ? " Its key no longer works here." : ""} {time}
+        {noteText} {time}
       </p>
     );
   }

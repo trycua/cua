@@ -3,6 +3,7 @@
 
 import { CornerDownRightIcon, LockIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
+import { Trans } from "react-i18next";
 
 import type { NetworkPreset, SpaceNetwork, SpaceTopology } from "@/bridge/contracts/network";
 import { Button } from "@/components/ui/button";
@@ -12,9 +13,10 @@ import { DetailsDisclosure, GroupedRow, GroupedSection, SectionHeading } from "@
 import { Input } from "@/components/ui/input";
 import { Segmented } from "@/components/ui/segmented";
 import { Select } from "@/components/ui/select";
+import { t, useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
-import { EXTRAS, PRESETS, alwaysBlocked, exceeds, exitDescription, extrasOf, isInternetBase, presetWith, validEntry, validProxy } from "./presets";
+import { alwaysBlocked, exceeds, exitDescription, extrasList, extrasOf, isInternetBase, presetsList, presetWith, validEntry, validProxy } from "./presets";
 import { closeNetworkSheet, useNetworkPreview, useNetworkSheetFor } from "./use-network";
 
 /**
@@ -77,6 +79,7 @@ function NetworkSheetBody({
   /** The host refused the last change, in its words. */
   error: string | null;
 }) {
+  const t = useT();
   const [n, setN] = useState<SpaceNetwork>(() => ({ ...initial, base: initial.base ?? "internet", localhostPorts: initial.localhostPorts ?? [5432, 3000] }));
   const [widen, setWiden] = useState(false);
   const pick = (preset: NetworkPreset) => setN((x) => ({ ...x, preset }));
@@ -90,49 +93,53 @@ function NetworkSheetBody({
     <Dialog open onOpenChange={(open) => !open && closeNetworkSheet()}>
       <DialogPopup data-network-sheet="" data-preset={n.preset} className="top-[6vh] flex max-h-[88vh] w-[min(600px,calc(100vw-2rem))] flex-col">
         <div className="px-5 pt-4 pb-1">
-          <DialogTitle className="text-[15px] font-semibold">Network</DialogTitle>
+          <DialogTitle className="text-[15px] font-semibold">{t("network.sheet.title")}</DialogTitle>
           <p className="mt-0.5 text-xs text-muted-foreground">{name}</p>
         </div>
         <div className="min-h-0 overflow-y-auto px-5 pt-3 pb-4">
           {parent ? (
             <p data-network-inherited="" className="mb-3 flex items-center gap-2 rounded-lg bg-muted/70 px-3 py-2 text-xs text-muted-foreground">
               <CornerDownRightIcon className="size-3.5 shrink-0" />
-              Set by {parent}. Child Spaces can only be stricter.
+              {t("network.sheet.set_by_parent", { parent })}
             </p>
           ) : null}
-          <GroupedSection role="radiogroup" aria-label="Network">
-            {PRESETS.filter((p) => p.id === "internet" || p.id === "none" || p.id === "custom").map((p) => {
-              const selected = p.id === "internet" ? isInternetBase(n.preset) : n.preset === p.id;
-              const looser = tooMuch(p.id);
-              return (
-                <div key={p.id} data-network-preset={p.id} data-selected={selected || undefined}>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    disabled={looser}
-                    onClick={() => !selected && pick(p.id)}
-                    className="flex w-full cursor-default items-start gap-3 px-4 py-2.5 text-left outline-none hover:bg-accent/50 focus-visible:bg-accent/50 disabled:hover:bg-transparent"
-                  >
-                    <Radio on={selected} className={cn("mt-0.5", looser && "opacity-40")} />
-                    <span className={cn("min-w-0 flex-1", looser && "opacity-50")}>
-                      <span className="flex items-center gap-2 text-[13px]">
-                        {p.title}
-                        {selected && inherited ? <span className="text-xs text-muted-foreground">Inherited</span> : null}
+          <GroupedSection role="radiogroup" aria-label={t("network.sheet.title")}>
+            {presetsList(t)
+              .filter((p) => p.id === "internet" || p.id === "none" || p.id === "custom")
+              .map((p) => {
+                const selected = p.id === "internet" ? isInternetBase(n.preset) : n.preset === p.id;
+                const looser = tooMuch(p.id);
+                return (
+                  <div key={p.id} data-network-preset={p.id} data-selected={selected || undefined}>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      disabled={looser}
+                      onClick={() => !selected && pick(p.id)}
+                      className="flex w-full cursor-default items-start gap-3 px-4 py-2.5 text-left outline-none hover:bg-accent/50 focus-visible:bg-accent/50 disabled:hover:bg-transparent"
+                    >
+                      <Radio on={selected} className={cn("mt-0.5", looser && "opacity-40")} />
+                      <span className={cn("min-w-0 flex-1", looser && "opacity-50")}>
+                        <span className="flex items-center gap-2 text-[13px]">
+                          {p.title}
+                          {selected && inherited ? <span className="text-xs text-muted-foreground">{t("network.sheet.inherited")}</span> : null}
+                        </span>
+                        <span className="mt-px block text-xs text-muted-foreground">{p.description}</span>
                       </span>
-                      <span className="mt-px block text-xs text-muted-foreground">{p.description}</span>
-                    </span>
-                    {looser ? <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">More than {parent} allows</span> : null}
-                  </button>
-                </div>
-              );
-            })}
+                      {looser && parent ? (
+                        <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">{t("network.sheet.more_than_parent", { parent })}</span>
+                      ) : null}
+                    </button>
+                  </div>
+                );
+              })}
           </GroupedSection>
           {isInternetBase(n.preset) ? (
             <div data-network-extras="" className="mt-4">
-              <SectionHeading>Also allow</SectionHeading>
-              <GroupedSection className="mt-2" role="group" aria-label="Also allow">
-                {EXTRAS.map((x) => {
+              <SectionHeading>{t("network.sheet.also_allow")}</SectionHeading>
+              <GroupedSection className="mt-2" role="group" aria-label={t("network.sheet.also_allow")}>
+                {extrasList(t).map((x) => {
                   const on = extras[x.id];
                   const looser = tooMuch(presetWith({ ...extras, [x.id]: true }));
                   return (
@@ -143,7 +150,9 @@ function NetworkSheetBody({
                           <span className="block text-[13px]">{x.title}</span>
                           <span className="mt-px block text-xs text-muted-foreground">{x.description}</span>
                         </span>
-                        {looser && !on ? <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">More than {parent} allows</span> : null}
+                        {looser && !on && parent ? (
+                          <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">{t("network.sheet.more_than_parent", { parent })}</span>
+                        ) : null}
                       </label>
                       {on ? (
                         <div className="px-4 pb-3 pl-11">
@@ -169,7 +178,7 @@ function NetworkSheetBody({
               onClick={() => setWiden(true)}
               className="mt-2 cursor-default px-1 text-xs text-brand-strong outline-none hover:underline focus-visible:underline"
             >
-              Allow more for this Space only…
+              {t("network.sheet.allow_more")}
             </button>
           ) : null}
           {n.preset === "custom" ? <CustomEditor n={n} onChange={setN} /> : null}
@@ -186,11 +195,11 @@ function NetworkSheetBody({
           {topology ? <Reachable topology={topology} /> : null}
           <p
             data-network-always=""
-            title="Cloud metadata, Cua's own services and other Spaces' trees are always blocked."
+            title={t("network.sheet.always_blocked_tooltip")}
             className="mt-4 flex items-start gap-2 px-1 text-xs text-muted-foreground"
           >
             <LockIcon className="mt-px size-3.5 shrink-0" />
-            Some addresses are always blocked.
+            {t("network.sheet.always_blocked")}
           </p>
           {blocked.length ? <RecentlyBlocked rows={blocked} /> : null}
           {error ? (
@@ -200,12 +209,14 @@ function NetworkSheetBody({
           ) : null}
         </div>
         <div /* design-ok: full-width dialog footer */ className="flex shrink-0 items-center gap-2 border-t bg-muted/60 px-5 py-3">
-          <span className="flex-1 text-xs text-muted-foreground">{hasChildren ? "Applies to this Space and its child Spaces." : "Applies to this Space."}</span>
+          <span className="flex-1 text-xs text-muted-foreground">
+            {hasChildren ? t("network.sheet.applies_with_children") : t("network.sheet.applies_this_space")}
+          </span>
           <Button variant="secondary" onClick={closeNetworkSheet}>
-            Cancel
+            {t("network.sheet.cancel")}
           </Button>
           <Button data-network-save="" onClick={() => onSave(n, widen)}>
-            Save
+            {t("network.sheet.save")}
           </Button>
         </div>
       </DialogPopup>
@@ -230,25 +241,26 @@ function ExitThrough({
   exit: SpaceTopology["exit"];
   onChange: (via: string | undefined) => void;
 }) {
+  const t = useT();
   const proxy = via?.startsWith("socks5") ? via : undefined;
   const [proxyText, setProxyText] = useState(proxy ?? "");
   const [choosingProxy, setChoosingProxy] = useState(Boolean(proxy));
   const others = members.filter((m) => m.relation !== "self");
   const value = choosingProxy ? "proxy" : (via ?? "internet");
   const options = [
-    { value: "internet", label: "Its own network" },
-    { value: "this-machine", label: "This computer" },
+    { value: "internet", label: t("network.exit.own_network") },
+    { value: "this-machine", label: t("network.exit.this_computer") },
     ...others.map((m) => ({ value: `space:${m.id}`, label: m.name.split(".")[0] ?? m.name })),
-    { value: "proxy", label: "SOCKS5 proxy" },
+    { value: "proxy", label: t("network.exit.socks5_proxy") },
   ];
   return (
     <div data-network-exit={via ?? "internet"} className="mt-5">
-      <SectionHeading>Exit through</SectionHeading>
+      <SectionHeading>{t("network.exit.heading")}</SectionHeading>
       <GroupedSection className="mt-2">
         <GroupedRow className="min-h-10 justify-between gap-6 py-1.5">
-          <span className="min-w-0 text-xs text-muted-foreground">{exitDescription(choosingProxy ? "socks5://" : via)}</span>
+          <span className="min-w-0 text-xs text-muted-foreground">{exitDescription(choosingProxy ? "socks5://" : via, t)}</span>
           <Select
-            aria-label="Exit through"
+            aria-label={t("network.exit.heading")}
             className="h-7 min-w-44"
             disabled={locked}
             value={value}
@@ -268,8 +280,8 @@ function ExitThrough({
           <GroupedRow className="min-h-10 gap-3 py-1.5">
             <Input
               data-network-proxy=""
-              aria-label="Proxy address"
-              placeholder="socks5://proxy.example.com:1080"
+              aria-label={t("network.exit.proxy_address_label")}
+              placeholder={t("network.exit.proxy_placeholder")}
               value={proxyText}
               spellCheck={false}
               autoComplete="off"
@@ -282,21 +294,19 @@ function ExitThrough({
           </GroupedRow>
         ) : null}
       </GroupedSection>
-      {locked ? (
+      {locked && parent ? (
         <p className="mt-1.5 flex items-center gap-1.5 px-1 text-xs text-muted-foreground">
           <CornerDownRightIcon className="size-3 shrink-0" />
-          Set by {parent}. Child Spaces exit the same way.
+          {t("network.exit.set_by_parent", { parent })}
         </p>
       ) : null}
       {exit?.state === "unreachable" ? (
         <p data-network-exit-down="" className="mt-1.5 flex items-start gap-2 rounded-lg bg-warning/10 px-3 py-2 text-xs">
           <TriangleAlertIcon className="mt-px size-3.5 shrink-0 text-warning" />
-          {exit.label} isn't reachable, so this Space has no internet until it's back.{exit.note ? ` ${exit.note}` : ""}
+          {exit.note ? t("network.exit.unreachable_with_note", { label: exit.label, note: exit.note }) : t("network.exit.unreachable", { label: exit.label })}
         </p>
       ) : via ? (
-        <p className="mt-1.5 px-1 text-xs text-muted-foreground">
-          If the exit stops answering, this Space's internet stops. It never falls back to its own network.
-        </p>
+        <p className="mt-1.5 px-1 text-xs text-muted-foreground">{t("network.exit.fail_closed")}</p>
       ) : null}
     </div>
   );
@@ -304,21 +314,22 @@ function ExitThrough({
 
 /** Where the Space is reachable, and how traffic reaches your other computers. */
 function Reachable({ topology }: { topology: SpaceTopology }) {
+  const t = useT();
   const rows: { key: string; value: string; detail: string }[] = [];
-  if (topology.name) rows.push({ key: "name", value: topology.name, detail: "Its tree reaches it by this name" });
+  if (topology.name) rows.push({ key: "name", value: topology.name, detail: t("network.reachable.tree_name") });
   for (const r of topology.hostReach) {
     const port = r.slice(r.lastIndexOf(":") + 1);
-    rows.push({ key: r, value: r, detail: `This computer's port ${port}, in this Space` });
+    rows.push({ key: r, value: r, detail: t("network.reachable.host_port", { port }) });
   }
   for (const h of topology.hostOnly) {
-    rows.push({ key: `host:${h.port}`, value: `host:${h.port}`, detail: `localhost:${h.port} is in use in the Space` });
+    rows.push({ key: `host:${h.port}`, value: `host:${h.port}`, detail: t("network.reachable.localhost_in_use", { port: h.port }) });
   }
   for (const p of topology.paths) {
     rows.push({ key: `path:${p.name}`, value: p.name, detail: p.why });
   }
   if (rows.length === 0) return null;
   return (
-    <DetailsDisclosure title="Reachable at" className="mt-5" data-network-reachable="">
+    <DetailsDisclosure title={t("network.reachable.title")} className="mt-5" data-network-reachable="">
       <GroupedSection>
         {rows.map((r) => (
           <GroupedRow key={r.key} className="min-h-10 py-2" data-network-reach-row={r.key}>
@@ -352,12 +363,13 @@ function Radio({ on, className }: { on: boolean; className?: string }) {
 
 /** A removable value: a port, a domain. */
 function Chip({ children, onRemove }: { children: string; onRemove: () => void }) {
+  const t = useT();
   return (
     <span data-network-chip-value={children} className="inline-flex h-6 items-center gap-1 rounded-lg bg-muted pr-1 pl-2 font-mono text-xs">
       {children}
       <button
         type="button"
-        aria-label={`Remove ${children}`}
+        aria-label={t("network.sheet.remove_item", { item: children })}
         onClick={onRemove}
         className="inline-flex size-4 cursor-default items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"
       >
@@ -368,6 +380,7 @@ function Chip({ children, onRemove }: { children: string; onRemove: () => void }
 }
 
 function Ports({ ports, onChange }: { ports: number[]; onChange: (p: number[]) => void }) {
+  const t = useT();
   const [text, setText] = useState("");
   const add = () => {
     const p = Number(text.trim());
@@ -376,7 +389,7 @@ function Ports({ ports, onChange }: { ports: number[]; onChange: (p: number[]) =
   };
   return (
     <div data-network-ports="" className="mt-3 flex items-center gap-3">
-      <span className="shrink-0 text-[13px]">Only these ports</span>
+      <span className="shrink-0 text-[13px]">{t("network.ports.label")}</span>
       {/* design-ok: a form field's outline, as Input's */}
       <div className="flex min-h-8 min-w-0 flex-1 flex-wrap items-center gap-1.5 rounded-lg border border-input bg-card px-1.5 py-1 shadow-xs dark:bg-input/30">
         {ports.map((p) => (
@@ -385,9 +398,9 @@ function Ports({ ports, onChange }: { ports: number[]; onChange: (p: number[]) =
           </Chip>
         ))}
         <input
-          aria-label="Add a port"
+          aria-label={t("network.ports.add_label")}
           value={text}
-          placeholder={ports.length ? "" : "Every port"}
+          placeholder={ports.length ? "" : t("network.ports.every_port")}
           onChange={(e) => setText(e.target.value.replace(/\D/g, ""))}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === ",") {
@@ -403,9 +416,10 @@ function Ports({ ports, onChange }: { ports: number[]; onChange: (p: number[]) =
 }
 
 function CustomEditor({ n, onChange }: { n: SpaceNetwork; onChange: (n: SpaceNetwork) => void }) {
+  const t = useT();
   const [entry, setEntry] = useState("");
   const [list, setList] = useState<"allow" | "deny">("allow");
-  const always = alwaysBlocked(entry);
+  const always = alwaysBlocked(entry, t);
   const valid = validEntry(entry);
   const canAdd = valid && !(list === "allow" && always);
   const add = () => {
@@ -420,21 +434,33 @@ function CustomEditor({ n, onChange }: { n: SpaceNetwork; onChange: (n: SpaceNet
       <SectionHeading
         action={
           <Segmented
-            aria-label="Start from"
+            aria-label={t("network.custom.start_from")}
             value={n.base ?? "internet"}
             options={[
-              { value: "internet", label: "Internet only" },
-              { value: "none", label: "No network" },
+              { value: "internet", label: t("network.preset.internet.short") },
+              { value: "none", label: t("network.preset.none.short") },
             ]}
             onValueChange={(base) => onChange({ ...n, base })}
           />
         }
       >
-        Start from
+        {t("network.custom.start_from")}
       </SectionHeading>
       <div className="mt-3 grid gap-x-4 sm:grid-cols-2">
-        <EntryList title="Allow" rows={n.allow} empty="Nothing added" onRemove={(e) => remove("allow", e)} />
-        <EntryList title="Block" rows={n.deny} empty="Nothing added" onRemove={(e) => remove("deny", e)} />
+        <EntryList
+          listKey="allow"
+          title={t("network.custom.allow")}
+          rows={n.allow}
+          empty={t("network.custom.nothing_added")}
+          onRemove={(e) => remove("allow", e)}
+        />
+        <EntryList
+          listKey="block"
+          title={t("network.custom.block")}
+          rows={n.deny}
+          empty={t("network.custom.nothing_added")}
+          onRemove={(e) => remove("deny", e)}
+        />
       </div>
       <form
         className="mt-3 flex items-center gap-2"
@@ -445,8 +471,8 @@ function CustomEditor({ n, onChange }: { n: SpaceNetwork; onChange: (n: SpaceNet
       >
         <Input
           data-network-entry=""
-          aria-label="Domain or address range"
-          placeholder="Domain or address range"
+          aria-label={t("network.custom.entry_placeholder")}
+          placeholder={t("network.custom.entry_placeholder")}
           value={entry}
           spellCheck={false}
           autoComplete="off"
@@ -454,32 +480,45 @@ function CustomEditor({ n, onChange }: { n: SpaceNetwork; onChange: (n: SpaceNet
           className="font-mono text-xs"
         />
         <Segmented
-          aria-label="List"
+          aria-label={t("network.custom.list_label")}
           value={list}
           options={[
-            { value: "allow", label: "Allow" },
-            { value: "deny", label: "Block" },
+            { value: "allow", label: t("network.custom.allow") },
+            { value: "deny", label: t("network.custom.block") },
           ]}
           onValueChange={setList}
         />
         <Button type="submit" variant="secondary" disabled={!canAdd} data-network-add="">
-          Add
+          {t("network.custom.add")}
         </Button>
       </form>
       {entry && always ? (
         <p data-network-entry-hint="" className="mt-1.5 flex items-center gap-1.5 px-1 text-xs text-muted-foreground">
-          <LockIcon className="size-3" /> Always blocked: {always}
+          <LockIcon className="size-3" /> {t("network.custom.always_blocked", { reason: always })}
         </p>
       ) : entry && !valid ? (
-        <p className="mt-1.5 px-1 text-xs text-muted-foreground">A domain (example.com, *.example.com) or an address range (10.0.0.0/8).</p>
+        <p className="mt-1.5 px-1 text-xs text-muted-foreground">{t("network.custom.entry_hint")}</p>
       ) : null}
     </div>
   );
 }
 
-function EntryList({ title, rows, empty, onRemove }: { title: string; rows: string[]; empty: string; onRemove: (e: string) => void }) {
+function EntryList({
+  listKey,
+  title,
+  rows,
+  empty,
+  onRemove,
+}: {
+  listKey: string;
+  title: string;
+  rows: string[];
+  empty: string;
+  onRemove: (e: string) => void;
+}) {
+  const t = useT();
   return (
-    <GroupedSection title={title} data-network-list={title.toLowerCase()}>
+    <GroupedSection title={title} data-network-list={listKey}>
       {rows.length === 0 ? (
         <GroupedRow className="min-h-9 py-2 text-muted-foreground">{empty}</GroupedRow>
       ) : (
@@ -488,7 +527,7 @@ function EntryList({ title, rows, empty, onRemove }: { title: string; rows: stri
             <span className="min-w-0 truncate font-mono text-xs">{r}</span>
             <button
               type="button"
-              aria-label={`Remove ${r}`}
+              aria-label={t("network.sheet.remove_item", { item: r })}
               onClick={() => onRemove(r)}
               className="inline-flex size-6 shrink-0 cursor-default items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
             >
@@ -503,33 +542,42 @@ function EntryList({ title, rows, empty, onRemove }: { title: string; rows: stri
 
 /** When a connection was last blocked, in words: "Blocked just now", "Blocked 3 minutes ago". */
 export const blockedWhen = (at: number, now = Date.now()) => {
-  if (!at) return "Blocked";
+  if (!at) return t("network.blocked.when_unknown");
   const s = Math.max(0, Math.round((now - at) / 1000));
-  if (s < 45) return "Blocked just now";
+  if (s < 45) return t("network.blocked.when_just_now");
   const m = Math.max(1, Math.round(s / 60));
-  if (m < 60) return `Blocked ${m} ${m === 1 ? "minute" : "minutes"} ago`;
+  if (m < 60) return t("network.blocked.when_minutes", { count: m });
   const h = Math.round(m / 60);
-  if (h < 48) return `Blocked ${h} ${h === 1 ? "hour" : "hours"} ago`;
+  if (h < 48) return t("network.blocked.when_hours", { count: h });
   const d = Math.round(h / 24);
-  return `Blocked ${d} days ago`;
+  return t("network.blocked.when_days", { count: d });
 };
 
 function RecentlyBlocked({ rows }: { rows: { address: string; what: string; at: number; always: boolean }[] }) {
+  const t = useT();
   // Re-render the times now and then while it is open.
   const [, tick] = useState(0);
   useEffect(() => {
-    const t = setInterval(() => tick((x) => x + 1), 30_000);
-    return () => clearInterval(t);
+    const timer = setInterval(() => tick((x) => x + 1), 30_000);
+    return () => clearInterval(timer);
   }, []);
   return (
-    <DetailsDisclosure title="Recently blocked" className="mt-5" data-network-recent="">
+    <DetailsDisclosure title={t("network.blocked.recent_title")} className="mt-5" data-network-recent="">
       <GroupedSection>
         {rows.map((r) => (
           <GroupedRow key={r.address} className="min-h-10 py-2" data-network-blocked-row={r.address}>
             <span className="w-36 shrink-0 truncate font-mono text-xs">{r.address}</span>
-            <span className="min-w-0 flex-1 truncate" title={r.always ? `${r.what}: a rule that always applies` : r.what}>
-              {r.what}
-              {r.always ? <span className="text-muted-foreground">, always applies</span> : null}
+            <span className="min-w-0 flex-1 truncate" title={r.always ? t("network.blocked.always_applies_tooltip", { what: r.what }) : r.what}>
+              {r.always ? (
+                <Trans
+                  i18nKey="network.blocked.what_always"
+                  ns="network"
+                  values={{ what: r.what }}
+                  components={{ muted: <span className="text-muted-foreground" /> }}
+                />
+              ) : (
+                r.what
+              )}
             </span>
             <span className="shrink-0 text-xs text-muted-foreground" data-network-blocked-when="">
               {blockedWhen(r.at)}

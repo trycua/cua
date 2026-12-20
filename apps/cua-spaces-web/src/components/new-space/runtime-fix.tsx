@@ -6,12 +6,14 @@ import { LoaderCircleIcon } from "lucide-react";
 import { useRuntimeFix, useSession } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { toastError } from "@/components/ui/toast";
+import { useT } from "@/i18n";
 
 /**
  * What the host can do about "no local runtime" (Windows: set up WSL 2), under the reason New Space and onboarding show. Nothing
  * when the host offers no fix.
  */
 export function RuntimeFixRow({ className }: { className?: string }) {
+  const t = useT();
   const { fix, run, error } = useRuntimeFix();
   const { openExternal } = useSession();
   if (!fix) return null;
@@ -30,9 +32,9 @@ export function RuntimeFixRow({ className }: { className?: string }) {
               <button
                 type="button"
                 className="text-brand-strong hover:underline"
-                onClick={() => void openExternal(fix.termsUrl!).catch(toastError("Couldn't open the page"))}
+                onClick={() => void openExternal(fix.termsUrl!).catch(toastError(t("new_space.runtime_fix.open_page_failed")))}
               >
-                Docker's terms
+                {t("new_space.runtime_fix.docker_terms")}
               </button>
             </>
           ) : null}

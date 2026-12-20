@@ -10,6 +10,7 @@ import { ConfirmDialog } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "@/components/ui/toast";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -27,6 +28,7 @@ export function CloudDot({ health, className }: { health: string; className?: st
  * word is the app core's (`cloud_page`).
  */
 export function CloudDetail({ page: p, onGone }: { page: CloudPage; onGone: () => void }) {
+  const t = useT();
   const connect = useConnectCloud();
   const actions = useCloudActions();
   const [disconnecting, setDisconnecting] = useState(false);
@@ -42,7 +44,12 @@ export function CloudDetail({ page: p, onGone }: { page: CloudPage; onGone: () =
   };
 
   return (
-    <section aria-label={`${p.name} details`} className="min-w-0 max-w-[620px]" data-cloud-detail={p.id} data-health={p.health}>
+    <section
+      aria-label={t("common.cloud_detail.details_label", { name: p.name })}
+      className="min-w-0 max-w-[620px]"
+      data-cloud-detail={p.id}
+      data-health={p.health}
+    >
       <div className="flex items-center gap-2.5">
         <CloudLogo cloud={p.logo} size={22} />
         <h2 className="truncate text-[22px] font-semibold tracking-[-0.015em]">{p.name}</h2>
@@ -59,9 +66,9 @@ export function CloudDetail({ page: p, onGone }: { page: CloudPage; onGone: () =
             {p.issues.map((i, n) => (
               <div key={i.id} className={cn("flex items-center gap-2.5 py-2.5", n > 0 && "border-t")} data-cloud-issue={i.id} data-level={i.level}>
                 {i.level === "fail" ? (
-                  <CircleAlertIcon aria-label="Problem" className="size-3.5 shrink-0 text-destructive" />
+                  <CircleAlertIcon aria-label={t("common.cloud_detail.problem")} className="size-3.5 shrink-0 text-destructive" />
                 ) : (
-                  <TriangleAlertIcon aria-label="Warning" className="size-3.5 shrink-0 text-warning" />
+                  <TriangleAlertIcon aria-label={t("common.cloud_detail.warning")} className="size-3.5 shrink-0 text-warning" />
                 )}
                 <span className="min-w-0 flex-1 text-[13px]">{i.text}</span>
                 {i.action ? (
@@ -204,9 +211,9 @@ export function CloudDetail({ page: p, onGone }: { page: CloudPage; onGone: () =
             void actions.disconnect(p.id, p.disconnect!.delete).then(
               () => {
                 onGone();
-                toast(`Disconnected ${p.name}`, { type: "success" });
+                toast(t("common.cloud_detail.disconnected", { name: p.name }), { type: "success" });
               },
-              (e: unknown) => toast(`Couldn't disconnect ${p.name}`, { description: errorText(e), type: "error" }),
+              (e: unknown) => toast(t("common.cloud_detail.disconnect_failed", { name: p.name }), { description: errorText(e), type: "error" }),
             )
           }
         />
@@ -219,6 +226,7 @@ export function CloudDetail({ page: p, onGone }: { page: CloudPage; onGone: () =
 
 /** "Approve AWS for your agent?": what the agent set up, and Approve or Deny. */
 function ApprovalDialog({ open, onOpenChange, page: p }: { open: boolean; onOpenChange: (open: boolean) => void; page: CloudPage }) {
+  const t = useT();
   const actions = useCloudActions();
   const [busy, setBusy] = useState(false);
   const a = p.approval!;
@@ -229,9 +237,13 @@ function ApprovalDialog({ open, onOpenChange, page: p }: { open: boolean; onOpen
       .then(
         () => {
           onOpenChange(false);
-          toast(approve ? `Approved ${p.name}` : `Denied ${p.name}`, { type: "success" });
+          toast(approve ? t("common.cloud_detail.approved", { name: p.name }) : t("common.cloud_detail.denied", { name: p.name }), { type: "success" });
         },
-        (e: unknown) => toast(`Couldn't ${approve ? "approve" : "deny"} ${p.name}`, { description: errorText(e), type: "error" }),
+        (e: unknown) =>
+          toast(approve ? t("common.cloud_detail.approve_failed", { name: p.name }) : t("common.cloud_detail.deny_failed", { name: p.name }), {
+            description: errorText(e),
+            type: "error",
+          }),
       )
       .finally(() => setBusy(false));
   };

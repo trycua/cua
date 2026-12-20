@@ -1,0 +1,13 @@
+{
+  "volume.page.title": "Volume",
+  "volume.off.title": "Cua Volume is off",
+  "volume.off.body": "It's an experiment for now. Turn it on in Settings, Advanced.",
+  "volume.unavailable.title": "Not available here",
+  "volume.unavailable.body": "This window can't reach Cua Volume yet. Open it from the Cua Spaces app.",
+  "volume.space_errors.title": "Spaces without Cua Volume",
+  "volume.agents.skills_and_mcp": "{skills} and {mcp}",
+  "volume.agents.driver_unsupported": "cua-driver needs the Cua Spaces app on this computer. Set it up later in Settings.",
+  "volume.storage.copied": "Copied",
+  "volume.driver.unsupported": "Setting up cua-driver needs the Cua Spaces app on this computer.",
+  "volume.driver.for_agents": "For {agents}."
+}

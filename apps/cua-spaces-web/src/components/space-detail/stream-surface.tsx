@@ -3,6 +3,7 @@
 
 import { AppWindowIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Trans } from "react-i18next";
 
 import {
   useDesktopCover,
@@ -19,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { toast } from "@/components/ui/toast";
 import { useVideoSlot, videoHostPresent } from "@/components/video/use-video-slot";
+import { t as tr, useT } from "@/i18n";
 import { cn, isMacPlatform } from "@/lib/utils";
 
 /**
@@ -88,9 +90,9 @@ export const CONNECT_TIMEOUT_MS = 20_000;
 export const SLOW_CONNECT_MS = 4_000;
 /** The cover's second line once a connect is slow: plain words, and it goes
  * with the picture. */
-export const SLOW_CONNECT_HINT = "Still connecting. This is taking longer than usual.";
+export const SLOW_CONNECT_HINT = tr("space_detail.stream.slow_connect_hint");
 /** Why, when it timed out. */
-export const CONNECT_TIMEOUT_REASON = "No picture arrived from the desktop within 20 seconds.";
+export const CONNECT_TIMEOUT_REASON = tr("space_detail.stream.connect_timeout_reason");
 
 /** The page can be seen. The host stops every stream while its window is
  * fully covered or minimized (native-video.md), so no picture can arrive
@@ -142,6 +144,7 @@ export function StreamSurface({
   interactive = true,
   viewOnly = false,
 }: StreamSurfaceProps) {
+  const t = useT();
   const ref = useRef<HTMLDivElement | null>(null);
   const settings = useSettings();
   const autoConnect = settings.data?.values.autoConnect ?? true;
@@ -188,13 +191,13 @@ export function StreamSurface({
   const openFailure = slot?.phase === "failed" && slot.opening ? (slot.reason ?? "") : null;
   useEffect(() => {
     if (openFailure === null) return;
-    toast(`Could not open ${name}`, { description: openFailure || undefined, type: "error" });
+    toast(t("space_detail.stream.could_not_open", { name }), { description: openFailure || undefined, type: "error" });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per failed attempt (each starts as connecting), not per rename
   }, [openFailure]);
   const open = () =>
     openSpace(spaceId).then(
-      () => toast(`Opening ${name}`, { description: "Its desktop opens in a separate window." }),
-      (e: unknown) => toast(`Couldn't open ${name}`, { description: e instanceof Error ? e.message : String(e), type: "error" }),
+      () => toast(t("space_detail.stream.opening", { name }), { description: t("space_detail.stream.opening_description") }),
+      (e: unknown) => toast(t("space_detail.stream.open_failed", { name }), { description: e instanceof Error ? e.message : String(e), type: "error" }),
     );
   // Where the host draws video, the core's cover (or nothing over live
   // video); elsewhere the placeholder, and the desktop in its own window.
@@ -204,7 +207,7 @@ export function StreamSurface({
   const covered = !replaced && (Boolean(access) || (videoHere && !noVideoHere));
   const state = slot ? (timedOut ? "failed" : slot.phase) : covered && cover.kind === "connecting" ? "connecting" : "placeholder";
   // Why the cover says it could not connect, on the cover itself.
-  const reason = timedOut ? CONNECT_TIMEOUT_REASON : slot?.phase === "failed" ? (slot.reason ?? null) : null;
+  const reason = timedOut ? t("space_detail.stream.connect_timeout_reason") : slot?.phase === "failed" ? (slot.reason ?? null) : null;
   const dark = covered && (Boolean(thumbnail) || cover.kind !== "status");
   return (
     <div
@@ -221,7 +224,7 @@ export function StreamSurface({
             cover={cover}
             thumbnail={access ? null : thumbnail}
             reason={cover.kind === "status" ? reason : null}
-            hint={cover.kind === "connecting" && slow ? SLOW_CONNECT_HINT : null}
+            hint={cover.kind === "connecting" && slow ? t("space_detail.stream.slow_connect_hint") : null}
             onButton={press}
             onAction={onAccessAction}
             onOpen={slot?.phase === "failed" ? () => void open() : undefined}
@@ -235,10 +238,10 @@ export function StreamSurface({
               {canStream ? (
                 <>
                   <p className="text-[13px] text-muted-foreground">
-                    {windowId && windowName ? `${windowName} opens in its own window.` : "The desktop opens in its own window."}
+                    {windowId && windowName ? t("space_detail.stream.window_opens_own", { name: windowName }) : t("space_detail.stream.desktop_opens_own")}
                   </p>
                   <Button className="mt-4" onClick={() => void open()}>
-                    <AppWindowIcon /> Open window
+                    <AppWindowIcon /> {t("space_detail.stream.open_window")}
                   </Button>
                 </>
               ) : (
@@ -256,7 +259,7 @@ export function StreamSurface({
           data-video-hole=""
           className="glass absolute bottom-2 left-1/2 max-w-[calc(100%-1rem)] -translate-x-1/2 truncate rounded-lg px-3 py-1 text-xs text-muted-foreground shadow-float"
         >
-          View only
+          {t("space_detail.stream.view_only")}
         </p>
       ) : slot?.phase === "live" && slot.focused ? (
         // While the desktop has the keyboard: how to give it back, over the
@@ -269,17 +272,13 @@ export function StreamSurface({
         >
           <p className="min-w-0 truncate">
             {isMacPlatform() ? (
-              <>
-                Keys go to this Space. Press and release <Kbd>⌃⌥</Kbd> to stop.
-              </>
+              <Trans i18nKey="space_detail.stream.keys_hint_mac" ns="space_detail" components={{ kbd: <Kbd /> }} />
             ) : (
-              <>
-                Keys go to this Space. Press <Kbd>Ctrl+Shift+F12</Kbd> to stop.
-              </>
+              <Trans i18nKey="space_detail.stream.keys_hint_other" ns="space_detail" components={{ kbd: <Kbd /> }} />
             )}
           </p>
           <Button variant="ghost" size="sm" onClick={() => slot.setFocus(false)}>
-            Stop controlling
+            {t("space_detail.stream.stop_controlling")}
           </Button>
         </div>
       ) : null}
@@ -318,6 +317,7 @@ function DesktopCoverView({
   /** The stream failed here: its own window instead. */
   onOpen?: () => void;
 }) {
+  const t = useT();
   const dark = Boolean(thumbnail) || cover.kind !== "status";
   return (
     <div
@@ -376,7 +376,7 @@ function DesktopCoverView({
             ) : null}
             {onOpen ? (
               <Button variant="outline" onClick={onOpen}>
-                <AppWindowIcon /> Open window
+                <AppWindowIcon /> {t("space_detail.stream.open_window")}
               </Button>
             ) : null}
           </div>

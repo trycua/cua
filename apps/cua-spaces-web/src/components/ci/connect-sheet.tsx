@@ -8,6 +8,7 @@ import type { CiAction, CiConnectView } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useT } from "@/i18n";
 
 /**
  * "Connect GitHub": GitHub opens in the browser, the person picks the
@@ -25,6 +26,7 @@ export function ConnectSheet({
   onAction(a: CiAction, extra?: { token?: string }): void;
   onOpen(url: string): void;
 }) {
+  const t = useT();
   // The token lives here only: it is sent with the press and then forgotten.
   const [token, setToken] = useState("");
   const close = () => onAction({ type: "connectClose" });
@@ -66,7 +68,7 @@ export function ConnectSheet({
                   value={token}
                   autoComplete="off"
                   spellCheck={false}
-                  placeholder="github_pat_"
+                  placeholder={t("ci.connect.token_placeholder")}
                   data-ci-token-value=""
                   onChange={(e) => setToken(e.currentTarget.value)}
                 />

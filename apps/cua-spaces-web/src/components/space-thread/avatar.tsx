@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import type { MemberIdentity, MemberRef } from "@/bridge";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 import { HarnessMark } from "./harness-marks";
@@ -51,9 +52,15 @@ export function PersonDot({ name, px, className }: { name: string; px: number; c
 
 /** Whose agent it is: the owner's initial at half the avatar's size, in its corner, cut out of the surface. Drawn from the member's record; an agent can't set or hide it. */
 export function OwnerBadge({ owner, size, surface = "background" }: { owner: MemberRef; size: number; surface?: AvatarSurface }) {
+  const t = useT();
   const px = Math.round(size / 2);
   return (
-    <span data-owner-badge={owner.id} title={`${owner.name}'s agent`} className="absolute" style={{ right: -Math.round(px / 3), bottom: -Math.round(px / 3) }}>
+    <span
+      data-owner-badge={owner.id}
+      title={t("thread.avatar.owners_agent", { name: owner.name })}
+      className="absolute"
+      style={{ right: -Math.round(px / 3), bottom: -Math.round(px / 3) }}
+    >
       <PersonDot name={owner.name} px={px + 3} className={cn("border-[1.5px]", SURFACE_RING[surface])} />
     </span>
   );

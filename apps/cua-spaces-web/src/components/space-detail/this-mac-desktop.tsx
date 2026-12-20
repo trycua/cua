@@ -8,6 +8,7 @@ import type { SpaceFact, SpaceThread } from "@/bridge";
 import { useDesktopSwitch } from "@/components/desktop-switch";
 import { SpaceCall } from "@/components/space-thread/space-call";
 import { Button } from "@/components/ui/button";
+import { t as tr, useT } from "@/i18n";
 import { thisComputerText } from "@/lib/host-labels";
 import { cn } from "@/lib/utils";
 
@@ -31,7 +32,7 @@ const EMPTY: SpaceThread = {
 };
 
 /** Said when a message is written while the desktop is not shared, and kept in the box. */
-export const NOT_SHARING_CHAT = "Share this desktop to chat here.";
+export const notSharingChat = (translate: typeof tr = tr): string => translate("space_detail.this_mac.not_sharing_chat");
 
 /**
  * The stage of This Mac's desktop page. It is never a stream (the screen in front of you would only
@@ -39,8 +40,9 @@ export const NOT_SHARING_CHAT = "Share this desktop to chat here.";
  * while it is, it says that instead. `nudge` lights it when someone writes without sharing.
  */
 export function DesktopStage({ shared, nudge }: { shared: boolean; nudge?: boolean }) {
+  const t = useT();
   const { toggle, busy, flip } = useDesktopSwitch();
-  const here = thisComputerText();
+  const here = thisComputerText(undefined, t);
   return (
     <div
       data-this-mac-desktop={shared ? "shared" : "off"}
@@ -49,14 +51,14 @@ export function DesktopStage({ shared, nudge }: { shared: boolean; nudge?: boole
     >
       <MonitorIcon className="size-6 text-muted-foreground/50" aria-hidden />
       <div>
-        <h2 className="text-[15px] font-semibold">{shared ? "You're sharing your desktop as a Space" : "You aren't sharing your desktop as a Space"}</h2>
+        <h2 className="text-[15px] font-semibold">{shared ? t("space_detail.this_mac.sharing_title") : t("space_detail.this_mac.not_sharing_title")}</h2>
         <p className="mt-1 text-[13px] text-muted-foreground">
-          {shared ? "Shared. Open it from another computer to see it." : `Turn this on to see and control the screen of ${here} from your other machines.`}
+          {shared ? t("space_detail.this_mac.sharing_body") : t("space_detail.this_mac.not_sharing_body", { computer: here })}
         </p>
       </div>
       {toggle ? (
         <Button variant={shared ? "outline" : "default"} disabled={!toggle.editable || !toggle.enabled || busy} onClick={flip} data-desktop-share-button="">
-          {shared ? "Stop sharing" : "Share this desktop"}
+          {shared ? t("space_detail.this_mac.stop_sharing") : t("space_detail.this_mac.share_desktop")}
         </Button>
       ) : null}
     </div>
@@ -87,6 +89,7 @@ export function ThisMacCall({
   /** The row's thread from the daemon; `unsupported` from a daemon that has none yet. */
   live: SpaceThread;
 }) {
+  const t = useT();
   const [nudge, setNudge] = useState(0);
   const noThread = live.status === "unsupported";
   const thread = useMemo<SpaceThread>(
@@ -96,13 +99,13 @@ export function ThisMacCall({
       post: async (text, view) => {
         if (!shared) {
           setNudge((n) => n + 1);
-          throw new Error(NOT_SHARING_CHAT);
+          throw new Error(notSharingChat(t));
         }
-        if (noThread) throw new Error(`Chat isn't available on ${thisComputerText()}'s own desktop yet.`);
+        if (noThread) throw new Error(t("space_detail.this_mac.chat_unavailable", { computer: thisComputerText(undefined, t) }));
         return live.post(text, view);
       },
     }),
-    [shared, live, noThread],
+    [shared, live, noThread, t],
   );
   return (
     <SpaceCall

@@ -12,6 +12,7 @@ import { ConfirmDialog } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { PlainList, plainRowClass } from "@/components/ui/grouped";
 import { toastError } from "@/components/ui/toast";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/notifications/")({ component: NotificationsPage });
@@ -27,6 +28,7 @@ export const Route = createFileRoute("/notifications/")({ component: Notificatio
  * delete for good, in every app that reads the same feed.
  */
 function NotificationsPage() {
+  const t = useT();
   const { data, unsupported, error, markAllRead, markRead, deleteOne, deleteAll } = useNotifications();
   const view = data?.view;
   const [asking, setAsking] = useState(false);
@@ -47,28 +49,33 @@ function NotificationsPage() {
   return (
     <Page className="max-w-3xl">
       <PageHeader
-        title={view?.title ?? "Notifications"}
+        title={view?.title ?? t("notifications.page.title")}
         actions={
           view && view.rows.length > 0 ? (
             <>
               {view.markAllLabel ? (
-                <Button variant="secondary" size="sm" onClick={() => void markAllRead().catch(toastError("Couldn't mark them read"))} data-mark-all>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void markAllRead().catch(toastError(t("notifications.page.mark_all_failed")))}
+                  data-mark-all
+                >
                   {view.markAllLabel}
                 </Button>
               ) : null}
               <Button variant="secondary" size="sm" onClick={() => setAsking(true)} data-delete-all>
-                Delete all
+                {t("notifications.page.delete_all")}
               </Button>
             </>
           ) : null
         }
       />
       {unsupported ? (
-        <EmptyState icon={<BellIcon />} title="Notifications">
-          Notifications are not available in this app yet.
+        <EmptyState icon={<BellIcon />} title={t("notifications.page.title")}>
+          {t("notifications.page.unsupported")}
         </EmptyState>
       ) : error && !data ? (
-        <EmptyState icon={<BellIcon />} title="Couldn't read notifications">
+        <EmptyState icon={<BellIcon />} title={t("notifications.page.read_failed")}>
           {error.message}
         </EmptyState>
       ) : !view ? null : view.rows.length === 0 ? (
@@ -82,7 +89,7 @@ function NotificationsPage() {
               entry={entries.get(row.id)}
               open={open.has(row.id)}
               onToggle={toggle}
-              onDelete={(id) => void deleteOne(id).catch(toastError("Couldn't delete the notification"))}
+              onDelete={(id) => void deleteOne(id).catch(toastError(t("notifications.page.delete_one_failed")))}
             />
           ))}
         </PlainList>
@@ -90,12 +97,12 @@ function NotificationsPage() {
       <ConfirmDialog
         open={asking}
         onOpenChange={setAsking}
-        title={count === 1 ? "Delete this notification?" : `Delete all ${count} notifications?`}
-        description="They are removed for good, everywhere you read them."
-        confirmLabel={count === 1 ? "Delete" : "Delete all"}
+        title={t("notifications.delete_all.title", { count })}
+        description={t("notifications.delete_all.description")}
+        confirmLabel={t("notifications.delete_all.confirm", { count })}
         destructive
         cancelFirst
-        onConfirm={() => void deleteAll().catch(toastError("Couldn't delete the notifications"))}
+        onConfirm={() => void deleteAll().catch(toastError(t("notifications.page.delete_all_failed")))}
       />
     </Page>
   );
@@ -114,6 +121,7 @@ function NotificationRow({
   onToggle: (row: NotificationLine) => void;
   onDelete: (id: string) => void;
 }) {
+  const t = useT();
   const detailId = `notification-${row.id}`;
   const body = entry?.body.trim() ?? "";
   return (
@@ -143,8 +151,8 @@ function NotificationRow({
       </button>
       <button
         type="button"
-        aria-label="Delete notification"
-        title="Delete notification"
+        aria-label={t("notifications.row.delete")}
+        title={t("notifications.row.delete")}
         onClick={() => onDelete(row.id)}
         className="absolute top-2.5 right-3 inline-flex size-6 cursor-default items-center justify-center rounded-lg text-muted-foreground opacity-0 outline-none group-focus-within/row:opacity-100 group-hover/row:opacity-100 hover:bg-foreground/[0.08] hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring/60"
         data-notification-delete
@@ -160,7 +168,7 @@ function NotificationRow({
           ) : null}
           {entry?.space ? (
             <Button variant="secondary" size="sm" render={<Link to="/spaces/$spaceId" params={{ spaceId: entry.space }} />} data-notification-open-space>
-              Open Space
+              {t("notifications.row.open_space")}
             </Button>
           ) : null}
         </div>

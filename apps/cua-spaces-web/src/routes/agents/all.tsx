@@ -13,7 +13,9 @@ import {
   useAgentTimeline,
   useFeatureRecorded,
   useSession,
+  type AgentRunStatus,
   type AgentRunSummary,
+  type AgentState,
   type AgentsData,
   type AgentSummary,
   type AgentTab,
@@ -28,20 +30,27 @@ import { Timeline } from "@/components/agents/timeline";
 import { EmptyState, PageHeader } from "@/components/page";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/toast";
-import {
-  AGENT_STATE_LABEL,
-  RUN_STATUS_LABEL,
-  agentTone,
-  isWaiting,
-  resolveSelection,
-  runTone,
-  spaceLabel,
-  type AgentsSelection,
-  type Tone,
-} from "@/lib/agents";
+import { t as tr, useT } from "@/i18n";
+import { agentTone, isWaiting, resolveSelection, runTone, spaceLabel, type AgentsSelection, type Tone } from "@/lib/agents";
 import { needsAgentKey } from "@/lib/agent-keys";
 import { relativeTime, cn } from "@/lib/utils";
 import { thisComputerLabel } from "@/lib/host-labels";
+
+const agentStateLabel = (t: typeof tr, state: AgentState): string =>
+  ({
+    running: t("agents.state.running"),
+    paused: t("agents.state.paused"),
+    idle: t("agents.state.idle"),
+  })[state];
+
+const runStatusLabel = (t: typeof tr, status: AgentRunStatus): string =>
+  ({
+    running: t("agents.run_status.running"),
+    idle: t("agents.run_status.idle"),
+    failed: t("agents.run_status.failed"),
+    crashed: t("agents.run_status.crashed"),
+    unknown: t("agents.run_status.unknown"),
+  })[status];
 
 export const Route = createFileRoute("/agents/all")({
   component: AgentsPage,
@@ -54,9 +63,10 @@ export const Route = createFileRoute("/agents/all")({
 
 /** Settings → Connections, where agents get their provider keys. */
 function AgentKeysLink({ size }: { size?: "sm" }) {
+  const t = useT();
   return (
     <Button variant="outline" size={size} render={<Link to="/settings/connections" />} data-agent-keys-link>
-      <KeyRoundIcon /> Add a provider key
+      <KeyRoundIcon /> {t("agents.all.add_provider_key")}
     </Button>
   );
 }
@@ -73,15 +83,17 @@ function useNow(ms = 30_000): number {
 
 /** Settings, Connections: where Cua is switched on for each coding app. */
 function ConnectedAppsLink() {
+  const t = useT();
   const navigate = useNavigate();
   return (
     <Button variant="outline" onClick={() => void navigate({ to: "/settings/connections" as "/settings" })} data-connected-apps-link>
-      <SettingsIcon /> Connectors
+      <SettingsIcon /> {t("agents.all.connectors")}
     </Button>
   );
 }
 
 function AgentsPage() {
+  const t = useT();
   const search = Route.useSearch();
   const navigate = useNavigate({ from: "/agents/all" });
   const { data, isLoading, error } = useAgents();
@@ -100,7 +112,7 @@ function AgentsPage() {
         {detail ? (
           <div className="flex min-h-0 flex-1 flex-col" data-agent-view>
             <Button variant="ghost" size="sm" className="mb-4 -ml-2 self-start" onClick={() => select({})} data-agents-back>
-              <ArrowLeftIcon /> Agents
+              <ArrowLeftIcon /> {t("agents.all.back")}
             </Button>
             <div className="flex min-h-[28rem] flex-1 flex-col overflow-hidden rounded-xl border bg-card shadow-xs">
               <AgentDetail
@@ -113,14 +125,14 @@ function AgentsPage() {
           </div>
         ) : (
           <>
-            <PageHeader title="All agents" description="What your agents have done in your Spaces." actions={<ConnectedAppsLink />} />
+            <PageHeader title={t("agents.all.title")} description={t("agents.all.description")} actions={<ConnectedAppsLink />} />
             {error ? (
               <EmptyState
                 icon={<BotIcon />}
-                title={isUnsupported(error) ? "Agents aren't available here yet" : "Couldn't load agents"}
+                title={isUnsupported(error) ? t("agents.all.unsupported_title") : t("agents.all.load_failed_title")}
                 action={<AgentKeysLink />}
               >
-                {isUnsupported(error) ? "This version of the app can't list agents. The Cua Spaces app on macOS shows them in its own window." : error.message}
+                {isUnsupported(error) ? t("agents.all.unsupported_body") : error.message}
               </EmptyState>
             ) : isLoading && !data ? null : empty ? (
               <AgentsEmpty />
@@ -137,6 +149,7 @@ function AgentsPage() {
 /* ---- The overview ---------------------------------------------------------- */
 
 function Overview({ data, onSelect, connections }: { data: AgentsData; onSelect: (s: AgentsSelection) => void; connections: ConnectionsHook }) {
+  const t = useT();
   const now = useNow();
   const navigate = useNavigate();
   const waiting = data.runs.filter(isWaiting);
@@ -144,7 +157,7 @@ function Overview({ data, onSelect, connections }: { data: AgentsData; onSelect:
   return (
     <div className="flex flex-col gap-8">
       {waiting.length > 0 ? (
-        <Block title="Waiting for you" count={waiting.length} id="waiting">
+        <Block title={t("agents.all.section_waiting")} count={waiting.length} id="waiting">
           {waiting.map((r) => (
             <div key={`${r.spaceId}/${r.runId}`} data-waiting-run={r.runId} className="flex min-h-12 items-center gap-3 px-4 py-3">
               <HarnessMark agent={r.agent} name={r.harnessName} />
@@ -153,7 +166,7 @@ function Overview({ data, onSelect, connections }: { data: AgentsData; onSelect:
                 <div className="truncate text-[13px] text-muted-foreground">{r.needsYou!.detail}</div>
               </div>
               <Button onClick={() => openSpace(r.spaceId)} data-waiting-open>
-                Open Space
+                {t("agents.all.open_space")}
               </Button>
             </div>
           ))}
@@ -161,7 +174,7 @@ function Overview({ data, onSelect, connections }: { data: AgentsData; onSelect:
       ) : null}
 
       {connections.rows.length > 0 ? (
-        <Block title={`On ${thisComputerLabel()}`} count={connections.rows.length} id="connections">
+        <Block title={t("agents.all.section_on_computer", { computer: thisComputerLabel() })} count={connections.rows.length} id="connections">
           {connections.rows.map((c) => (
             <ConnectionListRow
               key={c.id}
@@ -175,7 +188,7 @@ function Overview({ data, onSelect, connections }: { data: AgentsData; onSelect:
       ) : null}
 
       {data.canList && data.agents.length > 0 ? (
-        <Block title="Running" count={data.agents.length} id="running">
+        <Block title={t("agents.all.section_running")} count={data.agents.length} id="running">
           {data.agents.map((a) => (
             <button
               key={a.name}
@@ -195,30 +208,30 @@ function Overview({ data, onSelect, connections }: { data: AgentsData; onSelect:
               </span>
               <span data-row-state className="inline-flex shrink-0 items-center gap-1.5 text-[13px] text-muted-foreground">
                 <StatusDot tone={agentTone(a.state)} />
-                {AGENT_STATE_LABEL[a.state]}
+                {agentStateLabel(t, a.state)}
               </span>
               <span
                 className="w-24 shrink-0 text-right text-[13px] text-muted-foreground"
-                title={a.lastActivityMs ? `Last saved ${relativeTime(a.lastActivityMs, now)}` : undefined}
+                title={a.lastActivityMs ? t("agents.all.last_saved", { when: relativeTime(a.lastActivityMs, now) }) : undefined}
               >
-                {a.state === "running" ? "Now" : a.lastActivityMs ? relativeTime(a.lastActivityMs, now) : ""}
+                {a.state === "running" ? t("agents.all.now") : a.lastActivityMs ? relativeTime(a.lastActivityMs, now) : ""}
               </span>
             </button>
           ))}
         </Block>
       ) : null}
 
-      <Block title="Recent runs" count={data.runs.length} id="runs" empty={data.runs.length === 0 ? "No runs yet in your running Spaces." : null}>
+      <Block title={t("agents.all.section_recent_runs")} count={data.runs.length} id="runs" empty={data.runs.length === 0 ? t("agents.all.no_runs") : null}>
         {data.runs.length > 0 ? (
-          <div role="table" aria-label="Recent runs">
+          <div role="table" aria-label={t("agents.all.section_recent_runs")}>
             <div
               role="row"
               className="grid min-h-12 grid-cols-[minmax(0,3fr)_minmax(0,2fr)_8rem_7rem_6rem] items-center gap-4 px-4 text-[13px] text-muted-foreground"
             >
-              <span role="columnheader">What it did</span>
-              <span role="columnheader">Space</span>
-              <span role="columnheader">Status</span>
-              <span role="columnheader">Started</span>
+              <span role="columnheader">{t("agents.all.col_what")}</span>
+              <span role="columnheader">{t("agents.all.col_space")}</span>
+              <span role="columnheader">{t("agents.all.col_status")}</span>
+              <span role="columnheader">{t("agents.all.col_started")}</span>
               <span role="columnheader" />
             </div>
             {data.runs.map((r) => {
@@ -238,7 +251,7 @@ function Overview({ data, onSelect, connections }: { data: AgentsData; onSelect:
                         {r.summary || r.harnessName}
                       </span>
                       <span data-row-detail className="block truncate text-[13px] text-muted-foreground">
-                        {r.agentName ? `${r.agentName}, ${r.harnessName}` : r.harnessName}
+                        {r.agentName ? t("agents.all.agent_and_harness", { agent: r.agentName, harness: r.harnessName }) : r.harnessName}
                       </span>
                     </span>
                   </div>
@@ -247,19 +260,19 @@ function Overview({ data, onSelect, connections }: { data: AgentsData; onSelect:
                   </div>
                   <div role="cell" data-row-state className="inline-flex items-center gap-1.5 text-[13px]">
                     <StatusDot tone={needs ? "paused" : runTone(r.status)} />
-                    {needs ? "Needs you" : RUN_STATUS_LABEL[r.status]}
+                    {needs ? t("agents.all.needs_you") : runStatusLabel(t, r.status)}
                   </div>
                   <div role="cell" className="text-[13px] text-muted-foreground" title={r.startedMs ? relativeTime(r.startedMs, now) : undefined}>
-                    {live ? "Now" : r.startedMs ? relativeTime(r.startedMs, now) : ""}
+                    {live ? t("agents.all.now") : r.startedMs ? relativeTime(r.startedMs, now) : ""}
                   </div>
                   <div role="cell" className="flex justify-end">
                     {needs ? (
                       <Button size="sm" onClick={() => openSpace(r.spaceId)}>
-                        Open Space
+                        {t("agents.all.open_space")}
                       </Button>
                     ) : (
                       <Button size="sm" variant="outline" data-run-open onClick={() => onSelect({ space: r.spaceId, run: r.runId })}>
-                        {live ? "Watch" : "Replay"}
+                        {live ? t("agents.all.watch") : t("agents.all.replay")}
                       </Button>
                     )}
                   </div>
@@ -273,7 +286,7 @@ function Overview({ data, onSelect, connections }: { data: AgentsData; onSelect:
         <div className="space-y-1">
           {data.unread.map((u) => (
             <p key={u.spaceId} className="text-xs text-muted-foreground">
-              Couldn't read runs in {spaceLabel(u.spaceName)}: {u.message}
+              {t("agents.all.unread_space", { space: spaceLabel(u.spaceName), message: u.message })}
             </p>
           ))}
         </div>
@@ -346,6 +359,7 @@ function StatusDot({ tone, className }: { tone: Tone; className?: string }) {
 /* ---- The detail ------------------------------------------------------------- */
 
 function AgentDetail({ agent, run, runRef }: { agent: AgentSummary | null; run: AgentRunSummary | null; runRef: { spaceId: string; runId: string } | null }) {
+  const t = useT();
   const { pauseAgent, resumeAgent } = useAgents();
   const { openExternal } = useSession();
   const timeline = useAgentTimeline(runRef);
@@ -361,10 +375,10 @@ function AgentDetail({ agent, run, runRef }: { agent: AgentSummary | null; run: 
   const title = agent?.name ?? run?.summary ?? harness;
   const turn = Math.max(run?.turn ?? 0, timeline.items[timeline.items.length - 1]?.turn ?? 0);
   const subtitle = [
-    `${harness} in ${space}`,
+    t("agents.detail.harness_in_space", { harness, space }),
     agent && run?.summary ? run.summary : null,
-    turn ? `Turn ${turn}` : null,
-    run?.startedMs ? `started ${relativeTime(run.startedMs, now)}` : null,
+    turn ? t("agents.detail.turn", { turn }) : null,
+    run?.startedMs ? t("agents.detail.started", { when: relativeTime(run.startedMs, now) }) : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -373,7 +387,11 @@ function AgentDetail({ agent, run, runRef }: { agent: AgentSummary | null; run: 
     if (!agent) return;
     setBusy(true);
     (agent.state === "paused" ? resumeAgent(agent.name) : pauseAgent(agent.name))
-      .catch((e: unknown) => toast(`Couldn't ${agent.actionLabel.toLowerCase()} ${agent.name}`, { description: e instanceof Error ? e.message : String(e) }))
+      .catch((e: unknown) =>
+        toast(agent.state === "paused" ? t("agents.detail.resume_failed", { name: agent.name }) : t("agents.detail.pause_failed", { name: agent.name }), {
+          description: e instanceof Error ? e.message : String(e),
+        }),
+      )
       .finally(() => setBusy(false));
   };
 
@@ -390,17 +408,23 @@ function AgentDetail({ agent, run, runRef }: { agent: AgentSummary | null; run: 
         {agent ? (
           <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
             <StatusDot tone={agentTone(agent.state)} />
-            {AGENT_STATE_LABEL[agent.state]}
+            {agentStateLabel(t, agent.state)}
           </span>
         ) : status ? (
           <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
             <StatusDot tone={runTone(status)} />
-            {RUN_STATUS_LABEL[status]}
+            {runStatusLabel(t, status)}
           </span>
         ) : null}
         {agent ? (
           <Button size="sm" variant="outline" disabled={busy} onClick={act}>
-            {busy ? (agent.state === "paused" ? "Resuming…" : "Pausing…") : agent.actionLabel}
+            {busy
+              ? agent.state === "paused"
+                ? t("agents.detail.resuming")
+                : t("agents.detail.pausing")
+              : agent.state === "paused"
+                ? t("agents.detail.resume")
+                : t("agents.detail.pause")}
           </Button>
         ) : null}
       </header>
@@ -412,7 +436,7 @@ function AgentDetail({ agent, run, runRef }: { agent: AgentSummary | null; run: 
       ) : null}
       {detail.view ? (
         <AgentTabs
-          tabs={[{ tab: "run", label: "Conversation" }, ...detail.view.tabs]}
+          tabs={[{ tab: "run", label: t("agents.detail.tab_conversation") }, ...detail.view.tabs]}
           selected={pane}
           onSelect={(tab) => {
             setPane(tab);
@@ -438,22 +462,23 @@ function AgentTabs({
   selected: "run" | AgentTab;
   onSelect: (tab: "run" | AgentTab) => void;
 }) {
+  const t = useT();
   return (
-    <div role="tablist" aria-label="Agent" className="flex shrink-0 gap-1 border-b bg-card px-4">
-      {tabs.map((t) => (
+    <div role="tablist" aria-label={t("agents.detail.tabs_label")} className="flex shrink-0 gap-1 border-b bg-card px-4">
+      {tabs.map((item) => (
         <button
-          key={t.tab}
+          key={item.tab}
           type="button"
           role="tab"
-          aria-selected={selected === t.tab}
-          onClick={() => onSelect(t.tab)}
-          data-agent-tab={t.tab}
+          aria-selected={selected === item.tab}
+          onClick={() => onSelect(item.tab)}
+          data-agent-tab={item.tab}
           className={cn(
             "-mb-px cursor-default border-b-2 border-transparent px-2 py-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:text-foreground",
-            selected === t.tab && "border-foreground text-foreground",
+            selected === item.tab && "border-foreground text-foreground",
           )}
         >
-          {t.label}
+          {item.label}
         </button>
       ))}
     </div>
@@ -473,33 +498,42 @@ function DetailBody({
   timeline: AgentTimeline;
   onOpenLink: (url: string) => void;
 }) {
+  const t = useT();
   if (!hasRun) {
     return (
-      <Centered title={agent?.state === "paused" ? `${agent.name} is paused` : "No runs yet"}>
+      <Centered title={agent?.state === "paused" ? t("agents.detail.paused_title", { name: agent.name }) : t("agents.detail.no_runs_title")}>
         {agent?.state === "paused"
-          ? `Its home is saved. Resume it to let it work in ${spaceLabel(agent.spaceName)} again.`
-          : `Runs show up here once ${agent?.name ?? "this agent"} starts working.`}
+          ? t("agents.detail.paused_body", { space: spaceLabel(agent.spaceName) })
+          : agent?.name
+            ? t("agents.detail.no_runs_body_named", { name: agent.name })
+            : t("agents.detail.no_runs_body")}
       </Centered>
     );
   }
   if (timeline.unsupported) {
     return (
-      <Centered title="The conversation isn't available here">
-        This version of the app can list runs but can't read what they wrote. {run?.reason ? `The run is ${run.status}: ${run.reason}.` : null}
+      <Centered title={t("agents.detail.unsupported_title")}>
+        {run?.reason ? t("agents.detail.unsupported_body_reason", { status: run.status, reason: run.reason }) : t("agents.detail.unsupported_body")}
       </Centered>
     );
   }
   if (timeline.error && timeline.items.length === 0) {
-    return <Centered title="Couldn't read this run">{timeline.error.message}</Centered>;
+    return <Centered title={t("agents.detail.read_failed_title")}>{timeline.error.message}</Centered>;
   }
   if (timeline.isLoading && timeline.items.length === 0) return <div className="flex-1" />;
   return <Timeline className="flex-1" timeline={timeline} onOpenLink={onOpenLink} footer={<RunFooter timeline={timeline} run={run} />} />;
 }
 
 function RunFooter({ timeline, run }: { timeline: AgentTimeline; run: AgentRunSummary | null }) {
+  const t = useT();
   const status = timeline.status ?? run?.status;
   if (status === "running") {
-    const doing = timeline.phase === "responding" ? "Writing" : timeline.phase === "tool" ? "Using tools" : "Working";
+    const doing =
+      timeline.phase === "responding"
+        ? t("agents.detail.phase_writing")
+        : timeline.phase === "tool"
+          ? t("agents.detail.phase_using_tools")
+          : t("agents.detail.phase_working");
     return (
       <p className="flex items-center gap-2 text-xs text-muted-foreground" role="status">
         <StatusDot tone="live" />
@@ -508,15 +542,15 @@ function RunFooter({ timeline, run }: { timeline: AgentTimeline; run: AgentRunSu
     );
   }
   if (status === "failed" || status === "crashed") {
+    const statusLabel = runStatusLabel(t, status);
     return (
       <p className="text-xs text-destructive" role="status">
-        {RUN_STATUS_LABEL[status]}
-        {run?.reason ? `: ${run.reason}` : null}
+        {run?.reason ? t("agents.detail.status_with_reason", { status: statusLabel, reason: run.reason }) : statusLabel}
       </p>
     );
   }
   if (status === "idle") {
-    return <p className="text-xs text-muted-foreground">Waiting for a follow-up.</p>;
+    return <p className="text-xs text-muted-foreground">{t("agents.detail.waiting_followup")}</p>;
   }
   return null;
 }

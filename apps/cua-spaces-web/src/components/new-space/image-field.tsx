@@ -6,6 +6,7 @@ import { type KeyboardEvent, useEffect, useRef } from "react";
 
 import type { ImageFieldView, WizardAction } from "@/bridge";
 import { Input } from "@/components/ui/input";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 const optionId = (ref: string) => `ns-image-${ref.replace(/[^a-z0-9]/gi, "-")}`;
@@ -27,6 +28,7 @@ export function ImageField({
   view: ImageFieldView;
   send: (action: WizardAction) => void;
 }) {
+  const t = useT();
   const list = useRef<HTMLDivElement>(null);
   // The list can reach past the dialog's scrolling body: bring it into view.
   useEffect(() => {
@@ -88,8 +90,8 @@ export function ImageField({
       <button
         type="button"
         data-image-toggle=""
-        aria-label="Show images"
-        title="Show images"
+        aria-label={t("new_space.image_field.show_images")}
+        title={t("new_space.image_field.show_images")}
         aria-expanded={view.open}
         // Keep the field's focus, so its blur does not close the list first.
         onMouseDown={(event) => event.preventDefault()}

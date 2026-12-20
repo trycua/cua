@@ -2,11 +2,13 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import { Checkbox } from "@/components/ui/checkbox";
+import { useT } from "@/i18n";
 import { DriverCard, DriverSummaries } from "./driver-card";
 import type { AgentsStep } from "./use-agents-step";
 
 /** The page's card: the agents, what goes in, the cua-driver card; then what was set up. */
 export function AgentsCard({ step }: { step: AgentsStep }) {
+  const t = useT();
   const { copy } = step;
   if (step.summaries) {
     return (
@@ -32,7 +34,7 @@ export function AgentsCard({ step }: { step: AgentsStep }) {
       <div className="border-t" />
       <label className="flex items-center gap-2 text-[13px]">
         <Checkbox checked={step.skills} disabled={step.busy} onCheckedChange={(on) => step.setSkills(Boolean(on))} />
-        {copy.agentsSkills} and {copy.agentsMcp}
+        {t("volume.agents.skills_and_mcp", { skills: copy.agentsSkills, mcp: copy.agentsMcp })}
       </label>
       <DriverCard checked={step.driver} onCheckedChange={step.setDriver} disabled={step.busy} />
       {step.error ? (

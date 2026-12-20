@@ -9,6 +9,7 @@
  */
 
 import type { DriverPermission } from "@/bridge/ops/driver";
+import { t } from "@/i18n";
 
 export interface PermissionWords {
   title: string;
@@ -17,8 +18,8 @@ export interface PermissionWords {
 
 export function permissionWords(id: DriverPermission["id"], appName: string): PermissionWords {
   return id === "screen"
-    ? { title: "See the screen", sub: `Screen Recording, given to ${appName}` }
-    : { title: "Use the mouse and keyboard", sub: `Accessibility, given to ${appName}` };
+    ? { title: t("onboarding.permissions.screen_title"), sub: t("onboarding.permissions.screen_sub", { appName }) }
+    : { title: t("onboarding.permissions.accessibility_title"), sub: t("onboarding.permissions.accessibility_sub", { appName }) };
 }
 
 export type PermissionState = NonNullable<DriverPermission["state"]>;
@@ -35,16 +36,16 @@ export function permissionState(p: Pick<DriverPermission, "granted" | "state">):
  */
 export function permissionStatus(p: Pick<DriverPermission, "granted" | "state">, waiting: boolean): { label: string; done: boolean; checking: boolean } | null {
   const state = permissionState(p);
-  if (state === "on") return { label: "On", done: true, checking: false };
-  if (waiting) return { label: "Waiting for the switch", done: false, checking: true };
-  if (state === "off") return { label: "Off", done: false, checking: false };
-  if (state === "absent") return { label: "Not in the list yet", done: false, checking: false };
+  if (state === "on") return { label: t("onboarding.permissions.status_on"), done: true, checking: false };
+  if (waiting) return { label: t("onboarding.permissions.status_waiting"), done: false, checking: true };
+  if (state === "off") return { label: t("onboarding.permissions.status_off"), done: false, checking: false };
+  if (state === "absent") return { label: t("onboarding.permissions.status_absent"), done: false, checking: false };
   return null;
 }
 
 /** What Allow does, under the rows; once both are on, that they are. */
 export function allowHint(appName: string, allGranted = false): string {
-  return allGranted ? "Both are on. Agents can use apps on this Mac." : `Allow opens System Settings. Turn on ${appName} there, then come back.`;
+  return allGranted ? t("onboarding.permissions.both_on") : t("onboarding.permissions.allow_hint", { appName });
 }
 
 /**
@@ -61,12 +62,12 @@ export function homeAppsRowShown(input: { os: string; available: boolean; allGra
 export function homeAppsRowLine(permissions: readonly Pick<DriverPermission, "granted">[]): string {
   const off = permissions.filter((p) => !p.granted).length;
   if (off === 0) return allowHint("", true);
-  return off === 1 ? "One switch in System Settings is still off." : "Two switches in System Settings are still off.";
+  return off === 1 ? t("onboarding.permissions.switches_off_one") : t("onboarding.permissions.switches_off_two");
 }
 
 /** Local Network, on a Mac that runs macOS Spaces: its row's words, the same wherever it shows. */
 export function localNetworkWords(appName: string): PermissionWords {
-  return { title: "Run macOS Spaces on this Mac", sub: `Local Network, given to ${appName}` };
+  return { title: t("onboarding.permissions.local_network_title"), sub: t("onboarding.permissions.local_network_sub", { appName }) };
 }
 
 /**
@@ -74,15 +75,15 @@ export function localNetworkWords(appName: string): PermissionWords {
  * Off once the person said no; nothing before Allow (nothing was checked, so nothing is known).
  */
 export function localNetworkStatus(input: { granted: boolean; waiting: boolean; denied: boolean }): { label: string; done: boolean; checking: boolean } | null {
-  if (input.granted) return { label: "On", done: true, checking: false };
-  if (input.waiting) return { label: "Waiting for your answer", done: false, checking: true };
-  if (input.denied) return { label: "Off", done: false, checking: false };
+  if (input.granted) return { label: t("onboarding.permissions.status_on"), done: true, checking: false };
+  if (input.waiting) return { label: t("onboarding.permissions.local_network_waiting"), done: false, checking: true };
+  if (input.denied) return { label: t("onboarding.permissions.status_off"), done: false, checking: false };
   return null;
 }
 
 /** The Local Network row's button: Allow makes macOS ask; once it said no, the button opens the settings instead. */
 export function localNetworkButton(denied: boolean): string {
-  return denied ? "Open Settings" : "Allow";
+  return denied ? t("onboarding.permissions.open_settings") : t("onboarding.permissions.allow");
 }
 
 /**
@@ -90,9 +91,7 @@ export function localNetworkButton(denied: boolean): string {
  * Plain words: macOS's own question says "find and connect to devices on your local network".
  */
 export function localNetworkNote(appName: string, denied: boolean): string {
-  return denied
-    ? `macOS Spaces can't start until you turn on ${appName} in System Settings, under Privacy & Security, Local Network.`
-    : `macOS Spaces run on a small network inside this Mac. After Allow, macOS asks if ${appName} can find devices on your local network. Click Allow there too.`;
+  return denied ? t("onboarding.permissions.local_network_denied_note", { appName }) : t("onboarding.permissions.local_network_note", { appName });
 }
 
 /** The first run's permissions step. */
@@ -115,15 +114,18 @@ export interface PermissionsStepView {
 /** "A", "A and B", "A, B and C". */
 export function listWords(items: readonly string[]): string {
   if (items.length <= 1) return items[0] ?? "";
-  return `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
+  return t("onboarding.list.and", { list: items.slice(0, -1).join(t("onboarding.list.separator")), last: items[items.length - 1]! });
 }
 
 /** The button and the line beside it, from the rows still off. */
 function stepPrimary(missing: PermissionsStepView["missing"]): Pick<PermissionsStepView, "primary" | "stillOff"> {
-  if (missing.length === 0) return { primary: { label: "Continue", white: true }, stillOff: null };
+  if (missing.length === 0) return { primary: { label: t("onboarding.permissions.continue"), white: true }, stillOff: null };
   return {
-    primary: { label: missing.length === 1 ? "Continue without it" : "Continue without them", white: false },
-    stillOff: `Still off: ${listWords(missing.map((m) => m.title))}`,
+    primary: {
+      label: missing.length === 1 ? t("onboarding.permissions.continue_without_one") : t("onboarding.permissions.continue_without_many"),
+      white: false,
+    },
+    stillOff: t("onboarding.permissions.still_off", { items: listWords(missing.map((m) => m.title)) }),
   };
 }
 
@@ -143,9 +145,9 @@ export function permissionsStepView(input: {
   const missing = off.map((id) => ({ id: String(id), title: permissionWords(id, input.appName).title }));
   if (ln === "none") {
     return {
-      title: `Let ${input.appName} see and use apps`,
-      line: "Agents can then use the apps on this Mac. Your own pointer never moves.",
-      note: input.allGranted ? allowHint(input.appName, true) : `${allowHint(input.appName)} You can also do this later on the Cua Driver page.`,
+      title: t("onboarding.permissions.step_title_apps", { appName: input.appName }),
+      line: t("onboarding.permissions.step_line_apps"),
+      note: input.allGranted ? allowHint(input.appName, true) : t("onboarding.permissions.step_note_driver_later", { appName: input.appName }),
       missing,
       ...stepPrimary(missing),
     };
@@ -153,12 +155,12 @@ export function permissionsStepView(input: {
   if (ln !== "on") missing.push({ id: "local-network", title: localNetworkWords(input.appName).title });
   const done = input.allGranted && ln === "on";
   return {
-    title: `Let ${input.appName} use this Mac`,
-    line: "Agents can then use the apps on this Mac, and macOS Spaces can run here. Your own pointer never moves.",
+    title: t("onboarding.permissions.step_title_mac", { appName: input.appName }),
+    line: t("onboarding.permissions.step_line_mac"),
     note: done
-      ? "All on. Agents can use apps on this Mac, and macOS Spaces can run here."
+      ? t("onboarding.permissions.all_on_mac")
       : ln === "on"
-        ? `${allowHint(input.appName)} You can also do this later on the Cua Driver page.`
+        ? t("onboarding.permissions.step_note_driver_later", { appName: input.appName })
         : localNetworkNote(input.appName, ln === "denied"),
     missing,
     ...stepPrimary(missing),
@@ -194,11 +196,11 @@ export function driverReadiness(input: { permissions: { available: boolean; allG
 export function readinessLede(readiness: Exclude<DriverReadiness, "ready">, appName: string, problem: string | null): string {
   switch (readiness) {
     case "permissions":
-      return `Turn on two switches for ${appName} in System Settings.`;
+      return t("onboarding.permissions.readiness_permissions", { appName });
     case "starting":
-      return "Cua Driver is starting. This takes a few seconds.";
+      return t("onboarding.permissions.readiness_starting");
     case "driver":
-      return `${problem ?? "Cua Driver isn't running."} Repair starts it again.`;
+      return problem ? t("onboarding.permissions.readiness_driver_problem", { problem }) : t("onboarding.permissions.readiness_driver");
   }
 }
 
@@ -220,27 +222,37 @@ export function repairOutcome(after: {
   lastError: string | null;
   lastTest: { passed: boolean; failure: string | null } | null;
 }): RepairOutcome {
-  const app = after.appName ?? "Cua Spaces";
+  const app = after.appName ?? t("common.app_name");
   const missing = after.permissions.find((p) => !p.granted);
   if (missing) {
     const words = permissionWords(missing.id, app);
     return {
       kind: "permission",
-      title: "One switch is still off",
-      description: `${words.title} is off. In System Settings, turn on ${app}, then come back.`,
+      title: t("onboarding.permissions.repair_switch_off_title"),
+      description: t("onboarding.permissions.repair_switch_off_description", { permission: words.title, appName: app }),
       settingsUrl: missing.settingsUrl,
     };
   }
   if (after.state === "ready" && (!after.lastTest || after.lastTest.passed)) {
-    return { kind: "ok", title: "Cua Driver is ready", description: "Start a new Claude Code or Codex session to use it." };
+    return {
+      kind: "ok",
+      title: t("onboarding.permissions.repair_ready_title"),
+      description: t("onboarding.permissions.repair_ready_description"),
+    };
   }
   if (after.state === "paused") {
-    return { kind: "failed", title: "Cua Driver is off", description: "Agents can't use apps on this Mac. Turn on Let agents use apps, then Repair." };
+    return {
+      kind: "failed",
+      title: t("onboarding.permissions.repair_paused_title"),
+      description: t("onboarding.permissions.repair_paused_description"),
+    };
   }
-  const reason = after.lastError ?? after.lastTest?.failure ?? "Cua Driver isn't answering.";
+  const reason = after.lastError ?? after.lastTest?.failure;
   return {
     kind: "failed",
-    title: "Cua Driver still isn't working",
-    description: `${reason.replace(/\.$/, "")}. Quit and reopen ${app}, then try Repair again.`,
+    title: t("onboarding.permissions.repair_failed_title"),
+    description: reason
+      ? t("onboarding.permissions.repair_failed_reason", { reason: reason.replace(/\.$/, ""), appName: app })
+      : t("onboarding.permissions.repair_failed_default", { appName: app }),
   };
 }

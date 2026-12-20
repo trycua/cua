@@ -9,9 +9,10 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogPopup, DialogTitle } from "@/components/ui/dialog";
 import { PromptBox } from "@/components/ui/prompt-box";
 import { toast } from "@/components/ui/toast";
+import { t as tr, useT } from "@/i18n";
 
 /** What to ask the agent: one request that works in a Space with nothing else set up. */
-export const runAgentPrompt = (spaceName: string) => `Open the Cua Space "${spaceName}" and tell me what's on its screen.`;
+export const runAgentPrompt = (spaceName: string) => tr("agents.run.default_prompt", { space: spaceName });
 
 /**
  * "Run an agent here": the shortest way from a ready Space to an agent
@@ -35,6 +36,7 @@ export function RunAgentDialog({
   onConnected?: () => void;
   /** The request to show; the default only looks at the screen. */ prompt?: string;
 }) {
+  const t = useT();
   const { agentSetup, configureAgents } = useAgents();
   const navigate = useNavigate();
   const [rows, setRows] = useState<AgentSetupRow[] | null>(null);
@@ -57,7 +59,7 @@ export function RunAgentDialog({
 
   const ready = (rows ?? []).filter((r) => r.configured);
   const pending = (rows ?? []).filter((r) => r.installed && !r.configured);
-  const prompt = asked ?? runAgentPrompt(space.name);
+  const prompt = asked ?? t("agents.run.default_prompt", { space: space.name });
   const first = ready[0];
   const toSet = pending[0];
 
@@ -68,7 +70,7 @@ export function RunAgentDialog({
         setRows(r);
         if (r.some((x) => x.configured)) onConnected?.();
       })
-      .catch((e: unknown) => toast("Couldn't connect your agent", { description: e instanceof Error ? e.message : String(e) }))
+      .catch((e: unknown) => toast(t("agents.run.connect_failed"), { description: e instanceof Error ? e.message : String(e) }))
       .finally(() => setBusy(false));
   };
   // The prompt box copies; this is what follows a copy (and "Copy and see Agents" copies too).
@@ -86,19 +88,27 @@ export function RunAgentDialog({
         className="top-[12vh] w-[min(520px,calc(100vw-2rem))] bg-popover"
       >
         <div className="px-6 pt-5 pb-6">
-          <DialogTitle className="text-[15px] font-semibold">Run an agent in {space.name}</DialogTitle>
+          <DialogTitle className="text-[15px] font-semibold">{t("agents.run.title", { space: space.name })}</DialogTitle>
           {rows === null ? (
-            <DialogDescription className="mt-3 text-[13px] text-muted-foreground">Looking for your agents…</DialogDescription>
+            <DialogDescription className="mt-3 text-[13px] text-muted-foreground">{t("agents.run.looking")}</DialogDescription>
           ) : first ? (
             <>
               <DialogDescription className="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
-                {first.name} is connected. Open it, paste this, and watch it work in {space.name}.
+                {t("agents.run.ready_description", { agent: first.name, space: space.name })}
               </DialogDescription>
-              <PromptBox className="mt-4" id="run-agent-prompt" aria-label="Prompt" data-run-agent-prompt="" value={prompt} copied={copied} onCopy={copy} />
-              <p className="mt-3 text-xs text-muted-foreground">If {first.name} was already open, restart it first so it can see Cua.</p>
+              <PromptBox
+                className="mt-4"
+                id="run-agent-prompt"
+                aria-label={t("agents.run.prompt_label")}
+                data-run-agent-prompt=""
+                value={prompt}
+                copied={copied}
+                onCopy={copy}
+              />
+              <p className="mt-3 text-xs text-muted-foreground">{t("agents.run.restart_note", { agent: first.name })}</p>
               <div className="mt-5 flex justify-end gap-2">
                 <Button variant="secondary" onClick={() => onOpenChange(false)}>
-                  Close
+                  {t("agents.run.close")}
                 </Button>
                 <Button
                   data-run-agent-watch=""
@@ -108,14 +118,14 @@ export function RunAgentDialog({
                     void navigate({ to: "/agents/all" });
                   }}
                 >
-                  Copy and see Agents
+                  {t("agents.run.copy_and_see")}
                 </Button>
               </div>
             </>
           ) : toSet ? (
             <>
               <DialogDescription className="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
-                Connect {toSet.name} to Cua first. It takes a few seconds.
+                {t("agents.run.setup_description", { agent: toSet.name })}
               </DialogDescription>
               <ul className="mt-4 divide-y rounded-lg border">
                 {pending.map((r) => (
@@ -126,21 +136,19 @@ export function RunAgentDialog({
               </ul>
               <div className="mt-5 flex justify-end gap-2">
                 <Button variant="secondary" onClick={() => onOpenChange(false)}>
-                  Not now
+                  {t("agents.run.not_now")}
                 </Button>
                 <Button data-run-agent-setup="" disabled={busy} onClick={setUp}>
-                  {busy ? "Connecting…" : pending.length === 1 ? `Connect ${toSet.name}` : "Connect these agents"}
+                  {busy ? t("agents.run.connecting") : pending.length === 1 ? t("agents.run.connect_one", { agent: toSet.name }) : t("agents.run.connect_many")}
                 </Button>
               </div>
             </>
           ) : (
             <>
-              <DialogDescription className="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
-                We couldn't find an agent such as Claude Code or Codex on this computer. Install one, then come back here. Or connect one by hand.
-              </DialogDescription>
+              <DialogDescription className="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">{t("agents.run.none_description")}</DialogDescription>
               <div className="mt-5 flex justify-end gap-2">
                 <Button variant="secondary" onClick={() => onOpenChange(false)}>
-                  Close
+                  {t("agents.run.close")}
                 </Button>
                 {onManual ? (
                   <Button
@@ -149,7 +157,7 @@ export function RunAgentDialog({
                       onManual();
                     }}
                   >
-                    Show me how
+                    {t("agents.run.show_me_how")}
                   </Button>
                 ) : null}
               </div>

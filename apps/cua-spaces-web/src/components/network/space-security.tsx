@@ -14,9 +14,10 @@ import { FactRow } from "@/components/space-detail/facts";
 import { GroupedSection } from "@/components/ui/grouped";
 import { Select } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
+import { t, useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
-import { CLIPBOARD_TEXT, VOLUME_TEXT, exitLabel, networkSummary } from "./presets";
+import { clipboardText, exitLabel, networkSummary, volumeText } from "./presets";
 import { openNetworkSheet, useNetworkPreview } from "./use-network";
 
 /**
@@ -25,15 +26,16 @@ import { openNetworkSheet, useNetworkPreview } from "./use-network";
  * shows (the Network sheet has the same line under Exit through).
  */
 export function ExitDownNotice({ spaceId }: { spaceId: string }) {
+  const t = useT();
   const s = useNetworkPreview()?.get(spaceId);
   const exit = s?.topology?.exit;
   if (!s || exit?.state !== "unreachable") return null;
   return (
     <div role="status" data-network-exit-down-more="" className="mb-6 flex items-center gap-2.5 rounded-lg bg-warning/10 py-2 pr-1.5 pl-3 text-[13px]">
       <ShieldAlertIcon className="size-4 shrink-0 text-warning" />
-      <span className="min-w-0 flex-1">{exitLabel(s.network.via, s.topology?.members)} isn't reachable, so this Space has no internet until it's back.</span>
+      <span className="min-w-0 flex-1">{t("network.exit.unreachable", { label: exitLabel(s.network.via, s.topology?.members) })}</span>
       <Button size="sm" variant="ghost" onClick={() => openNetworkSheet(spaceId)}>
-        Change exit
+        {t("network.security.change_exit")}
       </Button>
     </div>
   );
@@ -41,34 +43,38 @@ export function ExitDownNotice({ spaceId }: { spaceId: string }) {
 
 /** "Part of research-swarm", for a child Space. */
 export function ParentLine({ spaceId }: { spaceId: string }) {
+  const t = useT();
   const s = useNetworkPreview()?.get(spaceId);
-  return s?.parent ? <span data-space-parent={s.parent.name}>Part of {s.parent.name}</span> : null;
+  return s?.parent ? <span data-space-parent={s.parent.name}>{t("network.security.part_of", { name: s.parent.name })}</span> : null;
 }
 
 /** "db.swarm on Studio computer": one plain line for the members of this Space's tree that run on your other computers. */
 export function machinesLine(remote: readonly { name: string; machine: string }[]): string {
   const byMachine = new Map<string, string[]>();
   for (const r of remote) byMachine.set(r.machine, [...(byMachine.get(r.machine) ?? []), r.name]);
-  return [...byMachine].map(([machine, names]) => `${names.join(", ")} on ${machine}`).join("; ");
+  return [...byMachine].map(([machine, names]) => t("network.security.on_machine", { names: names.join(", "), machine })).join("; ");
 }
 
 /** More's Details row for members of the tree on other computers; nothing when they all run here. */
 export function RunsOnMachinesRow({ spaceId }: { spaceId: string }) {
+  const t = useT();
   const remote = useNetworkPreview()?.get(spaceId)?.topology?.remote;
   if (!remote?.length) return null;
   // The row names the machines; hovering it lists which member runs where.
   const machines = [...new Set(remote.map((r) => r.machine))].join(", ");
-  return <FactRow fact={{ label: "On other computers", value: machines, help: machinesLine(remote) }} />;
+  return <FactRow fact={{ label: t("network.security.on_other_computers"), value: machines, help: machinesLine(remote) }} />;
 }
 
 /** The rail's one top-level row: Network (Volume and Clipboard live under More). */
 export function NetworkRow({ spaceId }: { spaceId: string }) {
   const s = useNetworkPreview()?.get(spaceId);
   if (!s) return null;
-  return <NetworkButton spaceId={spaceId} summary={networkSummary(s.network)} />;
+  return <NetworkButton spaceId={spaceId} network={s.network} />;
 }
 
-function NetworkButton({ spaceId, summary }: { spaceId: string; summary: string }) {
+function NetworkButton({ spaceId, network }: { spaceId: string; network: Parameters<typeof networkSummary>[0] }) {
+  const t = useT();
+  const summary = networkSummary(network, t);
   return (
     <button
       type="button"
@@ -76,7 +82,7 @@ function NetworkButton({ spaceId, summary }: { spaceId: string; summary: string 
       onClick={() => openNetworkSheet(spaceId)}
       className="flex h-8 w-full cursor-default items-center justify-between gap-3 rounded-lg px-2 text-[13px] outline-none hover:bg-accent focus-visible:bg-accent"
     >
-      <span className="shrink-0 text-muted-foreground">Network</span>
+      <span className="shrink-0 text-muted-foreground">{t("network.security.network")}</span>
       <span className="flex min-w-0 items-center gap-1">
         <span className="truncate" title={summary}>
           {summary}
@@ -89,6 +95,7 @@ function NetworkButton({ spaceId, summary }: { spaceId: string; summary: string 
 
 /** More's "Access" group: Network (opens its sheet), then Volume and Clipboard, each changeable here. */
 export function SecurityRows({ spaceId, className }: { spaceId: string; className?: string }) {
+  const t = useT();
   const store = useNetworkPreview();
   const s = store?.get(spaceId);
   // Shown at once; the host's answer follows (a host without the setting
@@ -96,20 +103,21 @@ export function SecurityRows({ spaceId, className }: { spaceId: string; classNam
   const [volume, setVolume] = useState<VolumeScope | null>(null);
   const [clipboard, setClipboard] = useState<ClipboardMode | null>(null);
   if (!s) return null;
-  const volumeOptions = (["own-folder", "off"] as const).map((v) => ({ value: v, label: VOLUME_TEXT[v] }));
-  const clipboardOptions = (["viewing", "ask", "off"] as const).map((v) => ({ value: v, label: CLIPBOARD_TEXT[v] }));
+  const volumeOptions = (["own-folder", "off"] as const).map((v) => ({ value: v, label: volumeText(v, t) }));
+  const clipboardOptions = (["viewing", "ask", "off"] as const).map((v) => ({ value: v, label: clipboardText(v, t) }));
+  const summary = networkSummary(s.network, t);
   return (
-    <GroupedSection title="Access" data-security-rows="" className={className}>
+    <GroupedSection title={t("network.security.access")} data-security-rows="" className={className}>
       <button
         type="button"
         data-network-row=""
         onClick={() => openNetworkSheet(spaceId)}
         className="flex min-h-10 w-full cursor-default items-center justify-between gap-6 px-4 py-2 text-[13px] outline-none hover:bg-accent/50 focus-visible:bg-accent/50"
       >
-        <span className="shrink-0 text-muted-foreground">Network</span>
+        <span className="shrink-0 text-muted-foreground">{t("network.security.network")}</span>
         <span className="flex min-w-0 items-center gap-1">
-          <span className="truncate" title={networkSummary(s.network)}>
-            {networkSummary(s.network)}
+          <span className="truncate" title={summary}>
+            {summary}
           </span>
           <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
         </span>
@@ -121,17 +129,17 @@ export function SecurityRows({ spaceId, className }: { spaceId: string; classNam
           onClick={() => openNetworkSheet(spaceId)}
           className="flex min-h-10 w-full cursor-default items-center justify-between gap-6 px-4 py-2 text-[13px] outline-none hover:bg-accent/50 focus-visible:bg-accent/50"
         >
-          <span className="shrink-0 text-muted-foreground">Exit through</span>
+          <span className="shrink-0 text-muted-foreground">{t("network.exit.heading")}</span>
           <span className={cn("flex min-w-0 items-center gap-1", s.topology?.exit?.state === "unreachable" && "text-warning")}>
-            <span className="truncate">{exitLabel(s.network.via, s.topology?.members)}</span>
+            <span className="truncate">{exitLabel(s.network.via, s.topology?.members, t)}</span>
             <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
           </span>
         </button>
       ) : null}
       <div data-security-fact="Volume" className="flex min-h-10 items-center justify-between gap-6 px-4 py-1.5 text-[13px]">
-        <span className="shrink-0 text-muted-foreground">Volume</span>
+        <span className="shrink-0 text-muted-foreground">{t("network.security.volume")}</span>
         <Select
-          aria-label="Volume"
+          aria-label={t("network.security.volume")}
           className="h-7 min-w-44"
           value={volume ?? (s.volume === "off" ? "off" : "own-folder")}
           options={volumeOptions}
@@ -142,9 +150,9 @@ export function SecurityRows({ spaceId, className }: { spaceId: string; classNam
         />
       </div>
       <div data-security-fact="Clipboard" className="flex min-h-10 items-center justify-between gap-6 px-4 py-1.5 text-[13px]">
-        <span className="shrink-0 text-muted-foreground">Clipboard</span>
+        <span className="shrink-0 text-muted-foreground">{t("network.security.clipboard")}</span>
         <Select
-          aria-label="Clipboard"
+          aria-label={t("network.security.clipboard")}
           className="h-7 min-w-44"
           value={clipboard ?? s.clipboard}
           options={clipboardOptions}
@@ -160,6 +168,7 @@ export function SecurityRows({ spaceId, className }: { spaceId: string; classNam
 
 /** A connection the Space tried and the settings blocked: one calm line under the header. */
 export function BlockedNotice({ spaceId }: { spaceId: string }) {
+  const t = useT();
   const store = useNetworkPreview();
   const b = store?.notice(spaceId);
   if (!store || !b) return null;
@@ -169,16 +178,13 @@ export function BlockedNotice({ spaceId }: { spaceId: string }) {
   return (
     <div role="status" data-network-blocked="" className="mx-5 mb-1 flex items-center gap-2.5 rounded-lg bg-warning/10 py-1.5 pr-1.5 pl-3 text-[13px]">
       <ShieldAlertIcon className="size-4 shrink-0 text-warning" />
-      <span className="min-w-0 flex-1 truncate">
-        Blocked: this Space can't reach {what}
-        {port ? ` (port ${port})` : ""}.
-      </span>
+      <span className="min-w-0 flex-1 truncate">{port ? t("network.blocked.notice_port", { what, port }) : t("network.blocked.notice", { what })}</span>
       <Button size="sm" variant="ghost" data-network-blocked-change="" onClick={() => openNetworkSheet(spaceId)}>
-        Change network settings
+        {t("network.security.change_settings")}
       </Button>
       <button
         type="button"
-        aria-label="Dismiss"
+        aria-label={t("network.security.dismiss")}
         onClick={() => store.dismissNotice(spaceId)}
         className="inline-flex size-7 shrink-0 cursor-default items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
       >
@@ -191,6 +197,7 @@ export function BlockedNotice({ spaceId }: { spaceId: string }) {
 /** Once after the update that moved an existing Space to the new default:
  * what changed, in plain words, and where to change it. */
 export function NetworkNotice({ spaceId }: { spaceId: string }) {
+  const t = useT();
   const store = useNetworkPreview();
   const s = store?.get(spaceId);
   if (!store || !s?.noticePending) return null;
@@ -198,7 +205,7 @@ export function NetworkNotice({ spaceId }: { spaceId: string }) {
   return (
     <div role="status" data-network-notice="" className="mx-5 mb-1 flex items-center gap-2.5 rounded-lg bg-muted py-1.5 pr-1.5 pl-3 text-[13px]">
       <ShieldIcon className="size-4 shrink-0 text-muted-foreground" />
-      <span className="min-w-0 flex-1 truncate">This Space now reaches the internet only. It can't reach this computer or your local network.</span>
+      <span className="min-w-0 flex-1 truncate">{t("network.notice.internet_only")}</span>
       <Button
         size="sm"
         variant="ghost"
@@ -208,11 +215,11 @@ export function NetworkNotice({ spaceId }: { spaceId: string }) {
           openNetworkSheet(spaceId);
         }}
       >
-        Change network settings
+        {t("network.security.change_settings")}
       </Button>
       <button
         type="button"
-        aria-label="Dismiss"
+        aria-label={t("network.security.dismiss")}
         onClick={ack}
         className="inline-flex size-7 shrink-0 cursor-default items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
       >
@@ -236,6 +243,7 @@ export function WithClipboardPrompt({ spaceId, spaceName, children }: { spaceId:
 
 /** The Space copied text while you watch: paste it on this computer? Anchored at the stream's top edge. */
 export function ClipboardPrompt({ spaceId, spaceName }: { spaceId: string; spaceName: string }) {
+  const t = useT();
   const store = useNetworkPreview();
   const offer = store?.clipboardOffer(spaceId);
   if (!store || !offer) return null;
@@ -244,27 +252,27 @@ export function ClipboardPrompt({ spaceId, spaceName }: { spaceId: string; space
     <div className="pointer-events-none absolute inset-x-0 top-3 z-10 flex justify-center px-4">
       <div
         role="dialog"
-        aria-label="Clipboard"
+        aria-label={t("network.security.clipboard")}
         data-clipboard-prompt=""
         // design-ok: a popover floating over the stream, as the app's menus
         className="glass pointer-events-auto flex items-center gap-3 rounded-lg border py-1.5 pr-1.5 pl-3.5 text-[13px] shadow-float"
       >
         <span className="min-w-0">
-          {spaceName} copied text. Paste it on your computer?
+          {t("network.clipboard.prompt", { spaceName })}
           <button
             type="button"
             data-clipboard-always=""
             onClick={answer}
             className="ml-2 cursor-default text-xs text-brand-strong outline-none hover:underline"
           >
-            Always while I'm viewing
+            {t("network.clipboard.always_viewing")}
           </button>
         </span>
         <Button size="sm" variant="secondary" onClick={answer}>
-          Not now
+          {t("network.clipboard.not_now")}
         </Button>
         <Button size="sm" data-clipboard-allow="" onClick={answer}>
-          Allow once
+          {t("network.clipboard.allow_once")}
         </Button>
       </div>
     </div>

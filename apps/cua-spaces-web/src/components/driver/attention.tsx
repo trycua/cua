@@ -3,6 +3,7 @@
 
 import type { DriverStatus } from "@/bridge";
 import { Tooltip } from "@/components/ui/tooltip";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 import { driverAttention, type DriverAttention } from "./copy";
@@ -19,7 +20,8 @@ const DOT: Record<DriverAttention["kind"], string> = {
  * style, `state-dot.tsx`); nothing while it works.
  */
 export function DriverAttentionLabel({ status, className }: { status: DriverStatus | null; className?: string }) {
-  const attention = status ? driverAttention(status) : null;
+  const t = useT();
+  const attention = status ? driverAttention(status, t) : null;
   if (!attention) return null;
   return (
     <Tooltip content={attention.tip} side="right">

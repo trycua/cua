@@ -10,6 +10,7 @@ import { EmptyState, Page, PageHeader } from "@/components/page";
 import { StorageSection } from "@/components/settings/storage-section";
 import { Button } from "@/components/ui/button";
 import { GroupedSection, SectionHeading } from "@/components/ui/grouped";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { volumeUnavailableNote } from "@/lib/volume-notes";
 
@@ -23,14 +24,15 @@ export const Route = createFileRoute("/volume/")({ component: VolumePage });
  * experiment on.
  */
 function VolumePage() {
+  const t = useT();
   const experiments = useExperimentFlags();
   const pinned = Boolean(useVolumePins().volume);
   if (!pinned && experiments && !experiments.cuaVolume) {
     return (
       <Page className="max-w-3xl">
-        <PageHeader title="Volume" />
-        <EmptyState icon={<HardDriveIcon />} title="Cua Volume is off">
-          It's an experiment for now. Turn it on in Settings, Advanced.
+        <PageHeader title={t("volume.page.title")} />
+        <EmptyState icon={<HardDriveIcon />} title={t("volume.off.title")}>
+          {t("volume.off.body")}
         </EmptyState>
       </Page>
     );
@@ -39,6 +41,7 @@ function VolumePage() {
 }
 
 function VolumeBody() {
+  const t = useT();
   const { view, unsupported, act, spaceErrors } = useVolume();
 
   if (!view) return <div className="h-full" aria-busy="true" />;
@@ -46,8 +49,8 @@ function VolumeBody() {
     return (
       <Page className="max-w-3xl">
         <PageHeader title={view.title} />
-        <EmptyState icon={<HardDriveIcon />} title="Not available here">
-          This window can't reach Cua Volume yet. Open it from the Cua Spaces app.
+        <EmptyState icon={<HardDriveIcon />} title={t("volume.unavailable.title")}>
+          {t("volume.unavailable.body")}
         </EmptyState>
       </Page>
     );
@@ -106,7 +109,7 @@ function VolumeBody() {
         </Section>
 
         {spaceErrors.length > 0 ? (
-          <Section title="Spaces without Cua Volume" kind="space-errors">
+          <Section title={t("volume.space_errors.title")} kind="space-errors">
             {spaceErrors.map((e) => (
               <div key={e.space} className="px-4 py-2.5" data-drive-space-error={e.space}>
                 <p className="truncate text-[13px] font-medium">{e.space}</p>

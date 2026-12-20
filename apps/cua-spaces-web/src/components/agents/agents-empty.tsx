@@ -4,22 +4,21 @@
 import { useNavigate } from "@tanstack/react-router";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { useEffect, useState } from "react";
+import { Trans } from "react-i18next";
 
 import { useAgents, type AgentSetupRow } from "@/bridge";
 import { HarnessMark } from "@/components/agents/harness-mark";
 import { Button } from "@/components/ui/button";
+import { t as tr, useT } from "@/i18n";
 import { thisComputerText } from "@/lib/host-labels";
 
-const MAIN_PROMPT = "Reproduce the crash from issue #4821 on a fresh Windows 11 Space and show me a recording.";
-const MORE_PROMPTS = [
-  "Run our tests on Ubuntu and macOS at the same time and tell me which ones fail.",
-  "Check that the installer works on a clean Windows computer.",
-];
-
 /** "Claude Code, Codex and Cursor". */
-export function nameList(names: string[]): string {
+export function nameList(names: string[], translate: typeof tr = tr): string {
   if (names.length <= 1) return names[0] ?? "";
-  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+  return translate("agents.empty.list_last", {
+    init: names.slice(0, -1).join(translate("agents.empty.list_separator")),
+    last: names[names.length - 1]!,
+  });
 }
 
 /**
@@ -29,6 +28,7 @@ export function nameList(names: string[]): string {
  * try); or no coding app found.
  */
 export function AgentsEmpty() {
+  const t = useT();
   const { agentSetup } = useAgents();
   const navigate = useNavigate();
   const [rows, setRows] = useState<AgentSetupRow[] | null>(null);
@@ -50,6 +50,8 @@ export function AgentsEmpty() {
   const ready = installed.filter((r) => r.configured);
   const todo = installed.filter((r) => !r.configured);
   const state = installed.length === 0 ? "none" : ready.length === 0 ? "setup" : "ready";
+  const mainPrompt = t("agents.empty.prompt_main");
+  const morePrompts = [t("agents.empty.prompt_more_tests"), t("agents.empty.prompt_more_installer")];
 
   // Connecting is its switch in Settings, Connections: open it at the first app waiting for Cua.
   const openConnectors = (agent?: string) => void navigate({ to: "/settings/connections", search: { app: agent } });
@@ -58,14 +60,21 @@ export function AgentsEmpty() {
     <div className="mx-auto flex w-full max-w-xl flex-col items-center pt-8 text-center" data-agents-empty={state}>
       <img src="/cua-key-128.png" alt="" className="size-24" />
       <h2 className="mt-6 text-[22px] font-semibold tracking-[-0.01em]">
-        {state === "ready" ? "Ask an agent to work in a Space" : state === "setup" ? "Your agents can't use Cua yet" : "No coding app found yet"}
+        {state === "ready" ? t("agents.empty.ready_title") : state === "setup" ? t("agents.empty.setup_title") : t("agents.empty.none_title")}
       </h2>
       <p className="mt-3 text-[15px] leading-relaxed text-muted-foreground">
         {state === "ready"
-          ? "Open Claude Code, Codex or Cursor and ask it for something that needs a clean computer. It makes the Space, works in it and shows you the result here."
+          ? t("agents.empty.ready_body")
           : state === "setup"
-            ? `${nameList(todo.map((r) => r.name))} ${todo.length === 1 ? "is" : "are"} on ${thisComputerText()}. Let ${todo.length === 1 ? "it" : "them"} use Cua, then ask one to work in a Space.`
-            : "Install Claude Code, Codex or Cursor and Cua will notice. Spaces work without one."}
+            ? t("agents.empty.setup_body", {
+                count: todo.length,
+                names: nameList(
+                  todo.map((r) => r.name),
+                  t,
+                ),
+                computer: thisComputerText(),
+              })
+            : t("agents.empty.none_body")}
       </p>
       {state === "setup" ? (
         <>
@@ -75,34 +84,39 @@ export function AgentsEmpty() {
             ))}
           </div>
           <Button size="lg" className="mt-4" onClick={() => openConnectors(todo[0]?.agent)} data-agents-setup>
-            Open Connectors
+            {t("agents.empty.open_connectors")}
           </Button>
         </>
       ) : null}
       {state !== "none" ? (
         <>
           <div className="mt-8 w-full">
-            {state === "setup" ? <p className="mb-3 text-[13px] text-muted-foreground">Then try</p> : null}
-            <CopyPrompt text={MAIN_PROMPT} large={state === "ready"} />
+            {state === "setup" ? <p className="mb-3 text-[13px] text-muted-foreground">{t("agents.empty.then_try")}</p> : null}
+            <CopyPrompt text={mainPrompt} large={state === "ready"} />
           </div>
           {state === "ready" ? (
             <div className="mt-6 flex w-full flex-col gap-3">
-              <p className="text-[13px] text-muted-foreground">Or try</p>
-              {MORE_PROMPTS.map((p) => (
+              <p className="text-[13px] text-muted-foreground">{t("agents.empty.or_try")}</p>
+              {morePrompts.map((p) => (
                 <CopyPrompt key={p} text={p} />
               ))}
             </div>
           ) : null}
           <p className="mt-8 max-w-sm text-[13px] text-muted-foreground">
             {state === "ready" ? (
-              <>
-                {nameList(ready.map((r) => r.name))} can use Cua.{" "}
-                <button type="button" className="text-brand-strong hover:underline" onClick={() => openConnectors()}>
-                  Manage
-                </button>
-              </>
+              <Trans
+                i18nKey="agents.empty.ready_footer"
+                ns="agents"
+                values={{
+                  names: nameList(
+                    ready.map((r) => r.name),
+                    t,
+                  ),
+                }}
+                components={{ action: <button type="button" className="text-brand-strong hover:underline" onClick={() => openConnectors()} /> }}
+              />
             ) : (
-              "Cua adds itself to each app's settings and leaves the rest alone. You can turn it off in Settings."
+              t("agents.empty.setup_footer")
             )}
           </p>
         </>
@@ -112,6 +126,7 @@ export function AgentsEmpty() {
 }
 
 function CopyPrompt({ text, large }: { text: string; large?: boolean }) {
+  const t = useT();
   const [copied, setCopied] = useState(false);
   return (
     <div data-agent-prompt="" className="flex min-h-12 items-center gap-3 rounded-xl border bg-card px-4 py-3 text-left shadow-xs">
@@ -119,7 +134,7 @@ function CopyPrompt({ text, large }: { text: string; large?: boolean }) {
       <Button
         size="icon"
         variant="ghost"
-        aria-label={copied ? "Copied" : "Copy this prompt"}
+        aria-label={copied ? t("agents.empty.copied") : t("agents.empty.copy_prompt")}
         onClick={() => {
           void navigator.clipboard?.writeText(text).then(() => {
             setCopied(true);

@@ -4,12 +4,14 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowDownCircleIcon, EllipsisIcon, LoaderCircleIcon, PictureInPicture2Icon, PowerIcon, Trash2Icon, UserPlusIcon } from "lucide-react";
 import type { ReactNode } from "react";
+import { Trans } from "react-i18next";
 
 import type { SpaceOs } from "@/bridge";
 import { OsIcon } from "@/components/os-icon";
 import { Button } from "@/components/ui/button";
 import { Menu, type MenuItem } from "@/components/ui/menu";
 import { Tooltip } from "@/components/ui/tooltip";
+import { useT } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 export interface HeaderAction {
@@ -80,6 +82,7 @@ function PowerButton({ power }: { power: HeaderPower }) {
  * mark, its name and where it runs), its icon actions, then Teleport and
  * Share. A hairline under it spans the page. */
 export function SpaceHeader(p: SpaceHeaderProps) {
+  const t = useT();
   const more: MenuItem[] = [
     ...(p.computerSettings ? [{ label: p.computerSettings.label, onSelect: p.computerSettings.onClick }] : []),
     ...(p.dismiss ? [{ label: p.dismiss.label, onSelect: p.dismiss.onClick, destructive: true }] : []),
@@ -96,14 +99,20 @@ export function SpaceHeader(p: SpaceHeaderProps) {
           </h1>
           {p.childOf ? (
             <p data-child-of={p.childOf.id} className="mt-0.5 text-xs text-muted-foreground">
-              Child of{" "}
-              <Link
-                to="/spaces/$spaceId"
-                params={{ spaceId: p.childOf.id }}
-                className="cursor-default font-medium text-foreground outline-none hover:underline focus-visible:underline"
-              >
-                {p.childOf.name}
-              </Link>
+              <Trans
+                i18nKey="space_detail.header.child_of"
+                ns="space_detail"
+                values={{ name: p.childOf.name }}
+                components={{
+                  parent: (
+                    <Link
+                      to="/spaces/$spaceId"
+                      params={{ spaceId: p.childOf.id }}
+                      className="cursor-default font-medium text-foreground outline-none hover:underline focus-visible:underline"
+                    />
+                  ),
+                }}
+              />
             </p>
           ) : null}
           <div className="[&>p]:mt-0.5">{p.place}</div>
@@ -145,7 +154,7 @@ export function SpaceHeader(p: SpaceHeaderProps) {
             <Menu
               items={more}
               trigger={
-                <Button variant="ghost" size="icon" aria-label="More actions" data-header-more="" className={bare}>
+                <Button variant="ghost" size="icon" aria-label={t("space_detail.header.more_actions")} data-header-more="" className={bare}>
                   <EllipsisIcon />
                 </Button>
               }

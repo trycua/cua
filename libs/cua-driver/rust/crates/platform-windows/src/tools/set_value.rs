@@ -79,6 +79,18 @@ impl Tool for SetValueTool {
             Err(e) => return e,
         };
         let (index, window_id, admitted) = resolved.into_parts(None);
+        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+        if let (Some(hwnd), Some(_), Some(elem)) = (window_id, index, admitted.as_ref()) {
+            if elem.is_uia()
+                && delivery.is_background()
+                && crate::input::delivery::chromium_window_is_occluded(hwnd)
+            {
+                return crate::input::delivery::background_occluded_chromium_error(
+                    hwnd,
+                    "set_value",
+                );
+            }
+        }
         if let Some(refusal) = super::impl_::refuse_if_disabled(pid, &admitted, "set_value").await {
             return refusal;
         }
@@ -96,16 +108,11 @@ impl Tool for SetValueTool {
         // the target makes that a no-op while the value is still set, so a
         // background SetValue can't steal the user's foreground. Held across the
         // whole write. (No-op for delivery_mode:"foreground".)
-        let _noact = match super::impl_::background_guard(
-            Some(hwnd),
-            crate::input::delivery::DeliveryMode::from_args(&args)
-                != crate::input::delivery::DeliveryMode::Foreground,
-        )
-        .await
-        {
-            Ok(guard) => guard,
-            Err(refusal) => return refusal,
-        };
+        let _noact =
+            match super::impl_::background_guard(Some(hwnd), delivery.is_background()).await {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
 
         // Glide the agent cursor onto the target element before writing its
         // value, so a value write gets the same visual feedback as a click —

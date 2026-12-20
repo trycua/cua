@@ -298,33 +298,41 @@ fn screenshot_window_via_wgc_checked(hwnd: u64) -> Result<(Vec<u8>, u32, u32, Fr
     }
 }
 
-/// Probe whether `target` is currently obscured by some other window.
-/// Samples `WindowFromPoint` at the target's center + four corners (insetting
-/// 2 px from each corner so we don't catch invisible 1-px frame slop). If any
-/// sample returns a window whose root ancestor isn't `target` itself, we
-/// consider the target occluded. Used by the screen-region BitBlt path to
-/// warn callers that the bitmap they're about to receive does NOT actually
-/// show the target's pixels — it shows whatever's covering it. Without this
-/// signal, the BitBlt result is silently misleading (see the regression
-/// captured during the autonomous-test journal: a backgrounded Notepad
-/// screenshot returned LibreOffice's pixels).
-unsafe fn target_is_obscured(target: HWND) -> bool {
+/// Sample `WindowFromPoint` at `target`'s four inset corners and center,
+/// returning `(exposed_samples, covered_samples)` across points that lie on a
+/// display monitor. Uses `DWMWA_EXTENDED_FRAME_BOUNDS` when available (falling
+/// back to `GetWindowRect`) so maximized/snapped windows do not lose corner
+/// samples to off-monitor frame overhang. Returns `None` if `target` is null or
+/// bounds cannot be read; windows `<= 4 px` in either dimension return
+/// `Some((0, 0))`.
+pub(crate) unsafe fn sample_window_visibility(target: HWND) -> Option<(usize, usize)> {
     use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetWindowRect, WindowFromPoint, GA_ROOT,
     };
 
     if target.0.is_null() {
-        return false;
+        return None;
     }
     let mut rect = RECT::default();
-    if GetWindowRect(target, &mut rect).is_err() {
-        return false;
+    let have_dwm = DwmGetWindowAttribute(
+        target,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut rect as *mut _ as *mut _,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok()
+        && rect.right > rect.left
+        && rect.bottom > rect.top;
+    if !have_dwm && GetWindowRect(target, &mut rect).is_err() {
+        return None;
     }
     let w = rect.right - rect.left;
     let h = rect.bottom - rect.top;
     if w <= 4 || h <= 4 {
-        return false;
+        return Some((0, 0));
     }
     // 5 sample points: 4 corners (inset 2 px) + center.
     let pts: [(i32, i32); 5] = [
@@ -334,24 +342,45 @@ unsafe fn target_is_obscured(target: HWND) -> bool {
         (rect.right - 3, rect.bottom - 3),
         ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2),
     ];
-    let target_root = GetAncestor(target, GA_ROOT);
+    let root = GetAncestor(target, GA_ROOT);
+    let target_root = if root.0.is_null() { target } else { root };
+    let mut exposed_samples = 0;
     let mut covered_samples = 0;
-    for (x, y) in &pts {
-        let p = POINT { x: *x, y: *y };
+    for (x, y) in pts {
+        let p = POINT { x, y };
+        if MonitorFromPoint(p, MONITOR_DEFAULTTONULL).is_invalid() {
+            continue;
+        }
         let owner = WindowFromPoint(p);
         if owner.0.is_null() {
             continue;
         }
         let owner_root = GetAncestor(owner, GA_ROOT);
-        if owner_root != target_root {
+        if owner_root == target_root {
+            exposed_samples += 1;
+        } else {
             covered_samples += 1;
         }
     }
+    Some((exposed_samples, covered_samples))
+}
+
+/// Probe whether `target` is currently obscured by some other window.
+/// Samples `WindowFromPoint` at the target's center + four corners (insetting
+/// 2 px from each corner so we don't catch invisible 1-px frame slop). If two
+/// or more samples return a window whose root ancestor isn't `target` itself,
+/// we consider the target occluded. Used by the screen-region BitBlt path to
+/// warn callers that the bitmap they're about to receive does NOT actually
+/// show the target's pixels — it shows whatever's covering it. Without this
+/// signal, the BitBlt result is silently misleading (see the regression
+/// captured during the autonomous-test journal: a backgrounded Notepad
+/// screenshot returned LibreOffice's pixels).
+unsafe fn target_is_obscured(target: HWND) -> bool {
     // Threshold of 2 of 5: a single corner being "covered" can be a layered
     // overlay (e.g. the cua-driver agent cursor) that's not actually opaque
     // over the content; we don't want to false-positive on that. Two or more
     // sample points missing means real content is being covered.
-    covered_samples >= 2
+    sample_window_visibility(target).is_some_and(|(_, covered)| covered >= 2)
 }
 
 fn monitor_bounds() -> Vec<Bounds> {

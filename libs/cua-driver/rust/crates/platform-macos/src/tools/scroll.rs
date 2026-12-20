@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use core_foundation::base::{CFRelease, CFTypeRef};
 use cua_driver_contract::{ScrollBy, ScrollDirection, ScrollInput};
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -171,7 +172,7 @@ impl Tool for ScrollTool {
                 return refusal;
             }
             let prompt = cua_driver_core::security_prompt::PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 crate::input::mouse::scroll_wheel_desktop(prompt, x, y, delta_y, delta_x, amount)
             })
             .await;
@@ -201,10 +202,12 @@ impl Tool for ScrollTool {
         // background CGEvents). Only the pixel-wheel path honors it; the
         // keystroke path is background-by-design and untouched.
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
-        // Electron/Chromium drop background wheel events and keystrokes; a
-        // background scroll there goes through accessibility instead (below).
-        let electron_background =
-            !delivery_mode.is_foreground() && crate::browser::ElectronJs::is_electron(pid);
+        // Chrome-family browsers (Chrome, Brave, Edge, Vivaldi, Opera): see
+        // `use_ax_scroll` below, once the window is known.
+        let chromium_browser = !delivery_mode.is_foreground()
+            && super::type_text::is_chromium_identity(
+                &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
+            );
         let direction = match args.require_str("direction") {
             Ok(v) => v,
             Err(e) => return e,
@@ -221,6 +224,16 @@ impl Tool for ScrollTool {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
+        // Chromium renderers drop background wheel events and keystrokes; a
+        // background scroll there goes through accessibility instead (below).
+        // Electron apps always took that route. A Chrome-family browser takes it
+        // unless the target window is the frontmost window: elsewhere the wheel
+        // is dropped and used to report "Sent" while the page never moved, but
+        // in front the wheel still works and also reaches content the
+        // accessibility route cannot reveal (canvas and virtualized pages).
+        let use_ax_scroll = !delivery_mode.is_foreground()
+            && (crate::browser::ElectronJs::is_electron(pid)
+                || (chromium_browser && !wheel_reaches_window(pid, window_id)));
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
 
         let mut _mutation_lease: Option<super::BackgroundMutationLease> = None;
@@ -259,42 +272,41 @@ impl Tool for ScrollTool {
                 let direction_for_ax = direction.clone();
                 let by_for_ax = by.clone();
                 let foreground = delivery_mode.is_foreground();
-                let ax_result =
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
-                        if foreground {
-                            let mut delivered = false;
-                            let fronted = crate::input::skylight::with_foreground_assist(
-                                pid as libc::pid_t,
-                                wid,
-                                || {
-                                    delivered = unsafe {
-                                        scroll_native_text_area(
-                                            element_guard.as_ptr() as AXUIElementRef,
-                                            &direction_for_ax,
-                                            &by_for_ax,
-                                            amount,
-                                        )
-                                    };
-                                    std::thread::sleep(std::time::Duration::from_millis(100));
-                                    Ok(())
-                                },
-                            )?;
-                            Ok((delivered, fronted))
-                        } else {
-                            Ok((
-                                unsafe {
+                let ax_result = spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
+                    if foreground {
+                        let mut delivered = false;
+                        let fronted = crate::input::skylight::with_foreground_assist(
+                            pid as libc::pid_t,
+                            wid,
+                            || {
+                                delivered = unsafe {
                                     scroll_native_text_area(
                                         element_guard.as_ptr() as AXUIElementRef,
                                         &direction_for_ax,
                                         &by_for_ax,
                                         amount,
                                     )
-                                },
-                                false,
-                            ))
-                        }
-                    })
-                    .await;
+                                };
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                                Ok(())
+                            },
+                        )?;
+                        Ok((delivered, fronted))
+                    } else {
+                        Ok((
+                            unsafe {
+                                scroll_native_text_area(
+                                    element_guard.as_ptr() as AXUIElementRef,
+                                    &direction_for_ax,
+                                    &by_for_ax,
+                                    amount,
+                                )
+                            },
+                            false,
+                        ))
+                    }
+                })
+                .await;
                 match ax_result {
                     Ok(Ok((true, fronted))) => {
                         return ToolResult::text(format!(
@@ -390,7 +402,7 @@ impl Tool for ScrollTool {
             // points, so no Retina scaling is needed here.
             let wid = window_id;
             let target_guard = pre_focus_guard.clone();
-            let target_task = tokio::task::spawn_blocking(move || {
+            let target_task = spawn_blocking(move || {
                 let _target_guard = target_guard;
                 // Web content can be present in AX while its frame is below
                 // the outer page viewport. Ask the accessibility hierarchy to
@@ -470,13 +482,20 @@ impl Tool for ScrollTool {
             None
         };
 
-        if electron_background {
-            return electron_reveal_scroll(
+        if use_ax_scroll && wheel_target.is_none() {
+            // A named element that cannot be placed on screen must not fall back
+            // to the window's center: that can scroll a different pane.
+            if pre_focus_ptr.is_some() {
+                return ToolResult::error(
+                    "scroll: the element has no on-screen frame to scroll at; read the window \
+                     again with get_window_state and retry with a current element_token or x,y"
+                        .to_string(),
+                );
+            }
+            return background_reveal_scroll(
                 pid,
                 window_id,
-                wheel_target
-                    .as_ref()
-                    .map(|target| (target.screen_x, target.screen_y)),
+                None,
                 &direction,
                 (step.unsigned_abs() as usize * amount) as f64,
                 pre_focus_ptr,
@@ -500,31 +519,30 @@ impl Tool for ScrollTool {
                             ));
                         }
                     }
-                    // The semantic reveal gate does not authorize pointer
-                    // delivery. Revalidate the stricter route immediately
-                    // before proceeding to wheel dispatch.
-                    if let Some(lease) = _mutation_lease.as_ref() {
-                        if let Err(refusal_result) = lease
-                            .gate_again(
+                    if !use_ax_scroll {
+                        let action =
+                            cua_driver_core::background_input::BackgroundAction::WindowPointer;
+                        // The semantic reveal gate does not authorize pointer
+                        // delivery. Revalidate the stricter route immediately
+                        // before proceeding to wheel dispatch.
+                        if let Some(lease) = _mutation_lease.as_ref() {
+                            if let Err(refusal_result) =
+                                lease.gate_again(wid, pre_focus_ptr, action).await
+                            {
+                                return refusal_result;
+                            }
+                        } else {
+                            match super::gate_background_window_action(
+                                pid,
                                 wid,
                                 pre_focus_ptr,
-                                cua_driver_core::background_input::BackgroundAction::WindowPointer,
+                                action,
                             )
                             .await
-                        {
-                            return refusal_result;
-                        }
-                    } else {
-                        match super::gate_background_window_action(
-                            pid,
-                            wid,
-                            pre_focus_ptr,
-                            cua_driver_core::background_input::BackgroundAction::WindowPointer,
-                        )
-                        .await
-                        {
-                            Ok(lease) => _mutation_lease = Some(lease),
-                            Err(refusal_result) => return refusal_result,
+                            {
+                                Ok(lease) => _mutation_lease = Some(lease),
+                                Err(refusal_result) => return refusal_result,
+                            }
                         }
                     }
                 }
@@ -551,6 +569,21 @@ impl Tool for ScrollTool {
                 target.screen_y,
             );
 
+            // The cursor glide takes time; if the owner moved the browser out of
+            // the front meanwhile, the wheel would now be dropped.
+            if use_ax_scroll || (chromium_browser && !wheel_reaches_window(pid, target.wid)) {
+                return background_reveal_scroll(
+                    pid,
+                    window_id,
+                    Some((target.screen_x, target.screen_y)),
+                    &direction,
+                    (step.unsigned_abs() as usize * amount) as f64,
+                    pre_focus_ptr,
+                    &mut _mutation_lease,
+                )
+                .await;
+            }
+
             let prior_front = apps::frontmost_pid();
             let snapshot = WindowChangeDetector::snapshot(prior_front);
 
@@ -568,7 +601,7 @@ impl Tool for ScrollTool {
                 prior_front,
                 "scroll.CGScrollWheel",
                 || async move {
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    spawn_blocking(move || -> anyhow::Result<()> {
                         let do_it = move || -> anyhow::Result<()> {
                             crate::input::mouse::scroll_wheel_at_xy(
                                 pid,
@@ -660,6 +693,29 @@ impl Tool for ScrollTool {
             }
         }
 
+        // The lease wait above takes time; a browser the owner moved out of the
+        // front meanwhile would drop these keystrokes. Without a point, the
+        // accessibility route scrolls at the window's center, so a call that
+        // named an element is refused instead (it may sit in another pane).
+        if chromium_browser && !wheel_reaches_window(pid, window_id) {
+            if pre_focus_ptr.is_some() {
+                return ToolResult::error(
+                    "scroll: the browser window left the front during the call; retry the scroll"
+                        .to_string(),
+                );
+            }
+            return background_reveal_scroll(
+                pid,
+                window_id,
+                None,
+                &direction,
+                (step.unsigned_abs() as usize * amount) as f64,
+                pre_focus_ptr,
+                &mut _mutation_lease,
+            )
+            .await;
+        }
+
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
         // Scroll keystrokes (PageDown / arrow) into search-box autocomplete
         // can spawn floating helper windows; rare but real. Wrap for parity
@@ -679,14 +735,14 @@ impl Tool for ScrollTool {
                 // Pre-focus the element under suppression so its
                 // side-effects are captured by the snapshot + lease.
                 if let Some(guard) = pre_focus_guard {
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let _ = spawn_blocking(move || {
                         crate::input::ax_actions::focus_element(guard.as_ptr())
                     })
                     .await;
                     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                 }
 
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     for _ in 0..amount {
                         crate::input::keyboard::press_key(pid, &key, &[])?;
                         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -713,11 +769,28 @@ impl Tool for ScrollTool {
     }
 }
 
+/// Whether a wheel event posted to `pid` reaches window `window_id`: the app
+/// is frontmost and the window is its frontmost visible window (Chromium drops
+/// wheel events for every other window). Without a window, the app's front.
+fn wheel_reaches_window(pid: i32, window_id: Option<u32>) -> bool {
+    let frontmost = crate::apps::frontmost_pid();
+    let Some(window_id) = window_id else {
+        return frontmost == Some(pid);
+    };
+    let mut windows = crate::windows::visible_windows_without_spaces();
+    windows.retain(|window| !crate::cursor::overlay::is_overlay_window(window.window_id));
+    crate::cursor::overlay::target_is_frontmost_visible_window(
+        u64::from(window_id),
+        frontmost,
+        &windows,
+    )
+}
+
 /// Background scroll for Electron/Chromium windows, which drop background
 /// wheel events: reveal the content just past the edge of the scroll
 /// container under `point` (the window's center when there is no target)
 /// through accessibility. Refuses as before when no container moves.
-async fn electron_reveal_scroll(
+async fn background_reveal_scroll(
     pid: i32,
     window_id: Option<u32>,
     point: Option<(f64, f64)>,
@@ -769,16 +842,36 @@ async fn electron_reveal_scroll(
     }
     let window_rect = window.map(|b| [b.x, b.y, b.width, b.height]);
     let direction_owned = direction.to_owned();
-    let outcome = tokio::task::spawn_blocking(move || unsafe {
-        crate::ax::reveal_scroll::reveal_scroll(pid, point, window_rect, &direction_owned, distance)
+    let outcome = spawn_blocking(move || unsafe {
+        crate::ax::reveal_scroll::reveal_scroll(
+            pid,
+            window_id,
+            point,
+            window_rect,
+            &direction_owned,
+            distance,
+        )
     })
     .await;
     match outcome {
+        Ok(Some(outcome)) if !outcome.confirmed => ToolResult::text(format!(
+            "Sent a {direction} scroll in the background through accessibility (the {}'s content \
+             changed), but could not confirm movement in that direction; read the window again.",
+            outcome.container_role
+        ))
+        .with_structured(serde_json::json!({
+            "path": "ax",
+            "verified": false,
+            "effect": "unverifiable",
+        })),
         Ok(Some(outcome)) => ToolResult::text(format!(
-            "✅ Scrolled {direction} about {:.0} pt in the background through accessibility \
-             (revealed the content just past the {}'s edge; this Electron/Chromium window drops \
-             background wheel events).",
-            outcome.moved, outcome.container_role
+            "✅ Scrolled {direction}{} in the background through accessibility (revealed the \
+             content just past the {}'s edge; this Electron/Chromium window drops background \
+             wheel events).",
+            outcome
+                .moved
+                .map_or(String::new(), |moved| format!(" about {moved:.0} pt")),
+            outcome.container_role
         ))
         .with_structured(serde_json::json!({
             "path": "ax",

@@ -8,7 +8,7 @@ import type { SpaceRow } from "../model/spaces";
 import type { SpacesBridge, ViewerConfig } from "../native/spacesBridge";
 import type { TransferBridge } from "../native/transfer";
 import { fakeSpacesBridge } from "../test/fakeSpacesBridge";
-import { hasDesktopStream, NO_DESKTOP_STREAM_MESSAGE, phaseForStatus, SpaceViewer } from "./SpaceViewer";
+import { hasDesktopStream, NO_DESKTOP_STREAM_MESSAGE, SpaceViewer } from "./SpaceViewer";
 
 /** Records every WebSocket the viewer opens (never connects anywhere). */
 class RecordingSocket {
@@ -107,7 +107,7 @@ describe("SpaceViewer transport", () => {
   });
 });
 
-describe("hasDesktopStream / phaseForStatus", () => {
+describe("hasDesktopStream", () => {
   it("prefers the stream when the registry is unavailable or the Space is unknown", async () => {
     const failing = fakeSpacesBridge({ listSpaces: async () => Promise.reject(new Error("down")) });
     await expect(hasDesktopStream(failing, "space://direct/a:1")).resolves.toBe(true);
@@ -115,12 +115,5 @@ describe("hasDesktopStream / phaseForStatus", () => {
     await expect(hasDesktopStream(empty, "space://direct/a:1")).resolves.toBe(true);
     const old = fakeSpacesBridge({ listSpaces: async () => [row("space://direct/a:1", ["window_stream"])] });
     await expect(hasDesktopStream(old, "space://direct/a:1")).resolves.toBe(false);
-  });
-
-  it("maps media statuses onto viewer phases", () => {
-    expect(phaseForStatus("streaming")).toBe("connected");
-    expect(phaseForStatus("reconnecting")).toBe("connecting");
-    expect(phaseForStatus("ended")).toBe("disconnected");
-    expect(phaseForStatus("failed")).toBe("failed");
   });
 });

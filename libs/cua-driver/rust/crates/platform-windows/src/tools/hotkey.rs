@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::HotkeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -160,7 +161,7 @@ impl Tool for HotkeyTool {
             };
             position_keyboard_cursor(&self.state, &args, hwnd, None).await;
             let key_display = full_keys.join("+");
-            return match tokio::task::spawn_blocking(move || {
+            return match spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
                 crate::input::send_key_synthesized(hwnd, &key, &modifiers)
             })
@@ -230,7 +231,7 @@ impl Tool for HotkeyTool {
             Some(h) => h,
             None => {
                 let pid2 = pid;
-                let windows = tokio::task::spawn_blocking({
+                let windows = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -317,7 +318,7 @@ impl Tool for HotkeyTool {
             // `try_invoke_accelerator_in_window` bounds the cross-process
             // subtree walk, so a hung provider ends in the refusal below
             // instead of blocking the daemon.
-            let result = tokio::task::spawn_blocking({
+            let result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -371,19 +372,15 @@ impl Tool for HotkeyTool {
         //
         // Routing:
         //   - No modifiers → PostMessage (no accelerator concern).
-        //   - Modifiers + Chromium-family target → PostMessage. Chromium
-        //     processes accelerators in `Browser::HandleKeyboardEvent`,
-        //     which reads modifier state from the WM_KEYDOWN LPARAM
-        //     directly (not via GetKeyState). Every Chromium browser
-        //     (Chrome/Edge/Brave/Arc/Vivaldi) AND every Electron app
-        //     (Slack/VS Code/Discord/Teams/Notion) detects as Chromium
-        //     via `is_chromium_target_window` and gets the no-foreground
-        //     path.
-        //   - Modifiers + non-Chromium Win32 → SendInput (the
+        //   - Modifiers + delivery_mode:"background" → background_unavailable
+        //     unless the target is proven to honour posted modifiers (see
+        //     `would_be_silently_dropped`); a posted chord otherwise lands as
+        //     its bare key (#7711).
+        //   - delivery_mode:"foreground" → SendInput (the
         //     TranslateAccelerator path). The foreground swap stays.
         let has_modifiers = !mods.is_empty();
         // delivery_mode:"background" — refuse if PostMessage of the key combo
-        // would be silently dropped on this target (Chromium with modifiers).
+        // would be silently dropped on this target.
         let event_kind = if has_modifiers {
             EventKind::KeyCombo
         } else {
@@ -409,11 +406,16 @@ impl Tool for HotkeyTool {
         // global modifier state, so Chromium never observes Ctrl+Shift+H as a
         // chord even though the renderer control is focused.
         let use_send_input = delivery == DeliveryMode::Foreground;
+        if !use_send_input && elem_idx.is_none() {
+            if let Some(refusal) = super::impl_::refuse_if_window_unanswered(hwnd, "hotkey").await {
+                return refusal;
+            }
+        }
         let focus_target = elem_idx.map(|idx| {
             let point = admitted.as_ref().map(|element| element.center);
             (idx, point)
         });
-        let result = tokio::task::spawn_blocking({
+        let result = spawn_blocking({
             let admitted = admitted.clone();
             move || {
                 let _admission = &admitted;

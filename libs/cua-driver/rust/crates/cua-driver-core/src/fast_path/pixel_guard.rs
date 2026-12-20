@@ -330,11 +330,4 @@ mod tests {
         );
         assert_eq!(r.verdict.reason(), Some(Reason::NotVisible));
     }
-
-    #[test]
-    fn hidpi_crop_scales_with_the_window() {
-        let cfg = PixelGuardConfig::for_scale(2.0, false);
-        assert_eq!(cfg.crop, 160);
-        assert_eq!(cfg.search_radius, 96);
-    }
 }

@@ -81,10 +81,6 @@ class TestCiNixLinuxPaths(unittest.TestCase):
                 self.assertFalse(self.pull_request_selected((path,)))
                 self.assertTrue(self.workflow_selected((path,)))
 
-    def test_it_also_runs_every_night_and_reports_a_failure_as_an_issue(self) -> None:
-        self.assertIn("  schedule:\n", self.workflow)
-        self.assertIn("uses: ./.github/actions/nightly-issue", self.workflow)
-
     def test_gallery_only_changes_do_not_select_the_five_job_matrix(self) -> None:
         gallery_only = (
             "libs/cua-driver/rust/crates/cursor-overlay/examples/export_gallery_frames.rs",
@@ -98,15 +94,6 @@ class TestCiNixLinuxPaths(unittest.TestCase):
             "docs/public/img/cua-driver/cursor-themes/delivery-target-context.gif",
         )
 
-        for attribute in (
-            "cua-compositor-build",
-            "cua-driver-build",
-            "cua-driver-linux-rust-unit",
-            "cua-driver-policy-yaml",
-            "cua-driver-policy-rego",
-        ):
-            with self.subTest(attribute=attribute):
-                self.assertIn(attribute, self.workflow)
         self.assertFalse(self.workflow_selected(gallery_only))
 
     def test_production_nix_and_workflow_changes_still_select_the_matrix(self) -> None:

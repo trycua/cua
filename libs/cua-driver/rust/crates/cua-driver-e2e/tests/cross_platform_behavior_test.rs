@@ -132,16 +132,71 @@ fn host_specs() -> Vec<HostSpec> {
     hosts
 }
 
+/// Every harness host name `CUA_E2E_HARNESS_FILTER` may name on this platform:
+/// the shared hosts from `host_specs` plus the embedded-browser-only hosts.
+#[cfg(target_os = "windows")]
+const KNOWN_HARNESS_HOSTS: &[&str] = &["electron", "tauri", "webview2"];
+#[cfg(target_os = "macos")]
+const KNOWN_HARNESS_HOSTS: &[&str] = &["electron", "tauri", "wkwebview"];
+#[cfg(target_os = "linux")]
+const KNOWN_HARNESS_HOSTS: &[&str] = &["electron", "tauri"];
+
 fn retain_selected_hosts(hosts: &mut Vec<HostSpec>) {
-    if let Ok(filter) = std::env::var("CUA_E2E_HARNESS_FILTER") {
-        let selected = filter
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .collect::<std::collections::HashSet<_>>();
-        if !selected.is_empty() {
-            hosts.retain(|host| selected.contains(host.name));
-        }
+    let filter = std::env::var("CUA_E2E_HARNESS_FILTER").ok();
+    retain_hosts_named_by(hosts, filter.as_deref());
+}
+
+/// Keeps the hosts a comma-separated harness filter names; an absent or empty
+/// filter keeps every host. A token that names no known host panics, so a typo
+/// or a stale shard definition cannot silently shrink a certification run.
+fn retain_hosts_named_by(hosts: &mut Vec<HostSpec>, filter: Option<&str>) {
+    let Some(filter) = filter else {
+        return;
+    };
+    let selected = filter
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect::<std::collections::BTreeSet<_>>();
+    if selected.is_empty() {
+        return;
+    }
+    let unknown = selected
+        .iter()
+        .filter(|name| !KNOWN_HARNESS_HOSTS.contains(*name))
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(
+        unknown.is_empty(),
+        "CUA_E2E_HARNESS_FILTER names unknown harness hosts: {} (known: {})",
+        unknown.join(", "),
+        KNOWN_HARNESS_HOSTS.join(", ")
+    );
+    hosts.retain(|host| selected.contains(host.name));
+}
+
+#[test]
+fn harness_filter_keeps_named_hosts_and_rejects_unknown_names() {
+    let names = |filter: Option<&str>| {
+        let mut hosts = KNOWN_HARNESS_HOSTS
+            .iter()
+            .copied()
+            .map(|name| HostSpec {
+                name,
+                path: PathBuf::new(),
+                args: Vec::new(),
+                title: "",
+            })
+            .collect::<Vec<_>>();
+        retain_hosts_named_by(&mut hosts, filter);
+        hosts.into_iter().map(|host| host.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names(None), KNOWN_HARNESS_HOSTS);
+    assert_eq!(names(Some(" , ")), KNOWN_HARNESS_HOSTS);
+    assert_eq!(names(Some(" tauri ,electron")), ["electron", "tauri"]);
+    for filter in ["electron,wkwebvew", "appkit", "electron,,nope"] {
+        let rejected = panic::catch_unwind(|| names(Some(filter)));
+        assert!(rejected.is_err(), "{filter:?} must be rejected");
     }
 }
 
@@ -1814,6 +1869,11 @@ fn shared_case_with_native_hyprland(
             ("electron", "right_click" | "double_click" | "drag", _) => {
                 vec![RefusalCode::BackgroundOccluded]
             }
+            // An indexed scroll container is scrolled through UIA's ScrollPattern
+            // with the host shielded from self-activation, so it is delivered
+            // (and the focus sentinel proves nothing moved). A pixel-addressed
+            // scroll has no such route and stays refused.
+            ("electron", "scroll", Targeting::Ax) => Vec::new(),
             (
                 "electron",
                 "type_text" | "type_submit" | "press_key" | "hotkey" | "scroll" | "editor_save",
@@ -1822,6 +1882,9 @@ fn shared_case_with_native_hyprland(
                 vec![RefusalCode::BackgroundUnavailable]
             }
             ("tauri", "hotkey", _) | ("tauri", "scroll", Targeting::Px) => {
+                vec![RefusalCode::BackgroundUnavailable]
+            }
+            ("tauri", "type_text" | "type_submit" | "editor_save", Targeting::Ax) => {
                 vec![RefusalCode::BackgroundUnavailable]
             }
             ("tauri", "drag", Targeting::Px) => vec![RefusalCode::BackgroundOccluded],
@@ -1848,12 +1911,13 @@ fn shared_case_with_native_hyprland(
         // unfocused toplevel. Focus-free AT-SPI button actions are the
         // exception, by element or (on X11) at the button's pixel: they are
         // externally verified by the fixture and the focus/z-order/leak
-        // sentinels.
+        // sentinels. A scroll by element fires the element's (or its nearest
+        // scrollable ancestor's) AT-SPI scroll action, also focus-free.
         if std::env::var_os("CUA_INJECT_SOCKET").is_some() {
             Vec::new()
         } else {
             match (action, targeting) {
-                ("left_click" | "child_window", Targeting::Ax) => Vec::new(),
+                ("left_click" | "child_window" | "scroll", Targeting::Ax) => Vec::new(),
                 ("left_click" | "child_window", Targeting::Px) if linux_x11 => Vec::new(),
                 _ => vec![RefusalCode::BackgroundUnavailable],
             }
@@ -2091,6 +2155,15 @@ fn run_browser_tool_roundtrip(fixture: &mut Fixture) -> Observation {
         .expect("active tab_id")
         .to_owned();
 
+    let active_tab = format!("tab_id={tab_id} active=true ");
+    assert!(
+        bind.text()
+            .lines()
+            .any(|line| line.starts_with(&active_tab)),
+        "bind text must expose the active tab used for the next snapshot: {}",
+        bind.text()
+    );
+
     let first_snapshot = fixture.driver.call(
         "get_browser_state",
         serde_json::json!({
@@ -2145,7 +2218,7 @@ fn run_browser_tool_roundtrip(fixture: &mut Fixture) -> Observation {
     );
     assert_eq!(
         typed.action_effect(),
-        Some("unverifiable"),
+        Some("confirmed"),
         "browser type failed: {}",
         typed.raw
     );
@@ -2326,28 +2399,10 @@ fn embedded_browser_case(spec: &HostSpec) -> CaseSpec {
     }
 }
 
-/// The refusal an embedded browser row declares, or `None` when it must
-/// bind. Browser identity is not accepted on niri: its Linux browser route
-/// has no exact window geometry there, so Electron binding fails closed.
+/// The niri harness uses floating windows, whose exact placement and PID
+/// the browser route can attest. Require the full Electron round trip there too.
 fn embedded_browser_refusal(spec: &HostSpec) -> Option<RefusalCode> {
-    if spec.name != "electron" {
-        Some(RefusalCode::BrowserRouteUnavailable)
-    } else if niri_session() {
-        Some(RefusalCode::BrowserWrongTargetRefused)
-    } else {
-        None
-    }
-}
-
-fn niri_session() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        platform_linux::wayland::is_wayland() && platform_linux::wayland::niri::is_session()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    (spec.name != "electron").then_some(RefusalCode::BrowserRouteUnavailable)
 }
 
 #[test]
@@ -2395,10 +2450,12 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
     const PASTED: &str = "cua-background-paste";
     let mut failure = None;
     let mut selected = 0usize;
-    for spec in host_specs()
+    let paste_specs = host_specs()
         .into_iter()
         .filter(|spec| matches!(spec.name, "tauri" | "wkwebview"))
-    {
+        .collect::<Vec<_>>();
+    let paste_hosts = paste_specs.len();
+    for spec in paste_specs {
         for addressing in ["ax", "px"] {
             let oracles = vec![
                 OracleKind::FixtureState,
@@ -2453,10 +2510,12 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
             }
         }
     }
-    let filtered = ["CUA_E2E_HARNESS_FILTER", "CUA_E2E_CELL_FILTER"]
-        .iter()
-        .any(|name| std::env::var(name).is_ok_and(|filter| !filter.trim().is_empty()));
-    if selected == 0 && filtered {
+    // A harness filter that keeps no WebKit host (for example electron alone)
+    // legitimately selects nothing, and so may a cell filter aimed at another
+    // row. A filter that keeps tauri or wkwebview must run their paste rows.
+    let cell_filtered =
+        std::env::var("CUA_E2E_CELL_FILTER").is_ok_and(|filter| !filter.trim().is_empty());
+    if selected == 0 && (paste_hosts == 0 || cell_filtered) {
         eprintln!("no WebKit paste rows matched CUA_E2E_HARNESS_FILTER or CUA_E2E_CELL_FILTER");
         return;
     }

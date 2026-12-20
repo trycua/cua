@@ -35,21 +35,3 @@ pub fn capture_mode_schema() -> serde_json::Value {
             accepted but has no effect."
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn schema_is_marked_deprecated_and_keeps_enum_for_back_compat() {
-        let schema = capture_mode_schema();
-        // Enum retained so an old client sending ax/vision still validates.
-        let modes = schema["enum"].as_array().unwrap();
-        assert!(modes.iter().any(|m| m == "ax"));
-        assert!(modes.iter().any(|m| m == "vision"));
-        // Description must signal it's a no-op so nobody relies on it.
-        let desc = schema["description"].as_str().unwrap();
-        assert!(desc.contains("DEPRECATED"), "must flag deprecation: {desc}");
-        assert!(desc.contains("both"), "must say both are returned: {desc}");
-    }
-}

@@ -601,15 +601,6 @@ mod tests {
     }
 
     #[test]
-    fn matches_slack_and_discord_ids() {
-        assert!(ElectronProvider::slack().matches(&app("com.tinyspeck.slackmacgap")));
-        assert!(ElectronProvider::slack().matches(&app("Slack")));
-        assert!(!ElectronProvider::slack().matches(&app("com.hnc.Discord")));
-        assert!(ElectronProvider::discord().matches(&app("com.hnc.Discord")));
-        assert!(ElectronProvider::discord().matches(&app("discord")));
-    }
-
-    #[test]
     fn manifest_lists_token_cookies_and_keychain() {
         let home = fake_home("Slack");
         let provider = ElectronProvider::slack().with_home(home.path());

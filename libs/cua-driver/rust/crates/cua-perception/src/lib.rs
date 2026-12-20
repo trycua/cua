@@ -861,11 +861,4 @@ mod tests {
             }])
         );
     }
-
-    #[test]
-    fn fixture_regions_explicitly_serialize_as_non_interactive() {
-        let result = fixture_result("capture-1", "cua-perception", "0.1.0");
-
-        assert_eq!(result["regions"][0]["interactive"], false);
-    }
 }

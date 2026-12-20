@@ -549,7 +549,9 @@ impl Plan {
             // An `element_token` names its snapshot, and so its window; a
             // token the runtime no longer holds names nothing (fail closed).
             let names_window = step.action.as_ref().is_some_and(|action| {
-                !action.window.is_empty() || token_window(registry, &action.args).is_some()
+                !action.window.is_empty()
+                    || token_window(registry, &action.args).is_some()
+                    || typed_target_window(&action.args).is_some()
             }) || step
                 .wait_for
                 .iter()
@@ -586,6 +588,10 @@ impl Plan {
             };
             with_screenshot.insert("include_screenshot".into(), Value::Bool(true));
             observe_value = Some(Value::Object(with_screenshot));
+        }
+        // The observation's `window_id` is read before dispatch (#5617).
+        if let Some(value) = observe_value.as_mut() {
+            cua_driver_contract::window_id::normalize_window_id_args(value);
         }
         let observe = match observe_value.as_ref() {
             None => None,
@@ -675,10 +681,8 @@ impl Plan {
                     json!({}),
                 )
             } else {
-                // Every step but the last is followed by another, so it does
-                // not hold up the batch for the cursor glide or the full
-                // window-change report. The last step keeps them: it reports
-                // what the batch left open.
+                // Mark position only. A continuous observer survives the
+                // final step, including a one-element batch.
                 let pacing = if index + 1 < total {
                     crate::step_pacing::StepPacing::Batched
                 } else {
@@ -944,6 +948,19 @@ async fn run_step(
                     return failure(index, label, Phase::Find, miss.code, miss.message, report);
                 }
             }
+        } else if has_typed_target(&args) {
+            // The step's own `target` names its window or display; flat ids
+            // beside it are refused, so nothing is inherited (#8090).
+            if let Some(window) = typed_target_window(&args) {
+                if context.is_empty() {
+                    *context = WindowSpec {
+                        pid: Some(window.pid),
+                        window_id: Some(window.window_id),
+                        ..Default::default()
+                    };
+                }
+                *last_window = Some(window);
+            }
         } else if needs_lookup(&window_spec, &args, tool, registry) {
             match locator.window(&window_spec).await {
                 Ok(resolved) => {
@@ -1063,8 +1080,9 @@ async fn run_step(
                 report["code"] = Value::String(code.to_owned());
             }
             // The step's own recovery hint and next call, so a failed batch
-            // says what to do next without a second tool call.
-            for key in ["hint", "next_call"] {
+            // says what to do next without a second tool call, and the
+            // refusal's structured reason, which the bounded message may cut.
+            for key in ["hint", "next_call", "reason", "type_select"] {
                 if let Some(value) = result
                     .structured_content
                     .as_ref()
@@ -1073,11 +1091,19 @@ async fn run_step(
                     report[key] = value.clone();
                 }
             }
+            message.push_str(&refusal_reason_note(result.structured_content.as_ref()));
             return StepOutcome {
                 line: format!("{}. {label} ERROR (action): {message}", index + 1),
                 report: with_phase(report, Phase::Action),
                 ok: false,
             };
+        }
+        if let Some(commit) = result
+            .action_record
+            .as_ref()
+            .and_then(|record| record.committed)
+        {
+            report["committed"] = json!(commit.as_wire());
         }
         if !message.is_empty() {
             notes.insert(0, message);
@@ -1200,6 +1226,26 @@ fn accepts(registry: &ToolRegistry, tool: &str, field: &str) -> bool {
         .and_then(|def| def.input_schema.get("properties"))
         .and_then(|properties| properties.get(field))
         .is_some()
+}
+
+/// Whether a step carries its own typed `target` (window or desktop).
+fn has_typed_target(args: &Value) -> bool {
+    args.get("target").is_some_and(Value::is_object)
+}
+
+/// The window a step's typed `{kind: "window", pid, window_id}` target names.
+fn typed_target_window(args: &Value) -> Option<Window> {
+    let target = args.get("target")?;
+    if target.get("kind").and_then(Value::as_str) != Some("window") {
+        return None;
+    }
+    Some(Window {
+        pid: target.get("pid").and_then(Value::as_i64)?,
+        window_id: target.get("window_id").and_then(Value::as_u64)?,
+        app: None,
+        title: None,
+        on_screen: true,
+    })
 }
 
 /// The window a step's live `element_token` was taken of, when it names one.
@@ -1791,6 +1837,8 @@ fn parse_action(
         Some(value @ Value::Object(_)) => value.clone(),
         Some(_) => return Err(PlanError::step(index, "`args` must be an object")),
     };
+    // The batch reads a step's `window_id` before dispatch does (#5617).
+    cua_driver_contract::window_id::normalize_window_id_args(&mut args);
     // "press" with a target and no key is an AX press of that element.
     let pressed_element = name == "press"
         && args.get("key").is_none()
@@ -1842,6 +1890,17 @@ fn parse_action(
         .map_err(|message| PlanError::step(index, format!("{tool}: {message}")))?;
     crate::tool::normalize_argument_aliases(tool, &mut args)
         .map_err(|message| PlanError::step(index, format!("{tool}: {message}")))?;
+    if has_typed_target(&args)
+        && (window.app.is_some() || window.title.is_some() || !element.is_empty())
+    {
+        return Err(PlanError::step(
+            index,
+            format!(
+                "{tool}: `target` names the window; drop `app`, `window`, role and name, \
+                 or drop `target`"
+            ),
+        ));
+    }
     if !element.is_empty() {
         if tool == "drag" {
             return Err(PlanError::step(
@@ -1865,7 +1924,10 @@ fn parse_action(
         let needs_window = !element.is_empty() || window.app.is_some() || window.title.is_some();
         // A step that names no window takes the one an earlier step (or the
         // batch) named; the run fills it in.
-        let inherits = inherits_window && window.is_empty() && accepts(registry, tool, "pid");
+        let inherits = inherits_window
+            && window.is_empty()
+            && !has_typed_target(&args)
+            && accepts(registry, tool, "pid");
         if needs_window || inherits {
             object.entry("pid").or_insert(json!(1));
             if accepts(registry, tool, "window_id") {
@@ -2052,6 +2114,26 @@ fn validate_against_schema(
             format!("invalid arguments at {path}: {error}")
         }
     })
+}
+
+/// ` (reason: …, type_select: …)` for a failed step whose result carries
+/// those structured fields, so the step line names why it was refused even
+/// when [`bounded_message`] cuts the text before it says so. Empty otherwise.
+fn refusal_reason_note(structured: Option<&Value>) -> String {
+    let fields: Vec<String> = ["reason", "type_select"]
+        .iter()
+        .filter_map(|key| {
+            structured
+                .and_then(|value| value.get(*key))
+                .and_then(Value::as_str)
+                .map(|value| format!("{key}: {value}"))
+        })
+        .collect();
+    if fields.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", fields.join(", "))
+    }
 }
 
 fn bounded_message(result: &ToolResult) -> String {

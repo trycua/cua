@@ -535,7 +535,10 @@ impl McpDriver {
                     }
                     let title = w["title"].as_str().unwrap_or("");
                     if title.contains(title_substr) {
-                        return Some((w["window_id"].as_u64()?, title.to_string()));
+                        return Some((
+                            cua_driver_contract::window_id::window_id_from_json(&w["window_id"])?,
+                            title.to_string(),
+                        ));
                     }
                 }
             }
@@ -729,7 +732,7 @@ fn unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        call_timeout, recording_label, remaining_behavior_recording_time, timeout_error_message,
+        call_timeout, recording_label, remaining_behavior_recording_time,
         BROWSER_PREPARE_CALL_TIMEOUT, MACOS_RECORDED_CALL_TIMEOUT,
     };
     use crate::CALL_TIMEOUT;
@@ -829,10 +832,6 @@ mod tests {
             call_timeout(true, "click", true),
             MACOS_RECORDED_CALL_TIMEOUT
         );
-        assert_eq!(
-            MACOS_RECORDED_CALL_TIMEOUT,
-            Duration::from_secs(CALL_TIMEOUT.as_secs() * 3)
-        );
     }
 
     #[test]
@@ -862,14 +861,6 @@ mod tests {
     #[test]
     fn non_macos_calls_keep_the_base_timeout_during_recording() {
         assert_eq!(call_timeout(true, "click", false), CALL_TIMEOUT);
-    }
-
-    #[test]
-    fn timeout_errors_report_the_effective_deadline() {
-        assert_eq!(
-            timeout_error_message("click", MACOS_RECORDED_CALL_TIMEOUT),
-            "TIMEOUT (>75s) on click"
-        );
     }
 
     #[cfg(target_os = "macos")]

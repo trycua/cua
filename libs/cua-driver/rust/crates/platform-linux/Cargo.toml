@@ -24,7 +24,7 @@ tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 clipboard-rs = { version = "0.3.5", features = ["wayland"] }
 cua-driver-core = { path = "../cua-driver-core", features = ["keyring"] }
 # X11 background input + window enumeration + MIT-SHM capture
-x11rb = { version = "0.13", features = ["xinput", "randr", "xfixes", "composite", "shape", "xtest", "shm", "res"] }
+x11rb = { version = "0.13", features = ["xinput", "randr", "xfixes", "composite", "damage", "shape", "xtest", "shm", "res", "screensaver"] }
 x11 = { version = "2.21", features = ["xlib", "xinput", "xtest"] }
 base64 = { workspace = true }
 image = { workspace = true }
@@ -120,10 +120,11 @@ enumflags2 = { version = "0.7", optional = true }
 # reply channels that preserve the "tool call blocks until compositor
 # roundtripped" contract the X11 path provides.
 crossbeam-channel = "0.5"
-# Resolves text against the compositor's XKB keymap: niri text input and the
-# libei keymap fallback when the EIS server does NOT advertise `ei_text`
-# (libei < 1.6, i.e. older GNOME / KDE Plasma 6.0).
-xkbcommon = "0.9"
+# Keysym and keycode types for `wayland::xkb`, which resolves text against the
+# compositor's XKB keymap: niri text input and the libei keymap fallback when
+# the EIS server does NOT advertise `ei_text` (libei < 1.6, i.e. older GNOME /
+# KDE Plasma 6.0). Pure Rust: it links nothing.
+xkeysym = "0.2"
 # Resolve `$XDG_STATE_HOME` (with platform fallback) for persisting the
 # ScreenCast and RemoteDesktop `restore_token`s so users see the consent
 # dialog only once per install, not once per process.
@@ -165,7 +166,7 @@ tracing-subscriber = { workspace = true }
 # Cargo example that probes portal/libei device readiness without sending input.
 # Lives under
 # the `portal-input` feature gate so a stock `cargo build --examples`
-# doesn't try to compile against the (now-optional) reis/xkbcommon deps.
+# doesn't try to compile against the (now-optional) reis dep.
 [[example]]
 name = "libei_probe"
 required-features = ["portal-input"]

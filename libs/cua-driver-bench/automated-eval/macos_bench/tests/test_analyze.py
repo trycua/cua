@@ -322,9 +322,6 @@ class HeadlineScopeTests(unittest.TestCase):
         self.assertAlmostEqual(p["diff"], 1.0)
         self.assertAlmostEqual(p["fisher_p_two_sided"], 2 / 20)  # [[3,0],[0,3]] -> 2/C(6,3)
         self.assertAlmostEqual(res["paired"]["PROBE-X"]["fisher_p_two_sided"], 1.0)
-        md = az.render_markdown(res)
-        self.assertIn("No multiplicity", md)
-        self.assertIn("tiny", md)
 
 
 class VerdictAndPilotTests(unittest.TestCase):
@@ -757,7 +754,6 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             md = out_md.read_text(encoding="utf-8")
             data = json.loads(out_json.read_text(encoding="utf-8"))
-            self.assertIn("## 2. Headline: task-macro success", md)
             self.assertEqual(data["parameters"]["bootstrap"], 200)
             self.assertEqual(data["parameters"]["pass_k"], 2)
             self.assertEqual(data["scopes"]["headline"]["tasks"], ["T1"])

@@ -485,6 +485,60 @@ describe("MediaSession in the Electron shell (hardware decode, keys, scrolls, ti
     ]);
   });
 
+  it("releases the keys it pressed when the canvas loses focus (#5677)", async () => {
+    const { socket, canvas } = start();
+    handshake(socket);
+    const key = (type: string, init: KeyboardEventInit) => canvas.dispatchEvent(new KeyboardEvent(type, init));
+    // Super+N: the host compositor takes the N and moves focus away, so
+    // neither key-up reaches the canvas.
+    key("keydown", { key: "Meta", code: "MetaLeft", metaKey: true });
+    key("keydown", { key: "n", code: "KeyN", metaKey: true });
+    key("keydown", { key: "Shift", code: "ShiftLeft", shiftKey: true });
+    key("keyup", { key: "Shift", code: "ShiftLeft" });
+    canvas.dispatchEvent(new FocusEvent("blur"));
+    canvas.dispatchEvent(new FocusEvent("blur"));
+    await Promise.resolve();
+    // The presses first, then each release in a batch of its own: a guest
+    // that can't map one key still gets the others' releases.
+    const batches = socket.of("interactive_input").map((m) => m.payload!.events as Array<Record<string, unknown>>);
+    expect(batches.flat().slice(0, 4).map((e) => [e.key, e.state])).toEqual([
+      ["meta", "down"],
+      ["n", "down"],
+      ["shift", "down"],
+      ["shift", "up"],
+    ]);
+    expect(batches.slice(-2)).toEqual([
+      [{ kind: "key", key: "n", state: "up", modifiers: [], repeat: false }],
+      [{ kind: "key", key: "meta", state: "up", modifiers: [], repeat: false }],
+    ]);
+    expect(batches.flat()).toHaveLength(6);
+  });
+
+  it("releases the keys it pressed when the session stops", () => {
+    const { socket, canvas, session } = start();
+    handshake(socket);
+    canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", code: "MetaLeft", metaKey: true }));
+    session.stop();
+    const events = socket.of("interactive_input").flatMap((m) => m.payload!.events as Array<Record<string, unknown>>);
+    expect(events).toEqual([
+      { kind: "key", key: "meta", state: "down", modifiers: ["command"], repeat: false },
+      { kind: "key", key: "meta", state: "up", modifiers: [], repeat: false },
+    ]);
+  });
+
+  it("sends input still queued when the session stops", () => {
+    const { socket, canvas, session } = start();
+    handshake(socket);
+    canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", code: "MetaLeft", metaKey: true }));
+    canvas.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta", code: "MetaLeft" }));
+    session.stop();
+    const events = socket.of("interactive_input").flatMap((m) => m.payload!.events as Array<Record<string, unknown>>);
+    expect(events).toEqual([
+      { kind: "key", key: "meta", state: "down", modifiers: ["command"], repeat: false },
+      { kind: "key", key: "meta", state: "up", modifiers: [], repeat: false },
+    ]);
+  });
+
   it("sends a ⌘ chord whole from a Mac, whose key-up Chromium never fires", async () => {
     const { socket, canvas } = start({ wholeCommandChords: true });
     handshake(socket);

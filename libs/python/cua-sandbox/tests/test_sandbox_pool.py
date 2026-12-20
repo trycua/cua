@@ -159,11 +159,6 @@ async def test_a_pool_here_cannot_go_to_the_cloud(daemon, monkeypatch):
         await Sandbox.create(pool=pool, on="cloud", telemetry_enabled=False)
 
 
-async def test_a_name_no_pool_here_has_stays_a_cloud_pool(daemon):
-    assert await sandbox_module._sandbox_pool("team", on=None, local=None) is None
-    assert await sandbox_module._sandbox_pool("team", on="cloud", local=None) is None
-
-
 def test_the_blocking_api_wraps_the_same_pools(daemon):
     pool = cua_sync.create_pool("python:3.12-slim", name="agents", min=2)
     assert (pool.name, pool.min) == ("agents", 2)

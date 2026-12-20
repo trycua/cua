@@ -195,6 +195,138 @@ fn wait_for_journal_text(journal: &FixtureJournal, id: &str, expected: &str) {
     }
 }
 
+#[test]
+#[ignore]
+fn harness_webview_type_text_refuses_value_assignment_before_mutation() {
+    let case = native_background_case(
+        "webview2",
+        "type_text",
+        Targeting::Ax,
+        DriverRoute::UiaValue,
+    )
+    .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
+    let token = RefCell::new(None);
+    let fence = RefCell::new(None);
+    let payload = RefCell::new(String::new());
+    run_web_case_with_preparation(
+        case,
+        "webview2",
+        webview_exe(),
+        "CuaTestHarness WebView [ready",
+        |pid, wid, driver, journal| {
+            let state = page_snapshot(driver, pid, wid);
+            let index = ax::element_index_by_id(state.tree_text(), "txt-input")
+                .expect("text input missing from WebView2 snapshot");
+            let element = state.element_token(index);
+            // An intentional value write stays supported. Its DOM value is
+            // separate from the payload consumed by an input-event editor.
+            for value in ["seed", ""] {
+                let assigned = driver.call(
+                    "set_value",
+                    serde_json::json!({
+                        "pid": pid, "window_id": wid,
+                        "element_token": element, "value": value,
+                    }),
+                );
+                assert!(
+                    !assigned.is_error(),
+                    "explicit assignment failed: {}",
+                    assigned.text()
+                );
+                wait_for_journal_text(journal, "lbl-input-mirror", &format!("mirror={value}"));
+            }
+            payload.replace(journal.text("lbl-input-payload").unwrap_or_default());
+            let state = page_snapshot(driver, pid, wid);
+            let index = ax::element_index_by_id(state.tree_text(), "txt-input")
+                .expect("text input missing from fresh WebView2 snapshot");
+            token.replace(Some(state.element_token(index).to_owned()));
+            let index = ax::element_index_by_id(state.tree_text(), "keyboard-input")
+                .expect("fence input missing from fresh WebView2 snapshot");
+            fence.replace(Some(state.element_token(index).to_owned()));
+        },
+        |pid, wid, driver, journal| {
+            let response = driver.call(
+                "type_text",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid,
+                    "element_token": token.borrow().as_ref().unwrap(),
+                    "text": "typed-payload", "delivery_mode": "background",
+                }),
+            );
+            assert!(
+                response.is_error(),
+                "web typing became a value write: {}",
+                response.text()
+            );
+            assert_eq!(response.structured()["code"], "background_unavailable");
+            // A later write to another field forces a fresh fixture sample, so
+            // a write the refused call made cannot hide behind a stale one.
+            let fenced = driver.call(
+                "set_value",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid,
+                    "element_token": fence.borrow().as_ref().unwrap(),
+                    "value": "after-refusal",
+                }),
+            );
+            assert!(!fenced.is_error(), "fence write failed: {}", fenced.text());
+            let state = wait_for_journal_value(journal, "keyboard-input", "after-refusal");
+            assert_eq!(state["txt-input"]["value"], "");
+            assert_eq!(state["lbl-input-mirror"]["text"], "mirror=");
+            assert_eq!(
+                state["lbl-input-payload"]["text"],
+                payload.borrow().as_str()
+            );
+            response.text().to_owned()
+        },
+        |message, mut passed| {
+            passed.extend([OracleKind::FixtureState, OracleKind::Protocol]);
+            passed.sort();
+            passed.dedup();
+            Observation::refused(
+                RefusalCode::BackgroundUnavailable,
+                passed,
+                message,
+                Evidence::default(),
+            )
+        },
+    );
+}
+
+/// A snapshot that includes the page. Chromium builds its accessibility tree
+/// lazily after the first UIA client touches it, so early snapshots can come
+/// back without the page.
+fn page_snapshot(driver: &mut McpDriver, pid: i64, wid: u64) -> ToolResponse {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let state = snapshot(driver, pid, wid);
+        if ax::element_index_by_id(state.tree_text(), "txt-input").is_some() {
+            return state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "WebView2 page missing from the accessibility tree: {}",
+            state.tree_text()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn wait_for_journal_value(journal: &FixtureJournal, id: &str, expected: &str) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let state = journal.snapshot();
+        if state[id]["value"] == expected {
+            return state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "WebView2 fixture journal {id:?} value did not reach {expected:?}: {state}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 // ── element geometry from the accessibility tree ───────────────────────────
 //
 // The web hosts used to learn the Increment button position from the `page`

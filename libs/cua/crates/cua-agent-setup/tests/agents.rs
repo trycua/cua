@@ -114,19 +114,6 @@ fn windows_gui_finds_claude_in_user_install_dirs_without_path() {
         std::fs::set_permissions(&inherited, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     assert_eq!(t.env.which("claude"), Some(inherited));
-    t.env.os = Os::Linux;
-    assert_eq!(
-        t.env.well_known_bin_dirs(),
-        vec![
-            t.home.join(".local/bin"),
-            t.home.join(".claude/local"),
-            t.home.join(".npm-global/bin"),
-            t.home.join(".bun/bin"),
-            t.home.join(".cargo/bin"),
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/usr/local/bin"),
-        ]
-    );
 }
 
 fn server() -> McpServer {

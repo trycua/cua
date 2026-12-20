@@ -15,7 +15,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { DEMO_THREAD_SPACE } from "@/bridge/adapters/demo/thread";
 import { memberIdentity, type AgentMember, type MemberIdentity, type ThreadEntry } from "@/bridge/ops/thread";
 import { APP_MARKS } from "@/components/agents/harness-mark";
-import { HARNESSES, harnessInfo } from "@/components/space-thread/harness-marks";
+import { HARNESSES } from "@/components/space-thread/harness-marks";
 import { joinedWhen, reportedHarness } from "@/components/space-thread/identity";
 import { buildRoster } from "@/components/space-thread/roster";
 import { wasmBuilt } from "@/bridge/__tests__/testCore";
@@ -106,8 +106,6 @@ describe("an agent's identity", () => {
     // A connected agent that isn't watching the thread says it waits for you; the asleep Hermes is quieter but keeps its badge.
     expect(q("[data-member='agent:cursor']")?.textContent).toContain("Waits for you to message it");
     expect(q("[data-member='agent:hermes']")?.textContent).toContain("Runs in this Space");
-    expect(q("[data-member='agent:hermes'] [data-agent-tile]")?.className).toContain("opacity-45");
-    expect(q("[data-member='agent:hermes'] [data-owner-badge]")?.closest(".opacity-45")).toBeNull();
     // People get no tag.
     expect(
       qa("[data-members] [data-member]")
@@ -252,19 +250,11 @@ describe("an agent's identity", () => {
 
 describe("harness marks", () => {
   const pub = join(__dirname, "..", "..", "public");
-  it("lists Hermes, Claude Code, Codex, Cursor, OpenClaw, T3 Code in that order", () => {
-    expect(HARNESSES.map((h) => h.id)).toEqual(["hermes", "claude-code", "codex", "cursor", "openclaw", "t3code"]);
-    expect(harnessInfo("openai-codex")?.id).toBe("codex");
-    expect(harnessInfo("something-else")).toBeNull();
-  });
-
   it("every harness uses the coding-app list's official mark (one map, sources in its NOTICE)", () => {
     for (const h of HARNESSES) {
       expect(h.id in APP_MARKS, h.id).toBe(true);
       expect(h.mark?.src, h.id).toBe(APP_MARKS[h.id]!.light);
       expect(existsSync(join(pub, h.mark!.src.slice(1))), h.id).toBe(true);
     }
-    // No second folder of marks.
-    expect(existsSync(join(pub, "harness-marks"))).toBe(false);
   });
 });

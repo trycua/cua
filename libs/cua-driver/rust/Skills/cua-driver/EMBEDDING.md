@@ -202,31 +202,19 @@ daemon child.
 
 ## Bounding the post-action window observation
 
-After an input action, the driver watches the window list for a short time so
-it can report a menu, dialog, or new window that the action opened. On macOS,
-the watch lasts up to 1000 ms. The action's result waits for at most the first
-300 ms of it; when nothing has changed by then, the result returns and the rest
-of the watch runs detached, still holding the focus-steal lease. A window that
-opens during that remainder is reported on the next action's result as
-`After the previous action returned, it opened new window(s): …`. The next
-action, or any activation the driver performs, ends the detached remainder
-first. On Linux X11 the result waits for the whole watch. A host that already observes
-its target continuously can shorten it through two variables set at trusted
-launch, in the environment of the `serve --embedded` child (or of the host
-process when you use the same-process runtime). `EmbeddedCuaDriverHost` starts
-that child from an allowlisted environment that admits both variables, so pass
-them in its `environment` option or set them in the host process:
+The driver listens for desktop events throughout its lifetime. An input
+result can describe a new window, menu, dialog or foreground change observed
+before the report closes. A later action from the same caller for the same
+process can mention a recent window event separately. That event cannot
+confirm either action. If the next step depends on a specific effect, read
+it back with `getState()` or `waitFor()`.
 
-| Variable                              | Meaning                                              | Default                         | Accepted range                            |
-| ------------------------------------- | ---------------------------------------------------- | ------------------------------- | ----------------------------------------- |
-| `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` | Longest wait for a window change after each action.  | 1000 on macOS, 800 on Linux X11 | 0 to 10000; larger values are clamped     |
-| `CUA_DRIVER_WINDOW_CHANGE_POLL_MS`    | Interval between window-list reads during that wait. | 50                              | 5 to 1000, and never longer than the wait |
-
-Unset, empty, or unparsable values, such as `-1`, `1.5`, or `100ms`, keep the
-default, so a daemon launched without these variables behaves exactly as
-before. No tool argument can change the bound. Every ingress strips
-underscore-prefixed arguments, so an agent cannot shorten its own focus
-protection.
+Set `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` at trusted launch to limit the
+report and late attribution. The embedded host accepts it in its environment
+allowlist. Use whole milliseconds from 0 through 10000. Larger values are
+clamped. Missing or invalid values use 1000 on macOS and 800 on X11.
+`CUA_DRIVER_WINDOW_CHANGE_POLL_MS` remains accepted for compatibility and
+has no effect. Desktop events now wake the reader.
 
 ```sh
 CUA_DRIVER_EMBEDDED=1 \
@@ -234,87 +222,46 @@ CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS=200 \
   cua-driver serve --embedded --socket /tmp/yourapp-cua.sock
 ```
 
-A shorter wait costs something on each platform. Choose a value knowingly.
+### Steps inside `run_steps`, `run_script` and live sessions
 
-- **macOS: less focus protection.** The watch also holds a focus-steal lease:
-  while it runs, the driver reactivates the app that was frontmost before the
-  action if any other app activates, such as a browser opened by a link. The
-  lease ends when the watch ends. With a nonzero value, cross-app activations
-  are reverted only for that long after the action returns. With `0`, the lease
-  is released as soon as the action returns. The separate target-pid guard
-  remains, and it still covers the action plus a 50 ms settle when the target
-  was not frontmost. An app that activates later stays frontmost, so the host
-  must detect and correct that itself.
-- **macOS: missing result suffixes.** A window that appears after the wait
-  ends is not reported. With `0`, results never carry
-  `Action opened new window(s): …` or
-  `Action caused a different app to become frontmost.`
-- **Linux X11 foreground delivery: weaker evidence.** A foreground-delivery
-  action (`"delivery_mode": "foreground"`) reports `effect: "confirmed"` when
-  the target opened or closed a window during the wait. A dialog that maps after a shorter wait
-  leaves the action `unverifiable`. Qt file dialogs can take 300 to 600 ms to
-  map. With `0`, foreground actions never report window-change evidence. Focus
-  checks and `suspected_noop` detection are unchanged.
-- **Windows: no effect.** The Windows adapter does not wait for window changes
-  after an action, so it ignores both variables.
+These are ceilings for the synchronous window report with default pacing.
+The host timeout can shorten them. They exclude native input, focus
+confirmation and menu protection.
 
-Measured on macOS with Calculator in the background and Terminal frontmost, a
-background AX click took 1153 ms with the default, 325 ms with `200`, and 78 ms
-with `0`.
+| Action | X11 foreground when the client does not acknowledge | macOS |
+| --- | --- | --- |
+| Direct call or final `run_steps` step | 100 ms | 95 ms |
+| Intermediate step or script action | 65 ms | 65 ms |
+| Active live observer | 65 ms | Immediate on tools supporting `post_action_wait`, otherwise up to 65 ms |
 
-### Steps inside `run_steps` and `run_script` (macOS)
+- On X11 the driver first allows up to 60 ms for a supporting client to
+  process a `_NET_WM_PING` behind the input. On acknowledgement it compares
+  the target's windows immediately. Only a verified window change is
+  window evidence. An application can still open a delayed dialog after
+  the report closes. A timeout of `0` disables window evidence and late
+  attribution. Input ownership, grab and restoration checks still apply.
+- On macOS the focus-steal lease can outlast a quiet report up to the host
+  deadline. The next action or driver activation ends that lease. With `0`,
+  the driver skips the report and releases this lease immediately. The
+  separate target-process guard still covers the action and a 50 ms
+  grace period for background targets.
+- Windows uses desktop notifications for invalidation. It has no
+  synchronous window-change report.
 
-Two waits make up most of a macOS action's latency: the agent cursor's glide to
-the target and the first 300 ms of the window watch above. The default `steady`
-timing (like `relaxed` and `calm`) stretches a short hop to its floor so a person
-can follow it, but the action does not wait for the stretch: it goes ahead when
-the same move under `native` timing would have arrived, and the cursor finishes
-its glide during the action. A call that is one step of a `run_steps` batch or a
-`run_script` program is followed at once by another step, so the driver shortens
-both for it: the step waits at most 120 ms for the cursor to arrive and 100 ms
-for a window change. The cursor keeps gliding and the watch keeps running
-detached, as above, so a window that opens late is still reported on the next
-action's result. The last step of a `run_steps` batch, and every direct call,
-keep the full waits, so the batch's final result still reports what it left
-open. A script has no last step the driver can know in advance; read the window
-with `getState()` or `waitFor()` after the action that opens something.
-
-An embedding host that wants every step to play the full glide and watch, for
-example to record a demo, sets `CUA_DRIVER_BATCH_PACING=full` in the same
-environment as the variables above. Any other value, or none, applies the
-shortened waits. No tool argument can change it.
+Set `CUA_DRIVER_BATCH_PACING=full` to request the host window deadline on
+X11 even after acknowledgement, or the direct report budget on macOS for
+all steps. Borrowed focus still expires at its own deadline.
 
 ### Skipping the report wait per call (macOS)
 
-An agent that reads the window state after every action does not need the
-result to wait for the window watch. Each action that waits for it (`click`,
-`double_click`, `right_click`, `drag`, `scroll`, `type_text`, `press_key`,
-`hotkey` and `set_value`) accepts an optional `post_action_wait` argument:
-
-- `"default"`, or omitting it, keeps the behavior above.
-- `"none"` returns as soon as the input is delivered. The result ends with
-  `Window changes not observed: post_action_wait "none" returned without
-  waiting.` instead of reporting no change. The watch still runs detached for
-  its whole deadline and keeps the focus-steal lease, exactly like the
-  remainder of a quiet watch above, so focus protection is unchanged and a
-  window that opens is reported on the next action's result.
-
-The driver admits one desktop action at a time, across every client of the
-process. An action holds that admission only until its result returns, never
-through the detached watch, so the next action from any client starts without
-waiting for the previous action's watch.
-
-Linux and Windows do not advertise `post_action_wait`, and their action
-schemas refuse it as an unknown argument (`invalid_arguments`): the Linux X11
-foreground transaction uses its window watch as delivery evidence, and the
-Windows adapter does not wait for window changes after an action.
-
-Measured on macOS 26 with Calculator in the background (medians of 20 calls
-over three runs), an `element_token` click (AXPress) took 570 to 750 ms with
-the default and 250 to 350 ms with `"none"`. A coordinate click that
-Calculator routes through the pixel path took 870 to 1160 ms and 510 to 690 ms.
-A coordinate click that resolves to an AX press through the hit-test does not
-watch the window list, so the argument does not change it.
+`click`, `double_click`, `right_click`, `drag`, `scroll`, `type_text`,
+`press_key`, `hotkey` and `set_value` accept `post_action_wait`.
+Omitting it or passing `"default"` keeps the behavior above. Passing
+`"none"` skips the synchronous report. The result identifies the skipped
+observation with `Window changes not observed: post_action_wait "none"
+returned without waiting.` The focus-steal lease can still protect the
+remaining interval without blocking admission of the next desktop action.
+Linux and Windows reject this argument with `invalid_arguments`.
 
 ## Pacing synthesized keystrokes (macOS)
 
@@ -331,12 +278,30 @@ window-observation variables above. `EmbeddedCuaDriverHost` admits it too:
 Unset, empty, or unparsable values keep the default. No tool argument can
 change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
 
-- **macOS only.** Linux keeps its fixed 10 ms key delay and Windows its own
-  pacing; neither reads this variable.
+- **macOS only.** Linux and Windows use their own input pacing and ignore
+  this variable.
 - **What a shorter gap costs.** Some targets coalesce or drop key events that
   arrive back to back, most often remote-input forwarders and apps under heavy
   load. Read the field back after typing before relying on a low value for a
   new target. The 2 ms floor exists because `0` posts events with no gap at all.
+
+## The `screencapture` fallback (macOS)
+
+When ScreenCaptureKit cannot capture a window, the driver can fall back to
+`/usr/sbin/screencapture`, always by that absolute path. The tool is a separate
+process: macOS checks its privacy access against the host app, so it can raise
+prompts such as Microphone under the host's name, and it writes the capture to
+a temporary file. `CUA_DRIVER_DISABLE_SCREENCAPTURE` decides whether the driver
+starts it. `EmbeddedCuaDriverHost` admits it:
+
+| Value       | Effect                                                                 |
+| ----------- | ---------------------------------------------------------------------- |
+| `1`         | Never start `screencapture`.                                           |
+| `0`         | Allow it.                                                              |
+| unset/other | Off for an embedded driver and the SDK's private worker; on otherwise. |
+
+With the tool off, window captures use only ScreenCaptureKit and the SkyLight
+route, and display captures only ScreenCaptureKit.
 
 Measured on macOS 27 with TextEdit in the background, typing a 185-character
 ASCII sentence through the PID-routed key path took about 3650 ms at the default

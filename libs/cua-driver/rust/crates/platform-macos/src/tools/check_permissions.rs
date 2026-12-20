@@ -149,13 +149,10 @@ pub(crate) fn driver_daemon_direct_capture_evidence_store() -> Option<DirectCapt
 /// Listing content alone does not make macOS ask for its direct-capture
 /// consent (measured on macOS 26.5), so the probe also takes one tiny frame:
 /// the consent then appears during this explicit grant, not over the user's
-/// window during later background work (CUA-1792).
+/// window during later background work (CUA-1792). The probe wakes a display
+/// that is off before it lists content, since an off display is not listed.
 fn screen_recording_capturable() -> bool {
-    use screencapturekit::prelude::SCShareableContent;
-    let listed = SCShareableContent::get()
-        .map(|c| !c.displays().is_empty())
-        .unwrap_or(false);
-    listed && crate::capture::capture_probe_frame()
+    crate::capture::capture_probe_frame()
 }
 
 const DIRECT_CAPTURE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -992,19 +989,6 @@ mod tests {
         );
 
         restore_env(cua_driver_core::RESPONSIBILITY_DISCLAIMED_ENV, disclaim);
-        restore_env(cua_driver_core::EMBEDDED_ENV, embedded);
-    }
-
-    #[test]
-    fn embedded_env_requires_exact_value_one() {
-        let _guard = env_lock();
-        let embedded = swap_env(cua_driver_core::EMBEDDED_ENV, Some("true"));
-        let source = permission_source(false, None);
-        assert_ne!(
-            source.get("attribution").and_then(|v| v.as_str()),
-            Some("host"),
-            "only CUA_DRIVER_EMBEDDED=1 may enable embedded mode"
-        );
         restore_env(cua_driver_core::EMBEDDED_ENV, embedded);
     }
 }

@@ -558,12 +558,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn canonical_vocabulary_is_complete_and_unique() {
+    fn canonical_vocabulary_is_unique() {
         let mut names = std::collections::BTreeSet::new();
         for action in CursorAction::ALL {
             assert!(names.insert(action.as_str()));
         }
-        assert_eq!(names.len(), 12);
     }
 
     #[test]

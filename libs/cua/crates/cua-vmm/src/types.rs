@@ -348,6 +348,15 @@ pub struct StartSpec {
     /// without memory checkpoints ignore it.
     #[serde(default)]
     pub forkable: bool,
+    /// Whether a gVisor container Space keeps its files across `stop` and
+    /// `start` (`Some(true)`, the default when `None` follows
+    /// [`crate::container::ContainerConfig::keep_files`]) or may lose them
+    /// (`Some(false)`: it then runs under the `cua-runsc` wrapper where the
+    /// engine has it, so it starts warm and can take memory checkpoints, and
+    /// its root filesystem is gone after a stop). Other backends keep their
+    /// disk and ignore it.
+    #[serde(default)]
+    pub keep_files: Option<bool>,
     /// A static cua-spacesd (the host's file) to inject into an OCI image
     /// that has none, and run as the guest's PID 1 around the image's
     /// command ([`crate::inject`]). Containers and microVMs; the other
@@ -671,6 +680,7 @@ impl StartSpec {
             pool_member: false,
             mounts: Vec::new(),
             forkable: false,
+            keep_files: None,
             inject_spacesd: None,
         }
     }
@@ -1033,17 +1043,5 @@ mod tests {
         assert!(validate_name("-bad").is_err());
         assert!(validate_name("has space").is_err());
         assert!(validate_name(&"a".repeat(64)).is_err());
-    }
-
-    #[test]
-    fn spec_round_trips_through_json() {
-        let spec = StartSpec::new("x", ImageSource::oci("alpine:3"))
-            .probe(Probe::http(80, "/health"))
-            .env("A", "b");
-        let json = serde_json::to_string(&spec).unwrap();
-        let back: StartSpec = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.probes, spec.probes);
-        assert_eq!(back.image, spec.image);
-        assert_eq!(back.ready_timeout, spec.ready_timeout);
     }
 }

@@ -401,7 +401,7 @@ class DecisionModelsTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
-        self.assertIn("require --model s1", result.stderr)
+        self.assertIn("--s1-modality requires --model s1", result.stderr)
 
     def test_typesafe_request_contains_no_screenshot_or_action_arguments(self) -> None:
         class FakeClient:

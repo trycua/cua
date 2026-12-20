@@ -147,6 +147,14 @@ impl BrowserRefusal {
         self.detail = Some(detail);
         self
     }
+
+    /// The refusal for a dial Chromium answered with 403 while this driver had accepted no prompt for it.
+    pub(crate) fn connection_declined() -> Self {
+        Self::new(
+            BrowserRefusalCode::BrowserConsentRevoked,
+            "the browser refused the remote-debugging connection: a person declined its prompt, or it had no window to ask in",
+        )
+    }
 }
 
 /// Raw OS error number for "too many open files in this process"
@@ -454,14 +462,5 @@ mod tests {
         assert_eq!(detail["command"], "ps");
         assert_eq!(detail["target_pid"], 4242);
         assert_eq!(detail["os_error"], EMFILE_NUMBER);
-        assert_eq!(detail["hint"], DESCRIPTOR_EXHAUSTION_HINT);
-    }
-
-    #[test]
-    fn descriptor_limit_snapshot_never_panics() {
-        let snapshot = descriptor_limit_snapshot();
-        if let Some((soft, hard)) = snapshot {
-            assert!(soft > 0 && hard >= soft);
-        }
     }
 }

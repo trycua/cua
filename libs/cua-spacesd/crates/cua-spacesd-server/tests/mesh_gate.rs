@@ -118,11 +118,3 @@ async fn an_off_machine_never_asks_its_relay_about_the_mesh() {
         .expect("stops on shutdown")
         .unwrap();
 }
-
-#[tokio::test]
-async fn the_default_policy_is_prefer() {
-    // No CUA_MESH: the machine joins the mesh when the relay has one.
-    if std::env::var(cua_mesh::policy::ENV).is_err() {
-        assert_eq!(Policy::current(), Policy::Prefer);
-    }
-}

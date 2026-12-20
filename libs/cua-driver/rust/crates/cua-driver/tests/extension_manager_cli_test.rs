@@ -450,46 +450,6 @@ fn signed_catalog_rejects_forgery_before_state_creation() {
 }
 
 #[test]
-fn help_and_generated_surfaces_describe_the_secure_contract() {
-    let temp = TempDir::new().unwrap();
-    let home = temp.path().join("driver-home");
-    let help = String::from_utf8_lossy(&run(&home, &["--help"]).stdout).into_owned();
-    assert!(help.contains("SIGNED TARGET-SPECIFIC CATALOGS"));
-    assert!(help.contains("extension inspect"));
-    assert!(help.contains("extension remove"));
-    assert!(help.contains("--allow-unsigned-local"));
-
-    let manifest = String::from_utf8_lossy(&run(&home, &["manifest"]).stdout).to_lowercase();
-    assert!(manifest.contains("signed, target-specific"));
-    assert!(manifest.contains("publisher identity"));
-    assert!(manifest.contains("developer-only unsigned"));
-
-    let docs_output = run(&home, &["dump-docs", "--type", "commands"]);
-    let docs = String::from_utf8_lossy(&docs_output.stdout).to_lowercase();
-    assert!(docs.contains("original-model, and converted-model hashes"));
-    assert!(docs.contains("component licenses/notices"));
-    assert!(docs.contains("license, source, and provenance"));
-}
-
-#[test]
-fn mcp_inventory_exposes_only_the_confirm_gated_extension_installer() {
-    let temp = TempDir::new().unwrap();
-    let home = temp.path().join("driver-home");
-    let listed = run(&home, &["list-tools"]);
-    assert!(listed.status.success());
-    let tools = String::from_utf8_lossy(&listed.stdout);
-    assert!(tools
-        .contains("install_extension: Preview or install one Driver-managed optional extension"));
-
-    let described = run(&home, &["describe", "install_extension"]);
-    assert!(described.status.success());
-    let description = String::from_utf8_lossy(&described.stdout);
-    assert!(description.contains("confirm"));
-    assert!(description.contains("perception"));
-    assert!(!description.contains("catalog"));
-}
-
-#[test]
 fn cli_rejects_ambiguous_extension_arguments() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("driver-home");

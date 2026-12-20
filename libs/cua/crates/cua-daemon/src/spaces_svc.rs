@@ -91,6 +91,16 @@ pub(crate) mod imp {
             spaces.fill_records(&mut r);
             let [mut r] = r;
             r.children = spaces.children_on(&r.id);
+            // Its sharing and durable name come from the listing (the relay
+            // directory), which a stored record does not carry.
+            if let Ok(info) = spaces.find(id).await {
+                if r.sharing.is_none() {
+                    r.sharing = info.sharing.as_ref().map(Into::into);
+                }
+                if r.durable.is_empty() {
+                    r.durable = info.durable;
+                }
+            }
             return Ok(r);
         }
         Ok(info_record(&spaces.find(id).await.map_err(Error::from)?))
@@ -227,6 +237,8 @@ pub(crate) mod imp {
             mounts: Vec::new(),
             headless: r.headless,
             forkable: r.forkable,
+            keep_files: cua_sandbox_core::parse_files(&r.files)
+                .map_err(tonic::Status::invalid_argument)?,
             volumes: r.volumes.into_iter().map(Into::into).collect(),
             network: cua_sandbox_core::NetworkMode::parse(&r.network)
                 .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?,
@@ -451,6 +463,14 @@ pub(crate) mod imp {
                     // A Space this computer provides shows its name on the
                     // relay (renamed from another device).
                     s.display_name = info.display_name;
+                    // What only the listing knows about a stored Space: who it
+                    // is shared with, and its durable name.
+                    if s.sharing.is_none() {
+                        s.sharing = info.sharing.as_ref().map(Into::into);
+                    }
+                    if s.durable.is_empty() {
+                        s.durable = info.durable;
+                    }
                 } else if info.provider == cua_spaces::Provider::Relay {
                     spaces.push(info_record(&info));
                 }

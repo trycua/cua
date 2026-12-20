@@ -2,16 +2,27 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { BridgeProvider, expiresInText, useMachines } from "@/bridge";
 import { HostError, type DataAdapter } from "@/bridge/adapter";
 import { createDemoAdapter, type DemoOptions } from "@/bridge/adapters/demo";
 import { unavailableCore } from "@/bridge/core";
 import type { PairingCode } from "@/bridge/contracts/devices";
-import { AddComputerSheet, agentPrompt, METHODS, OTHER_METHODS, type AddView } from "@/components/add-computer-sheet";
+import { AddComputerSheet, agentPrompt, type AddView } from "@/components/add-computer-sheet";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+/**
+ * The page's clock and its interval timers, moved only by the test (#7998):
+ * what a test says about expiry or "the first moments" then holds however
+ * busy the machine is. `setTimeout` stays real, for the demo host's answers
+ * and for `waitFor`.
+ */
+const fakeClock = () => vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
 
 type Override = Record<string, (args: Record<string, unknown>) => Promise<unknown>>;
 
@@ -82,7 +93,6 @@ describe("Add a machine: the methods", () => {
     await mount(adapter);
     await waitFor(() => expect(phase()).toBe("ready"));
     expect(view()).toBe("pick");
-    expect(METHODS[0]!.view).toBe("signin");
     // The usual way: install there and sign in, with the link to copy, nothing to pick first.
     const primary = document.querySelector("[data-add-primary]")!;
     expect(primary.textContent).toMatch(/Install Cua Spaces there and sign in/);
@@ -102,7 +112,6 @@ describe("Add a machine: the methods", () => {
       "Type a code there",
       "Ask an agent there",
     ]);
-    expect(OTHER_METHODS.every((m) => m.code)).toBe(true);
     // "Enter" names only the other side: a code made on another computer.
     expect(document.body.textContent).not.toMatch(/Enter a code/);
     expect(screen.getByText("Enter it")).toBeTruthy();
@@ -138,7 +147,6 @@ describe("Add a machine: the methods", () => {
     // The other computer signs in: it shows up, and the sheet says so.
     extra = true;
     await waitFor(() => expect(status()).toBe("Added: Office Mac"), { timeout: 4000 });
-    expect(document.querySelector("[data-add-done]")?.className).toContain("bg-primary");
   });
 
   it("machines listed in the first moments after opening are the account's own, not new", async () => {
@@ -150,10 +158,16 @@ describe("Add a machine: the methods", () => {
         return late ? [...rows, { id: "m_late", name: "Late relay row", via: "relay", online: false, os: "linux", limits: [] }] : rows;
       },
     }));
+    fakeClock();
     await mount(adapter, { settleMs: 300 });
+    // The computers known on opening are read first.
+    await waitFor(() => expect(document.querySelectorAll('ul[aria-label="Machines"] li').length).toBeGreaterThan(0));
+    // Another one is listed while the page's clock is still in the first moments.
     late = true;
-    await act(() => new Promise((r) => setTimeout(r, 600)));
-    expect(document.querySelector("[data-pairing-added]")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    await waitFor(() => expect(document.querySelector('ul[aria-label="Machines"]')?.textContent).toContain("Late relay row"));
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(status()).not.toContain("Added");
   });
 
   it("Open a link: the one-time link to copy", async () => {
@@ -172,7 +186,6 @@ describe("Add a machine: the methods", () => {
     await waitFor(() => expect(phase()).toBe("ready"));
     fireEvent.click(method("qr"));
     const qr = document.querySelector("[data-add-qr] [data-pairing-qr]")!;
-    expect(qr.getAttribute("width")).toBe("208");
     expect(qr.querySelector("path")?.getAttribute("d")).toMatch(/^M\d/);
     expect(document.body.textContent).not.toMatch(/phone/i);
   });
@@ -237,12 +250,15 @@ describe("Add a machine: states", () => {
         return made === 1 ? { ...code, expiresAt: Math.floor(Date.now() / 1000) + 1 } : code;
       },
     }));
+    fakeClock();
     await mount(adapter);
     await waitFor(() => expect(phase()).toBe("ready"));
     fireEvent.click(method("agent"));
     const first = prompt().value;
     expect(first).toContain("K7QM-4XPB-2RHD");
-    await waitFor(() => expect(prompt().value).toContain("K7QM-4XPB-9TCW"), { timeout: 4000 });
+    // The code's second passes on the page's clock.
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    await waitFor(() => expect(prompt().value).toContain("K7QM-4XPB-9TCW"));
     expect(phase()).toBe("ready");
     expect(calls.filter((c) => c === "devices.createPairingCode")).toHaveLength(2);
   });

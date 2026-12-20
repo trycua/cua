@@ -22,16 +22,20 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// Chromium sends each CDP response as one frame. Allow that frame to use the
+// existing 64 MiB message budget instead of tungstenite's smaller 16 MiB default.
+const MAX_CDP_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// Upper bound for a first existing-profile dial, whose handshake the browser
 /// holds until its remote-debugging prompt is answered. Longer than the
 /// person-consent bound of `browser_prepare`, which cancels the dial first.
@@ -137,6 +141,63 @@ pub struct CdpDialogState {
 enum CallOutcome {
     Result(Value),
     Error { code: Option<i64>, message: String },
+    Undecodable(String),
+}
+
+/// Full-depth `DOM.getDocument` replies nest two JSON levels per DOM level,
+/// so ordinary pages (ChatGPT renders about 70 levels deep) exceed serde_json's
+/// default 128-level recursion limit. Chromium itself refuses to serialize
+/// replies past its CBOR stack limit of 300 levels, so this bound accepts every
+/// reply it sends while still capping parser recursion and stack use.
+const MAX_FRAME_NESTING: usize = 512;
+
+fn decode_frame(text: &str) -> Result<Value, String> {
+    let nesting = json_nesting(text.as_bytes());
+    if nesting > MAX_FRAME_NESTING {
+        return Err(format!(
+            "it nests {nesting} levels deep, above the {MAX_FRAME_NESTING}-level limit"
+        ));
+    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    let value = Value::deserialize(&mut de).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(value)
+}
+
+fn json_nesting(bytes: &[u8]) -> usize {
+    let (mut depth, mut max, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for &byte in bytes {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
+}
+
+/// Chromium writes `id` first in every reply, which identifies the caller of a
+/// reply whose body cannot be decoded.
+fn leading_reply_id(text: &str) -> Option<u64> {
+    let rest = text.trim_start().strip_prefix('{')?.trim_start();
+    let rest = rest.strip_prefix("\"id\"")?.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    rest[..digits].parse().ok()
 }
 
 /// State shared between the caller side and the reader task.
@@ -179,9 +240,18 @@ async fn read_loop(mut read: SplitStream<WsStream>, demux: Arc<Demux>) {
             Message::Close(_) => break,
             _ => continue,
         };
-        let v: Value = match serde_json::from_str(&text) {
+        let v: Value = match decode_frame(&text) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(reason) => {
+                // Fail the caller now; a dropped reply would leave it waiting
+                // out the full CALL_TIMEOUT.
+                if let Some(tx) =
+                    leading_reply_id(&text).and_then(|id| demux.pending.lock().unwrap().remove(&id))
+                {
+                    let _ = tx.send(CallOutcome::Undecodable(reason));
+                }
+                continue;
+            }
         };
         if let Some(id) = v.get("id").and_then(Value::as_u64) {
             let Some(tx) = demux.pending.lock().unwrap().remove(&id) else {
@@ -290,6 +360,16 @@ impl Drop for CdpConnection {
     }
 }
 
+/// Whether the browser answered the WebSocket upgrade with HTTP 403, Chromium's reply to a connection its approval prompt denied.
+pub(crate) fn handshake_refused(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
+            Some(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 403
+        )
+    })
+}
+
 impl CdpConnection {
     pub async fn connect(ws_url: &str) -> anyhow::Result<Self> {
         Self::connect_within(ws_url, CONNECT_TIMEOUT).await
@@ -297,9 +377,17 @@ impl CdpConnection {
 
     async fn connect_within(ws_url: &str, timeout: Duration) -> anyhow::Result<Self> {
         validate_loopback_ws_url(ws_url).map_err(|e| anyhow::anyhow!(e))?;
-        let (ws, _resp) = tokio::time::timeout(timeout, tokio_tungstenite::connect_async(ws_url))
-            .await
-            .map_err(|_| anyhow::anyhow!("CDP connect to {ws_url} timed out"))??;
+        let config = WebSocketConfig {
+            max_frame_size: Some(MAX_CDP_MESSAGE_SIZE),
+            max_message_size: Some(MAX_CDP_MESSAGE_SIZE),
+            ..Default::default()
+        };
+        let (ws, _resp) = tokio::time::timeout(
+            timeout,
+            tokio_tungstenite::connect_async_with_config(ws_url, Some(config), false),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("CDP connect to {ws_url} timed out"))??;
         let (write, read) = ws.split();
         let demux = Arc::new(Demux {
             pending: StdMutex::new(HashMap::new()),
@@ -488,6 +576,9 @@ impl CdpConnection {
                 code: None,
                 message,
             })) => anyhow::bail!("CDP {method} failed: {message}"),
+            Ok(Ok(CallOutcome::Undecodable(reason))) => {
+                anyhow::bail!("CDP {method} reply could not be decoded: {reason}")
+            }
         }
     }
 }
@@ -974,6 +1065,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_403_answer_to_the_handshake_is_a_refusal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn dial(answer: &'static [u8]) -> anyhow::Error {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request).await;
+                let _ = stream.write_all(answer).await;
+            });
+            let url = format!("ws://127.0.0.1:{port}/devtools/browser/x");
+            match CdpConnection::connect(&url).await {
+                Ok(_) => panic!("the handshake must fail"),
+                Err(error) => error,
+            }
+        }
+
+        assert!(handshake_refused(
+            &dial(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await
+        ));
+        assert!(!handshake_refused(
+            &dial(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n").await
+        ));
+        assert!(!handshake_refused(&dial(b"").await));
+    }
+
+    #[tokio::test]
     async fn call_returns_the_id_matched_result() {
         let server = MockCdpServer::start(StdArc::new(|call| {
             assert_eq!(call.method, "Echo.params");
@@ -986,6 +1106,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["echoed"]["x"], 7);
+    }
+
+    fn nested_arrays(levels: usize) -> String {
+        format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+    }
+
+    #[tokio::test]
+    async fn deep_replies_up_to_the_frame_bound_are_delivered() {
+        // Chromium sends up to 300 levels; one level is the reply envelope.
+        for levels in [300, MAX_FRAME_NESTING - 1] {
+            let server =
+                MockCdpServer::start(StdArc::new(move |_| MockReply::raw(nested_arrays(levels))))
+                    .await;
+            let conn = CdpConnection::connect(&server.ws_url()).await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                conn.call(None, "DOM.getDocument", json!({ "depth": -1 })),
+            )
+            .await
+            .expect("a deep reply must not wait for CALL_TIMEOUT")
+            .unwrap();
+            assert!(result.is_array(), "{levels} levels");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_reply_fails_its_call_and_keeps_the_socket() {
+        let server = MockCdpServer::start(StdArc::new(|call| match call.method.as_str() {
+            "DOM.getDocument" => MockReply::raw(nested_arrays(MAX_FRAME_NESTING + 10)),
+            _ => MockReply::ok(json!({ "ok": true })),
+        }))
+        .await;
+        let conn = CdpConnection::connect(&server.ws_url()).await.unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.call(None, "DOM.getDocument", json!({ "depth": -1 })),
+        )
+        .await
+        .expect("an undecodable reply must not wait for CALL_TIMEOUT")
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("reply could not be decoded"),
+            "{error}"
+        );
+        let next = conn.call(None, "Page.getLayoutMetrics", json!({})).await;
+        assert_eq!(next.unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn frame_nesting_ignores_brackets_inside_strings() {
+        assert_eq!(json_nesting(br#"{"a":"[[{\"]]","b":[1,[2]]}"#), 3);
+        assert_eq!(leading_reply_id(r#" { "id" : 42, "result": [[["#), Some(42));
+        assert_eq!(
+            leading_reply_id(r#"{"method":"DOM.childNodeInserted"}"#),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1446,6 +1622,85 @@ mod tests {
         assert_ne!(a["for_id"], b["for_id"]);
         assert_eq!(a["for_id"], 1, "first call gets the id-1 payload");
         assert_eq!(b["for_id"], 2, "second call gets the id-2 payload");
+    }
+
+    #[tokio::test]
+    async fn oversized_cdp_frame_is_rejected_before_reading_its_payload() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            // Advertise a frame above the bound, without allocating or sending
+            // its payload. The reader must reject the header, not await 64 MiB.
+            let mut header = vec![0x81, 127];
+            header.extend_from_slice(&((64_u64 * 1024 * 1024) + 1).to_be_bytes());
+            ws.get_mut().write_all(&header).await.unwrap();
+            let _ = ws.next().await;
+        });
+        let conn = CdpConnection::connect(&format!("ws://127.0.0.1:{port}/devtools/browser/limit"))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.call(None, "DOM.getDocument", json!({})),
+        )
+        .await
+        .expect("an oversized header must not wait for its payload")
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "CDP socket closed during DOM.getDocument"
+        );
+        assert!(conn.is_closed());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fragmented_cdp_message_keeps_the_aggregate_size_bound() {
+        use tokio_tungstenite::tungstenite::protocol::frame::{
+            coding::{Data, OpCode},
+            Frame,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            // Each frame fits, but the complete message exceeds 64 MiB.
+            for (opcode, size, final_frame) in [
+                (Data::Text, 32 * 1024 * 1024, false),
+                (Data::Continue, 32 * 1024 * 1024 + 1, true),
+            ] {
+                let frame = Frame::message(vec![b' '; size], OpCode::Data(opcode), final_frame);
+                if ws.send(Message::Frame(frame)).await.is_err() {
+                    return;
+                }
+            }
+            // Keep the peer open: EOF must not substitute for size rejection.
+            let _ = ws.next().await;
+        });
+        let conn = CdpConnection::connect(&format!("ws://127.0.0.1:{port}/devtools/browser/limit"))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.call(None, "DOM.getDocument", json!({})),
+        )
+        .await
+        .expect("an oversized fragmented message must be rejected")
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "CDP socket closed during DOM.getDocument"
+        );
+        assert!(conn.is_closed());
+        server.abort();
     }
 
     #[tokio::test]

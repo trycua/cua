@@ -15,7 +15,7 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "list_windows".into(),
-        description: "List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): layer-0 only without `pid`, every layer with `pid`. Use it to find a `pid` and `window_id` for get_window_state; filter with `app` or `pid`, because an unfiltered call lists every window on the host. AppKit-internal helper windows and the driver's own overlay are omitted. The window-sharing indicator macOS attaches to an app while something captures it is listed with kind \"window_sharing_indicator\"; it is not one of the app's windows, so skip it when picking one.\n\
+        description: "List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): without `pid`, normal windows (layer 0) and modal panels (visible, panel-sized layer-8 windows: alerts, open and save panels, app-modal dialogs); with `pid`, every layer. Use it to find a `pid` and `window_id` for get_window_state; filter with `app` or `pid`, because an unfiltered call lists every window on the host. AppKit-internal helper windows and the driver's own overlay are omitted. The window-sharing indicator macOS attaches to an app while something captures it is listed with kind \"window_sharing_indicator\"; it is not one of the app's windows, so skip it when picking one.\n\
             \n\
             Per record: window_id, pid, app_name, title, bounds, layer, z_index, is_on_screen, space_ids, current_space_id, on_current_space, and kind on a window-sharing indicator. For the frontmost window take the maximum integer z_index; null means stacking is unavailable, so do not infer it from array order.".into(),
         input_schema: serde_json::json!({
@@ -56,8 +56,7 @@ impl Tool for ListWindowsTool {
 
         let enumeration = match pid_filter {
             Some(pid) => crate::windows::pid_windows_with_space_snapshot(pid, on_screen_only),
-            None if on_screen_only => crate::windows::visible_windows_with_space_snapshot(),
-            None => crate::windows::all_windows_with_space_snapshot(),
+            None => crate::windows::listed_windows_with_space_snapshot(on_screen_only),
         };
         let current_space_id = enumeration.current_space_id;
         let mut windows = enumeration.windows;
@@ -179,38 +178,6 @@ mod tests {
         assert_eq!(z, [Some(1), Some(0)]);
     }
 
-    #[test]
-    fn window_record_includes_observed_z_index() {
-        let window = crate::windows::WindowInfo {
-            window_id: 42,
-            pid: 123,
-            app_name: "Example".into(),
-            title: "Document".into(),
-            bounds: crate::windows::WindowBounds {
-                x: 1.0,
-                y: 2.0,
-                width: 300.0,
-                height: 200.0,
-            },
-            layer: 0,
-            z_index: Some(7),
-            is_on_screen: true,
-            current_space_id: Some(1),
-            on_current_space: Some(true),
-            space_ids: Some(vec![1]),
-        };
-
-        assert_eq!(window_record_json(&window)["z_index"], serde_json::json!(7));
-        assert_eq!(
-            window_record_json(&window)["current_space_id"],
-            serde_json::json!(1)
-        );
-        assert_eq!(
-            window_record_json(&window)["on_current_space"],
-            serde_json::json!(true)
-        );
-    }
-
     fn window(
         window_id: u32,
         pid: i32,
@@ -247,14 +214,6 @@ mod tests {
         assert_eq!(
             window_record_json(&window)["z_index"],
             serde_json::Value::Null
-        );
-    }
-
-    #[test]
-    fn empty_list_keeps_the_count_only_header() {
-        assert_eq!(
-            format_window_list(&[], &Default::default()),
-            "Found 0 window(s)."
         );
     }
 

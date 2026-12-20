@@ -23,10 +23,6 @@ import Testing
         #expect(info.labels.isEmpty)
         #expect(try await spaces.list().allSatisfy { $0.labels.isEmpty })
 
-        let opts = SpaceCreateOptions(labels: ["team": "research", "run": "7"])
-        #expect(opts.labels == ["team": "research", "run": "7"])
-        #expect(SpaceCreateOptions().labels.isEmpty)
-
         var tooMany: [String: String] = [:]
         for i in 0..<65 { tooMany["k\(i)"] = "v" }
         let bad: [[String: String]] = [

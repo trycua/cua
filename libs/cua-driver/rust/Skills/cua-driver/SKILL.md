@@ -2,7 +2,7 @@
 name: cua-driver
 description: Drive a native GUI app (macOS, Windows, Linux) via the cua-driver CLI (default) or MCP server; snapshot its accessibility tree, act through snapshot-bound element tokens, native menu paths, exact window geometry, or pixel coordinates, and verify from fresh state. Use when the user asks you to operate, drive, automate, or perform a GUI task in a real application on the host.
 metadata:
-  version: 0.70.1 # x-release-please-version
+  version: 0.81.0 # x-release-please-version
   openclaw:
     requires:
       bins:
@@ -33,6 +33,18 @@ metadata:
 
 Operate one exact target, observe it narrowly, act by element, and verify the user's postcondition at checkpoints.
 
+## Packed MCP tools
+
+When an MCP tool list starts with `apps` and `computer`, the server packs its tools:
+
+| Tool                   | Use                                                                                                                                                                                                      |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps`                 | `{}` lists apps with visible windows, frontmost first. `{"select":PID}` chooses the app `computer` acts on, and `{"launch":"Name"}` launches and selects one when offered. Selecting ends the current view. |
+| `computer`             | `{}` returns a screenshot, numbered controls and a single-use `view`. Send every known action in one `{"view":N,"actions":[...]}` (up to 12); a failed check stops the batch before the next input. `{"stop":true}` stops and clears the selection. |
+| `browser`, `recording` | `{"action":"<tool>","arguments":{...}}` runs the tool of that name with its usual input; see [Browser](BROWSER.md) and [Recording](RECORDING.md).                                                         |
+
+The other tools in this pack stay callable by name on that connection, unlisted. A recording started there without a `session` label also keeps `computer`'s actions. `cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `--legacy-mcp`, `--socket`, `--text-only`, and embedded hosts serve the full tool list that the rest of this file uses.
+
 ## Efficient loop
 
 The MCP server instructions carry the same rules, so they apply even when this file is not opened.
@@ -41,7 +53,7 @@ The MCP server instructions carry the same rules, so they apply even when this f
 2. Act by `element_token`: row `[N]` of a read is `<snapshot_id>:N` (for example `"s0000002a:11"`, not `"11"`). Use pixels only for surfaces missing from the tree.
 3. Act through `run_steps` with `observe:{}`, even for a single step, and put every action you already know in the same call (fill three fields, click, see the result: one call, not five). It stops at the first failure and returns only what changed since your last read, so never follow it with a separate read; see [Workflow](WORKFLOW.md#batch-known-actions). When the flow needs logic between actions (a loop, a branch on what the app shows, a retry), write it as one `run_script` instead; see [Workflow](WORKFLOW.md#script-a-flow).
 4. To re-read a window, pass `since:"latest"`: you get the changed rows, not the whole tree. To just look, use `include_accessibility_tree:false` where advertised (it keeps the current tokens valid). Do not use `max_elements:1` or a junk `query` to get a picture.
-5. Verify at checkpoints (after a meaningful state change, before finishing), not after every action. One `verify_state` or one targeted `get_window_state` is usually enough.
+5. Verify at checkpoints (after a meaningful state change, before finishing), not after every action. One `verify_state` or one targeted `get_window_state` is usually enough. When a dialog, sheet or overlay interrupts an action (a consent banner that blocks a submit), the action may not have happened: after handling the dialog, check whether it took effect and redo it if not, before reporting done.
 
 ## Act
 
@@ -71,7 +83,7 @@ Check the installed version and advertised schema before using unfamiliar parame
 
 ## Rules
 
-1. Select the exact target on each action. A session is lifecycle metadata, not capture scope or permission authority.
+1. Select the exact target on each action. A session grants no permission and does not select a target, but it does scope state: captures, screenshot frames and element tokens resolve only in the session that read them. Over the CLI, an unnamed call's session ends with that call, so pass one explicit `session` label on every call of a multi-call run ([Runtime](RUNTIME.md#session-lifecycle)).
 2. Observe before input and verify the outcome at checkpoints, not after every action. `effect:"unverifiable"` and a successful exit are not task success; never replay a partial, canceled, or unknown action blindly.
 3. Use returned tokens, never invented indices. A fresh snapshot replaces your session's prior element handles for that window and lists them in `invalidated_snapshot_ids`; another session's read leaves them valid; act with `element_token`. Reads are bounded and return one tree form by default; follow up with `since:"latest"` instead of re-reading a large window.
 4. Keep background window actions non-interfering. Foreground delivery and desktop input require authorization for visible control; an unavailable route is not permission to escalate.

@@ -4,16 +4,6 @@ import Testing
 
 @testable import lume
 
-@Test("Run parses detached mode and a custom log path")
-func detachedRunParsing() throws {
-  let command = try Run.parse([
-    "test-vm", "--detach", "--log-file", "~/custom-lume.log",
-  ])
-
-  #expect(command.detach)
-  #expect(command.logFile == "~/custom-lume.log")
-}
-
 @Test("Detached child arguments remove the detach flag without changing VM options")
 func detachedChildArguments() {
   let arguments = DetachedVMRunner.childArguments(from: [

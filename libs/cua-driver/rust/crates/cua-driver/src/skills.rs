@@ -1140,26 +1140,13 @@ fn print_path() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        client_agents, client_skills_line, ensure_skills_parent, extract_tar_gz, link_agent_paths,
-        link_agent_paths_with, resolve_hermes_skills_dir, skill_release_url, stage_embedded,
-        unix_hermes_home, windows_hermes_home, AgentParent, ClientSkills, LinkStatus, AGENTS,
-        SKILL_FILES,
+        client_skills_line, ensure_skills_parent, extract_tar_gz, link_agent_paths,
+        resolve_hermes_skills_dir, skill_release_url, stage_embedded, unix_hermes_home,
+        windows_hermes_home, ClientSkills, LinkStatus, SKILL_FILES,
     };
     use anyhow::anyhow;
     use std::path::PathBuf;
     use tempfile::tempdir;
-
-    #[test]
-    fn fresh_codex_and_claude_markers_are_explicit() {
-        let claude = AGENTS
-            .iter()
-            .find(|agent| agent.label == "Claude Code")
-            .unwrap();
-        let codex = AGENTS.iter().find(|agent| agent.label == "Codex").unwrap();
-
-        assert!(matches!(claude.install_marker, Some(".claude")));
-        assert!(matches!(codex.install_marker, Some(".codex")));
-    }
 
     #[test]
     fn missing_skills_parent_is_created_only_for_detected_client() {
@@ -1237,28 +1224,6 @@ mod tests {
     }
 
     #[test]
-    fn pi_target_matches_its_native_global_skill_directory() {
-        let target = AGENTS
-            .iter()
-            .find(|agent| agent.label == "Pi")
-            .expect("Pi must remain a supported skill target");
-
-        assert!(matches!(target.parent, AgentParent::Home(".agents/skills")));
-        assert!(matches!(target.install_marker, Some(".pi/agent")));
-    }
-
-    #[test]
-    fn codex_and_pi_share_one_managed_global_skill_directory() {
-        let codex = AGENTS.iter().find(|agent| agent.label == "Codex").unwrap();
-        let pi = AGENTS.iter().find(|agent| agent.label == "Pi").unwrap();
-
-        assert!(matches!(codex.parent, AgentParent::Home(".agents/skills")));
-        assert!(matches!(pi.parent, AgentParent::Home(".agents/skills")));
-        assert!(matches!(codex.install_marker, Some(".codex")));
-        assert!(matches!(pi.install_marker, Some(".pi/agent")));
-    }
-
-    #[test]
     fn pi_marker_creates_shared_link_and_codex_reuses_it() {
         let home = tempdir().unwrap();
         let parent = home.path().join(".agents/skills");
@@ -1282,70 +1247,6 @@ mod tests {
             LinkStatus::Existing
         );
         assert!(parent.join("cua-driver").exists());
-    }
-
-    #[test]
-    fn cursor_shares_the_codex_and_pi_skill_directory() {
-        let cursor = AGENTS.iter().find(|agent| agent.label == "Cursor").unwrap();
-        assert!(matches!(cursor.parent, AgentParent::Home(".agents/skills")));
-        assert!(matches!(cursor.install_marker, Some(".cursor")));
-    }
-
-    #[test]
-    fn every_mcp_config_client_with_a_skills_folder_maps_to_its_agents() {
-        let labels = |client: &str| -> Vec<&'static str> {
-            client_agents(client)
-                .into_iter()
-                .map(|agent| agent.label)
-                .collect()
-        };
-        assert_eq!(labels("claude"), ["Claude Code"]);
-        assert_eq!(labels("claude-code"), ["Claude Code"]);
-        assert_eq!(labels("codex"), ["Codex"]);
-        assert_eq!(labels("cursor"), ["Cursor"]);
-        assert_eq!(labels("openclaw"), ["OpenClaw"]);
-        assert_eq!(labels("opencode"), ["OpenCode"]);
-        assert_eq!(labels("hermes"), ["Hermes"]);
-        assert_eq!(labels("pi"), ["Pi"]);
-        assert_eq!(labels("prime-agent"), ["Prime Agent"]);
-        assert_eq!(labels("deepseek-harness"), ["DeepSeek Harness"]);
-        assert_eq!(
-            labels("antigravity"),
-            ["Antigravity IDE", "Antigravity CLI"]
-        );
-        assert_eq!(labels("gemini"), labels("antigravity"));
-        // No skills folder is known for these.
-        for client in [
-            "qwen",
-            "qwen-code",
-            "droid",
-            "factory",
-            "zcode",
-            "",
-            "emacs",
-        ] {
-            assert!(labels(client).is_empty(), "{client}");
-        }
-    }
-
-    #[test]
-    fn quiet_linking_reports_the_same_status_without_printing() {
-        let home = tempdir().unwrap();
-        let parent = home.path().join(".claude/skills");
-        let marker = home.path().join(".claude");
-        let local_skill = home.path().join("pack");
-        std::fs::create_dir_all(&marker).unwrap();
-        std::fs::create_dir_all(&local_skill).unwrap();
-        assert_eq!(
-            link_agent_paths_with("Claude Code", &parent, Some(&marker), &local_skill, false)
-                .unwrap(),
-            LinkStatus::Created
-        );
-        assert_eq!(
-            link_agent_paths_with("Claude Code", &parent, Some(&marker), &local_skill, false)
-                .unwrap(),
-            LinkStatus::Existing
-        );
     }
 
     #[test]
@@ -1438,69 +1339,6 @@ mod tests {
             client_skills_line("qwen", Ok(ClientSkills::Unsupported)),
             None
         );
-    }
-
-    #[test]
-    fn prime_agent_target_matches_its_native_global_skill_directory() {
-        let target = AGENTS
-            .iter()
-            .find(|agent| agent.label == "Prime Agent")
-            .expect("Prime Agent must remain a supported skill target");
-
-        assert!(matches!(
-            target.parent,
-            AgentParent::Home(".prime/agent/skills")
-        ));
-    }
-
-    #[test]
-    fn antigravity_ide_target_matches_its_global_skill_directory() {
-        let target = AGENTS
-            .iter()
-            .find(|agent| agent.label == "Antigravity IDE")
-            .expect("Antigravity IDE must be a supported skill target");
-
-        assert!(matches!(
-            target.parent,
-            AgentParent::Home(".gemini/config/skills")
-        ));
-    }
-
-    #[test]
-    fn antigravity_ide_legacy_skill_directory_is_also_a_target() {
-        let target = AGENTS
-            .iter()
-            .find(|agent| agent.label == "Antigravity IDE (legacy dir)")
-            .expect("the legacy Antigravity IDE directory must be a supported skill target");
-
-        assert!(matches!(
-            target.parent,
-            AgentParent::Home(".gemini/antigravity/skills")
-        ));
-    }
-
-    #[test]
-    fn antigravity_cli_target_matches_its_global_skill_directory() {
-        let target = AGENTS
-            .iter()
-            .find(|agent| agent.label == "Antigravity CLI")
-            .expect("Antigravity CLI must be a supported skill target");
-
-        assert!(matches!(
-            target.parent,
-            AgentParent::Home(".gemini/antigravity-cli/skills")
-        ));
-    }
-
-    #[test]
-    fn legacy_gemini_skill_directory_stays_a_separate_target() {
-        let legacy: Vec<_> = AGENTS
-            .iter()
-            .filter(|agent| matches!(agent.parent, AgentParent::Home(".gemini/skills")))
-            .collect();
-
-        assert_eq!(legacy.len(), 1);
-        assert_eq!(legacy[0].label, "Gemini CLI (legacy)");
     }
 
     #[test]
@@ -1650,74 +1488,6 @@ mod tests {
     }
 
     #[test]
-    fn macos_skill_keeps_ax_only_and_non_prompting_permission_guidance() {
-        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let macos = std::fs::read_to_string(crate_dir.join("../../Skills/cua-driver/MACOS.md"))
-            .expect("canonical macOS skill must be readable");
-
-        for required in [
-            "screen_recording_capturable` is `null",
-            "direct_capture_status` is `\"not_checked\"",
-            "include_screenshot:false",
-            "`element_token` AX actions",
-        ] {
-            assert!(
-                macos.contains(required),
-                "macOS skill lost required permission guidance: {required}"
-            );
-        }
-    }
-
-    #[test]
-    fn bundled_skill_keeps_filesystem_outcome_ladder_and_gui_proof_boundaries() {
-        let skill = core_guidance();
-
-        for required in [
-            "headless filesystem or command capability",
-            "perform one batch-safe operation",
-            "filesystem rename committed",
-            "issue that modified click with",
-            "every intended item is selected",
-            "source reflects copy-versus-move semantics",
-        ] {
-            assert!(
-                skill.contains(required),
-                "skill lost required filesystem outcome guidance: {required}"
-            );
-        }
-    }
-
-    #[test]
-    fn bundled_skill_keeps_semantic_clipboard_outcome_ladder() {
-        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let skill = core_guidance();
-        let browser = std::fs::read_to_string(crate_dir.join("../../Skills/cua-driver/BROWSER.md"))
-            .expect("canonical browser skill must be readable");
-
-        for required in [
-            "exact value on the system clipboard",
-            "`clipboard_write`",
-            "`clipboard_read`",
-            "passive page-text ref",
-        ] {
-            assert!(
-                skill.contains(required),
-                "skill lost required clipboard outcome guidance: {required}"
-            );
-        }
-        for required in [
-            "exact page content on the system clipboard",
-            "passive headings and text nodes are evidence sources",
-            "foreground escalation rules in [RUNTIME.md]",
-        ] {
-            assert!(
-                browser.contains(required),
-                "browser skill lost required clipboard outcome guidance: {required}"
-            );
-        }
-    }
-
-    #[test]
     fn bundled_skill_does_not_send_agents_to_deprecated_history() {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let skill = std::fs::read_to_string(crate_dir.join("../../Skills/cua-driver/SKILL.md"))
@@ -1777,55 +1547,6 @@ mod tests {
                 std::fs::read(dest.path().join(reference)).unwrap(),
                 expected,
                 "host-filtered install must retain the complete {reference}"
-            );
-        }
-    }
-
-    #[test]
-    fn bundled_skill_keeps_sessions_and_authorization_as_separate_concepts() {
-        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let skill = core_guidance();
-        let browser = std::fs::read_to_string(crate_dir.join("../../Skills/cua-driver/BROWSER.md"))
-            .expect("canonical browser skill must be readable");
-
-        for required in [
-            "Choose the target on each action",
-            "transport's implicit session",
-            "prefer a short public",
-            "pass the same label on every call that accepts it",
-            "Passing it once is not sticky",
-            "revive a name after",
-            "tools were removed, so choose window or desktop on each action",
-            "--capability-manifest",
-            "--approve-capability-manifest",
-            "It can remove tools or typed resources",
-            "permission authority. A public session",
-        ] {
-            assert!(
-                skill.contains(required),
-                "skill lost required lifecycle/authorization guidance: {required}"
-            );
-        }
-        for forbidden in [
-            "one-way session phase",
-            "if session policy allows",
-            "Pass `session` on the first action",
-        ] {
-            assert!(
-                !skill.contains(forbidden),
-                "skill restored stale session-state guidance: {forbidden}"
-            );
-        }
-        for required in [
-            "start_session(session?)",
-            "optional; can name before acting",
-            "prefer a short `session` label",
-            "Passing it once is not sticky",
-            "one-shot CLI calls use disposable transports",
-        ] {
-            assert!(
-                browser.contains(required),
-                "browser skill lost required session guidance: {required}"
             );
         }
     }

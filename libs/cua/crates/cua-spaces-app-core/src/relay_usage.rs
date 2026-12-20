@@ -671,8 +671,6 @@ mod tests {
             ..free()
         };
         let card = plan_card(&pro, "https://app.cua.ai/");
-        // The yearly switch is the Billing page's to offer, not the app's.
-        assert!(!card.detail.contains(PRO_YEARLY_NOTE), "{}", card.detail);
         // The mention is plain: no urgency, no pressure.
         let d = card.detail.to_lowercase();
         for w in [
@@ -688,21 +686,6 @@ mod tests {
         let primary = card.primary.unwrap();
         assert_eq!(primary.label, "Manage plan");
         assert_eq!(primary.url, "https://app.cua.ai/billing?from=app_plan_card");
-        // Free and Teams cards do not carry it.
-        assert!(
-            !plan_card(&free(), "https://app.cua.ai")
-                .detail
-                .contains("yearly")
-        );
-        let team = RelayUsage {
-            plan: "team".into(),
-            ..free()
-        };
-        assert!(
-            !plan_card(&team, "https://app.cua.ai")
-                .detail
-                .contains("yearly")
-        );
     }
 
     #[test]

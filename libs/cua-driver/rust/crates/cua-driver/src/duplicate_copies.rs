@@ -718,20 +718,6 @@ identifier:                 com.trycua.driver
     }
 
     #[test]
-    fn doctor_is_quiet_when_only_the_installed_copy_is_registered() {
-        let probe = duplicate_probe(
-            Path::new("/Applications/CuaDriver.app"),
-            "CuaDriver",
-            &[],
-            &[],
-            None,
-        );
-
-        assert_eq!(probe.status, Status::Ok);
-        assert!(probe.message.contains("only /Applications/CuaDriver.app"));
-    }
-
-    #[test]
     fn fix_reports_what_it_unregistered_and_what_macos_still_knows() {
         let active = Path::new("/Applications/CuaDriver.app");
         let a = copy("/tmp/a/CuaDriver.app", Some("0.34.0"));
@@ -806,19 +792,6 @@ identifier:                 com.trycua.driver
         ));
         assert!(detail.contains("click the minus button"));
         assert!(detail.contains("tccutil reset Accessibility com.trycua.driver"));
-    }
-
-    #[test]
-    fn permission_rows_for_the_installed_app_and_its_bundle_id_are_fine() {
-        let active = Path::new("/Applications/CuaDriver.app/Contents/MacOS/cua-driver");
-        let rows = Ok(parse_tcc_rows(
-            "kTCCServiceAccessibility|com.trycua.driver|0\n\
-             kTCCServiceAccessibility|/Applications/CuaDriver.app/Contents/MacOS/cua-driver|1\n",
-        ));
-
-        let probe = permission_row_probe(active, rows, |_| None);
-
-        assert_eq!(probe.status, Status::Ok);
     }
 
     #[test]

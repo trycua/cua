@@ -112,7 +112,9 @@ pub fn with_target_foreground<T>(
     mode: RestoreMode,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    use crate::wayland::{bind_foreground_target, kwin_helper, niri, shell_helper, sway_ipc};
+    use crate::wayland::{
+        bind_foreground_target, kwin_helper, niri, shell_helper, sway_ipc, umbriel_ipc,
+    };
     if let RestoreMode::LeaveFocused = mode {
         admit_lock(
             policy::Scope::TargetBoundInput,
@@ -168,8 +170,56 @@ pub fn with_target_foreground<T>(
             },
         );
     }
+    if let Some(window) = umbriel_ipc::window_for_id(window_id) {
+        policy::identity(
+            &(pid, window_id),
+            &facts::Fact::Known(Some((window.pid, window.id))),
+        )?;
+        return transaction(
+            &mut (),
+            |()| {
+                let prior = umbriel_ipc::focused(confirm())?;
+                if policy::focused(&(pid, window_id), &facts::Fact::Known(prior)) {
+                    return Ok(None);
+                }
+                Ok(Some(prior))
+            },
+            |(), _| umbriel_ipc::focus(pid, window_id, confirm()),
+            body,
+            |(), prior, cleanup| {
+                prior.map_or(Ok(()), |(pid, prior)| {
+                    umbriel_ipc::focus(pid, prior, cleanup)
+                })
+            },
+        );
+    }
+    if crate::wayland::is_kwin_window(window_id) {
+        use crate::wayland::{kwin_capture, kwin_gate};
+        crate::wayland::refuse_kwin_input(window_id)?;
+        // Activation runs inside the input gate, so focus confirmed for the
+        // target stays bound to it: input that would reach another window if
+        // focus moves again is held back and fails the call.
+        return transaction(
+            &mut (),
+            |()| {
+                Ok(Some(
+                    kwin_gate::active_window()?.filter(|prior| *prior != window_id),
+                ))
+            },
+            |(), _| Ok(()),
+            || {
+                kwin_gate::gated(window_id, || {
+                    kwin_gate::activate_for_input(window_id, Some(pid))?;
+                    body()
+                })
+            },
+            |(), prior, _cleanup| prior.map_or(Ok(()), |prior| kwin_capture::activate(prior, None)),
+        );
+    }
     if kwin_helper::trusted_window_for_id(pid, window_id).is_some() {
-        policy::delivery(&facts::Fact::Known(kwin_helper::available()))?;
+        // A helper token has no activation route; KWin input goes through the
+        // window handles of the KWin capture adapter above.
+        policy::delivery(&facts::Fact::Known(false))?;
     }
     if shell_helper::trusted_window_for_id(pid, window_id).is_some() {
         return transaction(
@@ -209,67 +259,100 @@ pub fn with_x11_foreground<T>(
     mode: RestoreMode,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, ForegroundReport)> {
-    let (_transaction, prior) = match mode {
-        RestoreMode::RestorePrevious => {
-            let held = hold_transaction()?;
-            let Some(prior) = crate::input::focus_guard::FocusSnapshot::capture() else {
-                anyhow::bail!(
-                    "{}: the prior X11 focus could not be read, so nothing was focused",
-                    crate::input::foreground::CODE_UNAVAILABLE
-                );
-            };
-            // No window held the focus before: there is nothing to give back.
-            (Some(held), prior.previous_focus_window().map(|_| prior))
-        }
-        RestoreMode::LeaveFocused => (None, None),
+    use crate::input::{focus_guard::FocusSnapshot, foreground};
+    use cua_driver_core::desktop_state::{Dispatch, Mode, Release, Window, Worker};
+    let _transaction = (mode == RestoreMode::RestorePrevious)
+        .then(hold_transaction)
+        .transpose()?;
+    let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
+    let target = Window {
+        pid: target_pid.unwrap_or_default(),
+        id: xid,
     };
-    // Read before the body, which may close the target.
-    let target_pid = prior
+    let retained = matches!(Dispatch::current().focus_guard(),
+        Some((Mode::Active | Mode::Borrowed, window)) if window == target);
+    let prior = if !retained && mode == RestoreMode::RestorePrevious {
+        Some(FocusSnapshot::capture().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}: the prior X11 focus could not be read, so nothing was focused",
+                foreground::CODE_UNAVAILABLE
+            )
+        })?)
+    } else {
+        None
+    };
+    let saved = prior
         .as_ref()
-        .and_then(|_| crate::x11::window_pid(xid).or(opts.target_pid));
-    let mut delivered_at = None;
-    let ran = crate::input::foreground::activate(xid, opts).and_then(|activated| {
-        admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
-        let value = body()?;
-        delivered_at = Some(Instant::now());
-        Ok((value, activated.report()))
-    });
-    let delivered_at = delivered_at.unwrap_or_else(Instant::now);
-    // Judged on whether the focus came back, not on the background guard's
-    // outcome order: a focused new dialog of the target is not a restore.
-    // Only a prior window the body closed leaves nothing to restore, and a
-    // menu the body opened keeps the focus, since giving it back would
-    // close the menu.
-    let restored = prior.map(|prior| prior.restore_after_foreground(target_pid, delivered_at));
-    let kept = |r: &FocusGuardReport| r.changed && !r.restored && r.closed_window.is_none();
-    let menu_open = restored
-        .as_ref()
-        .and_then(|r| r.as_ref().filter(|r| kept(r))?.grab_held_by);
-    let unrestored = restored.and_then(|r| match r {
+        .map(FocusSnapshot::previous)
+        .unwrap_or_default();
+    let borrowed = saved.id != 0 && saved.id != xid;
+    let batched = cua_driver_core::step_pacing::in_batch();
+    let worker = Worker::begin_with_modal_guard(
+        target,
+        saved,
+        if borrowed {
+            Mode::Borrowed
+        } else {
+            Mode::Active
+        },
+        {
+            let prior = prior.clone();
+            move |release| {
+                if let Some(saved) = prior.filter(|p| p.previous_focus_window().is_some()) {
+                    if borrowed && (batched || release == Release::Interrupted) {
+                        saved.menu_after(xid as u32, target_pid);
+                    }
+                    let restored = saved.restore_after_foreground(target_pid);
+                    if let Some(why) = unrestored_reason(restored.as_ref()) {
+                        anyhow::bail!("{why}");
+                    }
+                    if borrowed && restored.is_some_and(|r| r.restored) {
+                        return Ok(Some(Box::new(move |dialog| {
+                            saved.restore_late_dialog(target, dialog)
+                        })));
+                    }
+                }
+                Ok(None)
+            }
+        },
+    )?;
+    // Never re-activate after a loss, even between two SDK calls.
+    let may_activate = worker.first && saved.id != xid;
+    let activated = foreground::activate(xid, opts, may_activate)?;
+    admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
+    activated.validate(&worker)?;
+    let value = worker.run(body)?;
+    let mut report = activated.report();
+    if borrowed {
+        if let Some(prior) = prior.filter(|_| !batched) {
+            report.menu_open = prior.menu_after(xid as u32, target_pid);
+        }
+    }
+    Ok((value, report))
+}
+
+/// The focus moved and was not given back, though the prior window still
+/// exists and the action did not open a dialog over it.
+fn kept_focus(r: &FocusGuardReport) -> bool {
+    r.changed
+        && !r.restored
+        && !r.user_selection
+        && r.closed_window.is_none()
+        && r.modal_for.is_none()
+}
+
+/// Why an X11 foreground restore failed, or `None` when the focus is where
+/// the action should leave it: given back, on the window that replaced a
+/// closed prior, on a dialog the action opened over the prior window (a
+/// modal blocks its parent, so giving the focus back cannot hold), or on
+/// the target while a menu it opened holds the grab.
+pub(crate) fn unrestored_reason(report: Option<&FocusGuardReport>) -> Option<String> {
+    match report {
         None => Some("the display could not be opened".to_owned()),
-        Some(r) if kept(&r) && r.grab_held_by.is_none() => {
+        Some(r) if kept_focus(r) && r.grab_held_by.is_none() => {
             Some(format!("not_restored ({})", r.changes.join(", ")))
         }
         Some(_) => None,
-    });
-    let ran = ran.map(|(value, report)| {
-        (
-            value,
-            ForegroundReport {
-                menu_open,
-                ..report
-            },
-        )
-    });
-    match (ran, unrestored) {
-        (ran, None) => ran,
-        (Ok(_), Some(why)) => {
-            anyhow::bail!("the input was sent, but the prior focus could not be restored: {why}")
-        }
-        (Err(error), Some(why)) => {
-            let note = format!("{error}; the prior focus also could not be restored: {why}");
-            Err(error.context(note))
-        }
     }
 }
 
@@ -381,7 +464,7 @@ const SETTLE_CAP: Duration = Duration::from_secs(1);
 /// the action bound to this thread. Cleanup that must outlive the action
 /// (releases, focus restore) takes `Instant::now() + cap` instead.
 pub fn operation_deadline(cap: Duration) -> Instant {
-    let capped = Instant::now() + cap;
+    let capped = cua_driver_core::desktop_state::Dispatch::current().limit(Instant::now() + cap);
     crate::input::action::current().map_or(capped, |action| capped.min(action.deadline()))
 }
 
@@ -445,6 +528,30 @@ pub fn settled<T, K: PartialEq, E>(
 mod tests {
     use super::*;
     use crate::input::action::{bind, Action};
+
+    #[test]
+    fn a_dialog_opened_over_the_prior_window_is_not_a_failed_restore() {
+        let moved = FocusGuardReport {
+            changed: true,
+            changes: vec!["active 0x1->0x2".into()],
+            ..FocusGuardReport::default()
+        };
+        assert_eq!(
+            unrestored_reason(Some(&moved)).as_deref(),
+            Some("not_restored (active 0x1->0x2)")
+        );
+        let modal = FocusGuardReport {
+            modal_for: Some(1),
+            ..moved.clone()
+        };
+        assert_eq!(unrestored_reason(Some(&modal)), None);
+        let restored = FocusGuardReport {
+            restored: true,
+            ..moved
+        };
+        assert_eq!(unrestored_reason(Some(&restored)), None);
+        assert!(unrestored_reason(None).is_some());
+    }
 
     #[test]
     fn the_operation_deadline_never_passes_the_bound_action() {

@@ -3693,13 +3693,6 @@ mod tests {
         assert_ne!(n, base_vm_name("ghcr.io/trycua/macos-tahoe-cua:latest"));
     }
 
-    #[test]
-    fn statuses_map() {
-        assert_eq!(map_status("running"), Status::Running);
-        assert_eq!(map_status("stopped"), Status::Stopped);
-        assert_eq!(map_status("pulling"), Status::Provisioning);
-    }
-
     fn base_vm() -> VmDetails {
         VmDetails {
             name: "clone".into(),

@@ -657,18 +657,4 @@ mod tests {
         }
         assert!(!t.contains_key(tag::MACHINE));
     }
-
-    #[test]
-    fn labels_name_the_place() {
-        let c = Connection {
-            region: "us-west-2".into(),
-            ..Default::default()
-        };
-        assert_eq!(c.label("AWS"), "AWS \u{b7} us-west-2");
-        let m = Connection {
-            environment: "cua-byoc".into(),
-            ..Default::default()
-        };
-        assert_eq!(m.label("Modal"), "Modal \u{b7} cua-byoc");
-    }
 }

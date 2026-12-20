@@ -219,6 +219,18 @@ TMP_DIR=$(mktemp -d)
 log() { printf '==> %s\n' "$*"; }
 err() { printf 'error: %s\n' "$*" >&2; }
 
+# Warn when a shell finds another cua-driver before $BIN_LINK, such as a Python
+# package's copy in an active conda environment.
+print_shadow_warning() {
+    local first
+    [[ ":$PATH:" == *":$BIN_DIR:"* ]] || return 0
+    first="$(type -P "$BINARY_NAME" || true)"
+    [[ -n "$first" && ! "$first" -ef "$BIN_LINK" ]] || return 0
+    printf 'warning: another cua-driver comes first on your PATH: %s\n' "$first" >&2
+    printf "warning:   'cua-driver' still runs that copy, which this install did not change. Update or remove it\\n" >&2
+    printf 'warning:   (a Python package: python -m pip uninstall cua-driver), or run %s\n' "$BIN_LINK" >&2
+}
+
 print_path_hint() {
     log "WARNING: $BIN_DIR is not on PATH."
     echo "Add it for your shell with:"
@@ -344,6 +356,32 @@ MACOS_APP_SWAP_STARTED=0
 MACOS_APP_HAD_PREVIOUS=0
 MACOS_APP_INSTALL_COMMITTED=0
 MACOS_APP_BACKUP=""
+MACOS_AGENT_TO_RELOAD=""
+
+# KeepAlive can respawn the old executable between stop and ditto. Only
+# suspend the documented release job if it was loaded in this GUI session.
+pause_macos_launch_agent() {
+    local plist="$HOME/Library/LaunchAgents/com.trycua.cua-driver.plist"
+    local service="gui/$UID/com.trycua.cua-driver"
+    [[ -f "$plist" ]] || return 0
+    launchctl print "$service" >/dev/null 2>&1 || return 0
+    if ! launchctl bootout "$service"; then
+        err "could not stop $service before replacing CuaDriver.app"
+        return 1
+    fi
+    MACOS_AGENT_TO_RELOAD="$plist"
+}
+
+resume_macos_launch_agent() {
+    local plist="$MACOS_AGENT_TO_RELOAD"
+    [[ -n "$plist" ]] || return 0
+    MACOS_AGENT_TO_RELOAD=""
+    if ! launchctl bootstrap "gui/$UID" "$plist"; then
+        err "could not restore the Cua Driver LaunchAgent. Retry with: launchctl bootstrap gui/$UID \"$plist\""
+        return 1
+    fi
+    log "reloaded the Cua Driver LaunchAgent with its existing settings"
+}
 
 restore_macos_app_backup_on_exit() {
     [[ "$MACOS_APP_SWAP_STARTED" == "1" ]] || return 0
@@ -395,6 +433,7 @@ forget_staged_macos_app() {
 
 cleanup_on_exit() {
     restore_macos_app_backup_on_exit
+    resume_macos_launch_agent || true
     forget_staged_macos_app
     rm -rf "$TMP_DIR" 2>/dev/null || true
     release_install_lock
@@ -738,7 +777,7 @@ done
 # asset — see the recovery at the download step below.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-CUA_DRIVER_RS_BAKED_VERSION="0.70.0" # published-installer-version
+CUA_DRIVER_RS_BAKED_VERSION="0.79.3" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a macOS archive published unsigned) are
@@ -970,21 +1009,39 @@ version_is_at_least() {
     (( v_patch >= m_patch ))
 }
 
+# The stable pin can trail the newest release, or be rolled back on purpose, so
+# an unpinned install may replace a newer driver. Allow it, but say so.
+print_downgrade_notice() {
+    local installed
+    [[ "$SELECTED_CHANNEL" == "stable" && "$VERSION_SOURCE" != "pin" && -x "$BIN_LINK" ]] || return 0
+    installed="$("$BIN_LINK" --version 2>/dev/null </dev/null || true)"
+    installed="${installed#cua-driver }"
+    [[ "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$installed" != "$VERSION" ]] || return 0
+    version_is_at_least "$installed" "$VERSION" || return 0
+    ! is_withdrawn_version "$installed" || return 0
+    printf 'warning: replacing cua-driver %s with %s, the current stable release, which is older\n' \
+        "$installed" "$VERSION" >&2
+    printf 'warning:   to go back to %s: curl -fsSL https://cua.ai/driver/install.sh | CUA_DRIVER_RS_VERSION=%s bash\n' \
+        "$installed" "$installed" >&2
+}
+
 # --- Download bare-binary tarball ---------------------------------------
 
 # Tarball selection:
 #
-# macOS — fetch the directory tarball (cua-driver-rs-vN-darwin-universal.tar.gz).
-#   The directory layout includes `CuaDriver.app/` alongside the bare
-#   binary, which we need to install into /Applications so the TCC
-#   auto-relaunch path in `cua-driver-rs mcp` can launch the installed
-#   `com.trycua.driver` app by its exact path. The
-#   directory variant carries the same universal binary as the
-#   bare-binary tarball, so users on both Apple Silicon and Intel
-#   get a working install from one download.
+# Prefer the slim architecture-matched CLI archive (`*-<label>-cli.tar.gz`):
+#   macOS — single-arch signed/notarized `CuaDriver.app/` + notices (omits the
+#     SDK dylib, Node addon, duplicate bare CLI binary, and unused CPU arch).
+#   Linux — standalone `cua-driver`, `cua-cursor-theme`, `wayland-helper`, and
+#     notices (omits the SDK library, Node addon, and ABI header).
 #
-# Linux / Windows-via-WSL — use the bare-binary tarball. No bundle on
-#   these platforms, no TCC, no need to unpack a directory.
+# When the slim archive returns HTTP 404 (historical releases before slim
+# packaging, or mirrors carrying only legacy assets), fall back to the legacy
+# tarball: `darwin-universal.tar.gz` on macOS, `<label>-binary.tar.gz` on Linux.
+release_cli_tarball_name() {
+    printf 'cua-driver-rs-%s-%s-cli.tar.gz' "$1" "$LABEL"
+}
+
 release_tarball_name() {
     case "$LABEL" in
         darwin-*) printf 'cua-driver-rs-%s-darwin-universal.tar.gz' "$1" ;;
@@ -993,8 +1050,11 @@ release_tarball_name() {
 }
 
 # Fetches one release asset URL ($1) to $2. A confirmed HTTP 404 returns 44 at
-# once. A curl failure, 408, 429 or 5xx is retried at the same URL after each
-# delay in turn; any other failure, or the last retry failing, returns 1.
+# once. Any other 4xx (400, 401, 403, 410, ...) is a definite client-side
+# answer and returns 1 at once. Everything else is treated as transient and
+# retried at the same URL after each delay in turn: a curl failure, 408, 425,
+# 429, 5xx, and any status that is not a standard 1xx-5xx code (GitHub's edge
+# has answered with 618). The last retry failing returns 1.
 # RELEASE_HTTP_CODE, RELEASE_CURL_STATUS and RELEASE_ATTEMPTS describe the last
 # attempt.
 fetch_release_url() {
@@ -1017,8 +1077,8 @@ fetch_release_url() {
         rm -f "$partial" 2>/dev/null || true
         [[ "$RELEASE_HTTP_CODE" == "404" ]] && return 44
         if (( RELEASE_CURL_STATUS == 0 )) \
-            && [[ "$RELEASE_HTTP_CODE" != "408" && "$RELEASE_HTTP_CODE" != "429" ]] \
-            && [[ ! "$RELEASE_HTTP_CODE" =~ ^5[0-9][0-9]$ ]]; then
+            && [[ "$RELEASE_HTTP_CODE" =~ ^4[0-9][0-9]$ ]] \
+            && [[ "$RELEASE_HTTP_CODE" != "408" && "$RELEASE_HTTP_CODE" != "425" && "$RELEASE_HTTP_CODE" != "429" ]]; then
             return 1
         fi
         (( RELEASE_ATTEMPTS > ${#delays[@]} )) && return 1
@@ -1028,18 +1088,39 @@ fetch_release_url() {
     done
 }
 
-# Fetches one release tarball into $TMP_DIR. A confirmed HTTP 404 returns 44;
-# every other failure returns 1 after fetch_release_url's retries. This
-# distinction is load-bearing: only a missing baked asset may trigger release
-# fallback. A timeout, TLS failure, rate limit, or server error must never
-# silently install an older version.
+# Fetches one release tarball into $TMP_DIR, preferring the slim `-cli` asset
+# and falling back to the legacy asset ONLY on a confirmed HTTP 404. Sets
+# DOWNLOADED_TARBALL to the filename that landed in $TMP_DIR. A confirmed
+# HTTP 404 for both candidates returns 44; every other failure returns 1 after
+# fetch_release_url's retries. This distinction is load-bearing: only a
+# missing asset may trigger fallback. A timeout, TLS failure, rate limit, or
+# server error must never silently install a different asset or older version.
 download_release_tarball() {
-    local version="$1" tarball url status=0
-    tarball="$(release_tarball_name "$version")"
-    url="$RELEASE_DOWNLOAD_BASE/${TAG}/$tarball"
+    local version="$1" cli_tarball legacy_tarball url status=0
+    DOWNLOADED_TARBALL=""
+    cli_tarball="$(release_cli_tarball_name "$version")"
+    url="$RELEASE_DOWNLOAD_BASE/${TAG}/$cli_tarball"
     log "downloading $url"
-    fetch_release_url "$url" "$TMP_DIR/$tarball" || status=$?
-    (( status == 0 || status == 44 )) && return "$status"
+    fetch_release_url "$url" "$TMP_DIR/$cli_tarball" || status=$?
+    if (( status == 0 )); then
+        DOWNLOADED_TARBALL="$cli_tarball"
+        return 0
+    fi
+    if (( status != 44 )); then
+        err "download failed after $RELEASE_ATTEMPTS attempt(s) (HTTP ${RELEASE_HTTP_CODE:-unknown}, curl exit $RELEASE_CURL_STATUS); refusing to fall back to an older release"
+        return 1
+    fi
+
+    legacy_tarball="$(release_tarball_name "$version")"
+    url="$RELEASE_DOWNLOAD_BASE/${TAG}/$legacy_tarball"
+    log "slim archive unavailable (HTTP 404); downloading $url"
+    status=0
+    fetch_release_url "$url" "$TMP_DIR/$legacy_tarball" || status=$?
+    if (( status == 0 )); then
+        DOWNLOADED_TARBALL="$legacy_tarball"
+        return 0
+    fi
+    (( status == 44 )) && return 44
     err "download failed after $RELEASE_ATTEMPTS attempt(s) (HTTP ${RELEASE_HTTP_CODE:-unknown}, curl exit $RELEASE_CURL_STATUS); refusing to fall back to an older release"
     return 1
 }
@@ -1198,29 +1279,41 @@ if (( DOWNLOAD_STATUS != 0 )); then
         exit 1
     fi
 fi
-TARBALL="$(release_tarball_name "$VERSION")"
+TARBALL="${DOWNLOADED_TARBALL:-$(release_tarball_name "$VERSION")}"
 verify_release_tarball "$VERSION" "$TARBALL"
+print_downgrade_notice
 
 log "extracting"
 tar -xzf "$TMP_DIR/$TARBALL" -C "$TMP_DIR"
 
 # Layout detection:
-#   macOS dir tarball expands to:
+#   macOS slim CLI tarball expands to:
+#     cua-driver-rs-${VERSION}-${LABEL}-cli/
+#       ├── CuaDriver.app/     (single-arch signed/notarized bundle)
+#       ├── LICENSE
+#       └── THIRD_PARTY_NOTICES.md
+#   macOS legacy dir tarball expands to:
 #     cua-driver-rs-${VERSION}-darwin-universal/
 #       ├── cua-driver           (bare universal binary)
 #       ├── CuaDriver.app/     (minimal bundle; copy of the same binary
 #       │                         lives at Contents/MacOS/cua-driver)
 #       ├── LICENSE
 #       └── THIRD_PARTY_NOTICES.md
-#   Linux bare-runtime tarball expands to:
-#     cua-driver and libcua_driver_sdk.so at the archive root. The installer
-#     consumes the CLI; SDK packaging consumes the colocated library.
+#   Linux slim CLI and legacy bare-runtime tarballs expand to archive root:
+#     cua-driver, cua-cursor-theme, and wayland-helper/ at the root.
 case "$LABEL" in
     darwin-*)
-        STAGE="cua-driver-rs-${VERSION}-darwin-universal"
-        SRC="$TMP_DIR/$STAGE/$BINARY_NAME"
-        SRC_THEME="$TMP_DIR/$STAGE/cua-cursor-theme"
-        SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
+        if [[ "$TARBALL" == *-cli.tar.gz ]]; then
+            STAGE="cua-driver-rs-${VERSION}-${LABEL}-cli"
+            SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
+            SRC="$SRC_APP/Contents/MacOS/$BINARY_NAME"
+            SRC_THEME="$SRC_APP/Contents/MacOS/cua-cursor-theme"
+        else
+            STAGE="cua-driver-rs-${VERSION}-darwin-universal"
+            SRC="$TMP_DIR/$STAGE/$BINARY_NAME"
+            SRC_THEME="$TMP_DIR/$STAGE/cua-cursor-theme"
+            SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
+        fi
         ;;
     *)
         SRC="$TMP_DIR/$BINARY_NAME"
@@ -1412,8 +1505,8 @@ if [[ "$OS" == "Darwin" && -n "$SRC_APP" && -d "$SRC_APP" ]]; then
         fi
     fi
 
-    # Stop the old daemon while its verified bundle still exists. This avoids
-    # leaving a running process whose executable path disappears mid-upgrade.
+    # Stop the old daemon while its verified bundle still exists.
+    pause_macos_launch_agent
     stop_cua_driver_daemons
     show_cua_driver_daemon_survivors
     DAEMONS_STOPPED_BEFORE_SWAP=1
@@ -1512,6 +1605,7 @@ if [[ "$OS" == "Darwin" && -n "$SRC_APP" && -d "$SRC_APP" ]]; then
     if ! macos_reset_tcc_after_requirement_change "$REQUIREMENT_COMPATIBILITY"; then
         exit 1
     fi
+    resume_macos_launch_agent
 else
     # Linux: versioned-dirs + atomic `current` symlink swap.
     #
@@ -1695,6 +1789,7 @@ fi
 echo ""
 echo "cua-driver-rs $VERSION installed."
 echo ""
+print_shadow_warning
 
 if [[ "${REPLACED_SWIFT:-0}" == "1" ]]; then
     echo "Upgraded the cua-driver bundle that was previously at $APP_DEST."

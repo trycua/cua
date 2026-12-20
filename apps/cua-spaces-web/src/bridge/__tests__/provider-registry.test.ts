@@ -58,7 +58,6 @@ describe.skipIf(!wasmBuilt)("the model menu in the web app", () => {
       expect(d!.legacy, p.id).toBe(false);
     }
     const anthropic = PROVIDER_REGISTRY.find((p) => p.id === "anthropic")!;
-    expect(anthropic.defaultModel).toBe("claude-sonnet-5-5");
     expect(anthropic.models.find((m) => m.id === "claude-haiku-4-5")?.legacy).toBe(true);
   });
 

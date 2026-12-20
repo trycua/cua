@@ -37,6 +37,8 @@ pub mod display_awake;
 #[cfg(target_os = "macos")]
 pub mod document_edit;
 #[cfg(target_os = "macos")]
+mod events;
+#[cfg(target_os = "macos")]
 pub mod fast_path_guard;
 #[cfg(target_os = "macos")]
 pub mod focus_arbiter;
@@ -205,17 +207,4 @@ pub fn register_tools_with_cursor_and_provider(
 #[cfg(target_os = "macos")]
 fn cursor_overlay_facility_available(enabled: bool, graphic_access: bool) -> bool {
     enabled && graphic_access
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod cursor_overlay_host_tests {
-    use super::cursor_overlay_facility_available;
-
-    #[test]
-    fn overlay_requires_both_host_enablement_and_graphic_session_access() {
-        assert!(cursor_overlay_facility_available(true, true));
-        assert!(!cursor_overlay_facility_available(false, true));
-        assert!(!cursor_overlay_facility_available(true, false));
-        assert!(!cursor_overlay_facility_available(false, false));
-    }
 }

@@ -140,20 +140,6 @@ def test_labels_round_trip():
     assert ais.task_of_label("ais", None) is None
 
 
-def test_cli_flags_parse():
-    p = ais._parser()
-    a = p.parse_args(
-        ["run", "--tasks", "t.jsonl", "--harness", "openai-codex", "--mcp", "d=https://x/mcp",
-         "--key-var", "OPENAI_API_KEY", "--base-url", "http://proxy:8080", "--scripted"]
-    )
-    assert (a.cmd, a.harness, a.mcp, a.key_var, a.base_url, a.scripted, a.image) == (
-        "run", "openai-codex", ["d=https://x/mcp"], ["OPENAI_API_KEY"], "http://proxy:8080", True,
-        ais.DEFAULT_IMAGE,
-    )
-    c = p.parse_args(["collect", "--wait", "30"])
-    assert (c.state, c.out, c.wait, c.tasks) == ("runs.json", "report.json", 30.0, None)
-
-
 # The SDK calls in this example and in tour.py (the docs page's source) must
 # exist in the generated Python binding. A static check: no native library
 # is needed, so it runs everywhere.

@@ -756,22 +756,21 @@ impl Tool for DragTool {
                 "drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
                 move || {
-                    let (outcome, guard) =
-                        crate::input::focus_guard::guarded_settled(Some(pid), || {
-                            Ok(crate::input::send_virtual_pointer_drag(
-                                &cursor_id_for_task,
-                                &crate::input::VirtualPointerDrag {
-                                    target_window: xid,
-                                    button,
-                                    path: vec![
-                                        (sfx.round() as i32, sfy.round() as i32),
-                                        (stx.round() as i32, sty.round() as i32),
-                                    ],
-                                    duration_ms,
-                                    steps,
-                                },
-                            ))
-                        })?;
+                    let (outcome, guard) = crate::input::focus_guard::guarded(Some(pid), || {
+                        Ok(crate::input::send_virtual_pointer_drag(
+                            &cursor_id_for_task,
+                            &crate::input::VirtualPointerDrag {
+                                target_window: xid,
+                                button,
+                                path: vec![
+                                    (sfx.round() as i32, sfy.round() as i32),
+                                    (stx.round() as i32, sty.round() as i32),
+                                ],
+                                duration_ms,
+                                steps,
+                            },
+                        ))
+                    })?;
                     outcome.map(|mut effect| {
                         effect.focus_guard = guard;
                         effect

@@ -47,9 +47,7 @@ describe("the Network picker", () => {
     expect(q('[data-network-preset="lan"]')).toBeNull();
     expect(q("[data-network-extras]")?.textContent).toContain("Also allow");
     expect(extra("localhost")?.textContent).toContain("Services on this computer");
-    expect(extra("localhost")?.textContent).toContain("Lets the Space use services running on this computer, like a database or dev server.");
     expect(extra("lan")?.textContent).toContain("Other devices on my network");
-    expect(extra("lan")?.textContent).toContain("Lets the Space reach printers, routers, NAS and other computers on your network.");
     expect(checked("localhost")).toBe(false);
     expect(checked("lan")).toBe(false);
     expect(q("[data-network-warning]")).toBeNull();

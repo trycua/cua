@@ -1510,6 +1510,95 @@ class _UniffiFfiConverterOptionalTypeActionError(_UniffiConverterRustBuffer):
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
+
+
+
+
+
+class ActionCommit(enum.Enum):
+    """
+    What the driver observed of the target application's own end-of-edit after
+    a value-setting action.
+"""
+
+    COMMITTED = 0
+    """
+    The edit session was observed to end with the written value in place.
+"""
+
+    NOT_COMMITTED = 1
+    """
+    The commit gesture could not be dispatched, or the application replaced
+    the written value at its end-of-edit.
+"""
+
+    UNPROVEN = 2
+    """
+    The value survived the gesture, but the only evidence is an
+    accessibility read-back. A control whose value is a binding target
+    echoes that read-back whether or not the application took the value.
+"""
+
+
+
+class _UniffiFfiConverterTypeActionCommit(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return ActionCommit.COMMITTED
+        if variant == 2:
+            return ActionCommit.NOT_COMMITTED
+        if variant == 3:
+            return ActionCommit.UNPROVEN
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == ActionCommit.COMMITTED:
+            return
+        if value == ActionCommit.NOT_COMMITTED:
+            return
+        if value == ActionCommit.UNPROVEN:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == ActionCommit.COMMITTED:
+            buf.write_i32(1)
+        if value == ActionCommit.NOT_COMMITTED:
+            buf.write_i32(2)
+        if value == ActionCommit.UNPROVEN:
+            buf.write_i32(3)
+
+
+
+class _UniffiFfiConverterOptionalTypeActionCommit(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeActionCommit.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeActionCommit.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeActionCommit.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 class _UniffiFfiConverterOptionalTypeActionNextCall(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -1537,7 +1626,7 @@ class _UniffiFfiConverterOptionalTypeActionNextCall(_UniffiConverterRustBuffer):
 
 @dataclass
 class ActionResult:
-    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall], fast_path:typing.Optional[str]):
+    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], committed:typing.Optional[ActionCommit] = _DEFAULT, hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall], fast_path:typing.Optional[str]):
         self.effect = effect
         self.route = route
         self.delivery = delivery
@@ -1545,6 +1634,10 @@ class ActionResult:
         self.escalation = escalation
         self.summary = summary
         self.error = error
+        if committed is _DEFAULT:
+            self.committed = None
+        else:
+            self.committed = committed
         self.hint = hint
         self.next_call = next_call
         self.fast_path = fast_path
@@ -1553,7 +1646,7 @@ class ActionResult:
 
 
     def __str__(self):
-        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, hint={}, next_call={}, fast_path={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.hint, self.next_call, self.fast_path)
+        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, committed={}, hint={}, next_call={}, fast_path={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.committed, self.hint, self.next_call, self.fast_path)
     def __eq__(self, other):
         if self.effect != other.effect:
             return False
@@ -1568,6 +1661,8 @@ class ActionResult:
         if self.summary != other.summary:
             return False
         if self.error != other.error:
+            return False
+        if self.committed != other.committed:
             return False
         if self.hint != other.hint:
             return False
@@ -1588,6 +1683,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
             escalation=_UniffiFfiConverterOptionalTypeActionEscalation.read(buf),
             summary=_UniffiFfiConverterOptionalString.read(buf),
             error=_UniffiFfiConverterOptionalTypeActionError.read(buf),
+            committed=_UniffiFfiConverterOptionalTypeActionCommit.read(buf),
             hint=_UniffiFfiConverterOptionalString.read(buf),
             next_call=_UniffiFfiConverterOptionalTypeActionNextCall.read(buf),
             fast_path=_UniffiFfiConverterOptionalString.read(buf),
@@ -1602,6 +1698,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionEscalation.check_lower(value.escalation)
         _UniffiFfiConverterOptionalString.check_lower(value.summary)
         _UniffiFfiConverterOptionalTypeActionError.check_lower(value.error)
+        _UniffiFfiConverterOptionalTypeActionCommit.check_lower(value.committed)
         _UniffiFfiConverterOptionalString.check_lower(value.hint)
         _UniffiFfiConverterOptionalTypeActionNextCall.check_lower(value.next_call)
         _UniffiFfiConverterOptionalString.check_lower(value.fast_path)
@@ -1615,6 +1712,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionEscalation.write(value.escalation, buf)
         _UniffiFfiConverterOptionalString.write(value.summary, buf)
         _UniffiFfiConverterOptionalTypeActionError.write(value.error, buf)
+        _UniffiFfiConverterOptionalTypeActionCommit.write(value.committed, buf)
         _UniffiFfiConverterOptionalString.write(value.hint, buf)
         _UniffiFfiConverterOptionalTypeActionNextCall.write(value.next_call, buf)
         _UniffiFfiConverterOptionalString.write(value.fast_path, buf)
@@ -8379,11 +8477,12 @@ class _UniffiFfiConverterOptionalTypeElementFrame(_UniffiConverterRustBuffer):
 
 @dataclass
 class WindowElement:
-    def __init__(self, *, element_index:int, role:str, depth:int, element_token:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], value_description:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool], is_password:typing.Optional[bool], in_web_content:typing.Optional[bool], actions:typing.Optional[typing.List[str]], custom_actions:typing.Optional[typing.List[ElementCustomAction]], parent_index:typing.Optional[int], frame:typing.Optional[ElementFrame], min:typing.Optional[float], max:typing.Optional[float], url:typing.Optional[str]):
+    def __init__(self, *, element_index:int, role:str, depth:int, element_token:typing.Optional[str], automation_id:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], value_description:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool], is_password:typing.Optional[bool], in_web_content:typing.Optional[bool], actions:typing.Optional[typing.List[str]], custom_actions:typing.Optional[typing.List[ElementCustomAction]], parent_index:typing.Optional[int], frame:typing.Optional[ElementFrame], min:typing.Optional[float], max:typing.Optional[float], url:typing.Optional[str]):
         self.element_index = element_index
         self.role = role
         self.depth = depth
         self.element_token = element_token
+        self.automation_id = automation_id
         self.label = label
         self.value = value
         self.value_description = value_description
@@ -8403,7 +8502,7 @@ class WindowElement:
 
 
     def __str__(self):
-        return "WindowElement(element_index={}, role={}, depth={}, element_token={}, label={}, value={}, value_description={}, enabled={}, selected={}, is_password={}, in_web_content={}, actions={}, custom_actions={}, parent_index={}, frame={}, min={}, max={}, url={})".format(self.element_index, self.role, self.depth, self.element_token, self.label, self.value, self.value_description, self.enabled, self.selected, self.is_password, self.in_web_content, self.actions, self.custom_actions, self.parent_index, self.frame, self.min, self.max, self.url)
+        return "WindowElement(element_index={}, role={}, depth={}, element_token={}, automation_id={}, label={}, value={}, value_description={}, enabled={}, selected={}, is_password={}, in_web_content={}, actions={}, custom_actions={}, parent_index={}, frame={}, min={}, max={}, url={})".format(self.element_index, self.role, self.depth, self.element_token, self.automation_id, self.label, self.value, self.value_description, self.enabled, self.selected, self.is_password, self.in_web_content, self.actions, self.custom_actions, self.parent_index, self.frame, self.min, self.max, self.url)
     def __eq__(self, other):
         if self.element_index != other.element_index:
             return False
@@ -8412,6 +8511,8 @@ class WindowElement:
         if self.depth != other.depth:
             return False
         if self.element_token != other.element_token:
+            return False
+        if self.automation_id != other.automation_id:
             return False
         if self.label != other.label:
             return False
@@ -8451,6 +8552,7 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
             role=_UniffiFfiConverterString.read(buf),
             depth=_UniffiFfiConverterUInt32.read(buf),
             element_token=_UniffiFfiConverterOptionalString.read(buf),
+            automation_id=_UniffiFfiConverterOptionalString.read(buf),
             label=_UniffiFfiConverterOptionalString.read(buf),
             value=_UniffiFfiConverterOptionalString.read(buf),
             value_description=_UniffiFfiConverterOptionalString.read(buf),
@@ -8473,6 +8575,7 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
         _UniffiFfiConverterString.check_lower(value.role)
         _UniffiFfiConverterUInt32.check_lower(value.depth)
         _UniffiFfiConverterOptionalString.check_lower(value.element_token)
+        _UniffiFfiConverterOptionalString.check_lower(value.automation_id)
         _UniffiFfiConverterOptionalString.check_lower(value.label)
         _UniffiFfiConverterOptionalString.check_lower(value.value)
         _UniffiFfiConverterOptionalString.check_lower(value.value_description)
@@ -8494,6 +8597,7 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
         _UniffiFfiConverterString.write(value.role, buf)
         _UniffiFfiConverterUInt32.write(value.depth, buf)
         _UniffiFfiConverterOptionalString.write(value.element_token, buf)
+        _UniffiFfiConverterOptionalString.write(value.automation_id, buf)
         _UniffiFfiConverterOptionalString.write(value.label, buf)
         _UniffiFfiConverterOptionalString.write(value.value, buf)
         _UniffiFfiConverterOptionalString.write(value.value_description, buf)
@@ -8517,9 +8621,10 @@ class WindowObservation:
     `element_index` or `element_token`, and no action tool accepts it.
     `parent_index` names the nearest addressable ancestor in `elements`.
 """
-    def __init__(self, *, role:str, depth:int, label:typing.Optional[str], value:typing.Optional[str], frame:typing.Optional[ElementFrame], parent_index:typing.Optional[int], in_web_content:typing.Optional[bool]):
+    def __init__(self, *, role:str, depth:int, automation_id:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], frame:typing.Optional[ElementFrame], parent_index:typing.Optional[int], in_web_content:typing.Optional[bool]):
         self.role = role
         self.depth = depth
+        self.automation_id = automation_id
         self.label = label
         self.value = value
         self.frame = frame
@@ -8530,11 +8635,13 @@ class WindowObservation:
 
 
     def __str__(self):
-        return "WindowObservation(role={}, depth={}, label={}, value={}, frame={}, parent_index={}, in_web_content={})".format(self.role, self.depth, self.label, self.value, self.frame, self.parent_index, self.in_web_content)
+        return "WindowObservation(role={}, depth={}, automation_id={}, label={}, value={}, frame={}, parent_index={}, in_web_content={})".format(self.role, self.depth, self.automation_id, self.label, self.value, self.frame, self.parent_index, self.in_web_content)
     def __eq__(self, other):
         if self.role != other.role:
             return False
         if self.depth != other.depth:
+            return False
+        if self.automation_id != other.automation_id:
             return False
         if self.label != other.label:
             return False
@@ -8554,6 +8661,7 @@ class _UniffiFfiConverterTypeWindowObservation(_UniffiConverterRustBuffer):
         return WindowObservation(
             role=_UniffiFfiConverterString.read(buf),
             depth=_UniffiFfiConverterUInt32.read(buf),
+            automation_id=_UniffiFfiConverterOptionalString.read(buf),
             label=_UniffiFfiConverterOptionalString.read(buf),
             value=_UniffiFfiConverterOptionalString.read(buf),
             frame=_UniffiFfiConverterOptionalTypeElementFrame.read(buf),
@@ -8565,6 +8673,7 @@ class _UniffiFfiConverterTypeWindowObservation(_UniffiConverterRustBuffer):
     def check_lower(value):
         _UniffiFfiConverterString.check_lower(value.role)
         _UniffiFfiConverterUInt32.check_lower(value.depth)
+        _UniffiFfiConverterOptionalString.check_lower(value.automation_id)
         _UniffiFfiConverterOptionalString.check_lower(value.label)
         _UniffiFfiConverterOptionalString.check_lower(value.value)
         _UniffiFfiConverterOptionalTypeElementFrame.check_lower(value.frame)
@@ -8575,6 +8684,7 @@ class _UniffiFfiConverterTypeWindowObservation(_UniffiConverterRustBuffer):
     def write(value, buf):
         _UniffiFfiConverterString.write(value.role, buf)
         _UniffiFfiConverterUInt32.write(value.depth, buf)
+        _UniffiFfiConverterOptionalString.write(value.automation_id, buf)
         _UniffiFfiConverterOptionalString.write(value.label, buf)
         _UniffiFfiConverterOptionalString.write(value.value, buf)
         _UniffiFfiConverterOptionalTypeElementFrame.write(value.frame, buf)
@@ -9004,6 +9114,7 @@ __all__ = [
     "ActionEvidenceKind",
     "ActionEffect",
     "ActionRoute",
+    "ActionCommit",
     "ActionTarget",
     "ClickPosition",
     "InputDeliveryMode",

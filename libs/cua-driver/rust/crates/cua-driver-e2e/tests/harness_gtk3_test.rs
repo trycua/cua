@@ -50,6 +50,10 @@ fn launch_with_env(driver: &mut McpDriver, env: &[(&str, &str)]) -> (u32, u64) {
         .spawn(&mut command)
         .unwrap_or_else(|error| panic!("launch GTK3 harness {exe:?}: {error}"));
 
+    wait_for_harness(driver, None)
+}
+
+fn wait_for_harness(driver: &mut McpDriver, expected_pid: Option<u32>) -> (u32, u64) {
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         let response = driver.call("list_windows", serde_json::json!({}));
@@ -62,8 +66,10 @@ fn launch_with_env(driver: &mut McpDriver, env: &[(&str, &str)]) -> (u32, u64) {
                 {
                     let pid = window["pid"].as_u64().unwrap_or(0) as u32;
                     let window_id = window["window_id"].as_u64().unwrap_or(0);
-                    if pid != 0 && window_id != 0 {
-                        driver.reaper().track_pid(pid);
+                    if pid != 0 && window_id != 0 && expected_pid.is_none_or(|p| p == pid) {
+                        if expected_pid.is_none() {
+                            driver.reaper().track_pid(pid);
+                        }
                         std::thread::sleep(Duration::from_millis(500));
                         return (pid, window_id);
                     }
@@ -258,7 +264,21 @@ fn harness_gtk3_rejects_exited_target_and_recovers_with_fresh_app() {
     execute_case(case, |evidence| {
         let mut driver = McpDriver::spawn_named(&cell_id).expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
-        let (stale_pid, stale_window_id) = launch(&mut driver);
+        // Standard mode only allows kill_app on a process this runtime
+        // launched. A child of the test runner has no such provenance.
+        let launched = driver.call("launch_app", serde_json::json!({ "name": harness_exe() }));
+        assert!(
+            !launched.is_error(),
+            "launch_app failed: {}",
+            launched.text()
+        );
+        let pid = launched.structured()["pid"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|pid| *pid > 1)
+            .expect("GTK3 launcher PID");
+        driver.reaper().track_pid(pid);
+        let (stale_pid, stale_window_id) = wait_for_harness(&mut driver, Some(pid));
         assert!(
             !snapshot(&mut driver, stale_pid, stale_window_id).is_error(),
             "initial GTK3 snapshot failed"
@@ -655,8 +675,11 @@ fn harness_gtk3_foreground_click_respects_overlay_stacking() {
                     refused.text()
                 );
                 assert!(
-                    refused.text().contains("btn-overlay-banner"),
-                    "the refusal names the wrong owner: {}",
+                    refused.text().contains("btn-overlay-banner")
+                        && refused.text().contains("No click was sent")
+                        && !refused.text().contains("click by pixel")
+                        && !refused.text().contains("Use pixel x,y"),
+                    "the refusal must identify the obstruction without suggesting a bypass: {}",
                     refused.text()
                 );
                 std::thread::sleep(Duration::from_millis(250));
@@ -780,10 +803,16 @@ fn assert_waits_for_desktop_lane(
                 }),
             )
         });
-        // A read-only snapshot never waits for the lane, so the slider moving
-        // proves the drag holds it now.
+        // The slider marker and text token are both in the accessibility tree.
+        // Waiting for compositor pixels here can outlast the drag (#7897).
         let (state, slider) = loop {
-            let state = snapshot(driver, pid, window_id);
+            let state = driver.call(
+                "get_window_state",
+                serde_json::json!({
+                    "pid": pid, "window_id": window_id, "include_screenshot": false
+                }),
+            );
+            assert!(!state.is_error(), "slider read failed: {}", state.text());
             if let Some(slider) =
                 state_number(state.tree_text(), "slider_value=").filter(|value| *value > 0)
             {

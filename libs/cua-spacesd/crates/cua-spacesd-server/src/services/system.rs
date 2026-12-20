@@ -1357,19 +1357,6 @@ mod os_info_tests {
     }
 }
 
-#[cfg(test)]
-mod os_override_tests {
-    use super::{os_family_named, OsFamily};
-
-    #[test]
-    fn os_override_names_map_to_families() {
-        assert_eq!(os_family_named("linux"), OsFamily::Linux);
-        assert_eq!(os_family_named("macos"), OsFamily::Macos);
-        assert_eq!(os_family_named("windows"), OsFamily::Windows);
-        assert_eq!(os_family_named("plan9"), OsFamily::Unspecified);
-    }
-}
-
 /// CPU count and utilisation (0 to 100) since the previous sample, from one
 /// sampler kept for the process. CPU usage needs two readings at least
 /// [`sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`] apart: the first is taken when

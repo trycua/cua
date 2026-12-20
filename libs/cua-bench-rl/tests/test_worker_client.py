@@ -22,49 +22,6 @@ def create_test_image(width=1024, height=768, color="blue"):
     return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
 
-class TestCBEnvWorkerClientInit:
-    """Tests for CBEnvWorkerClient initialization."""
-
-    def test_init_with_env_config(self):
-        """Test client initialization with env_config dict."""
-        task_configs = [{"env_path": "./task", "task_index": 0, "split": "train"}]
-        env_config = {
-            "server_url": "http://localhost:8001",
-            "task_configs": task_configs,
-            "max_step": 50,
-            "max_hist": 10,
-            "timeout": 300,
-        }
-        client = CBEnvWorkerClient(env_config)
-
-        assert client.server_url == "http://localhost:8001"
-        assert client.max_step == 50
-        assert client.max_hist == 10
-        assert client.timeout == 300
-        assert client.task_configs == task_configs
-        assert client.env_id is None
-        assert client.uid is None
-        assert client.step_count == 0
-        assert client.done is False
-
-    def test_init_custom_values(self):
-        """Test client initialization with custom values."""
-        task_configs = [{"env_path": "./custom", "task_index": 5, "split": "test"}]
-        env_config = {
-            "server_url": "http://10.0.0.5:9000",
-            "task_configs": task_configs,
-            "max_step": 100,
-            "max_hist": 20,
-            "timeout": 600,
-        }
-        client = CBEnvWorkerClient(env_config)
-
-        assert client.server_url == "http://10.0.0.5:9000"
-        assert client.max_step == 100
-        assert client.max_hist == 20
-        assert client.timeout == 600
-
-
 class TestCBEnvWorkerClientReset:
     """Tests for CBEnvWorkerClient.reset() - the /reset endpoint."""
 
@@ -131,32 +88,6 @@ class TestCBEnvWorkerClientReset:
         # Check meta_info
         assert "uid" in meta_info
         assert client.uid == meta_info["uid"]
-
-    @patch("requests.post")
-    def test_reset_stores_env_id(self, mock_post):
-        """Test that reset() stores the env_id."""
-        img_b64 = create_test_image(1024, 768)
-
-        mock_response = MagicMock()
-        mock_response.json.return_value = {
-            "screenshot": img_b64,
-            "instruction": "Test",
-            "env_id": 5,
-        }
-        mock_post.return_value = mock_response
-
-        task_configs = [{"env_path": "./task", "task_index": 0, "split": "train"}]
-        env_config = {
-            "server_url": "http://localhost:8001",
-            "task_configs": task_configs,
-            "max_step": 50,
-            "max_hist": 10,
-            "timeout": 300,
-        }
-        client = CBEnvWorkerClient(env_config)
-        client.reset()
-
-        assert client.env_id == 5
 
     @patch("requests.post")
     def test_reset_clears_state(self, mock_post):

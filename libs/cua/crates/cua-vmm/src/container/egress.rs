@@ -164,17 +164,6 @@ pub(crate) fn claimed_tree(member_tree: Option<String>, member: &str) -> String 
     member_tree.unwrap_or_else(|| member.to_string())
 }
 
-#[cfg(test)]
-mod claimed_tree_tests {
-    use super::claimed_tree;
-
-    #[test]
-    fn a_claimed_member_keeps_the_network_of_its_own_tree() {
-        assert_eq!(claimed_tree(None, "cua-pool-1"), "cua-pool-1");
-        assert_eq!(claimed_tree(Some("root".into()), "cua-pool-1"), "root");
-    }
-}
-
 /// Whether the secure default applies ([`Mode::from_env`]).
 pub(crate) fn secure() -> bool {
     Mode::from_env() == Mode::Secure
@@ -252,6 +241,19 @@ fn recently_made(name: &str) -> bool {
         m.get(name)
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(300))
     })
+}
+
+/// Whether a tree network may be removed: no endpoint is on it and no container, running or stopped, is attached to it.
+/// A stopped container has no endpoint but still names the network by id, so removing it makes the container's next
+/// start fail with "network not found" (#9621).
+pub(crate) fn network_unused(endpoints: usize, attached_containers: usize) -> bool {
+    endpoints == 0 && attached_containers == 0
+}
+
+/// Whether an engine error says the network a container was created on is gone.
+pub(crate) fn is_missing_network(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("network") && e.contains("not found")
 }
 
 /// The Docker network of tree `tree` for the cua home tagged `home_tag`:
@@ -387,14 +389,6 @@ if [ "$pid" != 0 ]; then
   [ -n "$idx" ] && ip -o link | sed -n "s/^$idx: \([^:@]*\)[@:].*/veth=\1/p"
 fi
 command -v nft >/dev/null 2>&1 || echo nft=missing
-if nft add table bridge cua_probe_br 2>/dev/null; then nft delete table bridge cua_probe_br 2>/dev/null; echo bridgefam=ok; else echo bridgefam=missing; fi
-if nft -f - 2>/dev/null <<'EOT'
-add table inet cua_probe_fib
-add chain inet cua_probe_fib c
-add rule inet cua_probe_fib c fib daddr type local counter
-EOT
-then echo fib=ok; else echo fib=missing; fi
-nft delete table inet cua_probe_fib 2>/dev/null
 for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do
   [ -r "$f" ] && sed -n 's/^nameserver[[:space:]]*\([0-9a-fA-F:.]*\).*/dns=\1/p' "$f"
 done
@@ -403,6 +397,51 @@ for h in host.docker.internal gateway.docker.internal host.lima.internal; do
   getent hosts "$h" 2>/dev/null | awk '{print "alias=" $1}'
 done
 "#;
+
+/// The engine-host script that reports what the host's nftables supports
+/// (`bridgefam=`, `fib=`), then `caps=done`. Each needs an nft round trip
+/// that adds and removes a table, about 80 ms together through the helper,
+/// and the answers cannot change while the engine runs, so [`EngineCaps`]
+/// keeps them instead of asking on every create, probe and delete.
+const CAPS_PROBE: &str = r#"if nft add table bridge cua_probe_br 2>/dev/null; then nft delete table bridge cua_probe_br 2>/dev/null; echo bridgefam=ok; else echo bridgefam=missing; fi
+if nft -f - 2>/dev/null <<'EOT'
+add table inet cua_probe_fib
+add chain inet cua_probe_fib c
+add rule inet cua_probe_fib c fib daddr type local counter
+EOT
+then echo fib=ok; else echo fib=missing; fi
+nft delete table inet cua_probe_fib 2>/dev/null
+echo caps=done
+"#;
+
+/// How long [`EngineCaps`] is trusted: a kernel's nftables families do not
+/// change under a running engine, but an engine can be replaced.
+const CAPS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What the engine host's nftables supports ([`CAPS_PROBE`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EngineCaps {
+    /// The `bridge` family (rules on the bridge port).
+    pub bridge_family: bool,
+    /// `fib daddr type local` (rules for the host's own addresses).
+    pub fib: bool,
+}
+
+impl EngineCaps {
+    /// Parsed from [`CAPS_PROBE`]'s output; `None` unless it ran to the end.
+    pub(crate) fn parse(out: &str) -> Option<Self> {
+        out.lines().any(|l| l == "caps=done").then(|| Self {
+            bridge_family: !out.lines().any(|l| l == "bridgefam=missing"),
+            fib: !out.lines().any(|l| l == "fib=missing"),
+        })
+    }
+
+    /// When it cannot be told, the rules are written as before.
+    pub(crate) const UNKNOWN: Self = Self {
+        bridge_family: true,
+        fib: true,
+    };
+}
 
 /// Where on the engine host each container's `resolv.conf` is kept.
 const RESOLV_DIR: &str = "/var/lib/cua/resolv";
@@ -643,7 +682,16 @@ impl ContainerRuntime {
                 continue;
             };
             // A network this process just made for a start in flight has no container yet: leave it.
-            if recently_made(&name) || n.containers.as_ref().is_some_and(|c| !c.is_empty()) {
+            if recently_made(&name) {
+                continue;
+            }
+            // Unknown (the engine did not answer) counts as in use: a kept network costs an address pool, a removed one
+            // costs a Space its start.
+            let endpoints = n.containers.as_ref().map_or(0, |c| c.len());
+            let Some(attached) = self.containers_attached(&name, n.id.as_deref()).await else {
+                continue;
+            };
+            if !network_unused(endpoints, attached) {
                 continue;
             }
             if self.docker.remove_network(&name).await.is_ok() {
@@ -660,11 +708,91 @@ impl ContainerRuntime {
         let Ok(n) = self.docker.inspect_network(&net, None).await else {
             return;
         };
-        if n.containers.as_ref().is_none_or(|c| c.is_empty())
+        let endpoints = n.containers.as_ref().map_or(0, |c| c.len());
+        let Some(attached) = self.containers_attached(&net, n.id.as_deref()).await else {
+            return;
+        };
+        if network_unused(endpoints, attached)
             && let Err(e) = self.docker.remove_network(&net).await
         {
             tracing::debug!(network = %net, error = %e, "could not remove an empty tree network");
         }
+    }
+
+    /// How many containers, stopped ones included, are attached to network `net`; `None` when the engine does not answer.
+    /// The network's own endpoint list is empty for a stopped container, so it cannot answer this.
+    async fn containers_attached(&self, net: &str, id: Option<&str>) -> Option<usize> {
+        let filters = [("network".to_string(), vec![id.unwrap_or(net).to_string()])]
+            .into_iter()
+            .collect();
+        self.docker
+            .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+                all: true,
+                filters: Some(filters),
+                ..Default::default()
+            }))
+            .await
+            .ok()
+            .map(|rows| rows.len())
+    }
+
+    /// Reattaches stopped container `name` when a tree network it was on no longer exists. Best effort: a container that
+    /// cannot be repaired here still gets the error its start gives.
+    async fn repair_missing_tree_network(&self, name: &str) {
+        let Ok(Some(i)) = self.inspect(name).await else {
+            return;
+        };
+        if Self::status_from(&i) == crate::Status::Running {
+            return;
+        }
+        let on_missing = futures::future::join_all(
+            i.network_settings
+                .and_then(|n| n.networks)
+                .unwrap_or_default()
+                .into_keys()
+                .filter(|n| n.starts_with(TREE_NETWORK_PREFIX))
+                .map(|n| async move { self.docker.inspect_network(&n, None).await.is_err() }),
+        )
+        .await
+        .into_iter()
+        .any(|gone| gone);
+        if on_missing && let Err(e) = self.reattach_tree_network(name).await {
+            tracing::warn!(container = name, error = %e, "could not put a Space back on its tree network");
+        }
+    }
+
+    /// Puts stopped container `name` back on its tree's network after that network was removed under it: makes the
+    /// network when missing, clears the container's stale endpoint, and attaches it again with its own MAC and alias.
+    async fn reattach_tree_network(&self, name: &str) -> Result<()> {
+        let (cfg, _mac) = self
+            .mac_config(name)
+            .await?
+            .ok_or_else(|| VmmError::Engine(format!("{name} has no network to return to")))?;
+        let (net, endpoint) = cfg
+            .endpoints_config
+            .and_then(|m| m.into_iter().next())
+            .ok_or_else(|| VmmError::Engine(format!("{name} has no network to return to")))?;
+        // Force: the container still names the old network by id, which the engine no longer has.
+        let _ = self
+            .docker
+            .disconnect_network(
+                &net,
+                bollard::models::NetworkDisconnectRequest {
+                    container: name.to_string(),
+                    force: Some(true),
+                },
+            )
+            .await;
+        self.docker
+            .connect_network(
+                &net,
+                bollard::models::NetworkConnectRequest {
+                    container: name.to_string(),
+                    endpoint_config: Some(endpoint),
+                },
+            )
+            .await
+            .map_err(engine_err)
     }
 
     /// The `NetworkingConfig` that gives a new container `name` its own MAC
@@ -821,8 +949,7 @@ impl ContainerRuntime {
                  egress policies are enforced there",
             ));
         }
-        let bridge_family = field("bridgefam").as_deref() != Some("missing");
-        let fib = field("fib").as_deref() != Some("missing");
+        let EngineCaps { bridge_family, fib } = self.engine_caps().await;
         let host_addrs: Vec<std::net::IpAddr> = out
             .stdout
             .lines()
@@ -892,10 +1019,28 @@ impl ContainerRuntime {
     /// Whether the engine host's kernel has the nftables `bridge` family
     /// (true when it cannot be told: the rules are then written as before).
     async fn engine_bridge_family(&self) -> bool {
-        let script = r#"if nft add table bridge cua_probe_br 2>/dev/null; then nft delete table bridge cua_probe_br 2>/dev/null; echo bridgefam=ok; else echo bridgefam=missing; fi"#;
-        match self.engine_sh(script, &[]).await {
-            Ok(o) => !o.stdout.contains("bridgefam=missing"),
-            Err(_) => true,
+        self.engine_caps().await.bridge_family
+    }
+
+    /// What the engine host's nftables supports: asked once per
+    /// [`CAPS_TTL`], not on every create (an answer that did not come back
+    /// whole is not kept).
+    pub(crate) async fn engine_caps(&self) -> EngineCaps {
+        let mut held = self.engine_caps.lock().await;
+        if let Some((at, caps)) = *held
+            && at.elapsed() < CAPS_TTL
+        {
+            return caps;
+        }
+        match self.engine_sh(CAPS_PROBE, &[]).await {
+            Ok(o) => match EngineCaps::parse(&o.stdout) {
+                Some(caps) => {
+                    *held = Some((std::time::Instant::now(), caps));
+                    caps
+                }
+                None => EngineCaps::UNKNOWN,
+            },
+            Err(_) => EngineCaps::UNKNOWN,
         }
     }
 
@@ -1112,6 +1257,10 @@ impl ContainerRuntime {
     /// port once it runs. A container whose rules cannot be written does
     /// not start, and one whose port cannot be bound is killed.
     pub(crate) async fn start_policed(&self, name: &str) -> Result<()> {
+        // A Space stopped while its tree network was removed (#9621) must get one back before anything looks at it.
+        if secure() {
+            self.repair_missing_tree_network(name).await;
+        }
         // Under the secure default every container is policed.
         let policy = kept(name)
             .map(|k| k.policy)
@@ -1120,10 +1269,22 @@ impl ContainerRuntime {
         if let Some(p) = &policy {
             self.police(name, p).await?;
         }
-        self.docker
-            .start_container(name, None)
-            .await
-            .map_err(engine_err)?;
+        if let Err(e) = self.docker.start_container(name, None).await {
+            // A Space stopped while its network was removed (#9621): put it back on a network and start it again,
+            // rather than leaving it unstartable.
+            if !is_missing_network(&e.to_string()) {
+                return Err(engine_err(e));
+            }
+            tracing::warn!(
+                container = name,
+                "its network is gone; attaching it to a new one"
+            );
+            self.reattach_tree_network(name).await?;
+            self.docker
+                .start_container(name, None)
+                .await
+                .map_err(engine_err)?;
+        }
         if let Some(p) = &policy
             && let Err(e) = self.police(name, p).await
         {
@@ -1396,12 +1557,46 @@ mod tests {
         assert!(r.rules.iter().any(|r| r.host_local && !r.accept));
     }
 
+    /// The two nft capability checks cost about 80 ms through the helper and
+    /// were run on every create, probe and delete; they now live in their own
+    /// script, kept per engine, and the per-call probe no longer carries them.
     #[test]
-    fn the_probe_reads_resolvers_addresses_and_aliases() {
-        assert!(PROBE.contains("dns=\\1"), "{PROBE}");
-        assert!(PROBE.contains("/run/systemd/resolve/resolv.conf"));
-        assert!(PROBE.contains("print \"addr=\" $4"));
-        assert!(PROBE.contains("host.docker.internal"));
+    fn the_capability_checks_are_their_own_cached_script() {
+        for gone in ["bridgefam", "cua_probe_fib", "fib daddr"] {
+            assert!(
+                !PROBE.contains(gone),
+                "{gone} is still in the per-call probe"
+            );
+        }
+        assert!(
+            PROBE.contains("nft=missing"),
+            "nft being there is still told per call"
+        );
+        assert!(CAPS_PROBE.contains("bridgefam=ok") && CAPS_PROBE.contains("fib=ok"));
+        assert_eq!(
+            EngineCaps::parse("bridgefam=ok\nfib=ok\ncaps=done\n"),
+            Some(EngineCaps {
+                bridge_family: true,
+                fib: true
+            })
+        );
+        assert_eq!(
+            EngineCaps::parse("bridgefam=missing\nfib=ok\ncaps=done\n"),
+            Some(EngineCaps {
+                bridge_family: false,
+                fib: true
+            })
+        );
+        assert_eq!(
+            EngineCaps::parse("bridgefam=ok\nfib=missing\ncaps=done\n"),
+            Some(EngineCaps {
+                bridge_family: true,
+                fib: false
+            })
+        );
+        // An answer that did not run to the end is not kept (and not believed).
+        assert_eq!(EngineCaps::parse("bridgefam=missing\n"), None);
+        assert_eq!(EngineCaps::parse(""), None);
     }
 
     #[test]
@@ -1497,6 +1692,27 @@ mod tests {
         // Nothing of the caller's is pasted into the scripts.
         assert!(WRITE_RESOLV.contains(r#""$1""#) && WRITE_RESOLV.contains(r#"$2.conf"#));
         assert!(REMOVE_RESOLV.contains(r#"$1.conf"#));
+    }
+
+    #[test]
+    fn a_network_with_a_stopped_container_is_not_unused() {
+        // Zero endpoints, one stopped container attached: the shape of #9621.
+        assert!(!network_unused(0, 1));
+        assert!(!network_unused(1, 1));
+        assert!(!network_unused(1, 0));
+        assert!(network_unused(0, 0));
+    }
+
+    #[test]
+    fn a_missing_network_error_is_recognised() {
+        assert!(is_missing_network(
+            "404: network cua-t-0123456789ab not found"
+        ));
+        assert!(is_missing_network(
+            "Docker responded with status code 404: network 6f2c not found"
+        ));
+        assert!(!is_missing_network("404: No such container: x"));
+        assert!(!is_missing_network("500: network is unreachable"));
     }
 
     #[test]

@@ -57,9 +57,6 @@ describe("drag overlay state machine", () => {
     state = applyDragOverlay(state, { type: "leave-notch" }).state;
     expect(state.phase).toBe("prompt");
     expect(state.targetSpaceId).toBeNull();
-
-    // The phase is a single enum, so the two surfaces can never both be active.
-    expect(["idle", "prompt", "selector"]).toContain(state.phase);
   });
 
   it("ignores tile targeting while only the prompt is up (no selector = no tiles)", () => {

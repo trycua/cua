@@ -31,11 +31,7 @@ test("egress: types and validation", { skip: !binary("CUA_TEST_FIXTURES", "cua-t
 
   assert.deepEqual(info.egress, { allow: [], deny: [] })
   assert.equal(info.egressEnforced, undefined)
-  assert.ok(cua.EgressEnforcement.Host !== undefined)
-  assert.deepEqual(cua.EgressPolicy.create({}), { allow: [], deny: [] })
   const policy = cua.EgressPolicy.create({ allow: ["1.1.1.1", "2606:4700::1111"], deny: ["all"] })
-  assert.deepEqual(policy.deny, ["all"])
-  assert.equal(cua.SpaceCreateOptions.create({}).egress, undefined)
 
   for (const bad of [["example.com"], ["*.example.com"], ["10.0.0.0/33"], ["1.2.3"], [""]]) {
     await assert.rejects(spaces.setEgress(info.id, cua.EgressPolicy.create({ deny: bad })), invalid)

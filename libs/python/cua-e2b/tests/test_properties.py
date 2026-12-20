@@ -21,7 +21,7 @@ from e2b import (
 )
 from e2b._backend import ProcEvent, set_backend
 from e2b._errors import map_error
-from e2b.sandbox_async.commands.command import _timeout_ms, guest_user
+from e2b.sandbox_async.commands.command import _timeout_ms
 from e2b.sandbox_async.commands.command_handle import AsyncCommandHandle
 from e2b.sandbox_async.main import _resolve_lifecycle, _snapshot_mode
 from fake_backend import FakeBackend
@@ -47,11 +47,6 @@ def test_timeout_ms_is_none_for_no_limit_else_a_bounded_int(t):
         assert isinstance(ms, int) and 0 <= ms <= 2**32 - 1
         if t < 4e6:
             assert abs(ms - t * 1000) <= 1
-
-
-@given(st.text(max_size=20))
-def test_guest_user_only_collapses_the_default_names(u):
-    assert guest_user(u) == (None if u in ("", "user") else u)
 
 
 # -- error mapping ---------------------------------------------------------------

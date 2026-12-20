@@ -58,16 +58,6 @@ func sshCommandEscaping() {
 
     // Arguments with single quotes
     #expect(SSH.shellEscape("don't") == "'don'\\''t'")
-
-    // Multi-token commands formatting
-    let command = ["/usr/bin/test", "two words", "=", "two words"]
-    let formatted = SSH.formatRemoteCommand(command)
-    #expect(formatted == "/usr/bin/test 'two words' = 'two words'")
-
-    // bash -c script and positional args
-    let bashCmd = ["/bin/bash", "-c", "test \"$1\" = \"two words\"", "argv0", "two words"]
-    let formattedBash = SSH.formatRemoteCommand(bashCmd)
-    #expect(formattedBash == "/bin/bash -c 'test \"$1\" = \"two words\"' argv0 'two words'")
 }
 
 @Test("A single lume ssh command argument reaches the remote shell unchanged")

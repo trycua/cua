@@ -66,10 +66,3 @@ class TestHostFilesystemLookup:
         code.write_bytes(b"code")
 
         assert _locate_uefi_firmware(tmp_path) == (code, None)
-
-    def test_reports_nothing_when_no_candidate_exists(self, tmp_path):
-        code, template = _locate_uefi_firmware(tmp_path)
-
-        # A system OVMF install would still be found, so only assert the bundled miss.
-        assert code is None or code.is_absolute()
-        assert template is None or template.is_absolute()

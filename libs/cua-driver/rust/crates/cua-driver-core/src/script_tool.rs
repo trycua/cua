@@ -480,9 +480,8 @@ impl<'a> Api<'a> {
         if let Some(session) = &self.session {
             args.insert("session".into(), json!(session));
         }
-        // A script chains its actions, so each one returns without waiting out
-        // the cursor glide or the full window-change report; the script's own
-        // reads (`getState`, `waitFor`) see what an action opened.
+        // The script decides what follows after it receives the result.
+        // Its own reads (`getState`, `waitFor`) see what an action opened.
         let pacing = if BATCHABLE_TOOLS.contains(&tool) {
             crate::step_pacing::StepPacing::Batched
         } else {

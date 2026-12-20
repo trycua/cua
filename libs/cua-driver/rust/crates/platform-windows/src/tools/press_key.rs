@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::PressKeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -23,24 +24,29 @@ fn native_background_key_target(
     owner: u64,
     pid: u32,
 ) -> anyhow::Result<u64> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsChild};
-
     let target = element.native_window_handle().ok_or_else(|| {
         anyhow::anyhow!("background_unavailable: exact element has no native keyboard target")
     })?;
-    let native = HWND(target as *mut _);
-    let mut target_pid = 0;
-    let thread = unsafe { GetWindowThreadProcessId(native, Some(&mut target_pid)) };
-    if thread == 0
-        || target_pid != pid
-        || (target != owner && !unsafe { IsChild(HWND(owner as *mut _), native).as_bool() })
-    {
+    if !native_target_in_window(target, owner, pid) {
         anyhow::bail!(
             "background_unavailable: exact element's native keyboard target is outside the admitted window"
         );
     }
     Ok(target)
+}
+
+/// Whether `target` is the admitted window `owner` or one of its children,
+/// owned by `pid`.
+pub(super) fn native_target_in_window(target: u64, owner: u64, pid: u32) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsChild};
+
+    let native = HWND(target as *mut _);
+    let mut target_pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(native, Some(&mut target_pid)) };
+    thread != 0
+        && target_pid == pid
+        && (target == owner || unsafe { IsChild(HWND(owner as *mut _), native).as_bool() })
 }
 
 /// Whether a background element key belongs to an embedded WebView rather
@@ -49,7 +55,7 @@ fn native_background_key_target(
 /// inside a Chromium window proves WebView content; anything else, including
 /// no HWND at all, keeps the exact-HWND route, which refuses what it cannot
 /// address instead of focus-clicking a native control.
-fn element_in_embedded_webview(
+pub(super) fn element_in_embedded_webview(
     native: Option<u64>,
     owner: u64,
     is_chromium: impl Fn(u64) -> bool,
@@ -73,7 +79,7 @@ fn element_in_embedded_webview(
     false
 }
 
-fn native_parent(hwnd: u64) -> u64 {
+pub(super) fn native_parent(hwnd: u64) -> u64 {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_PARENT};
     unsafe { GetAncestor(HWND(hwnd as *mut _), GA_PARENT) }.0 as usize as u64
@@ -106,7 +112,9 @@ impl Tool for PressKeyTool {
                 Key vocabulary: return, tab, escape, up/down/left/right, space, delete, home, \
                 end, pageup, pagedown, f1-f12, plus any letter or digit. Optional `modifiers` \
                 array takes ctrl/shift/alt/win. For true combinations (ctrl+c), `hotkey` is a \
-                cleaner surface.\n\n\
+                cleaner surface. A posted modifier never reaches GetKeyState, so background \
+                delivery of a key with modifiers returns background_unavailable instead of \
+                typing the bare key; retry it with delivery_mode:\"foreground\".\n\n\
                 `element_token` addresses the cached UIA control. Foreground delivery focuses \
                 it before sending the key. Background native-control delivery posts to its \
                 exact HWND without focus preparation, or returns background_unavailable when \
@@ -150,7 +158,7 @@ impl Tool for PressKeyTool {
             };
             position_keyboard_cursor(&self.state, &args, hwnd, None).await;
             let key_display = key.clone();
-            return match tokio::task::spawn_blocking(move || {
+            return match spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
                 crate::input::send_key_synthesized(hwnd, &key, &modifiers)
             })
@@ -229,7 +237,7 @@ impl Tool for PressKeyTool {
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows = tokio::task::spawn_blocking({
+                let windows = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -280,7 +288,7 @@ impl Tool for PressKeyTool {
         let background_webview_focus = elem_idx.is_some()
             && delivery.is_background()
             && crate::input::has_chromium_descendant(hwnd)
-            && tokio::task::spawn_blocking({
+            && spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let native = admitted
@@ -298,13 +306,11 @@ impl Tool for PressKeyTool {
             .unwrap_or(false);
         // Native controls are addressed directly below; only the existing
         // WebView focus-click route needs an activation guard.
-        let mut noact = if background_webview_focus {
-            Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(hwnd as *mut _),
-            ))
-        } else {
-            None
-        };
+        let mut noact =
+            match super::impl_::background_guard(Some(hwnd), background_webview_focus).await {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
         if let Some(idx) = elem_idx.filter(|_| background_webview_focus) {
             let Some((cx, cy)) = admitted.as_ref().map(|element| element.center) else {
                 return ToolResult::error(format!(
@@ -354,7 +360,7 @@ impl Tool for PressKeyTool {
                 let point = admitted.as_ref().map(|element| element.center);
                 (idx, point)
             });
-            let send_result = tokio::task::spawn_blocking({
+            let send_result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -376,7 +382,14 @@ impl Tool for PressKeyTool {
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
         }
-        let result = tokio::task::spawn_blocking({
+        if elem_idx.is_none() && !px_focus {
+            if let Some(refusal) =
+                super::impl_::refuse_if_window_unanswered(hwnd, "press_key").await
+            {
+                return refusal;
+            }
+        }
+        let result = spawn_blocking({
             let admitted = admitted.clone();
             move || {
                 let _admission = &admitted;

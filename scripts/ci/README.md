@@ -62,9 +62,17 @@ selection: Chrome when installed, otherwise Chromium, plus Edge when present.
 Maintainer certification runs can request an exact product set:
 
 ```bash
-CUA_E2E_BROWSER_PRODUCTS=chrome,chromium,edge \
+CUA_E2E_BROWSER_PRODUCTS=chrome,chromium,edge,brave \
   scripts/ci/run-rust-standalone-browser-e2e.sh
 ```
+
+Helium attachment coverage on Linux and macOS can be selected with
+`CUA_E2E_BROWSER_PRODUCTS=helium`. The suite uses disposable profiles, including
+paths containing spaces, and checks attachment and the explicit refusal of
+automatic setup when no endpoint exists. Windows Helium is not supported.
+On macOS, `scripts/ci/macos/run-hosted-rust-e2e.sh` adds the Helium cases when
+`CUA_E2E_INCLUDE_HELIUM=1` and `/Applications/Helium.app` is installed. The full
+hosted macOS browser lane installs the pinned app and enables these cases.
 
 Every named product is mandatory. An unknown name, duplicate name, or missing
 executable fails before a behavioral row runs, so the matrix cannot silently
@@ -121,7 +129,7 @@ never certify.
 | `scripts/ci/windows/run-rust-e2e.ps1 -RequireGui` | `e2e-rust-windows.yml`, GitHub-hosted, when its strict desktop preflight passes | Canonical: Windows |
 | `libs/cua-driver/tests/runners/macos-lume/run-all.sh` | Logged-in, TCC-authorized Lume worker; every complete run includes the standalone-browser matrix | Canonical: macOS |
 | `scripts/ci/macos/run-rust-e2e.sh` | Called by the Lume wrapper and the hosted macOS script | Matrix implementation behind the macOS rows; refuses to run without the wrapper's unrestricted daemon |
-| `scripts/ci/run-rust-standalone-browser-e2e.sh`, `scripts/ci/windows/run-rust-standalone-browser-e2e.ps1` | `e2e-rust-standalone-browsers.yml`; the macOS Lume wrapper runs it as well | Scoped gate: installed Chrome and Edge, required for browser-facing changes |
+| `scripts/ci/run-rust-standalone-browser-e2e.sh`, `scripts/ci/windows/run-rust-standalone-browser-e2e.ps1` | `e2e-rust-standalone-browsers.yml`; the macOS Lume wrapper runs it as well | Scoped gate for browser-facing changes. Each OS builds the driver, test binary, report binary and Electron sentinel once. Linux X11 runs Chrome, Brave and Helium with `CUA_E2E_PREBUILT_DIR`. Windows runs Chrome and Edge with `-PrebuiltDir`. |
 | `scripts/ci/linux/run-rust-e2e-wayland.sh`, `run-rust-e2e-inject.sh` | `e2e-rust-linux-wayland.yml` (`sway`, `sway-xwayland`, `cua-compositor`, `niri`) | Scoped gate: native Wayland compositor lanes, kept separate from X11 |
 | `run-rust-e2e.sh` in a native Hyprland desktop, plus the allowlisted `hyprland_*` rows | Maintainer's prepared native Hyprland desktop | Scoped gate: native Hyprland; no automated lane |
 | `scripts/ci/macos/run-hosted-rust-e2e.sh` | `e2e-rust-macos.yml` with `mode=hosted` | Supporting: supplemental hosted macOS matrix; does not replace Lume |
@@ -237,6 +245,12 @@ from the checked-out SHA. For a hosted Linux X11 lane, enter its `xvfb-run` and
 For desktop behavior, use a diagnostic lane only to narrow a failure. The
 complete Linux, Windows, and macOS runs at the stable exact candidate SHA
 remain the certification gate described below and in the test harnesses guide.
+On Linux and Windows, full shared runs split Electron and Tauri across two
+jobs. Each job runs preflight, checks its embedded routes and requires at
+least 40 cells. The Electron job also covers the Windows WebView2 route and
+the checks independent of the action host. Filtered diagnostics and quick
+runs use one shared job and cannot issue a canonical certification.
+
 The Linux and Windows E2E workflows cache Rust dependencies/build products
 per OS and lane, and cache npm downloads for the Electron fixture on exact-ref
 dispatches. A dispatch against a different reviewed SHA may restore a Rust
@@ -300,8 +314,20 @@ exact source SHA. Probe permission checks describe only the temporary probe
 process. Dispatch only a reviewed commit SHA; the selected source is executable
 test code and the bootstrap uses the hosted runner's passwordless sudo policy.
 
-After that prerequisite passes, four fresh hosted runners execute the shared,
-native, capture, and browser lanes through `macos/run-hosted-rust-e2e.sh`. Each
+For the live host only, select `mode=live` on a manual dispatch.
+It runs the same probe and signed, isolated bootstrap of the default build, and
+checks a ScreenCaptureKit preview and a live turn
+against the AppKit fixture's own counter. Its log is under
+`macos-hosted-bootstrap/live-smoke.log`. It has its own concurrency group and
+never issues a certification. Release and ordinary PR lanes use the default
+build and their existing selection.
+
+After that prerequisite passes, seven fresh hosted runners execute the shared,
+native, capture, and browser lanes in parallel shards through
+`macos/run-hosted-rust-e2e.sh`: shared runs as Electron plus WKWebView and as
+Tauri, and browser runs once each for Chrome, Edge, and Helium. Each shared
+shard keeps the full lane's floor of 40 certified cells per harness host, so the
+two together still certify at least 120. Each
 runner refuses unexpected hosts or pre-existing app state, creates a temporary
 certificate-backed identity and Keychain, installs the exact source as
 `CuaDriverLocal.app`, seeds only its Accessibility and Screen Capture TCC rows,
@@ -452,7 +478,7 @@ The stable tag run certifies the exact tag commit with every desktop E2E lane (L
 | Push to `main` | The pushed commits touch a gated path (`.github/scripts/cua_driver_e2e_gate_paths.py`). Runs queue; a burst of merges leaves one pending run for the newest commit | full | A failure alerts (`workflow-failure-alerts.yml`, Alertmanager) and opens or updates the issue below |
 | Nightly, 06:00 UTC | main's HEAD | full | Same. The first fully clean full run closes the issue |
 | Stable tag run | The exact release commit (`cd-rust-cua-driver.yml`) | full | Blocks publishing until every lane is green |
-| Pull request | The `e2e-gate` label is present, or the PR touches any Cua Driver crate, test app, build input or fixture, or the gate itself (docs and changelogs excluded; `.github/scripts/cua_driver_e2e_gate_paths.py`). A narrower name-based list let #8089 and #8220 ship unseen. Fork PRs cannot dispatch the hosted macOS lane (it needs a same-repo branch and `actions: write`), so it is skipped for them without exposing any secret; a maintainer pushes the branch or relabels to get it. release-please PRs skip the lanes (the tag gate runs them on the release commit) unless labelled | quick | The quick lanes run on the PR merge commit. |
+| Pull request | The `e2e-gate` label is present, or the PR touches any Cua Driver crate, test app, build input or fixture, or the gate itself (docs and changelogs excluded; `.github/scripts/cua_driver_e2e_gate_paths.py`). A narrower name-based list let #8089 and #8220 ship unseen. Fork PRs cannot dispatch the hosted macOS lane (it needs a same-repo branch and `actions: write`), so it is skipped for them without exposing any secret; a maintainer pushes the branch or relabels to get it. A cua-driver-rs Release Please PR skips the lanes on the PR, in the merge queue and on its push to `main`, because the stable tag run reruns every lane on that exact commit. `.github/scripts/cua_driver_release_pr_skip.py` grants the skip only when the release bot opened the PR from this repository's exact `release-please--branches--main--components--cua-driver-rs` branch into `main`, it is not a draft, it carries `autorelease: pending` (or `autorelease: tagged` after merge) and not `e2e-gate`, and its full changed-file list is only the release files Release Please writes for cua-driver-rs. Any other release PR (cua-perception included), an unreadable file list or an API error runs the lanes; the `e2e-gate` label always does | quick | The quick lanes run on the PR merge commit. |
 | Other pull requests | Everything else | none | The lanes are skipped and `E2E gate / result` passes at once. |
 
 A failed full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)" (the title predates the post-merge run). The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. A break the quick lane could not see, a Windows break included, is already on `main` when the full run finds it, so it is **fixed forward** with a new PR; the stable tag gate blocks a release until `main` is green again.

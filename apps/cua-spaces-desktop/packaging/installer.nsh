@@ -87,9 +87,11 @@ Var pid
   ReadRegStr $0 HKCU "${CUA_SPACES_KEY}" "CliPathAdded"
   ${if} $0 != ""
     ${ifNot} ${FileExists} "$0\cua.exe"
-      System::Call 'Kernel32::SetEnvironmentVariable(t "CUA_SPACES_CLI_DIR", t r0)'
-      nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -C "$$d = $$env:CUA_SPACES_CLI_DIR.TrimEnd('\'); $$p = [Environment]::GetEnvironmentVariable('Path', 'User'); if ($$p) { $$kept = @($$p -split ';' | ? { $$_ -and $$_.TrimEnd('\') -ne $$d }); [Environment]::SetEnvironmentVariable('Path', ($$kept -join ';'), 'User') }"`
-      Pop $1
+      ${ifNot} ${FileExists} "$0\cua-spaces.exe"
+        System::Call 'Kernel32::SetEnvironmentVariable(t "CUA_SPACES_CLI_DIR", t r0)'
+        nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -C "$$d = $$env:CUA_SPACES_CLI_DIR.TrimEnd('\'); $$p = [Environment]::GetEnvironmentVariable('Path', 'User'); if ($$p) { $$kept = @($$p -split ';' | ? { $$_ -and $$_.TrimEnd('\') -ne $$d }); [Environment]::SetEnvironmentVariable('Path', ($$kept -join ';'), 'User') }"`
+        Pop $1
+      ${endIf}
     ${endIf}
   ${endIf}
 !macroend

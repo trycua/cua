@@ -41,6 +41,7 @@
 //! notice. So the guard also taps each guarded target and drops the notices
 //! whose thief is the driver itself; the menu stays open through the lookup.
 
+use cua_driver_core::desktop_state::desktop;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,13 +97,16 @@ fn target_above_front_in(windows: &[crate::windows::WindowInfo], target: i32, fr
 /// lifts its parent window). The user's app raises its own focused window,
 /// which restores the order without an activation or a key change; the
 /// target's menu stays open. See [`put_front_window_back`].
-pub fn restore_order_now(target: i32, front: i32) -> bool {
+pub fn restore_order_now(target: i32, front: i32, watch: &UndoWatch) -> bool {
     // NSWorkspace's frontmost reading can lag inside the daemon; the caller
-    // has already checked WindowServer's front process.
-    if !target_above_front(target, front) {
+    // has already checked WindowServer's front process. Each step rechecks
+    // `watch`, so a driver activation meanwhile is not undone.
+    if !target_above_front(target, front) || !watch.is_armed() {
         return false;
     }
-    put_front_window_back(front)
+    let raise_watch = watch.clone();
+    crate::ax::bindings::raise_focused_window_of_pid_if(front, move || raise_watch.is_armed())
+        || (watch.is_armed() && activate_with_all_windows(front))
 }
 
 /// Order the user's window back above a raised target without activating
@@ -110,9 +114,10 @@ pub fn restore_order_now(target: i32, front: i32) -> bool {
 /// if that fails, re-activate the user's app with all its windows, which is a
 /// request the system may ignore and, when honoured, re-activates the app.
 fn put_front_window_back(front: i32) -> bool {
-    if crate::ax::bindings::raise_focused_window_of_pid(front) {
-        return true;
-    }
+    crate::ax::bindings::raise_focused_window_of_pid(front) || activate_with_all_windows(front)
+}
+
+fn activate_with_all_windows(front: i32) -> bool {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
     unsafe {
         NSRunningApplication::runningApplicationWithProcessIdentifier(front).is_some_and(|app| {
@@ -125,6 +130,67 @@ fn put_front_window_back(front: i32) -> bool {
 /// normal-level window.
 pub fn target_window_above_front(target: i32, front: i32) -> bool {
     target_above_front(target, front)
+}
+
+/// Whether opening a menu in `window_id` of the background app `pid` would
+/// raise that window over another app's window.
+///
+/// A menu that opens in an app that is not frontmost (a popup button, a
+/// `<select>`) makes WindowServer order the menu's window group to the front,
+/// and that group includes the window the menu belongs to. [`restore_order_now`]
+/// puts the user's window back about 20 ms later, but the raise is on screen
+/// for a frame or two first, so a background action must not open such a
+/// menu. Nothing is raised when the app is frontmost or when no other app's
+/// window sits above `window_id`.
+pub fn menu_open_would_raise(pid: i32, window_id: u32) -> bool {
+    if crate::apps::frontmost_pid() == Some(pid) {
+        return false;
+    }
+    window_below_another_app(
+        &crate::windows::on_screen_windows_any_layer(),
+        pid,
+        window_id,
+    )
+}
+
+fn window_below_another_app(
+    windows: &[crate::windows::WindowInfo],
+    pid: i32,
+    window_id: u32,
+) -> bool {
+    let Some(target) = windows
+        .iter()
+        .find(|w| w.window_id == window_id && w.pid == pid && w.is_on_screen)
+    else {
+        return false;
+    };
+    windows.iter().any(|w| {
+        w.pid != pid
+            && w.layer == 0
+            && w.is_on_screen
+            && w.bounds.width > 1.0
+            && w.bounds.height > 1.0
+            && w.z_index > target.z_index
+    })
+}
+
+/// How often the guard has undone a background target's raise or
+/// self-activation since the daemon started. An action compares these before
+/// and after to tell the caller that the user's window was disturbed and put
+/// back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Undone {
+    /// The target's window was raised over the user's window and put back.
+    pub raises: u64,
+    /// The target activated itself and the user's app was made active again.
+    pub activations: u64,
+}
+
+pub fn undone() -> Undone {
+    Undone {
+        raises: RESTORED.load(Ordering::Relaxed),
+        activations: REVERTED.load(Ordering::Relaxed) + crate::focus_steal::restores(),
+    }
 }
 
 fn restore_front_if_raised(target: i32, front: i32) -> bool {
@@ -203,6 +269,9 @@ fn revert_self_activation(target: i32, front: i32, watch: &UndoWatch) -> bool {
 /// can raise a window a moment after the call that caused it returns (a
 /// banner, a sheet, or a menu that a renderer process opens later).
 const ORDER_WATCH: Duration = Duration::from_millis(2500);
+/// WindowServer Z-order raises (`orderFront` without activation) emit neither
+/// NSWorkspace nor AXObserver notifications; wake on desktop events and keep
+/// a bounded fallback cadence well below the 100 ms background z-order contract.
 const ORDER_POLL: Duration = Duration::from_millis(20);
 const MAX_RESTORES_PER_WATCH: u32 = 3;
 
@@ -249,7 +318,9 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
             let mut restores = 0;
             let mut reverts = 0;
             loop {
-                std::thread::sleep(ORDER_POLL);
+                // Record the cursor before reading window order. A raise
+                // racing the read must wake us even if it already finished.
+                let epoch = desktop().snapshot().epoch;
                 let current = watching
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -271,13 +342,16 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
                 let mut map = watching
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if map
-                    .get(&target)
-                    .is_none_or(|watch| Instant::now() >= watch.until)
-                {
+                let Some(until) = map.get(&target).map(|w| w.until) else {
+                    return;
+                };
+                if Instant::now() >= until {
                     map.remove(&target);
                     return;
                 }
+                drop(map);
+                let next = until.min(Instant::now() + ORDER_POLL);
+                desktop().until(next, |s| (s.epoch != epoch).then_some(()));
             }
         });
     if spawned.is_err() {
@@ -291,15 +365,21 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
 /// Wait until `pid` shows a menu-level window, or `budget` runs out.
 fn wait_for_menu_window(pid: i32, budget: Duration) {
     let deadline = Instant::now() + budget;
-    while Instant::now() < deadline {
-        // `visible_windows` lists layer 0 only; a menu is at layer 101.
+    loop {
+        // A menu is above the layer-zero windows in the regular list.
         if crate::windows::all_windows_any_layer()
             .iter()
             .any(|w| w.pid == pid && w.layer >= POPUP_MENU_LAYER && w.is_on_screen)
         {
             return;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let epoch = desktop().snapshot().epoch;
+        let next = deadline.min(now + Duration::from_millis(5));
+        desktop().until(next, |s| (s.epoch != epoch).then_some(()));
     }
 }
 
@@ -839,6 +919,21 @@ mod tests {
         assert!(!target_above_front_in(&menu_only, 42, 7));
         // Without a window of either app there is nothing to restore.
         assert!(!target_above_front_in(&[win(42, 0, 9)], 42, 7));
+    }
+
+    #[test]
+    fn a_menu_would_raise_a_window_that_another_app_covers() {
+        // The target's window 3 sits under the user's window 5.
+        let covered = [win(42, 0, 3), win(7, 0, 5)];
+        assert!(window_below_another_app(&covered, 42, 3));
+        // Already in front of every other app's window: nothing moves.
+        let on_top = [win(7, 0, 3), win(42, 0, 5)];
+        assert!(!window_below_another_app(&on_top, 42, 5));
+        // The target's own windows, menus and the menu bar do not count.
+        let own_and_menus = [win(42, 0, 3), win(42, 0, 4), win(7, 101, 6), win(7, 25, 7)];
+        assert!(!window_below_another_app(&own_and_menus, 42, 3));
+        // A window that is not on screen is not judged here.
+        assert!(!window_below_another_app(&covered, 42, 99));
     }
 
     /// The target's tap hides only the driver's own id lookup: AppKit closes

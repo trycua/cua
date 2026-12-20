@@ -21,6 +21,14 @@ implementations, testkit, and helper crates.
 Platform crates are selected with `cfg(target_os)` from the main driver crate.
 Keep platform-specific behavior inside the matching `platform-<os>` crate.
 
+## Local daemon sessions
+
+The [internal protocol](scripts/daemon-lanes/protocol.md) pairs one ordered
+JSON command and event stream with a read-only local frame ring. See the
+[TLA+ model](crates/cua-driver/models/daemon_lanes.md) for the concurrency
+properties and the [Linux replay](scripts/daemon-lanes/README.md) for the
+performance comparison and reproduction steps.
+
 ## Build
 
 ```bash

@@ -481,6 +481,26 @@ mod parity_tests {
     }
 
     #[test]
+    fn files_travels_in_a_create_request_and_a_bad_word_is_refused() {
+        for (keep, word) in [(None, ""), (Some(true), "keep"), (Some(false), "discard")] {
+            let req = crate::CreateRequest {
+                location: Some("local".into()),
+                image: "ghcr.io/trycua/linux:24.04".into(),
+                keep_files: keep,
+                ..Default::default()
+            };
+            let wire = create_request_to_pb(req);
+            assert_eq!(wire.files, word);
+            assert_eq!(create_request_from_pb(wire).unwrap().keep_files, keep);
+        }
+        let wire = pb::CreateSandboxRequest {
+            files: "forever".into(),
+            ..Default::default()
+        };
+        assert!(create_request_from_pb(wire).is_err());
+    }
+
+    #[test]
     fn sidecars_secrets_and_builds_round_trip() {
         let mut c = cua_sandbox_core::Sidecar::new("redis:7-alpine");
         c.ports = vec![6379];
@@ -592,6 +612,7 @@ pub fn create_request_from_pb(r: pb::CreateSandboxRequest) -> Result<crate::Crea
         spacesd: r.spacesd,
         profile: non_empty(r.profile),
         forkable: r.forkable,
+        keep_files: cua_sandbox_core::parse_files(&r.files).map_err(Error::InvalidArgument)?,
     };
     Ok(create)
 }
@@ -641,6 +662,7 @@ pub fn create_request_to_pb(r: crate::CreateRequest) -> pb::CreateSandboxRequest
         spacesd: r.spacesd,
         profile: r.profile.clone().unwrap_or_default(),
         forkable: r.forkable,
+        files: cua_sandbox_core::files_word(r.keep_files).to_string(),
     }
 }
 

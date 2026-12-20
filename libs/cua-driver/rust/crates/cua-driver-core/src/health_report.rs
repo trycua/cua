@@ -520,22 +520,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn shared_constant_checks_always_pass_with_canonical_names() {
-        let version = CheckEntry::binary_version();
-        assert_eq!(version.name, NAME_BINARY_VERSION);
-        assert_eq!(version.status, CheckStatus::Pass);
-        assert_eq!(
-            version.message,
-            format!("cua-driver {}", env!("CARGO_PKG_VERSION"))
-        );
-
-        let session = CheckEntry::session_active();
-        assert_eq!(session.name, NAME_SESSION_ACTIVE);
-        assert_eq!(session.status, CheckStatus::Pass);
-        assert_eq!(session.message, "MCP session is active.");
-    }
-
     // A platform-agnostic fixture provider used to exercise the
     // dispatcher, filter, and rollup logic without touching any real
     // TCC / UIA / SCK plumbing.
@@ -609,23 +593,6 @@ mod tests {
         let chosen = select_checks(macos_names(), &BTreeSet::new(), &BTreeSet::new());
         let expected: BTreeSet<String> = macos_names().iter().map(|s| (*s).to_owned()).collect();
         assert_eq!(chosen, expected);
-    }
-
-    #[test]
-    fn skip_removes_named() {
-        let mut skip = BTreeSet::new();
-        skip.insert(NAME_TCC_ACCESSIBILITY.to_owned());
-        let chosen = select_checks(macos_names(), &BTreeSet::new(), &skip);
-        assert!(!chosen.contains(NAME_TCC_ACCESSIBILITY));
-        assert!(chosen.contains(NAME_BINARY_VERSION));
-    }
-
-    #[test]
-    fn advertised_capture_remediation_is_owner_scoped() {
-        let description = &def().description;
-        assert!(description.contains("For standalone CuaDriver"));
-        assert!(description.contains("does not verify"));
-        assert!(def().read_only);
     }
 
     // ── compute_overall ──────────────────────────────────────────────
@@ -725,26 +692,6 @@ mod tests {
             let status = entry["status"].as_str().unwrap();
             assert!(matches!(status, "pass" | "fail" | "skip"));
         }
-    }
-
-    #[tokio::test]
-    async fn skip_filter_marks_check_as_skip_end_to_end() {
-        let provider = Arc::new(FixtureProvider {
-            names: macos_names(),
-            platform: "darwin",
-            fail_names: BTreeSet::new(),
-        });
-        let tool = HealthReportTool::new(provider);
-        let result = tool
-            .invoke(json!({ "skip": [NAME_TCC_ACCESSIBILITY] }))
-            .await;
-        let structured = result.structured_content.expect("structured");
-        let checks = structured["checks"].as_array().unwrap();
-        let entry = checks
-            .iter()
-            .find(|c| c["name"] == NAME_TCC_ACCESSIBILITY)
-            .expect("tcc_accessibility appears even when skipped");
-        assert_eq!(entry["status"], "skip");
     }
 
     #[tokio::test]

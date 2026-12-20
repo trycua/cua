@@ -233,6 +233,11 @@ jobs:
           ../../../scripts/ci/linux/with-rootless-xwayland.sh \
             cargo test -p platform-linux --lib --locked -- --ignored --exact \
             capture::tests::live_desktop_capture_shows_stacked_windows_at_their_screen_position
+      - name: Run X11 launch_app client-list wake regression
+        working-directory: libs/cua-driver/rust
+        run: |
+          xvfb-run -a cargo test -p platform-linux --lib --locked -- --ignored --exact \
+            x11::tests::only_a_client_list_change_ends_a_watch_wait --nocapture
       - name: Run X11 foreground keyboard grab probe regression
         working-directory: libs/cua-driver/rust
         run: |
@@ -242,6 +247,11 @@ jobs:
         working-directory: libs/cua-driver/rust
         run: |
           cargo test -p platform-linux --lib spare_keycode_restore_tests \
+            --locked -- --ignored --nocapture
+      - name: Run X11 Caps Lock typing regressions
+        working-directory: libs/cua-driver/rust
+        run: |
+          cargo test -p platform-linux --lib caps_lock_tests \
             --locked -- --ignored --nocapture
       - name: Run X11 overlay click-through regression
         working-directory: libs/cua-driver/rust

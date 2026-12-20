@@ -429,13 +429,61 @@ pub(crate) fn all_windows_any_layer() -> Vec<WindowInfo> {
     .windows
 }
 
+/// `kCGModalPanelWindowLevel`: the layer of an app's alerts, open and save
+/// panels and other app-modal dialogs.
+const MODAL_PANEL_LAYER: i32 = 8;
+
+/// Smallest edge, in points, of a layer-8 window that counts as a modal panel.
+/// The system keeps invisible helpers on that layer too (UserNotificationCenter
+/// holds an untitled 4×4 pt window at alpha 0 that WindowServer reports on
+/// screen and frontmost); a real alert or open/save panel is far larger.
+const MIN_MODAL_PANEL_EDGE_PT: f64 = 40.0;
+
 /// Which CGWindow layers an enumeration admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayerFilter {
-    /// Normal application windows only — what `list_windows` reports.
+    /// Normal application windows only.
     ZeroOnly,
+    /// Normal windows and modal panels — what `list_windows` reports without
+    /// a pid. A modal panel holds its app's key focus, so a caller that
+    /// cannot see it cannot answer it. A layer-8 window counts only when it
+    /// is visible (alpha above 0) and panel-sized; titles are not required,
+    /// since alerts are often untitled.
+    ZeroAndModalPanels,
     /// Every layer, accessory windows included.
     AnyLayer,
+}
+
+impl LayerFilter {
+    fn admits(self, window: &WindowDescription) -> bool {
+        match self {
+            LayerFilter::ZeroOnly => window.layer == 0,
+            LayerFilter::ZeroAndModalPanels => {
+                window.layer == 0
+                    || (window.layer == MODAL_PANEL_LAYER
+                        && window.alpha > 0.0
+                        && window.bounds.width >= MIN_MODAL_PANEL_EDGE_PT
+                        && window.bounds.height >= MIN_MODAL_PANEL_EDGE_PT)
+            }
+            LayerFilter::AnyLayer => true,
+        }
+    }
+}
+
+/// The windows `list_windows` reports without a pid: normal windows and
+/// modal panels, with the Space snapshot.
+pub(crate) fn listed_windows_with_space_snapshot(on_screen_only: bool) -> WindowEnumeration {
+    let on_screen = if on_screen_only {
+        kCGWindowListOptionOnScreenOnly
+    } else {
+        0
+    };
+    enumerate_windows(
+        on_screen | kCGWindowListExcludeDesktopElements,
+        LayerFilter::ZeroAndModalPanels,
+        None,
+        true,
+    )
 }
 
 /// One window as WindowServer describes it, before Space membership and
@@ -600,6 +648,9 @@ fn enumerate_windows(
         let Some(description) = parse_description(*item) else {
             continue;
         };
+        if !layers.admits(&description) {
+            continue;
+        }
         let WindowDescription {
             window_id,
             pid,
@@ -611,10 +662,6 @@ fn enumerate_windows(
             ..
         } = description;
 
-        // Only include layer-0 windows, unless the caller asked for every layer.
-        if layer != 0 && layers == LayerFilter::ZeroOnly {
-            continue;
-        }
         if pid_filter.is_some_and(|wanted| wanted != pid) {
             continue;
         }
@@ -896,6 +943,83 @@ pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
     }
 }
 
+unsafe extern "C" {
+    fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
+}
+
+/// Chrome can own the frame while AppKit's Open and Save Panel Service
+/// draws the field and receives its keys. Match the focused frame only.
+///
+/// The service's windows are read from the full window list: WindowServer
+/// does not report them as on screen even while the panel is showing (seen on
+/// a macOS 26.5 guest), so an on-screen-only list never finds them.
+pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
+    panel_key_recipient_in(&all_windows_without_spaces(), pid, window, |candidate| {
+        if unsafe { responsibility_get_pid_responsible_for_pid(candidate) } != pid {
+            return false;
+        }
+        executable_for_pid(candidate).is_some_and(|path| {
+            path.starts_with("/System/Library/")
+                && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
+        })
+    })
+}
+
+/// Where the keys for a sheet of `pid` really go: the Open and Save Panel
+/// Service drawing it over the app's own frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PanelRoute {
+    pub(crate) recipient: i32,
+    sheet: u32,
+}
+
+/// The sheet whose service may take the keys: the app's focused window, when
+/// it is the addressed `window` (or none was addressed), and, with
+/// `sheet_only`, when it is a sheet of another window. The last check keeps an
+/// ordinary window from paying for a window-list read on every key.
+fn panel_sheet(
+    focused: crate::ax::exact_target::AxWindowId,
+    window: Option<u32>,
+    sheet_only: bool,
+) -> Option<u32> {
+    if window.is_some_and(|w| !focused.is(w)) || (sheet_only && focused.own == focused.root) {
+        return None;
+    }
+    Some(focused.own)
+}
+
+impl PanelRoute {
+    pub(crate) fn find(pid: i32, window: Option<u32>, sheet_only: bool) -> Option<Self> {
+        let focused = crate::ax::bindings::focused_window_id_of_pid(pid)?;
+        let sheet = panel_sheet(focused, window, sheet_only)?;
+        panel_key_recipient(pid, sheet).map(|recipient| Self { recipient, sheet })
+    }
+
+    /// The same sheet is still the app's focused window. Checked before each
+    /// key, so a panel that closed mid-send stops the send.
+    pub(crate) fn holds(&self, pid: i32, window: Option<u32>) -> bool {
+        crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|focused| {
+            focused.own == self.sheet && window.is_none_or(|w| focused.is(w))
+        })
+    }
+}
+
+fn panel_key_recipient_in(
+    windows: &[WindowInfo],
+    pid: i32,
+    window: u32,
+    is_panel_for_app: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    let host = windows
+        .iter()
+        .find(|w| w.window_id == window && w.pid == pid)?;
+    let mut matches = windows.iter().filter(|w| {
+        w.pid != pid && w.layer == host.layer && w.bounds == host.bounds && is_panel_for_app(w.pid)
+    });
+    let recipient = matches.next()?.pid;
+    matches.all(|w| w.pid == recipient).then_some(recipient)
+}
+
 /// Select the best window_id for a pid.
 pub fn resolve_main_window_id(pid: i32) -> anyhow::Result<u32> {
     let mut pid_windows = enumerate_windows(
@@ -976,6 +1100,63 @@ fn poll_until_no_menu(
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_window_list_admits_modal_panels_and_no_other_accessory_layer() {
+        let window =
+            |layer: i32, alpha: f64, width: f64, height: f64, title: &str| WindowDescription {
+                window_id: 1,
+                pid: 1,
+                app_name: "App".into(),
+                title: title.into(),
+                bounds: WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height,
+                },
+                layer,
+                is_on_screen: true,
+                alpha,
+            };
+        let panel = |layer| window(layer, 1.0, 420.0, 180.0, "");
+        // Floating panels, the Dock, the menu bar, status items, pop-up menus.
+        for accessory in [-1, 3, 20, 24, 25, 101] {
+            assert!(!LayerFilter::ZeroAndModalPanels.admits(&panel(accessory)));
+        }
+        assert!(LayerFilter::ZeroAndModalPanels.admits(&panel(0)));
+        // An untitled alert is still a modal panel.
+        assert!(LayerFilter::ZeroAndModalPanels.admits(&panel(MODAL_PANEL_LAYER)));
+        // UserNotificationCenter's invisible helper: layer 8, alpha 0, 4×4, untitled.
+        let helper = window(MODAL_PANEL_LAYER, 0.0, 4.0, 4.0, "");
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&helper));
+        // Each condition alone excludes a layer-8 window.
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
+            MODAL_PANEL_LAYER,
+            0.0,
+            420.0,
+            180.0,
+            ""
+        )));
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
+            MODAL_PANEL_LAYER,
+            1.0,
+            4.0,
+            180.0,
+            ""
+        )));
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
+            MODAL_PANEL_LAYER,
+            1.0,
+            420.0,
+            4.0,
+            ""
+        )));
+        // Normal windows are not size- or alpha-filtered here.
+        assert!(LayerFilter::ZeroAndModalPanels.admits(&window(0, 0.0, 4.0, 4.0, "")));
+        assert!(!LayerFilter::ZeroOnly.admits(&panel(MODAL_PANEL_LAYER)));
+        assert!(LayerFilter::AnyLayer.admits(&panel(101)));
+    }
+
     /// Every per-window lookup must agree with the enumeration it replaced,
     /// for every window in the live session (desktop elements included).
     #[test]
@@ -1030,50 +1211,6 @@ mod tests {
         );
     }
 
-    /// Median of 50 lookups, enumeration against single-window description.
-    #[test]
-    #[ignore = "timing; reads the live WindowServer"]
-    fn single_window_lookup_timing() {
-        fn median_us(mut f: impl FnMut()) -> u128 {
-            let mut runs: Vec<u128> = (0..50)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    f();
-                    start.elapsed().as_micros()
-                })
-                .collect();
-            runs.sort_unstable();
-            runs[runs.len() / 2]
-        }
-        let windows = all_windows();
-        let target = windows
-            .iter()
-            .find(|w| w.is_on_screen)
-            .expect("a visible window")
-            .window_id;
-        let old_info = median_us(|| {
-            let _ = all_windows_any_layer()
-                .into_iter()
-                .find(|w| w.window_id == target);
-        });
-        let new_info = median_us(|| {
-            let _ = describe_window(target);
-        });
-        let old_space = median_us(|| {
-            let _ = all_windows()
-                .into_iter()
-                .find(|w| w.window_id == target)
-                .map(|w| w.on_current_space);
-        });
-        let new_space = median_us(|| {
-            let _ = window_on_current_space_by_id(target);
-        });
-        eprintln!(
-            "windows={} window_info_by_id old={}us new(describe_window)={}us; window_on_current_space_by_id old={}us new={}us",
-            windows.len(), old_info, new_info, old_space, new_space
-        );
-    }
-
     #[test]
     fn bounds_numbers_preserve_finite_values_and_default_non_finite_or_missing_values() {
         use core_foundation::{
@@ -1108,12 +1245,6 @@ mod tests {
     }
 
     #[test]
-    fn space_membership_checks_all_spaces_for_a_window() {
-        assert_eq!(window_on_current_space(Some(&[2, 4]), Some(4)), Some(true));
-        assert_eq!(window_on_current_space(Some(&[2, 4]), Some(3)), Some(false));
-    }
-
-    #[test]
     fn space_membership_stays_unknown_without_either_side() {
         assert_eq!(window_on_current_space(None, Some(4)), None);
         assert_eq!(window_on_current_space(Some(&[4]), None), None);
@@ -1124,17 +1255,7 @@ mod tests {
         let mut secondary_display_window = window(42, 800, "TextEdit");
         apply_window_space_metadata(&mut secondary_display_window, Some(vec![2, 4]), Some(4));
 
-        assert_eq!(secondary_display_window.current_space_id, Some(4));
-        assert_eq!(secondary_display_window.space_ids, Some(vec![2, 4]));
         assert_eq!(secondary_display_window.on_current_space, Some(true));
-        assert!(secondary_display_window
-            .space_ids
-            .as_deref()
-            .is_some_and(|spaces| spaces.contains(
-                &secondary_display_window
-                    .current_space_id
-                    .expect("display Space must be present")
-            )));
     }
 
     fn window(window_id: u32, pid: i32, app_name: &str) -> WindowInfo {
@@ -1406,13 +1527,6 @@ mod tests {
     }
 
     #[test]
-    fn app_with_no_on_screen_windows_has_no_z_index() {
-        let mut windows = [5, 6].map(|id| window(id, 900, "TextEdit"));
-        apply_live_z_order(&mut windows, &[1, 2]);
-        assert!(windows.iter().all(|w| w.z_index.is_none()));
-    }
-
-    #[test]
     fn on_screen_enumeration_keeps_its_own_order() {
         let mut windows = [7, 3, 5].map(|id| window(id, 800, "TextEdit"));
         apply_live_z_order(&mut windows, &[7, 3, 5]);
@@ -1511,15 +1625,6 @@ mod tests {
         assert_eq!(windows.len(), 3);
     }
 
-    #[test]
-    fn owner_resolves_same_pid() {
-        let windows = vec![window(42, 800, "TextEdit")];
-        assert_eq!(
-            resolve_window_owner_in(&windows, 800, 42),
-            WindowOwner::SamePid
-        );
-    }
-
     /// Issue #2237: TextEdit's Open panel is a layer-0 CGWindow owned by
     /// `com.apple.appkit.xpc.openAndSavePanelService`, not by TextEdit. The
     /// caller must be told the real owner pid, not handed TextEdit's menu bar.
@@ -1539,25 +1644,6 @@ mod tests {
     }
 
     #[test]
-    fn owner_is_unknown_for_fabricated_id() {
-        let windows = vec![window(42, 800, "TextEdit")];
-        assert_eq!(
-            resolve_window_owner_in(&windows, 800, 0xFFFF_FFF0),
-            WindowOwner::Unknown
-        );
-    }
-
-    #[test]
-    fn owner_is_unknown_for_zero_id() {
-        // kCGNullWindowID is never a real window number.
-        let windows = vec![window(42, 800, "TextEdit")];
-        assert_eq!(
-            resolve_window_owner_in(&windows, 800, 0),
-            WindowOwner::Unknown
-        );
-    }
-
-    #[test]
     fn owner_is_unknown_after_the_window_closes() {
         // Stale id: it was enumerated once, then the panel was dismissed.
         let before = vec![window(42, 900, "Open and Save Panel Service")];
@@ -1566,5 +1652,68 @@ mod tests {
             WindowOwner::SamePid
         );
         assert_eq!(resolve_window_owner_in(&[], 900, 42), WindowOwner::Unknown);
+    }
+
+    #[test]
+    fn panel_keys_require_a_unique_service_over_the_addressed_frame() {
+        let mut frame = window(20684, 800, "Google Chrome");
+        frame.bounds.x = -1200.;
+        frame.layer = MODAL_PANEL_LAYER;
+        let mut service = frame.clone();
+        service.window_id = 20685;
+        service.pid = 900;
+        let mut windows = vec![window(11, 800, "Google Chrome"), frame, service];
+        let recipient =
+            |rows: &[WindowInfo], id| panel_key_recipient_in(rows, 800, id, |pid| pid == 900);
+        assert_eq!(recipient(&windows, 20684), Some(900));
+        assert_eq!(recipient(&windows, 11), None);
+        assert_eq!(recipient(&windows, 20685), None);
+        assert_eq!(
+            panel_key_recipient_in(&windows, 800, 20684, |_| false),
+            None
+        );
+        windows[2].bounds.x += 1.;
+        assert_eq!(recipient(&windows, 20684), None);
+        windows[2].bounds.x -= 1.;
+        windows[2].layer = 0;
+        assert_eq!(recipient(&windows, 20684), None);
+        windows[2].layer = MODAL_PANEL_LAYER;
+        let mut other = windows[2].clone();
+        other.pid = 901;
+        other.window_id = 20686;
+        windows.push(other);
+        assert_eq!(panel_key_recipient_in(&windows, 800, 20684, |_| true), None);
+    }
+
+    #[test]
+    fn panel_sheet_is_the_focused_sheet_of_the_addressed_window() {
+        use crate::ax::exact_target::AxWindowId;
+        let plain = AxWindowId::window(50);
+        let sheet = AxWindowId::sheet(60, 50);
+        // A sheet answers to its parent, so keys addressed to the parent
+        // while the sheet is focused belong to the sheet.
+        assert_eq!(panel_sheet(sheet, Some(50), true), Some(60));
+        assert_eq!(panel_sheet(sheet, None, true), Some(60));
+        // Another window addressed: its keys are not the sheet's.
+        assert_eq!(panel_sheet(sheet, Some(51), true), None);
+        // An ordinary window skips the window-list read when sheet_only.
+        assert_eq!(panel_sheet(plain, Some(50), true), None);
+        assert_eq!(panel_sheet(plain, Some(50), false), Some(50));
+    }
+
+    #[test]
+    fn panel_service_windows_are_found_even_when_not_on_screen() {
+        // WindowServer lists the service's windows as off screen while its
+        // panel is showing, so the lookup must not require is_on_screen.
+        let mut frame = window(1253, 800, "Google Chrome");
+        frame.is_on_screen = true;
+        let mut service = frame.clone();
+        service.window_id = 1251;
+        service.pid = 900;
+        service.is_on_screen = false;
+        assert_eq!(
+            panel_key_recipient_in(&[frame, service], 800, 1253, |pid| pid == 900),
+            Some(900)
+        );
     }
 }

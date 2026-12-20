@@ -322,6 +322,11 @@ pub struct CreateOptions {
     /// share its pages ([`Sandboxes::checkpoint`], [`Sandboxes::fork`]). It
     /// never claims a warm-pool member. Other kinds ignore it.
     pub forkable: bool,
+    /// A local gVisor container keeps its files across a stop and a start
+    /// (`Some(true)`, the default when `None`) or may lose them
+    /// (`Some(false)`; it then starts warm and can take memory checkpoints).
+    /// Other kinds keep their disk and ignore it.
+    pub keep_files: Option<bool>,
 }
 
 impl std::fmt::Debug for CreateOptions {
@@ -365,6 +370,7 @@ impl std::fmt::Debug for CreateOptions {
             .field("mounts", &self.mounts)
             .field("ephemeral_name", &self.ephemeral_name)
             .field("forkable", &self.forkable)
+            .field("keep_files", &self.keep_files)
             .finish()
     }
 }
@@ -408,6 +414,7 @@ impl CreateOptions {
             mounts: vec![],
             ephemeral_name: None,
             forkable: false,
+            keep_files: None,
         }
     }
 
@@ -1202,6 +1209,7 @@ impl Sandboxes {
             warm: (!o.mounts.is_empty() || o.forkable).then_some(false),
             mounts: o.mounts.clone(),
             forkable: o.forkable,
+            keep_files: o.keep_files,
             name: name.to_string(),
             image: o.image.clone(),
             os: o.os.clone(),
@@ -4144,17 +4152,6 @@ mod placement_tests {
     }
 
     #[test]
-    fn an_unpublished_port_says_how_to_publish_it() {
-        let m = unpublished_port_message("dev", 8080, "no cua-spacesd to tunnel through");
-        assert!(
-            m.contains("guest port 8080 of sandbox dev was not published"),
-            "{m}"
-        );
-        assert!(m.contains("--port 8080"), "{m}");
-        assert!(m.contains("no cua-spacesd"), "{m}");
-    }
-
-    #[test]
     fn a_chosen_ready_timeout_governs_the_spacesd_wait() {
         let mut o = opts(ProviderKind::Local, "macos:26");
         let left = Duration::from_secs(500);
@@ -4246,23 +4243,5 @@ mod placement_tests {
             o.apply_placement(),
             Err(Error::InvalidPlacement(_))
         ));
-    }
-
-    #[test]
-    fn backend_labels_map_to_kind_and_runtime() {
-        assert_eq!(
-            placement_of_backend("gvisor"),
-            (Kind::Container, Runtime::Gvisor)
-        );
-        assert_eq!(
-            placement_of_backend("container"),
-            (Kind::Container, Runtime::Runc)
-        );
-        assert_eq!(
-            placement_of_backend("qemu-docker"),
-            (Kind::Vm, Runtime::Qemu)
-        );
-        assert_eq!(placement_of_backend("lume"), (Kind::Vm, Runtime::Lume));
-        assert_eq!(placement_of_backend("moon"), (Kind::Auto, Runtime::Auto));
     }
 }

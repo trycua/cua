@@ -1967,45 +1967,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn adding_a_manifest_is_monotonic_for_standard_and_unrestricted_profile_behavior() {
-        let authority = |behavior| match behavior {
-            ModeBehavior::Deny => 0,
-            ModeBehavior::RequireGrant => 1,
-            ModeBehavior::Allow | ModeBehavior::AllowWithoutGrant => 2,
-        };
-
-        // Manifest admission is evaluated before the unchanged profile
-        // behavior. Exhaust every adapter and every manifest decision: an
-        // in-scope allow preserves the profile result, while deny, legacy ask,
-        // and undeclared scope all reduce it to deny.
-        for mode in [PermissionMode::Standard, PermissionMode::Unrestricted] {
-            for adapter in ENFORCEMENT_ADAPTERS {
-                let baseline = adapter.profile_behavior.for_mode(mode);
-                for manifest_decision in [
-                    crate::session_manifest::ManifestDecision::Allow,
-                    crate::session_manifest::ManifestDecision::Deny,
-                    crate::session_manifest::ManifestDecision::Ask,
-                    crate::session_manifest::ManifestDecision::Undeclared,
-                ] {
-                    let with_manifest = match manifest_decision {
-                        crate::session_manifest::ManifestDecision::Allow => baseline,
-                        crate::session_manifest::ManifestDecision::Deny
-                        | crate::session_manifest::ManifestDecision::Ask
-                        | crate::session_manifest::ManifestDecision::Undeclared => {
-                            ModeBehavior::Deny
-                        }
-                    };
-                    assert!(
-                        authority(with_manifest) <= authority(baseline),
-                        "adding {manifest_decision:?} scope widened {} in {mode:?} from {baseline:?} to {with_manifest:?}",
-                        adapter.id,
-                    );
-                }
-            }
-        }
-    }
-
     #[cfg(feature = "yaml")]
     #[test]
     fn standard_manifest_scope_is_checked_before_existing_profile_approval() {

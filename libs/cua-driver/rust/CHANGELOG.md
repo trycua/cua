@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.81.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.81.1...cua-driver-rs-v0.81.2) (2026-12-20)
+
+
+### Performance Improvements
+
+* **cua-driver:** compact live receipts, trim tool prose, and guard batched X11 clicks ([#9890](https://github.com/trycua/cua/issues/9890)) ([1f091ef](https://github.com/trycua/cua/commit/1f091efd1d77708cdcd5af3f1bd338a4728761e4))
+
 ## [0.81.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.81.0...cua-driver-rs-v0.81.1) (2026-12-20)
 
 

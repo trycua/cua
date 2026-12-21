@@ -74,10 +74,80 @@ impl FilterState {
         true
     }
 
+    fn is_known(&self, id: u32) -> bool {
+        self.known_windows.contains(&id)
+    }
+
     fn record_close(&mut self, id: u32) {
         self.known_windows.remove(&id);
         self.bounds.remove(&id);
     }
+}
+
+/// Accessibility and WindowServer facts for a newly created non-modal window.
+struct CreatedWindow<'a> {
+    id: u32,
+    layer: i32,
+    cg_title: &'a str,
+    ax_title: Option<&'a str>,
+    ax_title_absent: bool,
+    ax_role: Option<&'a str>,
+    ax_subrole: Option<&'a str>,
+    ax_main: Option<bool>,
+    ax_focused: Option<bool>,
+    close_button_absent: bool,
+    focused_window: Option<crate::ax::exact_target::AxWindowId>,
+}
+
+/// True only when a newly created non-modal window is positively proven to be
+/// an untitled, chrome-less layer-0 `AXUnknown` popup (such as Chrome's
+/// omnibox suggestion dropdown) while another window of the same process keeps
+/// `AXFocusedWindow`.
+///
+/// Unreadable or missing attributes fail closed (`false`) so real windows,
+/// dialogs, sheets, and focus-taking bubbles still publish `Event::Open`.
+fn is_passive_auxiliary_popup(window: &CreatedWindow<'_>) -> bool {
+    let untitled = window.cg_title.trim().is_empty()
+        && (window.ax_title_absent || window.ax_title.is_some_and(|title| title.trim().is_empty()));
+    let other_window_focused = window
+        .focused_window
+        .is_some_and(|focused| !focused.is(window.id));
+    window.id != 0
+        && window.layer == 0
+        && window.ax_role == Some("AXWindow")
+        && window.ax_subrole == Some("AXUnknown")
+        && untitled
+        && window.ax_main == Some(false)
+        && window.ax_focused == Some(false)
+        && window.close_button_absent
+        && other_window_focused
+}
+
+unsafe fn is_passive_auxiliary_popup_element(
+    element: AXUIElementRef,
+    pid: i32,
+    info: &crate::windows::WindowDescription,
+) -> bool {
+    let [ax_role, ax_subrole, ax_title] =
+        crate::ax::batch::copy_string_attrs(element, ["AXRole", "AXSubrole", "AXTitle"]);
+    if ax_role.as_deref() != Some("AXWindow") || ax_subrole.as_deref() != Some("AXUnknown") {
+        return false;
+    }
+    let ax_title_absent = ax_title.is_none() && bindings::attr_is_absent(element, "AXTitle");
+    let facts = CreatedWindow {
+        id: info.window_id,
+        layer: info.layer,
+        cg_title: &info.title,
+        ax_title: ax_title.as_deref(),
+        ax_title_absent,
+        ax_role: ax_role.as_deref(),
+        ax_subrole: ax_subrole.as_deref(),
+        ax_main: bindings::copy_bool_attr(element, "AXMain"),
+        ax_focused: bindings::copy_bool_attr(element, "AXFocused"),
+        close_button_absent: bindings::attr_is_absent(element, "AXCloseButton"),
+        focused_window: bindings::focused_window_id_of_pid(pid),
+    };
+    is_passive_auxiliary_popup(&facts)
 }
 
 fn filter_state() -> &'static Mutex<FilterState> {
@@ -85,8 +155,7 @@ fn filter_state() -> &'static Mutex<FilterState> {
     STATE.get_or_init(|| Mutex::new(FilterState::default()))
 }
 
-fn rounded_window_bounds(id: u32) -> Option<RoundedBounds> {
-    let info = crate::windows::describe_window(id)?;
+fn rounded_bounds(info: &crate::windows::WindowDescription) -> Option<RoundedBounds> {
     if !info.is_on_screen {
         return None;
     }
@@ -96,6 +165,11 @@ fn rounded_window_bounds(id: u32) -> Option<RoundedBounds> {
         info.bounds.width.round() as i32,
         info.bounds.height.round() as i32,
     ))
+}
+
+fn rounded_window_bounds(id: u32) -> Option<RoundedBounds> {
+    let info = crate::windows::describe_window(id)?;
+    rounded_bounds(&info)
 }
 
 type Callback = unsafe extern "C" fn(CFTypeRef, AXUIElementRef, CFStringRef, *mut c_void);
@@ -163,16 +237,41 @@ unsafe extern "C" fn changed(
         {
             Event::Modal(window)
         }
-        // Ignore offscreen/zero-size helper windows and lazy AXWindowCreated
-        // notifications emitted for windows that were already open.
+        // Ignore offscreen/zero-size helper windows, lazy AXWindowCreated
+        // notifications emitted for windows that were already open, and
+        // non-focus-taking auxiliary popups (such as Chrome's omnibox
+        // suggestion dropdown) while another window of the same app stays
+        // focused.
         "AXWindowCreated" => {
-            let rect = (id != 0)
-                .then(|| rounded_window_bounds(id as u32))
-                .flatten();
+            let Some(info) = (id != 0)
+                .then(|| crate::windows::describe_window(id as u32))
+                .flatten()
+            else {
+                return;
+            };
+            let Some(rect) = rounded_bounds(&info) else {
+                return;
+            };
+            if rect.2 < 2 || rect.3 < 2 {
+                return;
+            }
+            if filter_state()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_known(id as u32)
+            {
+                return;
+            }
+            if info.layer == 0
+                && info.title.trim().is_empty()
+                && unsafe { is_passive_auxiliary_popup_element(element, pid as i32, &info) }
+            {
+                return;
+            }
             let opened = filter_state()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .record_open(id as u32, rect);
+                .record_open(id as u32, Some(rect));
             if !opened {
                 return;
             }
@@ -313,7 +412,24 @@ pub(crate) fn watch(target: Window) {
 
 #[cfg(test)]
 mod tests {
-    use super::FilterState;
+    use super::{is_passive_auxiliary_popup, CreatedWindow, FilterState};
+    use crate::ax::exact_target::AxWindowId;
+
+    fn omnibox_popup() -> CreatedWindow<'static> {
+        CreatedWindow {
+            id: 50187,
+            layer: 0,
+            cg_title: "",
+            ax_title: Some(""),
+            ax_title_absent: false,
+            ax_role: Some("AXWindow"),
+            ax_subrole: Some("AXUnknown"),
+            ax_main: Some(false),
+            ax_focused: Some(false),
+            close_button_absent: true,
+            focused_window: Some(AxWindowId::window(50172)),
+        }
+    }
 
     #[test]
     fn filter_state_suppresses_non_geometric_moves_and_duplicate_opens() {
@@ -340,5 +456,126 @@ mod tests {
         // Closing removes it so a later window reusing that id publishes Open again.
         filter.record_close(203);
         assert!(filter.record_open(203, Some((200, 200, 400, 300))));
+    }
+
+    #[test]
+    fn passive_auxiliary_popup_matches_chrome_omnibox_dropdown() {
+        let popup = omnibox_popup();
+        assert!(is_passive_auxiliary_popup(&popup));
+
+        // An explicitly absent AXTitle (kAXErrorNoValue / Unsupported) is also untitled.
+        assert!(is_passive_auxiliary_popup(&CreatedWindow {
+            ax_title: None,
+            ax_title_absent: true,
+            ..popup
+        }));
+
+        // Still passive when another sheet attached to the main window holds focus.
+        assert!(is_passive_auxiliary_popup(&CreatedWindow {
+            focused_window: Some(AxWindowId::sheet(60000, 50172)),
+            ..popup
+        }));
+    }
+
+    #[test]
+    fn passive_auxiliary_popup_never_hides_real_windows_bubbles_or_focus_steals() {
+        let popup = omnibox_popup();
+
+        // Standard windows, dialogs, sheets, and floating panels are never skipped.
+        for subrole in [
+            "AXStandardWindow",
+            "AXDialog",
+            "AXSystemDialog",
+            "AXSheet",
+            "AXFloatingWindow",
+        ] {
+            assert!(
+                !is_passive_auxiliary_popup(&CreatedWindow {
+                    ax_subrole: Some(subrole),
+                    ..popup
+                }),
+                "subrole {subrole} must still publish Event::Open"
+            );
+        }
+
+        // Non-window roles (such as an AXSheet) are never skipped.
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            ax_role: Some("AXSheet"),
+            ..popup
+        }));
+
+        // Chrome's bookmark bubble (AXUnknown) has a title and takes focus; either
+        // fact alone must keep Event::Open.
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            cg_title: "Bookmark added",
+            ..popup
+        }));
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            ax_title: Some("Bookmark added"),
+            ..popup
+        }));
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            focused_window: Some(AxWindowId::window(popup.id)),
+            ..popup
+        }));
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            focused_window: Some(AxWindowId::sheet(60001, popup.id)),
+            ..popup
+        }));
+
+        // Above-normal layers (e.g. modal panels at layer 8, menus at layer 101)
+        // and windows with window chrome or main/focused status must publish Open.
+        for layer in [3, 8, 101] {
+            assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+                layer,
+                ..popup
+            }));
+        }
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            close_button_absent: false,
+            ..popup
+        }));
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            ax_main: Some(true),
+            ..popup
+        }));
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            ax_focused: Some(true),
+            ..popup
+        }));
+    }
+
+    #[test]
+    fn passive_auxiliary_popup_fails_closed_when_ax_reads_fail() {
+        let popup = omnibox_popup();
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            id: 0,
+            ..popup
+        }));
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            ax_role: None,
+            ..popup
+        }));
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            ax_subrole: None,
+            ..popup
+        }));
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            ax_title: None,
+            ax_title_absent: false,
+            ..popup
+        }));
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            ax_main: None,
+            ..popup
+        }));
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            ax_focused: None,
+            ..popup
+        }));
+        assert!(!is_passive_auxiliary_popup(&CreatedWindow {
+            focused_window: None,
+            ..popup
+        }));
     }
 }

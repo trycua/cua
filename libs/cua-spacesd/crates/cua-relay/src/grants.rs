@@ -228,6 +228,16 @@ pub fn header_ticket(headers: &axum::http::HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Extracts the ticket from a single `Sec-WebSocket-Protocol` token
+/// (`cua.ticket.<ticket>` or legacy `rcdp.v2.ticket.<ticket>`), ignoring empty
+/// values.
+pub fn subprotocol_ticket(protocol: &str) -> Option<&str> {
+    protocol
+        .strip_prefix("cua.ticket.")
+        .or_else(|| protocol.strip_prefix("rcdp.v2.ticket."))
+        .filter(|t| !t.is_empty())
+}
+
 /// Every ticket a request carries: the `ticket` query parameter,
 /// `cua.ticket.` / legacy `rcdp.v2.ticket.` WebSocket subprotocols and the
 /// viewer's `x-cua-env-authorization` bearer.
@@ -244,10 +254,7 @@ pub fn tickets_in(uri: &axum::http::Uri, headers: &axum::http::HeaderMap) -> Vec
     for value in headers.get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL) {
         let Ok(value) = value.to_str() else { continue };
         for protocol in value.split(',').map(str::trim) {
-            if let Some(t) = protocol
-                .strip_prefix("cua.ticket.")
-                .or_else(|| protocol.strip_prefix("rcdp.v2.ticket."))
-            {
+            if let Some(t) = subprotocol_ticket(protocol) {
                 found.push(t.to_owned());
             }
         }
@@ -643,6 +650,11 @@ mod tests {
             tickets_in(&uri, &headers),
             vec!["v1.a.b.c", "v1.d.e", "v1.f.g"]
         );
+        assert_eq!(subprotocol_ticket("cua.live.v1"), None);
+        assert_eq!(subprotocol_ticket("cua.ticket."), None);
+        assert_eq!(subprotocol_ticket("rcdp.v2.ticket."), None);
+        assert_eq!(subprotocol_ticket("x-cua.ticket.v1.a.b"), None);
+        assert_eq!(subprotocol_ticket("cua.ticket.v1.a.b"), Some("v1.a.b"));
     }
 
     #[test]

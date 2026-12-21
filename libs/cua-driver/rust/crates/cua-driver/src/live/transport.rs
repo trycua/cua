@@ -233,14 +233,10 @@ fn recording_tool(members: &[&Value]) -> Value {
         .collect();
     json!({
         "name":"recording",
-        "description":format!(
-            "Record this session's actions and screenshots. Specify a tool in action and its input in arguments, e.g. {{\"action\":\"{}\",\"arguments\":{{}}}}. Tools and required arguments: {}. The cua-driver skill documents each tool.",
-            actions.first().and_then(|a| a.as_str()).unwrap_or_default(),
-            signatures.join(", ")
-        ),
+        "description":format!("Record session actions. {}", signatures.join(", ")),
         "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
             "action":{"type":"string","enum":actions},
-            "arguments":{"type":"object","additionalProperties":true,"description":"Input of the selected tool."}
+            "arguments":{"type":"object","additionalProperties":true}
         }}
     })
 }
@@ -400,17 +396,14 @@ fn answer(
             if desktop {
                 info["capabilities"] = mcp_wire::server_capabilities();
                 info["capabilities"]["resources"]["subscribe"] = json!(true);
-                let web = if browser_scripts {
-                    "For web pages start with browser({}) and use browser scripts. "
+                info["instructions"] = json!(if browser_scripts {
+                    "Use browser for web pages. For native windows use apps then computer."
                 } else {
-                    ""
-                };
-                info["instructions"] = json!(format!("{web}For desktop apps use apps({{}}) to list apps and apps({{\"select\":PID}}) to choose one, then computer({{}}) to see it. Batch known actions and stop at decisions. Views are single-use."));
+                    "Select a PID with apps, then use computer."
+                });
             } else {
                 info["capabilities"] = json!({"tools":{},"resources":{"subscribe":true}});
-                info["instructions"] = json!(
-                    "Use computer({}) to see the authorized app. Batch known actions and stop at decisions. Views are single-use."
-                );
+                info["instructions"] = json!("Use computer for the authorized app.");
             }
             Response::ok(id, info)
         }

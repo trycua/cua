@@ -23,25 +23,20 @@ pub struct Request {
 
 pub fn tool(launch: bool, focus: bool, browser: bool) -> Value {
     let mut properties = json!({
-        "select":{"type":"integer","minimum":1,
-            "description":"Process ID from the list. computer then acts on this app."}
+        "select":{"type":"integer","minimum":1,"description":"Select PID for computer."}
     });
-    let mut description = String::from(
-        "List visible apps and their front window_id ({}), or select one for computer ({\"select\":PID}).",
-    );
-    if browser {
-        description.push_str(" For web pages start with browser({}).");
-    }
     if launch {
         properties["launch"] = json!({"type":"string","minLength":1,
-            "description":"App name to launch and select."});
-        description.push_str(" Launch and select one with {\"launch\":\"name\"}.");
+            "description":"Launch and select by name."});
     }
     if focus {
-        properties["focus"] = json!({"type":"boolean",
-            "description":"Also bring the selected or launched app's front window to the foreground."});
+        properties["focus"] = json!({"type":"boolean","description":"Bring selection to front."});
     }
-    description.push_str(" Selecting an app ends the current view.");
+    let description = if browser {
+        "{} lists apps, windows and browser hints. Selection resets the view."
+    } else {
+        "{} lists apps and windows. Selection resets the view."
+    };
     json!({
         "name":"apps",
         "description":description,

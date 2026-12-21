@@ -16,7 +16,7 @@ impl Download {
     pub(in crate::live) fn tool() -> Value {
         json!({
             "name":"browser_download",
-            "description":"Save one pending page.download after host approval. Repeat its exact request and specify the approved absolute directory. A new browser call expires the request.",
+            "description":"Host approval for page.download (last call only). Repeat its request with an absolute directory before the next browser call.",
             "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true},
             "inputSchema":{"type":"object","additionalProperties":false,
                 "properties":{"request":{"type":"string"},"ref":{"type":"string"},

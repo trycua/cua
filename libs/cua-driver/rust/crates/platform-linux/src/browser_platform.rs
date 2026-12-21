@@ -152,7 +152,12 @@ pub(crate) fn is_chromium_identity(name: &str) -> bool {
 }
 
 fn is_chromium(name: &str) -> bool {
-    is_chromium_identity(name)
+    // BrowserOS neo ships as browserclaw. Match the executable only, not a
+    // directory token or a helper name, and keep product-specific setup off.
+    std::path::Path::new(name)
+        .file_name()
+        .is_some_and(|file| file == "browserclaw")
+        || is_chromium_identity(name)
 }
 
 fn browser_product(identity: &str) -> BrowserProduct {
@@ -1990,6 +1995,17 @@ mod tests {
             descendant_pids(10, [(11, 10), (12, 11), (20, 1), (21, 20)]),
             HashSet::from([10, 11, 12])
         );
+    }
+
+    #[test]
+    fn browseros_neo_matches_only_the_browserclaw_executable() {
+        assert!(is_chromium("browserclaw"));
+        assert!(is_chromium("/opt/browserclaw/browserclaw"));
+        assert_eq!(browser_product("browserclaw"), BrowserProduct::Other);
+        assert!(!is_chromium("/opt/browserclaw/not-a-browser"));
+        assert!(!is_chromium("browserclaw-helper"));
+        assert!(!is_chromium("browserclaw --type=renderer"));
+        assert!(!is_chromium("neo"));
     }
 
     #[test]

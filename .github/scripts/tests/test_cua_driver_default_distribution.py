@@ -48,8 +48,12 @@ def test_driver_package_commands_only_stage_driver_runtime() -> None:
     for command in build_commands:
         assert not re.search(r"(?:^|\s)(?:--workspace|--all)(?:\s|$)", command)
         packages = _cargo_build_packages(command)
+        if packages == {"cua-driver-shell-launch"}:
+            assert " --target ${{ matrix.target }}" in command
+            continue
         assert REQUIRED_DRIVER_PACKAGES <= packages
         assert packages in ALLOWED_BUILD_PACKAGE_SETS
+    assert all("cua-driver-shell-launch" not in line for line in package_commands)
     assert all(
         token not in line.lower()
         for line in package_commands

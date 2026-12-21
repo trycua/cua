@@ -5971,7 +5971,10 @@ async fn run_hold_worker(pid: u32) {
 }
 
 #[cfg(test)]
-fn hold_app(pid: u32, probe: impl std::future::Future<Output = ()> + Send + 'static) {
+pub(crate) fn hold_app(
+    pid: u32,
+    probe: impl std::future::Future<Output = ()> + Send + 'static,
+) {
     arm_action_hold(pid);
     finish_action_dispatch(
         pid,

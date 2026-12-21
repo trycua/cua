@@ -5273,6 +5273,39 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn an_idle_implicit_transport_session_keeps_a_live_sessions_browser() {
+        use crate::session::{
+            activate_session, end_sessions_for_owner, evict_idle_with_prefix, SessionClientKind,
+            SessionEndReason, SessionTransport,
+        };
+        let engine = launching_engine();
+        let (session, owner) = start_lifecycle_session(None);
+        // A call without a `session` starts an episode keyed by the transport.
+        activate_session(
+            &owner,
+            None,
+            &owner,
+            true,
+            SessionTransport::McpStdio,
+            SessionClientKind::Mcp,
+        )
+        .unwrap();
+        let prepared =
+            prepare_isolated(&engine, &session, &owner, json!({ "mode": "isolated_new" })).await;
+        let pid = prepared["prepared_pid"].as_i64().expect("prepared pid");
+
+        assert_eq!(
+            evict_idle_with_prefix(Duration::ZERO, &owner),
+            vec![owner.clone()]
+        );
+        assert!(engine.is_driver_owned_pid_for_session(&session, pid).await);
+
+        end_sessions_for_owner(&owner, SessionEndReason::ProcessExit);
+        assert!(!engine.is_driver_owned_pid_for_session(&session, pid).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn an_idle_end_reaps_the_browser_and_forgets_its_pid() {
         // The killed browser's pid can be reused by a user's browser, so no
         // launch record for it may outlive the idle sweep.

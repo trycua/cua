@@ -5500,10 +5500,9 @@ async fn send_input<T, E: std::fmt::Display>(
 /// an unanswered call (dispatched, outcome unknown). An error reply is
 /// [`InputMayHaveLanded`]: the toolkit may have run the action before failing.
 async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Result<Option<bool>> {
+    let _sending = hold_until_action_returns(ap).await;
     crate::input::action::admit(|| ())?;
-    let sent = call(ap.do_action(index)).await;
-    hold_until_action_returns(ap).await;
-    match sent {
+    match call(ap.do_action(index)).await {
         Some(Ok(accepted)) => Ok(Some(accepted)),
         Some(Err(error)) => Err(InputMayHaveLanded(format!("doAction failed: {error}")).into()),
         None => Ok(None),
@@ -5524,28 +5523,28 @@ fn held_apps() -> &'static Mutex<HashMap<u32, tokio::sync::watch::Receiver<bool>
     APPS.get_or_init(Default::default)
 }
 
-/// Hold the action's app until a call queued behind the action is answered.
-async fn hold_until_action_returns(ap: &atspi::proxy::action::ActionProxy<'_>) {
+/// Hold the app of the action about to be sent until a call queued behind
+/// the action is answered. That call goes out once the returned guard drops,
+/// so an action that times out or is cancelled still holds its app.
+async fn hold_until_action_returns(
+    ap: &atspi::proxy::action::ActionProxy<'_>,
+) -> Option<tokio::sync::oneshot::Sender<()>> {
     let bus = ap.inner().destination().to_string();
     let path = ap.inner().path().to_string();
-    let Ok(dbus) = atspi::zbus::fdo::DBusProxy::new(ap.inner().connection()).await else {
-        return;
-    };
-    let Ok(name) = atspi::zbus::names::BusName::try_from(bus.clone()) else {
-        return;
-    };
-    let Some(Ok(pid)) = call(dbus.get_connection_unix_process_id(name)).await else {
-        return;
-    };
+    let conn = ap.inner().connection().clone();
+    let dbus = atspi::zbus::fdo::DBusProxy::new(&conn).await.ok()?;
+    let name = atspi::zbus::names::BusName::try_from(bus.clone()).ok()?;
+    let pid = call(dbus.get_connection_unix_process_id(name))
+        .await?
+        .ok()?;
+    let (sending, sent) = tokio::sync::oneshot::channel::<()>();
     hold_app(pid, async move {
+        let _ = sent.await;
         let started = std::time::Instant::now();
         while started.elapsed() < ACTION_HOLD_CAP
             && std::path::Path::new(&format!("/proc/{pid}")).exists()
         {
-            let Ok(conn) = shared_connection().await else {
-                return;
-            };
-            let probe = conn.connection().call_method(
+            let probe = conn.call_method(
                 Some(bus.as_str()),
                 path.as_str(),
                 Some("org.a11y.atspi.Accessible"),
@@ -5561,6 +5560,7 @@ async fn hold_until_action_returns(ap: &atspi::proxy::action::ActionProxy<'_>) {
             }
         }
     });
+    Some(sending)
 }
 
 fn hold_app(pid: u32, probe: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -5579,13 +5579,15 @@ fn hold_app(pid: u32, probe: impl std::future::Future<Output = ()> + Send + 'sta
 /// True when an element action sent to `pid` has not returned after `wait`:
 /// the app is most likely running a dialog inside that action.
 pub async fn action_still_running(pid: u32, wait: Duration) -> bool {
-    let Some(mut answered) = held_apps().lock().unwrap().get(&pid).cloned() else {
-        return false;
+    let returned = async {
+        // Another action may have been sent while this waited.
+        loop {
+            let latest = held_apps().lock().unwrap().get(&pid).cloned();
+            let Some(mut answered) = latest else { return };
+            let _ = answered.wait_for(|done| *done).await;
+        }
     };
-    let returned = tokio::time::timeout(wait, answered.wait_for(|done| *done))
-        .await
-        .is_ok();
-    !returned
+    tokio::time::timeout(wait, returned).await.is_err()
 }
 
 #[cfg(test)]
@@ -11876,7 +11878,20 @@ mod action_hold_tests {
             "an earlier action's return released a later one"
         );
 
+        // A key already waiting on one action also waits for the next one.
+        let waiting = runtime().spawn(action_still_running(pid, Duration::from_millis(300)));
+        std::thread::sleep(Duration::from_millis(50));
+        let (end_third, third_ended) = tokio::sync::oneshot::channel::<()>();
+        hold_app(pid, async move {
+            let _ = third_ended.await;
+        });
         end_second.send(()).unwrap();
+        assert!(
+            runtime().block_on(waiting).unwrap(),
+            "the replaced action's return let a waiting key through"
+        );
+
+        end_third.send(()).unwrap();
         assert!(!runtime().block_on(action_still_running(pid, Duration::from_secs(5))));
     }
 }

@@ -440,6 +440,7 @@ fn ptr(u: usize) -> *mut AnyObject {
 unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOutcome> {
     // AppKit uses Text Input Sources on this thread from here on.
     crate::input::input_source::main_thread_runs_event_loop();
+    crate::ax::main_thread::claim_driver_nsapp();
     let app_name = host_app_name();
     let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
     let _: bool = msg_send![app, setActivationPolicy: 1i64];
@@ -692,6 +693,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     tick();
     follow();
     if OUTCOME.with(|cell| cell.borrow().is_none()) {
+        let _main_loop = crate::ax::main_thread::enter_main_loop();
         let _: i64 = msg_send![app, runModalForWindow: window];
     }
     let _: () = msg_send![timer, invalidate];

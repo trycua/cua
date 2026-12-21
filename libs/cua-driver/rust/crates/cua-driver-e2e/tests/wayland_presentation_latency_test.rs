@@ -777,10 +777,7 @@ fn wayland_presentation_feedback_attributes_action_latency_across_the_boundary()
             .filter(|record| record["kind"] == "input")
             .count();
         let session = "wayland-presentation-refusal";
-        let started = driver.call(
-            "start_session",
-            json!({"session": session, "capture_scope": "window"}),
-        );
+        let started = driver.call("start_session", json!({"session": session}));
         assert!(
             !started.is_error(),
             "start refusal session: {}",
@@ -788,12 +785,11 @@ fn wayland_presentation_feedback_attributes_action_latency_across_the_boundary()
         );
         let refused = driver.call(
             "click",
-            json!({"session": session, "scope": "desktop", "x": 100, "y": 100}),
+            json!({"session": session, "target": {"kind": "window"}, "x": 100, "y": 100}),
         );
         assert!(
-            refused.is_error()
-                && refused.structured()["code"].as_str() == Some("desktop_scope_disabled"),
-            "window-scoped session must refuse a desktop click: {}",
+            refused.is_error() && refused.structured()["code"] == "invalid_action_target",
+            "an incomplete window target must be refused: {}",
             refused.text()
         );
         std::thread::sleep(Duration::from_millis(250));

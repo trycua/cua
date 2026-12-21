@@ -35,5 +35,20 @@ class DisplayResultTests(unittest.TestCase):
                 }))
 
 
+class AssetUrlTests(unittest.TestCase):
+    def test_accepts_slim_cli_and_legacy_binary_urls(self):
+        slim = (
+            "https://github.com/trycua/cua/releases/download/"
+            "cua-driver-rs-v0.81.1/cua-driver-rs-0.81.1-linux-x86_64-cli.tar.gz"
+        )
+        legacy = (
+            "https://github.com/trycua/cua/releases/download/"
+            "cua-driver-rs-v0.79.3/cua-driver-rs-0.79.3-linux-x86_64-binary.tar.gz"
+        )
+        self.assertEqual(runner.matched_component_asset_url("0.81.1", f"Downloading {slim}\n"), slim)
+        self.assertEqual(runner.matched_component_asset_url("0.79.3", f"Downloading {legacy}\n"), legacy)
+        self.assertIsNone(runner.matched_component_asset_url("0.81.1", f"Downloading {legacy}\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

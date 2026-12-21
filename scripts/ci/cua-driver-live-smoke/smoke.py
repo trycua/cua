@@ -438,10 +438,7 @@ def run_checks(smoke):
     # zoom x/y/width/height.
     lean_read_ergonomics_check(smoke)
 
-    # 7c. The pre-0.35 name run_actions still runs, unlisted, with a note.
-    renamed_tool_alias_check(smoke)
-
-    # 7d. run_script is on by default: listed, runs a loop, has no I/O.
+    # 7c. run_script is on by default: listed, runs a loop, has no I/O.
     run_script_check(smoke)
 
     # 8. The drop-down combo with delivery_mode foreground (last because a
@@ -753,7 +750,7 @@ def display_only_check(smoke):
     before = count_value(tree(state))
     increment = find_row(tree(state), BUTTON, "Increment")
     preview = {"include_accessibility_tree": False, "include_screenshot": True,
-               "max_dimension": 480, "display_only": True}
+               "max_image_dimension": 480, "display_only": True}
     for n in range(DISPLAY_ONLY_READS):
         frame = smoke.read(**preview)
         f = frame.structured
@@ -884,34 +881,6 @@ def lean_read_ergonomics_check(smoke):
         f"{observed.get('since_status')}; zoom x/y/width/height -> "
         f"{'ok' if not zoom.is_error else zoom.first_line()}",
     )
-
-
-def renamed_tool_alias_check(smoke):
-    """run_actions was renamed run_steps: only run_steps is listed, and a
-    call to the old name still runs and ends with a deprecation note."""
-    check = "run_actions alias: unlisted, runs, deprecation note"
-    problems = []
-    listed = smoke.mcp.request("tools/list", {})
-    names = {t.get("name") for t in (listed.get("result") or {}).get("tools") or []}
-    if "run_steps" not in names:
-        problems.append("tools/list lacks run_steps")
-    if "run_actions" in names:
-        problems.append("tools/list still lists run_actions")
-
-    state = smoke.read()
-    increment = find_row(tree(state), BUTTON, "Increment")
-    if increment is None:
-        problems.append("fixture Increment row not found")
-    else:
-        old = smoke.call("run_actions", {
-            "steps": [{"tool": "click", "args": {"pid": smoke.pid, "window_id": smoke.window_id,
-                                                 "element_token": token(state, increment)}}],
-        })
-        if old.is_error:
-            problems.append(f"run_actions -> {old.first_line()}")
-        if "`run_actions` is deprecated" not in old.text or "`run_steps`" not in old.text:
-            problems.append(f"no deprecation note in the run_actions result: {old.text[-300:]!r}")
-    smoke.record(check, "fail" if problems else "pass", "; ".join(problems) or "listed: run_steps only; run_actions ran with the note")
 
 
 def run_script_check(smoke):

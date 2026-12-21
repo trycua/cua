@@ -21,6 +21,12 @@ use crate::tool::ToolRegistry;
 #[async_trait::async_trait]
 pub trait ToolProvider: Send + Sync {
     fn tools_list(&self) -> serde_json::Value;
+    /// Most providers synthesize their inventory, but an SDK adapter can
+    /// borrow the startup snapshot for call admission. Listing stays fresh.
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(self.tools_list())
+    }
+
     fn is_known_tool(&self, _name: &str) -> bool {
         true
     }
@@ -444,7 +450,7 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
         args.and_then(|value| value.get(key))
             .and_then(serde_json::Value::as_str)
     };
-    match crate::tool::renamed_tool(tool_name).unwrap_or(tool_name) {
+    match tool_name {
         "page" => match string_arg("action") {
             Some("get_text") => ToolOperation::GetText,
             Some("query_dom") => ToolOperation::QueryDom,
@@ -964,25 +970,65 @@ async fn handle_request_inner(
     provider: &dyn ToolProvider,
     transport_session: Option<&str>,
 ) -> Response {
-    let era = match crate::mcp_wire::classify_request(&req) {
-        Ok(era) => era,
-        Err(response) => return response,
-    };
-    if req.method == "tools/call" {
-        if let Err(response) =
-            crate::mcp_wire::validate_tool_call(&req, id.clone(), era, &provider.tools_list())
-        {
-            return response;
-        }
+    match admit_request(req, id, provider) {
+        Ok(call) => call.dispatch(transport_session).await,
+        Err(response) => response,
     }
-    let method = req.method.clone();
-    let response =
-        if let Some(response) = crate::mcp_wire::handle_metadata_request(&req, id.clone()) {
+}
+
+/// The provider and immutable request stay together between admission,
+/// observation and dispatch. An adapter cannot swap in a different call.
+pub struct AdmittedRequest<'a> {
+    request: Request,
+    id: serde_json::Value,
+    era: crate::mcp_wire::ProtocolEra,
+    provider: &'a dyn ToolProvider,
+}
+
+pub fn admit_request(
+    request: Request,
+    id: serde_json::Value,
+    provider: &dyn ToolProvider,
+) -> Result<AdmittedRequest<'_>, Response> {
+    let era = crate::mcp_wire::classify_request(&request)?;
+    if request.method == "tools/call" {
+        crate::mcp_wire::validate_tool_call(
+            &request,
+            id.clone(),
+            era,
+            &provider.admission_inventory(),
+        )?;
+    }
+    Ok(AdmittedRequest {
+        request,
+        id,
+        era,
+        provider,
+    })
+}
+
+impl AdmittedRequest<'_> {
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    pub async fn dispatch(self, transport_session: Option<&str>) -> Response {
+        let Self {
+            request,
+            id,
+            era,
+            provider,
+        } = self;
+        let method = request.method.clone();
+        let response = if let Some(response) =
+            crate::mcp_wire::handle_metadata_request(&request, id.clone())
+        {
             response
         } else {
-            dispatch_request(req, id, provider, transport_session, era).await
+            dispatch_request(request, id, provider, transport_session, era).await
         };
-    crate::mcp_wire::finish_response(era, &method, response)
+        crate::mcp_wire::finish_response(era, &method, response)
+    }
 }
 
 async fn dispatch_request(

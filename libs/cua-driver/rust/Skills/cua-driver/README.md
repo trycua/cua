@@ -70,7 +70,7 @@ Use `--all-platforms` when the agent assists users across operating systems.
   page refs, trust-classified click/type/navigation, and native fallbacks.
 - `VISUAL.md`: frozen (no new work). Load it only when the user explicitly asks for
   visual-region parsing or `jev-use`.
-- `RECORDING.md`: trajectory evidence, MP4 capture, and replay.
+- `RECORDING.md`: trajectory evidence and MP4 capture.
 - `EMBEDDING.md`: embedding the driver into another host application.
 
 The agent loads `SKILL.md`, then only the linked guide needed for its next

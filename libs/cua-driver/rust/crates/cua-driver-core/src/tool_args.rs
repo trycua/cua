@@ -86,7 +86,7 @@ pub fn parse_typed_projection<T: cua_driver_contract::ToolInput>(
 pub fn parse_legacy_click_input(
     args: &Value,
 ) -> Result<cua_driver_contract::LegacyClickInput, ToolResult> {
-    const FIELDS: &[&str] = &["x", "y", "target", "scope", "session", "button", "count"];
+    const FIELDS: &[&str] = &["x", "y", "target", "session", "button", "count"];
     let Some(source) = args.as_object() else {
         return parse_typed_input("click", args.clone());
     };

@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(row["variant"], "vm");
         assert_eq!(
             row["create"][0],
-            "cua sb create registry.example/acme/macos:15 --runtime acme"
+            "cua-spaces sb create registry.example/acme/macos:15 --runtime acme"
         );
         assert_eq!(local_runtime(row), "acme");
         let linux = Filter {

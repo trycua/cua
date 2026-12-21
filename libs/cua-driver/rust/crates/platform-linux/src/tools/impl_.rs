@@ -29,7 +29,6 @@ use super::{
     },
     double_click::DoubleClickTool,
     drag::DragTool,
-    get_accessibility_tree::GetAccessibilityTreeTool,
     get_config::GetConfigTool,
     get_cursor_position::GetCursorPositionTool,
     get_desktop_state::GetDesktopStateTool,
@@ -94,6 +93,9 @@ fn desktop_point_window_resolver() -> cua_driver_core::window_target::DesktopPoi
         } else if crate::wayland::is_wayland() && crate::wayland::niri::is_session() {
             let frame = crate::wayland::niri::desktop_snapshot().ok()?.frame;
             (x + f64::from(frame.x), y + f64::from(frame.y))
+        } else if crate::wayland::is_wayland() && crate::wayland::umbriel_ipc::is_session() {
+            let frame = crate::wayland::umbriel_ipc::desktop_snapshot().ok()?.frame;
+            (x + f64::from(frame.x), y + f64::from(frame.y))
         } else {
             (x, y)
         };
@@ -139,6 +141,9 @@ pub(crate) fn pid_fallback_window_resolver(
         }
         if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
             return crate::wayland::hyprland::window_in_use(pid);
+        }
+        if crate::wayland::is_wayland() && crate::wayland::umbriel_ipc::is_session() {
+            return crate::wayland::umbriel_ipc::window_for_pid(pid).map(|w| w.id);
         }
         let windows: Vec<crate::x11::WindowInfo> = crate::wayland::list_windows_dispatch(Some(pid))
             .into_iter()
@@ -340,14 +345,12 @@ fn snapshot_window_resolver(
 
 #[derive(Clone)]
 pub struct DriverConfig {
-    pub capture_mode: String,
     pub max_image_dimension: u32,
 }
 
 impl Default for DriverConfig {
     fn default() -> Self {
         Self {
-            capture_mode: "ax".into(),
             max_image_dimension: 1568,
         }
     }
@@ -356,15 +359,10 @@ impl Default for DriverConfig {
 /// Load `DriverConfig` from `~/.cua-driver/config.json`, falling back to
 /// defaults for any missing/malformed keys. Called once at `ToolState`
 /// construction (i.e. on every fresh `cua-driver call` process) so that a
-/// prior `set_config capture_mode=vision` survives across stateless one-shot
+/// prior `set_config max_image_dimension=...` survives across stateless one-shot
 /// invocations — matching the macOS daemon's startup load. See #2008.
 pub fn load_driver_config() -> DriverConfig {
     let mut cfg = DriverConfig::default();
-    if let Some(v) = cua_driver_core::config_file::read_config_value("capture_mode")
-        .and_then(|v| v.as_str().map(str::to_owned))
-    {
-        cfg.capture_mode = v;
-    }
     if let Some(v) = cua_driver_core::config_file::read_config_value("max_image_dimension")
         .and_then(|v| v.as_u64())
     {
@@ -502,15 +500,6 @@ pub(crate) fn window_record_json(w: &crate::x11::WindowInfo) -> Value {
     })
 }
 
-pub(crate) fn visible_live_desktop_windows(
-    mut windows: Vec<crate::x11::WindowInfo>,
-) -> Vec<crate::x11::WindowInfo> {
-    windows.retain(|window| {
-        window.is_on_screen && window.pid.is_none_or(crate::proc_fs::is_process_live)
-    });
-    windows
-}
-
 #[cfg(test)]
 mod list_windows_tests {
     use super::*;
@@ -552,36 +541,6 @@ mod list_windows_tests {
         assert_eq!(rec["z_index"], json!(3));
         assert_eq!(rec["window_id"], json!(42));
         assert_eq!(rec["title"], json!("Example"));
-    }
-
-    #[test]
-    fn desktop_discovery_retains_only_visible_windows_with_live_or_unknown_owners() {
-        let window = |xid, pid, is_on_screen| crate::x11::WindowInfo {
-            xid,
-            pid,
-            app_name: "native-wayland-app".to_owned(),
-            title: "Example".to_owned(),
-            is_on_screen,
-            z_index: None,
-            x: 10,
-            y: 20,
-            width: 300,
-            height: 400,
-        };
-        let windows = visible_live_desktop_windows(vec![
-            window(1, Some(std::process::id()), true),
-            window(2, Some(std::process::id()), false),
-            window(3, Some(u32::MAX), true),
-            window(4, None, true),
-            window(5, None, false),
-        ]);
-
-        assert_eq!(
-            windows.iter().map(|w| w.xid).collect::<Vec<_>>(),
-            vec![1, 4]
-        );
-        // A window with no Wayland stacking order serializes it as null.
-        assert_eq!(window_record_json(&windows[0])["z_index"], Value::Null);
     }
 }
 
@@ -930,10 +889,8 @@ pub(crate) fn coordinate_frame_schema() -> Value {
     json!({
         "type": "string",
         "enum": ["window", "desktop"],
-        "description": "Frame of x/y (and from_x/from_y/to_x/to_y). Default \"window\": \
-            window-local screenshot pixels as returned by get_window_state. \"desktop\": \
-            full-screen pixels as returned by get_desktop_state, translated to the target \
-            window. Passing scope:\"desktop\" together with pid/window_id means the same thing."
+        "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state \
+            pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates."
     })
 }
 
@@ -1362,6 +1319,35 @@ fn niri_typing_outlasts_the_keyboard_deadline() {
             "{chars} characters"
         );
         assert_eq!(typing_budget(chars, false), foreground_budget(chars));
+    }
+}
+
+/// A GTK edit can schedule a modal from the changed signal, whether the
+/// client inserted text or replaced the value. Keep a missing edit route
+/// distinct from a guard or worker failure. Only the former allows fallback.
+pub(super) async fn atspi_write<T: Send + 'static>(
+    label: &'static str,
+    budget: std::time::Duration,
+    delivery: crate::input::delivery::DeliveryMode,
+    pid: u32,
+    window: u64,
+    write: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<(anyhow::Result<T>, Option<crate::input::FocusGuardReport>), ToolResult> {
+    let outcome = spawn_blocking_bounded(label, budget, move || {
+        if !delivery.is_foreground()
+            && crate::desktop::desktop() == crate::desktop::Desktop::X11
+            && crate::input::targeted::synthetic_input_ignored_by(pid) == Some("GTK3")
+        {
+            crate::input::focus_guard::accessibility(pid, window, || Ok(write()))
+        } else {
+            Ok((write(), None))
+        }
+    })
+    .await;
+    match outcome {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(error)) => Err(input_error_result(error)),
+        Err(error) => Err(ToolResult::error(format!("Task error: {error}"))),
     }
 }
 
@@ -2431,7 +2417,7 @@ pub(crate) fn key_route_result(action: &str, route: KeyRoute, mode_label: &str) 
     match route {
         KeyRoute::Foreground(report) => ToolResult::text(format!(
             "{action} as a real key event (delivery_mode=foreground, focus_after={}); \
-             not verified — confirm with a screenshot.{}",
+             unconfirmed. Check the image.{}",
             report.focus_after.as_str(),
             report.focus_note()
         ))
@@ -2446,8 +2432,7 @@ pub(crate) fn key_route_result(action: &str, route: KeyRoute, mode_label: &str) 
             structured["delivery_mode"] = json!(mode_label);
             structured["effect"] = json!("unverifiable");
             let mut text = format!(
-                "{action} as real key events {} (delivery_mode={mode_label}); not verified — \
-                 confirm with a screenshot.",
+                "{action} as real key events {} (delivery_mode={mode_label}); unconfirmed. Check the image.",
                 report.route_phrase()
             );
             let closed_target = report
@@ -2845,8 +2830,7 @@ impl PointerRoute {
                 }
             ),
             Self::Atspi(hit) => format!(
-                "(delivery_mode={mode_label}, path=x11_atspi); {}; the AT-SPI action was \
-                 dispatched, not verified — confirm with a screenshot.",
+                "(delivery_mode={mode_label}, path=x11_atspi); {}; dispatched, unconfirmed. Check the image.",
                 hit.describe()
             ),
             Self::Mpx(effect) if effect.landed() => format!(
@@ -2881,7 +2865,7 @@ impl PointerRoute {
                     .unwrap_or_else(|| "region capture unavailable".to_owned())
             ),
             _ => format!(
-                "(delivery_mode={mode_label}{}); not verified — confirm with a screenshot.",
+                "(delivery_mode={mode_label}{}); unconfirmed. Check the image.",
                 self.path()
                     .map(|p| format!(", path={p}"))
                     .unwrap_or_default()
@@ -2968,6 +2952,19 @@ pub(crate) fn with_pixel_points(
     result
 }
 
+/// Keep the worker through the entire route, including an XSendEvent
+/// fallback. A nested action such as set_value already holds this guard.
+pub(crate) fn x11_background_click(
+    pid: u32,
+    body: impl FnOnce() -> anyhow::Result<PointerRoute>,
+) -> anyhow::Result<PointerRoute> {
+    let (mut route, guard) = crate::input::focus_guard::guarded(Some(pid), body)?;
+    if let PointerRoute::Mpx(effect) = &mut route {
+        effect.focus_guard = guard;
+    }
+    Ok(route)
+}
+
 pub(crate) fn x11_pixel_click_no_focus_steal(
     cursor_id: &str,
     xid: u64,
@@ -2978,25 +2975,17 @@ pub(crate) fn x11_pixel_click_no_focus_steal(
 ) -> anyhow::Result<PointerRoute> {
     if crate::input::real_pointer_input_available() {
         if let Ok((sx, sy)) = window_local_to_screen(xid, lx as f64, ly as f64) {
-            // The press train has its own save/restore fast path; the focus
-            // guard around it catches what the application does afterwards
-            // (a menu grab, a dialog it maps) and reports it.
-            let target_pid = crate::x11::window_pid(xid);
-            let (outcome, guard) = crate::input::focus_guard::guarded_settled(target_pid, || {
-                Ok(crate::input::send_virtual_pointer_click(
-                    cursor_id,
-                    &crate::input::VirtualPointerClick {
-                        target_window: xid,
-                        x: sx.round() as i32,
-                        y: sy.round() as i32,
-                        button,
-                        count,
-                    },
-                ))
-            })?;
-            match outcome {
+            match crate::input::send_virtual_pointer_click(
+                cursor_id,
+                &crate::input::VirtualPointerClick {
+                    target_window: xid,
+                    x: sx.round() as i32,
+                    y: sy.round() as i32,
+                    button,
+                    count,
+                },
+            ) {
                 Ok(mut effect) => {
-                    effect.focus_guard = guard;
                     effect.window_point = Some((lx, ly));
                     return Ok(PointerRoute::Mpx(effect));
                 }
@@ -5111,7 +5100,7 @@ pub(crate) fn normalize_desktop_capture_for_action_frame(
 #[cfg(test)]
 #[tokio::test]
 async fn check_permissions_accepts_the_status_prompt_argument() {
-    let result = build_registry_with_provider(false, None)
+    let result = build_registry_with_provider(None)
         .invoke("check_permissions", json!({ "prompt": false }))
         .await;
     let wire = serde_json::to_value(&result).unwrap();
@@ -5121,7 +5110,6 @@ async fn check_permissions_accepts_the_status_prompt_argument() {
 // ── registry ─────────────────────────────────────────────────────────────────
 
 pub fn build_registry_with_provider(
-    compat: bool,
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 ) -> ToolRegistry {
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
@@ -5358,7 +5346,6 @@ pub fn build_registry_with_provider(
     );
     // Standalone screenshot capture is intentionally absent. Use
     // `get_window_state` for a window or `get_desktop_state` for the display.
-    let _ = compat; // legacy flag; no current tool-surface effect
     r.register(Box::new(GetScreenSizeTool));
     r.register(Box::new(GetDesktopStateTool {
         state: state.clone(),
@@ -5393,7 +5380,6 @@ pub fn build_registry_with_provider(
     r.register(Box::new(SetConfigTool {
         state: state.clone(),
     }));
-    r.register(Box::new(GetAccessibilityTreeTool));
     r.register(Box::new(ZoomTool {
         state: state.clone(),
     }));

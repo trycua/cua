@@ -59,7 +59,7 @@ impl Source {
     pub async fn prepare(driver: &super::Driver, window: u64, retry: bool) -> Result<Self> {
         driver.target.verify()?;
         let pid = driver.target.pid;
-        let (pulse, changes) = watch::channel(0);
+        let (pulse, changes) = cua_driver_core::desktop_state::desktop().surface(window);
         #[cfg(target_os = "linux")]
         if platform_linux::desktop::desktop() == platform_linux::desktop::Desktop::X11 {
             use anyhow::Context;
@@ -79,14 +79,15 @@ impl Source {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let media = {
             super::camera::preview(driver, window).await?;
-            match stream::WindowWatch::open(pid, window).await {
+            let mut changes = changes.clone();
+            match stream::WindowWatch::open(pid, window, pulse.clone(), &mut changes).await {
                 Ok(feed) => {
                     return Ok(Self {
                         name: stream::NAME,
                         media: Media::Running,
                         changes,
                         run: Box::pin(async move {
-                            let _ = feed.run(pulse).await;
+                            feed.run().await;
                         }),
                     })
                 }

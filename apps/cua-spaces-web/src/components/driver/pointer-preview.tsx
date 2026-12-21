@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils";
  * The agent pointer as it looks on this Mac, played in a small window: it
  * travels to Continue the way `cursor.motion.style` says, clicks, and rests
  * (bobbing while `cursor.float` is on). It follows the page's settings live
- * (tilt, marks, the name tag). A drawing of the driver's pointer, not a
+ * (tilt and the name tag). A drawing of the driver's pointer, not a
  * screenshot of macOS; the real one moves during Test now.
  */
 
@@ -116,7 +116,6 @@ export function PointerPreview({
   const ahead = along(style, Math.min(1, travel + 0.03));
   const heading = settings.rotate && !resting ? (Math.atan2(ahead.y - pos.y, ahead.x - pos.x) * 180) / Math.PI + 90 - 25 : 0;
   const shown = settings.show !== false;
-  const mark = settings.marks ? (clicking ? "Clicking" : resting ? null : "Moving") : null;
   const tag = settings.nameTag === "verbose" || (settings.nameTag === "minimal" && clicking);
   return (
     <figure className={cn("flex flex-col gap-2", className)} data-pointer-preview={style} data-float={String(settings.float !== false)}>
@@ -153,11 +152,6 @@ export function PointerPreview({
                   style={{ filter: `drop-shadow(0 0 3px ${FILL})` }}
                 />
               </g>
-              {mark ? (
-                <text x={pos.x + 18} y={pos.y + bob + 30} className="fill-muted-foreground" fontSize="10">
-                  {mark}
-                </text>
-              ) : null}
               {tag ? (
                 <g transform={`translate(${pos.x + 14} ${pos.y + bob - 20})`}>
                   <rect width={agent.length * 6 + 12} height="16" rx="4" fill={FILL} />

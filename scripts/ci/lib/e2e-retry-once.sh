@@ -63,7 +63,7 @@ cua_e2e_run_case() {
 
   local code2
   set +e
-  (cd "${workdir}" && "$@") 2>&1 | tee "${log}"
+  (cd "${workdir}" && export CUA_E2E_VIDEO=always && "$@") 2>&1 | tee "${log}"
   code2=${PIPESTATUS[0]}
   set -e
   if [[ "${code2}" == 0 ]]; then

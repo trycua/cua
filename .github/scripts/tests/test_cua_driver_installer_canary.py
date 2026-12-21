@@ -40,7 +40,7 @@ def test_canary_uses_default_resolution_on_every_platform(workflow: dict) -> Non
 
     unix = step(canary, "Run the canonical macOS/Linux installer with default resolution")["run"]
     assert '/bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"' in unix
-    assert "unset CUA_DRIVER_RS_VERSION CUA_DRIVER_VERSION GH_TOKEN GITHUB_TOKEN" in unix
+    assert "unset CUA_DRIVER_RS_VERSION GH_TOKEN GITHUB_TOKEN" in unix
     assert unix.index("unset CUA_DRIVER_RS_VERSION") < unix.index('export CUA_DRIVER_RS_VERSION="$CANARY_PIN"')
     for isolation in ('export HOME="$CANARY/home"', 'export CUA_DRIVER_RS_HOME=', 'export CUA_DRIVER_RS_INSTALL_DIR="$CANARY/bin"'):
         assert isolation in unix

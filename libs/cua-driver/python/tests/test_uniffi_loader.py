@@ -84,8 +84,6 @@ class GeneratedOptionsTests(unittest.TestCase):
             "startup_timeout_ms": None,
             "shutdown_timeout_ms": None,
             "permission_mode": None,
-            "session_policy_path": None,
-            "approve_session_policy": False,
             "dangerously_bypass_approvals": False,
             "environment": [],
             "inherit_stderr": False,

@@ -736,14 +736,11 @@ pub fn resolve_uwp_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
 /// so another process cannot borrow an app's identity by giving its own
 /// window the frame class and reparenting that app's window under it.
 pub(crate) fn hosted_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
-    let host = crate::history::process_executable_path(host_pid)?;
+    let host = super::apps::process_executable_path(host_pid)?;
     let trusted = crate::browser_platform::system_directory_path()
         .ok()?
         .join("ApplicationFrameHost.exe");
-    if !host
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&trusted.to_string_lossy())
-    {
+    if !host.eq_ignore_ascii_case(&trusted.to_string_lossy()) {
         return None;
     }
     resolve_uwp_app_pid(host_pid, frame_hwnd)

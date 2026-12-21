@@ -7,17 +7,15 @@
 //! (see [`glide_wait_limit`]): the cursor glides and retargets smoothly on its
 //! render thread without ever stalling input execution.
 //!
-//! For the post-action window-change observation that reports a menu, dialog,
-//! or new window an action opened, `run_steps` and `run_script` mark non-final
-//! steps with [`StepPacing::Batched`] so platform adapters shorten that
-//! observation window (see [`BATCH_REPORT_WINDOW`]). The window watch keeps
-//! running detached, and a direct call or the last step of a batch keeps the
-//! full observation window.
+//! The SDK marks intermediate steps and calls from a live observer. A
+//! shorter report only limits what that response can include. The same
+//! desktop subscription observes later changes, and the registry scopes
+//! them to the caller and process. Native focus checks are independent.
 //!
-//! The marker is a task-local set by the batch executors. Callers cannot set it
-//! through arguments, and a daemon operator can turn the window-watch
-//! shortening off with [`BATCH_PACING_ENV`]. See `Skills/cua-driver/EMBEDDING.md`.
+//! Only the host can request full report budgets with [`BATCH_PACING_ENV`].
+//! See `Skills/cua-driver/EMBEDDING.md`.
 
+use crate::desktop_state::Dispatch;
 use std::future::Future;
 use std::time::Duration;
 
@@ -30,10 +28,9 @@ pub const BATCH_PACING_ENV: &str = "CUA_DRIVER_BATCH_PACING";
 /// that inspect the constant.
 pub const BATCH_GLIDE_WAIT: Duration = Duration::ZERO;
 
-/// How long a batched step waits for a window change to show before it returns.
-/// The watch continues detached for the rest of its deadline, and a late change
-/// is reported on the next action's result.
-pub const BATCH_REPORT_WINDOW: Duration = Duration::from_millis(100);
+/// Upper bound for reporting a window change during a batched step.
+/// AppKit can post a menu on a later run-loop turn.
+pub const BATCH_REPORT_WINDOW: Duration = Duration::from_millis(65);
 
 /// The role of the action being dispatched within the current tool call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,31 +42,37 @@ pub enum StepPacing {
     Batched,
 }
 
-tokio::task_local! {
-    static CURRENT: StepPacing;
+impl StepPacing {
+    pub(crate) fn report_window(self, direct: Duration) -> Duration {
+        match self {
+            Self::Single => direct,
+            Self::Batched => direct.min(BATCH_REPORT_WINDOW),
+        }
+    }
 }
 
 /// Run `future` with `pacing` as the pacing of every action it dispatches.
 pub async fn scope<F: Future>(pacing: StepPacing, future: F) -> F::Output {
-    CURRENT.scope(pacing, future).await
+    let mut context = Dispatch::current();
+    context.step = Some(pacing);
+    context.scope(future).await
 }
 
 /// Whether the action being dispatched is a step of a `run_steps` batch or a
 /// `run_script` program, as opposed to a call the agent made directly.
 pub fn in_batch() -> bool {
-    CURRENT.try_with(|_| ()).is_ok()
+    Dispatch::current().step.is_some()
 }
 
 /// The pacing of the action being dispatched. [`StepPacing::Single`] outside a
-/// batch, and whenever the operator set [`BATCH_PACING_ENV`] to `full`.
+/// batch or active observer, and whenever the operator set [`BATCH_PACING_ENV`] to `full`.
 pub fn current() -> StepPacing {
-    let pacing = CURRENT.try_with(|pacing| *pacing).unwrap_or_default();
-    resolve(pacing, std::env::var(BATCH_PACING_ENV).ok().as_deref())
+    Dispatch::current().pacing(std::env::var(BATCH_PACING_ENV).ok().as_deref())
 }
 
 /// Apply the operator switch to a step's pacing. Pure, so tests do not touch
 /// the process environment.
-fn resolve(pacing: StepPacing, env: Option<&str>) -> StepPacing {
+pub(crate) fn resolve(pacing: StepPacing, env: Option<&str>) -> StepPacing {
     match env {
         Some(value) if value.trim().eq_ignore_ascii_case("full") => StepPacing::Single,
         _ => pacing,
@@ -85,10 +88,7 @@ pub fn glide_wait_limit(_direct: Duration) -> Duration {
 /// How long the step's result waits for a window change, given the report
 /// window of a direct call.
 pub fn report_window(direct: Duration) -> Duration {
-    match current() {
-        StepPacing::Single => direct,
-        StepPacing::Batched => direct.min(BATCH_REPORT_WINDOW),
-    }
+    current().report_window(direct)
 }
 
 #[cfg(test)]

@@ -7,17 +7,17 @@
 //! this adapter. Platform registries remain private to `cua-driver-sdk`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
-use cua_driver_core::{server::ToolProvider, CaptureScope};
+use cua_driver_core::server::ToolProvider;
 use cua_driver_sdk::{CuaDriver, CuaDriverSession, TrustedSessionOptions};
 use serde_json::{json, Value};
 
 #[derive(Default)]
 struct PublicSessionState {
-    scopes: HashMap<String, CaptureScope>,
+    known: HashSet<String>,
     ended: HashMap<String, u64>,
     next_tombstone: u64,
 }
@@ -81,7 +81,6 @@ impl SdkAdapter {
             ttl_seconds: 3600,
             idle_ttl_seconds: 300,
             capability_manifest_path: None,
-            bounded_manifest_path: None,
         };
         cua_driver_sdk::remote_receiver::DriverEnvelopeReceiver::for_driver(
             self.driver.clone(),
@@ -122,7 +121,7 @@ impl SdkAdapter {
                     return;
                 }
                 let mut sessions = hook_sessions.lock().unwrap();
-                sessions.scopes.entry(public.to_owned()).or_default();
+                sessions.known.insert(public.to_owned());
                 sessions.mark_ended(public);
             });
         // Core also revives an idle-reclaimed session on its owner's next
@@ -151,6 +150,12 @@ impl SdkAdapter {
         self.driver.clone()
     }
 
+    /// Borrow the policy-filtered inventory for schema lookup. Only an
+    /// explicit list/describe needs a fresh timeout in the returned schema.
+    pub fn inventory(&self) -> &Value {
+        &self.tools_list
+    }
+
     pub fn tools_list(&self) -> Value {
         let mut list = self.tools_list.clone();
         if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
@@ -164,30 +169,29 @@ impl SdkAdapter {
         list
     }
 
-    pub fn history(&self) -> Option<Arc<cua_driver_core::history::HistoryManager>> {
-        self.driver.local_history_manager()
-    }
-
     pub fn permissions_pending_result(&self) -> Option<Value> {
         self.driver.permissions_pending_result()
     }
 
     pub fn is_known_tool(&self, name: &str) -> bool {
-        cua_driver_core::tool::renamed_tool(name).is_some()
-            || self.driver.local_is_known_tool(name).unwrap_or(false)
+        self.driver.local_is_known_tool(name).unwrap_or(false)
     }
 
     pub fn describe(&self, name: &str) -> Option<Value> {
-        self.tools_list()
+        self.inventory()
             .get("tools")?
             .as_array()?
             .iter()
             .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
             .map(|tool| {
+                let mut schema = tool.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"}));
+                if name == "get_window_state" {
+                    cua_driver_core::tool_schema::refresh_window_timeout(&mut schema);
+                }
                 json!({
                     "name": tool.get("name").cloned().unwrap_or(Value::Null),
                     "description": tool.get("description").cloned().unwrap_or(Value::String(String::new())),
-                    "input_schema": tool.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"})),
+                    "input_schema": schema,
                 })
             })
     }
@@ -226,9 +230,8 @@ impl SdkAdapter {
             self.public_sessions
                 .lock()
                 .unwrap()
-                .scopes
-                .entry(session.clone())
-                .or_default();
+                .known
+                .insert(session.clone());
         }
         let ending_tombstone = ending_session.map(|session| {
             // Mark before dispatch so a concurrently arriving legacy socket
@@ -269,17 +272,9 @@ impl SdkAdapter {
                     .unwrap()
                     .rollback_ended(session, marker, previous);
             }
-        } else if let Some(session) = mirror_session.as_deref() {
-            let capture_scope = value
-                .pointer("/structuredContent/capture_scope")
-                .cloned()
-                .and_then(|scope| serde_json::from_value(scope).ok());
-            let mut sessions = self.public_sessions.lock().unwrap();
-            if name == "start_session" {
-                sessions.ended.remove(session);
-            }
-            if let Some(capture_scope) = capture_scope {
-                sessions.scopes.insert(session.to_owned(), capture_scope);
+        } else if name == "start_session" {
+            if let Some(session) = mirror_session.as_deref() {
+                self.public_sessions.lock().unwrap().ended.remove(session);
             }
         }
         Ok(value)
@@ -311,7 +306,7 @@ impl SdkAdapter {
 
     pub fn mark_all_sessions_ended(&self) {
         let mut sessions = self.public_sessions.lock().unwrap();
-        let known = sessions.scopes.keys().cloned().collect::<Vec<_>>();
+        let known = sessions.known.iter().cloned().collect::<Vec<_>>();
         for session in known {
             sessions.mark_ended(&session);
         }
@@ -357,7 +352,6 @@ impl SdkAdapter {
         let sessions = self.public_sessions.lock().unwrap();
         cua_driver_core::session::SessionObservationState {
             ended: sessions.ended.contains_key(session),
-            capture_scope: sessions.scopes.get(session).copied().unwrap_or_default(),
         }
     }
 
@@ -472,12 +466,6 @@ fn daemon_tools_list_from(tools_list: &Value) -> Value {
                     "capabilities": tool.get("capabilities").cloned().unwrap_or_else(|| json!([])),
                     "risk": tool.get("risk").cloned().unwrap_or(Value::Null),
                 });
-                if let Some(deprecated) = tool.get("deprecated") {
-                    daemon_tool
-                        .as_object_mut()
-                        .expect("daemon tool entry is an object")
-                        .insert("deprecated".into(), deprecated.clone());
-                }
                 if let Some(output_schema) = tool.get("outputSchema") {
                     daemon_tool
                         .as_object_mut()
@@ -498,6 +486,10 @@ fn daemon_tools_list_from(tools_list: &Value) -> Value {
 
 #[async_trait::async_trait]
 impl ToolProvider for SdkAdapter {
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, Value> {
+        std::borrow::Cow::Borrowed(self.inventory())
+    }
+
     fn tools_list(&self) -> Value {
         self.tools_list()
     }
@@ -512,24 +504,24 @@ impl ToolProvider for SdkAdapter {
 }
 
 #[cfg(test)]
+pub(crate) fn host_driver() -> Arc<cua_driver_sdk::CuaDriver> {
+    cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
+        cursor: cursor_overlay::CursorConfig {
+            enabled: false,
+            ..cursor_overlay::CursorConfig::default()
+        },
+        host_owns_permission_ux: false,
+        host_bundle_id: None,
+        prepare_desktop_environment: false,
+        register_host_tools: None,
+        authorization_host: None,
+        activity_observer: None,
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn host_driver() -> Arc<cua_driver_sdk::CuaDriver> {
-        cua_driver_sdk::CuaDriver::create_for_host(cua_driver_sdk::DriverHostOptions {
-            cursor: cursor_overlay::CursorConfig {
-                enabled: false,
-                ..cursor_overlay::CursorConfig::default()
-            },
-            host_owns_permission_ux: false,
-            host_bundle_id: None,
-            claude_code_compatibility: false,
-            prepare_desktop_environment: false,
-            register_host_tools: None,
-            authorization_host: None,
-            activity_observer: None,
-        })
-    }
 
     #[test]
     fn daemon_shape_is_derived_from_canonical_mcp_inventory() {
@@ -574,36 +566,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_observation_mirror_tracks_scope_end_and_revival() {
+    async fn public_observation_mirror_tracks_end_and_revival() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
         let sdk = SdkAdapter::load(host_driver()).await.expect("SDK adapter");
-        let session = "adapter-observation-scope";
+        let session = "adapter-observation";
 
         let started = sdk
-            .invoke_raw(
-                "start_session",
-                json!({"session": session, "capture_scope": "window"}),
-            )
+            .invoke_raw("start_session", json!({"session": session}))
             .await
             .expect("start session");
         assert_ne!(started["isError"], true);
         assert_eq!(
             sdk.public_session_observation_state(session),
-            cua_driver_core::session::SessionObservationState {
-                ended: false,
-                capture_scope: CaptureScope::Window,
-            }
+            cua_driver_core::session::SessionObservationState { ended: false }
         );
 
         sdk.end_session(session).await.expect("end session");
         assert!(sdk.public_session_observation_state(session).ended);
 
-        sdk.invoke_raw(
-            "start_session",
-            json!({"session": session, "capture_scope": "window"}),
-        )
-        .await
-        .expect("revive session");
+        sdk.invoke_raw("start_session", json!({"session": session}))
+            .await
+            .expect("revive session");
         assert!(!sdk.public_session_observation_state(session).ended);
 
         sdk.shutdown().await.expect("shutdown");
@@ -660,12 +643,9 @@ mod tests {
         let session = "same-public-label";
 
         for sdk in [&first, &second] {
-            sdk.invoke_raw(
-                "start_session",
-                json!({"session": session, "capture_scope": "auto"}),
-            )
-            .await
-            .expect("start same-label session");
+            sdk.invoke_raw("start_session", json!({"session": session}))
+                .await
+                .expect("start same-label session");
         }
 
         let evicted = cua_driver_core::session::evict_idle_with_prefix(
@@ -680,10 +660,7 @@ mod tests {
         );
 
         first
-            .invoke_raw(
-                "start_session",
-                json!({"session": session, "capture_scope": "auto"}),
-            )
+            .invoke_raw("start_session", json!({"session": session}))
             .await
             .expect("revive first session");
         assert_eq!(first.revoke_all_sessions().await, 1);
@@ -730,12 +707,9 @@ mod tests {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
         let sdk = SdkAdapter::load(host_driver()).await.expect("SDK adapter");
         let session = "failed-end-preserves-tombstone";
-        sdk.invoke_raw(
-            "start_session",
-            json!({"session": session, "capture_scope": "auto"}),
-        )
-        .await
-        .expect("start session");
+        sdk.invoke_raw("start_session", json!({"session": session}))
+            .await
+            .expect("start session");
 
         sdk.shutdown().await.expect("shutdown");
         assert!(sdk.public_session_observation_state(session).ended);

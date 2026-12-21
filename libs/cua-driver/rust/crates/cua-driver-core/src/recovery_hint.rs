@@ -1071,7 +1071,6 @@ const ACTION_TOOLS: &[&str] = &[
     "mouse_button_down",
     "mouse_button_up",
     "type_text",
-    "type_text_chars",
     "press_key",
     "hotkey",
     "set_value",
@@ -1123,7 +1122,7 @@ fn effect_hint(c: &Ctx, effect: &str) -> Option<RecoveryHint> {
              moved, start the press inside the item (pixels of the latest screenshot) or use a Move \
              control or menu instead."
         }
-        ("type_text" | "type_text_chars", _) => {
+        ("type_text", _) => {
             "The text was delivered but not read back. Read the field before typing again, or it may be \
              duplicated."
         }
@@ -1232,13 +1231,7 @@ pub fn recovery_for(
 /// The hint for an error with no structured payload, recognised from its
 /// message. Only unmistakable cases: everything else stays as it is.
 fn hint_for_plain_error(tool: &str, message: &str) -> Option<RecoveryHint> {
-    if tool == "launch_app"
-        && matches!(
-            message,
-            crate::launch_guard::REMOTE_DEBUGGING_LAUNCH_REFUSAL
-                | crate::launch_guard::CDP_DEBUGGING_PORT_LAUNCH_REFUSAL
-        )
-    {
+    if tool == "launch_app" && message == crate::launch_guard::REMOTE_DEBUGGING_LAUNCH_REFUSAL {
         return Some(RecoveryHint::new(
             "Use browser_prepare: strategy.kind=existing_profile needs the approved browser pid and window_id; a new browser needs profile.mode=isolated_new and allow_launch=true. Obtain the required user approval before either route.",
         ));

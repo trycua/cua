@@ -78,6 +78,25 @@ async fn call<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
     tokio::time::timeout(budget, fut).await.ok()
 }
 
+/// The AT-SPI role for `acc`, preferring the human-readable `GetRoleName`.
+///
+/// Some toolkits (AccessKit-backed ones such as GPUI apps) implement only
+/// `GetRole` and the localized role name, so `GetRoleName` fails with
+/// `UnknownMethod`. `libatspi` falls back to `GetRole` in that case; do the
+/// same instead of reporting every element as having an empty role. A node
+/// that timed out on `GetRoleName` is not asked again.
+async fn accessible_role_name(acc: &AccessibleProxy<'_>) -> Option<Result<String, zbus::Error>> {
+    match call(acc.get_role_name()).await {
+        Some(Ok(name)) if !name.is_empty() => Some(Ok(name)),
+        None => None,
+        role_name => match call(acc.get_role()).await {
+            Some(Ok(role)) => Some(Ok(role.name().to_owned())),
+            Some(Err(error)) => Some(Err(error)),
+            None => role_name,
+        },
+    }
+}
+
 /// [`call`] capped at half the remaining budget, for a step that another walk
 /// may own: waiting on it must leave this walk time to walk.
 async fn within_half_budget<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
@@ -1427,6 +1446,27 @@ fn sway_clients(
     Some((owned, target))
 }
 
+fn umbriel_clients(
+    windows: &[crate::wayland::umbriel_ipc::Window],
+    pid: u32,
+    id: u64,
+) -> Option<OwnedClients> {
+    let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
+    let target = owned.iter().position(|window| window.id == id)?;
+    let owned = owned
+        .iter()
+        .map(|window| {
+            (
+                window.title.clone(),
+                window.width,
+                window.height,
+                is_chromium_web_app_id(&window.app_id),
+            )
+        })
+        .collect();
+    Some((owned, target))
+}
+
 /// [`correlate_hyprland_frame`] for niri and Sway, which also keeps the
 /// single-root shortcut, but only while the compositor shows the process
 /// exactly one window: the requested one.
@@ -1764,6 +1804,10 @@ async fn resolve_window_frame(
     } else {
         crate::wayland::sway_ipc::list_windows()
             .and_then(|windows| sway_clients(&windows, pid, xid))
+            .or_else(|| {
+                crate::wayland::umbriel_ipc::list_windows()
+                    .and_then(|windows| umbriel_clients(&windows, pid, xid))
+            })
     };
     let on_sway = sway.is_some();
     if hyprland || niri || on_sway {
@@ -1807,7 +1851,7 @@ async fn resolve_window_frame(
         let mut frames = Vec::new();
         for (ordinal, oref) in seeds.iter().enumerate() {
             let acc = call(accessible_for(conn, oref)).await?.ok()?;
-            let role = call(acc.get_role_name()).await?.ok()?;
+            let role = accessible_role_name(&acc).await?.ok()?;
             if !matches!(
                 role.as_str(),
                 "frame" | "window" | "dialog" | "alert" | "file chooser"
@@ -1883,7 +1927,7 @@ async fn resolve_window_frame(
         };
         // Menus, tooltips and other transients are top-level accessibles too;
         // only real windows can correspond to a managed native window id.
-        let role = match call(acc.get_role_name()).await {
+        let role = match accessible_role_name(&acc).await {
             Some(Ok(role)) => role,
             _ => continue,
         };
@@ -2247,7 +2291,7 @@ async fn collect_visited_bounded_opts<'a>(
         // actionable element, so skipping it changes nothing else. One extra
         // round-trip per toplevel, not per node.
         if depth == 0 {
-            if let Some(Ok(role)) = call(acc.get_role_name()).await {
+            if let Some(Ok(role)) = accessible_role_name(&acc).await {
                 if is_tooltip_role(&role) {
                     dlog!("skipping tooltip toplevel {}", oref.path);
                     continue;
@@ -2258,7 +2302,7 @@ async fn collect_visited_bounded_opts<'a>(
         // per-node round-trip cost (large trees like Chromium's have hundreds
         // of nodes, so sequential reads dominate the walk time).
         let (role_r, name_r, state_r, count_r) = tokio::join!(
-            call(acc.get_role_name()),
+            accessible_role_name(&acc),
             call(acc.name()),
             call(acc.get_state()),
             call(raw_child_count(zconn, &oref)),
@@ -3733,7 +3777,7 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo>
                         Some(Ok(f)) => f,
                         _ => continue,
                     };
-                    let role = call(frame.get_role_name())
+                    let role = accessible_role_name(&frame)
                         .await
                         .and_then(|r| r.ok())
                         .unwrap_or_default();
@@ -4289,7 +4333,7 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
             let Some((acc, focused_ref)) = focused_accessible_via_events(conn, pid).await else {
                 return Ok(None);
             };
-            let (role, name) = tokio::join!(call(acc.get_role_name()), call(acc.name()));
+            let (role, name) = tokio::join!(accessible_role_name(&acc), call(acc.name()));
             let (Some(Ok(role)), Some(Ok(name))) = (role, name) else {
                 return Ok(None);
             };
@@ -4309,7 +4353,7 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
                     };
                     if let Some(Ok(cell)) = call(accessible_for(conn, &raw)).await {
                         let (cell_role, cell_name) =
-                            tokio::join!(call(cell.get_role_name()), call(cell.name()));
+                            tokio::join!(accessible_role_name(&cell), call(cell.name()));
                         if let (Some(Ok(cell_role)), Some(Ok(cell_name))) = (cell_role, cell_name) {
                             if !cell_name.trim().is_empty() {
                                 return Ok(Some((cell_role, cell_name)));
@@ -4328,7 +4372,7 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
                                             call(accessible_for(conn, &raw)).await
                                         {
                                             let (cell_role, cell_name) = tokio::join!(
-                                                call(cell.get_role_name()),
+                                                accessible_role_name(&cell),
                                                 call(cell.name())
                                             );
                                             if let (Some(Ok(cell_role)), Some(Ok(cell_name))) =
@@ -4383,7 +4427,7 @@ pub fn tooltip_texts(pid: u32) -> Vec<String> {
                 let Some(Ok(acc)) = call(accessible_for(conn, &top)).await else {
                     continue;
                 };
-                let Some(Ok(role)) = call(acc.get_role_name()).await else {
+                let Some(Ok(role)) = accessible_role_name(&acc).await else {
                     continue;
                 };
                 if !is_tooltip_role(&role) {
@@ -4466,9 +4510,10 @@ const ACTIVATION_VERBS: &[&str] = &[
     "dodefault",
 ];
 
-/// Chromium exposes these on checkboxes and ARIA toggle buttons. They are not
-/// globally safe activation names: an unrelated widget may advertise a
-/// namespaced action ending in `check`, so the role gate is mandatory.
+/// Chromium exposes these on checkboxes, radio buttons and ARIA toggle
+/// buttons (an unchecked radio offers only `check`). They are not globally
+/// safe activation names: an unrelated widget may advertise a namespaced
+/// action ending in `check`, so the role gate is mandatory.
 const CHECKABLE_ACTIVATION_VERBS: &[&str] = &["check", "uncheck"];
 
 fn normalized_action_verb(name: &str) -> String {
@@ -4492,10 +4537,11 @@ fn is_activation_action(name: &str) -> bool {
     ACTIVATION_VERBS.contains(&verb.as_str())
 }
 
+/// Roles whose Chromium `check` / `uncheck` action is their click.
 fn is_checkable_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
-        "check box" | "checkbox" | "toggle button"
+        "check box" | "checkbox" | "radio button" | "toggle button"
     )
 }
 
@@ -5031,6 +5077,7 @@ pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
             // note, and — unlike a genuine `suspected_noop` — does not by
             // itself imply the toolkit declined anything.
             let mut unacknowledged = false;
+            let before = cua_driver_core::desktop_state::desktop().snapshot();
             let rejected = match do_action(&ap, chosen as i32).await? {
                 Some(accepted) => !accepted,
                 None => {
@@ -5040,11 +5087,9 @@ pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
                 }
             };
             let suspected_noop = suspected_noop || rejected;
-            // AT-SPI's doAction acknowledgement can precede the renderer's
-            // queued DOM mutation. Give WebKit/Chromium one short event-loop
-            // turn before returning success so a caller's immediate external
-            // state read observes the action it was told was delivered.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !unacknowledged && !rejected {
+                after_action(before).await;
+            }
             Ok((action, suspected_noop, unacknowledged))
         },
         || {
@@ -5115,6 +5160,24 @@ impl std::fmt::Display for InputMayHaveLanded {
 }
 impl std::error::Error for InputMayHaveLanded {}
 
+/// Toolkits can queue work after accepting an accessibility action.
+/// Observe a paint of this window or an owned structural change. Neither
+/// counts as proof of delivery. Unobservable renderer work retains the
+/// previous bounded grace, including on non-X11 desktops.
+async fn after_action(before: cua_driver_core::desktop_state::DesktopSnapshot) {
+    use cua_driver_core::desktop_state::{desktop, Dispatch};
+    let target = Dispatch::current().target();
+    let end = std::time::Instant::now() + Duration::from_millis(50);
+    loop {
+        let current = desktop().snapshot();
+        let now = std::time::Instant::now();
+        if now >= end || desktop().reaction_since(before, target, end) {
+            break;
+        }
+        desktop().changed_since(current, end - now).await;
+    }
+}
+
 /// Send one AT-SPI request that changes the application, bounded by the
 /// operation deadline. Once the request is polled it may have reached the
 /// application, so an error reply or a missing answer is
@@ -5123,6 +5186,7 @@ async fn send_input<T, E: std::fmt::Display>(
     request: &str,
     call: impl std::future::Future<Output = std::result::Result<T, E>>,
 ) -> Result<T> {
+    crate::input::action::admit(|| ())?;
     match tokio::time::timeout(remaining_budget(), call).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(InputMayHaveLanded(format!("{request} failed: {error}")).into()),
@@ -5134,6 +5198,7 @@ async fn send_input<T, E: std::fmt::Display>(
 /// an unanswered call (dispatched, outcome unknown). An error reply is
 /// [`InputMayHaveLanded`]: the toolkit may have run the action before failing.
 async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Result<Option<bool>> {
+    crate::input::action::admit(|| ())?;
     match call(ap.do_action(index)).await {
         Some(Ok(accepted)) => Ok(Some(accepted)),
         Some(Err(error)) => Err(InputMayHaveLanded(format!("doAction failed: {error}")).into()),
@@ -5144,7 +5209,8 @@ async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Re
 #[cfg(test)]
 mod input_dispatch_tests {
     use super::{
-        bounded_for, do_action, run_menu_command, runtime, write_editable_text, InputMayHaveLanded,
+        accessible_role_name, bounded_for, do_action, run_menu_command, runtime,
+        write_editable_text, InputMayHaveLanded,
     };
     use std::io::BufRead;
     use std::process::{Child, Command, Stdio};
@@ -5225,6 +5291,18 @@ mod input_dispatch_tests {
         #[zbus(property)]
         fn name(&self) -> String {
             "Label".into()
+        }
+    }
+
+    /// An AccessKit-style accessible: `GetRole` is implemented, `GetRoleName`
+    /// is not.
+    const GET_ROLE_ONLY: &str = "/org/a11y/atspi/accessible/get_role_only";
+
+    struct GetRoleOnly;
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl GetRoleOnly {
+        fn get_role(&self) -> u32 {
+            atspi::Role::Button as u32
         }
     }
 
@@ -5323,7 +5401,12 @@ mod input_dispatch_tests {
                     )
                     .unwrap();
             }
-            let service = service.build().await.unwrap();
+            let service = service
+                .serve_at(GET_ROLE_ONLY, GetRoleOnly)
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
             let client = zbus::connection::Builder::address(address.as_str())
                 .unwrap()
                 .build()
@@ -5374,6 +5457,27 @@ mod input_dispatch_tests {
             }
         });
         assert_eq!(*log.lock().unwrap(), ["1"]);
+    }
+
+    #[test]
+    fn role_name_falls_back_to_get_role() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let Some((_bus, _service, client)) = fake_accessible(log) else {
+            return;
+        };
+        let role = runtime().block_on(async {
+            let acc = atspi::proxy::accessible::AccessibleProxy::builder(&client)
+                .destination(SERVICE)
+                .unwrap()
+                .path(GET_ROLE_ONLY)
+                .unwrap()
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .unwrap();
+            accessible_role_name(&acc).await
+        });
+        assert_eq!(role.unwrap().unwrap(), atspi::Role::Button.name());
     }
 
     fn landed(error: &anyhow::Error) -> bool {
@@ -5585,7 +5689,7 @@ async fn live_accessible<'a>(
         }
         None => return Err(anyhow!("cached element did not answer in time")),
     };
-    let role = match call(acc.get_role_name()).await {
+    let role = match accessible_role_name(&acc).await {
         Some(Ok(role)) => role,
         Some(Err(error)) => {
             return Err(CachedElementGone(format!("cached element is gone: {error}")).into())
@@ -5622,6 +5726,7 @@ pub fn perform_action_ref(object_ref: &ObjectRef) -> Result<(String, bool, bool)
             // folded into `rejected`/`suspected_noop` (which would claim the
             // toolkit declined it) nor silently reported as a plain success.
             let mut unacknowledged = false;
+            let before = cua_driver_core::desktop_state::desktop().snapshot();
             let rejected = match do_action(&ap, chosen as i32).await? {
                 Some(accepted) => !accepted,
                 // The request was delivered; a GTK item whose action opens a
@@ -5634,7 +5739,9 @@ pub fn perform_action_ref(object_ref: &ObjectRef) -> Result<(String, bool, bool)
                     false
                 }
             };
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !unacknowledged && !rejected {
+                after_action(before).await;
+            }
             Ok((
                 actions.get(chosen).cloned().unwrap_or_default(),
                 suspected_noop || rejected,
@@ -6223,7 +6330,7 @@ async fn actuate_chain(
     let mut deepest_has_action = false;
     let mut passive_fallback: Option<(usize, String, String, Vec<String>)> = None;
     for (depth, node) in chain.iter().enumerate().rev() {
-        let Some(Ok(role)) = call(node.acc.get_role_name()).await else {
+        let Some(Ok(role)) = accessible_role_name(&node.acc).await else {
             continue;
         };
         let Some(Ok(ifaces)) = call(node.acc.get_interfaces()).await else {
@@ -6333,9 +6440,10 @@ async fn actuate_chain(
             name,
             node.oref.path.clone(),
         );
+        let before = cua_driver_core::desktop_state::desktop().snapshot();
         match do_action(&ap, chosen as i32).await? {
             Some(true) => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                after_action(before).await;
                 return Ok(Some(hit));
             }
             // Declined (a closed VCL menu answers false): nothing fired, so
@@ -6405,7 +6513,7 @@ async fn select_item_in_chain(
     for item_depth in (1..=from_depth.min(chain.len() - 1)).rev() {
         let item = &chain[item_depth];
         let parent = &chain[item_depth - 1];
-        let Some(Ok(item_role)) = call(item.acc.get_role_name()).await else {
+        let Some(Ok(item_role)) = accessible_role_name(&item.acc).await else {
             continue;
         };
         if !is_selectable_item_role(&item_role) {
@@ -6535,6 +6643,50 @@ where
     Ok(())
 }
 
+/// The `ActionProxy` and index of the action that scrolls `proxies`' element
+/// in `direction`, if it has one.
+async fn directional_scroll_action<'a>(
+    proxies: &atspi::proxy::proxy_ext::Proxies<'a>,
+    direction: &str,
+) -> Option<(atspi::proxy::action::ActionProxy<'a>, i32)> {
+    let wanted = match direction {
+        "up" => ["scrollup", "scrollbackward"],
+        "left" => ["scrollleft", "scrollbackward"],
+        "right" => ["scrollright", "scrollforward"],
+        _ => ["scrolldown", "scrollforward"],
+    };
+    let action = proxies.action().await.ok()?;
+    let count = call(action.n_actions())
+        .await
+        .and_then(|result| result.ok())
+        .unwrap_or(0);
+    for action_index in 0..count {
+        if let Some(Ok(name)) = call(action.get_name(action_index)).await {
+            let normalized: String = name
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .flat_map(|ch| ch.to_lowercase())
+                .collect();
+            if wanted.iter().any(|candidate| *candidate == normalized) {
+                return Some((action, action_index));
+            }
+        }
+    }
+    None
+}
+
+/// `target`'s ancestors, nearest first, from the walk's [`true_parents`]:
+/// the chain stops at its top-level, never crossing into another frame.
+fn ancestor_chain(parents: &[Option<usize>], target: usize) -> Vec<usize> {
+    let mut ancestors = Vec::new();
+    let mut next = parents.get(target).copied().flatten();
+    while let Some(index) = next {
+        ancestors.push(index);
+        next = parents.get(index).copied().flatten();
+    }
+    ancestors
+}
+
 fn descendant_indices(depths: impl Iterator<Item = usize>, target: usize) -> Vec<usize> {
     let depths: Vec<_> = depths.collect();
     ((target + 1)..depths.len())
@@ -6604,6 +6756,29 @@ impl PageMotion {
 mod page_scroll_tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn ancestors_are_the_true_parent_chain_nearest_first() {
+        let parents = |nodes: &[(usize, usize)]| {
+            let mut chain = ParentChain::default();
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(pos, (depth, frame))| chain.next(pos, *depth, *frame))
+                .collect::<Vec<_>>()
+        };
+        // 0 frame, 1 document, 2 section, 3 sibling button, 4 target button.
+        let page = parents(&[(0, 0), (1, 0), (2, 0), (3, 0), (3, 0)]);
+        assert_eq!(ancestor_chain(&page, 4), vec![2, 1, 0]);
+        // A sibling subtree before the target is not an ancestor.
+        let sibling = parents(&[(0, 0), (1, 0), (2, 0), (3, 0), (1, 0), (2, 0)]);
+        assert_eq!(ancestor_chain(&sibling, 5), vec![4, 0]);
+        // Ancestry never crosses into an earlier top-level frame.
+        let frames = parents(&[(0, 0), (1, 0), (2, 0), (1, 1), (2, 1)]);
+        assert_eq!(ancestor_chain(&frames, 4), vec![3]);
+        assert!(ancestor_chain(&page, 0).is_empty());
+        assert!(ancestor_chain(&page, 9).is_empty());
+    }
 
     #[test]
     fn probes_are_bounded_descendants_in_preorder() {
@@ -6803,10 +6978,12 @@ async fn sample_page_probes(
     Ok(sample)
 }
 
-/// Invoke the original target's semantic actions, pacing multi-page requests
-/// with descendant motion. `Err` means no mutation was attempted; an incomplete
-/// `ScrollProgress` preserves uncertainty after an attempted mutation. An
-/// identity the fresh walk no longer has is [`CachedElementGone`].
+/// Invoke the original target's semantic scroll action, its Value, or else
+/// the nearest ancestor's scroll action, pacing multi-page requests with the
+/// scrolled node's descendant motion. `Err` means no mutation was attempted;
+/// an incomplete `ScrollProgress` preserves uncertainty after an attempted
+/// mutation. An identity the fresh walk no longer has is
+/// [`CachedElementGone`].
 pub fn scroll_element(
     pid: u32,
     element: &WindowElement,
@@ -6832,52 +7009,48 @@ pub fn scroll_element(
                 )
                 .into(),
             })?;
-            let proxies = target
+            let target_proxies = target
                 .acc
                 .proxies()
                 .await
                 .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let wanted = match direction {
-                "up" => ["scrollup", "scrollbackward"],
-                "left" => ["scrollleft", "scrollbackward"],
-                "right" => ["scrollright", "scrollforward"],
-                _ => ["scrolldown", "scrollforward"],
-            };
-            let mut selected = None;
-            let mut action_proxy = None;
-            if let Ok(action) = proxies.action().await {
-                let count = call(action.n_actions())
-                    .await
-                    .and_then(|result| result.ok())
-                    .unwrap_or(0);
-                for action_index in 0..count {
-                    if let Some(Ok(name)) = call(action.get_name(action_index)).await {
-                        let normalized: String = name
-                            .chars()
-                            .filter(|ch| ch.is_ascii_alphanumeric())
-                            .flat_map(|ch| ch.to_lowercase())
-                            .collect();
-                        if wanted.iter().any(|candidate| *candidate == normalized) {
-                            selected = Some(action_index);
-                            break;
-                        }
+            let target_index = visited
+                .iter()
+                .position(|node| std::ptr::eq(node, target))
+                .expect("target found in this walk");
+            // The element's own directional scroll action, else its Value
+            // (a scroll bar or slider), else the nearest ancestor that scrolls
+            // in that direction: what a wheel turned over the element moves.
+            // Chromium gives a page's controls no scroll actions of their own;
+            // only the document and scrollable regions carry them.
+            let mut host = None;
+            if let Some(found) = directional_scroll_action(&target_proxies, direction).await {
+                host = Some((target_index, target_proxies.clone(), found));
+            } else if !target.has_value {
+                for index in ancestor_chain(&true_parents(&visited), target_index) {
+                    let Some(Ok(proxies)) = call(visited[index].acc.proxies()).await else {
+                        continue;
+                    };
+                    if let Some(found) = directional_scroll_action(&proxies, direction).await {
+                        dlog!(
+                            "scroll_element: element has no scroll route; scrolling ancestor {index}"
+                        );
+                        host = Some((index, proxies, found));
+                        break;
                     }
                 }
-                action_proxy = Some(action);
             }
 
-            if let (Some(action), Some(action_index)) = (action_proxy, selected) {
+            if let Some((host_index, proxies, (action, action_index))) = host {
                 let mut observation = None;
                 if by == cua_driver_contract::ScrollBy::Page && amount > 1 {
+                    // Probe the node that actually scrolls: its descendants
+                    // move relative to its own extents.
                     let component = proxies.component().await?;
-                    let target_index = visited
-                        .iter()
-                        .position(|node| std::ptr::eq(node, target))
-                        .unwrap();
                     let mut probes = Vec::new();
                     // Fix probe identities before dispatch; never replace vanished descendants.
                     for index in
-                        descendant_indices(visited.iter().map(|node| node.depth), target_index)
+                        descendant_indices(visited.iter().map(|node| node.depth), host_index)
                     {
                         if !visited[index].has_component {
                             continue;
@@ -6942,7 +7115,7 @@ pub fn scroll_element(
             }
 
             if target.has_value {
-                let value = proxies
+                let value = target_proxies
                     .value()
                     .await
                     .map_err(|e| anyhow!("Value interface unavailable: {e}"))?;
@@ -6980,7 +7153,8 @@ pub fn scroll_element(
             }
 
             Err(anyhow!(
-                "the element exposes neither directional scroll actions nor Value"
+                "neither the element nor any ancestor exposes a directional scroll action, \
+                 and the element has no Value"
             ))
         },
         || Err(anyhow!("scroll_element timed out for pid {pid}")),
@@ -7622,7 +7796,7 @@ async fn list_options(conn: &AccessibilityConnection, oref: &RawObjectRef) -> Op
             scan.complete = false;
             continue;
         };
-        let Some(Ok(role)) = call(acc.get_role_name()).await else {
+        let Some(Ok(role)) = accessible_role_name(&acc).await else {
             scan.complete = false;
             continue;
         };
@@ -7653,7 +7827,7 @@ async fn list_options(conn: &AccessibilityConnection, oref: &RawObjectRef) -> Op
                 scan.complete = false;
                 continue;
             };
-            let Some(Ok(item_role)) = call(item_acc.get_role_name()).await else {
+            let Some(Ok(item_role)) = accessible_role_name(&item_acc).await else {
                 scan.complete = false;
                 continue;
             };
@@ -7799,7 +7973,7 @@ async fn activate_option(
         Some(Ok(acc)) => acc,
         _ => return Err(anyhow!("option {:?} is gone", option.name)),
     };
-    let role = call(acc.get_role_name())
+    let role = accessible_role_name(&acc)
         .await
         .and_then(|r| r.ok())
         .unwrap_or_default();
@@ -8363,6 +8537,7 @@ fn authoritative_wayland_origin(pid: u32, xid: u64, title: Option<&str>) -> Opti
     }
     crate::wayland::inject_accessibility_offset(pid)
         .or_else(|| crate::wayland::sway_ipc::window_origin_for_pid(pid))
+        .or_else(|| crate::wayland::umbriel_ipc::window_origin_for_pid(pid))
         .or_else(|| {
             (xid != 0)
                 .then(|| crate::wayland::sway_ipc::window_for_id(xid))
@@ -8371,16 +8546,26 @@ fn authoritative_wayland_origin(pid: u32, xid: u64, title: Option<&str>) -> Opti
         })
         .or_else(|| {
             (xid != 0)
+                .then(|| crate::wayland::umbriel_ipc::window_for_id(xid))
+                .flatten()
+                .map(|window| (window.x, window.y))
+        })
+        .or_else(|| {
+            (xid != 0)
                 .then(|| {
-                    crate::wayland::sway_ipc::list_windows().and_then(|_| {
-                        crate::wayland::window_geometry(xid)
-                            .map(|(window_x, window_y, _, _)| (window_x, window_y))
-                    })
+                    crate::wayland::sway_ipc::list_windows()
+                        .map(|_| ())
+                        .or_else(|| crate::wayland::umbriel_ipc::list_windows().map(|_| ()))
+                        .and_then(|()| {
+                            crate::wayland::window_geometry(xid)
+                                .map(|(window_x, window_y, _, _)| (window_x, window_y))
+                        })
                 })
                 .flatten()
         })
         .or_else(|| crate::wayland::shell_helper::window_origin(pid, xid))
         .or_else(|| title.and_then(crate::wayland::sway_ipc::window_origin_for_title))
+        .or_else(|| title.and_then(crate::wayland::umbriel_ipc::window_origin_for_title))
 }
 
 fn prefer_authoritative_wayland_origin(
@@ -10394,6 +10579,10 @@ mod coord_tests {
         assert_eq!(activation_index("checkbox", &uncheck), Some(0));
         assert_eq!(activation_index("toggle button", &check), Some(0));
         assert_eq!(activation_index("toggle button", &uncheck), Some(0));
+        // Chromium exposes only `check` on an unchecked radio button.
+        assert_eq!(activation_index("radio button", &check), Some(0));
+        assert_eq!(activation_index("radio button", &uncheck), Some(0));
+        assert_eq!(activation_index("menu item", &check), None);
         assert_eq!(activation_index("push button", &check), None);
         assert_eq!(activation_index("text", &check), None);
         assert_eq!(activation_index("entry", &uncheck), None);

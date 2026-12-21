@@ -100,7 +100,7 @@ impl TestDaemon {
             command.arg("--no-overlay");
         }
         // Never let a test-owned daemon read the developer's installed-product
-        // state (Computer History admission, config, extensions, ...).
+        // state (config, extensions, ...).
         let state_root = IsolatedStateRoot::for_env(env);
         if state_root.is_none() && !crate::host_state::shares_host_state(env) {
             return None;

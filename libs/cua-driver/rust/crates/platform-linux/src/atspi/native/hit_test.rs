@@ -69,7 +69,7 @@ fn is_row_container_role(role_lower: &str) -> bool {
 const REDIRECT_CHILDREN_CAP: usize = 512;
 
 async fn describe_node(node: &HitNode<'_>) -> PointOwner {
-    let role = call(node.acc.get_role_name())
+    let role = accessible_role_name(&node.acc)
         .await
         .and_then(Result::ok)
         .unwrap_or_default();
@@ -96,7 +96,7 @@ async fn same_named_item_on_chain(
     display: Option<(u32, u32)>,
 ) -> Option<(PointOwner, (i32, i32))> {
     for node in chain.iter().rev().skip(1) {
-        let Some(Ok(role)) = call(node.acc.get_role_name()).await else {
+        let Some(Ok(role)) = accessible_role_name(&node.acc).await else {
             continue;
         };
         if !is_row_container_role(&role.trim().to_ascii_lowercase()) {
@@ -115,7 +115,7 @@ async fn same_named_item_on_chain(
             if child_name != name {
                 continue;
             }
-            let Some(Ok(child_role)) = call(acc.get_role_name()).await else {
+            let Some(Ok(child_role)) = accessible_role_name(&acc).await else {
                 continue;
             };
             if !is_selectable_item_role(&child_role) {

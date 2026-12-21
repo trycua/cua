@@ -16,7 +16,10 @@ use atspi::proxy::proxy_ext::ProxyExt;
 use atspi::{CoordType, State};
 use atspi_connection::AccessibilityConnection;
 
-use super::{accessible_for, app_for_pid, call, runtime, shared_connection, RawObjectRef};
+use super::{
+    accessible_for, accessible_role_name, app_for_pid, call, runtime, shared_connection,
+    RawObjectRef,
+};
 use crate::pointer_shape_map::RoleSample;
 
 /// Budget for resolving a pid's application accessible (cached afterwards).
@@ -62,7 +65,7 @@ fn raw_of(acc: &AccessibleProxy<'_>) -> RawObjectRef {
 }
 
 async fn sample(acc: &AccessibleProxy<'_>, coords: CoordType) -> Option<HitNode> {
-    let role = call(acc.get_role_name()).await?.ok()?;
+    let role = accessible_role_name(acc).await?.ok()?;
     let states = call(acc.get_state()).await.and_then(|r| r.ok());
     let editable = states.is_some_and(|s| s.contains(State::Editable));
     let busy = states.is_some_and(|s| s.contains(State::Busy));

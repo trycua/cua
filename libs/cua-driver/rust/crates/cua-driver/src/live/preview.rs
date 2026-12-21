@@ -8,33 +8,109 @@
 
 use cua_driver_core::protocol::{Request, Response};
 use serde_json::{json, Value};
+#[cfg(test)]
 use std::sync::Arc;
 use tokio::{sync::watch, time::Instant};
 
-const URI: &str = "cua://live/preview";
+pub(super) const URI: &str = "cua://live/preview";
 
-pub struct Frame {
-    pub window: u64,
-    pub sequence: u64,
-    pub repaints: u64,
-    pub at: Instant,
-    pub image: Arc<Value>,
-}
+pub type Frame = cua_driver_core::desktop_state::FrameHandle<Value>;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Demand {
     pub subscribed: bool,
+    pub desktop: bool,
     pub polls: u64,
     pub actor: Option<Instant>,
 }
 
+/// The watch carries ids from the authorized display-only observation,
+/// never titles, arbitrary SDK fields, pixels or another app's focus id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Snapshot {
+    pub focus: Option<u64>,
+    pub modals: Vec<u64>,
+    pub popups: Vec<u64>,
+    pub blocked: bool,
+}
+
+impl Snapshot {
+    fn from_reply(pid: u32, window: u64, data: &Value, focus: Option<u64>) -> Self {
+        let mut state = Self {
+            focus: focus.filter(|id| *id == window),
+            blocked: super::modal_blocks(window, data),
+            ..Self::default()
+        };
+        let children = |key: &str| data[key].as_array().into_iter().flatten();
+        for item in
+            children("dialogs").filter(|w| w["transient_for"] == window && w["modal"] == true)
+        {
+            if item.get("owning_pid").is_none_or(|owner| *owner == pid) {
+                state.modals.extend(item["window_id"].as_u64());
+            }
+        }
+        for item in children("popups").filter(|w| w["pid"] == pid) {
+            state.popups.extend(item["window_id"].as_u64());
+        }
+        for item in children("owned_windows") {
+            let Some(id) = item["window_id"].as_u64() else {
+                continue;
+            };
+            if !super::os::owned_by(pid, id) {
+                continue;
+            }
+            if data["window_enabled"] == false {
+                state.modals.push(id);
+            } else {
+                state.popups.push(id);
+            }
+        }
+        state.modals.sort_unstable();
+        state.popups.sort_unstable();
+        state
+    }
+}
+
 #[derive(Clone)]
 pub struct Publisher {
+    pub(super) state: watch::Sender<Option<Snapshot>>,
     pub latest: watch::Sender<Option<Frame>>,
     pub demand: watch::Sender<Demand>,
 }
 
+impl Publisher {
+    /// Piggyback on an existing camera read. No extra capture or lease.
+    pub(super) async fn observe(&self, driver: &super::Driver, window: u64, data: &Value) {
+        let pid = driver.target.pid;
+        if !self.demand.borrow().desktop || data["pid"] != pid || data["window_id"] != window {
+            return;
+        }
+        let focus = tokio::task::spawn_blocking(move || super::os::focus(pid, window))
+            .await
+            .ok()
+            .flatten();
+        if driver.target.verify().is_err() || !self.demand.borrow().desktop {
+            return;
+        }
+        let next = Snapshot::from_reply(pid, window, data, focus);
+        self.state.send_if_modified(|state| {
+            if state.as_ref() == Some(&next) {
+                return false;
+            }
+            *state = Some(next);
+            true
+        });
+    }
+}
+
+pub(super) enum Update {
+    Preview(Option<Frame>),
+    State(Option<Snapshot>),
+}
+
 pub struct Viewer {
+    state: watch::Receiver<Option<Snapshot>>,
+    pub(super) native: bool,
     #[cfg(feature = "experimental-realtime")]
     pub(super) push: bool,
     latest: watch::Receiver<Option<Frame>>,
@@ -51,13 +127,17 @@ pub fn resource() -> Value {
 
 pub fn channel() -> (Publisher, Viewer) {
     let (frames, latest) = watch::channel(None);
+    let (snapshots, state) = watch::channel(None);
     let demand = watch::Sender::new(Demand::default());
     (
         Publisher {
+            state: snapshots,
             latest: frames,
             demand: demand.clone(),
         },
         Viewer {
+            native: false,
+            state,
             latest,
             demand,
             #[cfg(feature = "experimental-realtime")]
@@ -67,26 +147,44 @@ pub fn channel() -> (Publisher, Viewer) {
 }
 
 impl Viewer {
-    pub async fn notification(&mut self) -> Value {
-        // Release the watch read lock before waiting. Actor checks also write demand.
-        let subscribed = self.demand.borrow().subscribed;
-        if !subscribed || self.latest.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
+    pub fn streaming(&self) -> bool {
         #[cfg(feature = "experimental-realtime")]
         if self.push {
-            if let Some(frame) = self.latest.borrow().as_ref() {
-                return json!({"jsonrpc":"2.0","method":"notifications/cua/frame",
-                    "params":{"window":frame.window,"sequence":frame.sequence,
-                    "display_only":true,"image":frame.image.as_ref()}});
-            }
+            return true;
         }
-        json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":URI}})
+        self.demand.borrow().desktop
+    }
+
+    /// Only consume snapshots during a native watch. Push, subscribe
+    /// and unwatch share the same demand, including during a turn.
+    pub(super) async fn notification(&mut self) -> Update {
+        let demand = *self.demand.borrow();
+        tokio::select! {
+            Ok(()) = self.state.changed(), if demand.desktop =>
+                Update::State(self.state.borrow_and_update().clone()),
+            Ok(()) = self.latest.changed(), if demand.subscribed =>
+                Update::Preview(self.streaming().then(|| self.latest.borrow_and_update().clone()).flatten()),
+            else => std::future::pending().await,
+        }
     }
 
     pub fn request(&mut self, req: &Request, id: Value) -> Response {
         let method = req.method.as_str();
         match method {
+            "desktop/watch" | "desktop/unwatch" if self.native => {
+                let watch = method == "desktop/watch";
+                #[cfg(feature = "experimental-realtime")]
+                {
+                    self.push = false;
+                }
+                self.demand.send_modify(|d| {
+                    d.desktop = watch;
+                    d.subscribed = watch;
+                });
+                self.latest.borrow_and_update();
+                self.state.borrow_and_update();
+                return Response::ok(id, json!({"watching":watch}));
+            }
             "resources/list" => return Response::ok(id, json!({"resources":[resource()]})),
             "resources/templates/list" => return Response::ok(id, json!({"resourceTemplates":[]})),
             "resources/read" | "resources/subscribe" | "resources/unsubscribe" => (),
@@ -113,9 +211,10 @@ impl Viewer {
                 self.push = method == "resources/subscribe" && wants_push;
             }
             self.demand.send_if_modified(|d| {
-                let before = d.subscribed;
+                let before = (d.subscribed, d.desktop);
                 d.subscribed = method == "resources/subscribe";
-                d.subscribed != before
+                d.desktop = false;
+                (d.subscribed, d.desktop) != before
             });
             self.latest.borrow_and_update();
             return Response::ok(id, json!({}));
@@ -136,7 +235,7 @@ impl Viewer {
         Response::ok(
             id,
             json!({"contents":[{
-                "uri":URI, "mimeType":frame.image["mimeType"], "blob":frame.image["data"],
+                "uri":URI, "mimeType":frame.payload["mimeType"], "blob":frame.payload["data"],
                 "_meta":{"window":frame.window,"sequence":frame.sequence,"repaints":frame.repaints,
                     "age_ms":frame.at.elapsed().as_millis(),"display_only":true}
             }]}),
@@ -147,6 +246,59 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreign_modals_interrupt_without_exposing_foreign_ids() {
+        let data = json!({
+            "dialogs":[
+                {"window_id":8,"modal":true,"transient_for":7},
+                {"window_id":91,"modal":true,"transient_for":7,"owning_pid":77},
+                {"window_id":92,"modal":true,"transient_for":8}
+            ],
+            "popups":[{"window_id":4,"pid":42},{"window_id":93,"pid":77}]
+        });
+        let state = Snapshot::from_reply(42, 7, &data, Some(99));
+        assert_eq!(state.focus, None);
+        assert_eq!(state.modals, vec![8]);
+        assert_eq!(state.popups, vec![4]);
+        assert!(state.blocked);
+        let foreign = json!({"dialogs":[data["dialogs"][1]]});
+        let state = Snapshot::from_reply(42, 7, &foreign, Some(7));
+        assert_eq!(state.focus, Some(7));
+        assert!(state.modals.is_empty() && state.blocked);
+    }
+
+    #[test]
+    fn a_watch_cannot_select_a_target_or_renew_the_actor() {
+        let (publisher, mut viewer) = channel();
+        assert!(rpc(&mut viewer, "desktop/watch", URI)
+            .get("error")
+            .is_some());
+        viewer.native = true;
+        assert_eq!(
+            rpc(&mut viewer, "desktop/watch", URI)["result"]["watching"],
+            true
+        );
+        assert!(publisher.demand.borrow().desktop);
+        assert_eq!(publisher.demand.borrow().actor, None);
+        assert!(publisher.latest.borrow().is_none());
+        rpc(&mut viewer, "desktop/unwatch", URI);
+        assert!(!publisher.demand.borrow().subscribed);
+    }
+
+    #[tokio::test]
+    async fn pending_state_is_discarded_after_unwatch() {
+        let (publisher, mut viewer) = channel();
+        viewer.native = true;
+        rpc(&mut viewer, "desktop/watch", URI);
+        publisher.state.send_replace(Some(Snapshot::default()));
+        rpc(&mut viewer, "desktop/unwatch", URI);
+        publisher.state.send_replace(Some(Snapshot::default()));
+        rpc(&mut viewer, "resources/subscribe", URI);
+        publisher.latest.send_replace(None);
+        assert!(matches!(viewer.notification().await, Update::Preview(None)));
+        assert!(viewer.state.has_changed().unwrap());
+    }
 
     fn rpc(viewer: &mut Viewer, method: &str, uri: &str) -> Value {
         let req: Request = serde_json::from_value(json!({
@@ -168,14 +320,14 @@ mod tests {
             window: 7,
             sequence: 4,
             repaints: 6,
-            at: Instant::now(),
-            image: Arc::new(json!({"data":"abc"})),
+            at: Instant::now().into_std(),
+            payload: Arc::new(json!({"data":"abc"})),
         }));
-        assert_eq!(
-            viewer.notification().await,
-            json!({"jsonrpc":"2.0","method":"notifications/cua/frame",
-            "params":{"window":7,"sequence":4,"image":{"data":"abc"},"display_only":true}})
-        );
+        let Update::Preview(Some(frame)) = viewer.notification().await else {
+            panic!("missing pushed frame")
+        };
+        assert_eq!((frame.window, frame.sequence), (7, 4));
+        assert_eq!(*frame.payload, json!({"data":"abc"}));
         let mut unsubscribe = req;
         unsubscribe.method = "resources/unsubscribe".into();
         viewer.request(&unsubscribe, json!(2));
@@ -210,15 +362,11 @@ mod tests {
                 window: 13,
                 sequence: n,
                 repaints: n * 2,
-                at: Instant::now(),
-                image: Arc::new(json!({"mimeType":"image/png","data":n.to_string()})),
+                at: Instant::now().into_std(),
+                payload: Arc::new(json!({"mimeType":"image/png","data":n.to_string()})),
             }));
         }
-        let notice = viewer.notification().await;
-        assert_eq!(
-            notice,
-            json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":URI}})
-        );
+        assert!(matches!(viewer.notification().await, Update::Preview(None)));
         let reply = rpc(&mut viewer, "resources/read", URI);
         let image = &reply["result"]["contents"][0];
         assert_eq!(image["blob"], "100");

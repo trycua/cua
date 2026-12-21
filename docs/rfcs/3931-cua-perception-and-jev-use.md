@@ -196,9 +196,8 @@ an equivalent affirmative signal. It cannot be used as proof that screenshot
 coordinates remain current or that their transform is still the one an action
 will use.
 
-The old `capture_mode="som"` value is a deprecated ignored compatibility alias;
-Driver now returns its tree and screenshot independently of that value. The
-current Python `cua-som` package and OmniParser loop live under
+Driver returns a tree and a screenshot by default. The Python `cua-som`
+package and OmniParser loop live under
 `cua-agent[omni]`, outside Driver capture. There is no generic installed-
 extension lifecycle, retained screenshot capture registry, or portable
 `parse_visual_regions` contract today.
@@ -535,7 +534,7 @@ artifact provenance visible before installation.
 ### Replace the external `cua-agent[omni]` / `cua-som` path immediately
 
 Existing agent users have a working Python OmniParser path with different
-dependencies and behavior. It is not a Driver capture mode. Immediate
+dependencies and behavior. Immediate
 replacement would turn a new contract into an unmeasured migration. Both paths
 remain available until separate evidence and review justify a deprecation.
 

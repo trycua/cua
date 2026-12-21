@@ -38,17 +38,13 @@ impl Tool for SetConfigTool {
             description: "Write a setting into the persistent driver config. Values take \
                 effect immediately. Pass each setting as its own field.\n\n\
                 Known keys:\n\
-                - `capture_mode` (string: `vision` | `ax` | `som`) — DEPRECATED and ignored; \
-                  `get_window_state` always returns both the UIA tree and a screenshot. Still \
-                  accepted/persisted for back-compat but has no effect.\n\
                 - `max_image_dimension` (integer)\n\
                 - `cursor.motion.style`, `cursor.motion.timing`, `cursor.motion.effects.<name>` (`on`, `off`, or `default`) — saved default cursor motion for sessions started afterwards. `cursor.motion: \"default\"` clears every saved cursor motion default.\n\
                 - `cursor.badges` (`minimal` default, `verbose`, or `off`) — agent cursor badge; applies to every cursor at once.\n\
-                - `cursor.float` (float at rest and while moving), `cursor.halo` (soft glow): `on` (default), `off`, or `default`. `cursor.rotate`: `heading` (default), `lean`, `off`, or `default`. All apply to every cursor at once. The cursor never draws action marks (`cursor.marks` is retired and ignored).\n\
+                - `cursor.float` (float at rest and while moving), `cursor.halo` (soft glow): `on` (default), `off`, or `default`. `cursor.rotate`: `heading` (default), `lean`, `off`, or `default`. All apply to every cursor at once.\n\
                 - `get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` (1 to 25), or `0` to clear — saved defaults for `get_window_state` reads that omit the argument and pass no `query` or `full_output`. A per-call argument always wins. Applies to every session at once.\n\n\
                 Returns the full updated config in the same shape as `get_config`.".into(),
             input_schema: with_cursor_motion_config_properties(json!({"type":"object","properties":{
-                "capture_mode":{"type":"string","enum":["ax","vision"],"description":"DEPRECATED and ignored — get_window_state always returns both the UIA tree and a screenshot. Still accepted/persisted for back-compat but has no effect. (\"som\"/\"screenshot\" still decode as deprecated aliases.)"},
                 "max_image_dimension":{"type":"integer","description":"Max dimension for screenshot resizing (0 = no limit)."},
                 "fast_path": cua_driver_core::fast_path::wire::config_schema()
             },"additionalProperties":false})),
@@ -56,16 +52,6 @@ impl Tool for SetConfigTool {
         })
     }
     async fn invoke(&self, args: Value) -> ToolResult {
-        if args.get("capture_scope").is_some() {
-            return ToolResult::error(
-                "config key 'capture_scope' is retired; select a window or desktop target on each action",
-            )
-            .with_structured(json!({
-                "code": "config_key_retired",
-                "key": "capture_scope",
-                "replacement": "action.target",
-            }));
-        }
         if let Err(message) = cua_driver_core::walk_defaults::check_config_args(
             &args,
             super::get_window_state::WALK_LIMITS,
@@ -96,16 +82,6 @@ impl Tool for SetConfigTool {
             || badge_key.is_some()
             || !option_keys.is_empty()
             || !walk_keys.is_empty();
-        if let Some(mode) = args.get("capture_mode").and_then(|v| v.as_str()) {
-            cfg.capture_mode = mode.to_owned();
-            if let Err(e) = cua_driver_core::config_file::write_config_key(
-                "capture_mode",
-                Value::String(mode.to_owned()),
-            ) {
-                tracing::warn!("set_config: failed to persist capture_mode: {e}");
-            }
-            applied = true;
-        }
         if let Some(dim) = args.get("max_image_dimension").and_then(|v| v.as_u64()) {
             cfg.max_image_dimension = dim as u32;
             if let Err(e) = cua_driver_core::config_file::write_config_key(
@@ -138,7 +114,6 @@ impl Tool for SetConfigTool {
             "version":             env!("CARGO_PKG_VERSION"),
             "source_sha":          option_env!("CUA_DRIVER_SOURCE_SHA"),
             "platform":            "windows",
-            "capture_mode":        cfg.capture_mode,
             "max_image_dimension": cfg.max_image_dimension,
             "get_window_state":    cua_driver_core::walk_defaults::config_json(super::get_window_state::WALK_LIMITS),
             "agent_cursor":        { "enabled": cursor_enabled },

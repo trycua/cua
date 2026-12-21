@@ -15,8 +15,6 @@ async-trait = "0.1"
 cua-driver-core = { path = "../cua-driver-core" }
 cua-driver-contract = { path = "../cua-driver-contract" }
 cursor-overlay = { path = "../cursor-overlay" }
-zeroize = { workspace = true }
-getrandom = { workspace = true }
 # IndexMap gives the keyed cursor render collection deterministic
 # insertion-ordered iteration = stable per-session cursor z-order frame to
 # frame (mirrors platform-macos's per-session overlay).
@@ -25,7 +23,7 @@ tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 clipboard-rs = "0.3.5"
-cua-driver-core = { path = "../cua-driver-core", features = ["keyring"] }
+cua-driver-core = { path = "../cua-driver-core" }
 image = { workspace = true }
 windows = { version = "0.61", features = [
     "Win32_Foundation",

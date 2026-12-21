@@ -24,7 +24,7 @@ fn background_invoke_menu_never_eats_the_users_keystrokes() {
     let dir = tempfile::tempdir().unwrap();
     let menu = Fixture::start(GTK_FIXTURE, &["menu"], dir.path(), "cua-honesty-gtk-menu");
     let user = Fixture::start(GTK_FIXTURE, &["user"], dir.path(), "cua-honesty-user-menu");
-    let registry = platform_linux::tools::build_registry(false);
+    let registry = platform_linux::tools::build_registry();
     let rt = runtime();
     for _ in 0..3 {
         user.activate();

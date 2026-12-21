@@ -234,6 +234,60 @@ async fn every_step_but_the_last_is_paced_as_a_batched_step() {
     );
 }
 
+#[tokio::test]
+async fn live_receipts_survive_dispatch_without_changing_the_step_report() {
+    let harness = Harness::new();
+    let args = json!({"steps":[{"set_value":{"pid":43,"window_id":7,"value":"new"}}]});
+    let plain = harness.run(args.clone()).await;
+    let (observed, receipt) = super::with_step_result(async {
+        let dispatch = crate::desktop_state::Dispatch::current();
+        tokio::spawn(dispatch.scope(async move { harness.run(args).await }))
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(text(&observed), text(&plain));
+    assert_eq!(observed.structured_content, plain.structured_content);
+    let receipt = receipt.unwrap();
+    assert_eq!(
+        receipt.effect,
+        cua_driver_contract::ActionEffect::Unverifiable
+    );
+    assert_eq!(
+        receipt.committed,
+        Some(cua_driver_contract::ActionCommit::Unproven)
+    );
+    assert!(receipt.summary.is_none());
+    assert!(crate::desktop_state::Dispatch::current()
+        .step_result
+        .is_none());
+}
+
+#[tokio::test]
+async fn an_observer_survives_one_step_batches_without_changing_the_wire_call() {
+    use crate::step_pacing::StepPacing::{Batched, Single};
+    let harness = Harness::new();
+    let args = json!({"steps":[{"press_key":{"pid":43,"window_id":7}}]});
+    crate::window_observation::with_observer(async {
+        for _ in 0..4 {
+            let result = harness.run(args.clone()).await;
+            assert_ne!(result.is_error, Some(true), "{}", text(&result));
+            assert!(harness.last("press_key").get("post_action_wait").is_none());
+        }
+    })
+    .await;
+    let result = harness.run(args).await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let actual: Vec<_> = harness
+        .pacings
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, pacing)| *pacing)
+        .collect();
+    assert_eq!(actual, [Batched, Batched, Batched, Batched, Single]);
+}
+
 /// #5617: a step names a window id above 2^53 - 1 by the decimal string the
 /// MCP boundary emitted for it; the step and the end observation of that
 /// window both run against the exact `u64`.
@@ -506,9 +560,9 @@ async fn the_batch_itself_needs_the_manifest_to_allow_it() {
 
 #[cfg(feature = "yaml")]
 #[tokio::test]
-async fn a_manifest_that_allows_run_actions_allows_run_steps() {
+async fn a_manifest_that_allows_a_batch_still_checks_each_step() {
     let harness = Harness::new();
-    let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_actions, click]\n";
+    let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_steps, click]\n";
     let result = harness
         .registry
         .invoke_with_context(

@@ -12,6 +12,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::{ClickButton, DragInput};
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -49,35 +50,15 @@ const DELIVERY_MODE_DESCRIPTION: &str = "Window-scoped drag on macOS: \"backgrou
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "drag".into(),
-        description:
-            "Press-drag-release gesture from (from_x, from_y) to (to_x, to_y) in \
-             window-local screenshot pixels — the same space get_window_state returns. \
-             Top-left origin of the target's window.\n\n\
-             Use for: marquee/lasso selection, drag-and-drop, resizing via a handle, \
-             scrubbing a slider, repositioning a panel.\n\n\
-             `duration_ms` (default 500) is the wall-clock budget for the path between \
-             mouse-down and mouse-up; `steps` (default 20) is the number of intermediate \
-             mouseDragged events linearly interpolated along the path. Increase both for \
-             slower, more human drags; decrease for snap gestures.\n\n\
-             `modifier` keys (cmd/shift/option/ctrl) are held across the entire gesture.\n\n\
-             When `from_zoom` is true, coordinates are in the last zoom image for this \
-             pid; the driver maps them back to window coordinates before dispatching.\n\n\
-             A window-scoped drag (pid + window_id) runs in the background by default: \
-             the gesture is posted to that window, the real pointer does not move, and the \
-             user's frontmost window keeps focus. It works for controls that follow the \
-             drag events: sliders, canvases, and pointer-event widgets on web pages in \
-             Chrome. In an Electron window the driver sends the gesture from the app's \
-             main process, so pointer-capture widgets and HTML5 drag and drop also drop \
-             there. Elsewhere, a drag that starts a macOS drag-and-drop session (reordering a list \
-             by drag and drop, moving a file) holds the drop point until the session ends \
-             there. If the session is still open after that, the drop did not land and the \
-             result is background_unavailable with reason drag_and_drop_session. For a page in a browser \
-             tab already bound with get_browser_state, browser_pointer action:\"drag\" \
-             drives the same gesture through CDP with page refs. The result is not \
-             driver-verified: confirm with a screenshot or the accessibility tree, and only \
-             if nothing changed retry with delivery_mode:\"foreground\", which briefly \
-             fronts the window and moves the physical pointer."
-            .into(),
+        description: "Drag between window screenshot points. Use from_zoom:true for zoom pixels. Modifiers stay \
+            held. Increase duration_ms and steps for a slower, smoother drag.\n\
+            \n\
+            Background window drags leave the physical pointer and frontmost window in place. Electron \
+            uses the app’s main process for pointer capture and HTML5 drops. An unresolved native drag \
+            session returns background_unavailable (drag_and_drop_session). For an already bound \
+            browser tab use browser_pointer with action:\"drag\" and page refs. Check the image or AX \
+            tree before retrying. Retry in foreground only if nothing changed. This fronts the window \
+            and moves the physical pointer.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "required": ["from_x", "from_y", "to_x", "to_y"],
@@ -173,7 +154,7 @@ impl Tool for DragTool {
                 cursor_overlay::OverlayCommand::SetPressed(true),
             );
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::mouse::drag_at_xy_foreground_observed(
                     prompt,
@@ -385,24 +366,24 @@ impl Tool for DragTool {
         let _key_focus = if fg {
             None
         } else {
-            tokio::task::spawn_blocking(move || crate::key_focus_guard::protect(pid))
+            spawn_blocking(move || crate::key_focus_guard::protect(pid))
                 .await
                 .ok()
                 .flatten()
         };
         let prior_key_wid = match prior_front {
-            Some(prior) if !fg && prior != pid => tokio::task::spawn_blocking(move || {
-                crate::input::skylight::key_window_of_pid(prior)
-            })
-            .await
-            .ok()
-            .flatten(),
+            Some(prior) if !fg && prior != pid => {
+                spawn_blocking(move || crate::input::skylight::key_window_of_pid(prior))
+                    .await
+                    .ok()
+                    .flatten()
+            }
             _ => None,
         };
         let focus_without_raise = if fg {
             false
         } else {
-            match tokio::task::spawn_blocking(move || {
+            match spawn_blocking(move || {
                 crate::input::mouse::prepare_background_pixel_click(pid, wid)
             })
             .await
@@ -441,7 +422,7 @@ impl Tool for DragTool {
             prior_front,
             "drag.CGEvent",
             || async move {
-                tokio::task::spawn_blocking(move || -> anyhow::Result<BackgroundDrag> {
+                spawn_blocking(move || -> anyhow::Result<BackgroundDrag> {
                     let m: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
                     let observe = move |x: f64, y: f64| {
                         crate::cursor::overlay::send_command(
@@ -641,7 +622,7 @@ impl DragTool {
         wid: u32,
         prior_front: Option<i32>,
     ) -> ToolResult {
-        let pointer_before = tokio::task::spawn_blocking(super::cursor_tools::pointer_location)
+        let pointer_before = spawn_blocking(super::cursor_tools::pointer_location)
             .await
             .ok()
             .flatten();
@@ -660,11 +641,9 @@ impl DragTool {
         // drop has finished, see `await_drag_session_end`); this step promised
         // to hand it back, so put it where the user left it.
         if let Some((x, y)) = pointer_before {
-            let _ =
-                tokio::task::spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y))
-                    .await;
+            let _ = spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y)).await;
         }
-        let pointer_after = tokio::task::spawn_blocking(super::cursor_tools::pointer_location)
+        let pointer_after = spawn_blocking(super::cursor_tools::pointer_location)
             .await
             .ok()
             .flatten();

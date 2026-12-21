@@ -32,7 +32,6 @@ pub const MAX_HOVER_DWELL_MS: u64 = 5_000;
 /// After the first new popup is seen, wait this long for it to finish
 /// painting before reading it.
 const POPUP_PAINT_SETTLE: Duration = Duration::from_millis(150);
-const HOVER_POLL: Duration = Duration::from_millis(40);
 /// Largest tooltip crop returned, in pixels per side.
 const MAX_CROP_SIDE: u32 = 640;
 /// Suffix of the cursor key under which a session's hover master pair lives.
@@ -122,11 +121,7 @@ fn ensure_hover_master(key: &str) -> Result<MasterPointerIds> {
             bail!("XInput 2.3 is not available (XIQueryVersion status {rc})");
         }
         let base = master_pointer_name(key);
-        let pair = if MasterMode::current().takes_from_pool() {
-            claim_master_pair(display, &base)?
-        } else {
-            add_master_pair(display, &base)?
-        };
+        let pair = MasterEvents::Core.take(display, &base)?;
         let ids = MasterPointerIds {
             pointer_id: pair.pointer_id,
             keyboard_id: pair.keyboard_id,
@@ -174,20 +169,23 @@ fn dwell_and_observe(
     (x, y): (i32, i32),
     dwell: Duration,
 ) -> (PointerEffect, Vec<HoverPopup>, u64) {
+    use cua_driver_core::desktop_state::desktop;
     let started = Instant::now();
-    let mut popup_seen: Option<Instant> = None;
-    loop {
-        let waited = started.elapsed();
-        if waited >= dwell {
-            break;
-        }
-        if popup_seen.is_none() && !hover_popups(popups_before, mapped_popups(display)).is_empty() {
-            popup_seen = Some(Instant::now());
-        }
-        if popup_seen.is_some_and(|seen| seen.elapsed() >= POPUP_PAINT_SETTLE) {
-            break;
-        }
-        sleep(HOVER_POLL.min(dwell - waited));
+    let end = crate::interaction::operation_deadline(dwell);
+    // A hover can reveal a popup before the first read. Subscribe before
+    // checking and always inspect the final state if the WM was silent.
+    let mut popup = None;
+    desktop().confirm(end, || {
+        popup = hover_popups(popups_before, mapped_popups(display))
+            .first()
+            .map(|p| p.window);
+        popup.is_some()
+    });
+    if let Some(id) = popup {
+        let since = desktop().snapshot().sequence;
+        desktop().until(end.min(Instant::now() + POPUP_PAINT_SETTLE), |s| {
+            s.paint.filter(|&(window, seq)| window == id && seq > since)
+        });
     }
     let dwelled_ms = started.elapsed().as_millis() as u64;
     let effect = pointer_effect(
@@ -226,12 +224,12 @@ pub fn send_virtual_pointer_hover(
     let saved_focus = save_focus_state(display);
     let core_before = core_pointer_position(display);
     let result = (|| -> Result<HoverObservation> {
-        let window = hover.target_window as x11::xlib::Window;
-        match occluding_window(display, window, hover.x, hover.y)? {
-            PointCover::Clear | PointCover::SameApp(_) => {}
-            PointCover::Occluded(occluded) => return Err(occluded.into()),
-            PointCover::Outside(outside) => return Err(outside.into()),
-        }
+        check_point(
+            &probe_after_sync(display)?,
+            hover.target_window,
+            hover.x,
+            hover.y,
+        )?;
         let ids = ensure_hover_master(&key)?;
         // Baselines come before ANY motion: the approach below can already
         // reveal a hover-only control.

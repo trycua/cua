@@ -1,18 +1,12 @@
 #!/usr/bin/env bash
 # _install-rust.sh — private helper invoked by libs/cua-driver/scripts/install.sh
-# (the canonical user-facing installer) for the default Rust implementation.
-# Not intended for direct
-# invocation; user-facing one-liners always go through the parent
-# install.sh, which forwards args + sets up the lockfile.
+# (the canonical user-facing installer).
 #
 # Downloads the latest cua-driver-rs release tarball from GitHub Releases
 # and drops the binary into ~/.local/bin (or a path given via --bin-dir /
 # CUA_DRIVER_RS_INSTALL_DIR). Sudo-free.
 #
-# This is the cross-platform cua-driver implementation for macOS / Linux /
-# Windows via WSL or git-bash. The retired Swift implementation (macOS
-# only) still ships separately under tag prefix `cua-driver-v*`; this
-# helper is hard-pinned to `cua-driver-rs-v*` and will never pick it up.
+# Use the Rust release tag prefix on macOS, Linux and Windows via WSL or Git Bash.
 #
 # Canonical user-facing invocation (forwards here by default):
 #   /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
@@ -52,7 +46,6 @@
 #                                        pin an exact nightly release
 #   CUA_DRIVER_RS_INSTALL_DIR=PATH       same as --bin-dir; sets the visible
 #                                        binary location
-#   CUA_DRIVER_RS_BIN_DIR=PATH           legacy alias for INSTALL_DIR
 #   CUA_DRIVER_RS_HOME=PATH              package home for versioned installs
 #                                        (default ~/.cua-driver). Holds
 #                                        packages/releases/<v>-<target>/ and
@@ -151,16 +144,7 @@ RELEASE_DOWNLOAD_BASE="${RELEASE_DOWNLOAD_BASE%/}"
 BINARY_NAME="cua-driver"
 TAG_PREFIX="cua-driver-rs-v"
 NIGHTLY_TAG_PREFIX="nightly-cua-driver-rs-v"
-# CUA_DRIVER_RS_INSTALL_DIR is the documented name; CUA_DRIVER_RS_BIN_DIR is
-# the legacy alias kept for users with the old env in their shell rc.
-BIN_DIR="${CUA_DRIVER_RS_INSTALL_DIR:-${CUA_DRIVER_RS_BIN_DIR:-$HOME/.local/bin}}"
-# Canonical home is ~/.cua-driver (renamed from ~/.cua-driver-rs in v0.2.16 /
-# PR #1644). The local installer (_install-local-rust.sh) and the runtime
-# already default here; this release installer was missed in that rename and
-# kept writing to the legacy ~/.cua-driver-rs, which is the root cause of the
-# install collision (release wrote one home, install-local + runtime used the
-# other). Reconcile the default here, keep accepting the CUA_DRIVER_RS_HOME
-# override for back-compat, and sweep the stale legacy dir post-install below.
+BIN_DIR="${CUA_DRIVER_RS_INSTALL_DIR:-$HOME/.local/bin}"
 HOME_DIR="${CUA_DRIVER_RS_HOME:-$HOME/.cua-driver}"
 # Pre-v0.2.16 home this installer used to write to. Swept after the new
 # install is staged so a single rooted home (~/.cua-driver) is left behind.
@@ -190,7 +174,12 @@ APP_DEST="/Applications/$APP_NAME"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --bin-dir) BIN_DIR="$2"; shift 2 ;;
+        --bin-dir)
+            if [[ -z "${2:-}" || "${2:0:1}" == "-" ]]; then
+                printf 'error: --bin-dir requires a value\n' >&2
+                exit 2
+            fi
+            BIN_DIR="$2"; shift 2 ;;
         --bin-dir=*) BIN_DIR="${1#*=}"; shift ;;
         --no-modify-path) NO_MODIFY_PATH=1; shift ;;
         --channel)
@@ -200,7 +189,8 @@ while [[ $# -gt 0 ]]; do
         --require-signature) REQUIRE_SIGNATURE=1; shift ;;
         --no-connect) NO_CONNECT=1; shift ;;
         --no-test) NO_TEST=1; shift ;;
-        *) shift ;;
+        --) shift ;;
+        *) printf 'error: unknown option: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
 
@@ -777,7 +767,7 @@ done
 # asset — see the recovery at the download step below.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-CUA_DRIVER_RS_BAKED_VERSION="0.77.0" # published-installer-version
+CUA_DRIVER_RS_BAKED_VERSION="0.82.0" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a macOS archive published unsigned) are
@@ -1029,17 +1019,19 @@ print_downgrade_notice() {
 
 # Tarball selection:
 #
-# macOS — fetch the directory tarball (cua-driver-rs-vN-darwin-universal.tar.gz).
-#   The directory layout includes `CuaDriver.app/` alongside the bare
-#   binary, which we need to install into /Applications so the TCC
-#   auto-relaunch path in `cua-driver-rs mcp` can launch the installed
-#   `com.trycua.driver` app by its exact path. The
-#   directory variant carries the same universal binary as the
-#   bare-binary tarball, so users on both Apple Silicon and Intel
-#   get a working install from one download.
+# Prefer the slim architecture-matched CLI archive (`*-<label>-cli.tar.gz`):
+#   macOS — single-arch signed/notarized `CuaDriver.app/` + notices (omits the
+#     SDK dylib, Node addon, duplicate bare CLI binary, and unused CPU arch).
+#   Linux — standalone `cua-driver`, `cua-cursor-theme`, `wayland-helper`, and
+#     notices (omits the SDK library, Node addon, and ABI header).
 #
-# Linux / Windows-via-WSL — use the bare-binary tarball. No bundle on
-#   these platforms, no TCC, no need to unpack a directory.
+# When the slim archive returns HTTP 404 (historical releases before slim
+# packaging, or mirrors carrying only legacy assets), fall back to the legacy
+# tarball: `darwin-universal.tar.gz` on macOS, `<label>-binary.tar.gz` on Linux.
+release_cli_tarball_name() {
+    printf 'cua-driver-rs-%s-%s-cli.tar.gz' "$1" "$LABEL"
+}
+
 release_tarball_name() {
     case "$LABEL" in
         darwin-*) printf 'cua-driver-rs-%s-darwin-universal.tar.gz' "$1" ;;
@@ -1086,18 +1078,39 @@ fetch_release_url() {
     done
 }
 
-# Fetches one release tarball into $TMP_DIR. A confirmed HTTP 404 returns 44;
-# every other failure returns 1 after fetch_release_url's retries. This
-# distinction is load-bearing: only a missing baked asset may trigger release
-# fallback. A timeout, TLS failure, rate limit, or server error must never
-# silently install an older version.
+# Fetches one release tarball into $TMP_DIR, preferring the slim `-cli` asset
+# and falling back to the legacy asset ONLY on a confirmed HTTP 404. Sets
+# DOWNLOADED_TARBALL to the filename that landed in $TMP_DIR. A confirmed
+# HTTP 404 for both candidates returns 44; every other failure returns 1 after
+# fetch_release_url's retries. This distinction is load-bearing: only a
+# missing asset may trigger fallback. A timeout, TLS failure, rate limit, or
+# server error must never silently install a different asset or older version.
 download_release_tarball() {
-    local version="$1" tarball url status=0
-    tarball="$(release_tarball_name "$version")"
-    url="$RELEASE_DOWNLOAD_BASE/${TAG}/$tarball"
+    local version="$1" cli_tarball legacy_tarball url status=0
+    DOWNLOADED_TARBALL=""
+    cli_tarball="$(release_cli_tarball_name "$version")"
+    url="$RELEASE_DOWNLOAD_BASE/${TAG}/$cli_tarball"
     log "downloading $url"
-    fetch_release_url "$url" "$TMP_DIR/$tarball" || status=$?
-    (( status == 0 || status == 44 )) && return "$status"
+    fetch_release_url "$url" "$TMP_DIR/$cli_tarball" || status=$?
+    if (( status == 0 )); then
+        DOWNLOADED_TARBALL="$cli_tarball"
+        return 0
+    fi
+    if (( status != 44 )); then
+        err "download failed after $RELEASE_ATTEMPTS attempt(s) (HTTP ${RELEASE_HTTP_CODE:-unknown}, curl exit $RELEASE_CURL_STATUS); refusing to fall back to an older release"
+        return 1
+    fi
+
+    legacy_tarball="$(release_tarball_name "$version")"
+    url="$RELEASE_DOWNLOAD_BASE/${TAG}/$legacy_tarball"
+    log "slim archive unavailable (HTTP 404); downloading $url"
+    status=0
+    fetch_release_url "$url" "$TMP_DIR/$legacy_tarball" || status=$?
+    if (( status == 0 )); then
+        DOWNLOADED_TARBALL="$legacy_tarball"
+        return 0
+    fi
+    (( status == 44 )) && return 44
     err "download failed after $RELEASE_ATTEMPTS attempt(s) (HTTP ${RELEASE_HTTP_CODE:-unknown}, curl exit $RELEASE_CURL_STATUS); refusing to fall back to an older release"
     return 1
 }
@@ -1256,7 +1269,7 @@ if (( DOWNLOAD_STATUS != 0 )); then
         exit 1
     fi
 fi
-TARBALL="$(release_tarball_name "$VERSION")"
+TARBALL="${DOWNLOADED_TARBALL:-$(release_tarball_name "$VERSION")}"
 verify_release_tarball "$VERSION" "$TARBALL"
 print_downgrade_notice
 
@@ -1264,22 +1277,33 @@ log "extracting"
 tar -xzf "$TMP_DIR/$TARBALL" -C "$TMP_DIR"
 
 # Layout detection:
-#   macOS dir tarball expands to:
+#   macOS slim CLI tarball expands to:
+#     cua-driver-rs-${VERSION}-${LABEL}-cli/
+#       ├── CuaDriver.app/     (single-arch signed/notarized bundle)
+#       ├── LICENSE
+#       └── THIRD_PARTY_NOTICES.md
+#   macOS legacy dir tarball expands to:
 #     cua-driver-rs-${VERSION}-darwin-universal/
 #       ├── cua-driver           (bare universal binary)
 #       ├── CuaDriver.app/     (minimal bundle; copy of the same binary
 #       │                         lives at Contents/MacOS/cua-driver)
 #       ├── LICENSE
 #       └── THIRD_PARTY_NOTICES.md
-#   Linux bare-runtime tarball expands to:
-#     cua-driver and libcua_driver_sdk.so at the archive root. The installer
-#     consumes the CLI; SDK packaging consumes the colocated library.
+#   Linux slim CLI and legacy bare-runtime tarballs expand to archive root:
+#     cua-driver, cua-cursor-theme, and wayland-helper/ at the root.
 case "$LABEL" in
     darwin-*)
-        STAGE="cua-driver-rs-${VERSION}-darwin-universal"
-        SRC="$TMP_DIR/$STAGE/$BINARY_NAME"
-        SRC_THEME="$TMP_DIR/$STAGE/cua-cursor-theme"
-        SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
+        if [[ "$TARBALL" == *-cli.tar.gz ]]; then
+            STAGE="cua-driver-rs-${VERSION}-${LABEL}-cli"
+            SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
+            SRC="$SRC_APP/Contents/MacOS/$BINARY_NAME"
+            SRC_THEME="$SRC_APP/Contents/MacOS/cua-cursor-theme"
+        else
+            STAGE="cua-driver-rs-${VERSION}-darwin-universal"
+            SRC="$TMP_DIR/$STAGE/$BINARY_NAME"
+            SRC_THEME="$TMP_DIR/$STAGE/cua-cursor-theme"
+            SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
+        fi
         ;;
     *)
         SRC="$TMP_DIR/$BINARY_NAME"

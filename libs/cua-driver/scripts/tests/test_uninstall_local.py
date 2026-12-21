@@ -86,7 +86,7 @@ def test_unix_local_uninstall_removes_owned_links_and_preserves_release(tmp_path
         }
     )
     result = subprocess.run(
-        ["/bin/bash", str(UNINSTALL_LOCAL), "--force", "--keep-tcc"],
+        ["/bin/bash", str(UNINSTALL_LOCAL), "--force"],
         cwd=REPO_ROOT,
         env=env,
         text=True,
@@ -123,7 +123,7 @@ def test_unix_local_uninstall_keeps_shared_skill_link_owned_by_release(tmp_path:
     env = os.environ.copy()
     env.update({"HOME": str(home), "PATH": f"{fake_bin}:/usr/bin:/bin"})
     result = subprocess.run(
-        ["/bin/bash", str(UNINSTALL_LOCAL), "--force", "--keep-tcc"],
+        ["/bin/bash", str(UNINSTALL_LOCAL), "--force"],
         cwd=REPO_ROOT,
         env=env,
         text=True,
@@ -296,7 +296,7 @@ def test_unix_local_uninstall_stops_a_running_local_daemon(tmp_path: Path) -> No
             }
         )
         result = subprocess.run(
-            ["/bin/bash", str(UNINSTALL_LOCAL), "--force", "--keep-tcc"],
+            ["/bin/bash", str(UNINSTALL_LOCAL), "--force"],
             cwd=REPO_ROOT,
             env=env,
             text=True,

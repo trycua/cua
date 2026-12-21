@@ -41,6 +41,7 @@
 //! notice. So the guard also taps each guarded target and drops the notices
 //! whose thief is the driver itself; the menu stays open through the lookup.
 
+use cua_driver_core::desktop_state::desktop;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -268,6 +269,9 @@ fn revert_self_activation(target: i32, front: i32, watch: &UndoWatch) -> bool {
 /// can raise a window a moment after the call that caused it returns (a
 /// banner, a sheet, or a menu that a renderer process opens later).
 const ORDER_WATCH: Duration = Duration::from_millis(2500);
+/// WindowServer Z-order raises (`orderFront` without activation) emit neither
+/// NSWorkspace nor AXObserver notifications; wake on desktop events and keep
+/// a bounded fallback cadence well below the 100 ms background z-order contract.
 const ORDER_POLL: Duration = Duration::from_millis(20);
 const MAX_RESTORES_PER_WATCH: u32 = 3;
 
@@ -314,7 +318,9 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
             let mut restores = 0;
             let mut reverts = 0;
             loop {
-                std::thread::sleep(ORDER_POLL);
+                // Record the cursor before reading window order. A raise
+                // racing the read must wake us even if it already finished.
+                let epoch = desktop().snapshot().epoch;
                 let current = watching
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -336,13 +342,16 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
                 let mut map = watching
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if map
-                    .get(&target)
-                    .is_none_or(|watch| Instant::now() >= watch.until)
-                {
+                let Some(until) = map.get(&target).map(|w| w.until) else {
+                    return;
+                };
+                if Instant::now() >= until {
                     map.remove(&target);
                     return;
                 }
+                drop(map);
+                let next = until.min(Instant::now() + ORDER_POLL);
+                desktop().until(next, |s| (s.epoch != epoch).then_some(()));
             }
         });
     if spawned.is_err() {
@@ -356,15 +365,21 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatc
 /// Wait until `pid` shows a menu-level window, or `budget` runs out.
 fn wait_for_menu_window(pid: i32, budget: Duration) {
     let deadline = Instant::now() + budget;
-    while Instant::now() < deadline {
-        // `visible_windows` lists layer 0 only; a menu is at layer 101.
+    loop {
+        // A menu is above the layer-zero windows in the regular list.
         if crate::windows::all_windows_any_layer()
             .iter()
             .any(|w| w.pid == pid && w.layer >= POPUP_MENU_LAYER && w.is_on_screen)
         {
             return;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let epoch = desktop().snapshot().epoch;
+        let next = deadline.min(now + Duration::from_millis(5));
+        desktop().until(next, |s| (s.epoch != epoch).then_some(()));
     }
 }
 

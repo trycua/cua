@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.77.0"
+version = "0.82.0"
 edition = "2021"
 authors = ["trycua"]
 license = "MIT"
@@ -47,15 +47,9 @@ ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "
 serde_yaml = "0.9"
 libloading = "0.8"
 zstd = "0.13"
-chacha20poly1305 = { version = "0.11", features = ["rand_core", "zeroize"] }
-hkdf = "0.12"
 zeroize = { version = "1", features = ["derive"] }
-coset = "0.4.2"
-ciborium = "0.2.2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
-getrandom = "0.4"
 fs2 = "0.4"
-hmac = "0.12"
 
 # Release binaries ship inside the PyPI wheels (cua-driver: the CLI plus the
 # UniFFI library, one pair per platform per version). PyPI caps a project at

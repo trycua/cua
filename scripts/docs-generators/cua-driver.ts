@@ -147,10 +147,10 @@ export const CLI_GROUPS: CliGroup[] = [
     ],
   },
   {
-    slug: 'skills-recording-and-history',
-    title: 'Skills, recording and history',
-    summary: 'The agent skill pack, signed extensions and the perception parser; trajectory recording; the Computer History preview',
-    commands: ['skills', 'extension', 'perception', 'recording', 'history'],
+    slug: 'skills-and-recording',
+    title: 'Skills and recording',
+    summary: 'The agent skill pack, signed extensions, perception and trajectory recording',
+    commands: ['skills', 'extension', 'perception', 'recording'],
   },
 ];
 
@@ -171,7 +171,7 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
     slug: 'window-state',
     title: 'Window state tools',
     summary: 'Screenshots, accessibility trees, verification and visual regions of a window',
-    tools: ['get_window_state', 'get_accessibility_tree', 'verify_state', 'parse_visual_regions'],
+    tools: ['get_window_state', 'verify_state', 'parse_visual_regions'],
   },
   {
     slug: 'screen',
@@ -201,7 +201,7 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
     slug: 'keyboard',
     title: 'Typing tools',
     summary: 'Type text into a field or window',
-    tools: ['type_text', 'type_text_chars'],
+    tools: ['type_text'],
   },
   {
     slug: 'keys-and-shortcuts',
@@ -261,8 +261,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'recording',
     title: 'Recording tools',
-    summary: 'Record and replay trajectories',
-    tools: ['start_recording', 'stop_recording', 'get_recording_state', 'replay_trajectory', 'install_ffmpeg'],
+    summary: 'Record trajectories',
+    tools: ['start_recording', 'stop_recording', 'get_recording_state'],
   },
   {
     slug: 'maintenance',
@@ -295,7 +295,7 @@ export const MCP_PAGES: McpPage[] = [
   {
     slug: 'batch-recording-and-settings',
     title: 'Batch, recording and settings',
-    summary: 'Run several actions in one call, record and replay trajectories, and configuration and maintenance',
+    summary: 'Run several actions in one call, record trajectories and configure the driver',
     categories: ['batch', 'recording', 'maintenance'],
   },
 ];

@@ -19,8 +19,6 @@ use serde::Deserialize;
 #[cfg(feature = "yaml")]
 use sha2::{Digest, Sha256};
 
-pub const SESSION_POLICY_FILE_ENV: &str = "CUA_DRIVER_SESSION_POLICY_FILE";
-pub const SESSION_POLICY_APPROVED_ENV: &str = "CUA_DRIVER_SESSION_POLICY_APPROVED";
 pub const CAPABILITY_MANIFEST_FILE_ENV: &str = "CUA_DRIVER_CAPABILITY_MANIFEST_FILE";
 pub const CAPABILITY_MANIFEST_APPROVED_ENV: &str = "CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED";
 
@@ -56,7 +54,6 @@ pub struct SessionManifest {
     clipboard_content_kinds: HashSet<String>,
     terminable_pids: HashSet<i64>,
     configuration_changes: Vec<(String, serde_json::Value)>,
-    computer_history_operations: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,7 +114,6 @@ impl SessionManifest {
     }
 
     pub fn decision(&self, tool: &str) -> ManifestDecision {
-        let tool = canonical_tool_name(tool);
         if self.deny.contains(tool) {
             ManifestDecision::Deny
         } else if self.ask.contains(tool) {
@@ -267,23 +263,6 @@ impl SessionManifest {
             ))
         };
         match adapter_id {
-            "computer_history" => {
-                if kind != "computer_history" {
-                    return refused();
-                }
-                let operation = resource
-                    .get("operation")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| "computer history did not attest an operation".to_owned())?;
-                self.computer_history_operations
-                    .contains(operation)
-                    .then_some(())
-                    .ok_or_else(|| {
-                        format!(
-                            "computer history operation '{operation}' is outside the capability manifest"
-                        )
-                    })
-            }
             "private_observation" => match kind {
                 "window" => self.authorize_desktop_window(resource),
                 "application" => self.authorize_desktop_application(resource),
@@ -579,12 +558,6 @@ impl SessionManifest {
                     Err("one or more upload paths are outside the capability manifest".to_owned())
                 }
             }
-            "trajectory_replay" => self.authorize_exact_path(
-                resource,
-                "canonical_source_directory",
-                &self.readable_paths,
-                &self.readable_roots,
-            ),
             "browser_download" => self.authorize_exact_path(
                 resource,
                 "canonical_destination_root",
@@ -609,10 +582,6 @@ impl SessionManifest {
                 &self.readable_paths,
                 &self.readable_roots,
             ),
-            // The exact dependency and confirmation bit are fixed by the
-            // typed install_ffmpeg route; the manifest's tool allow is the
-            // reviewed bounded decision.
-            "dependency_install" => Ok(()),
             _ => Err(format!(
                 "file resource kind '{kind}' is outside the capability manifest"
             )),
@@ -698,8 +667,6 @@ struct RawResources {
     processes: RawProcessResources,
     #[serde(default)]
     driver_configuration: RawDriverConfigurationResources,
-    #[serde(default)]
-    computer_history: RawComputerHistoryResources,
     #[serde(default)]
     clipboard: RawClipboardResources,
 }
@@ -823,14 +790,6 @@ struct RawDriverConfigurationResources {
 }
 
 #[cfg(feature = "yaml")]
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawComputerHistoryResources {
-    #[serde(default)]
-    operations: Vec<String>,
-}
-
-#[cfg(feature = "yaml")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfigurationChange {
@@ -861,34 +820,19 @@ pub fn configured_capability_manifest() -> Result<Option<&'static SessionManifes
 
 pub fn capability_manifest_configured() -> bool {
     std::env::var_os(CAPABILITY_MANIFEST_FILE_ENV).is_some()
-        || std::env::var_os(SESSION_POLICY_FILE_ENV).is_some()
 }
 
 pub fn capability_manifest_approved() -> bool {
-    [
-        CAPABILITY_MANIFEST_APPROVED_ENV,
-        SESSION_POLICY_APPROVED_ENV,
-    ]
-    .into_iter()
-    .any(|name| {
-        std::env::var(name).is_ok_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
+    std::env::var(CAPABILITY_MANIFEST_APPROVED_ENV).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
     })
 }
 
 fn load_configured_manifest() -> Result<Option<SessionManifest>, String> {
-    let capability_path = std::env::var_os(CAPABILITY_MANIFEST_FILE_ENV);
-    let legacy_path = std::env::var_os(SESSION_POLICY_FILE_ENV);
-    if capability_path.is_some() && legacy_path.is_some() && capability_path != legacy_path {
-        return Err(format!(
-            "{CAPABILITY_MANIFEST_FILE_ENV} conflicts with deprecated {SESSION_POLICY_FILE_ENV}"
-        ));
-    }
-    let Some(path) = capability_path.or(legacy_path) else {
+    let Some(path) = std::env::var_os(CAPABILITY_MANIFEST_FILE_ENV) else {
         return Ok(None);
     };
     load_manifest(Path::new(&path)).map(Some)
@@ -935,7 +879,6 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             files,
             processes,
             driver_configuration,
-            computer_history,
             clipboard,
         } = resources;
         let RawBrowserResources {
@@ -959,9 +902,6 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
         let RawDriverConfigurationResources {
             changes: raw_configuration_changes,
         } = driver_configuration;
-        let RawComputerHistoryResources {
-            operations: raw_computer_history_operations,
-        } = computer_history;
 
         if !matches!(version, 1..=3) {
             return Err(format!(
@@ -970,10 +910,7 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             ));
         }
         if version < 3 {
-            if !mode
-                .as_deref()
-                .is_some_and(|mode| matches!(mode, "bounded" | "autonomous"))
-            {
+            if mode.as_deref() != Some("bounded") {
                 return Err("legacy capability manifest mode must be bounded".to_owned());
             }
         } else if mode.is_some() {
@@ -1124,9 +1061,9 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
         let mut configuration_changes = Vec::new();
         for change in raw_configuration_changes {
             let key = change.key.trim();
-            if key.is_empty() || key == "capture_scope" {
+            if key.is_empty() {
                 return Err(
-                    "driver_configuration changes require a non-retired config key".to_owned(),
+                    "driver_configuration changes require a non-empty config key".to_owned(),
                 );
             }
             if configuration_changes
@@ -1140,23 +1077,6 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
                 ));
             }
             configuration_changes.push((key.to_owned(), change.value));
-        }
-        if version < 3 && !raw_computer_history_operations.is_empty() {
-            return Err(
-                "computer_history resources require capability manifest version 3".to_owned(),
-            );
-        }
-        let mut computer_history_operations = HashSet::new();
-        for operation in raw_computer_history_operations {
-            let operation = operation.trim();
-            if !matches!(operation, "status" | "query") {
-                return Err(format!(
-                    "unsupported computer_history operation '{operation}'; expected status or query"
-                ));
-            }
-            if !computer_history_operations.insert(operation.to_owned()) {
-                return Err(format!("computer_history operations repeats '{operation}'"));
-            }
         }
         if !browser_origins.is_empty() {
             const ORIGIN_BYPASS_TOOLS: &[&str] = &[
@@ -1176,7 +1096,6 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
                 "mouse_button_up",
                 "mouse_drag",
                 "parallel_mouse_drag",
-                "get_accessibility_tree",
                 "get_window_state",
                 "verify_state",
                 "get_desktop_state",
@@ -1222,7 +1141,6 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
             clipboard_content_kinds,
             terminable_pids,
             configuration_changes,
-            computer_history_operations,
         })
     }
 }
@@ -1231,7 +1149,7 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
 fn validate_tools(section: &str, tools: Vec<String>) -> Result<HashSet<String>, String> {
     let mut validated = HashSet::new();
     for tool in tools {
-        let canonical = canonical_tool_name(tool.trim()).to_owned();
+        let canonical = tool.trim().to_owned();
         if canonical.is_empty()
             || crate::authorization::advertised_risk_for(&canonical).class
                 == crate::authorization::RiskClass::Unclassified
@@ -1247,13 +1165,6 @@ fn validate_tools(section: &str, tools: Vec<String>) -> Result<HashSet<String>, 
         }
     }
     Ok(validated)
-}
-
-fn canonical_tool_name(tool: &str) -> &str {
-    match tool {
-        "type_text_chars" => "type_text",
-        other => crate::tool::renamed_tool(other).unwrap_or(other),
-    }
 }
 
 #[cfg(feature = "yaml")]
@@ -1830,17 +1741,6 @@ resources:
 
     #[cfg(feature = "yaml")]
     #[test]
-    fn autonomous_manifest_mode_remains_a_compatibility_alias() {
-        let loaded = manifest(
-            "version: 1\nmode: autonomous\nexpires_after: 1h\nidle_timeout: 5m\nallow:\n  tools: [get_config]\n",
-        )
-        .unwrap();
-        assert_eq!(loaded.decision("get_config"), ManifestDecision::Allow);
-        assert_eq!(loaded.version(), 1);
-    }
-
-    #[cfg(feature = "yaml")]
-    #[test]
     fn version_two_supports_prelaunch_identities_profile_kinds_and_directory_roots() {
         let root = tempfile::tempdir().unwrap();
         let input = root.path().join("input");
@@ -2299,17 +2199,13 @@ allow:
                     "kind": "recording_finalize",
                     "canonical_output_directory": path,
                 }),
-                "replay_trajectory" => serde_json::json!({
-                    "kind": "trajectory_replay",
-                    "canonical_source_directory": path,
-                }),
                 "clipboard_write" => serde_json::json!({
                     "kind": "clipboard_local_file",
                     "content_kind": "file_url",
                     "canonical_source_path": path,
                 }),
                 // These attest no local path.
-                "install_ffmpeg" | "install_extension" => return None,
+                "install_extension" => return None,
                 other => panic!("file operation '{other}' has no files.deny coverage row; add one"),
             })
         };
@@ -2350,7 +2246,7 @@ allow:
 
         // A directory the tool works inside is refused when it contains a
         // denied path, since its files are not attested one by one.
-        for operation in ["browser_download", "start_recording", "replay_trajectory"] {
+        for operation in ["browser_download", "start_recording"] {
             let error = loaded
                 .authorize_protected_resource(
                     "file_transfer_and_output",
@@ -2443,41 +2339,6 @@ allow:
         )
         .unwrap_err()
         .contains("unsupported clipboard content_kind 'html'"));
-    }
-
-    #[cfg(feature = "yaml")]
-    #[test]
-    fn computer_history_resources_are_operation_scoped() {
-        let loaded = manifest(
-            r#"
-version: 3
-resources:
-  computer_history:
-    operations: [status]
-allow:
-  tools: [history_status, history_query]
-"#,
-        )
-        .unwrap();
-
-        loaded
-            .authorize_protected_resource(
-                "computer_history",
-                &serde_json::json!({"kind": "computer_history", "operation": "status"}),
-            )
-            .unwrap();
-        assert!(loaded
-            .authorize_protected_resource(
-                "computer_history",
-                &serde_json::json!({"kind": "computer_history", "operation": "query"}),
-            )
-            .is_err());
-        assert!(loaded
-            .authorize_protected_resource(
-                "computer_history",
-                &serde_json::json!({"kind": "display", "operation": "status"}),
-            )
-            .is_err());
     }
 
     #[cfg(feature = "yaml")]

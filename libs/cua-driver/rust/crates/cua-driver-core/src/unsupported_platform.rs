@@ -84,7 +84,6 @@ mod tests {
                 contract.name
             );
         }
-        assert!(!names.contains(&"type_text_chars"));
         let result = registry.invoke("list_apps", serde_json::json!({})).await;
         assert_eq!(result.is_error, Some(true));
         assert!(

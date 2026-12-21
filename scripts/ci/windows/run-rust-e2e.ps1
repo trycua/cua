@@ -75,27 +75,60 @@ if (Test-Path $sourceMarker) {
 if (-not [string]::IsNullOrWhiteSpace($env:CUA_E2E_SOURCE_SHA)) {
     $env:CUA_DRIVER_SOURCE_SHA = $env:CUA_E2E_SOURCE_SHA
 }
+# Only the two action hosts count toward the 80-cell floor. WebView2
+# contributes an embedded route on the Electron shard.
+$shared = $suite -in @("shared", "all")
+$runSharedChecks = $shared -and $env:CUA_E2E_SHARED_SHARD -ne "tauri"
 Remove-Item Env:CUA_E2E_EXPECTED_MIN_CELLS -ErrorAction SilentlyContinue
-if (($suite -in @("shared", "all")) -and
-    [string]::IsNullOrWhiteSpace($env:CUA_E2E_CELL_FILTER) -and
-    [string]::IsNullOrWhiteSpace($env:CUA_E2E_HARNESS_FILTER)) {
-    $env:CUA_E2E_EXPECTED_MIN_CELLS = "80"
+if ($shared -and [string]::IsNullOrWhiteSpace($env:CUA_E2E_CELL_FILTER)) {
+    if ($env:CUA_E2E_SHARED_SHARD -in @("electron", "tauri")) {
+        $env:CUA_E2E_EXPECTED_MIN_CELLS = "40"
+    } elseif ([string]::IsNullOrWhiteSpace($env:CUA_E2E_HARNESS_FILTER) -or
+              ((Test-HarnessWanted "electron") -and (Test-HarnessWanted "tauri"))) {
+        $env:CUA_E2E_EXPECTED_MIN_CELLS = "80"
+    }
+}
+
+$testRunner = "cargo"
+$testPrefix = @()
+if ($env:CUA_E2E_DESKTOP) {
+    $helper = Join-Path $repoRoot "scripts\ci\lib\desktop_e2e.py"
+    if ($env:CUA_E2E_DESKTOP -eq "shared") {
+        & python $helper local tests
+    } else {
+        & python $helper restore tests
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to prepare desktop tests" }
+    $testRunner = "python"
+    $testPrefix = @($helper, "run")
 }
 
 if (-not $NoBuild) {
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & cargo build --release -p cua-driver --manifest-path (Join-Path $rustRoot "Cargo.toml")
-        $buildExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
+    if ($env:CUA_E2E_DESKTOP -and $env:CUA_E2E_DESKTOP -ne "shared") {
+        & python $helper restore driver
+        if ($LASTEXITCODE -ne 0) { throw "Failed to restore desktop driver" }
+        if (-not (Test-Path -LiteralPath $env:CUA_TEST_DRIVER_BIN -PathType Leaf)) {
+            throw "Expected the desktop driver for $suite"
+        }
+    } else {
+        $previousPreference = $ErrorActionPreference
+        Push-Location -LiteralPath $rustRoot
+        try {
+            $ErrorActionPreference = "Continue"
+            & cargo build --release --locked -p cua-driver
+            $buildExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousPreference
+            Pop-Location
+        }
+        if ($buildExit -ne 0) { throw "Rust driver build failed" }
     }
-    if ($buildExit -ne 0) { throw "Rust driver build failed" }
     $fixtureTargets = switch ($suite) {
-        # The PR quick lane sets CUA_E2E_HARNESS_FILTER=electron: build only the
-        # harnesses it names, like the Linux runner does. Empty builds them all.
-        "shared" { @(@("electron", "tauri", "webview") | Where-Object { Test-HarnessWanted $_ }) }
+        # Preflight and the foreground sentinel always use Electron.
+        "shared" {
+            "electron"
+            @("tauri", "webview") | Where-Object { Test-HarnessWanted $_ }
+        }
         "native" { @("wpf", "winui3", "webview", "electron") }
         "capture" { @("wpf", "electron") }
         default { @("wpf", "winui3", "webview", "electron", "tauri") }
@@ -126,18 +159,20 @@ foreach ($fixture in $requiredFixtures) {
     if (-not (Test-Path $fixture)) { throw "Required fixture was not built: $fixture" }
 }
 
+$evidenceFlag = if ($env:CUA_E2E_VIDEO -eq "retry") { "--require-trajectory" } else { "--require-video" }
+
 function Invoke-E2eReport {
     Push-Location $rustRoot
     try {
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $reportOutput = @(& cargo run -p cua-driver-testkit --bin cua-e2e-report -- `
+            $reportOutput = @(& $testRunner @testPrefix run -p cua-driver-testkit --bin cua-e2e-report -- `
                 --declarations $casesPath `
                 --environment $environmentPath `
                 --results $resultsPath `
                 --artifact-root $artifactDir `
-                --require-video `
+                $evidenceFlag `
                 --output $summaryPath 2>&1) | ForEach-Object {
                     if ($_ -is [System.Management.Automation.ErrorRecord]) {
                         $_.Exception.Message
@@ -167,7 +202,7 @@ try {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $preflightOutput = @(& cargo test -p cua-driver-e2e --test e2e_environment_preflight_test -- `
+        $preflightOutput = @(& $testRunner @testPrefix test -p cua-driver-e2e --test e2e_environment_preflight_test -- `
             --ignored --exact canonical_e2e_environment_is_ready --nocapture --test-threads=1 2>&1) | `
             ForEach-Object {
                 if ($_ -is [System.Management.Automation.ErrorRecord]) {
@@ -196,7 +231,7 @@ function Invoke-CargoTestAttempt {
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $output = @(& cargo @Arguments 2>&1) | ForEach-Object {
+            $output = @(& $testRunner @testPrefix @Arguments 2>&1) | ForEach-Object {
                 if ($_ -is [System.Management.Automation.ErrorRecord]) {
                     $_.Exception.Message
                 } else {
@@ -241,7 +276,13 @@ function Invoke-CargoTest {
         Set-Content -Path $casesPath -Value ($caseRows | Select-Object -First $caseLines)
         Get-ChildItem -Path $recordingRoot -Directory | Where-Object { $beforeDirs -notcontains $_.FullName } |
             ForEach-Object { Move-Item $_.FullName (Join-Path $quarantine "recordings") }
-        $secondExit = Invoke-CargoTestAttempt -Arguments $Arguments -LogPath $logPath
+        $previousVideo = $env:CUA_E2E_VIDEO
+        try {
+            $env:CUA_E2E_VIDEO = "always"
+            $secondExit = Invoke-CargoTestAttempt -Arguments $Arguments -LogPath $logPath
+        } finally {
+            $env:CUA_E2E_VIDEO = $previousVideo
+        }
         if ($secondExit -eq 0) {
             Write-Host "[FLAKY] $Name failed once (exit $exitCode) then passed; not failing the gate"
             $record = [ordered]@{ case = $Name; platform = "windows"; first_attempt_exit = $exitCode; second_attempt = "passed" }
@@ -254,115 +295,6 @@ function Invoke-CargoTest {
     if ($exitCode -ne 0) {
         $script:FailureCount++
     }
-}
-
-function Invoke-ComputerHistoryGate {
-    $historyHome = Join-Path $artifactDir "history-product-home"
-    $historyBinDir = Join-Path $artifactDir "history-product-bin"
-    $historyLocalAppData = Join-Path $artifactDir "history-local-app-data"
-    $historyPipeName = "cua-driver-local-history-$PID"
-    $historyPipe = "\\.\pipe\$historyPipeName"
-    $env:CUA_DRIVER_LOCAL_HOME = $historyHome
-    $env:CUA_DRIVER_LOCAL_INSTALL_DIR = $historyBinDir
-    $env:CUA_E2E_HISTORY_DAEMON_SOCKET = $historyPipe
-    $env:LOCALAPPDATA = $historyLocalAppData
-
-    Write-Host "[HISTORY] Installing the exact candidate into an isolated local namespace" -ForegroundColor Yellow
-    $installLog = Join-Path $artifactDir "history-install-local.log"
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $installOutput = @(& (Join-Path $driverRoot "scripts\install-local.ps1") `
-            -NoAutoStart -NoPathUpdate 2>&1) | ForEach-Object {
-                if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                    $_.Exception.Message
-                } else {
-                    $_.ToString()
-                }
-            }
-        $installExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    $installOutput | Tee-Object -FilePath $installLog
-    if ($installExit -ne 0) {
-        $script:FailureCount++
-        return
-    }
-
-    $installed = Join-Path $historyHome "packages\current\cua-driver-local.exe"
-    $env:CUA_E2E_INSTALLED_DRIVER_BIN = $installed
-    if (-not (Test-Path -LiteralPath $installed)) {
-        Write-Host "[HISTORY FAIL] Installed driver is missing: $installed" -ForegroundColor Red
-        $script:FailureCount++
-        return
-    }
-
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & $installed history purge-offline --yes 2>&1 |
-            Set-Content (Join-Path $artifactDir "history-purge-preflight.log")
-        $purgeExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    if ($purgeExit -ne 0) {
-        Write-Host "[HISTORY FAIL] Installed driver could not establish an empty encrypted store" -ForegroundColor Red
-        $script:FailureCount++
-        return
-    }
-
-    $daemonLog = Join-Path $artifactDir "history-daemon.log"
-    $daemonErr = Join-Path $artifactDir "history-daemon.err.log"
-    $daemon = Start-Process -FilePath $installed -ArgumentList @(
-        "serve",
-        "--socket", $historyPipe,
-        "--permission-mode", "unrestricted",
-        "--dangerously-bypass-approvals"
-    ) -RedirectStandardOutput $daemonLog -RedirectStandardError $daemonErr -PassThru
-
-    $ready = $false
-    for ($attempt = 0; $attempt -lt 150; $attempt++) {
-        if ($daemon.HasExited) { break }
-        try {
-            $probe = [System.IO.Pipes.NamedPipeClientStream]::new(
-                ".",
-                $historyPipeName,
-                [System.IO.Pipes.PipeDirection]::InOut
-            )
-            $probe.Connect(100)
-            $probe.Dispose()
-            $ready = $true
-            break
-        } catch {
-            Start-Sleep -Milliseconds 100
-        }
-    }
-    if (-not $ready) {
-        Write-Host "[HISTORY FAIL] Installed daemon did not become ready" -ForegroundColor Red
-        $script:FailureCount++
-        if (-not $daemon.HasExited) { Stop-Process -Id $daemon.Id -Force }
-        return
-    }
-
-    Invoke-CargoTest "computer-history-encrypted-lifecycle" @(
-        "test", "-p", "cua-driver-e2e", "--test", "computer_history_cross_platform_test", "--",
-        "--ignored", "--exact", "encrypted_history_survives_restart_and_cryptographically_purges",
-        "--nocapture", "--test-threads=1"
-    )
-
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & $installed stop --socket $historyPipe 2>&1 | Add-Content $daemonLog
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    if (-not $daemon.HasExited) {
-        $daemon.WaitForExit(5000) | Out-Null
-    }
-    if (-not $daemon.HasExited) { Stop-Process -Id $daemon.Id -Force }
 }
 
 function Test-E2eRecordings {
@@ -392,8 +324,11 @@ function Test-E2eRecordings {
     $ownedVideos = @{}
     Get-Content $resultsPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
         $result = $_ | ConvertFrom-Json
-        if ($null -ne $result.evidence.video) {
-            $ownedVideos[$result.evidence.video.Replace("\", "/")] = $true
+        # Serde omits the optional key on trajectory-only rows. Direct
+        # member access throws under StrictMode before the Rust report runs.
+        $videoProperty = $result.evidence.PSObject.Properties['video']
+        if ($null -ne $videoProperty -and $null -ne $videoProperty.Value) {
+            $ownedVideos[$videoProperty.Value.Replace("\", "/")] = $true
         }
     }
     foreach ($video in $videos) {
@@ -418,7 +353,7 @@ function Test-E2eRecordings {
 
 $script:FailureCount = 0
 
-if ($suite -in @("shared", "all")) {
+if ($runSharedChecks) {
     Invoke-CargoTest "protected permission prompt socket" @(
         "test", "-p", "cua-driver", "--test", "permission_prompt_authorization_test", "--",
         "--test-threads=1"
@@ -434,6 +369,9 @@ if ($suite -in @("shared", "all")) {
         "test", "-p", "cua-driver", "--test", "private_worker_test", "--",
         "--test-threads=1"
     )
+}
+
+if ($shared) {
     Invoke-CargoTest "shared behavior matrix" @(
         "test", "-p", "cua-driver-e2e", "--test", "cross_platform_behavior_test", "--",
         "--ignored", "--exact", "shared_web_action_matrix_is_state_verified",
@@ -496,10 +434,6 @@ if ($suite -in @("capture", "all")) {
         "test", "-p", "cua-driver-e2e", "--test", "perception_capture_loop_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"
     )
-}
-
-if ($suite -in @("shared", "all")) {
-    Invoke-ComputerHistoryGate
 }
 
 $script:FailureCount += (Test-E2eRecordings)

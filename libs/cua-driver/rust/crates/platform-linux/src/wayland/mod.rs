@@ -3240,14 +3240,9 @@ impl DesktopPointerRoute {
     }
 }
 
-/// Type Unicode text into the focused Wayland surface via `wtype` (the
-/// virtual-keyboard tool — `zwp_virtual_keyboard_v1` under the hood; it builds
-/// the xkb keymap and resolves shift levels for us). This mirrors the X11
-/// backend's XSendEvent typing and the capture slice's shell-out to `grim`.
-/// foreign-toplevel exposes no pid and Wayland delivers keys to the *focused*
-/// surface, so this is window_id-free; pair it with `click`/`activate` to put
-/// the intended window in focus first. Under niri, text goes out on niri's
-/// own keymap instead (see [`niri::keyboard`]).
+/// Type Unicode text into `window_id`, activating the surface first.
+/// The wlroots route uses printable virtual-keyboard positions; under niri,
+/// text uses the compositor's own keymap (see [`niri::keyboard`]).
 pub fn type_text(window_id: u64, text: &str) -> anyhow::Result<()> {
     type_into(Some(window_id), text)
 }
@@ -3265,10 +3260,24 @@ pub fn type_text_focused(text: &str) -> anyhow::Result<()> {
 /// that can't be typed refuses it with nothing sent, and `\r\n` is one Return.
 pub fn type_text_focused_paced(text: &str, gap: std::time::Duration) -> anyhow::Result<()> {
     let text = text_keys::typable_text(text)?;
+    if text.is_empty() {
+        return Ok(());
+    }
+    kwin_bound(None, || crate::routes::routes().type_text_paced(&text, gap))
+}
+
+fn paced_text(
+    text: &str,
+    gap: std::time::Duration,
+    mut write: impl FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if gap.is_zero() {
+        return write(text);
+    }
     let total = text.chars().count();
     let mut buf = [0u8; 4];
     for (done, ch) in text.chars().enumerate() {
-        match type_into(None, ch.encode_utf8(&mut buf)) {
+        match write(ch.encode_utf8(&mut buf)) {
             Err(error) if done > 0 => return Err(stopped_after(done, total, &error)),
             result => result?,
         }
@@ -3402,33 +3411,33 @@ impl KeyboardRoute {
                     .inspect(|()| note_route(KeyboardVia::Niri))
                     .into()
             }
-            KeyboardRoute::Wtype => {
-                // Lead with a no-op Shift_L tap: on a freshly-focused window under a headless
-                // seat (notably sway), the compositor needs the first virtual-keyboard event
-                // to wire up keyboard routing, and that first key is dropped. Sacrificing a
-                // modifier tap (no character) absorbs the drop so the real text lands intact;
-                // it's harmless where routing is already live (labwc).
-                let result = wtype_output(&["-k", "Shift_L", "--", text]);
-                match result {
-                    Ok(out) if out.status.success() => {
-                        note_route(KeyboardVia::VirtualKeyboard);
-                        Outcome::Done(())
-                    }
-                    // `wtype` relies on `zwp_virtual_keyboard_v1`, which KWin/Plasma and
-                    // Mutter/GNOME don't implement (and the binary may be missing wtype
-                    // entirely). On a portal-input build, route typing through libei's
-                    // `ei_text` interface instead. See #1982.
-                    other => with_wtype_libei_fallback(
-                        || {
-                            libei_wait_keyboard_ready()?;
-                            window.map_or(Ok(()), activate_window_for_input)?;
-                            libei_type_text(text)
-                        },
-                        other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()),
-                    )
-                    .into(),
-                }
+            KeyboardRoute::Wtype => virtual_text(window, text, std::time::Duration::ZERO),
+        }
+    }
+
+    /// Preserve one keyboard lifetime for paced wlroots text; other routes
+    /// keep their existing per-character delivery and focus checks.
+    pub(crate) fn type_text_paced(self, text: &str, gap: std::time::Duration) -> Outcome<()> {
+        if self == KeyboardRoute::Wtype {
+            return virtual_text(None, text, gap);
+        }
+        let mut unavailable = false;
+        let mut started = false;
+        let result = paced_text(text, gap, |part| match self.type_text(None, part) {
+            Outcome::Done(()) => {
+                started = true;
+                Ok(())
             }
+            Outcome::Refused(error) => Err(error),
+            Outcome::NotApplicable => {
+                unavailable = true;
+                Err(anyhow::anyhow!("keyboard route is unavailable"))
+            }
+        });
+        if unavailable && !started {
+            Outcome::NotApplicable
+        } else {
+            result.into()
         }
     }
 
@@ -3556,6 +3565,43 @@ impl KeyboardRoute {
                 }
             }
         }
+    }
+}
+
+fn virtual_text(window: Option<u64>, text: &str, gap: std::time::Duration) -> Outcome<()> {
+    match virtual_keyboard::type_text(text, gap) {
+        Ok(()) => {
+            note_route(KeyboardVia::VirtualKeyboard);
+            Outcome::Done(())
+        }
+        Err(virtual_keyboard::TextError::Refused(error)) => Outcome::Refused(error),
+        Err(virtual_keyboard::TextError::Unavailable(error)) => {
+            virtual_text_libei_fallback(window, text, gap, error).into()
+        }
+    }
+}
+
+/// Type through libei on a portal-input build when the virtual keyboard sent
+/// nothing; otherwise refuse with the virtual keyboard's own cause.
+fn virtual_text_libei_fallback(
+    window: Option<u64>,
+    text: &str,
+    gap: std::time::Duration,
+    error: anyhow::Error,
+) -> anyhow::Result<()> {
+    #[cfg(feature = "portal-input")]
+    {
+        tracing::info!(
+            "virtual keyboard unavailable ({error:#}); falling back to libei/portal typing"
+        );
+        libei_wait_keyboard_ready()?;
+        window.map_or(Ok(()), activate_window_for_input)?;
+        paced_text(text, gap, libei_type_text)
+    }
+    #[cfg(not(feature = "portal-input"))]
+    {
+        let _ = (window, text, gap);
+        Err(error.context("virtual keyboard unavailable; nothing was typed"))
     }
 }
 

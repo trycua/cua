@@ -216,6 +216,36 @@ fn is_explicit_consent_sheet(sheet: &[AXNode]) -> bool {
         })
 }
 
+/// Paragraphs in Chromium's consent sheet (`DevToolsConnectionDialog`).
+const CONSENT_PARAGRAPHS: usize = 2;
+
+/// Whether a sheet holds more than the consent sheet's heading, paragraphs and
+/// buttons. Other Chromium sheets share its button row: the bookmark editor
+/// ("New folder", Cancel, Save) has text fields and a folder tree, and the web
+/// app update review (Ignore, Uninstall, Update) names both app versions.
+fn has_content_beyond_consent(sheet: &[AXNode]) -> bool {
+    let paragraphs = sheet
+        .iter()
+        .filter(|node| node.role == "AXStaticText" && has_nonempty_text(node))
+        .count();
+    paragraphs > CONSENT_PARAGRAPHS || sheet.iter().any(is_input_control)
+}
+
+fn is_input_control(node: &AXNode) -> bool {
+    matches!(
+        node.role.as_str(),
+        "AXTextField"
+            | "AXTextArea"
+            | "AXComboBox"
+            | "AXPopUpButton"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXOutline"
+            | "AXTable"
+            | "AXList"
+    )
+}
+
 /// Language-independent matcher for Chromium's three-button remote-debugging
 /// consent sheet: `[extra ("Turn off in settings"), cancel, allow]` in tree
 /// child order, aligned in one horizontal row with a wider gap separating the
@@ -226,7 +256,7 @@ fn structural_sheet_actions(
     sheet: &[AXNode],
     is_focused: &impl Fn(&AXNode) -> bool,
 ) -> Result<Option<ConsentActions>, BrowserRefusal> {
-    if sheet.iter().any(|node| node.in_web_content) {
+    if sheet.iter().any(|node| node.in_web_content) || has_content_beyond_consent(sheet) {
         return Ok(None);
     }
     let has_title = has_nonempty_text(&sheet[0])
@@ -1216,6 +1246,63 @@ mod tests {
         assert!(remote_debugging_sheet_present(&combined));
         assert_eq!(exact_allow_button(&combined).unwrap(), Some(33));
         assert_eq!(exact_cancel_button(&combined).unwrap(), Some(32));
+    }
+
+    /// The consent sheet's button row under other wording and content.
+    fn lookalike_sheet(title: &str, labels: [&str; 3], content: &[(&str, &str)]) -> Vec<AXNode> {
+        let [extra, cancel, ok] = labels;
+        let mut sheet = captured_sheet_with_frames(
+            title,
+            "First paragraph",
+            [
+                (extra, 73, [100.0, 300.0, 96.0, 36.0]),
+                (cancel, 74, [340.0, 300.0, 76.0, 36.0]),
+                (ok, 75, [424.0, 300.0, 76.0, 36.0]),
+            ],
+        );
+        for (role, text) in content {
+            sheet.insert(3, node(role, 3, Some(text), &[]));
+        }
+        sheet
+    }
+
+    #[test]
+    fn structural_matcher_accepts_both_consent_paragraphs() {
+        let sheet = lookalike_sheet(
+            "Localized prompt title",
+            ["Extra", "Cancel", "Allow"],
+            &[("AXStaticText", "Second paragraph")],
+        );
+        assert_eq!(exact_allow_button(&sheet).unwrap(), Some(75));
+        assert_eq!(exact_cancel_button(&sheet).unwrap(), Some(74));
+    }
+
+    #[test]
+    fn structural_matcher_skips_other_chromium_sheets_with_the_same_button_row() {
+        let bookmark = ["New folder", "Cancel", "Save"];
+        for mut sheet in [
+            lookalike_sheet("Edit bookmark", bookmark, &[("AXTextField", "Name")]),
+            lookalike_sheet("Edit bookmark", bookmark, &[("AXOutline", "Folders")]),
+            lookalike_sheet(
+                "Review app update",
+                ["Ignore", "Uninstall", "Update"],
+                &[
+                    ("AXStaticText", "Old name"),
+                    ("AXStaticText", "example.com"),
+                    ("AXStaticText", "New name"),
+                    ("AXStaticText", "example.com"),
+                ],
+            ),
+        ] {
+            assert!(!remote_debugging_sheet_present(&sheet));
+            assert_eq!(exact_allow_button(&sheet).unwrap(), None);
+            assert_eq!(exact_cancel_button(&sheet).unwrap(), None);
+
+            // A consent sheet open beside it is still the only match.
+            sheet.extend(captured_korean_sheet());
+            assert_eq!(exact_allow_button(&sheet).unwrap(), Some(33));
+            assert_eq!(exact_cancel_button(&sheet).unwrap(), Some(32));
+        }
     }
 
     #[test]

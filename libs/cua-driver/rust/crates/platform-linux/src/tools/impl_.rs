@@ -2075,6 +2075,57 @@ pub(crate) fn unavailable_gtk_keyboard_background(
     .then(|| background_keyboard_refusal(atspi_up()))
 }
 
+/// How long a key waits for the app's last element action to return. Most
+/// actions return in milliseconds; one still running is almost always a
+/// modal dialog the toolkit runs inside the accessibility call.
+const ACTION_RETURN_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Refuse keyboard input to an app that is still running an element action.
+/// GTK 3 runs a dialog opened that way inside the accessibility call, and the
+/// first key event it gets deadlocks the app for good (#7931). A pointer
+/// click or closing the dialog's window is still safe.
+pub(crate) async fn keys_refused_while_action_runs(pid: u32, xid: u64) -> Option<ToolResult> {
+    let pid = if pid != 0 {
+        pid
+    } else {
+        crate::x11::window_pid(xid)?
+    };
+    if !crate::atspi::native::action_still_running(pid, ACTION_RETURN_WAIT).await {
+        return None;
+    }
+    let message = format!(
+        "pid {pid} is still running the element action sent to it, most likely a dialog \
+         that opened inside that accessibility call. No key was sent: a key event now would \
+         freeze the app for good. Close the dialog with a pointer click on its Cancel or \
+         close button, then open it again with the app's keyboard shortcut and type there."
+    );
+    Some(ToolResult::error(message.clone()).with_structured(json!({
+        "status": "refused",
+        "effect": "refused",
+        "code": "app_running_element_action",
+        "refusal": { "code": "app_running_element_action", "message": message },
+    })))
+}
+
+/// Tell the caller when the element action it just sent is still running:
+/// the app then answers no accessibility read and must get no key (#7931).
+pub(crate) async fn note_action_still_running(result: ToolResult, pid: u32) -> ToolResult {
+    if !crate::atspi::native::action_still_running(pid, ACTION_RETURN_WAIT).await {
+        return result;
+    }
+    with_cleanup_warning(
+        result,
+        Some(
+            "the action is still running inside the app, most likely as a dialog it opened. \
+             Until that dialog closes the app answers no accessibility read, and a key event \
+             would freeze it for good, so the key tools refuse it. Close the dialog with a \
+             pointer click on its Cancel or close button, then open it with the app's \
+             keyboard shortcut instead"
+                .to_owned(),
+        ),
+    )
+}
+
 pub(crate) fn maps_indicate_qt(maps: &str) -> bool {
     maps.contains("libQt5Gui") || maps.contains("libQt6Gui")
 }

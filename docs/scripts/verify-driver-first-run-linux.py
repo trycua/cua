@@ -268,7 +268,7 @@ def main():
         task = Path(tempfile.mkdtemp(prefix="docs-driver-first-run-", dir=temporary)).resolve()
         require(task.parent == temporary and ROOT not in task.parents, "Invalid isolated install directory")
         env = os.environ.copy()
-        for key in ("GH_TOKEN", "GITHUB_TOKEN", "CUA_DRIVER_RS_VERSION", "CUA_DRIVER_VERSION",
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "CUA_DRIVER_RS_VERSION",
                     "CUA_DRIVER_PERMISSION_MODE", "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS",
                     "WAYLAND_DISPLAY"):
             env.pop(key, None)

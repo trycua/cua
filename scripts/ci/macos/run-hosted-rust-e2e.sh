@@ -113,7 +113,7 @@ capture_diagnostics() {
   if [[ -x "${INSTALLED_BIN}" ]]; then
     "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" status \
       > "${BOOTSTRAP_DIR}/daemon-status.txt" 2>&1
-    "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" permissions status --json \
+    "${INSTALLED_BIN}" permissions status --json \
       > "${BOOTSTRAP_DIR}/permissions-final.json" 2> "${BOOTSTRAP_DIR}/permissions-final.err"
     codesign -dvvv -r- "${LOCAL_APP}" \
       > "${BOOTSTRAP_DIR}/codesign-final.txt" 2>&1
@@ -468,7 +468,7 @@ DAEMON_STARTED=1
 
 PERMISSIONS_READY=0
 for _ in {1..60}; do
-  if "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" permissions status --json \
+  if "${INSTALLED_BIN}" permissions status --json \
       > "${BOOTSTRAP_DIR}/permissions.json" 2> "${BOOTSTRAP_DIR}/permissions.err" \
       && jq -e '
         .accessibility == true

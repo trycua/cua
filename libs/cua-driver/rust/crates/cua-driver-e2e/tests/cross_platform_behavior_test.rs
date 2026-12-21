@@ -644,7 +644,7 @@ fn window_state(fixture: &mut Fixture) -> ToolResponse {
         serde_json::json!({
             "pid": fixture.pid as i64,
             "window_id": fixture.wid,
-            "capture_mode": "ax",
+
             "timeout_ms": 10_000
         }),
     );
@@ -1201,7 +1201,6 @@ fn sdk_window_input(fixture: &Fixture) -> GetWindowStateInput {
         // target on slow hosts (#4149), so use the documented retry budget.
         timeout_ms: Some(5000),
         max_depth: None,
-        max_dimension: None,
         max_image_dimension: None,
         tree_format: None,
         since: None,
@@ -1293,12 +1292,10 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
         // its child process, without changing this test process's environment.
         if std::env::var_os("CUA_E2E_UNRESTRICTED_GUI").is_some() {
             CuaDriver::create_configured(ConfiguredDriverOptions {
-                claude_code_compatibility: false,
                 authorization: RuntimeAuthorizationOptions {
                     allowed_modes: vec![SessionPermissionMode::Unrestricted],
                     compatibility_mode: SessionPermissionMode::Unrestricted,
                     compatibility_capability_manifest_path: None,
-                    compatibility_bounded_manifest_path: None,
                     unrestricted_acknowledged: true,
                     max_session_ttl_seconds: 300,
                     max_idle_ttl_seconds: 300,

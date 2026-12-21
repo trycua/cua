@@ -179,14 +179,10 @@ When a cua-driver call surprises you, diagnose cua-driver first:
   and `tree_format:"elements"` for structured rows. `full_output:true` restores
   the old payload (both forms, `_note`, `background_input`, 2 000 nodes).
 - **Empty `tree_markdown`?** `get_window_state` returns **both** the
-  AX tree and a screenshot by default: there's nothing to configure and
-  no capture mode to pick. An empty tree means the surface isn't AX (a
-  non-AX surface: Electron/Chromium/canvas), and the response carries
+  AX tree and a screenshot by default. On a surface without AX support
+  (such as a canvas), the tree is empty and the response carries
   `degraded: true`, so act by **`px`** off the screenshot that's
-  already in the same response. `capture_mode` is **deprecated and
-  ignored** (still accepted so old callers don't error, but it has no
-  effect; tree + screenshot come back regardless); don't reach for
-  `get_config` to "switch modes," there is no mode to switch.
+  already in the same response.
 - **`has_screenshot: false`?** The window capture failed (transient
   race against a close, or the window has no backing store yet).
   Re-snapshot; if persistent, pick a different `window_id` via

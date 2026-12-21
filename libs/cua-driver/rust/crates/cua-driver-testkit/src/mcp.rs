@@ -71,7 +71,7 @@ fn call_timeout(recording_started: bool, tool: &str, is_macos: bool) -> Duration
     }
     let recording_meta_tool = matches!(
         tool,
-        "start_recording" | "stop_recording" | "get_recording_state" | "replay_trajectory"
+        "start_recording" | "stop_recording" | "get_recording_state"
     );
     if is_macos && recording_started && !recording_meta_tool {
         MACOS_RECORDED_CALL_TIMEOUT
@@ -144,11 +144,6 @@ impl McpDriver {
     }
 
     /// Spawn a transport proxy through an already-running installed daemon.
-    ///
-    /// Computer History admission is tied to the installed product path and
-    /// the daemon authenticates the local CLI peer. Cross-platform lifecycle
-    /// tests therefore use this constructor instead of the testkit's ephemeral
-    /// source-tree daemon.
     pub fn spawn_daemon_proxy_named(socket: &str, recording_label: &str) -> Option<Self> {
         if !daemon_socket_is_reachable(socket) {
             let hint = if cfg!(target_os = "macos") {
@@ -915,7 +910,6 @@ mod tests {
             call_timeout(true, "get_recording_state", true),
             CALL_TIMEOUT
         );
-        assert_eq!(call_timeout(true, "replay_trajectory", true), CALL_TIMEOUT);
     }
 
     #[test]

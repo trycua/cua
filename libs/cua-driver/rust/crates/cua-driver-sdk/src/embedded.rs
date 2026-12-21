@@ -61,9 +61,6 @@ pub struct EmbeddedDriverHostOptions {
     pub capability_manifest_path: Option<String>,
     #[uniffi(default = false)]
     pub approve_capability_manifest: bool,
-    /// Deprecated aliases retained for compatibility.
-    pub session_policy_path: Option<String>,
-    pub approve_session_policy: bool,
     pub dangerously_bypass_approvals: bool,
     pub environment: Vec<EmbeddedEnvironmentVariable>,
     pub inherit_stderr: bool,
@@ -142,8 +139,8 @@ struct ValidatedOptions {
     startup_timeout: Duration,
     shutdown_timeout: Duration,
     permission_mode: EmbeddedPermissionMode,
-    session_policy_path: Option<String>,
-    approve_session_policy: bool,
+    capability_manifest_path: Option<String>,
+    approve_capability_manifest: bool,
     dangerously_bypass_approvals: bool,
     environment: Vec<EmbeddedEnvironmentVariable>,
     inherit_stderr: bool,
@@ -425,8 +422,6 @@ impl EmbeddedCuaDriverHost {
             permission_mode: None,
             capability_manifest_path: None,
             approve_capability_manifest: false,
-            session_policy_path: None,
-            approve_session_policy: false,
             dangerously_bypass_approvals: false,
             environment: Vec::new(),
             inherit_stderr: true,
@@ -865,10 +860,10 @@ impl EmbeddedCuaDriverHost {
             }
             .into(),
         ];
-        if let Some(path) = &self.options.session_policy_path {
+        if let Some(path) = &self.options.capability_manifest_path {
             args.extend(["--capability-manifest".into(), path.clone()]);
         }
-        if self.options.approve_session_policy {
+        if self.options.approve_capability_manifest {
             args.push("--approve-capability-manifest".into());
         }
         if self.options.dangerously_bypass_approvals {
@@ -967,20 +962,8 @@ fn validate_options(
     let permission_mode = options
         .permission_mode
         .unwrap_or(EmbeddedPermissionMode::Standard);
-    if options.capability_manifest_path.is_some()
-        && options.session_policy_path.is_some()
-        && options.capability_manifest_path != options.session_policy_path
-    {
-        return configuration_error(
-            "capability_manifest_path conflicts with deprecated session_policy_path",
-        );
-    }
-    let capability_manifest_path = options
-        .capability_manifest_path
-        .clone()
-        .or_else(|| options.session_policy_path.clone());
-    let capability_manifest_approved =
-        options.approve_capability_manifest || options.approve_session_policy;
+    let capability_manifest_path = options.capability_manifest_path;
+    let capability_manifest_approved = options.approve_capability_manifest;
     let manifest_configured = capability_manifest_path
         .as_deref()
         .is_some_and(|path| !path.trim().is_empty());
@@ -1038,8 +1021,8 @@ fn validate_options(
         startup_timeout: Duration::from_millis(startup_timeout_ms),
         shutdown_timeout: Duration::from_millis(shutdown_timeout_ms),
         permission_mode,
-        session_policy_path: capability_manifest_path,
-        approve_session_policy: capability_manifest_approved,
+        capability_manifest_path,
+        approve_capability_manifest: capability_manifest_approved,
         dangerously_bypass_approvals: options.dangerously_bypass_approvals,
         environment: options.environment,
         inherit_stderr: options.inherit_stderr,
@@ -1111,8 +1094,6 @@ pub(crate) fn inherited_managed_environment_name(name: &str) -> bool {
         "CUA_DRIVER_PERMISSION_MODE"
             | "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS"
             | "CUA_DRIVER_DISABLE_UNRESTRICTED"
-            | "CUA_DRIVER_SESSION_POLICY_FILE"
-            | "CUA_DRIVER_SESSION_POLICY_APPROVED"
             | "CUA_DRIVER_CAPABILITY_MANIFEST_FILE"
             | "CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED"
             | "CUA_DRIVER_POLICY_FILE"
@@ -1461,8 +1442,6 @@ mod tests {
             permission_mode: Some(mode),
             capability_manifest_path: None,
             approve_capability_manifest: false,
-            session_policy_path: None,
-            approve_session_policy: false,
             dangerously_bypass_approvals: false,
             environment: Vec::new(),
             inherit_stderr: false,
@@ -1483,8 +1462,8 @@ mod tests {
         let bounded = options(EmbeddedPermissionMode::Bounded);
         assert!(validate_options(bounded).is_err());
         let mut bounded = options(EmbeddedPermissionMode::Bounded);
-        bounded.session_policy_path = Some("policy.json".into());
-        bounded.approve_session_policy = true;
+        bounded.capability_manifest_path = Some("policy.json".into());
+        bounded.approve_capability_manifest = true;
         assert!(validate_options(bounded).is_ok());
 
         let unrestricted = options(EmbeddedPermissionMode::Unrestricted);
@@ -1514,15 +1493,6 @@ mod tests {
         assert!(configured_host
             .serve_args("/tmp/cua-no-overlay.sock")
             .contains(&"--no-overlay".into()));
-    }
-
-    #[test]
-    fn capability_manifest_aliases_must_not_conflict() {
-        let mut options = options(EmbeddedPermissionMode::Standard);
-        options.capability_manifest_path = Some("capabilities-v3.yaml".into());
-        options.session_policy_path = Some("legacy-v2.yaml".into());
-        options.approve_capability_manifest = true;
-        assert!(validate_options(options).is_err());
     }
 
     #[test]

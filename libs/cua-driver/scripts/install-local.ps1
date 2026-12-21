@@ -193,17 +193,7 @@ try {
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        if ($env:CUA_E2E_DESKTOP -eq "all") {
-            # Only the isolated history install may reuse the hosted desktop build.
-            if ($env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_ENVIRONMENT -ne "github-hosted" -or
-                -not $NoAutoStart -or -not $NoPathUpdate -or $env:CUA_E2E_INTERNAL_LANE -ne "shared" -or
-                $env:CUA_DRIVER_SOURCE_SHA -ne $env:CUA_E2E_SOURCE_SHA) {
-                throw "Expected an isolated hosted history install"
-            }
-            & python (Join-Path $RepoRoot "..\..\..\scripts\ci\lib\desktop_e2e.py") verify driver
-        } else {
-            & cargo build --release -p cua-driver -p cua-driver-uia -p cursor-theme-cli
-        }
+        & cargo build --release -p cua-driver -p cua-driver-uia -p cursor-theme-cli
         $buildExit = $LASTEXITCODE
     }
     finally {

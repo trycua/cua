@@ -32,9 +32,7 @@ fn all_expected_tools_registered() {
     let names: std::collections::HashSet<&str> =
         tools.iter().filter_map(|t| t["name"].as_str()).collect();
 
-    // Baseline roster that must be registered on every platform. (The old
-    // Windows mirror additionally listed type_text_chars + screenshot, which
-    // the Windows build does NOT register — a stale, never-run assertion.)
+    // Baseline roster that must be registered on every platform.
     let expected: &[&str] = &[
         "list_apps",
         "list_windows",

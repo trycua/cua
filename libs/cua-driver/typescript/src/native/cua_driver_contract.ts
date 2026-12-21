@@ -2320,46 +2320,16 @@ const FfiConverterTypeCursorVisualOutput = (() => {
     return new FFIConverter();
 })();
 
-export enum DesktopScope {
-    Desktop
-}
-
-const FfiConverterTypeDesktopScope = (() => {
-    const ordinalConverter = FfiConverterInt32;
-    type TypeName = DesktopScope;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            switch (ordinalConverter.read(from)) {
-                case 1: return DesktopScope.Desktop;
-                default: throw new UniffiInternalError.UnexpectedEnumCase();
-            }
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            switch (value) {
-                case DesktopScope.Desktop: return ordinalConverter.write(1, into);
-            }
-        }
-        allocationSize(value: TypeName): number {
-            return ordinalConverter.allocationSize(0);
-        }
-    }
-    return new FFIConverter();
-})();
-
 export type DragInput = {
     fromX: number,
     fromY: number,
     toX: number,
     toY: number,
     /**
-     * Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+     * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
      * primary desktop (`kind="desktop"`, `display_id="primary"`).
      */
     target?: ActionTarget,
-    /**
-     * Deprecated flat desktop target retained for wire compatibility.
-     */
-    scope?: DesktopScope,
     /**
      * For multi-call work, prefer a short public session label and repeat it on every call that
      * accepts it.
@@ -2397,7 +2367,6 @@ const FfiConverterTypeDragInput = (() => {
                 toX: FfiConverterFloat64.read(from),
                 toY: FfiConverterFloat64.read(from),
                 target: FfiConverterOptionalTypeActionTarget.read(from),
-                scope: FfiConverterOptionalTypeDesktopScope.read(from),
                 session: FfiConverterOptionalString.read(from),
                 durationMs: FfiConverterOptionalUInt64.read(from),
                 steps: FfiConverterOptionalUInt64.read(from),
@@ -2411,7 +2380,6 @@ const FfiConverterTypeDragInput = (() => {
             FfiConverterFloat64.write(value.toX, into);
             FfiConverterFloat64.write(value.toY, into);
             FfiConverterOptionalTypeActionTarget.write(value.target, into);
-            FfiConverterOptionalTypeDesktopScope.write(value.scope, into);
             FfiConverterOptionalString.write(value.session, into);
             FfiConverterOptionalUInt64.write(value.durationMs, into);
             FfiConverterOptionalUInt64.write(value.steps, into);
@@ -2424,7 +2392,6 @@ const FfiConverterTypeDragInput = (() => {
              FfiConverterFloat64.allocationSize(value.toX) +
              FfiConverterFloat64.allocationSize(value.toY) +
              FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
-             FfiConverterOptionalTypeDesktopScope.allocationSize(value.scope) +
              FfiConverterOptionalString.allocationSize(value.session) +
              FfiConverterOptionalUInt64.allocationSize(value.durationMs) +
              FfiConverterOptionalUInt64.allocationSize(value.steps) +
@@ -3031,7 +2998,6 @@ export type GetWindowStateInput = {
     screenshotOutFile?: string,
     maxElements?: number,
     maxDepth?: number,
-    maxDimension?: number,
     /**
      * Optional per-call long-edge ceiling. Zero requests native resolution;
      * omit it to preserve the configured session or global behavior.
@@ -3098,7 +3064,6 @@ const FfiConverterTypeGetWindowStateInput = (() => {
                 screenshotOutFile: FfiConverterOptionalString.read(from),
                 maxElements: FfiConverterOptionalUInt32.read(from),
                 maxDepth: FfiConverterOptionalUInt32.read(from),
-                maxDimension: FfiConverterOptionalUInt32.read(from),
                 maxImageDimension: FfiConverterOptionalUInt32.read(from),
                 timeoutMs: FfiConverterOptionalUInt32.read(from),
                 treeFormat: FfiConverterOptionalString.read(from),
@@ -3117,7 +3082,6 @@ const FfiConverterTypeGetWindowStateInput = (() => {
             FfiConverterOptionalString.write(value.screenshotOutFile, into);
             FfiConverterOptionalUInt32.write(value.maxElements, into);
             FfiConverterOptionalUInt32.write(value.maxDepth, into);
-            FfiConverterOptionalUInt32.write(value.maxDimension, into);
             FfiConverterOptionalUInt32.write(value.maxImageDimension, into);
             FfiConverterOptionalUInt32.write(value.timeoutMs, into);
             FfiConverterOptionalString.write(value.treeFormat, into);
@@ -3135,7 +3099,6 @@ const FfiConverterTypeGetWindowStateInput = (() => {
              FfiConverterOptionalString.allocationSize(value.screenshotOutFile) +
              FfiConverterOptionalUInt32.allocationSize(value.maxElements) +
              FfiConverterOptionalUInt32.allocationSize(value.maxDepth) +
-             FfiConverterOptionalUInt32.allocationSize(value.maxDimension) +
              FfiConverterOptionalUInt32.allocationSize(value.maxImageDimension) +
              FfiConverterOptionalUInt32.allocationSize(value.timeoutMs) +
              FfiConverterOptionalString.allocationSize(value.treeFormat) +
@@ -3151,14 +3114,10 @@ const FfiConverterTypeGetWindowStateInput = (() => {
 export type HotkeyInput = {
     keys: Array<string>,
     /**
-     * Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+     * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
      * primary desktop (`kind="desktop"`, `display_id="primary"`).
      */
     target?: ActionTarget,
-    /**
-     * Deprecated flat desktop target retained for wire compatibility.
-     */
-    scope?: DesktopScope,
     /**
      * For multi-call work, prefer a short public session label and repeat it on every call that
      * accepts it.
@@ -3189,20 +3148,17 @@ const FfiConverterTypeHotkeyInput = (() => {
             return {
                 keys: FfiConverterSequenceString.read(from),
                 target: FfiConverterOptionalTypeActionTarget.read(from),
-                scope: FfiConverterOptionalTypeDesktopScope.read(from),
                 session: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterSequenceString.write(value.keys, into);
             FfiConverterOptionalTypeActionTarget.write(value.target, into);
-            FfiConverterOptionalTypeDesktopScope.write(value.scope, into);
             FfiConverterOptionalString.write(value.session, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterSequenceString.allocationSize(value.keys) +
              FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
-             FfiConverterOptionalTypeDesktopScope.allocationSize(value.scope) +
              FfiConverterOptionalString.allocationSize(value.session);
 
         }
@@ -3884,14 +3840,10 @@ export type MoveCursorInput = {
      */
     y: number,
     /**
-     * Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+     * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
      * primary desktop (`kind="desktop"`, `display_id="primary"`).
      */
     target?: ActionTarget,
-    /**
-     * Deprecated flat desktop target retained for wire compatibility.
-     */
-    scope?: DesktopScope,
     /**
      * For multi-call work, prefer a short public session label and repeat it on every call that
      * accepts it.
@@ -3923,7 +3875,6 @@ const FfiConverterTypeMoveCursorInput = (() => {
                 x: FfiConverterFloat64.read(from),
                 y: FfiConverterFloat64.read(from),
                 target: FfiConverterOptionalTypeActionTarget.read(from),
-                scope: FfiConverterOptionalTypeDesktopScope.read(from),
                 session: FfiConverterOptionalString.read(from)
             };
         }
@@ -3931,14 +3882,12 @@ const FfiConverterTypeMoveCursorInput = (() => {
             FfiConverterFloat64.write(value.x, into);
             FfiConverterFloat64.write(value.y, into);
             FfiConverterOptionalTypeActionTarget.write(value.target, into);
-            FfiConverterOptionalTypeDesktopScope.write(value.scope, into);
             FfiConverterOptionalString.write(value.session, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterFloat64.allocationSize(value.x) +
              FfiConverterFloat64.allocationSize(value.y) +
              FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
-             FfiConverterOptionalTypeDesktopScope.allocationSize(value.scope) +
              FfiConverterOptionalString.allocationSize(value.session);
 
         }
@@ -5023,14 +4972,10 @@ const FfiConverterTypePredicateOutcome = (() => {
 export type PressKeyInput = {
     key: string,
     /**
-     * Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+     * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
      * primary desktop (`kind="desktop"`, `display_id="primary"`).
      */
     target?: ActionTarget,
-    /**
-     * Deprecated flat desktop target retained for wire compatibility.
-     */
-    scope?: DesktopScope,
     /**
      * For multi-call work, prefer a short public session label and repeat it on every call that
      * accepts it.
@@ -5062,7 +5007,6 @@ const FfiConverterTypePressKeyInput = (() => {
             return {
                 key: FfiConverterString.read(from),
                 target: FfiConverterOptionalTypeActionTarget.read(from),
-                scope: FfiConverterOptionalTypeDesktopScope.read(from),
                 session: FfiConverterOptionalString.read(from),
                 modifiers: FfiConverterOptionalSequenceString.read(from)
             };
@@ -5070,14 +5014,12 @@ const FfiConverterTypePressKeyInput = (() => {
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.key, into);
             FfiConverterOptionalTypeActionTarget.write(value.target, into);
-            FfiConverterOptionalTypeDesktopScope.write(value.scope, into);
             FfiConverterOptionalString.write(value.session, into);
             FfiConverterOptionalSequenceString.write(value.modifiers, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.key) +
              FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
-             FfiConverterOptionalTypeDesktopScope.allocationSize(value.scope) +
              FfiConverterOptionalString.allocationSize(value.session) +
              FfiConverterOptionalSequenceString.allocationSize(value.modifiers);
 
@@ -5155,14 +5097,10 @@ export type ScrollInput = {
     y: number,
     direction: ScrollDirection,
     /**
-     * Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+     * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
      * primary desktop (`kind="desktop"`, `display_id="primary"`).
      */
     target?: ActionTarget,
-    /**
-     * Deprecated flat desktop target retained for wire compatibility.
-     */
-    scope?: DesktopScope,
     /**
      * For multi-call work, prefer a short public session label and repeat it on every call that
      * accepts it.
@@ -5204,7 +5142,6 @@ const FfiConverterTypeScrollInput = (() => {
                 y: FfiConverterFloat64.read(from),
                 direction: FfiConverterTypeScrollDirection.read(from),
                 target: FfiConverterOptionalTypeActionTarget.read(from),
-                scope: FfiConverterOptionalTypeDesktopScope.read(from),
                 session: FfiConverterOptionalString.read(from),
                 by: FfiConverterOptionalTypeScrollBy.read(from),
                 amount: FfiConverterOptionalUInt64.read(from),
@@ -5216,7 +5153,6 @@ const FfiConverterTypeScrollInput = (() => {
             FfiConverterFloat64.write(value.y, into);
             FfiConverterTypeScrollDirection.write(value.direction, into);
             FfiConverterOptionalTypeActionTarget.write(value.target, into);
-            FfiConverterOptionalTypeDesktopScope.write(value.scope, into);
             FfiConverterOptionalString.write(value.session, into);
             FfiConverterOptionalTypeScrollBy.write(value.by, into);
             FfiConverterOptionalUInt64.write(value.amount, into);
@@ -5227,7 +5163,6 @@ const FfiConverterTypeScrollInput = (() => {
              FfiConverterFloat64.allocationSize(value.y) +
              FfiConverterTypeScrollDirection.allocationSize(value.direction) +
              FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
-             FfiConverterOptionalTypeDesktopScope.allocationSize(value.scope) +
              FfiConverterOptionalString.allocationSize(value.session) +
              FfiConverterOptionalTypeScrollBy.allocationSize(value.by) +
              FfiConverterOptionalUInt64.allocationSize(value.amount) +
@@ -5238,84 +5173,11 @@ const FfiConverterTypeScrollInput = (() => {
     return new FFIConverter();
 })();
 
-export enum CaptureScope {
-    Auto,
-    Window,
-    Desktop
-}
-
-const FfiConverterTypeCaptureScope = (() => {
-    const ordinalConverter = FfiConverterInt32;
-    type TypeName = CaptureScope;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            switch (ordinalConverter.read(from)) {
-                case 1: return CaptureScope.Auto;
-                case 2: return CaptureScope.Window;
-                case 3: return CaptureScope.Desktop;
-                default: throw new UniffiInternalError.UnexpectedEnumCase();
-            }
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            switch (value) {
-                case CaptureScope.Auto: return ordinalConverter.write(1, into);
-                case CaptureScope.Window: return ordinalConverter.write(2, into);
-                case CaptureScope.Desktop: return ordinalConverter.write(3, into);
-            }
-        }
-        allocationSize(value: TypeName): number {
-            return ordinalConverter.allocationSize(0);
-        }
-    }
-    return new FFIConverter();
-})();
-
-export enum EffectiveScope {
-    Window,
-    Desktop
-}
-
-const FfiConverterTypeEffectiveScope = (() => {
-    const ordinalConverter = FfiConverterInt32;
-    type TypeName = EffectiveScope;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            switch (ordinalConverter.read(from)) {
-                case 1: return EffectiveScope.Window;
-                case 2: return EffectiveScope.Desktop;
-                default: throw new UniffiInternalError.UnexpectedEnumCase();
-            }
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            switch (value) {
-                case EffectiveScope.Window: return ordinalConverter.write(1, into);
-                case EffectiveScope.Desktop: return ordinalConverter.write(2, into);
-            }
-        }
-        allocationSize(value: TypeName): number {
-            return ordinalConverter.allocationSize(0);
-        }
-    }
-    return new FFIConverter();
-})();
-
 /**
- * Capture-scope state carried by the `start_session` result.
+ * Public session identity returned by `start_session`.
  */
 export type SessionStateOutput = {
-    session: string,
-    captureScope: CaptureScope,
-    effectiveScope: EffectiveScope,
-    /**
-     * Whether this session is authorized to use desktop-scope capture and
-     * actions. This does not report the operating system's lock-screen state.
-     */
-    desktopCaptureAuthorized: boolean,
-    /**
-     * Compatibility field: this reports whether this session has unlocked
-     * desktop capture scope. It is not an operating-system lock-screen probe.
-     */
-    desktopUnlocked: boolean
+    session: string
 }
 
 /**
@@ -5339,26 +5201,14 @@ const FfiConverterTypeSessionStateOutput = (() => {
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
             return {
-                session: FfiConverterString.read(from),
-                captureScope: FfiConverterTypeCaptureScope.read(from),
-                effectiveScope: FfiConverterTypeEffectiveScope.read(from),
-                desktopCaptureAuthorized: FfiConverterBool.read(from),
-                desktopUnlocked: FfiConverterBool.read(from)
+                session: FfiConverterString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.session, into);
-            FfiConverterTypeCaptureScope.write(value.captureScope, into);
-            FfiConverterTypeEffectiveScope.write(value.effectiveScope, into);
-            FfiConverterBool.write(value.desktopCaptureAuthorized, into);
-            FfiConverterBool.write(value.desktopUnlocked, into);
         }
         allocationSize(value: TypeName): number {
-            return FfiConverterString.allocationSize(value.session) +
-             FfiConverterTypeCaptureScope.allocationSize(value.captureScope) +
-             FfiConverterTypeEffectiveScope.allocationSize(value.effectiveScope) +
-             FfiConverterBool.allocationSize(value.desktopCaptureAuthorized) +
-             FfiConverterBool.allocationSize(value.desktopUnlocked);
+            return FfiConverterString.allocationSize(value.session);
 
         }
     };
@@ -5974,11 +5824,6 @@ export type StartSessionInput = {
      */
     session?: string,
     /**
-     * Deprecated compatibility policy. New callers select window or desktop
-     * modality on each action instead of storing it on the session.
-     */
-    captureScope?: CaptureScope,
-    /**
      * Optional initial cursor theme. The host applies it before the cursor is
      * first made visible, avoiding a flash of the default theme.
      */
@@ -6020,7 +5865,6 @@ const FfiConverterTypeStartSessionInput = (() => {
         read(from: RustBuffer): TypeName {
             return {
                 session: FfiConverterOptionalString.read(from),
-                captureScope: FfiConverterOptionalTypeCaptureScope.read(from),
                 cursorTheme: FfiConverterOptionalTypeCursorThemeSelection.read(from),
                 cursorMotion: FfiConverterOptionalTypeCursorMotionSelection.read(from),
                 cursorBadge: FfiConverterOptionalTypeCursorBadgeSelection.read(from)
@@ -6028,14 +5872,12 @@ const FfiConverterTypeStartSessionInput = (() => {
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterOptionalString.write(value.session, into);
-            FfiConverterOptionalTypeCaptureScope.write(value.captureScope, into);
             FfiConverterOptionalTypeCursorThemeSelection.write(value.cursorTheme, into);
             FfiConverterOptionalTypeCursorMotionSelection.write(value.cursorMotion, into);
             FfiConverterOptionalTypeCursorBadgeSelection.write(value.cursorBadge, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterOptionalString.allocationSize(value.session) +
-             FfiConverterOptionalTypeCaptureScope.allocationSize(value.captureScope) +
              FfiConverterOptionalTypeCursorThemeSelection.allocationSize(value.cursorTheme) +
              FfiConverterOptionalTypeCursorMotionSelection.allocationSize(value.cursorMotion) +
              FfiConverterOptionalTypeCursorBadgeSelection.allocationSize(value.cursorBadge);
@@ -6198,14 +6040,10 @@ const FfiConverterTypeStatePredicate = (() => {
 export type TypeTextInput = {
     text: string,
     /**
-     * Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+     * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
      * primary desktop (`kind="desktop"`, `display_id="primary"`).
      */
     target?: ActionTarget,
-    /**
-     * Deprecated flat desktop target retained for wire compatibility.
-     */
-    scope?: DesktopScope,
     /**
      * For multi-call work, prefer a short public session label and repeat it on every call that
      * accepts it.
@@ -6236,20 +6074,17 @@ const FfiConverterTypeTypeTextInput = (() => {
             return {
                 text: FfiConverterString.read(from),
                 target: FfiConverterOptionalTypeActionTarget.read(from),
-                scope: FfiConverterOptionalTypeDesktopScope.read(from),
                 session: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.text, into);
             FfiConverterOptionalTypeActionTarget.write(value.target, into);
-            FfiConverterOptionalTypeDesktopScope.write(value.scope, into);
             FfiConverterOptionalString.write(value.session, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.text) +
              FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
-             FfiConverterOptionalTypeDesktopScope.allocationSize(value.scope) +
              FfiConverterOptionalString.allocationSize(value.session);
 
         }
@@ -7003,9 +6838,6 @@ const FfiConverterOptionalTypeCursorMotionEffects = new FfiConverterOptional(Ffi
 // FfiConverter for ActionTarget | undefined
 const FfiConverterOptionalTypeActionTarget = new FfiConverterOptional(FfiConverterTypeActionTarget);
 
-// FfiConverter for DesktopScope | undefined
-const FfiConverterOptionalTypeDesktopScope = new FfiConverterOptional(FfiConverterTypeDesktopScope);
-
 // FfiConverter for bigint | undefined
 const FfiConverterOptionalUInt64 = new FfiConverterOptional(FfiConverterUInt64);
 
@@ -7059,9 +6891,6 @@ const FfiConverterOptionalTypeUnknownReason = new FfiConverterOptional(FfiConver
 
 // FfiConverter for ScrollBy | undefined
 const FfiConverterOptionalTypeScrollBy = new FfiConverterOptional(FfiConverterTypeScrollBy);
-
-// FfiConverter for CaptureScope | undefined
-const FfiConverterOptionalTypeCaptureScope = new FfiConverterOptional(FfiConverterTypeCaptureScope);
 
 // FfiConverter for CursorThemeSelection | undefined
 const FfiConverterOptionalTypeCursorThemeSelection = new FfiConverterOptional(FfiConverterTypeCursorThemeSelection);
@@ -7155,7 +6984,6 @@ export default Object.freeze({
     FfiConverterTypeActionTarget,
     FfiConverterTypeAppInfo,
     FfiConverterTypeBoundsExpectation,
-    FfiConverterTypeCaptureScope,
     FfiConverterTypeClickButton,
     FfiConverterTypeClickInput,
     FfiConverterTypeClickPosition,
@@ -7178,9 +7006,7 @@ export default Object.freeze({
     FfiConverterTypeCursorThemeOutput,
     FfiConverterTypeCursorThemeSelection,
     FfiConverterTypeCursorVisualOutput,
-    FfiConverterTypeDesktopScope,
     FfiConverterTypeDragInput,
-    FfiConverterTypeEffectiveScope,
     FfiConverterTypeElementCustomAction,
     FfiConverterTypeElementFrame,
     FfiConverterTypeElementPredicate,

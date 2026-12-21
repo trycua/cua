@@ -29,7 +29,6 @@ use super::{
     },
     double_click::DoubleClickTool,
     drag::DragTool,
-    get_accessibility_tree::GetAccessibilityTreeTool,
     get_config::GetConfigTool,
     get_cursor_position::GetCursorPositionTool,
     get_desktop_state::GetDesktopStateTool,
@@ -346,14 +345,12 @@ fn snapshot_window_resolver(
 
 #[derive(Clone)]
 pub struct DriverConfig {
-    pub capture_mode: String,
     pub max_image_dimension: u32,
 }
 
 impl Default for DriverConfig {
     fn default() -> Self {
         Self {
-            capture_mode: "ax".into(),
             max_image_dimension: 1568,
         }
     }
@@ -362,15 +359,10 @@ impl Default for DriverConfig {
 /// Load `DriverConfig` from `~/.cua-driver/config.json`, falling back to
 /// defaults for any missing/malformed keys. Called once at `ToolState`
 /// construction (i.e. on every fresh `cua-driver call` process) so that a
-/// prior `set_config capture_mode=vision` survives across stateless one-shot
+/// prior `set_config max_image_dimension=...` survives across stateless one-shot
 /// invocations — matching the macOS daemon's startup load. See #2008.
 pub fn load_driver_config() -> DriverConfig {
     let mut cfg = DriverConfig::default();
-    if let Some(v) = cua_driver_core::config_file::read_config_value("capture_mode")
-        .and_then(|v| v.as_str().map(str::to_owned))
-    {
-        cfg.capture_mode = v;
-    }
     if let Some(v) = cua_driver_core::config_file::read_config_value("max_image_dimension")
         .and_then(|v| v.as_u64())
     {
@@ -508,15 +500,6 @@ pub(crate) fn window_record_json(w: &crate::x11::WindowInfo) -> Value {
     })
 }
 
-pub(crate) fn visible_live_desktop_windows(
-    mut windows: Vec<crate::x11::WindowInfo>,
-) -> Vec<crate::x11::WindowInfo> {
-    windows.retain(|window| {
-        window.is_on_screen && window.pid.is_none_or(crate::proc_fs::is_process_live)
-    });
-    windows
-}
-
 #[cfg(test)]
 mod list_windows_tests {
     use super::*;
@@ -558,36 +541,6 @@ mod list_windows_tests {
         assert_eq!(rec["z_index"], json!(3));
         assert_eq!(rec["window_id"], json!(42));
         assert_eq!(rec["title"], json!("Example"));
-    }
-
-    #[test]
-    fn desktop_discovery_retains_only_visible_windows_with_live_or_unknown_owners() {
-        let window = |xid, pid, is_on_screen| crate::x11::WindowInfo {
-            xid,
-            pid,
-            app_name: "native-wayland-app".to_owned(),
-            title: "Example".to_owned(),
-            is_on_screen,
-            z_index: None,
-            x: 10,
-            y: 20,
-            width: 300,
-            height: 400,
-        };
-        let windows = visible_live_desktop_windows(vec![
-            window(1, Some(std::process::id()), true),
-            window(2, Some(std::process::id()), false),
-            window(3, Some(u32::MAX), true),
-            window(4, None, true),
-            window(5, None, false),
-        ]);
-
-        assert_eq!(
-            windows.iter().map(|w| w.xid).collect::<Vec<_>>(),
-            vec![1, 4]
-        );
-        // A window with no Wayland stacking order serializes it as null.
-        assert_eq!(window_record_json(&windows[0])["z_index"], Value::Null);
     }
 }
 
@@ -5118,7 +5071,7 @@ pub(crate) fn normalize_desktop_capture_for_action_frame(
 #[cfg(test)]
 #[tokio::test]
 async fn check_permissions_accepts_the_status_prompt_argument() {
-    let result = build_registry_with_provider(false, None)
+    let result = build_registry_with_provider(None)
         .invoke("check_permissions", json!({ "prompt": false }))
         .await;
     let wire = serde_json::to_value(&result).unwrap();
@@ -5128,7 +5081,6 @@ async fn check_permissions_accepts_the_status_prompt_argument() {
 // ── registry ─────────────────────────────────────────────────────────────────
 
 pub fn build_registry_with_provider(
-    compat: bool,
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 ) -> ToolRegistry {
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
@@ -5365,7 +5317,6 @@ pub fn build_registry_with_provider(
     );
     // Standalone screenshot capture is intentionally absent. Use
     // `get_window_state` for a window or `get_desktop_state` for the display.
-    let _ = compat; // legacy flag; no current tool-surface effect
     r.register(Box::new(GetScreenSizeTool));
     r.register(Box::new(GetDesktopStateTool {
         state: state.clone(),
@@ -5400,7 +5351,6 @@ pub fn build_registry_with_provider(
     r.register(Box::new(SetConfigTool {
         state: state.clone(),
     }));
-    r.register(Box::new(GetAccessibilityTreeTool));
     r.register(Box::new(ZoomTool {
         state: state.clone(),
     }));

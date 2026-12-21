@@ -134,9 +134,7 @@ Both values are required and contradictory values fail before the daemon
 binds. They belong in trusted launcher configuration; never expose either as
 an agent-settable MCP or raw-socket argument. Interactive operators can use
 the equivalent single CLI shortcut, `--dangerously-bypass-approvals`, which
-selects unrestricted mode and records the acknowledgement. The older
-`autonomous` mode name remains accepted as an alias for `bounded` during
-migration.
+selects unrestricted mode and records the acknowledgement.
 
 ### Node and Electron daemon hosts
 

@@ -6,8 +6,7 @@
 //!
 //! get_window_state is perception-mode-agnostic now: it ALWAYS returns BOTH the
 //! element tree AND a screenshot (ground on both, cross-check the sometimes-lying
-//! tree). `capture_mode` is deprecated and ignored; the only way to suppress the
-//! screenshot is the perf opt-out `include_screenshot:false`.
+//! tree). Set `include_screenshot:false` for a tree-only response.
 //!
 //! Oracle, against the harness window:
 //!   * default → BOTH the tree (`btn-increment`) AND an `image` content entry.
@@ -104,7 +103,7 @@ fn tree_has_marker(resp: &ToolResponse) -> bool {
         || resp.text().contains(TREE_MARKER)
 }
 
-/// Snapshot with NO capture_mode / no extra args (the default path), retrying
+/// Snapshot with default arguments, retrying
 /// until the tree settles.
 fn snapshot_settled_default(driver: &mut McpDriver, pid: u32, wid: u64) -> ToolResponse {
     // A cold window can serve its tree before its first frame is capturable,
@@ -386,8 +385,7 @@ fn default_returns_tree_and_screenshot() {
     );
 }
 
-/// `include_screenshot:false` is the perf opt-out: tree present, NO image. This
-/// is the only way to suppress the screenshot now (capture_mode no longer does).
+/// `include_screenshot:false` returns a tree without an image.
 #[test]
 #[ignore]
 fn include_screenshot_false_returns_tree_only() {
@@ -657,7 +655,7 @@ fn background_screenshot_preserves_desktop() {
                         serde_json::json!({
                             "pid": pid as i64,
                             "window_id": wid,
-                            "capture_mode": "vision"
+
                         }),
                     );
                     let warp = platform_windows::wgc::screenshot_window_via_wgc_software(wid)

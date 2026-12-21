@@ -111,15 +111,11 @@ if (-not $NoBuild) {
             throw "Expected the desktop driver for $suite"
         }
     } else {
-        # Use install-local.ps1's package set and workspace .cargo/config.toml
-        # (+crt-static) so the isolated history install reuses this link.
-        $packages = @("-p", "cua-driver")
-        if ($runSharedChecks) { $packages += @("-p", "cua-driver-uia", "-p", "cursor-theme-cli") }
         $previousPreference = $ErrorActionPreference
         Push-Location -LiteralPath $rustRoot
         try {
             $ErrorActionPreference = "Continue"
-            & cargo build --release @packages
+            & cargo build --release --locked -p cua-driver
             $buildExit = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $previousPreference
@@ -301,115 +297,6 @@ function Invoke-CargoTest {
     }
 }
 
-function Invoke-ComputerHistoryGate {
-    $historyHome = Join-Path $artifactDir "history-product-home"
-    $historyBinDir = Join-Path $artifactDir "history-product-bin"
-    $historyLocalAppData = Join-Path $artifactDir "history-local-app-data"
-    $historyPipeName = "cua-driver-local-history-$PID"
-    $historyPipe = "\\.\pipe\$historyPipeName"
-    $env:CUA_DRIVER_LOCAL_HOME = $historyHome
-    $env:CUA_DRIVER_LOCAL_INSTALL_DIR = $historyBinDir
-    $env:CUA_E2E_HISTORY_DAEMON_SOCKET = $historyPipe
-    $env:LOCALAPPDATA = $historyLocalAppData
-
-    Write-Host "[HISTORY] Installing the exact candidate into an isolated local namespace" -ForegroundColor Yellow
-    $installLog = Join-Path $artifactDir "history-install-local.log"
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $installOutput = @(& (Join-Path $driverRoot "scripts\install-local.ps1") `
-            -NoAutoStart -NoPathUpdate 2>&1) | ForEach-Object {
-                if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                    $_.Exception.Message
-                } else {
-                    $_.ToString()
-                }
-            }
-        $installExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    $installOutput | Tee-Object -FilePath $installLog
-    if ($installExit -ne 0) {
-        $script:FailureCount++
-        return
-    }
-
-    $installed = Join-Path $historyHome "packages\current\cua-driver-local.exe"
-    $env:CUA_E2E_INSTALLED_DRIVER_BIN = $installed
-    if (-not (Test-Path -LiteralPath $installed)) {
-        Write-Host "[HISTORY FAIL] Installed driver is missing: $installed" -ForegroundColor Red
-        $script:FailureCount++
-        return
-    }
-
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & $installed history purge-offline --yes 2>&1 |
-            Set-Content (Join-Path $artifactDir "history-purge-preflight.log")
-        $purgeExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    if ($purgeExit -ne 0) {
-        Write-Host "[HISTORY FAIL] Installed driver could not establish an empty encrypted store" -ForegroundColor Red
-        $script:FailureCount++
-        return
-    }
-
-    $daemonLog = Join-Path $artifactDir "history-daemon.log"
-    $daemonErr = Join-Path $artifactDir "history-daemon.err.log"
-    $daemon = Start-Process -FilePath $installed -ArgumentList @(
-        "serve",
-        "--socket", $historyPipe,
-        "--permission-mode", "unrestricted",
-        "--dangerously-bypass-approvals"
-    ) -RedirectStandardOutput $daemonLog -RedirectStandardError $daemonErr -PassThru
-
-    $ready = $false
-    for ($attempt = 0; $attempt -lt 150; $attempt++) {
-        if ($daemon.HasExited) { break }
-        try {
-            $probe = [System.IO.Pipes.NamedPipeClientStream]::new(
-                ".",
-                $historyPipeName,
-                [System.IO.Pipes.PipeDirection]::InOut
-            )
-            $probe.Connect(100)
-            $probe.Dispose()
-            $ready = $true
-            break
-        } catch {
-            Start-Sleep -Milliseconds 100
-        }
-    }
-    if (-not $ready) {
-        Write-Host "[HISTORY FAIL] Installed daemon did not become ready" -ForegroundColor Red
-        $script:FailureCount++
-        if (-not $daemon.HasExited) { Stop-Process -Id $daemon.Id -Force }
-        return
-    }
-
-    Invoke-CargoTest "computer-history-encrypted-lifecycle" @(
-        "test", "-p", "cua-driver-e2e", "--test", "computer_history_cross_platform_test", "--",
-        "--ignored", "--exact", "encrypted_history_survives_restart_and_cryptographically_purges",
-        "--nocapture", "--test-threads=1"
-    )
-
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & $installed stop --socket $historyPipe 2>&1 | Add-Content $daemonLog
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    if (-not $daemon.HasExited) {
-        $daemon.WaitForExit(5000) | Out-Null
-    }
-    if (-not $daemon.HasExited) { Stop-Process -Id $daemon.Id -Force }
-}
-
 function Test-E2eRecordings {
     $failureCount = 0
     $errors = @(Get-ChildItem -Path $recordingRoot -Filter "recording-error.txt" -Recurse -ErrorAction SilentlyContinue)
@@ -547,10 +434,6 @@ if ($suite -in @("capture", "all")) {
         "test", "-p", "cua-driver-e2e", "--test", "perception_capture_loop_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"
     )
-}
-
-if ($runSharedChecks) {
-    Invoke-ComputerHistoryGate
 }
 
 $script:FailureCount += (Test-E2eRecordings)

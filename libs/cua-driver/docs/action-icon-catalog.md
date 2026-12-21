@@ -183,7 +183,6 @@ distinct resolved action IDs.
 | `start_recording`          | `recording.start.trajectory`, `recording.start.video` |
 | `stop_recording`           | `recording.stop`                                      |
 | `get_recording_state`      | `recording.inspect`                                   |
-| `replay_trajectory`        | `recording.replay`                                    |
 | `set_agent_cursor_enabled` | `agent_cursor.show`, `agent_cursor.hide`              |
 | `set_agent_cursor_motion`  | `agent_cursor.configure_motion`                       |
 | `set_agent_cursor_theme`   | `agent_cursor.set_theme`                              |
@@ -194,13 +193,11 @@ distinct resolved action IDs.
 | `get_config`               | `config.inspect`                                      |
 | `set_config`               | `config.update`                                       |
 | `check_for_update`         | `update.inspect`                                      |
-| `install_ffmpeg`           | `dependency.ffmpeg.plan`, `dependency.ffmpeg.install` |
 
 ## Complete public tool-name union
 
-The source-built macOS registry contains 49 tools. Windows adds
-`debug_window_info`. Linux adds four low-level pointer tools. The union is 54
-public tool names.
+The platform registries expose the tools below. For the current schemas,
+see the [MCP reference](../../../docs/content/docs/cua-driver/reference/mcp-tools/index.mdx).
 
 |   # | Tool                       | Category                    | Platform                              | Primary icon intent                                                   |
 | --: | -------------------------- | --------------------------- | ------------------------------------- | --------------------------------------------------------------------- |
@@ -231,33 +228,44 @@ public tool names.
 |  25 | `health_report`            | Maintenance                 | All                                   | Health check                                                          |
 |  26 | `get_config`               | Configuration               | All                                   | Config inspect                                                        |
 |  27 | `set_config`               | Configuration               | All                                   | Config update                                                         |
-|  28 | `get_accessibility_tree`   | Inspection                  | All                                   | Desktop accessibility inspect                                         |
-|  29 | `zoom`                     | Inspection                  | All                                   | Zoom/crop                                                             |
-|  30 | `page`                     | Page/DOM                    | All, with operation-specific limits   | Use the two page operation icons                                    |
-|  31 | `get_browser_state`        | Typed browser               | All                                   | Bind or snapshot                                                      |
-|  32 | `browser_prepare`          | Typed browser               | All                                   | Browser preparation/profile                                           |
-|  33 | `browser_navigate`         | Typed browser               | All                                   | Navigate                                                              |
-|  34 | `browser_click`            | Typed browser               | All                                   | Browser click plus route                                              |
-|  35 | `browser_type`             | Typed browser               | All                                   | Browser type plus mode                                                |
-|  36 | `browser_dialog`           | Typed browser               | All                                   | Inspect/accept/dismiss dialog                                         |
-|  37 | `browser_set_input_files`  | Typed browser               | All                                   | Upload/attach files                                                   |
-|  38 | `browser_download`         | Typed browser               | All                                   | Download                                                              |
-|  39 | `browser_pointer`          | Typed browser               | All                                   | Use the ten browser-pointer operation icons                           |
-|  40 | `start_recording`          | Recording                   | All                                   | Start trajectory/video recording                                      |
-|  41 | `stop_recording`           | Recording                   | All                                   | Stop recording                                                        |
-|  42 | `get_recording_state`      | Recording                   | All                                   | Recording inspect                                                     |
-|  43 | `replay_trajectory`        | Recording                   | All                                   | Replay                                                                |
-|  44 | `install_ffmpeg`           | Maintenance                 | Windows/Linux; no-op when unnecessary | Plan/install dependency                                               |
-|  45 | `start_session`            | Session lifecycle           | All                                   | Optional implicit or named lifecycle start                            |
-|  46 | `get_session`              | Session lifecycle           | All                                   | Inspect one visible lifecycle session                                 |
-|  47 | `list_sessions`            | Session lifecycle           | All                                   | List transport-visible lifecycle sessions                             |
-|  48 | `end_session`              | Session lifecycle           | All                                   | End session                                                           |
-|  51 | `check_for_update`         | Maintenance                 | All                                   | Update check                                                          |
-|  52 | `debug_window_info`        | Diagnostic                  | Windows only                          | Window diagnostic                                                     |
-|  53 | `mouse_button_down`        | Low-level pointer           | Linux only                            | Hold button                                                           |
-|  54 | `mouse_drag`               | Low-level pointer           | Linux only                            | Move held pointer                                                     |
-|  55 | `mouse_button_up`          | Low-level pointer           | Linux only                            | Release button                                                        |
-|  56 | `parallel_mouse_drag`      | Multi-pointer               | Linux only                            | Concurrent drags                                                      |
+|  28 | `zoom`                     | Inspection                  | All                                   | Zoom/crop                                                             |
+|  29 | `page`                     | Page/DOM                    | All, with operation-specific limits   | Use the two page operation icons                                    |
+|  30 | `get_browser_state`        | Typed browser               | All                                   | Bind or snapshot                                                      |
+|  31 | `browser_prepare`          | Typed browser               | All                                   | Browser preparation/profile                                           |
+|  32 | `browser_navigate`         | Typed browser               | All                                   | Navigate                                                              |
+|  33 | `browser_click`            | Typed browser               | All                                   | Browser click plus route                                              |
+|  34 | `browser_type`             | Typed browser               | All                                   | Browser type plus mode                                                |
+|  35 | `browser_dialog`           | Typed browser               | All                                   | Inspect/accept/dismiss dialog                                         |
+|  36 | `browser_set_input_files`  | Typed browser               | All                                   | Upload/attach files                                                   |
+|  37 | `browser_download`         | Typed browser               | All                                   | Download                                                              |
+|  38 | `browser_pointer`          | Typed browser               | All                                   | Use the ten browser-pointer operation icons                           |
+|  39 | `start_recording`          | Recording                   | All                                   | Start trajectory/video recording                                      |
+|  40 | `stop_recording`           | Recording                   | All                                   | Stop recording                                                        |
+|  41 | `get_recording_state`      | Recording                   | All                                   | Recording inspect                                                     |
+|  42 | `start_session`            | Session lifecycle           | All                                   | Optional implicit or named lifecycle start                            |
+|  43 | `get_session`              | Session lifecycle           | All                                   | Inspect one visible lifecycle session                                 |
+|  44 | `list_sessions`            | Session lifecycle           | All                                   | List transport-visible lifecycle sessions                             |
+|  45 | `end_session`              | Session lifecycle           | All                                   | End session                                                           |
+|  46 | `check_for_update`         | Maintenance                 | All                                   | Update check                                                          |
+|  47 | `browser_select`           | Browser                     | All                                   | Select option                                                         |
+|  48 | `browser_motion_policy`    | Browser                     | All                                   | Set browser motion policy                                             |
+|  49 | `clipboard_read`           | Clipboard                   | All                                   | Read clipboard                                                        |
+|  50 | `clipboard_write`          | Clipboard                   | All                                   | Write clipboard                                                       |
+|  51 | `verify_state`             | Inspection                  | All                                   | Verify state                                                          |
+|  52 | `parse_visual_regions`     | Inspection                  | All                                   | Parse captured regions                                                |
+|  53 | `set_window_frame`         | Window lifecycle            | All                                   | Resize or move window                                                 |
+|  54 | `invoke_menu`              | App lifecycle               | All                                   | Invoke menu item                                                      |
+|  55 | `set_agent_cursor_badge`   | Agent cursor                | All                                   | Set cursor badge                                                      |
+|  56 | `get_guide`                | Guidance                    | All                                   | Read guide                                                            |
+|  57 | `run_steps`                | Batch input                 | All                                   | Perform ordered steps                                                 |
+|  58 | `run_script`               | Batch input                 | All                                   | Run a script                                                          |
+|  59 | `install_extension`        | Maintenance                 | All                                   | Install extension                                                     |
+|  60 | `agent_display`            | Display                     | macOS only                            | Manage agent display                                                  |
+|  61 | `debug_window_info`        | Diagnostic                  | Windows only                          | Window diagnostic                                                     |
+|  62 | `mouse_button_down`        | Low-level pointer           | Linux only                            | Hold button                                                           |
+|  63 | `mouse_drag`               | Low-level pointer           | Linux only                            | Move held pointer                                                     |
+|  64 | `mouse_button_up`          | Low-level pointer           | Linux only                            | Release button                                                        |
+|  65 | `parallel_mouse_drag`      | Multi-pointer               | Linux only                            | Concurrent drags                                                      |
 
 ## Linux low-level pointer action keys
 
@@ -271,14 +279,9 @@ linux.mouse_button_up.fixed_background
 linux.parallel_mouse_drag.fixed_background
 ```
 
-## Aliases and removed surfaces
+## Icon selection
 
-- `type_text_chars` is a deprecated invoke-time alias for `type_text`. It is
-  deliberately hidden from `tools/list` and should reuse the `type_text` icon.
-- The old `screenshot` tool is removed. Window capture is represented by
-  `get_window_state`; full-display capture is `get_desktop_state`.
-- Deprecated `get_window_state.capture_mode` values are accepted but ignored.
-  They do not represent distinct actions and should not receive icons.
+- Use `get_window_state` for window capture and `get_desktop_state` for full-display capture.
 - Internal platform delivery paths such as `cgevent`, `x11_atspi`, `msaa`, and
   `key_events_fg` are result metadata, not public requested actions. They may
   be shown in diagnostics, but should not expand the primary icon catalog.
@@ -309,7 +312,6 @@ dialog
 upload
 download
 record
-replay
 session
 permissions
 settings

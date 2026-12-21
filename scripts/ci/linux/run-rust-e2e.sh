@@ -153,13 +153,7 @@ if [[ "${BUILD_FIXTURES}" == 1 ]]; then
        ${#CARGO_DRIVER_FEATURE_ARGS[@]} == 0 && -x "$CUA_TEST_DRIVER_BIN" ]] ||
       { echo "Expected the X11 desktop driver for $SUITE" >&2; exit 1; }
   else
-    # Match the history installer's package set and Cargo configuration. Keep
-    # the Wayland portal feature independent of the default X11 install.
-    packages=(-p cua-driver)
-    if [[ "${RUN_SHARED_CHECKS}" == 1 && ${#CARGO_DRIVER_FEATURE_ARGS[@]} == 0 ]]; then
-      packages+=(-p cursor-theme-cli)
-    fi
-    (cd "${RUST_ROOT}" && cargo build --release "${packages[@]}" "${CARGO_DRIVER_FEATURE_ARGS[@]}")
+    (cd "${RUST_ROOT}" && cargo build --release --locked -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}")
   fi
   case "${SUITE}" in
     shared)
@@ -268,68 +262,6 @@ run_test() {
   if [[ "${exit_code}" != 0 ]]; then
     FAILURE_COUNT=$((FAILURE_COUNT + 1))
   fi
-}
-
-run_computer_history_gate() {
-  local history_home="${ARTIFACT_DIR}/history-product-home"
-  local history_bin_dir="${ARTIFACT_DIR}/history-product-bin"
-  local history_socket="${ARTIFACT_DIR}/history-daemon.sock"
-  export CUA_DRIVER_LOCAL_HOME="${history_home}"
-  export CUA_DRIVER_LOCAL_INSTALL_DIR="${history_bin_dir}"
-  export XDG_STATE_HOME="${ARTIFACT_DIR}/history-state"
-
-  echo "[HISTORY] Installing the exact candidate into an isolated local namespace"
-  bash "${DRIVER_ROOT}/scripts/install-local.sh" --release \
-    2>&1 | tee "${ARTIFACT_DIR}/history-install-local.log"
-  export CUA_E2E_INSTALLED_DRIVER_BIN="${history_home}/packages/current/cua-driver-local"
-  export CUA_E2E_HISTORY_DAEMON_SOCKET="${history_socket}"
-  if [[ ! -x "${CUA_E2E_INSTALLED_DRIVER_BIN}" ]]; then
-    echo "installed history driver is missing: ${CUA_E2E_INSTALLED_DRIVER_BIN}" >&2
-    FAILURE_COUNT=$((FAILURE_COUNT + 1))
-    return
-  fi
-
-  if ! "${CUA_E2E_INSTALLED_DRIVER_BIN}" history purge-offline --yes \
-      >"${ARTIFACT_DIR}/history-purge-preflight.log" 2>&1; then
-    echo "installed history driver could not establish an empty encrypted store" >&2
-    FAILURE_COUNT=$((FAILURE_COUNT + 1))
-    return
-  fi
-
-  "${CUA_E2E_INSTALLED_DRIVER_BIN}" serve \
-    --socket "${history_socket}" \
-    --permission-mode unrestricted \
-    --dangerously-bypass-approvals \
-    >"${ARTIFACT_DIR}/history-daemon.log" 2>&1 &
-  local daemon_pid=$!
-  local ready=0
-  for _ in $(seq 1 150); do
-    if [[ -S "${history_socket}" ]]; then
-      ready=1
-      break
-    fi
-    if ! kill -0 "${daemon_pid}" 2>/dev/null; then
-      break
-    fi
-    sleep 0.1
-  done
-  if [[ "${ready}" != 1 ]]; then
-    echo "installed history daemon did not become ready" >&2
-    FAILURE_COUNT=$((FAILURE_COUNT + 1))
-    return
-  fi
-
-  run_test computer-history-encrypted-lifecycle \
-    cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
-      --test computer_history_cross_platform_test -- \
-      --ignored --exact encrypted_history_survives_restart_and_cryptographically_purges \
-      --nocapture --test-threads=1
-
-  set +e
-  "${CUA_E2E_INSTALLED_DRIVER_BIN}" stop --socket "${history_socket}" \
-    >>"${ARTIFACT_DIR}/history-daemon.log" 2>&1
-  wait "${daemon_pid}" 2>/dev/null
-  set -e
 }
 
 if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
@@ -555,10 +487,6 @@ if [[ "${SUITE}" == s1-perception ]]; then
     cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test perception_s1_decision_loop_test -- \
       --ignored --nocapture --test-threads=1
-fi
-
-if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
-  run_computer_history_gate
 fi
 
 video_count=0

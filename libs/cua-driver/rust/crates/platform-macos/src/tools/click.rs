@@ -775,10 +775,7 @@ impl ClickTool {
         // ── Window-less screen-absolute branch (scope="desktop") ──────
         // x,y given with NO pid and NO window_id → the coordinates are TRUE
         // SCREEN pixels. This is the foreground, vision-driven desktop-scope
-        // path, the macOS peer of the Windows WindowFromPoint click. Gate on the
-        // effective scope: under "window" return a structured
-        // `desktop_scope_disabled` error (same contract as Windows) rather than
-        // silently treating window-local pixels as screen pixels.
+        // path. Require an explicit desktop target for screen coordinates.
         let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
         let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
         let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
@@ -789,21 +786,16 @@ impl ClickTool {
                 .with_structured(serde_json::json!({ "code": "invalid_arguments" }));
         }
         if has_xy && !has_pid && !has_window_id {
-            // `scope` is a per-call param now (default "window"); pass
-            // scope="desktop" to enable screen-absolute clicks.
             let scope = args.str_or("scope", "window");
             if scope != "desktop" {
                 return ToolResult::error(
-                    "click: x,y given with no pid/window_id, but scope is \"window\". \
-                     Screen-absolute clicks require desktop scope. Pass scope=\"desktop\" \
-                     (and use get_desktop_state with scope=\"desktop\" to read true \
-                     screen pixels) first."
-                        .to_string(),
+                    "click requires a window target for window pixels. For screen pixels from \
+                     get_desktop_state, pass a desktop target with display_id=\"primary\".",
                 )
                 .with_structured(serde_json::json!({
                     "code": "desktop_scope_disabled",
                     "scope": scope,
-                    "suggestion": "pass scope=\"desktop\"",
+                    "suggestion": "pass target={\"kind\":\"desktop\",\"display_id\":\"primary\"}",
                 }));
             }
             let input = match parse_legacy_click_input(&args) {

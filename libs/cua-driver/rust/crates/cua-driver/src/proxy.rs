@@ -561,9 +561,6 @@ where
 }
 
 fn proxy_knows_tool(cached_tools_list: &serde_json::Value, name: &str) -> bool {
-    if name == "type_text_chars" || cua_driver_core::tool::renamed_tool(name).is_some() {
-        return true;
-    }
     cached_tools_list
         .get("tools")
         .and_then(serde_json::Value::as_array)
@@ -792,11 +789,6 @@ fn fetch_tools_list_from_daemon(
                 "capabilities": capabilities,
                 "risk": risk,
             });
-            if let Some(deprecated) = t.get("deprecated") {
-                tool.as_object_mut()
-                    .expect("MCP tool entry is an object")
-                    .insert("deprecated".into(), deprecated.clone());
-            }
             // Do not derive a new schema when an older daemon omitted it:
             // mixed-version proxies must advertise only the result contract
             // that the executing daemon actually owns.
@@ -854,17 +846,7 @@ fn proxy_output_schema<'a>(
     let tools = tools.get("tools")?.as_array()?;
     tools
         .iter()
-        .find(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(name))
-        .or_else(|| {
-            let current = if name == "type_text_chars" {
-                Some("type_text")
-            } else {
-                cua_driver_core::tool::renamed_tool(name)
-            }?;
-            tools
-                .iter()
-                .find(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(current))
-        })?
+        .find(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(name))?
         .get("outputSchema")
 }
 
@@ -1708,10 +1690,6 @@ mod tests {
             ]
         });
         assert!(proxy_knows_tool(&cached, "click"));
-        assert!(
-            proxy_knows_tool(&cached, "type_text_chars"),
-            "deprecated alias stays bounded/known"
-        );
         assert!(!proxy_knows_tool(&cached, "click/private-user-value"));
         assert!(!proxy_knows_tool(&cached, ""));
     }

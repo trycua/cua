@@ -6,7 +6,7 @@
 //! The tool owns no input logic. Every step is dispatched through the same
 //! [`ToolRegistry`] entry point a direct call uses, inside the batch's own
 //! authorization scope. Policy, permission mode, capability manifest,
-//! session capture scope, protected-resource consent, desktop coordination
+//! protected-resource consent, desktop coordination
 //! and recording therefore run once per step exactly as for a single call,
 //! and a batch cannot reach any tool or argument that a single call could
 //! not. The batch itself is only a thin ordered loop plus up-front validation.
@@ -21,8 +21,7 @@ use crate::{
     delivery::DeliveryMode,
     desktop_state::Dispatch,
     protocol::{Content, ToolResult},
-    recording_tools::ReplayRegistrySlot,
-    tool::{Tool, ToolDef, ToolRegistry},
+    tool::{RegistrySlot, Tool, ToolDef, ToolRegistry},
 };
 
 pub mod locate;
@@ -140,7 +139,6 @@ const MESSAGE_LIMIT: usize = 300;
 const OBSERVATION_TOOLS: &[&str] = &[
     OBSERVE_TOOL,
     "get_desktop_state",
-    "get_accessibility_tree",
     "get_browser_state",
     "list_windows",
     "verify_state",
@@ -160,11 +158,11 @@ const BATCH_WINDOW_KEYS: &[&str] = &["pid", "window_id", "app", "window"];
 const REFIND_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 pub struct RunStepsTool {
-    registry: ReplayRegistrySlot,
+    registry: RegistrySlot,
 }
 
 impl RunStepsTool {
-    pub fn new(registry: ReplayRegistrySlot) -> Self {
+    pub fn new(registry: RegistrySlot) -> Self {
         Self { registry }
     }
 }

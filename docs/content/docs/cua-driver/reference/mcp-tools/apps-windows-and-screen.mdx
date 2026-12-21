@@ -22,7 +22,6 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`invoke_menu`](#invoke_menu) | Resolve an exact application-menu path one live native level at a time and normally invoke its final item through accessibility APIs. | macOS, Linux, Windows |
 | [`debug_window_info`](#debug_window_info) | Diagnostic: dump everything cua-driver sees about a pid's top-level windows from the daemon's session perspective. | Windows |
 | [`get_window_state`](#get_window_state) | Read a window's AX tree and screenshot. | macOS, Linux, Windows |
-| [`get_accessibility_tree`](#get_accessibility_tree) | DEPRECATED, removed in the first release after 26 Nov 2026. | macOS, Linux, Windows |
 | [`verify_state`](#verify_state) | Deterministically verify bounded predicates against one exact window. | macOS, Linux, Windows |
 | [`parse_visual_regions`](#parse_visual_regions) | Parse one immutable registered capture into model-neutral text and icon regions. | macOS, Linux, Windows |
 | [`get_desktop_state`](#get_desktop_state) | Capture the full display. | macOS, Linux, Windows |
@@ -425,7 +424,6 @@ For app_unresponsive wait and read again. For screen_locked wake and unlock the 
 | --- | --- | --- | --- |
 | <span id="get_window_state--macos--include_screenshot"></span>`include_screenshot` | `boolean` |  | Default true. False returns the tree only. screenshot_out_file still forces capture. |
 | <span id="get_window_state--macos--max_depth"></span>`max_depth` | `integer` |  | Cap on walk depth. Default 25, or the saved get_window_state.max_depth (25 with query or full_output:true). Minimum: 1. |
-| <span id="get_window_state--macos--max_dimension"></span>`max_dimension` | `integer` |  | Optional cap on the returned screenshot's long edge, in pixels (aspect ratio preserved): the cheap path for a small preview / thumbnail. Applied on top of the session/global max_image_dimension ceiling; the tighter of the two wins. Omit for the configured default. Minimum: 1. |
 | <span id="get_window_state--macos--max_elements"></span>`max_elements` | `integer` |  | Walk limit (default 250 or saved setting, 2000 with full_output). With query, limits matching rows instead (default 2000). timeout_ms bounds the search. Minimum: 1. |
 | <span id="get_window_state--macos--pid"></span>`pid` | `integer` | required | Target process ID. |
 | <span id="get_window_state--macos--screenshot_format"></span>`screenshot_format` | `"png" \| "jpeg"` |  | Encoding of the returned screenshot. Default "png". "jpeg" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged. |
@@ -448,7 +446,6 @@ For an open context menu or popover, read the click result's `popup.window_id` t
 | --- | --- | --- | --- |
 | <span id="get_window_state--linux--include_screenshot"></span>`include_screenshot` | `boolean` |  | Default true. False returns the tree only. |
 | <span id="get_window_state--linux--max_depth"></span>`max_depth` | `integer` |  | AT-SPI depth excluding anonymous wrappers. Uncapped unless a default is saved for reads without query or full_output. Minimum: 1. |
-| <span id="get_window_state--linux--max_dimension"></span>`max_dimension` | `integer` |  | Legacy optional cap on the returned screenshot's long edge. Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted. Minimum: 1. |
 | <span id="get_window_state--linux--max_elements"></span>`max_elements` | `integer` |  | Walk limit (default 250 or saved setting, 5000 with full_output). With query, limits matching rows instead (default 5000). timeout_ms bounds the search. Minimum: 1. |
 | <span id="get_window_state--linux--pid"></span>`pid` | `integer` | required | Process ID that owns the window. |
 | <span id="get_window_state--linux--screenshot_out_file"></span>`screenshot_out_file` | `string` |  | When set, write the PNG to this file path (~ expanded) instead of embedding base64 in the response. The structured output carries screenshot_file_path instead. |
@@ -467,7 +464,6 @@ Cross-check the image. Click in delivered screenshot pixels (centre of screensho
 | --- | --- | --- | --- |
 | <span id="get_window_state--windows--include_screenshot"></span>`include_screenshot` | `boolean` |  | Default true. False returns the tree only. |
 | <span id="get_window_state--windows--max_depth"></span>`max_depth` | `integer` |  | UIA depth excluding anonymous Group/Pane/Custom wrappers. Raw depth capped at 25. Saved default applies without query or full_output. Minimum: 1. |
-| <span id="get_window_state--windows--max_dimension"></span>`max_dimension` | `integer` |  | Legacy optional cap on the returned screenshot's long edge, in pixels (aspect ratio preserved). Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted; the tighter wins. Minimum: 1. |
 | <span id="get_window_state--windows--max_elements"></span>`max_elements` | `integer` |  | Walk limit (default 250 or saved setting, 5000 with full_output). With query, limits matching rows instead (default 5000). timeout_ms bounds the search. Minimum: 1. |
 | <span id="get_window_state--windows--pid"></span>`pid` | `integer` | required | Process ID from `list_apps`. |
 | <span id="get_window_state--windows--screenshot_out_file"></span>`screenshot_out_file` | `string` |  | When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead. |
@@ -480,7 +476,6 @@ Cross-check the image. Click in delivered screenshot pixels (centre of screensho
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="get_window_state--capture_mode"></span>`capture_mode` | `"ax" \| "vision"` |  | Deprecated and ignored. Use include_screenshot and include_accessibility_tree to choose what to return. |
 | <span id="get_window_state--display_only"></span>`display_only` | `boolean` |  | Default false. With include_accessibility_tree:false, returns pixels for display without registering an action capture or replacing the agent snapshot. The image cannot ground input actions. |
 | <span id="get_window_state--full_output"></span>`full_output` | `boolean` |  | Both trees, all metadata and platform walk limits unless overridden. Incompatible with since. Default false. |
 | <span id="get_window_state--include_accessibility_tree"></span>`include_accessibility_tree` | `boolean` |  | Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required. |
@@ -497,40 +492,6 @@ Cross-check the image. Click in delivered screenshot pixels (centre of screensho
 ```json
 {"pid":1,"window_id":1}
 ```
-
-### `get_accessibility_tree`
-
-Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
-
-<Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
-<Tab value="macOS">
-
-DEPRECATED, removed in the first release after 26 Nov 2026. Instead: list_windows and list_apps for what is open, and get_window_state for one window's accessibility tree. Return a lightweight snapshot of the desktop: running regular apps and on-screen visible windows with their bounds, z-order, and owner pid.
-
-For the full AX subtree of a single window (with interactive element indices you can click by), use `get_window_state` instead: that's the heavy per-window tool. This one is a fast discovery read that needs no TCC grants.
-
-</Tab>
-<Tab value="Linux">
-
-DEPRECATED, removed in the first release after 26 Nov 2026. Instead: list_windows and list_apps for what is open, and get_window_state for one window's accessibility tree. Return a lightweight snapshot of the desktop: running processes and on-screen visible windows with their bounds and owner pid.
-
-For the full AT-SPI subtree of a single window (with interactive element indices you can click by), use get_window_state instead: this is a fast discovery read.
-
-</Tab>
-<Tab value="Windows">
-
-DEPRECATED, removed in the first release after 26 Nov 2026. Instead: list_windows and list_apps for what is open, and get_window_state for one window's accessibility tree. Return a lightweight snapshot of the desktop: running processes and on-screen visible windows with their bounds and owner pid.
-
-For the full UIA subtree of a single window (with interactive element indices you can click by), use get_window_state instead: this is a fast discovery read.
-
-</Tab>
-</Tabs>
-
-**Parameters on every platform**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="get_accessibility_tree--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 
 ### `verify_state`
 
@@ -753,13 +714,12 @@ Start, inspect and end lifecycle sessions.
 
 ### `start_session`
 
-Optionally create or return a lifecycle session before acting. For multi-call work, prefer a short public `session` label and repeat it on every call that accepts it; an omitted value uses the authenticated transport lease's implicit session instead. This tool is optional because an ordinary action can create or reuse a named run directly. Use it to set the initial cursor theme before acting or to revive a public name after it has ended; ordinary actions never revive ended names. `capture_scope` is deprecated compatibility input; new callers select window or desktop modality per action. Idempotent.
+Optionally create or return a lifecycle session before acting. For multi-call work, prefer a short public `session` label and repeat it on every call that accepts it; an omitted value uses the authenticated transport lease's implicit session instead. This tool is optional because an ordinary action can create or reuse a named run directly. Use it to set the initial cursor theme before acting or to revive a public name after it has ended; ordinary actions never revive ended names. Select window or desktop modality per action. Idempotent.
 
 Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="start_session--capture_scope"></span>`capture_scope` | `"auto" \| "window" \| "desktop"` |  | Deprecated compatibility policy. New callers select window or desktop modality on each action instead of storing it on the session. |
 | <span id="start_session--cursor_badge"></span>`cursor_badge` | `object` |  | Optional initial cursor badge settings. The host applies them before the cursor is first made visible. Omitted fields keep the session's current value; a new session shows its label. A later `set_agent_cursor_badge` call wins. |
 | <span id="start_session--cursor_badge-show_session_label"></span>`cursor_badge.show_session_label` | `boolean` |  | `false` hides the session label text beneath the cursor, including its initial and hover reveals. The cursor and its delivery and target chips still show. Omit to keep the current value (`true` for a new session). |
 | <span id="start_session--cursor_motion"></span>`cursor_motion` | `object` |  | Optional initial cursor motion (style, timing, effects and tuning). The host applies it before the cursor is first made visible. A later `set_agent_cursor_motion` call wins; this wins over the saved default (`cursor.motion.*` in the driver config) and the built-in `signature_arc`. Reduced motion always wins. |

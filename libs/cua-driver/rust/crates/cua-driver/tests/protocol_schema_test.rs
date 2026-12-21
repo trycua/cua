@@ -6,8 +6,7 @@
 //! These never invoke a tool — they only inspect the advertised schemas: that
 //! every tool keeps its top-level schema provider-compatible, that every
 //! advertised `enum` is string-only, the `list_windows.on_screen_only` knob, the `set_agent_cursor_motion` Bezier
-//! knobs, delivery and scope enums, and the `set_config.capture_mode` enum and
-//! the per-session capture-scope contract. Every advertised top-level parameter
+//! knobs, and delivery and scope enums. Every advertised top-level parameter
 //! must carry a non-empty description: the generated Cua Driver MCP reference
 //! renders it verbatim.
 
@@ -85,6 +84,10 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     assert!(
         names.contains("run_steps"),
         "runtime-only batch tool missing"
+    );
+    assert!(
+        names.contains("check_for_update"),
+        "host update tool missing"
     );
     let platform = if cfg!(target_os = "macos") {
         cua_driver_contract::Platform::Macos
@@ -264,19 +267,6 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         schema_tools, expected_tools,
         "unexpected delivery_mode schema set"
     );
-    // Session capture scope remains advertised only for compatibility. New
-    // clients choose one typed window or desktop target on each action.
-    let capture_scope = &properties("start_session")["capture_scope"];
-    for expected in ["auto", "window", "desktop"] {
-        assert!(
-            enum_contains(capture_scope, expected),
-            "start_session.capture_scope should advertise {expected}: {capture_scope:?}"
-        );
-    }
-    assert!(
-        properties("set_config")["capture_scope"].is_null(),
-        "persistent set_config.capture_scope must remain retired"
-    );
     for action in [
         "click",
         "type_text",
@@ -320,20 +310,6 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         assert!(
             sacm_props[knob].is_object(),
             "set_agent_cursor_motion schema missing {knob}: {sacm_props:?}"
-        );
-    }
-
-    // capture_mode enum restriction: on Windows it is still a set_config field.
-    #[cfg(target_os = "windows")]
-    {
-        let sc = tools
-            .iter()
-            .find(|t| t["name"] == "set_config")
-            .expect("set_config not found in tools/list");
-        assert!(
-            sc["inputSchema"]["properties"]["capture_mode"]["enum"].is_array(),
-            "set_config capture_mode should have enum: {:?}",
-            sc["inputSchema"]["properties"]
         );
     }
 }

@@ -38,7 +38,6 @@ test(
     const requiredOptions = {
       binaryPath: "/example/cua-driver",
       hostBundleId: "com.example.host",
-      approveSessionPolicy: false,
       dangerouslyBypassApprovals: false,
       environment: [],
       inheritStderr: false,
@@ -59,7 +58,6 @@ test(
           embedded.EmbeddedDriverHostOptions.new({
             binaryPath: "/example/cua-driver",
             hostBundleId: "com.example.host",
-            approveSessionPolicy: false,
             dangerouslyBypassApprovals: false,
             environment: [
               embedded.EmbeddedEnvironmentVariable.new({

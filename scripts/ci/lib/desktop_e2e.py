@@ -38,8 +38,6 @@ def targets(lanes):
     libs = []
     if lanes in ("shared", "quick", "all"):
         tests.extend(SHARED.split())
-        if WINDOWS:
-            tests.append("computer_history_cross_platform_test")
         libs.append("cua-driver-sdk")
     if lanes in ("queue", "quick", "all"):
         tests.append("agent_cursor_showcase_test")
@@ -125,10 +123,8 @@ def transfer(mode, part, lanes):
         return
     if part == "driver":
         names = ["cua-driver"]
-        if lanes != "queue":
+        if not WINDOWS and lanes != "queue":
             names.append("cua-cursor-theme")
-            if WINDOWS:
-                names.append("cua-driver-uia")
         paths = {name: TARGET / "release" / (name + EXE) for name in names}
     else:
         paths = test_paths(lanes)
@@ -141,9 +137,7 @@ def transfer(mode, part, lanes):
     if mode == "build":
         if part == "driver":
             args = ["cargo", "build", "--release", "--locked", "-p", "cua-driver"]
-            if lanes != "queue":
-                if WINDOWS:
-                    args.extend(["-p", "cua-driver-uia"])
+            if not WINDOWS and lanes != "queue":
                 args.extend(["-p", "cursor-theme-cli"])
             subprocess.run(args, cwd=RUST, check=True)
         else:
@@ -164,10 +158,9 @@ def transfer(mode, part, lanes):
                 if member.name not in paths or not member.isfile():
                     raise ValueError(f"unexpected bundle member {member.name}")
                 path = paths.pop(member.name)
-                if mode == "restore":
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with tar.extractfile(member) as source, path.open("xb") as dest:
-                        shutil.copyfileobj(source, dest)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(member) as source, path.open("xb") as dest:
+                    shutil.copyfileobj(source, dest)
                 if digest(path) != member.pax_headers["digest"]:
                     raise ValueError(f"corrupt desktop executable {member.name}")
                 path.chmod(0o755)
@@ -215,7 +208,7 @@ if __name__ == "__main__":
         sys.exit(run(sys.argv[2:]))
     mode, part = sys.argv[1:]
     lanes = os.environ["CUA_E2E_DESKTOP"]
-    if mode not in ("local", "build", "restore", "verify") or part not in ("driver", "tests") or lanes not in (
+    if mode not in ("local", "build", "restore") or part not in ("driver", "tests") or lanes not in (
         "shared", "queue", "quick", "all"
     ):
         sys.exit("invalid desktop E2E request")

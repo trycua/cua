@@ -94,33 +94,12 @@ fn class_name(hwnd: HWND) -> Option<String> {
 /// Full image path of the process owning `hwnd`. `None` when the process can't
 /// be queried (protected process, dead window, cross-session refusal).
 fn owning_exe_path(hwnd: HWND) -> Option<String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
     let mut pid: u32 = 0;
     let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if tid == 0 || pid == 0 {
         return None;
     }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = [0u16; 1024];
-    let mut len: u32 = buf.len() as u32;
-    let result = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    };
-    let _ = unsafe { CloseHandle(handle) };
-    if result.is_err() || len == 0 {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buf[..len as usize]))
+    crate::win32::apps::process_executable_path(pid)
 }
 
 /// Lowercased basename of an image path (`C:\Windows\System32\Notepad.EXE` ->

@@ -55,9 +55,6 @@ pub struct AppPaths {
     /// home's `skills`. On Windows this product home is under `USERPROFILE`
     /// even when `HOME` is set.
     pub skills_dir: Option<PathBuf>,
-    /// Computer-history store: `CUA_DRIVER_RS_HOME/computer-history`, else
-    /// [`Self::state_dir`]'s.
-    pub history_root: PathBuf,
 }
 
 impl AppPaths {
@@ -79,11 +76,6 @@ impl AppPaths {
         let socket = socket(namespace, &cache_dir);
         let pid_file = pid_file(namespace, &cache_dir);
         let state_dir = state_dir(namespace, env);
-        let history_root = env(DRIVER_HOME_OVERRIDE)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| state_dir.clone())
-            .join("computer-history");
         let skills_dir = skills_home(namespace, env).map(|home| home.join("skills"));
         let package_home = package_home(namespace, env);
         Self {
@@ -100,7 +92,6 @@ impl AppPaths {
             socket,
             pid_file,
             skills_dir,
-            history_root,
         }
     }
 

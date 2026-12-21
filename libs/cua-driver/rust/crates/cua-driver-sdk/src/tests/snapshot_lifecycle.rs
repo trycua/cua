@@ -141,7 +141,6 @@ fn driver_with_tools(register: fn(&mut ToolRegistry)) -> Arc<CuaDriver> {
         },
         host_owns_permission_ux: false,
         host_bundle_id: None,
-        claude_code_compatibility: false,
         prepare_desktop_environment: false,
         register_host_tools: Some(register),
         authorization_host: None,

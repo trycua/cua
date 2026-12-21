@@ -24,7 +24,6 @@ mod double_click;
 #[cfg(target_os = "windows")]
 mod drag;
 #[cfg(target_os = "windows")]
-mod get_accessibility_tree;
 #[cfg(target_os = "windows")]
 mod get_config;
 #[cfg(target_os = "windows")]
@@ -71,23 +70,21 @@ mod type_text;
 #[cfg(target_os = "windows")]
 mod zoom;
 
-pub fn build_registry(compat: bool) -> ToolRegistry {
-    build_registry_with_provider(compat, None)
+pub fn build_registry() -> ToolRegistry {
+    build_registry_with_provider(None)
 }
 
 pub fn build_registry_with_provider(
-    compat: bool,
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 ) -> ToolRegistry {
     #[cfg(target_os = "windows")]
     {
         cua_driver_core::desktop_state::desktop().install(crate::events::watch);
-        impl_::build_registry_with_provider(compat, provider)
+        impl_::build_registry_with_provider(provider)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = compat;
         let _ = provider;
         cua_driver_core::unsupported_platform::registry(
             cua_driver_contract::Platform::Windows,

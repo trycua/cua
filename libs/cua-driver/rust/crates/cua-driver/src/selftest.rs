@@ -527,13 +527,7 @@ impl Backend for DaemonBackend {
     fn start_daemon(&mut self) -> Result<(), String> {
         // Same launch `permissions grant` and `mcp` use: on a Mac this opens the
         // installed app through LaunchServices, so access is tied to Cua Driver.
-        crate::cli::launch_daemon_and_wait(
-            &self.socket,
-            30,
-            &[],
-            crate::history_runtime::preview_admitted_preference(),
-        )
-        .map_err(|e| e.to_string())
+        crate::cli::launch_daemon_and_wait(&self.socket, 30, &[]).map_err(|e| e.to_string())
     }
 
     fn permissions(&mut self) -> Result<Value, String> {

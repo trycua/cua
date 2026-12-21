@@ -509,13 +509,7 @@ fi
             if path.suffix in {".py", ".ts", ".md"}
         )
 
-        for forbidden in [
-            "CUA_CAPTURE_SCOPE",
-            "StartSessionInput",
-            "CaptureScope",
-            "capture_scope",
-        ]:
-            self.assertNotIn(forbidden, examples)
+        self.assertNotIn("StartSessionInput", examples)
 
     def test_release_installers_gate_channel_hint_on_effective_consent(self) -> None:
         shell = self.read("libs/cua-driver/scripts/_install-rust.sh")

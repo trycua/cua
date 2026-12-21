@@ -1539,6 +1539,10 @@ fn describe_tree_source(
         );
     }
 
+    if tr.nodes.is_empty() && !tr.trusted && tr.degraded_reason.is_some() {
+        // Nothing was read, so there is no application-wide tree to warn about.
+        return tr.degraded_reason.clone();
+    }
     if !target_scoped {
         return Some("accessibility_window_identity_unproven: tree is application-scoped; exact-window element tokens and bounds are unavailable".into());
     }
@@ -1580,6 +1584,22 @@ mod get_window_state_actions_tests {
         assert!(!header.contains("application-scoped"));
         assert!(!header.contains("bounds phase ran out of time"));
         assert!(!header.contains("Retry"));
+    }
+
+    #[test]
+    fn an_unanswered_walk_keeps_its_reason_without_a_matched_window() {
+        let mut tree = crate::atspi::AtspiTreeResult {
+            degraded_reason: Some("atspi_app_unresponsive: retry".into()),
+            truncated: true,
+            truncation_reason: Some("app_unresponsive".into()),
+            ..Default::default()
+        };
+        let reason = |tree: &_| describe_tree_source(tree, false, 500, &mut String::new());
+        assert_eq!(reason(&tree).unwrap(), "atspi_app_unresponsive: retry");
+        tree.nodes.push(node(Vec::new()));
+        assert!(reason(&tree)
+            .unwrap()
+            .starts_with("accessibility_window_identity_unproven:"));
     }
 
     fn node(actions: Vec<String>) -> AtspiNode {

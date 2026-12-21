@@ -354,7 +354,8 @@ pub fn walk_tree_bounded_within(
             if result.nodes.is_empty() {
                 if kwin {
                     result.trusted = false;
-                    result.degraded_reason = result.truncation_reason.clone();
+                    result.degraded_reason =
+                        Some(unanswered_reason(result.truncation_reason.as_deref()));
                     return result;
                 }
                 // Nothing came back in time: the X11 property tree is the
@@ -363,16 +364,8 @@ pub fn walk_tree_bounded_within(
                 fallback.truncated = true;
                 fallback.truncation_reason = result.truncation_reason.take();
                 fallback.elapsed_ms = started.elapsed().as_millis();
-                fallback.degraded_reason = Some(match fallback.truncation_reason.as_deref() {
-                    Some("app_unresponsive") => "atspi_app_unresponsive: the application is \
-                        registered with AT-SPI but did not answer GetChildren; its accessibility \
-                        bridge may still be initialising (LibreOffice does this on first launch) \
-                        - retry after a moment or with a larger timeout_ms"
-                        .to_owned(),
-                    _ => "atspi_walk_timed_out: the application did not answer AT-SPI within \
-                        timeout_ms; retry with a larger timeout_ms"
-                        .to_owned(),
-                });
+                fallback.degraded_reason =
+                    Some(unanswered_reason(fallback.truncation_reason.as_deref()));
                 return fallback;
             }
             return result;
@@ -387,6 +380,23 @@ pub fn walk_tree_bounded_within(
     fallback.elapsed_ms = started.elapsed().as_millis();
     fallback.degraded_reason = empty_walk_reason(native_failure, pid);
     fallback
+}
+
+/// Why a walk that ran out of time has no nodes, and what to do about it.
+fn unanswered_reason(truncation_reason: Option<&str>) -> String {
+    match truncation_reason {
+        Some("app_unresponsive") => {
+            "atspi_app_unresponsive: the application is registered with AT-SPI but did not \
+             answer GetChildren; its accessibility bridge may still be initialising \
+             (LibreOffice does this on first launch) - retry after a moment or with a larger \
+             timeout_ms"
+        }
+        _ => {
+            "atspi_walk_timed_out: the application did not answer AT-SPI within timeout_ms; \
+             retry with a larger timeout_ms"
+        }
+    }
+    .to_owned()
 }
 
 /// Why a walk came back with no tree: the walk's own failure, else what the

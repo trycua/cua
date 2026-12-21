@@ -31,8 +31,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  driver-release:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-driver-release-pr.yml
+
   postgres-and-kms:
     name: Postgres registry, KMS build
+    needs: driver-release
+    if: ${{ !failure() && !cancelled() && needs.driver-release.outputs.metadata_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -69,6 +77,8 @@ jobs:
 
   image:
     name: image builds and serves
+    needs: driver-release
+    if: ${{ !failure() && !cancelled() && needs.driver-release.outputs.metadata_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

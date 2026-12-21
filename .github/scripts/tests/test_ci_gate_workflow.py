@@ -347,19 +347,15 @@ def test_quick_stage_is_wired_into_heavy_workflows():
         # The stage starts on pull requests and merge queue entries (CUA-3856).
         assert 'merge_group' in workflow[True], path.name
         events = "(github.event_name == 'pull_request' || github.event_name == 'merge_group')"
-        if path.name == 'e2e-rust-linux.yml':
-            # Direct PR and queue events have no ref input. The gate supplies the
-            # checked SHA after its own preflight, avoiding a second invocation.
-            assert workflow[True]['workflow_call']['inputs']['ref']['required'] is True
-            assert jobs['quick']['if'] == f"inputs.ref == '' && {events}"
-            gate = yaml.safe_load((WORKFLOWS / 'e2e-cua-driver-release-gate.yml').read_text())['jobs']
-            assert gate['quick']['if'] == events
-            assert gate['linux']['uses'] == f'./.github/workflows/{path.name}'
-            assert gate['linux']['with']['ref'] == '${{ github.sha }}'
-            assert 'quick' in gate['linux']['needs']
-            assert '!failure()' in gate['linux']['if']
-        else:
-            assert jobs['quick']['if'] == events
+        if path.name == 'e2e-cua-driver-release-gate.yml':
+            # The gate always reports a result. Its extra preflight only runs
+            # when the event can select desktop work.
+            events = ("github.event_name == 'merge_group' || (github.event_name == 'pull_request' "
+                      "&& contains(github.event.pull_request.labels.*.name, 'e2e-gate'))")
+            assert 'labeled' in workflow[True]['pull_request']['types']
+            assert 'unlabeled' in workflow[True]['pull_request']['types']
+            assert 'always()' in jobs['result']['if']
+        assert jobs['quick']['if'] == events, path.name
         for name, job in jobs.items():
             if name == 'quick':
                 continue

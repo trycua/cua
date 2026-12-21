@@ -109,21 +109,70 @@ def test_macos_reuses_only_the_verified_hosted_build() -> None:
     assert runner.index("CUA_E2E_SKIP_BUILD") < runner.index("cargo build --release") < runner.index("tests/fixtures/build/macos.sh")
 
 
-def test_linux_browsers_share_one_build() -> None:
-    jobs = yaml.safe_load((WORKFLOWS / "e2e-rust-standalone-browsers.yml").read_text())["jobs"]
-    build, browser = jobs["build-linux"], jobs["browser"]
+@pytest.mark.parametrize("platform,job,products", [
+    ("linux", "browser", ["chrome", "brave", "helium"]),
+    ("windows", "browser-windows", ["chrome", "edge"]),
+])
+def test_browsers_share_one_build(platform: str, job: str, products: list[str]) -> None:
+    workflow = yaml.safe_load((WORKFLOWS / "e2e-rust-standalone-browsers.yml").read_text())
+    assert workflow[True]["workflow_call"]["inputs"]["from_cd"]["default"] is False
+    assert "from_cd" not in workflow[True]["workflow_dispatch"]["inputs"]
+    gate = yaml.safe_load((WORKFLOWS / "e2e-cua-driver-release-gate.yml").read_text())
+    assert "from_cd" not in gate["jobs"]["browsers"]["with"]
+    build, browser = workflow["jobs"][f"build-{platform}"], workflow["jobs"][job]
     assert build["needs"] == "source"
-    assert browser["needs"] == ["source", "build-linux"]
-    assert [job["products"] for job in browser["strategy"]["matrix"]["include"]] == [
-        "chrome", "brave", "helium"
-    ]
-    upload = next(step["with"] for step in build["steps"] if "upload-artifact@" in step.get("uses", ""))
-    download = next(step["with"] for step in browser["steps"] if "download-artifact@" in step.get("uses", ""))
-    assert upload["name"] == download["name"] == "standalone-browser-linux-prebuilt"
+    assert build["if"] == "${{ !inputs.from_cd }}"
+    assert build["uses"] == "./.github/workflows/e2e-rust-standalone-browser-build.yml"
+    assert build["with"] == {"ref": "${{ needs.source.outputs.sha }}", "platform": platform}
+    bundle = yaml.safe_load((ROOT / build["uses"]).read_text())
+    assert bundle[True]["workflow_call"]["inputs"]["driver_from_cd"]["default"] is False
+    build_steps = bundle["jobs"]["build"]["steps"]
+    assert build_steps[0]["with"]["ref"] == "${{ inputs.ref }}"
+    assert build_steps[0]["id"] == "source"
+    packager = next(s for s in build_steps if f"{platform}/build-standalone" in s.get("run", "").replace("\\", "/"))
+    assert packager["env"]["CUA_E2E_BROWSER_DRIVER_FROM_CD"] == "${{ inputs.driver_from_cd && '1' || '0' }}"
+    assert browser["needs"] == ["source", f"build-{platform}"]
+    assert "!failure() && !cancelled() && needs.source.result == 'success'" in browser["if"]
+    assert f"(inputs.from_cd || needs.build-{platform}.result == 'success')" in browser["if"]
+    assert [row["products"] for row in browser["strategy"]["matrix"]["include"]] == products
+    upload = next(step["with"] for step in build_steps if "upload-artifact@" in step.get("uses", ""))
+    assert upload["name"] == "standalone-browser-${{ inputs.platform }}-${{ steps.source.outputs.commit }}"
     assert upload["retention-days"] == 1 and upload["if-no-files-found"] == "error"
+    tests, driver = [s for s in browser["steps"] if s.get("uses") == "./.github/actions/download-fresh-artifact"]
+    assert "if" not in tests
+    assert tests["with"]["name"] == f"standalone-browser-{platform}-" + "${{ needs.source.outputs.sha }}"
+    assert driver["if"] == "inputs.from_cd"
+    assert driver["with"]["name"] == f"browser-driver-{platform}-" + "${{ needs.source.outputs.sha }}"
+    assert driver["with"]["path"] == "${{ runner.temp }}/standalone-browser-prebuilt/driver"
     steps = str(browser["steps"])
-    assert "CUA_E2E_PREBUILT_DIR" in steps
+    assert ("CUA_E2E_PREBUILT_DIR" if platform == "linux" else "-PrebuiltDir") in steps
     assert not any(tool in steps for tool in ("cargo ", "rust-toolchain", "rust-cache", "-dev "))
+
+
+def test_browser_build_checks_the_exact_source(tmp_path: Path) -> None:
+    workflow = yaml.safe_load((WORKFLOWS / "e2e-rust-standalone-browser-build.yml").read_text())
+    check = next(s for s in workflow["jobs"]["build"]["steps"] if "EXPECTED" in s.get("env", {}))
+    assert check["env"] == {"EXPECTED": "${{ inputs.ref }}", "PLATFORM": "${{ inputs.platform }}"}
+    executable(tmp_path / "git", 'test "$*" = "rev-parse HEAD"\necho ' + "a" * 40)
+    for platform, sha, valid in (
+        ("linux", "a" * 40, True), ("windows", "A" * 40, True), ("linux", "b" * 40, False),
+        ("linux", "main", False), ("linux", "a" * 7, False), ("unknown", "a" * 40, False),
+    ):
+        env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", PLATFORM=platform, EXPECTED=sha)
+        assert (subprocess.run(["bash", "-c", check["run"]], env=env).returncode == 0) is valid
+
+
+def test_windows_browser_bundle_skips_only_the_driver_for_cd() -> None:
+    script = (ROOT / "scripts/ci/windows/build-standalone-browser-e2e.ps1").read_text()
+    assert '$driverFromCD = $env:CUA_E2E_BROWSER_DRIVER_FROM_CD -eq "1"' in script
+    guarded = re.findall(r"if \(-not \$driverFromCD\) \{(.*?)\n\}", script, re.S)
+    assert len(guarded) == 2
+    assert 'Invoke-Cargo @("build", "--locked", "--release", "-p", "cua-driver")' in guarded[0]
+    assert r'"driver\cua-driver.exe"' in guarded[1]
+    for block in guarded:
+        script = script.replace(block, "")
+    assert '"cua-driver"' not in script and 'cua-driver.exe")' not in script
+    assert all(name in script for name in ("cua-driver-testkit", "standalone_browser_behavior_test", "build-harnesses.ps1"))
 
 
 def executable(path: Path, script: str) -> None:
@@ -133,7 +182,8 @@ def executable(path: Path, script: str) -> None:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux tar and runner")
-def test_linux_browser_bundle_runs_the_same_cases_without_cargo(tmp_path: Path) -> None:
+@pytest.mark.parametrize("from_cd", [False, True])
+def test_linux_browser_bundle_runs_the_same_cases_without_cargo(tmp_path: Path, from_cd: bool) -> None:
     # Stage a fake Cargo build, then run the actual packager and both runner paths.
     ci = tmp_path / "scripts/ci"
     build = ci / "linux/build-standalone-browser-e2e.sh"
@@ -168,6 +218,7 @@ def test_linux_browser_bundle_runs_the_same_cases_without_cargo(tmp_path: Path) 
     """)
     cargo = tmp_path / "bin/cargo"
     executable(cargo, """
+        echo "$*" >> "$CARGO_LOG"
         case "$1" in
           build) [[ "$*" == *"cua-driver-testkit"* || "$*" == *"--features portal-input"* ]] ;;
           test)
@@ -183,17 +234,35 @@ def test_linux_browser_bundle_runs_the_same_cases_without_cargo(tmp_path: Path) 
           run) echo report >> "$TRACE" ;;
         esac
     """)
-    env = {"PATH": f"{cargo.parent}:{os.environ['PATH']}", "TRACE": str(tmp_path / "local")}
-    archive = tmp_path / "bundle.tar"
-    subprocess.run([build, archive], env=env, check=True)
+    env = {
+        "PATH": f"{cargo.parent}:{os.environ['PATH']}", "TRACE": str(tmp_path / "local"),
+        "CARGO_LOG": str(tmp_path / "cargo.log"), "RUNNER_TEMP": str(tmp_path),
+    }
+    archive = tmp_path / "standalone-browser-prebuilt.tar"
+    subprocess.run([build, archive], env=dict(env, CUA_E2E_BROWSER_DRIVER_FROM_CD=str(int(from_cd))), check=True)
+    commands = (tmp_path / "cargo.log").read_text()
+    assert ("-p cua-driver --features portal-input" in commands) is not from_cd
+    assert "cua-driver-testkit" in commands and "standalone_browser_behavior_test" in commands
     subprocess.run([runner], env=env, check=True)
     expected = (tmp_path / "local").read_text().splitlines()
     assert len(set(expected[:-1])) >= 25 and expected[-1] == "report"
     assert all(case.endswith(" --ignored --exact --nocapture --test-threads=1") for case in expected[:-1])
 
-    bundle = tmp_path / "prebuilt"
-    bundle.mkdir()
-    subprocess.run(["tar", "-xf", archive, "-C", bundle], check=True)
+    workflow = yaml.safe_load((WORKFLOWS / "e2e-rust-standalone-browsers.yml").read_text())
+    steps = {s.get("name"): s for s in workflow["jobs"]["browser"]["steps"]}
+    bundle = tmp_path / "standalone-browser-prebuilt"
+    unpack = steps["Restore executables and Electron resources"]
+    subprocess.run(["bash", "-ec", unpack["run"]], env=env, check=True)
+    driver = bundle / "driver/cua-driver"
+    if from_cd:
+        # A local driver was present in target. It must never fill in for a missing CD artifact.
+        assert not driver.exists()
+        restore = steps["Restore driver executable mode"]
+        assert restore["if"] == "inputs.from_cd"
+        assert subprocess.run(["bash", "-ec", restore["run"]], env=env).returncode != 0
+        shutil.copyfile(release / "cua-driver", driver)
+        subprocess.run(["bash", "-ec", restore["run"]], env=env, check=True)
+    assert os.access(driver, os.X_OK)
     shutil.rmtree(rust / "test-apps")
     shutil.rmtree(release)
     executable(cargo, "exit 99")

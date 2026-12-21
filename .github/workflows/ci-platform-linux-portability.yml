@@ -50,9 +50,17 @@ jobs:
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     uses: ./.github/workflows/ci-quick.yml
 
-  platform-linux-off-linux:
+  driver-release:
     needs: quick
-    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && github.event_name == 'pull_request' && needs.quick.outputs.skip != 'true' }}
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-driver-release-pr.yml
+
+  platform-linux-off-linux:
+    needs: [quick, driver-release]
+    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' && needs.driver-release.outputs.metadata_only != 'true' }}
     name: platform-linux compiles on macOS
     runs-on: macos-latest
     timeout-minutes: 20

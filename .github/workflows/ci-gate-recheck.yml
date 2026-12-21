@@ -107,7 +107,6 @@ on:
       - "E2E: public compat examples"
       - "E2E: Cua Driver release gate"
       - "E2E: cua SDK"
-      - "E2E: Rust Linux interactive"
       - "Fuzz: Cua Driver tool-call boundary"
       - "CI: License direction"
       - "Nightly: Spaces.build on QEMU"

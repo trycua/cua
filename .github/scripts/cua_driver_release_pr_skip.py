@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Decide whether the Cua Driver E2E gate may skip a cua-driver-rs Release Please change.
+"""Identify a metadata-only cua-driver-rs Release Please change for CI and desktop E2E.
 
 A cua-driver-rs Release Please PR only bumps versions, changelogs and lockfiles.
 Release Please tags its merge commit, and the stable tag run in
 cd-rust-cua-driver.yml reruns every E2E lane on that exact commit before
-anything is published, so the same lanes on the pull request, in the merge
-queue and on the push to main only repeat that run.
+anything is published. The desktop gate uses this on the queue and main.
+ci-driver-release-pr.yml uses the same checks on pull requests to avoid
+unrelated builds triggered by workspace manifests and lockfiles.
 
 The skip is granted only when every check below passes; anything else, an API
 error or an answer that cannot be read in full included, runs the lanes:
@@ -199,15 +200,26 @@ def decide(env: Mapping[str, str], api: Api = gh_api) -> str:
         number = env.get("PR_NUMBER", "")
         if not number.isdigit():
             raise Refuse(f"PR number {number!r} is unusable")
-        pr = _dict(api(f"repos/{repo}/pulls/{number}"), "pull request")
-        check_provenance(pr, repo, frozenset({PENDING}))
-        if pr.get("number") != int(number) or pr.get("state") != "open":
-            raise Refuse(f"#{number} is not the open pull request")
         head_sha = env.get("PR_HEAD_SHA", "")
-        if not head_sha or _get(pr, "head", "sha") != head_sha:
-            raise Refuse(f"#{number} head moved past the commit being gated")
-        check_scope(pr_files(api, repo, int(number), pr.get("changed_files")))
-        return f"cua-driver-rs release PR #{number} (the tag release gate runs the lanes)"
+
+        def read_head() -> dict:
+            pr = _dict(api(f"repos/{repo}/pulls/{number}"), "pull request")
+            check_provenance(pr, repo, frozenset({PENDING}))
+            if pr.get("number") != int(number) or pr.get("state") != "open":
+                raise Refuse(f"#{number} is not the open pull request")
+            if not head_sha or _get(pr, "head", "sha") != head_sha:
+                raise Refuse(f"#{number} head moved past the commit being gated")
+            return pr
+
+        # /files follows the live PR. A Release Please refresh with the same
+        # number of files must not authorize a skip for the previous head.
+        before = read_head()
+        check_scope(pr_files(api, repo, int(number), before.get("changed_files")))
+        after = read_head()
+        if (before.get("changed_files") != after.get("changed_files")
+                or _get(before, "base", "sha") != _get(after, "base", "sha")):
+            raise Refuse(f"#{number} changed while reading files")
+        return f"cua-driver-rs release PR #{number} changes only release metadata"
 
     if event == "merge_group":
         m = QUEUE_REF.match(env.get("QUEUE_REF", ""))

@@ -2,6 +2,7 @@
 
 import datetime as dt
 import importlib.util
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -151,11 +152,10 @@ CONFIG = {
     }
 }
 DRIVER = "release-please--branches--main--components--cua-driver-rs"
+WINDOW = NOW.replace(hour=16)
 
 
 def compare(*files):
-    import json
-
     return json.dumps({"ahead_by": len(files), "files": [{"filename": f} for f in files]})
 
 
@@ -164,37 +164,35 @@ class StaleReleaseBranch(unittest.TestCase):
 
     def test_new_component_commit_on_main_holds_auto_merge_off(self):
         with mock.patch.object(rp, "gh", return_value=compare("libs/cua-driver/rust/crates/x.rs")) as gh:
-            out = rp.reconcile(pr(9, ref=DRIVER, auto={"mergeMethod": "SQUASH"}), "trycua/cua", config=CONFIG)
+            out = rp.reconcile(pr(9, ref=DRIVER, auto={"mergeMethod": "SQUASH"}), "trycua/cua", config=CONFIG, now=WINDOW)
         self.assertIn("stale", out)
         gh.assert_called_with("pr", "merge", "9", "--repo", "trycua/cua", "--disable-auto")
 
     def test_stale_pr_never_gets_auto_merge_enabled(self):
         with mock.patch.object(rp, "gh", return_value=compare("libs/cua-driver/rust/a.rs")) as gh:
-            rp.reconcile(pr(9, ref=DRIVER), "trycua/cua", config=CONFIG)
+            rp.reconcile(pr(9, ref=DRIVER), "trycua/cua", config=CONFIG, now=WINDOW)
         for call in gh.call_args_list:
             self.assertNotIn("--auto", call.args)
 
     def test_other_component_and_excluded_paths_do_not_count(self):
         with mock.patch.object(rp, "gh", side_effect=[compare("libs/lume/a.swift", "libs/cua-driver/docs/a.md", "libs/cua-driver/python/b.py"), ""]) as gh:
-            out = rp.reconcile(pr(9, ref=DRIVER), "trycua/cua", config=CONFIG)
+            out = rp.reconcile(pr(9, ref=DRIVER), "trycua/cua", config=CONFIG, now=WINDOW)
         self.assertIn("auto-merge", out)
-        gh.assert_called_with("pr", "merge", "9", "--repo", "trycua/cua", "--auto", "--squash")
+        gh.assert_called_with("pr", "merge", "9", "--repo", "trycua/cua", "--auto", "--squash",
+                              "--match-head-commit", "a" * 40)
 
     def test_release_tooling_change_counts(self):
         self.assertEqual(rp.stale_files([".github/scripts/release_attribution.py"], ["libs/cua-driver"], []), [".github/scripts/release_attribution.py"])
 
     def test_up_to_date_branch_is_enabled(self):
         with mock.patch.object(rp, "gh", side_effect=[compare(), ""]) as gh:
-            rp.reconcile(pr(9, ref=DRIVER), "trycua/cua", config=CONFIG)
-        gh.assert_called_with("pr", "merge", "9", "--repo", "trycua/cua", "--auto", "--squash")
+            rp.reconcile(pr(9, ref=DRIVER), "trycua/cua", config=CONFIG, now=WINDOW)
+        gh.assert_called_with("pr", "merge", "9", "--repo", "trycua/cua", "--auto", "--squash",
+                              "--match-head-commit", "a" * 40)
 
     def test_workflow_sweeps_on_every_main_push(self):
         flow = (ROOT / ".github/workflows/release-pr-auto-merge.yml").read_text()
         self.assertIn("push:\n    branches: [main]", flow)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ReleaseHoldLabel(unittest.TestCase):
@@ -211,3 +209,104 @@ class ReleaseHoldLabel(unittest.TestCase):
             self.assertIn("contains(github.event.pull_request.labels.*.name, '%s')" % label, gate)
         self.assertIn("labeled, unlabeled", gate)
         self.assertIn("release-hold", (ROOT / ".github/workflows/release-pr-auto-merge.yml").read_text())
+
+
+class DriverCadence(unittest.TestCase):
+    armed = {"mergeMethod": "SQUASH", "enabledAt": "2026-11-05T16:02:00Z"}
+
+    def test_full_utc_hour_and_only_exact_driver_branch_waits(self):
+        for minute in (-1, 0, 17, 30, 47, 59, 60, 480):
+            with self.subTest(minute=minute), mock.patch.object(rp, "gh") as gh:
+                now = (WINDOW + dt.timedelta(minutes=minute)).astimezone(dt.timezone(dt.timedelta(hours=5)))
+                rp.reconcile(pr(ref=DRIVER), "trycua/cua", now=now)
+                if 0 <= minute < 60:
+                    gh.assert_called_once_with("pr", "merge", "1", "--repo", "trycua/cua", "--auto", "--squash",
+                                               "--match-head-commit", "a" * 40)
+                else:
+                    gh.assert_not_called()
+        for ref in (DRIVER + "-beta", DRIVER.replace("main", "other"), DRIVER.replace("cua-driver-rs", "cua-sdk")):
+            with mock.patch.object(rp, "gh") as gh:
+                rp.reconcile(pr(ref=ref), "trycua/cua", now=NOW)
+                gh.assert_called_once_with("pr", "merge", "1", "--repo", "trycua/cua", "--auto", "--squash")
+
+    def test_ready_now_and_disable_after_removal(self):
+        with mock.patch.object(rp, "gh") as gh:
+            rp.reconcile(pr(ref=DRIVER, labels=["release-ready"]), "trycua/cua", now=NOW)
+            gh.assert_called_once_with("pr", "merge", "1", "--repo", "trycua/cua", "--auto", "--squash",
+                                       "--match-head-commit", "a" * 40)
+        for enabled in ("2026-11-05T15:59:59Z", "2026-11-05T17:00:00Z", "2026-11-05T16:00:00", "invalid", None):
+            with mock.patch.object(rp, "gh") as gh:
+                rp.reconcile(pr(ref=DRIVER, auto={"enabledAt": enabled}), "trycua/cua", now=NOW)
+                gh.assert_called_once_with("pr", "merge", "1", "--repo", "trycua/cua", "--disable-auto")
+
+    def test_no_flapping_after_daily_enable(self):
+        with mock.patch.object(rp, "gh") as gh:
+            for offset in (17, 47, 60, 77, 600):
+                rp.reconcile(pr(ref=DRIVER, auto=self.armed), "trycua/cua",
+                             now=WINDOW + dt.timedelta(minutes=offset))
+            gh.assert_not_called()
+
+    def test_hold_staleness_and_guard_survive_both_kinds_of_enable(self):
+        for now, labels in ((WINDOW, []), (NOW, ["release-ready"]), (NOW, [])):
+            for hold in rp.HOLD_LABELS:
+                with mock.patch.object(rp, "gh") as gh:
+                    rp.reconcile(pr(ref=DRIVER, labels=[*labels, hold], auto=self.armed), "trycua/cua", now=now)
+                    gh.assert_called_once_with("pr", "merge", "1", "--repo", "trycua/cua", "--disable-auto")
+            driver = pr(ref=DRIVER, auto=self.armed, labels=labels)
+            with mock.patch.object(rp, "gh") as gh, mock.patch.object(rp, "staleness", return_value="main moved"):
+                rp.reconcile(driver, "trycua/cua", config=CONFIG, now=now)
+                gh.assert_called_once_with("pr", "merge", "1", "--repo", "trycua/cua", "--disable-auto")
+            with mock.patch.object(rp, "gh") as gh, mock.patch.object(rp, "body_guard", return_value="bad body"):
+                with self.assertRaises(rp.BadReleaseBody):
+                    rp.reconcile(driver, "trycua/cua", "guard.cjs", now=now)
+                gh.assert_called_once_with("pr", "merge", "1", "--repo", "trycua/cua", "--disable-auto")
+
+    def test_waiting_release_found_even_under_heavy_pr_traffic(self):
+        recent = [pr(i, ref=f"work/{i}") for i in range(100)]
+        driver = pr(101, ref=DRIVER)
+        with mock.patch.object(rp, "gh", side_effect=[json.dumps(recent), json.dumps([driver])]) as gh:
+            self.assertEqual(rp.open_release_prs("trycua/cua", None), [driver])
+            self.assertIn(DRIVER, gh.call_args.args)
+
+    def test_label_event_on_a_merged_driver_release_does_not_rearm_it(self):
+        for state in ("OPEN", "MERGED", "CLOSED"):
+            driver = dict(pr(ref=DRIVER, labels=["release-ready"]), state=state)
+            with mock.patch.object(rp, "gh", return_value=json.dumps(driver)) as gh:
+                self.assertEqual(rp.open_release_prs("trycua/cua", 1), [driver] if state == "OPEN" else [])
+                self.assertIn("state", gh.call_args.args[-1].split(","))
+
+    def test_alert_clock_starts_when_both_eligible_and_green(self):
+        def alerts(now, green="2026-11-05T03:00:00Z", **kwargs):
+            runs = json.dumps({"check_runs": [gate("success", green)]})
+            with mock.patch.object(rp, "gh", return_value=runs):
+                return rp.stale_alerts([pr(ref=DRIVER, **kwargs)], "trycua/cua", 6, now)
+
+        self.assertFalse(alerts(WINDOW.replace(hour=15)))
+        self.assertFalse(alerts(WINDOW.replace(hour=22)))
+        self.assertFalse(alerts(NOW, auto=self.armed))
+        self.assertFalse(alerts(WINDOW.replace(hour=15), green="2026-11-04T17:30:00Z"))
+        self.assertTrue(alerts(WINDOW.replace(hour=15), labels=["release-ready"]))
+        override = {"enabledAt": "2026-11-05T12:33:00Z"}
+        self.assertFalse(alerts(WINDOW.replace(hour=15), labels=["release-ready"], auto=override))
+        self.assertTrue(alerts(NOW, labels=["release-ready"], auto=override))
+        self.assertFalse(alerts(NOW, labels=["release-ready", "hold"]))
+        late = NOW.replace(hour=23)
+        self.assertEqual(alerts(late)[0]["startsAt"], "2026-11-05T22:00:00Z")
+        self.assertEqual(alerts(late, auto=self.armed)[0]["startsAt"], "2026-11-05T22:02:00Z")
+        self.assertFalse(alerts(late, green="2026-11-05T17:15:00Z", auto=self.armed))
+        self.assertTrue(alerts(late + dt.timedelta(hours=1), green="2026-11-05T17:15:00Z", auto=self.armed))
+
+    def test_workflow_sweeps_twice_in_window_and_honors_label_events(self):
+        import yaml
+
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release-pr-auto-merge.yml").read_text())
+        triggers = workflow[True]
+        self.assertEqual([s["cron"] for s in triggers["schedule"]], ["17,47 0-15,17-23 * * *", "0,30 16 * * *"])
+        self.assertTrue({"labeled", "unlabeled", "synchronize"} <= set(triggers["pull_request"]["types"]))
+        step = workflow["jobs"]["auto-merge"]["steps"][-1]["run"]
+        self.assertIn('args+=(--pr "$PR_NUMBER")', step)
+        self.assertIn("args+=(--alert)", step)
+
+
+if __name__ == "__main__":
+    unittest.main()

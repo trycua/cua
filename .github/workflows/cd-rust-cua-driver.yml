@@ -341,6 +341,7 @@ jobs:
             echo "apt mirror used: archive.debian.org (snapshot fallback)"
           fi
       - uses: actions/checkout@v4
+        id: source
         with:
           ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}
       - name: Stage nightly artifact version
@@ -385,6 +386,17 @@ jobs:
           node scripts/build-node-runtime.mjs \
             --target "${{ matrix.target }}" \
             --output "rust/target/${{ matrix.target }}/release/cua_driver_node_runtime.node"
+      # Publish only the x86_64 driver to the browser jobs. Bind the
+      # transfer to the actual checkout (including nightly and rebuild SHAs).
+      - name: Share browser driver
+        if: matrix.arch == 'x86_64' && (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly')
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: browser-driver-linux-${{ steps.source.outputs.commit }}
+          path: libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-driver
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Package
         working-directory: libs/cua-driver/rust
         run: |
@@ -437,6 +449,7 @@ jobs:
             target: aarch64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
+        id: source
         with:
           ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}
       - name: Stage nightly artifact version
@@ -569,6 +582,17 @@ jobs:
               throw "Unexpected Authenticode signer for ${file}: $($signature.SignerCertificate.Subject)"
             }
           }
+      # Publish only the x86_64 driver to the browser jobs. Bind the
+      # transfer to the actual checkout (including nightly and rebuild SHAs).
+      - name: Share browser driver
+        if: matrix.arch == 'x86_64' && (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly')
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: browser-driver-windows-${{ steps.source.outputs.commit }}
+          path: libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-driver.exe
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Package
         working-directory: libs/cua-driver/rust
         shell: pwsh
@@ -1320,9 +1344,28 @@ jobs:
       source_sha: ${{ inputs.channel == 'nightly' && inputs.source_ref || inputs.rebuild_sha || github.sha }}
       rebuild_of_released_source: ${{ inputs.channel != 'nightly' && inputs.rebuild_sha != '' }}
 
+  # Compile the test and report binaries in parallel with packaging. Linux
+  # needs the shipping portal-input feature, absent from the installer smoke.
+  build-browser-tests:
+    name: release gate / standalone browser tests
+    needs: release-attribution-preflight
+    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly'
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, windows]
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/e2e-rust-standalone-browser-build.yml
+    with:
+      ref: ${{ inputs.channel == 'nightly' && inputs.source_ref || inputs.rebuild_sha || github.sha }}
+      platform: ${{ matrix.platform }}
+      driver_from_cd: true
+
   e2e-standalone-browsers:
     name: release gate / standalone browser E2E
-    needs: release-attribution-preflight
+    needs: [release-attribution-preflight, build-linux, build-windows, build-browser-tests]
     if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly'
     permissions:
       actions: read
@@ -1330,6 +1373,7 @@ jobs:
     uses: ./.github/workflows/e2e-rust-standalone-browsers.yml
     with:
       ref: ${{ inputs.channel == 'nightly' && inputs.source_ref || inputs.rebuild_sha || github.sha }}
+      from_cd: true
 
   # ── Release signature gate ──────────────────────────────────────────────────
   # Release safety (#4109): verify the exact uploaded archives the way the

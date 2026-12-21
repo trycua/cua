@@ -203,6 +203,38 @@ def test_release_job_needs_signature_verification(cd: dict) -> None:
     assert release["outputs"]["version"] == "${{ steps.version.outputs.version }}"
 
 
+def test_browser_shards_wait_for_both_shipping_drivers_and_matching_tests(cd: dict) -> None:
+    jobs = cd["jobs"]
+    tests, browser = jobs["build-browser-tests"], jobs["e2e-standalone-browsers"]
+    assert needs(tests) == {"release-attribution-preflight"}
+    assert tests["if"] == browser["if"] == E2E_GATE_IF
+    assert tests["strategy"]["matrix"] == {"platform": ["linux", "windows"]}
+    assert tests["uses"] == "./.github/workflows/e2e-rust-standalone-browser-build.yml"
+    assert tests["with"] == {
+        "ref": browser["with"]["ref"], "platform": "${{ matrix.platform }}", "driver_from_cd": True,
+    }
+    assert browser["with"]["from_cd"] is True
+    assert needs(browser) == {"release-attribution-preflight", "build-linux", "build-windows", "build-browser-tests"}
+    assert "build-browser-tests" in ancestors(cd, "release")
+    for platform, suffix in (("linux", ""), ("windows", ".exe")):
+        job = jobs[f"build-{platform}"]
+        checkout = next(s for s in job["steps"] if s.get("id") == "source")
+        assert checkout["uses"].startswith("actions/checkout@")
+        assert checkout["with"]["ref"] == "${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}"
+        share = step(job, "Share browser driver")
+        assert share["if"] == f"matrix.arch == 'x86_64' && ({E2E_GATE_IF})"
+        assert share["uses"].startswith("actions/upload-artifact@")
+        assert share["with"] == {
+            "name": f"browser-driver-{platform}-" + "${{ steps.source.outputs.commit }}",
+            "path": "libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-driver" + suffix,
+            "if-no-files-found": "error", "retention-days": 1, "overwrite": True,
+        }
+        if platform == "windows":
+            assert job["steps"].index(step(job, "Verify Authenticode signatures")) < job["steps"].index(share)
+        else:
+            assert "--features cua-driver/portal-input" in step(job, "Build (release)")["run"]
+
+
 def test_installer_bake_needs_post_publication_verification(cd: dict) -> None:
     jobs = cd["jobs"]
     signatures = jobs["verify-published-signatures"]

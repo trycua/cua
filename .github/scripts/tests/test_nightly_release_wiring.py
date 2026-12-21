@@ -49,6 +49,7 @@ def test_driver_nightly_publishes_only_after_the_desktop_e2e_gate():
         ("e2e-linux", "ref"),
         ("e2e-windows", "ref"),
         ("e2e-macos", "source_sha"),
+        ("build-browser-tests", "ref"),
         ("e2e-standalone-browsers", "ref"),
     ):
         block = driver.split(f"\n  {job}:\n", 1)[1].split("\n\n", 1)[0]

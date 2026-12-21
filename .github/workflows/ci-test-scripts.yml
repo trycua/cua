@@ -119,9 +119,17 @@ jobs:
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     uses: ./.github/workflows/ci-quick.yml
 
-  macos-uninstall:
+  driver-release:
     needs: quick
-    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && github.event_name == 'pull_request' && needs.quick.outputs.skip != 'true' }}
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-driver-release-pr.yml
+
+  macos-uninstall:
+    needs: [quick, driver-release]
+    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' && needs.driver-release.outputs.metadata_only != 'true' }}
     name: macOS uninstall regressions
     runs-on: macos-26
     timeout-minutes: 10
@@ -145,8 +153,8 @@ jobs:
             .github/scripts/tests/test_driver_script_encoding.py
 
   windows-uninstall:
-    needs: quick
-    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
+    needs: [quick, driver-release]
+    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' && needs.driver-release.outputs.metadata_only != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 5
     permissions:
@@ -163,7 +171,7 @@ jobs:
         run: '& ./libs/cua-driver/scripts/tests/install-common-windows-regression.ps1'
 
   test:
-    needs: quick
+    needs: [quick, driver-release]
     if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -182,7 +190,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install cryptography jsonschema pyyaml pytest toml
 
+      # The release metadata and attribution workflow still checks the
+      # actual versions, tag body and changelog. Keep the release wiring and
+      # pinned Release Please previews here even on a metadata-only change.
+      - name: Check driver release wiring
+        if: needs.driver-release.outputs.metadata_only == 'true'
+        run: |
+          cd .github/scripts
+          pytest -q tests/test_cua_driver_release*_wiring.py tests/test_validate_release_versions.py
+
       - name: Run tests
+        if: needs.driver-release.outputs.metadata_only != 'true'
         run: |
           cd .github/scripts
           pytest tests/ -v
@@ -195,12 +213,15 @@ jobs:
           python3 bin/ci --verify-sync
 
       - name: Test Cua Driver install and uninstall scripts
+        if: needs.driver-release.outputs.metadata_only != 'true'
         run: python -m pytest libs/cua-driver/scripts/tests/ -v
 
       - name: Test private evidence cache, envelope, and sanitizer contracts
+        if: needs.driver-release.outputs.metadata_only != 'true'
         run: python -m pytest libs/cua-driver/tests/perception-demo/ -v
 
       - name: Test the action and read overlap example
+        if: needs.driver-release.outputs.metadata_only != 'true'
         run: python3 -m unittest discover -s libs/cua-driver/examples/action-read-overlap -p 'test_*.py' -v
 
       - uses: actions/setup-node@v4

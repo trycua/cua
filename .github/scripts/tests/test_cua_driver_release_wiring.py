@@ -666,7 +666,11 @@ fi
         }
         for job, (called, sha_input) in gates.items():
             block = workflow.split(f"\n  {job}:\n", 1)[1].split("\n\n", 1)[0]
-            self.assertIn("    needs: release-attribution-preflight\n", block)
+            dependencies = (
+                "[release-attribution-preflight, build-linux, build-windows, build-browser-tests]"
+                if job == "e2e-standalone-browsers" else "release-attribution-preflight"
+            )
+            self.assertIn(f"    needs: {dependencies}\n", block)
             self.assertIn(f"    if: {tag_push} || inputs.channel == 'nightly'\n", block)
             self.assertIn(f"    uses: ./.github/workflows/{called}\n", block)
             self.assertIn(sha_input, block)

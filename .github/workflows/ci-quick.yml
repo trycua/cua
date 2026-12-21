@@ -38,6 +38,9 @@ on:
       skip:
         description: "'true' when the area map says the calling workflow is not needed for this change."
         value: ${{ jobs.scope.outputs.skip }}
+      driver_proof:
+        description: "Whether the queue should include the Linux verification proof."
+        value: ${{ jobs.scope.outputs.driver_proof }}
       driver_gated:
         description: "Whether the trusted diff touches a Cua Driver E2E path."
         value: ${{ jobs.scope.outputs.driver_gated }}
@@ -71,6 +74,7 @@ jobs:
       skip: ${{ steps.decide.outputs.skip }}
       driver_platform: ${{ steps.decide.outputs.driver_platform }}
       driver_gated: ${{ steps.decide.outputs.driver_gated }}
+      driver_proof: ${{ steps.decide.outputs.driver_proof }}
     steps:
       # The selector, the map and the base manifests come from the base commit, as in ci-gate.yml, so a
       # pull request cannot narrow its own checks by editing them (and any .github/** change runs all).

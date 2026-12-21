@@ -78,7 +78,6 @@
     "ci-ts-cursor-motion.yml",
     "clawhub-cua-driver.yml",
     "e2e-cua-sdk.yml",
-    "e2e-rust-linux.yml",
     "fuzz-cua-driver.yml",
     "license-check.yml",
     "smoke-cua-driver-live.yml"
@@ -119,7 +118,6 @@
     "docs-driver-first-run-smoke.yml",
     "docs-page-tests.yml",
     "e2e-cua-sdk.yml",
-    "e2e-rust-linux.yml",
     "fuzz-cua-driver.yml",
     "license-check.yml",
     "nightly-hyprland-plugin-requalify.yml",

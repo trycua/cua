@@ -14,7 +14,7 @@ use super::impl_::{
     drag_steps, foreground_budget, held_target_mismatch, mouse_button_name, mouse_hold_json,
     overlay_glide_to_for, overlay_move_to_target_for, overlay_snap_to_for,
     persistent_pointer_coordinates, require_point_args, resolve_cursor_key, screenshot_scale,
-    spawn_blocking_bounded, window_local_to_screen, AimedPoint, ToolState,
+    spawn_blocking_bounded, window_local_to_screen, AimedPoint, MouseHoldState, ToolState,
 };
 
 fn overlay_move_to_for(cursor_id: &str, sx: f64, sy: f64, heading: Option<f64>) {
@@ -25,6 +25,36 @@ pub struct MouseDragTool {
     pub(crate) state: Arc<ToolState>,
 }
 static MDRAG_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+impl MouseDragTool {
+    fn parse_target(&self, args: &Value) -> Result<(String, MouseHoldState), ToolResult> {
+        let cursor_id = resolve_cursor_key(args);
+        let Some(hold) = self
+            .state
+            .mouse_hold
+            .lock()
+            .unwrap()
+            .get(&cursor_id)
+            .cloned()
+        else {
+            return Err(ToolResult::error(format!(
+                "No mouse button is currently held for cursor '{cursor_id}'. Call mouse_button_down first."
+            ))
+            .with_structured(mouse_hold_json(&cursor_id, None)));
+        };
+        if let Some(err) = held_target_mismatch(args, &cursor_id, &hold) {
+            return Err(err);
+        }
+        if let Some(refusal) = require_point_args("mouse_drag", args) {
+            return Err(refusal);
+        }
+        Ok((cursor_id, hold))
+    }
+
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        self.parse_target(args).map(|_| ())
+    }
+}
 
 #[async_trait]
 impl Tool for MouseDragTool {
@@ -52,27 +82,10 @@ impl Tool for MouseDragTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        let cursor_id = resolve_cursor_key(&args);
-        let Some(mut hold) = self
-            .state
-            .mouse_hold
-            .lock()
-            .unwrap()
-            .get(&cursor_id)
-            .cloned()
-        else {
-            return ToolResult::error(format!(
-                "No mouse button is currently held for cursor '{cursor_id}'. Call mouse_button_down first."
-            ))
-            .with_structured(mouse_hold_json(&cursor_id, None));
+        let (cursor_id, mut hold) = match self.parse_target(&args) {
+            Ok(target) => target,
+            Err(err) => return err,
         };
-        if let Some(err) = held_target_mismatch(&args, &cursor_id, &hold) {
-            return err;
-        }
-
-        if let Some(refusal) = require_point_args("mouse_drag", &args) {
-            return refusal;
-        }
         let mut to_x = args.f64_or("x", 0.0);
         let mut to_y = args.f64_or("y", 0.0);
         if args.bool_or("from_zoom", false) {

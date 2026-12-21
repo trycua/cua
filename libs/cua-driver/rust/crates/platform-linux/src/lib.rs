@@ -74,6 +74,8 @@ pub mod a11y;
 
 #[cfg(target_os = "linux")]
 pub mod recording_hooks;
+#[cfg(target_os = "linux")]
+pub mod security_prompt;
 
 #[cfg(target_os = "linux")]
 pub mod video_wayland;

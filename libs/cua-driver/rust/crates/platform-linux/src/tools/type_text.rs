@@ -333,6 +333,23 @@ pub struct TypeTextTool {
 }
 static TYPE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+impl TypeTextTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        use cua_driver_core::tool_args::ArgsExt as _;
+        if (args.opt_str("scope").as_deref() == Some("desktop")
+            || coordinate_frame_is_desktop(args))
+            && args.get("pid").is_none()
+        {
+            parse_typed_projection::<TypeTextInput>("type_text", args)?;
+            return Ok(());
+        }
+        let pid = args.u64_or("pid", 0) as u32;
+        args.require_str("text")?;
+        self.state.snapshots.resolve(pid as i32, args)?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Tool for TypeTextTool {
     fn def(&self) -> &ToolDef {

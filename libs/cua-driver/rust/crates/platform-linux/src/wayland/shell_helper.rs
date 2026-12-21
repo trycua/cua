@@ -557,6 +557,31 @@ fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<Win
     matches.next().is_none().then_some(window)
 }
 
+static HELPER_RECOGNIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Fallible GNOME Shell window enumeration via the verified WinRects helper.
+///
+/// Returns `Ok(None)` when the helper has not been observed on this session
+/// (for example, on non-GNOME compositors or GNOME without the extension
+/// installed). Returns `Err` when a verified helper is owned and `GetRects`
+/// fails or returns malformed data, or when a previously verified helper
+/// becomes unreachable.
+pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Option<Vec<WindowInfo>>> {
+    let deadline = operation_deadline(CALL_CAP);
+    let Some(owner) = shell_owner(false, deadline) else {
+        if HELPER_RECOGNIZED.get().is_some() {
+            anyhow::bail!("GNOME Shell helper became unavailable");
+        }
+        return Ok(None);
+    };
+    let _ = HELPER_RECOGNIZED.set(());
+    let raw = transport::call(&owner, PATH, &format!("{IFACE}.GetRects"), &[], deadline)
+        .ok_or_else(|| anyhow::anyhow!("GNOME Shell helper GetRects call failed"))?;
+    let windows = parse_windows(&raw, filter_pid)
+        .ok_or_else(|| anyhow::anyhow!("GNOME Shell helper GetRects returned invalid data"))?;
+    Ok(Some(windows))
+}
+
 /// Enumerate GNOME Shell toplevels when the compositor helper is available.
 ///
 /// AT-SPI remains the source of accessibility elements, but it is a poor
@@ -565,8 +590,7 @@ fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<Win
 /// shell already owns the authoritative stacking list, geometry, visibility,
 /// title, and PID, so use that metadata directly for `list_windows`.
 pub fn list_windows(filter_pid: Option<u32>) -> Option<Vec<WindowInfo>> {
-    let raw = gdbus_call("GetRects", &[], operation_deadline(CALL_CAP))?;
-    parse_windows(&raw, filter_pid)
+    list_windows_checked(filter_pid).ok().flatten()
 }
 
 /// Return one compositor-attested GNOME window only when the current helper

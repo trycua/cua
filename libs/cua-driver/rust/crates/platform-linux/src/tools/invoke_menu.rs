@@ -16,6 +16,18 @@ use super::impl_::{atspi_outcome_unknown, attach_focus_guard, note_action_still_
 
 pub struct InvokeMenuTool;
 
+impl InvokeMenuTool {
+    fn parse_args(args: Value) -> Result<(u32, u64, Vec<String>), ToolResult> {
+        let input: InvokeMenuInput = parse_typed_input("invoke_menu", args)?;
+        let path = normalized_menu_path(input.path).map_err(menu_refusal)?;
+        Ok((input.pid, input.window_id, path))
+    }
+
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        Self::parse_args(args.clone()).map(|_| ())
+    }
+}
+
 static INVOKE_MENU_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 fn normalized_menu_path(path: Vec<String>) -> Result<Vec<String>, String> {
@@ -173,16 +185,10 @@ impl Tool for InvokeMenuTool {
         // under the focus guard). `delivery_mode:"foreground"` is the explicit
         // escalation that activates the window first, as every other tool.
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
-        let input: InvokeMenuInput = match parse_typed_input("invoke_menu", args) {
-            Ok(input) => input,
+        let (pid, window_id, path) = match Self::parse_args(args) {
+            Ok(parsed) => parsed,
             Err(result) => return result,
         };
-        let path = match normalized_menu_path(input.path) {
-            Ok(path) => path,
-            Err(error) => return menu_refusal(error),
-        };
-        let pid = input.pid;
-        let window_id = input.window_id;
         if !crate::wayland::list_windows_dispatch(Some(pid))
             .iter()
             .any(|window| window.xid == window_id && window.pid == Some(pid))

@@ -340,6 +340,27 @@ fn pid_window_guarded<T: Tool + 'static>(
     )
 }
 
+fn input_guarded<T: Tool + Send + Sync + 'static>(
+    tool: T,
+    parts: &PidWindowGuardParts,
+) -> Box<dyn Tool> {
+    pid_window_guarded(
+        crate::security_prompt::SecurityPromptGuardTool::new(tool),
+        parts,
+    )
+}
+
+fn input_guarded_validated<T: Tool + Send + Sync + 'static>(
+    tool: T,
+    validate: crate::security_prompt::ArgValidator<T>,
+    parts: &PidWindowGuardParts,
+) -> Box<dyn Tool> {
+    pid_window_guarded(
+        crate::security_prompt::SecurityPromptGuardTool::new(tool).with_arg_validator(validate),
+        parts,
+    )
+}
+
 /// The pid an `element_token` was minted for, so a token-only action (no
 /// `pid`) reaches its tool with the pid the token carries.
 fn token_pid_resolver(state: Arc<ToolState>) -> cua_driver_core::window_target::TokenPidResolver {
@@ -5500,80 +5521,96 @@ pub fn build_registry_with_provider(
     );
     r.register(pid_window_guarded(BringToFrontTool, &pid_window_candidates));
     r.register(Box::new(SetWindowFrameTool));
-    r.register(Box::new(InvokeMenuTool));
-    r.register(pid_window_guarded(
+    r.register(Box::new(
+        crate::security_prompt::SecurityPromptGuardTool::new(InvokeMenuTool)
+            .with_arg_validator(InvokeMenuTool::validate_args),
+    ));
+    r.register(input_guarded_validated(
         ClickTool {
             state: state.clone(),
         },
+        ClickTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         DoubleClickTool {
             state: state.clone(),
         },
+        DoubleClickTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         RightClickTool {
             state: state.clone(),
         },
+        RightClickTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         DragTool {
             state: state.clone(),
         },
+        DragTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         MouseButtonDownTool {
             state: state.clone(),
         },
+        MouseButtonDownTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         MouseDragTool {
             state: state.clone(),
         },
+        MouseDragTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         MouseButtonUpTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(Box::new(ParallelMouseDragTool {
-        state: state.clone(),
-    }));
-    r.register(pid_window_guarded(
+    r.register(Box::new(
+        crate::security_prompt::SecurityPromptGuardTool::new(ParallelMouseDragTool {
+            state: state.clone(),
+        }),
+    ));
+    r.register(input_guarded_validated(
         TypeTextTool {
             state: state.clone(),
         },
+        TypeTextTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         PressKeyTool {
             state: state.clone(),
         },
+        PressKeyTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         HotkeyTool {
             state: state.clone(),
         },
+        HotkeyTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         SetValueTool {
             state: state.clone(),
         },
+        SetValueTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         ScrollTool {
             state: state.clone(),
         },
+        ScrollTool::validate_args,
         &pid_window_candidates,
     ));
     cua_driver_core::clipboard::register_clipboard_tools(

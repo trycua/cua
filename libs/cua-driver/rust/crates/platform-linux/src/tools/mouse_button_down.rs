@@ -25,6 +25,35 @@ pub struct MouseButtonDownTool {
 }
 static MDOWN_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+impl MouseButtonDownTool {
+    fn parse_target(&self, args: &Value) -> Result<(String, u32, u64), ToolResult> {
+        let cursor_id = resolve_cursor_key(args);
+        if let Some(held) = self
+            .state
+            .mouse_hold
+            .lock()
+            .unwrap()
+            .get(&cursor_id)
+            .cloned()
+        {
+            return Err(ToolResult::error(format!(
+                "Cursor '{cursor_id}' already has a held mouse button. Call mouse_button_up first."
+            ))
+            .with_structured(mouse_hold_json(&cursor_id, Some(&held))));
+        }
+
+        let pid = args.require_u32("pid")?;
+        let Some(xid) = args.opt_u64("window_id") else {
+            return Err(ToolResult::error("window_id is required on Linux."));
+        };
+        Ok((cursor_id, pid, xid))
+    }
+
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        self.parse_target(args).map(|_| ())
+    }
+}
+
 #[async_trait]
 impl Tool for MouseButtonDownTool {
     fn def(&self) -> &ToolDef {
@@ -51,28 +80,9 @@ impl Tool for MouseButtonDownTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        let cursor_id = resolve_cursor_key(&args);
-        if let Some(held) = self
-            .state
-            .mouse_hold
-            .lock()
-            .unwrap()
-            .get(&cursor_id)
-            .cloned()
-        {
-            return ToolResult::error(format!(
-                "Cursor '{cursor_id}' already has a held mouse button. Call mouse_button_up first."
-            ))
-            .with_structured(mouse_hold_json(&cursor_id, Some(&held)));
-        }
-
-        let pid = match args.require_u32("pid") {
-            Ok(v) => v,
+        let (cursor_id, pid, xid) = match self.parse_target(&args) {
+            Ok(target) => target,
             Err(e) => return e,
-        };
-        let xid = match args.opt_u64("window_id") {
-            Some(v) => v,
-            None => return ToolResult::error("window_id is required on Linux."),
         };
         let button_name = args.str_or("button", "left");
         let button = parse_mouse_button(button_name.as_str());

@@ -4068,10 +4068,16 @@ pub(super) fn walk_tree_bounded_with_timeout(
 /// dereference the xid against X11, so the synthetic value only needs to be
 /// non-zero and to round-trip back from the caller.
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo> {
+    list_windows_checked(filter_pid).unwrap_or_default()
+}
+
+pub fn list_windows_checked(
+    filter_pid: Option<u32>,
+) -> anyhow::Result<Vec<crate::x11::WindowInfo>> {
     if tokio::runtime::Handle::try_current().is_ok() {
         return std::thread::spawn(move || list_windows_blocking(filter_pid))
             .join()
-            .unwrap_or_default();
+            .map_err(|_| anyhow!("atspi list_windows worker panicked"))?;
     }
     list_windows_blocking(filter_pid)
 }
@@ -4094,7 +4100,7 @@ fn z_index_from_stacking(
         .and_then(|w| w.z_index)
 }
 
-fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo> {
+fn list_windows_blocking(filter_pid: Option<u32>) -> anyhow::Result<Vec<crate::x11::WindowInfo>> {
     use crate::x11::WindowInfo;
     // X11 knows the stacking order the AT-SPI registry does not; on an X
     // session the frames get their `z_index` from it so callers can rank
@@ -4110,14 +4116,16 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo>
             let zconn = conn.connection();
             let root = match call(conn.root_accessible_on_registry()).await {
                 Some(Ok(r)) => r,
-                _ => return Ok(Vec::new()),
+                Some(Err(e)) => return Err(anyhow!("AT-SPI registry root failed: {e}")),
+                None => return Err(anyhow!("AT-SPI registry root timed out")),
             };
             let dbus = atspi::zbus::fdo::DBusProxy::new(zconn)
                 .await
                 .map_err(|e| anyhow!("DBus proxy unavailable: {e}"))?;
             let apps = match call(root.get_children()).await {
                 Some(Ok(a)) => a,
-                _ => return Ok(Vec::new()),
+                Some(Err(e)) => return Err(anyhow!("AT-SPI registry children failed: {e}")),
+                None => return Err(anyhow!("AT-SPI registry children timed out")),
             };
             let mut out: Vec<WindowInfo> = Vec::new();
             let mut registrations = Vec::new();
@@ -4250,14 +4258,14 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo>
             Ok::<_, anyhow::Error>(out)
         };
         match tokio::time::timeout(OP_TIMEOUT, work).await {
-            Ok(Ok(v)) => v,
+            Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => {
                 dlog!("atspi list_windows failed: {e}");
-                Vec::new()
+                Err(e)
             }
             Err(_) => {
                 dlog!("atspi list_windows timed out");
-                Vec::new()
+                Err(anyhow!("AT-SPI list_windows timed out"))
             }
         }
     })

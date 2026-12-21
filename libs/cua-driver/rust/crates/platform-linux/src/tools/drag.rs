@@ -174,6 +174,23 @@ pub struct DragTool {
 }
 static DRAG_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+impl DragTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        if args.opt_str("scope").as_deref() == Some("desktop")
+            && args.get("pid").is_none()
+            && args.get("window_id").is_none()
+        {
+            parse_typed_projection::<DragInput>("drag", args)?;
+            return Ok(());
+        }
+        args.require_u32("pid")?;
+        if args.opt_u64("window_id").is_none() {
+            return Err(ToolResult::error("window_id is required on Linux."));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Tool for DragTool {
     fn has_independent_input_lane(&self, args: &Value) -> bool {

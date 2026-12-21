@@ -215,9 +215,60 @@ fn parse_tree(bytes: &[u8]) -> Option<Vec<Window>> {
     Some(windows)
 }
 
+static RECOGNIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static UNRELATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn is_sway_desktop() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
+        desktops
+            .split(':')
+            .any(|desktop| desktop.trim().eq_ignore_ascii_case("sway"))
+    })
+}
+
+/// Query Sway's IPC window tree when `SWAYSOCK` is set and belongs to this
+/// session's compositor.
+///
+/// Returns `Ok(None)` when `SWAYSOCK` is unset (and Sway was not previously
+/// recognized) or definitively refers to a different/stale compositor.
+/// Returns `Err` when an active, declared (`XDG_CURRENT_DESKTOP=sway`), or
+/// previously recognized Sway IPC query fails.
+pub fn list_windows_checked() -> Result<Option<Vec<Window>>> {
+    if UNRELATED.get().is_some() && RECOGNIZED.get().is_none() {
+        return Ok(None);
+    }
+    if std::env::var_os("SWAYSOCK").is_none_or(|s| s.is_empty()) {
+        if RECOGNIZED.get().is_some() {
+            bail!("Sway IPC socket unavailable after session recognition");
+        }
+        return Ok(None);
+    }
+    match tree(crate::interaction::operation_deadline(QUERY_CAP)) {
+        Ok(windows) => {
+            let _ = RECOGNIZED.set(());
+            Ok(Some(windows))
+        }
+        Err(err) => {
+            let unrelated = RECOGNIZED.get().is_none()
+                && !is_sway_desktop()
+                && (err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    )
+                }) || err.to_string().contains("different compositor"));
+            if unrelated {
+                let _ = UNRELATED.set(());
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 pub fn list_windows() -> Option<Vec<Window>> {
-    std::env::var_os("SWAYSOCK")?;
-    tree(crate::interaction::operation_deadline(QUERY_CAP)).ok()
+    list_windows_checked().ok().flatten()
 }
 
 pub fn window_for_id(id: u64) -> Option<Window> {

@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.82.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.81.2...cua-driver-rs-v0.82.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903))
+
+### Features
+
+* **cua-driver:** attach to an approved existing Dia profile on macOS ([#8955](https://github.com/trycua/cua/issues/8955)) ([a7847fb](https://github.com/trycua/cua/commit/a7847fb4214f81a7b5645e74106cb0c2abe60579))
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903)) ([cac33bb](https://github.com/trycua/cua/commit/cac33bb5539dcc09d25b077e517ff92372b89ab2))
+
+
+### Bug Fixes
+
+* **cua-driver:** guard GTK dialogs and deliver background drags on Xvfb ([#9902](https://github.com/trycua/cua/issues/9902)) ([5483df2](https://github.com/trycua/cua/commit/5483df23c857b504692ead8a023b436c9495803c))
+
 ## [0.81.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.81.1...cua-driver-rs-v0.81.2) (2026-12-20)
 
 

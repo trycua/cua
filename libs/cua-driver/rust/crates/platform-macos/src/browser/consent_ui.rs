@@ -219,16 +219,17 @@ fn is_explicit_consent_sheet(sheet: &[AXNode]) -> bool {
 /// Paragraphs in Chromium's consent sheet (`DevToolsConnectionDialog`).
 const CONSENT_PARAGRAPHS: usize = 2;
 
-/// Whether a sheet holds more than the consent sheet's heading, paragraphs and
-/// buttons. Other Chromium sheets share its button row: the bookmark editor
-/// ("New folder", Cancel, Save) has text fields and a folder tree, and the web
-/// app update review (Ignore, Uninstall, Update) names both app versions.
-fn has_content_beyond_consent(sheet: &[AXNode]) -> bool {
+/// Whether a sheet holds exactly the consent sheet's paragraphs and no input
+/// controls. Other Chromium sheets share its button row: the bookmark editor
+/// ("New folder", Cancel, Save) has text fields and a folder tree, the web app
+/// update review (Ignore, Uninstall, Update) names both app versions, and the
+/// enhanced spell check prompt (help, Cancel, Enable) has one paragraph.
+fn has_consent_content(sheet: &[AXNode]) -> bool {
     let paragraphs = sheet
         .iter()
         .filter(|node| node.role == "AXStaticText" && has_nonempty_text(node))
         .count();
-    paragraphs > CONSENT_PARAGRAPHS || sheet.iter().any(is_input_control)
+    paragraphs == CONSENT_PARAGRAPHS && !sheet.iter().any(is_input_control)
 }
 
 fn is_input_control(node: &AXNode) -> bool {
@@ -256,17 +257,14 @@ fn structural_sheet_actions(
     sheet: &[AXNode],
     is_focused: &impl Fn(&AXNode) -> bool,
 ) -> Result<Option<ConsentActions>, BrowserRefusal> {
-    if sheet.iter().any(|node| node.in_web_content) || has_content_beyond_consent(sheet) {
+    if sheet.iter().any(|node| node.in_web_content) || !has_consent_content(sheet) {
         return Ok(None);
     }
     let has_title = has_nonempty_text(&sheet[0])
         || sheet[1..]
             .iter()
             .any(|node| node.role == "AXHeading" && has_nonempty_text(node));
-    let has_body = sheet[1..]
-        .iter()
-        .any(|node| node.role == "AXStaticText" && has_nonempty_text(node));
-    if !has_title || !has_body {
+    if !has_title {
         return Ok(None);
     }
 
@@ -1023,7 +1021,9 @@ mod tests {
         let mut warning = node("AXStaticText", 3, None, &["AXShowMenu"]);
         warning.value = Some(body.to_owned());
         warning.enabled = Some(true);
-        let mut nodes = vec![sheet, heading, warning];
+        let mut second = warning.clone();
+        second.value = Some("Second paragraph".to_owned());
+        let mut nodes = vec![sheet, heading, warning, second];
         for (label, ptr, frame) in buttons {
             let mut button = node("AXButton", 3, Some(label), &["AXPress"]);
             button.description = Some(label.to_owned());
@@ -1248,50 +1248,57 @@ mod tests {
         assert_eq!(exact_cancel_button(&combined).unwrap(), Some(32));
     }
 
-    /// The consent sheet's button row under other wording and content.
+    /// The consent sheet's button row under other wording, with `content` in
+    /// place of its paragraphs.
     fn lookalike_sheet(title: &str, labels: [&str; 3], content: &[(&str, &str)]) -> Vec<AXNode> {
         let [extra, cancel, ok] = labels;
         let mut sheet = captured_sheet_with_frames(
             title,
-            "First paragraph",
+            "",
             [
                 (extra, 73, [100.0, 300.0, 96.0, 36.0]),
                 (cancel, 74, [340.0, 300.0, 76.0, 36.0]),
                 (ok, 75, [424.0, 300.0, 76.0, 36.0]),
             ],
         );
+        sheet.retain(|n| n.role != "AXStaticText");
         for (role, text) in content {
-            sheet.insert(3, node(role, 3, Some(text), &[]));
+            sheet.insert(2, node(role, 3, Some(text), &[]));
         }
         sheet
     }
 
     #[test]
-    fn structural_matcher_accepts_both_consent_paragraphs() {
-        let sheet = lookalike_sheet(
-            "Localized prompt title",
-            ["Extra", "Cancel", "Allow"],
-            &[("AXStaticText", "Second paragraph")],
-        );
-        assert_eq!(exact_allow_button(&sheet).unwrap(), Some(75));
-        assert_eq!(exact_cancel_button(&sheet).unwrap(), Some(74));
-    }
-
-    #[test]
     fn structural_matcher_skips_other_chromium_sheets_with_the_same_button_row() {
         let bookmark = ["New folder", "Cancel", "Save"];
+        let name = ("AXStaticText", "Name");
+        let url = ("AXStaticText", "URL");
         for mut sheet in [
-            lookalike_sheet("Edit bookmark", bookmark, &[("AXTextField", "Name")]),
-            lookalike_sheet("Edit bookmark", bookmark, &[("AXOutline", "Folders")]),
+            lookalike_sheet(
+                "Edit bookmark",
+                bookmark,
+                &[name, url, ("AXTextField", "Name")],
+            ),
+            lookalike_sheet(
+                "Edit bookmark",
+                bookmark,
+                &[name, url, ("AXOutline", "Folders")],
+            ),
             lookalike_sheet(
                 "Review app update",
                 ["Ignore", "Uninstall", "Update"],
                 &[
+                    ("AXStaticText", "This app has an update"),
                     ("AXStaticText", "Old name"),
                     ("AXStaticText", "example.com"),
                     ("AXStaticText", "New name"),
                     ("AXStaticText", "example.com"),
                 ],
+            ),
+            lookalike_sheet(
+                "Use enhanced spell check?",
+                ["Help", "Cancel", "Enable"],
+                &[("AXStaticText", "Text you type is sent to Google")],
             ),
         ] {
             assert!(!remote_debugging_sheet_present(&sheet));

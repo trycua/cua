@@ -137,75 +137,264 @@ fn dia_sheet(sheet: &[AXNode]) -> bool {
     sheet.iter().any(|node| has_text(node, DIA_PROMPT))
 }
 
-fn consent_sheets(nodes: &[AXNode]) -> impl Iterator<Item = &[AXNode]> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConsentActions {
+    allow: usize,
+    cancel: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StructuralButton {
+    element_ptr: usize,
+    rect: [f64; 4], // [left, top, right, bottom]
+    focused: bool,
+}
+
+fn ax_node_is_focused(node: &AXNode) -> bool {
+    node.element_ptr != 0
+        && unsafe {
+            crate::ax::bindings::copy_bool_attr(node.element_ptr as AXUIElementRef, "AXFocused")
+                == Some(true)
+        }
+}
+
+fn has_nonempty_text(node: &AXNode) -> bool {
+    [
+        node.title.as_deref(),
+        node.value.as_deref(),
+        node.description.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|text| !text.trim().is_empty())
+}
+
+fn valid_rect(frame: [f64; 4]) -> Option<[f64; 4]> {
+    let [x, y, width, height] = frame;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 1.0
+        || height <= 1.0
+    {
+        return None;
+    }
+    let right = x + width;
+    let bottom = y + height;
+    (right.is_finite() && bottom.is_finite()).then_some([x, y, right, bottom])
+}
+
+fn edge_gap(first: [f64; 4], second: [f64; 4]) -> Option<f64> {
+    if (first[1] - second[1]).abs() > 2.0 || (first[3] - second[3]).abs() > 2.0 {
+        return None;
+    }
+    if first[2] <= second[0] {
+        Some(second[0] - first[2])
+    } else if second[2] <= first[0] {
+        Some(first[0] - second[2])
+    } else {
+        None
+    }
+}
+
+fn non_web_sheets(nodes: &[AXNode]) -> impl Iterator<Item = &[AXNode]> {
     nodes
         .iter()
         .enumerate()
         .filter(|(_, node)| node.role == "AXSheet")
         .map(|(index, _)| sheet_subtree(nodes, index))
         .filter(|sheet| !sheet.iter().any(|node| node.in_web_content))
-        .filter(|sheet| {
-            chinese_sheet(sheet)
-                || dia_sheet(sheet)
-                || sheet.iter().any(|node| {
-                    let text = normalized_text(node);
-                    text.contains("remote debugging") || text.contains("remote-debugging")
-                })
+}
+
+fn is_explicit_consent_sheet(sheet: &[AXNode]) -> bool {
+    chinese_sheet(sheet)
+        || dia_sheet(sheet)
+        || sheet.iter().any(|node| {
+            let text = normalized_text(node);
+            text.contains("remote debugging") || text.contains("remote-debugging")
         })
 }
 
-fn remote_debugging_sheet_present(nodes: &[AXNode]) -> bool {
-    consent_sheets(nodes).next().is_some()
-}
+/// Language-independent matcher for Chromium's three-button remote-debugging
+/// consent sheet: `[extra ("Turn off in settings"), cancel, allow]` in tree
+/// child order, aligned in one horizontal row with a wider gap separating the
+/// extra action from the Cancel/Allow pair (mirrors Linux #7587 and Windows
+/// #7378). Returns `Ok(None)` for unrelated sheets so other native prompts
+/// (e.g., 2-button Save dialogs) are skipped instead of refusing.
+fn structural_sheet_actions(
+    sheet: &[AXNode],
+    is_focused: &impl Fn(&AXNode) -> bool,
+) -> Result<Option<ConsentActions>, BrowserRefusal> {
+    if sheet.iter().any(|node| node.in_web_content) {
+        return Ok(None);
+    }
+    let has_title = has_nonempty_text(&sheet[0])
+        || sheet[1..]
+            .iter()
+            .any(|node| node.role == "AXHeading" && has_nonempty_text(node));
+    let has_body = sheet[1..]
+        .iter()
+        .any(|node| node.role == "AXStaticText" && has_nonempty_text(node));
+    if !has_title || !has_body {
+        return Ok(None);
+    }
 
-fn exact_button(nodes: &[AXNode], allow: bool) -> Result<Option<usize>, BrowserRefusal> {
-    let mut matches = Vec::new();
-    for sheet in consent_sheets(nodes) {
-        let chinese = chinese_sheet(sheet);
-        let dia = dia_sheet(sheet);
-        let mut allows = Vec::new();
-        let mut cancels = Vec::new();
-        for node in sheet.iter().filter(|node| {
-            node.role == "AXButton" && node.actions.iter().any(|action| action == "AXPress")
-        }) {
-            let (is_allow, is_cancel) = if chinese {
-                (has_text(node, "允许"), has_text(node, "取消"))
-            } else {
-                let text = normalized_text(node);
-                let id = node
-                    .identifier
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                (
-                    matches!(text.as_str(), "allow" | "allow remote debugging")
-                        || (id.contains("allow")
-                            && (id.contains("debug") || id.contains("confirm"))),
-                    text == "cancel" || (dia && text == "deny"),
-                )
-            };
-            if (is_allow && is_cancel)
-                || (chinese && (is_allow || is_cancel) && has_text(node, "在“设置”中关闭"))
-            {
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    "a browser consent button matched conflicting decisions",
-                ));
+    let mut candidates: Vec<(usize, StructuralButton)> = Vec::new();
+    for node in sheet[1..].iter().filter(|node| {
+        node.role == "AXButton"
+            && node.actions.iter().any(|action| action == "AXPress")
+            && node.enabled != Some(false)
+            && node.element_ptr != 0
+    }) {
+        let Some(rect) = node.frame.and_then(valid_rect) else {
+            continue;
+        };
+        let button = StructuralButton {
+            element_ptr: node.element_ptr,
+            rect,
+            focused: is_focused(node),
+        };
+        if let Some((existing_depth, existing)) = candidates
+            .iter_mut()
+            .find(|(_, existing)| existing.rect == button.rect)
+        {
+            if node.depth >= *existing_depth {
+                *existing_depth = node.depth;
+                *existing = button;
             }
-            if is_allow {
-                allows.push(node.element_ptr);
-            }
-            if is_cancel {
-                cancels.push(node.element_ptr);
-            }
+        } else {
+            candidates.push((node.depth, button));
         }
-        if chinese && (allows.len() != 1 || cancels.len() != 1) {
+    }
+
+    let [(_, extra), (_, cancel), (_, allow)] = candidates.as_slice() else {
+        return Ok(None);
+    };
+
+    let (Some(extra_to_cancel), Some(cancel_to_allow), Some(_)) = (
+        edge_gap(extra.rect, cancel.rect),
+        edge_gap(cancel.rect, allow.rect),
+        edge_gap(extra.rect, allow.rect),
+    ) else {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserWrongTargetRefused,
+            "the native Chromium consent buttons did not form one non-overlapping row",
+        ));
+    };
+
+    let center_x = |button: &StructuralButton| (button.rect[0] + button.rect[2]) * 0.5;
+    let cancel_between = (center_x(extra) < center_x(cancel) && center_x(cancel) < center_x(allow))
+        || (center_x(allow) < center_x(cancel) && center_x(cancel) < center_x(extra));
+    if !cancel_between {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserWrongTargetRefused,
+            "the native Chromium consent buttons did not place cancel between extra and allow",
+        ));
+    }
+
+    let cancel_width = cancel.rect[2] - cancel.rect[0];
+    let allow_width = allow.rect[2] - allow.rect[0];
+    if cancel_to_allow >= extra_to_cancel
+        || cancel_to_allow > cancel_width.max(allow_width)
+        || extra_to_cancel < cancel_to_allow * 2.0
+    {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserWrongTargetRefused,
+            "the native Chromium consent prompt had no uniquely separated standard button pair",
+        ));
+    }
+
+    let focused: Vec<_> = [extra, cancel, allow]
+        .into_iter()
+        .filter(|button| button.focused)
+        .collect();
+    match focused.as_slice() {
+        [] => {}
+        [button] if button.element_ptr == cancel.element_ptr => {}
+        _ => {
             return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
-                "localized browser consent requires unique positive allow and cancel actions",
+                "the native Chromium consent prompt focus contradicted its structural cancel button",
             ));
         }
-        matches.extend(if allow { allows } else { cancels });
+    }
+
+    Ok(Some(ConsentActions {
+        allow: allow.element_ptr,
+        cancel: cancel.element_ptr,
+    }))
+}
+
+fn remote_debugging_sheet_present_with_focus(
+    nodes: &[AXNode],
+    is_focused: &impl Fn(&AXNode) -> bool,
+) -> bool {
+    non_web_sheets(nodes).any(|sheet| {
+        is_explicit_consent_sheet(sheet)
+            || matches!(
+                structural_sheet_actions(sheet, is_focused),
+                Ok(Some(_)) | Err(_)
+            )
+    })
+}
+
+fn exact_button_with_focus(
+    nodes: &[AXNode],
+    allow: bool,
+    is_focused: &impl Fn(&AXNode) -> bool,
+) -> Result<Option<usize>, BrowserRefusal> {
+    let mut matches = Vec::new();
+    for sheet in non_web_sheets(nodes) {
+        if is_explicit_consent_sheet(sheet) {
+            let chinese = chinese_sheet(sheet);
+            let dia = dia_sheet(sheet);
+            let mut allows = Vec::new();
+            let mut cancels = Vec::new();
+            for node in sheet.iter().filter(|node| {
+                node.role == "AXButton" && node.actions.iter().any(|action| action == "AXPress")
+            }) {
+                let (is_allow, is_cancel) = if chinese {
+                    (has_text(node, "允许"), has_text(node, "取消"))
+                } else {
+                    let text = normalized_text(node);
+                    let id = node
+                        .identifier
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    (
+                        matches!(text.as_str(), "allow" | "allow remote debugging")
+                            || (id.contains("allow")
+                                && (id.contains("debug") || id.contains("confirm"))),
+                        text == "cancel" || (dia && text == "deny"),
+                    )
+                };
+                if (is_allow && is_cancel)
+                    || (chinese && (is_allow || is_cancel) && has_text(node, "在“设置”中关闭"))
+                {
+                    return Err(BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                        "a browser consent button matched conflicting decisions",
+                    ));
+                }
+                if is_allow {
+                    allows.push(node.element_ptr);
+                }
+                if is_cancel {
+                    cancels.push(node.element_ptr);
+                }
+            }
+            if chinese && (allows.len() != 1 || cancels.len() != 1) {
+                return Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    "localized browser consent requires unique positive allow and cancel actions",
+                ));
+            }
+            matches.extend(if allow { allows } else { cancels });
+        } else if let Some(actions) = structural_sheet_actions(sheet, is_focused)? {
+            matches.push(if allow { actions.allow } else { actions.cancel });
+        }
     }
     match matches.as_slice() {
         [] => Ok(None),
@@ -217,12 +406,19 @@ fn exact_button(nodes: &[AXNode], allow: bool) -> Result<Option<usize>, BrowserR
     }
 }
 
-fn exact_allow_button(nodes: &[AXNode]) -> Result<Option<usize>, BrowserRefusal> {
-    exact_button(nodes, true)
+#[cfg(test)]
+fn remote_debugging_sheet_present(nodes: &[AXNode]) -> bool {
+    remote_debugging_sheet_present_with_focus(nodes, &|_| false)
 }
 
+#[cfg(test)]
+fn exact_allow_button(nodes: &[AXNode]) -> Result<Option<usize>, BrowserRefusal> {
+    exact_button_with_focus(nodes, true, &|_| false)
+}
+
+#[cfg(test)]
 fn exact_cancel_button(nodes: &[AXNode]) -> Result<Option<usize>, BrowserRefusal> {
-    exact_button(nodes, false)
+    exact_button_with_focus(nodes, false, &|_| false)
 }
 
 struct ConsentTrees(Vec<Vec<AXNode>>);
@@ -303,14 +499,14 @@ pub fn dismiss(pid: i32, approved_window_id: u32) -> Result<bool, BrowserRefusal
         let prompt_present = trees
             .0
             .iter()
-            .any(|nodes| remote_debugging_sheet_present(nodes));
+            .any(|nodes| remote_debugging_sheet_present_with_focus(nodes, &ax_node_is_focused));
         if !prompt_present {
             return Ok(dismissed);
         }
 
         let mut candidates = Vec::new();
         for nodes in &trees.0 {
-            if let Some(element) = exact_cancel_button(nodes)? {
+            if let Some(element) = exact_button_with_focus(nodes, false, &ax_node_is_focused)? {
                 candidates.push(element);
             }
         }
@@ -378,7 +574,7 @@ pub async fn handle(
         let prompt_present = trees
             .0
             .iter()
-            .any(|nodes| remote_debugging_sheet_present(nodes));
+            .any(|nodes| remote_debugging_sheet_present_with_focus(nodes, &ax_node_is_focused));
         saw_prompt |= prompt_present;
         if let Some(outcome) = settled_after_scan(
             accepted_prompt,
@@ -390,7 +586,7 @@ pub async fn handle(
         }
         let mut candidates = Vec::new();
         for nodes in &trees.0 {
-            if let Some(element) = exact_allow_button(nodes)? {
+            if let Some(element) = exact_button_with_focus(nodes, true, &ax_node_is_focused)? {
                 candidates.push(element);
             }
         }
@@ -782,5 +978,322 @@ mod tests {
             BrowserRefusalCode::BrowserWrongTargetRefused
         );
         assert_eq!(unsafe { CFGetRetainCount(ptr) }, baseline);
+    }
+
+    fn captured_sheet_with_frames(
+        title: &str,
+        body: &str,
+        buttons: [(&str, usize, [f64; 4]); 3],
+    ) -> Vec<AXNode> {
+        let mut sheet = node("AXSheet", 1, Some(title), &["AXRaise"]);
+        sheet.frame = Some([0.0, 0.0, 448.0, 240.0]);
+        let mut heading = node("AXHeading", 3, Some(title), &["AXShowMenu"]);
+        heading.description = Some(title.to_owned());
+        heading.enabled = Some(true);
+        let mut warning = node("AXStaticText", 3, None, &["AXShowMenu"]);
+        warning.value = Some(body.to_owned());
+        warning.enabled = Some(true);
+        let mut nodes = vec![sheet, heading, warning];
+        for (label, ptr, frame) in buttons {
+            let mut button = node("AXButton", 3, Some(label), &["AXPress"]);
+            button.description = Some(label.to_owned());
+            button.element_ptr = ptr;
+            button.enabled = Some(true);
+            button.frame = Some(frame);
+            nodes.push(button);
+        }
+        nodes
+    }
+
+    // Captured live from Chrome 159.0.8154.109 on macOS (ko locale).
+    fn captured_korean_sheet() -> Vec<AXNode> {
+        captured_sheet_with_frames(
+            "원격 디버깅을 허용하시겠습니까?",
+            "외부 앱에서 이 Chrome 세션을 완전히 제어하여 디버그하려고 합니다.",
+            [
+                ("설정에서 사용 중지", 31, [-175.0, -994.0, 130.0, 36.0]),
+                ("취소", 32, [97.0, -994.0, 64.0, 36.0]),
+                ("허용", 33, [169.0, -994.0, 64.0, 36.0]),
+            ],
+        )
+    }
+
+    // Captured live from Chrome 159.0.8154.109 on macOS (en-US locale).
+    fn captured_english_sheet_frames() -> [(&'static str, usize, [f64; 4]); 3] {
+        [
+            ("Extra", 41, [1105.0, -641.0, 151.0, 36.0]),
+            ("Cancel", 42, [1353.0, -641.0, 76.0, 36.0]),
+            ("Allow", 43, [1437.0, -641.0, 76.0, 36.0]),
+        ]
+    }
+
+    #[test]
+    fn structural_matcher_selects_captured_korean_and_english_frames() {
+        let ko = captured_korean_sheet();
+        assert!(remote_debugging_sheet_present(&ko));
+        assert_eq!(exact_allow_button(&ko).unwrap(), Some(33));
+        assert_eq!(exact_cancel_button(&ko).unwrap(), Some(32));
+
+        // Strip English wording so the captured Chrome 159 en-US geometry exercises
+        // the structural path directly.
+        let en_opaque = captured_sheet_with_frames(
+            "Localized prompt title",
+            "Localized warning body explaining full browser access.",
+            captured_english_sheet_frames(),
+        );
+        assert!(remote_debugging_sheet_present(&en_opaque));
+        assert_eq!(exact_allow_button(&en_opaque).unwrap(), Some(43));
+        assert_eq!(exact_cancel_button(&en_opaque).unwrap(), Some(42));
+    }
+
+    #[test]
+    fn structural_matcher_selects_captured_multi_locale_and_rtl_sheets() {
+        // Captured live from Chrome 159.0.8154.109 on macOS (ja locale, 448x240).
+        let ja = captured_sheet_with_frames(
+            "リモート デバッグを許可しますか？",
+            "外部アプリが、この Chrome セッションをデバッグするため完全に制御することを求めています。これには、保存されたデータ、Cookie、サイトデータへのアクセス、任意の URL への移動などが含まれます。",
+            [
+                ("[設定] でオフにする", 51, [-175.0, -994.0, 141.0, 36.0]),
+                ("キャンセル", 52, [39.0, -994.0, 93.0, 36.0]),
+                ("許可する", 53, [140.0, -994.0, 93.0, 36.0]),
+            ],
+        );
+        assert!(remote_debugging_sheet_present(&ja));
+        assert_eq!(exact_allow_button(&ja).unwrap(), Some(53));
+        assert_eq!(exact_cancel_button(&ja).unwrap(), Some(52));
+
+        // Captured live from Chrome 159.0.8154.109 on macOS (zh-TW locale, 448x220).
+        let zh_tw = captured_sheet_with_frames(
+            "允許遠端偵錯嗎？",
+            "為進行偵錯，外部應用程式要求取得這個 Chrome 工作階段的完整權限，包括存取你儲存的資料、Cookie 和網站資料，以及前往任何網址。",
+            [
+                ("前往設定關閉", 54, [-175.0, -1004.0, 110.0, 36.0]),
+                ("取消", 55, [5.0, -1004.0, 110.0, 36.0]),
+                ("允許", 56, [123.0, -1004.0, 110.0, 36.0]),
+            ],
+        );
+        assert!(remote_debugging_sheet_present(&zh_tw));
+        assert_eq!(exact_allow_button(&zh_tw).unwrap(), Some(56));
+        assert_eq!(exact_cancel_button(&zh_tw).unwrap(), Some(55));
+
+        // Captured live from Chrome 159.0.8154.109 on macOS (zh-Hans locale, 448x200).
+        // Exercise both the explicit Chinese path and the structural matcher directly.
+        let zh_hans = captured_sheet_with_frames(
+            "要允许远程调试吗？",
+            "为进行调试，一款外部应用请求完全控制此 Chrome 会话，包括访问您保存的数据、Cookie 和网站数据，以及前往任意网址。",
+            [
+                ("在“设置”中关闭", 57, [-175.0, -1014.0, 123.0, 36.0]),
+                ("取消", 58, [97.0, -1014.0, 64.0, 36.0]),
+                ("允许", 59, [169.0, -1014.0, 64.0, 36.0]),
+            ],
+        );
+        assert!(remote_debugging_sheet_present(&zh_hans));
+        assert_eq!(exact_allow_button(&zh_hans).unwrap(), Some(59));
+        assert_eq!(exact_cancel_button(&zh_hans).unwrap(), Some(58));
+        assert_eq!(
+            structural_sheet_actions(&zh_hans, &|_| false).unwrap(),
+            Some(ConsentActions {
+                allow: 59,
+                cancel: 58,
+            })
+        );
+
+        // Captured live from Chrome 159.0.8154.109 on macOS (de locale, 512x280).
+        // Long European extra button gives the tightest observed gap (22px vs 8px = 2.75x).
+        let de = captured_sheet_with_frames(
+            "Remote-Fehlerbehebung zulassen?",
+            "Eine externe App möchte die vollständige Kontrolle über diese Chrome-Sitzung erhalten, um Fehler zu beheben. Dazu gehören der Zugriff auf deine gespeicherten Daten, Cookies und Websitedaten sowie die Möglichkeit, eine beliebige URL aufzurufen.",
+            [
+                (
+                    "In den Einstellungen deaktivieren",
+                    61,
+                    [-207.0, -974.0, 240.0, 36.0],
+                ),
+                ("Abbrechen", 62, [55.0, -974.0, 101.0, 36.0]),
+                ("Zulassen", 63, [164.0, -974.0, 101.0, 36.0]),
+            ],
+        );
+        assert!(remote_debugging_sheet_present(&de));
+        assert_eq!(exact_allow_button(&de).unwrap(), Some(63));
+        assert_eq!(exact_cancel_button(&de).unwrap(), Some(62));
+
+        // Captured live from Chrome 159.0.8154.109 on macOS (ar locale, 448x240, RTL).
+        // BiDi markers wrap the title and screen coordinates mirror (Allow left,
+        // Cancel middle, Extra right) while child order stays [extra, cancel, allow].
+        let ar = captured_sheet_with_frames(
+            "\u{200f}\u{202b}السماح بتصحيح الأخطاء عن بُعد؟\u{202c}\u{200f}",
+            "\u{200f}يريد تطبيق خارجي التحكّم بالكامل في جلسة Chrome هذه لتصحيح أخطائها، ويشمل ذلك الوصول إلى بياناتك المحفوظة وملفات تعريف الارتباط وبيانات الموقع الإلكتروني، وإمكانية الانتقال إلى أي عنوان URL.",
+            [
+                (
+                    "الإيقاف من خلال \"الإعدادات\"",
+                    64,
+                    [51.0, -994.0, 182.0, 36.0],
+                ),
+                ("إلغاء", 65, [-103.0, -994.0, 64.0, 36.0]),
+                ("سماح", 66, [-175.0, -994.0, 64.0, 36.0]),
+            ],
+        );
+        assert!(remote_debugging_sheet_present(&ar));
+        assert_eq!(exact_allow_button(&ar).unwrap(), Some(66));
+        assert_eq!(exact_cancel_button(&ar).unwrap(), Some(65));
+    }
+
+    #[test]
+    fn structural_matcher_checks_focus_contradictions() {
+        let ko = captured_korean_sheet();
+        let cancel_focused = |n: &AXNode| n.element_ptr == 32;
+        let allow_focused = |n: &AXNode| n.element_ptr == 33;
+        let extra_focused = |n: &AXNode| n.element_ptr == 31;
+        let both_focused = |n: &AXNode| matches!(n.element_ptr, 32 | 33);
+
+        assert_eq!(
+            exact_button_with_focus(&ko, true, &cancel_focused).unwrap(),
+            Some(33)
+        );
+        assert_eq!(
+            exact_button_with_focus(&ko, false, &cancel_focused).unwrap(),
+            Some(32)
+        );
+        assert_eq!(
+            exact_button_with_focus(&ko, true, &|_| false).unwrap(),
+            Some(33)
+        );
+        for contradicting in [
+            &allow_focused as &dyn Fn(&AXNode) -> bool,
+            &extra_focused,
+            &both_focused,
+        ] {
+            assert_eq!(
+                exact_button_with_focus(&ko, true, &contradicting)
+                    .unwrap_err()
+                    .code,
+                BrowserRefusalCode::BrowserWrongTargetRefused
+            );
+            assert_eq!(
+                exact_button_with_focus(&ko, false, &contradicting)
+                    .unwrap_err()
+                    .code,
+                BrowserRefusalCode::BrowserWrongTargetRefused
+            );
+        }
+    }
+
+    #[test]
+    fn structural_matcher_skips_web_content_missing_body_and_unrelated_sheets() {
+        // Web content spoof must never match.
+        let mut spoof = captured_korean_sheet();
+        spoof[4].in_web_content = true;
+        assert!(!remote_debugging_sheet_present(&spoof));
+        assert_eq!(exact_allow_button(&spoof).unwrap(), None);
+        assert_eq!(exact_cancel_button(&spoof).unwrap(), None);
+
+        // Missing explanatory AXStaticText must be skipped.
+        let mut no_body = captured_korean_sheet();
+        no_body.retain(|n| n.role != "AXStaticText");
+        assert!(!remote_debugging_sheet_present(&no_body));
+        assert_eq!(exact_allow_button(&no_body).unwrap(), None);
+
+        // Unrelated 2-button localized dialog (e.g. Save changes) must be skipped.
+        let mut save_sheet = node("AXSheet", 1, Some("변경 사항을 저장하시겠습니까?"), &[]);
+        save_sheet.frame = Some([0.0, 0.0, 320.0, 160.0]);
+        let mut save_body = node("AXStaticText", 2, None, &[]);
+        save_body.value = Some("저장하지 않으면 변경 내용이 손실됩니다.".to_owned());
+        let mut save_cancel = node("AXButton", 2, Some("취소"), &["AXPress"]);
+        save_cancel.element_ptr = 71;
+        save_cancel.enabled = Some(true);
+        save_cancel.frame = Some([160.0, 110.0, 64.0, 32.0]);
+        let mut save_ok = node("AXButton", 2, Some("저장"), &["AXPress"]);
+        save_ok.element_ptr = 72;
+        save_ok.enabled = Some(true);
+        save_ok.frame = Some([232.0, 110.0, 64.0, 32.0]);
+        let unrelated = vec![save_sheet, save_body, save_cancel, save_ok];
+        assert!(!remote_debugging_sheet_present(&unrelated));
+        assert_eq!(exact_allow_button(&unrelated).unwrap(), None);
+
+        // Unrelated 2-button sheet alongside a valid 3-button consent sheet is skipped.
+        let mut combined = unrelated;
+        combined.extend(captured_korean_sheet());
+        assert!(remote_debugging_sheet_present(&combined));
+        assert_eq!(exact_allow_button(&combined).unwrap(), Some(33));
+        assert_eq!(exact_cancel_button(&combined).unwrap(), Some(32));
+    }
+
+    #[test]
+    fn structural_matcher_refuses_bad_geometry_and_multiple_consent_sheets() {
+        // Evenly spaced buttons (extra_gap < 2 * standard_gap).
+        let even = captured_sheet_with_frames(
+            "원격 디버깅을 허용하시겠습니까?",
+            "경고 본문",
+            [
+                ("설정", 81, [100.0, 300.0, 80.0, 36.0]),
+                ("취소", 82, [190.0, 300.0, 80.0, 36.0]),
+                ("허용", 83, [280.0, 300.0, 80.0, 36.0]),
+            ],
+        );
+        assert_eq!(
+            exact_allow_button(&even).unwrap_err().code,
+            BrowserRefusalCode::BrowserWrongTargetRefused
+        );
+
+        // Misaligned vertical row (>2px diff).
+        let misaligned = captured_sheet_with_frames(
+            "원격 디버깅을 허용하시겠습니까?",
+            "경고 본문",
+            [
+                ("설정", 84, [100.0, 305.0, 130.0, 36.0]),
+                ("취소", 85, [340.0, 300.0, 64.0, 36.0]),
+                ("허용", 86, [412.0, 300.0, 64.0, 36.0]),
+            ],
+        );
+        assert_eq!(
+            exact_allow_button(&misaligned).unwrap_err().code,
+            BrowserRefusalCode::BrowserWrongTargetRefused
+        );
+
+        // Overlapping buttons.
+        let overlapping = captured_sheet_with_frames(
+            "원격 디버깅을 허용하시겠습니까?",
+            "경고 본문",
+            [
+                ("설정", 87, [100.0, 300.0, 130.0, 36.0]),
+                ("취소", 88, [340.0, 300.0, 64.0, 36.0]),
+                ("허용", 89, [390.0, 300.0, 64.0, 36.0]),
+            ],
+        );
+        assert_eq!(
+            exact_allow_button(&overlapping).unwrap_err().code,
+            BrowserRefusalCode::BrowserWrongTargetRefused
+        );
+
+        // Cancel not geometrically between extra and allow.
+        let wrong_order = captured_sheet_with_frames(
+            "원격 디버깅을 허용하시겠습니까?",
+            "경고 본문",
+            [
+                ("설정", 91, [100.0, 300.0, 130.0, 36.0]),
+                ("취소", 92, [412.0, 300.0, 64.0, 36.0]),
+                ("허용", 93, [340.0, 300.0, 64.0, 36.0]),
+            ],
+        );
+        assert_eq!(
+            exact_allow_button(&wrong_order).unwrap_err().code,
+            BrowserRefusalCode::BrowserWrongTargetRefused
+        );
+
+        // Two valid localized consent sheets in one tree refuse as ambiguous.
+        let mut two = captured_korean_sheet();
+        two.extend(captured_sheet_with_frames(
+            "リモート デバッグを許可しますか？",
+            "警告本文",
+            [
+                ("設定でオフにする", 94, [100.0, 300.0, 140.0, 36.0]),
+                ("キャンセル", 95, [340.0, 300.0, 84.0, 36.0]),
+                ("許可する", 96, [432.0, 300.0, 84.0, 36.0]),
+            ],
+        ));
+        assert_eq!(
+            exact_allow_button(&two).unwrap_err().code,
+            BrowserRefusalCode::BrowserWrongTargetRefused
+        );
     }
 }

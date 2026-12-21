@@ -89,9 +89,6 @@ pub struct GetWindowStateInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "positive_integer_schema")]
     pub max_depth: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "positive_integer_schema")]
-    pub max_dimension: Option<u32>,
     /// Optional per-call long-edge ceiling. Zero requests native resolution;
     /// omit it to preserve the configured session or global behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,7 +148,7 @@ impl ToolInput for GetWindowStateInput {
         if self.pid == 0 || self.window_id == 0 {
             return Err("window observation requires positive process and window IDs".into());
         }
-        if [self.max_elements, self.max_depth, self.max_dimension].contains(&Some(0)) {
+        if [self.max_elements, self.max_depth].contains(&Some(0)) {
             return Err("window observation limits must be positive".into());
         }
         if self
@@ -233,7 +230,19 @@ pub struct WindowInfo {
     pub on_current_space: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_ids: Option<Vec<u64>>,
+    /// What the window is when it is not an ordinary application window.
+    /// `"window_sharing_indicator"` marks the indicator macOS attaches to an
+    /// app while something captures it: it is listed so callers can see the
+    /// capture, but it is not one of the app's windows. Omitted for ordinary
+    /// windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub kind: Option<String>,
 }
+
+/// [`WindowInfo::kind`] of the window-sharing indicator macOS attaches to a
+/// captured app.
+pub const WINDOW_KIND_SHARING_INDICATOR: &str = "window_sharing_indicator";
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct ListWindowsOutput {
@@ -267,6 +276,10 @@ pub struct WindowElement {
     pub depth: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_token: Option<String>,
+    /// The platform's stable control id: UIA `AutomationId` on Windows,
+    /// `AXIdentifier` on macOS. Linux omits this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,8 +310,8 @@ pub struct WindowElement {
     pub min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
-    /// macOS only: a link's navigation target, from `AXURL`. Windows and
-    /// Linux omit this.
+    /// macOS only, from `AXURL`: a link's navigation target, or a web
+    /// area's document URL. Windows and Linux omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -311,6 +324,10 @@ pub struct WindowElement {
 pub struct WindowObservation {
     pub role: String,
     pub depth: u32,
+    /// The platform's stable control id: UIA `AutomationId` on Windows,
+    /// `AXIdentifier` on macOS. Linux omits this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -469,6 +486,7 @@ mod tests {
             json!({"pid":7,"z_index":4,"layer":0,"space_ids":[1],"current_space_id":1,"on_current_space":true}),
             json!({"pid":7,"z_index":0,"layer":0,"minimized":false}),
             json!({"pid":null,"z_index":null,"x":-10,"y":0,"width":100,"height":80}),
+            json!({"pid":7,"z_index":5,"layer":0,"kind":"window_sharing_indicator"}),
         ] {
             let mut window = json!({"window_id":9007199254740993_u64,"app_name":"Example","title":"Document","bounds":{"x":-10,"y":0,"width":100,"height":80},"is_on_screen":true});
             window
@@ -526,10 +544,6 @@ mod tests {
         assert_eq!(
             GetWindowStateInput::input_schema()["properties"]["max_image_dimension"]["minimum"],
             0
-        );
-        assert_eq!(
-            GetWindowStateInput::input_schema()["properties"]["max_dimension"]["minimum"],
-            1
         );
         let native_resolution: GetWindowStateInput = serde_json::from_value(json!({
             "pid": 7,

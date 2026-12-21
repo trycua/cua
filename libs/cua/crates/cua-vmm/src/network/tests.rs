@@ -1350,3 +1350,21 @@ fn a_loopback_or_made_up_resolver_is_never_opened() {
         assert!(!r.allows_port(ip(a), Proto::Udp, 53), "{a}");
     }
 }
+
+/// The managed Windows runtime's default bridge is `10.230.0.0/24` and its
+/// gateway, the Space's `host` alias, is `10.230.0.1`: inside another tree's
+/// subnet. The `localhost` preset still opens its ports on that alias, and
+/// the rest of the subnet (other Spaces) stays blocked (#8551).
+#[test]
+fn a_host_alias_inside_another_trees_subnet_still_opens_its_localhost_ports() {
+    let mut c = ctx();
+    c.host_aliases = vec![ip("10.230.0.1")];
+    c.other_trees = vec![net("10.230.0.0/24")];
+    let r = compile_mode(&localhost(&[8080]), &c, Mode::Secure).unwrap();
+    assert!(r.allows_port(ip("10.230.0.1"), Proto::Tcp, 8080));
+    assert!(!r.allows_port(ip("10.230.0.1"), Proto::Tcp, 8081));
+    assert!(!r.allows_port(ip("10.230.0.1"), Proto::Tcp, 3200));
+    for other in ["10.230.0.2", "10.230.0.77"] {
+        assert!(!r.allows_port(ip(other), Proto::Tcp, 8080), "{other}");
+    }
+}

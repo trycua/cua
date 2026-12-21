@@ -100,18 +100,24 @@ impl Tool for SetValueTool {
         // 1. Focus-free accessibility write on the exact snapshot object.
         let target = token.clone();
         let ax = spawn_blocking_bounded("set_value", foreground_budget(0), move || {
-            crate::atspi::set_value_token(pid, &target, &value_for_task)
+            crate::atspi::write_token_value(pid, &target, &value_for_task)
         })
         .await;
         let ax_error = match ax {
-            Ok(Ok(())) => {
+            Ok(Ok(option)) => {
                 let target = token.clone();
                 let readback =
                     tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&target))
                         .await
                         .ok()
                         .flatten();
-                return set_value_result(idx, &value, "ax", readback, None);
+                return set_value_result(
+                    idx,
+                    option.as_deref().unwrap_or(&value),
+                    "ax",
+                    readback,
+                    None,
+                );
             }
             Ok(Err(error)) if crate::atspi::native::is_no_value_route(&error) => error,
             Ok(Err(error)) if crate::atspi::native::is_no_such_option(&error) => {
@@ -461,27 +467,26 @@ fn set_value_result(
         "verified": verified,
         "effect": if verified { "confirmed" } else if readback.is_some() { "suspected_noop" } else { "unverifiable" },
     });
-    let mut text = format!("Set value of element [{idx}] to '{value}' (path={path})");
+    let mut text = format!("Set [{idx}] to '{value}' (path={path})");
     match readback {
         Some(seen) if normalised_path => {
             structured["readback"] = json!(seen);
             text.push_str(&format!(
-                "; the field reads back '{seen}': a file chooser navigated to the path's \
-                 directory and kept the file name (the write committed)."
+                ". File chooser changed directory and kept '{seen}' (committed)."
             ));
         }
-        Some(seen) if verified => text.push_str(&format!("; read back '{seen}'.")),
+        Some(seen) if seen == value => text.push_str(". Readback matched."),
+        Some(seen) if verified => text.push_str(&format!(". Read back '{seen}'.")),
         Some(seen) => {
             structured["readback"] = json!(seen);
             structured["escalation"] = non_ax_escalation();
             text.push_str(&format!(
-                "; but the element reads back '{seen}' — the write may not have committed. \
-                 Confirm with get_window_state or a screenshot."
+                ". Read back '{seen}'. Commit uncertain. Check get_window_state."
             ));
         }
         None => {
             structured["readback"] = Value::Null;
-            text.push_str("; not verified — confirm with get_window_state.");
+            text.push_str(". Unconfirmed. Check get_window_state.");
         }
     }
     attach_focus_guard(ToolResult::text(text).with_structured(structured), guard)

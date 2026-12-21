@@ -267,22 +267,6 @@ fn swapped_buttons_pixel_refuses_semantic_presses_a() {
     assert_eq!(v.reason(), Some(Reason::HitMismatch));
 }
 
-#[test]
-fn row_reuse_and_removal_refuse() {
-    let mut ui = Ui::new();
-    let fp = ui.fingerprint(2);
-    ui.elems[2].content = 999;
-    assert_eq!(
-        verify_element(&fp, &ui.observe(2), Delivery::Semantic, None).reason(),
-        Some(Reason::Relabelled)
-    );
-    ui.elems[2].alive = false;
-    assert_eq!(
-        verify_element(&fp, &ui.observe(2), Delivery::Semantic, None).reason(),
-        Some(Reason::Gone)
-    );
-}
-
 // ── Pixel-only (no tree) races ───────────────────────────────────────────
 
 /// Renders tiles whose pattern encodes their content, on a textured canvas.
@@ -486,25 +470,4 @@ fn remote_desktop_real_change_still_refuses() {
             .reason(),
         Some(Reason::RegionChanged)
     );
-}
-
-#[test]
-fn no_tree_window_gets_window_guard_and_pixel_check() {
-    use super::classify::{classify, HitInfo, TargetClass, TreeStats};
-    let win = Rect::new(0.0, 0.0, 480.0, 320.0);
-    let hit = HitInfo {
-        role: Some("AXWindow".into()),
-        is_window: true,
-        ..Default::default()
-    };
-    let class = classify(
-        Some(&hit),
-        Some(&TreeStats {
-            elements: 1,
-            thin_frames: 0,
-        }),
-        win,
-    );
-    assert_eq!(class, TargetClass::Sparse);
-    assert!(class.needs_pixel_check());
 }

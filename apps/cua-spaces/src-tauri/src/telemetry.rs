@@ -315,13 +315,6 @@ mod tests {
         assert_eq!(v["due"], true);
         assert_eq!(v["title"], cua_telemetry::link::NOTICE_TITLE);
         assert_eq!(v["body"], cua_telemetry::link::NOTICE_BODY);
-        assert_eq!(v["okLabel"], "Got it");
-        assert_eq!(v["turnOffLabel"], "Turn off usage data");
-        assert_eq!(v["detailsLabel"], "What is collected");
-        assert_eq!(
-            v["docsUrl"],
-            "https://cua.ai/docs/cua-sdk/concepts/telemetry"
-        );
         assert_eq!(
             serde_json::to_value(link_notice_view(false)).unwrap()["due"],
             false

@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::{ClickButton, DragInput};
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -12,8 +13,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use super::impl_::{
-    bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key,
-    restore_foreground_polling_best_effort, screenshot_scale, winui3_background_gesture, ToolState,
+    bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key, screenshot_scale,
+    winui3_background_gesture, ToolState,
 };
 
 async fn track_overlay_drag(
@@ -57,17 +58,11 @@ impl Tool for DragTool {
     fn def(&self) -> &ToolDef {
         DRAG_DEF.get_or_init(|| ToolDef {
             name: "drag".into(),
-            description: "Press-drag-release gesture from (from_x, from_y) to (to_x, to_y) in window-local screenshot pixels. \
-                          duration_ms (default 500) is the wall-clock budget; steps (default 20) interpolates intermediate \
-                          WM_MOUSEMOVE events along the path. Background delivery does not steal focus; delivery_mode:\"foreground\" \
-                          activates the target and refuses with foreground_unavailable, sending nothing, when another window still \
-                          covers the start point. After a zoom call, pass from_zoom=true. \
-                          Drags that start on a window caption / title bar or resize border (i.e. moving or resizing the \
-                          window itself) cannot be delivered in the background — the OS move/resize loop needs real pointer \
-                          input — so they return background_unavailable; re-issue those with delivery_mode:\"foreground\". \
-                          `modifier` holds keys from press to release in delivery_mode:\"foreground\" and scope:\"desktop\" via \
-                          SendInput. Background drags with modifiers return background_unavailable because posted messages and \
-                          pen injection cannot carry live modifier-key state.".into(),
+            description: "Drag between window screenshot points. Use from_zoom:true for zoom pixels. Background \
+                title-bar moves, border resizes and modified drags return background_unavailable. \
+                Foreground activates the window and refuses with foreground_unavailable if the start is \
+                still covered. Foreground and desktop drags use SendInput to hold modifiers through \
+                release.".into(),
             input_schema: json!({"type":"object","required":["from_x","from_y","to_x","to_y"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "scope":{"type":"string","enum":["window","desktop"],"description":"Use desktop with no pid/window_id for screen-absolute coordinates."},
@@ -107,11 +102,20 @@ impl Tool for DragTool {
             let steps = input.steps.unwrap_or(20) as usize;
             let button = input.button.unwrap_or(ClickButton::Left).as_str();
             let modifiers = input.modifier.unwrap_or_default();
-            let hwnd = match crate::input::mouse::foreground_window() {
+            // Issue #5783: resolve the window that actually owns the drag
+            // start point instead of the foreground window. A desktop-scope
+            // drag is coordinate-routed, so the pointer press lands on
+            // whatever sits under (from_x, from_y). For a `WS_EX_NOACTIVATE`
+            // overlay (Wails floating ball) the foreground window is never
+            // the ball at all, so a foreground-based target would always be
+            // a different window and the drag could never move it. Mirror
+            // the desktop click path, which resolves the root window under
+            // the point via WindowFromPoint.
+            let hwnd = match crate::input::mouse::window_root_at_point(from_x, from_y) {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
-            let native_drag = tokio::task::spawn_blocking(move || {
+            let native_drag = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::mouse::send_drag_synthesized(
                     hwnd,
@@ -220,10 +224,9 @@ impl Tool for DragTool {
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows =
-                    tokio::task::spawn_blocking(move || crate::win32::list_windows(Some(pid)))
-                        .await
-                        .unwrap_or_default();
+                let windows = spawn_blocking(move || crate::win32::list_windows(Some(pid)))
+                    .await
+                    .unwrap_or_default();
                 match windows.first() {
                     Some(w) => w.hwnd,
                     None => {
@@ -268,6 +271,9 @@ impl Tool for DragTool {
             let btn = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
             overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
+            if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -275,7 +281,7 @@ impl Tool for DragTool {
                     y: sy_from as f64,
                 },
             );
-            let inj = tokio::task::spawn_blocking(move || {
+            let inj = spawn_blocking(move || {
                 crate::input::inject::inject_drag_screen(
                     target,
                     sx_from,
@@ -317,10 +323,7 @@ impl Tool for DragTool {
         if delivery == DeliveryMode::Foreground {
             let btn_fg = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
-            let prev_fg_addr = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-            };
-            let send_result = tokio::task::spawn_blocking(move || {
+            let send_result = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::mouse::send_drag_synthesized_active(
                     hwnd,
@@ -342,7 +345,6 @@ impl Tool for DragTool {
                 steps,
             );
             let (send_result, ()) = tokio::join!(send_result, visual_drag);
-            tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
             let button_suffix = if button == "left" {
                 String::new()
             } else {
@@ -381,7 +383,7 @@ impl Tool for DragTool {
         // structured background_unavailable error so callers escalate to
         // delivery_mode:"foreground" per the documented ladder instead of
         // trusting a drag that did nothing.
-        let nc_hit = tokio::task::spawn_blocking(move || {
+        let nc_hit = spawn_blocking(move || {
             crate::input::mouse::non_client_move_resize_hit(hwnd, sx_from, sy_from)
         })
         .await
@@ -410,6 +412,9 @@ impl Tool for DragTool {
         // track the same interpolated step count and duration while the
         // posted-message drag runs.
         overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
+        if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
+            return refusal;
+        }
         crate::overlay::send_command(
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::ClickPulse {
@@ -419,7 +424,7 @@ impl Tool for DragTool {
         );
 
         let button_c = button.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = spawn_blocking(move || {
             // Screen-coord, deepest-child variant: routes the gesture to the
             // child control under the start point (e.g. a WinForms Panel),
             // not the top-level frame that would ignore it.

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::focus_guard::X as X11;
 use async_trait::async_trait;
 use cua_driver_core::{
+    image_utils::{CapturedImage, ScreenshotEncoding},
     protocol::ToolResult,
     tool::{Tool, ToolDef},
     window_target::{
@@ -431,6 +433,129 @@ mod x11_screenshot_frame_tests {
     }
 }
 
+/// Append ` @(cx,cy) WxH` to each markdown row whose `[N]` has a
+/// `screenshot_frame`: the element's centre and size in the window screenshot's
+/// pixels, the space `move_cursor` / `click` x,y use. `None` when no row has
+/// one (nothing changes). Rows keep their order and indices.
+fn annotate_markdown_with_frames(
+    markdown: &str,
+    elements: &[Value],
+    display_frames: &[Option<(i64, i64, i64, i64)>],
+) -> Option<String> {
+    let mut frames: std::collections::HashMap<u64, (i64, i64, i64, i64)> =
+        std::collections::HashMap::new();
+    for entry in elements {
+        let (Some(index), Some(frame)) = (
+            entry["element_index"].as_u64(),
+            entry.get("screenshot_frame").filter(|f| f.is_object()),
+        ) else {
+            continue;
+        };
+        let get = |k: &str| frame[k].as_f64().map(|v| v.round() as i64);
+        if let (Some(x), Some(y), Some(w), Some(h)) = (get("x"), get("y"), get("w"), get("h")) {
+            if w > 0 && h > 0 {
+                frames.insert(index, (x, y, w, h));
+            }
+        }
+    }
+    // Display-only rows are the unindexed lines, in the order the walk saw
+    // them; align only when the counts agree (a filtered read does not).
+    let unindexed = |line: &str| {
+        let rest = line
+            .trim_end_matches('\n')
+            .trim_start_matches([' ', '-', '+', '~']);
+        !rest.starts_with('[') && !rest.is_empty()
+    };
+    let display_aligned = !display_frames.is_empty()
+        && markdown.lines().filter(|l| unindexed(l)).count() == display_frames.len();
+    if frames.is_empty() && !display_aligned {
+        return None;
+    }
+    let mut next_display = 0usize;
+    let mut changed = false;
+    let mut out = String::with_capacity(markdown.len() + frames.len() * 18);
+    for line in markdown.split_inclusive('\n') {
+        let body = line.trim_end_matches('\n');
+        let rest = body.trim_start_matches([' ', '-', '+', '~']);
+        let frame = rest
+            .strip_prefix('[')
+            .and_then(|r| r.split_once(']'))
+            .and_then(|(n, _)| n.parse::<u64>().ok())
+            .and_then(|n| frames.get(&n));
+        match frame {
+            Some((x, y, w, h)) => {
+                out.push_str(body);
+                out.push_str(&format!(" @({},{}) {w}x{h}", x + w / 2, y + h / 2));
+                out.push_str(&line[body.len()..]);
+                changed = true;
+            }
+            None if display_aligned && unindexed(line) => {
+                let slot = display_frames.get(next_display).copied().flatten();
+                next_display += 1;
+                match slot.filter(|(_, _, w, h)| *w > 0 && *h > 0) {
+                    Some((x, y, w, h)) => {
+                        out.push_str(body);
+                        out.push_str(&format!(" @({},{}) {w}x{h}", x + w / 2, y + h / 2));
+                        out.push_str(&line[body.len()..]);
+                        changed = true;
+                    }
+                    None => out.push_str(line),
+                }
+            }
+            None => out.push_str(line),
+        }
+    }
+    changed.then_some(out)
+}
+
+#[cfg(test)]
+mod row_bounds_tests {
+    use super::annotate_markdown_with_frames;
+    use serde_json::json;
+
+    #[test]
+    fn rows_gain_centre_and_size_from_screenshot_frames() {
+        let md =
+            "- [0] frame \"A\"\n  - [1] push button \"Share\" [actions=[click]]\n  - label \"x\"\n";
+        let elements = vec![
+            json!({"element_index": 1, "screenshot_frame": {"x": 100, "y": 40, "w": 60, "h": 20}}),
+            json!({"element_index": 7}),
+        ];
+        let out = annotate_markdown_with_frames(md, &elements, &[]).unwrap();
+        assert!(
+            out.contains("[1] push button \"Share\" [actions=[click]] @(130,50) 60x20\n"),
+            "{out}"
+        );
+        assert!(out.contains("- [0] frame \"A\"\n"), "{out}");
+        assert!(out.contains("  - label \"x\"\n"), "{out}");
+    }
+
+    #[test]
+    fn display_rows_take_frames_in_walk_order_when_counts_agree() {
+        let md = "- frame = \"W\"\n  - label = \"Hover here\"\n    - [0] push button \"Go\"\n";
+        let display = vec![None, Some((10, 20, 100, 30))];
+        let out = annotate_markdown_with_frames(md, &[], &display).unwrap();
+        assert!(
+            out.contains("label = \"Hover here\" @(60,35) 100x30\n"),
+            "{out}"
+        );
+        assert!(out.contains("- frame = \"W\"\n"), "{out}");
+        // A filtered read has fewer rows than the walk: nothing is guessed.
+        assert_eq!(
+            annotate_markdown_with_frames("  - label = \"x\"\n", &[], &display),
+            None
+        );
+    }
+
+    #[test]
+    fn no_frames_leaves_the_tree_unchanged() {
+        assert_eq!(
+            annotate_markdown_with_frames("- [1] a\n", &[json!({"element_index": 1})], &[]),
+            None
+        );
+    }
+}
+
 /// Build a single structured element entry for `get_window_state`.
 /// Returns `None` when the node has no `element_index` (non-actionable rows).
 fn build_element_entry(
@@ -504,73 +629,73 @@ fn build_element_entry(
     Some(entry)
 }
 
-fn window_overlays(pid: u32, xid: u64) -> WindowOverlays {
+// Override-redirect windows include unrelated overlays, even unnamed
+// screen-sized ones. Resolve missing _NET_WM_PID via XRes before attributing
+// a popup to the app or switching to a screen capture.
+fn app_popup(x: &X11, popup: &crate::input::PopupWindow, pid: u32) -> bool {
+    match popup.pid {
+        Some(owner) => owner == pid,
+        None => crate::x11::window_belongs_to_pid_on(&x.conn, popup.window, pid),
+    }
+}
+
+fn window_observation(
+    x: &X11,
+    pid: u32,
+    xid: u64,
+) -> (WindowOverlays, Option<crate::x11::WindowInfo>) {
+    let windows = crate::x11::observation_windows(&x.conn, x.root, pid).unwrap_or_default();
+    let bounds = |w: &crate::x11::WindowInfo| (w.x, w.y, w.width, w.height);
     let mut out = WindowOverlays {
-        window_rect: crate::x11::window_info(xid).map(|w| (w.x, w.y, w.width, w.height)),
+        window_rect: windows
+            .iter()
+            .find(|w| w.xid == xid && w.width != 0 && w.height != 0)
+            .map(bounds)
+            .or_else(|| crate::x11::window_info(xid).as_ref().map(bounds)),
         ..Default::default()
     };
-    let over = |rect: (i32, i32, u32, u32)| {
+    let over = |rect| {
         out.window_rect
             .is_some_and(|target| rects_intersect(rect, target))
     };
     let mut covers = false;
-    for window in crate::x11::list_windows(Some(pid)) {
-        if window.xid == xid || !window.is_on_screen || window.width == 0 || window.height == 0 {
+    let mut target = None;
+    for window in windows {
+        if window.xid == xid {
+            // Metadata and overlay bounds describe the same inventory.
+            // A cross-process transient is not the pid's own window.
+            target = (window.pid == Some(pid)).then_some(window);
+            continue;
+        }
+        if !window.is_on_screen || window.width == 0 || window.height == 0 {
             continue;
         }
         let Some(owner) = crate::x11::transient_for(window.xid) else {
             continue;
         };
-        covers |= over((window.x, window.y, window.width, window.height));
-        out.dialogs.push(json!({
+        covers |= over(bounds(&window));
+        let mut dialog = json!({
             "window_id": window.xid,
             "title": window.title,
             "transient_for": owner,
             "modal": crate::x11::window_is_modal(window.xid),
             "bounds": { "x": window.x, "y": window.y, "width": window.width, "height": window.height },
-        }));
+        });
+        if window.pid != Some(pid) {
+            dialog["owning_pid"] = json!(window.pid);
+        }
+        out.dialogs.push(dialog);
     }
-    // A dialog/plugin window can legitimately run as a DIFFERENT process than
-    // the application it belongs to (GIMP's separate-process export dialogs,
-    // LibreOffice's Document Recovery dialog under a distinct soffice.bin).
-    // Exact-pid matching above would make such a window invisible even though
-    // it is unambiguously this application's own popup. WM_TRANSIENT_FOR
-    // resolving to one of pid's own windows is the correlation signal (see
-    // `list_cross_pid_transient_windows`); such entries are tagged with
-    // `owning_pid` so callers can tell it apart from a same-process dialog.
-    for window in crate::x11::list_cross_pid_transient_windows(pid) {
-        if window.xid == xid || !window.is_on_screen || window.width == 0 || window.height == 0 {
+    for mut popup in x.popup_windows() {
+        if popup.window == xid || !app_popup(x, &popup, pid) {
             continue;
         }
-        let Some(owner) = crate::x11::transient_for(window.xid) else {
-            continue;
-        };
-        covers |= over((window.x, window.y, window.width, window.height));
-        out.dialogs.push(json!({
-            "window_id": window.xid,
-            "title": window.title,
-            "transient_for": owner,
-            "modal": crate::x11::window_is_modal(window.xid),
-            "bounds": { "x": window.x, "y": window.y, "width": window.width, "height": window.height },
-            "owning_pid": window.pid,
-        }));
-    }
-    for popup in crate::input::mapped_popup_windows() {
-        if popup.window == xid || popup.pid.is_some_and(|owner| owner != pid) {
-            continue;
-        }
-        // Desktop-wide override-redirect windows that are nobody's menu:
-        // mutter's guard window and the driver's own cursor overlay.
-        if popup.pid.is_none()
-            && (popup.title.contains("guard window") || popup.title.starts_with("Cua."))
-        {
-            continue;
-        }
+        popup.pid = Some(pid);
         covers |= over((popup.x, popup.y, popup.width, popup.height));
         out.popups.push(popup.to_json());
     }
     out.covers_window = covers;
-    out
+    (out, target)
 }
 
 pub struct GetWindowStateTool {
@@ -590,14 +715,6 @@ pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
         max_depth: None,
     };
 
-fn linux_snapshot_timeout_ms(timeout: Option<&Value>, has_prior_snapshot: bool) -> u64 {
-    cua_driver_core::tool_schema::resolve_timeout_ms_with_first_snapshot_grace(
-        timeout,
-        has_prior_snapshot,
-        COLD_START_WALK_TIMEOUT_MS,
-    )
-}
-
 static GWS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 #[async_trait]
@@ -605,96 +722,33 @@ impl Tool for GetWindowStateTool {
     fn def(&self) -> &ToolDef {
         GWS_DEF.get_or_init(|| ToolDef {
             name: "get_window_state".into(),
-            description: "Walk a running app's AT-SPI tree and return it ONCE, as \
-                compact Markdown by default (`tree_format:\"markdown\"`). Every actionable \
-                element is tagged `[N]` (an element_index); its element_token is \
-                `<snapshot_id>:N`, where `snapshot_id` is printed in the response header and \
-                returned in structuredContent. Pass `tree_format:\"elements\"` for the \
-                structured `elements` array instead (explicit `element_token`, `role`, \
-                `label`, `value`, `enabled`, `selected`, `actions`, `frame: {x,y,w,h}` when \
-                AT-SPI reports usable bounds, `parent_index`, `depth`), or `\"both\"` for \
-                both (about twice the size). Set `query` to project the tree to matching rows \
-                plus their ancestor chain while preserving original indices; \
-                `total_element_count` reports the complete snapshot.\n\n\
-                Size: a read is bounded by default (`max_elements` 250 actionable nodes, or \
-                the saved `get_window_state.max_elements` from `set_config`; `get_config` \
-                shows it). \
-                When the walk stops at that budget the response says `Tree truncated at \
-                max_elements=…` and `truncated: true`; pass a larger `max_elements`, or \
-                `query` / `max_depth`, to reach the rest. `_note` is omitted unless \
-                `verbose:true`. `full_output:true` restores the previous full response: both \
-                representations, all metadata, and the walker's own limits (≤5 000 nodes).\n\n\
-                DIFF READS: pass `since: <snapshot_id>` from an earlier read of the same window \
-                to get only what changed: `+` added rows, `~` changed rows, `-` removed rows \
-                (their ids are the old snapshot's), or `no change since …`. Rows not listed keep \
-                their previous `[N]` unless a `reindexed:` line says otherwise. The response \
-                carries a NEW snapshot_id: use it in element_tokens. An unknown, expired, \
-                other-window or differently-scoped (query/max_elements/max_depth) `since` falls \
-                back to a full read and `since_status` says why. The focused element is not \
-                reported on Linux yet.\n\n\
-                Always returns BOTH the element tree AND a screenshot — ground on \
-                both and cross-check (the tree lies on some surfaces). Choose the \
-                modality at ACTION time: an element ax action \
-                (element_token → accessibility rung) or an element px \
-                action (x,y → pixel rung off this screenshot). capture_mode is \
-                deprecated and ignored. On Wayland, where output capture cannot prove \
-                the requested surface's identity, the truthful tree is returned without \
-                a screenshot and `screenshot_error.code` is \
-                `surface_identity_unproven`.\n\n\
-                The mirror image: pass `include_accessibility_tree:false` to SKIP \
-                the AT-SPI walk entirely and return just the screenshot plus \
-                window metadata (window_bounds, app_name, window_title) — the \
-                capture-only path for a live window preview / picture-in-picture. \
-                Setting BOTH `include_accessibility_tree:false` and \
-                `include_screenshot:false` is an error. Optional `max_dimension` \
-                caps the returned screenshot's long edge in pixels for a cheap \
-                thumbnail.\n\n\
-                Optional `max_elements` / `max_depth` bound the AT-SPI walk \
-                (Electron / large web apps produce 10k+ element trees). Markdown and \
-                structured elements are truncated identically. Default: `max_elements` 250, \
-                or the saved `get_window_state.max_elements` / `get_window_state.max_depth`.\n\n\
-                TIME BUDGET: `timeout_ms` (default 1000) bounds the whole AT-SPI \
-                walk. When omitted, a window's first snapshot gets a 2000 ms \
-                cold-start budget so Chromium/Electron can finish publishing its \
-                initial tree. Explicit values are always honored. Large apps \
-                (LibreOffice, GIMP, file managers) can exceed the budget; \
-                the call then returns the PARTIAL tree with `truncated: true`, \
-                `truncation_reason`, `nodes_visited`/`nodes_pending` and \
-                `elements_complete: false`. Every element listed is real and \
-                clickable; elements after the cut are simply missing. Retry with a \
-                larger `timeout_ms` (e.g. 5000) or narrow with `query`/`max_depth` \
-                when the element you need is absent.\n\n\
-                SCREENSHOT SCALE: the screenshot is delivered at or below 1.15 megapixels \
-                (long edge <= max_image_dimension, 1568 by default), because larger images \
-                are downsized before a model reads them and its pixel coordinates would then \
-                be uniformly short. Element `screenshot_frame`s and x/y for the pointer tools \
-                are pixels of the delivered screenshot (`frame` stays in screen coordinates, \
-                as on every platform); `frame_scale` < 1 reports the downsizing. An \
-                explicit per-call `max_image_dimension` (0 = native) replaces this cap.\n\n\
-                POPUP MENUS: a context menu / popover / combo list is an \
-                override-redirect window that list_windows never shows. A click or \
-                right_click that opened one names it in its result (`popup: \
-                {window_id, bounds, title}`); pass that window_id here to walk the \
-                popup's own AT-SPI toplevel so its menu items get element indices \
-                (then click them by element_token). Omitting window_id while a popup \
-                of this pid is open walks that popup.".into(),
+            description: "Read a window's AT-SPI tree and screenshot. Compare both. For row [N] use element_token \
+                `<snapshot_id>:N`. Each tree read replaces this session's tokens for that window. Use \
+                `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are \
+                partial.\n\
+                \n\
+                `@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and \
+                hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px \
+                and 1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface \
+                cannot be identified.\n\
+                \n\
+                For an open context menu or popover, read the click result's `popup.window_id` to get its \
+                item tokens. These windows are absent from list_windows.".into(),
             input_schema: cua_driver_core::window_state_view::extend_input_schema(json!({"type":"object","required":["pid"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "pid":{"type":"integer","description":"Process ID that owns the window."},
-                "window_id":{"type":"integer","description":"Native window identifier from list_windows, or the `popup.window_id` a click / right_click result named (an open context menu / popover; its menu items then get element indices). Omitted: the pid's open popup menu when one is mapped, else its focused / active / largest window."},
-                "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
+                "window_id":{"type":"integer","description":"ID from list_windows or popup.window_id from a click. Defaults to the open popup, then the focused, active or largest window of pid."},
                 "include_accessibility_tree":{"type":"boolean",
-                    "description":"Default true — walk the AT-SPI tree and return it (per `tree_format`) alongside the screenshot. Set false to SKIP the AT-SPI walk entirely and return just the screenshot plus window metadata (window_bounds, app_name, window_title) — the capture-only path for a live window preview / picture-in-picture. Mirrors include_screenshot. Setting BOTH include_accessibility_tree:false AND include_screenshot:false is an error (nothing to return)."},
+                    "description":"Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required."},
                 "include_screenshot":{"type":"boolean",
-                    "description":"Default true — returns a grounding screenshot alongside the tree. Set false to skip the grab and return tree only (the cheap path for re-indexing before an element ax action)."},
+                    "description":"Default true. False returns the tree only."},
                 "screenshot_out_file":{"type":"string",
                     "description":"When set, write the PNG to this file path (~ expanded) instead of embedding base64 in the response. The structured output carries screenshot_file_path instead."},
-                "query":{"type":"string","description":"Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count. A query that matches nothing says `0 of N elements match`."},
-                "max_elements":{"type":"integer","minimum":1,"description":"Cap on total AT-SPI nodes walked. Default 250, or the saved get_window_state.max_elements (5 000 with query or full_output:true); the response states when the tree was cut. Raise it to read further into a large window."},
-                "max_depth":{"type":"integer","minimum":1,"description":"Cap on the AT-SPI tree walk depth. Omit for the default (uncapped, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deeply nested apps."},
+                "query":{"type":"string","description":"Case-insensitive substring (a|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count."},
+                "max_elements":{"type":"integer","minimum":1,"description":"Walk limit (default 250 or saved setting, 5000 with full_output). With query, limits matching rows instead (default 5000). timeout_ms bounds the search."},
+                "max_depth":{"type":"integer","minimum":1,"description":"AT-SPI depth excluding anonymous wrappers. Uncapped unless a default is saved for reads without query or full_output."},
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
-                "max_dimension":{"type":"integer","minimum":1,"description":"Legacy optional cap on the returned screenshot's long edge. Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted."},
-                "max_image_dimension":{"type":"integer","minimum":0,"description":"Per-call long-edge override. This value wins over configured and legacy limits; 0 returns native-resolution PNG bytes. Omit to preserve configured behavior."}
+                "max_image_dimension":{"type":"integer","minimum":0,"description":"Override the screenshot long-edge limit in pixels. 0 gives native resolution."}
             },"additionalProperties":false})),
             read_only: true, destructive: false, idempotent: false, open_world: false,
         })
@@ -721,11 +775,12 @@ impl Tool for GetWindowStateTool {
                     if let Some(window) = kwin_topmost_window(pid) {
                         return PidRead::Window(window);
                     }
-                    if let Some(popup) = crate::input::mapped_popup_windows()
-                        .into_iter()
-                        .rev()
-                        .find(|p| p.pid == Some(pid))
-                    {
+                    if let Some(popup) = X11::open().ok().and_then(|x| {
+                        x.popup_windows()
+                            .into_iter()
+                            .rev()
+                            .find(|p| app_popup(&x, p, pid))
+                    }) {
                         return PidRead::Window(popup.window);
                     }
                     super::impl_::pid_fallback_window_resolver()(i64::from(pid))
@@ -754,12 +809,6 @@ impl Tool for GetWindowStateTool {
                 }
             }
         };
-        // Retain the legacy additive cap, but let the canonical per-call field
-        // replace the configured ceiling entirely (including 0 = native size).
-        let max_dimension = args
-            .get("max_dimension")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.max(1) as u32);
         let max_image_dimension = match args.get("max_image_dimension") {
             None => None,
             Some(value) => match value.as_u64().and_then(|value| u32::try_from(value).ok()) {
@@ -773,22 +822,8 @@ impl Tool for GetWindowStateTool {
             },
         };
         let explicit_max_image_dimension = max_image_dimension.is_some();
-        let max_dim = {
-            let cfg = self.state.config.read().unwrap();
-            cua_driver_core::image_utils::ImageDimensionLimits {
-                configured: cfg.max_image_dimension,
-                legacy_max_dimension: max_dimension,
-                max_image_dimension,
-            }
-            .resolve()
-        };
-        // `capture_mode` is DEPRECATED and ignored — get_window_state always
-        // returns BOTH the AT-SPI tree and a screenshot now, so the agent grounds
-        // on both and cross-checks (the tree lies often enough that a grounding
-        // screenshot should always be present). The modality is chosen at action
-        // time: an element ax action (element_token) or element px action (x,y).
-        // We don't even read the arg; it stays in the schema only so old callers
-        // don't trip additionalProperties:false.
+        let max_dim = max_image_dimension
+            .unwrap_or_else(|| self.state.config.read().unwrap().max_image_dimension);
         let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
             Ok(view) => view,
             Err(refusal) => return refusal,
@@ -829,56 +864,48 @@ impl Tool for GetWindowStateTool {
         let walk_defaults = cua_driver_core::walk_defaults::active();
         let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
         let max_depth = view.max_depth(&args, WALK_LIMITS, walk_defaults, observation_only);
-        let timeout_ms = linux_snapshot_timeout_ms(
+        let timeout_ms = walk_defaults.resolve_timeout(
             args.get("timeout_ms"),
-            self.state
+            (!self
+                .state
                 .snapshots
-                .contains_semantic_window(pid as i32, xid),
+                .contains_semantic_window(pid as i32, xid))
+            .then_some(COLD_START_WALK_TIMEOUT_MS),
         );
         let walk_timeout = std::time::Duration::from_millis(timeout_ms);
 
         let process_is_live = crate::proc_fs::is_process_live(pid);
-        // Enumerate the pid's windows ONCE and reuse the result for both the
-        // window-ownership check (Wayland) and the additive window metadata
-        // below, instead of paying for the compositor/X11 enumeration twice.
-        // `window_meta` also names the surface + its on-screen rectangle on the
-        // capture-only path, where no AT-SPI tree identifies it.
-        let popup_meta = (!crate::wayland::is_wayland())
-            .then(|| crate::input::popup_window_info(xid))
-            .flatten();
-        let window_meta = crate::wayland::list_windows_dispatch(Some(pid))
-            .into_iter()
-            .find(|w| w.xid == xid)
-            .or_else(|| {
-                popup_meta.as_ref().map(|popup| crate::x11::WindowInfo {
-                    xid: popup.window,
-                    pid: popup.pid,
-                    app_name: String::new(),
-                    title: popup.title.clone(),
-                    is_on_screen: true,
-                    z_index: None,
-                    x: popup.x,
-                    y: popup.y,
-                    width: popup.width,
-                    height: popup.height,
-                })
-            });
-        let window_matches = if crate::wayland::is_wayland() {
-            window_meta.as_ref().is_some_and(|w| w.pid == Some(pid))
-                || crate::wayland::window_was_listed_for_pid(pid, xid)
+        // One connection for this observation. Do not cache window lists
+        // across the AX walk or share an event queue with the desktop feed.
+        let probe = if crate::wayland::is_wayland() {
+            None
         } else {
-            crate::x11::window_belongs_to_pid(xid, pid)
-                || crate::input::popup_window_info(xid)
-                    .is_some_and(|popup| popup.pid.is_none_or(|owner| owner == pid))
-                // A cross-process dialog/plugin window transient-for one of
-                // pid's own windows (GIMP export dialogs, LibreOffice's
-                // Document Recovery) legitimately belongs to a different pid
-                // than the caller's target; accept it here too so the
-                // get_window_state(window_id=...) follow-up named in the
-                // dialogs[] overlay actually works.
+            match X11::open() {
+                Ok(x) => Some(x),
+                Err(error) => {
+                    return ToolResult::error(format!("cannot observe X11 window: {error}"))
+                }
+            }
+        };
+        let popup_meta = probe.as_ref().and_then(|x| x.popup_info(xid));
+        let wayland_meta = if probe.is_none() {
+            crate::wayland::list_windows_dispatch(Some(pid))
+                .into_iter()
+                .find(|w| w.xid == xid)
+        } else {
+            None
+        };
+        let window_matches = if let Some(x) = &probe {
+            crate::x11::window_belongs_to_pid_on(&x.conn, xid, pid)
+                || popup_meta.as_ref().is_some_and(|popup| popup.pid == Some(pid))
+                // An explicit transient (e.g. a GIMP export dialog) can run
+                // in another process. Preserve the original parent-chain check.
                 || crate::x11::list_cross_pid_transient_windows(pid)
                     .iter()
                     .any(|w| w.xid == xid)
+        } else {
+            wayland_meta.as_ref().is_some_and(|w| w.pid == Some(pid))
+                || crate::wayland::window_was_listed_for_pid(pid, xid)
         };
         if !process_is_live || !window_matches {
             return ToolResult::error(format!(
@@ -886,7 +913,7 @@ impl Tool for GetWindowStateTool {
             ));
         }
 
-        // Always walk the AT-SPI tree; capture the screenshot by default. The
+        // By default walk the AT-SPI tree and capture the screenshot. The
         // tree+screenshot pair is the default so the agent grounds on both and
         // cross-checks the (sometimes-lying) tree against the frame. An explicit
         // `include_screenshot:false` skips the grab; an unproven Wayland surface
@@ -941,10 +968,9 @@ impl Tool for GetWindowStateTool {
             // over this window: listed for the caller, and when one overlaps
             // the window the screenshot is taken from the screen, since the
             // window's own drawable never shows them.
-            let overlays = if crate::wayland::is_wayland() {
-                WindowOverlays::default()
-            } else {
-                window_overlays(pid, xid)
+            let (overlays, window_meta) = match &probe {
+                Some(x) => window_observation(x, pid, xid),
+                None => (WindowOverlays::default(), wayland_meta),
             };
             let screenshot = if should_capture {
                 // A screenshot-only read with a size cap (a live preview) asks
@@ -956,7 +982,7 @@ impl Tool for GetWindowStateTool {
                     None
                 };
                 let captured = if let Some((png, width, height)) = preview {
-                    Ok((png, Some((width, height))))
+                    Ok((CapturedImage::Png(png), Some((width, height))))
                 } else if overlays.covers_window {
                     overlays
                         .window_rect
@@ -964,21 +990,23 @@ impl Tool for GetWindowStateTool {
                         .and_then(|(x, y, w, h)| {
                             crate::capture::screenshot_root_region_png(x, y, w, h)
                         })
-                        .or_else(|_| crate::routes::routes().capture_window(xid, Some(pid)))
-                        .map(|png| (png, None))
+                        .map(CapturedImage::Png)
+                        .or_else(|_| crate::routes::routes().capture_window_image(xid, Some(pid)))
+                        .map(|image| (image, None))
                 } else {
                     crate::routes::routes()
-                        .capture_window(xid, Some(pid))
-                        .map(|png| (png, None))
+                        .capture_window_image(xid, Some(pid))
+                        .map(|image| (image, None))
                 };
                 match captured {
                     Ok((raw, original_size)) => {
                         let (orig_w, orig_h) = match original_size {
                             Some(size) => size,
-                            None => crate::capture::png_dimensions_pub(&raw)?,
+                            None => raw.dimensions()?,
                         };
-                        let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                        // X11 can resize pixels directly. Only the final PNG
+                        // is delivered and published as an action frame.
+                        let (png,w,h) = raw.encode(max_dim,ScreenshotEncoding::Png)?;
                         // An explicit per-call max_image_dimension (0 = native)
                         // is authoritative; the model-safe cap applies otherwise.
                         let cap = if explicit_max_image_dimension {
@@ -1041,14 +1069,21 @@ impl Tool for GetWindowStateTool {
                 screenshot,
                 bounds,
                 screenshot_error,
-                overlays,
+                (overlays, window_meta),
                 binds_window,
             ))
         })
         .await;
 
         match result {
-            Ok(Ok((tree_opt, shot_opt, bounds, screenshot_error, overlays, binds_window))) => {
+            Ok(Ok((
+                tree_opt,
+                shot_opt,
+                bounds,
+                screenshot_error,
+                (overlays, window_meta),
+                binds_window,
+            ))) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": xid, "pid": pid });
                 let screenshot_scale = shot_opt.as_ref().map(|(_, _, w, _, original_w, _)| {
@@ -1077,6 +1112,8 @@ impl Tool for GetWindowStateTool {
                             tr.nodes_pending,
                         ));
                         header.push('\n');
+                    } else if let Some(reason) = &tr.frame_suppressed {
+                        header.push_str(&format!("⚠️ element frames omitted: {reason}\n"));
                     } else if !tr.bounds_complete {
                         header.push_str(
                             "⚠️ bounds phase ran out of time: some elements have no frame \
@@ -1085,6 +1122,8 @@ impl Tool for GetWindowStateTool {
                         );
                     }
                     header.push('\n');
+                    let markdown_slot = content.len();
+                    let markdown_header = header.clone();
                     content.push(cua_driver_core::protocol::Content::text(
                         header + &tr.tree_markdown,
                     ));
@@ -1101,6 +1140,10 @@ impl Tool for GetWindowStateTool {
                     structured["nodes_visited"] = json!(tr.nodes_visited);
                     structured["nodes_pending"] = json!(tr.nodes_pending);
                     structured["bounds_complete"] = json!(tr.bounds_complete);
+                    if let Some(reason) = &tr.frame_suppressed {
+                        structured["frame_suppressed"] = json!(true);
+                        structured["frame_suppressed_reason"] = json!(reason);
+                    }
                     structured["walk_elapsed_ms"] = json!(tr.elapsed_ms as u64);
                     structured["timeout_ms"] = json!(timeout_ms);
                     structured["tree_markdown"] = json!(tr.tree_markdown);
@@ -1209,6 +1252,44 @@ impl Tool for GetWindowStateTool {
                     };
                     structured["total_element_count"] = json!(count);
                     structured["returned_element_count"] = json!(elements.len());
+                    // Row bounds in the default text tree: a text-only model
+                    // addresses a hover or pixel target from the row alone,
+                    // in the same window screenshot pixels `move_cursor` and
+                    // `click` take (read from `screenshot_frame`).
+                    // Display-only rows (labels, hot zones, icons) carry a
+                    // frame too; their screenshot pixels use the same origin
+                    // and scale as the elements', unless the toolkit reports
+                    // DIPs (then the rows stay unannotated).
+                    let display_frames: Vec<Option<(i64, i64, i64, i64)>> =
+                        match (x11_window, shot_opt.as_ref(), query.as_deref()) {
+                            (Some(window), Some((_, _, w, _, orig_w, _)), None)
+                                if dip_window_frame(window, &elements).is_none() =>
+                            {
+                                let scale = orig_w.map_or(1.0, |ow| *w as f64 / ow as f64);
+                                tr.observations
+                                    .iter()
+                                    .map(|row| {
+                                        let f = row.frame.as_ref()?;
+                                        Some((
+                                            ((f.x - f64::from(window.0)) * scale).round() as i64,
+                                            ((f.y - f64::from(window.1)) * scale).round() as i64,
+                                            (f.w * scale).round() as i64,
+                                            (f.h * scale).round() as i64,
+                                        ))
+                                    })
+                                    .collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                    if let Some(annotated) =
+                        annotate_markdown_with_frames(&tr.tree_markdown, &elements, &display_frames)
+                    {
+                        content[markdown_slot] =
+                            cua_driver_core::protocol::Content::text(markdown_header + &annotated);
+                        structured["tree_markdown"] = json!(annotated);
+                        structured["tree_markdown_bounds"] =
+                            json!("center_x,center_y wxh in window screenshot pixels");
+                    }
                     structured["elements"] = json!(elements);
                     // Display-only rows of a window-scoped native walk. An
                     // application-wide tree would mix in other windows' text.
@@ -1345,10 +1426,7 @@ impl Tool for GetWindowStateTool {
                     structured["screenshot_height"] = json!(h);
                     structured["screenshot_frame_valid"] = json!(true);
                     if let Some(ow) = orig_w {
-                        if ow > 0 {
-                            structured["frame_scale"] = json!(w as f64 / ow as f64);
-                            structured["screenshot_original_width"] = json!(ow);
-                        }
+                        cua_driver_core::element_frame::publish_frame_scale(&mut structured, w, ow);
                     }
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff
@@ -1372,7 +1450,7 @@ impl Tool for GetWindowStateTool {
                 if popup_meta.is_some() {
                     structured["popup"] = json!(true);
                 }
-                if let Some(meta) = &window_meta {
+                if let Some(meta) = window_meta {
                     if !meta.app_name.is_empty() {
                         structured["app_name"] = json!(meta.app_name);
                     }
@@ -1381,6 +1459,13 @@ impl Tool for GetWindowStateTool {
                     }
                     structured["window_bounds"] = json!({
                         "x": meta.x, "y": meta.y, "width": meta.width, "height": meta.height
+                    });
+                } else if let Some(popup) = &popup_meta {
+                    if !popup.title.is_empty() {
+                        structured["window_title"] = json!(popup.title);
+                    }
+                    structured["window_bounds"] = json!({
+                        "x": popup.x, "y": popup.y, "width": popup.width, "height": popup.height
                     });
                 }
                 // Transient dialogs and popups of this pid that are open over
@@ -1398,16 +1483,7 @@ impl Tool for GetWindowStateTool {
                     structured["follow_up"] = json!(note);
                     content.push(cua_driver_core::protocol::Content::text(note));
                 }
-                structured["coordinate_frame"] = json!("window");
-                structured["frame_note"] = json!(
-                    "x/y for click / double_click / right_click / drag / scroll on this \
-                     window are pixels of THIS screenshot (window-local, 0..screenshot_width \
-                     x 0..screenshot_height), as are the element frames; the screenshot is \
-                     kept at or below 1.15 megapixels so the image you read is the image these \
-                     pixels index (frame_scale < 1 says the window was downsized to it). \
-                     window_bounds is where it sits on the screen. Pass scope:\"desktop\" only \
-                     for get_desktop_state pixels."
-                );
+                cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);
                 if display_only {
                     cua_driver_core::window_state_view::mark_display_only(&mut structured);
                 }

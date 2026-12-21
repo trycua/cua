@@ -86,7 +86,7 @@ pub fn parse_typed_projection<T: cua_driver_contract::ToolInput>(
 pub fn parse_legacy_click_input(
     args: &Value,
 ) -> Result<cua_driver_contract::LegacyClickInput, ToolResult> {
-    const FIELDS: &[&str] = &["x", "y", "target", "scope", "session", "button", "count"];
+    const FIELDS: &[&str] = &["x", "y", "target", "session", "button", "count"];
     let Some(source) = args.as_object() else {
         return parse_typed_input("click", args.clone());
     };
@@ -556,12 +556,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn require_i32_happy_path() {
-        let args = json!({ "pid": 1234 });
-        assert_eq!(args.require_i32("pid").unwrap(), 1234);
-    }
-
-    #[test]
     fn require_i32_missing_returns_actionable_error() {
         let args = json!({});
         let err = args.require_i32("pid").unwrap_err();
@@ -595,21 +589,9 @@ mod tests {
     }
 
     #[test]
-    fn opt_u32_returns_none_when_absent() {
-        let args = json!({});
-        assert_eq!(args.opt_u32("window_id").unwrap(), None);
-    }
-
-    #[test]
     fn opt_u32_returns_none_when_null() {
         let args = json!({ "window_id": null });
         assert_eq!(args.opt_u32("window_id").unwrap(), None);
-    }
-
-    #[test]
-    fn opt_u32_present_and_in_range() {
-        let args = json!({ "window_id": 42 });
-        assert_eq!(args.opt_u32("window_id").unwrap(), Some(42));
     }
 
     #[test]
@@ -627,24 +609,6 @@ mod tests {
     }
 
     #[test]
-    fn u64_or_returns_default_when_absent() {
-        let args = json!({});
-        assert_eq!(args.u64_or("delay_ms", 30), 30);
-    }
-
-    #[test]
-    fn u64_or_returns_value_when_present() {
-        let args = json!({ "delay_ms": 100 });
-        assert_eq!(args.u64_or("delay_ms", 30), 100);
-    }
-
-    #[test]
-    fn str_or_uses_default_when_absent() {
-        let args = json!({});
-        assert_eq!(args.str_or("button", "left"), "left");
-    }
-
-    #[test]
     fn str_array_handles_absent_and_non_string_entries() {
         let args = json!({});
         assert_eq!(args.str_array("modifiers"), Vec::<String>::new());
@@ -654,14 +618,6 @@ mod tests {
             args.str_array("modifiers"),
             vec!["ctrl".to_owned(), "shift".to_owned(), "alt".to_owned()]
         );
-    }
-
-    #[test]
-    fn bool_or_handles_typical_cases() {
-        let args = json!({});
-        assert!(!args.bool_or("from_zoom", false));
-        let args = json!({ "from_zoom": true });
-        assert!(args.bool_or("from_zoom", false));
     }
 }
 

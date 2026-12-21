@@ -506,6 +506,10 @@
             "description": "Guest environment variables.",
             "type": "object"
           },
+          "files": {
+            "description": "Whether a local container Space keeps its files when it stops:\n`keep` (default; they are there after `start_space`, except `/tmp`,\nwhich gVisor keeps in memory) or `discard` (the Space starts warm and\ncan take memory checkpoints, and its root filesystem is gone after a\nstop). Other kinds keep their disk, and a Space on a cloud or another\ncomputer ignores it. Anything else fails with `invalid_input`.",
+            "type": "string"
+          },
           "image": {
             "description": "Guest image. Default: the canonical Linux image\n(`ghcr.io/trycua/linux:24.04`), whose variant follows the kind.",
             "type": "string"

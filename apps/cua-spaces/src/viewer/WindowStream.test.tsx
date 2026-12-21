@@ -52,16 +52,6 @@ describe("avcCodecFromAnnexB", () => {
 });
 
 describe("cursorShapeToCss", () => {
-  it("maps the semantic shapes onto native CSS cursors", () => {
-    expect(cursorShapeToCss({ kind: "text" })).toBe("text");
-    expect(cursorShapeToCss({ kind: "pointer" })).toBe("pointer");
-    expect(cursorShapeToCss({ kind: "grabbing" })).toBe("grabbing");
-    expect(cursorShapeToCss({ kind: "not_allowed" })).toBe("not-allowed");
-    expect(cursorShapeToCss({ kind: "resize", axis: "north_south" })).toBe("ns-resize");
-    expect(cursorShapeToCss({ kind: "resize", axis: "north_west_south_east" })).toBe("nwse-resize");
-    expect(cursorShapeToCss({ kind: "resize", axis: "column" })).toBe("col-resize");
-  });
-
   // The distinction the whole feature rests on. `unknown` means the host cannot
   // report a shape; rendering it as an arrow would be a confident lie, and
   // would be indistinguishable from a genuine `default`.

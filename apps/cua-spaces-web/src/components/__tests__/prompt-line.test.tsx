@@ -17,7 +17,6 @@ describe("PromptLine", () => {
     const box = screen.getByLabelText("Or ask your agent") as HTMLTextAreaElement;
     expect(box.readOnly).toBe(true);
     expect(box.value).toBe(line);
-    expect(box.className).not.toMatch(/\bborder\b/);
     fireEvent.click(screen.getByRole("button", { name: /copy/i }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(line));
   });

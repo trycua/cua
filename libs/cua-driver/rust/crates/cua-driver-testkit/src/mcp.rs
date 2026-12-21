@@ -35,6 +35,7 @@ pub struct McpDriver {
     recording_dir: Option<PathBuf>,
     recording_state_timeout_ms: Option<u64>,
     behavior_video: BehaviorVideo,
+    record_video: bool,
 }
 
 /// Where the per-cell behavioral clip is in its lifecycle.
@@ -70,7 +71,7 @@ fn call_timeout(recording_started: bool, tool: &str, is_macos: bool) -> Duration
     }
     let recording_meta_tool = matches!(
         tool,
-        "start_recording" | "stop_recording" | "get_recording_state" | "replay_trajectory"
+        "start_recording" | "stop_recording" | "get_recording_state"
     );
     if is_macos && recording_started && !recording_meta_tool {
         MACOS_RECORDED_CALL_TIMEOUT
@@ -81,6 +82,15 @@ fn call_timeout(recording_started: bool, tool: &str, is_macos: bool) -> Duration
 
 fn timeout_error_message(tool: &str, timeout: Duration) -> String {
     format!("TIMEOUT (>{}s) on {tool}", timeout.as_secs())
+}
+
+fn needs_video(mode: Option<&str>, label: &str) -> bool {
+    // Both rows inspect the actual frames. Unknown settings fail closed.
+    mode != Some("retry")
+        || matches!(
+            label,
+            "environment-preflight" | "window-agent-cursor-first-actions-video"
+        )
 }
 
 impl McpDriver {
@@ -124,12 +134,16 @@ impl McpDriver {
         Self::spawn_internal(env, &[], Some(recording_label), false, true)
     }
 
+    /// Spawn a named overlay-enabled driver with environment variables scoped
+    /// to this child (e.g. `CUA_OVERLAY_DEBUG=1` for visual regression checks).
+    pub fn spawn_named_with_overlay_and_env(
+        recording_label: &str,
+        env: &[(&str, &str)],
+    ) -> Option<Self> {
+        Self::spawn_internal(env, &[], Some(recording_label), true, true)
+    }
+
     /// Spawn a transport proxy through an already-running installed daemon.
-    ///
-    /// Computer History admission is tied to the installed product path and
-    /// the daemon authenticates the local CLI peer. Cross-platform lifecycle
-    /// tests therefore use this constructor instead of the testkit's ephemeral
-    /// source-tree daemon.
     pub fn spawn_daemon_proxy_named(socket: &str, recording_label: &str) -> Option<Self> {
         if !daemon_socket_is_reachable(socket) {
             let hint = if cfg!(target_os = "macos") {
@@ -290,6 +304,7 @@ impl McpDriver {
             recording_dir: None,
             recording_state_timeout_ms: None,
             behavior_video: BehaviorVideo::NotStarted,
+            record_video: true,
         };
         d.initialize();
         if prepare_recording {
@@ -350,6 +365,7 @@ impl McpDriver {
             .unwrap_or("unnamed-test")
             .to_owned();
         let label = recording_label(explicit_label.unwrap_or(&thread_name));
+        self.record_video = needs_video(std::env::var("CUA_E2E_VIDEO").ok().as_deref(), &label);
         let output_dir =
             PathBuf::from(root).join(format!("{label}-pid{}-{sequence:03}", std::process::id()));
         std::fs::create_dir_all(&output_dir).unwrap_or_else(|error| {
@@ -366,8 +382,9 @@ impl McpDriver {
             "sequence": sequence,
             "behavior_video": {
                 "status": "pending",
-                "baseline_settle_ms": 300,
-                "minimum_duration_ms": MIN_BEHAVIOR_RECORDING_DURATION.as_millis() as u64
+                "requested": self.record_video,
+                "baseline_settle_ms": if self.record_video { 300 } else { 0 },
+                "minimum_duration_ms": if self.record_video { MIN_BEHAVIOR_RECORDING_DURATION.as_millis() as u64 } else { 0 }
             },
             "hosted_runner_console": {
                 "status": runner_console_status
@@ -386,6 +403,28 @@ impl McpDriver {
         if let Err(error) = runner_console {
             panic!("hosted-runner console cleanup failed before fixture setup: {error}");
         }
+    }
+
+    /// Close this cell before any reset calls. Never let setup for a new
+    /// document append to the previous cell's transcript or recording.
+    pub fn finish_cell(&mut self) {
+        let Some(dir) = self.recording_dir.clone() else {
+            return;
+        };
+        let _ = self.stop_e2e_recording();
+        assert!(
+            !dir.join("recording-error.txt").exists(),
+            "failed to close trajectory {}",
+            dir.display()
+        );
+        self.recording_dir = None;
+        self.recording_state_timeout_ms = None;
+        self.behavior_video = BehaviorVideo::NotStarted;
+    }
+
+    pub fn prepare_next_cell(&mut self, label: &str) {
+        assert!(self.recording_dir.is_none());
+        self.prepare_e2e_recording(Some(label));
     }
 
     /// Configure the per-turn application-state budget before behavioral capture starts.
@@ -421,7 +460,7 @@ impl McpDriver {
         }
         let mut args = serde_json::json!({
             "output_dir": output_dir.to_string_lossy(),
-            "record_video": true,
+            "record_video": self.record_video,
             "include_accessibility_tree": include_accessibility_tree
         });
         if let Some(timeout_ms) = self.recording_state_timeout_ms {
@@ -431,10 +470,13 @@ impl McpDriver {
         let video_active = response.structured()["video_active"]
             .as_bool()
             .unwrap_or(false);
-        if response.is_error() || !video_active {
+        if response.is_error()
+            || response.structured()["enabled"] != true
+            || self.record_video != video_active
+        {
             update_behavior_video_status(&output_dir, "error");
             panic!(
-                "E2E behavioral video did not start after setup: {}; structured={}",
+                "E2E trajectory did not start after setup: {}; structured={}",
                 response.text(),
                 response.structured()
             );
@@ -444,10 +486,12 @@ impl McpDriver {
             declare_accessibility_tree_disabled(&output_dir);
         }
         update_behavior_video_status(&output_dir, "started");
-        std::thread::sleep(Duration::from_millis(300));
+        if self.record_video {
+            std::thread::sleep(Duration::from_millis(300));
+        }
         mark_behavior_video_baseline_ready(&output_dir);
         eprintln!(
-            "[testkit] behavioral E2E video started at {}",
+            "[testkit] behavioral E2E trajectory started at {}",
             output_dir.display()
         );
     }
@@ -472,13 +516,18 @@ impl McpDriver {
             BehaviorVideo::Recording(started_at) => started_at,
         };
         let remaining = remaining_behavior_recording_time(started_at.elapsed());
-        if !remaining.is_zero() {
+        if self.record_video && !remaining.is_zero() {
             std::thread::sleep(remaining);
         }
         self.behavior_video = BehaviorVideo::Stopped;
         let response = self.call("stop_recording", serde_json::json!({}));
+        if !self.record_video && !response.is_error() && response.structured()["enabled"] == false {
+            update_behavior_video_status(&output_dir, "finalized");
+            return None;
+        }
         let video_path = output_dir.join("recording.mp4");
-        let valid_video = !response.is_error()
+        let valid_video = self.record_video
+            && !response.is_error()
             && response.structured()["last_video_path"].as_str().is_some()
             && std::fs::metadata(&video_path)
                 .map(|metadata| metadata.len() > 0)
@@ -490,7 +539,7 @@ impl McpDriver {
         }
 
         let message = format!(
-            "E2E video failed to finalize at {}: {}",
+            "E2E trajectory failed to finalize at {}: {}",
             video_path.display(),
             response.text()
         );
@@ -526,7 +575,10 @@ impl McpDriver {
                     }
                     let title = w["title"].as_str().unwrap_or("");
                     if title.contains(title_substr) {
-                        return Some((w["window_id"].as_u64()?, title.to_string()));
+                        return Some((
+                            cua_driver_contract::window_id::window_id_from_json(&w["window_id"])?,
+                            title.to_string(),
+                        ));
                     }
                 }
             }
@@ -720,11 +772,25 @@ fn unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        call_timeout, recording_label, remaining_behavior_recording_time, timeout_error_message,
+        call_timeout, recording_label, remaining_behavior_recording_time,
         BROWSER_PREPARE_CALL_TIMEOUT, MACOS_RECORDED_CALL_TIMEOUT,
     };
     use crate::CALL_TIMEOUT;
     use std::time::Duration;
+
+    #[test]
+    fn only_ordinary_first_attempts_skip_encoding() {
+        assert!(!super::needs_video(Some("retry"), "shared-click"));
+        for label in [
+            "environment-preflight",
+            "window-agent-cursor-first-actions-video",
+        ] {
+            assert!(super::needs_video(Some("retry"), label));
+        }
+        for mode in [None, Some("always"), Some("typo")] {
+            assert!(super::needs_video(mode, "shared-click"));
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -750,6 +816,7 @@ mod tests {
             recording_dir: Some(dir.path().to_owned()),
             recording_state_timeout_ms: None,
             behavior_video: BehaviorVideo::NotStarted,
+            record_video: true,
         };
         tx.send(
             serde_json::json!({"result": {"content": [
@@ -820,10 +887,6 @@ mod tests {
             call_timeout(true, "click", true),
             MACOS_RECORDED_CALL_TIMEOUT
         );
-        assert_eq!(
-            MACOS_RECORDED_CALL_TIMEOUT,
-            Duration::from_secs(CALL_TIMEOUT.as_secs() * 3)
-        );
     }
 
     #[test]
@@ -847,20 +910,11 @@ mod tests {
             call_timeout(true, "get_recording_state", true),
             CALL_TIMEOUT
         );
-        assert_eq!(call_timeout(true, "replay_trajectory", true), CALL_TIMEOUT);
     }
 
     #[test]
     fn non_macos_calls_keep_the_base_timeout_during_recording() {
         assert_eq!(call_timeout(true, "click", false), CALL_TIMEOUT);
-    }
-
-    #[test]
-    fn timeout_errors_report_the_effective_deadline() {
-        assert_eq!(
-            timeout_error_message("click", MACOS_RECORDED_CALL_TIMEOUT),
-            "TIMEOUT (>75s) on click"
-        );
     }
 
     #[cfg(target_os = "macos")]

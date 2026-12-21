@@ -23,7 +23,6 @@ These parameters have the same shape on macOS, Windows and Linux (composed from 
 | `target` | `move_cursor`, `click`, `drag`, `scroll`, `type_text`, `press_key`, `hotkey` | The preferred per-call target: `{kind:"window", pid, window_id}` or `{kind:"desktop", display_id:"primary"}`. Cannot be combined with the legacy `scope`, `pid` or `window_id`. |
 | `delivery_mode` | `click`, `double_click`, `right_click`, `drag`, `scroll`, `type_text`, `press_key`, `hotkey` | `"background"` (the default) acts without fronting or raising the target. `"foreground"` briefly fronts it, acts, and restores the previous front window: use it only after a background attempt reports it did not land. Omitted or unknown values fall back to `"background"`. |
 | `include_screenshot` | `get_window_state` | Default `true` (tree and screenshot). `false` returns the tree only, for re-indexing before an element action. |
-| `capture_mode` | `get_window_state` | Deprecated and ignored; still accepted so older callers do not fail. |
 | `modifier`, `button`, `element_token` | pointer and element tools | Held modifier keys, the mouse button, and the element handle from the latest `get_window_state` row. Action tools refuse `element_index` and `snapshot_id`. |
 
 The `required` sets are the same on every platform: `click` requires nothing, `scroll` requires `direction`, and `zoom` requires `window_id` plus `x1`, `y1`, `x2`, `y2`. Legacy flat calls still check `pid`: a window action needs it, a desktop action omits it.
@@ -54,7 +53,7 @@ List, launch, quit, front and arrange apps and windows. [Reference](/cua-driver/
 | Tool | Description | Platforms |
 | --- | --- | --- |
 | <span id="list_apps"></span>[`list_apps`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#list_apps) | List macOS apps, both currently running and installed-but-not-running, with per-app state flags: - running: is a process for this app live? | macOS, Linux, Windows |
-| <span id="list_windows"></span>[`list_windows`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#list_windows) | List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): layer-0 only without `pid`, every layer with `pid`. | macOS, Linux, Windows |
+| <span id="list_windows"></span>[`list_windows`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#list_windows) | List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): without `pid`, normal windows (layer 0) and modal panels (visible, panel-sized layer-8 windows: alerts, open and save panels, app-modal dialogs); with `pid`, every layer. | macOS, Linux, Windows |
 | <span id="launch_app"></span>[`launch_app`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#launch_app) | Launch a macOS app in the background: the target does NOT come to the foreground. | macOS, Linux, Windows |
 | <span id="kill_app"></span>[`kill_app`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#kill_app) | Force-terminate a process by pid (kill -9 equivalent on macOS / Linux; taskkill /F equivalent on Windows). | macOS, Linux, Windows |
 | <span id="bring_to_front"></span>[`bring_to_front`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#bring_to_front) | Persistently activate an app and leave it in the foreground. | macOS, Linux, Windows |
@@ -68,8 +67,7 @@ Screenshots, accessibility trees, verification and visual regions of a window. [
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
-| <span id="get_window_state"></span>[`get_window_state`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#get_window_state) | Snapshot a window: the accessibility tree plus a screenshot. | macOS, Linux, Windows |
-| <span id="get_accessibility_tree"></span>[`get_accessibility_tree`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#get_accessibility_tree) | DEPRECATED, removed in the first release after 26 Nov 2026. | macOS, Linux, Windows |
+| <span id="get_window_state"></span>[`get_window_state`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#get_window_state) | Read a window's AX tree and screenshot. | macOS, Linux, Windows |
 | <span id="verify_state"></span>[`verify_state`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#verify_state) | Deterministically verify bounded predicates against one exact window. | macOS, Linux, Windows |
 | <span id="parse_visual_regions"></span>[`parse_visual_regions`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#parse_visual_regions) | Parse one immutable registered capture into model-neutral text and icon regions. | macOS, Linux, Windows |
 
@@ -91,7 +89,7 @@ Click by element or pixel. [Reference](/cua-driver/reference/mcp-tools/click-and
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
-| <span id="click"></span>[`click`](/cua-driver/reference/mcp-tools/click-and-type#click) | Click a target pid. | macOS, Linux, Windows |
+| <span id="click"></span>[`click`](/cua-driver/reference/mcp-tools/click-and-type#click) | Use element_token from the latest AX tree for this window. | macOS, Linux, Windows |
 
 ## Double-click and right-click tools
 
@@ -108,7 +106,7 @@ Drag, scroll, move the pointer, and press or release buttons. [Reference](/cua-d
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
-| <span id="drag"></span>[`drag`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#drag) | Press-drag-release gesture from (from_x, from_y) to (to_x, to_y) in window-local screenshot pixels: the same space get_window_state returns. | macOS, Linux, Windows |
+| <span id="drag"></span>[`drag`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#drag) | Drag between window screenshot points. | macOS, Linux, Windows |
 | <span id="scroll"></span>[`scroll`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#scroll) | Scroll the target pid. | macOS, Linux, Windows |
 | <span id="move_cursor"></span>[`move_cursor`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#move_cursor) | Move a cursor to (x, y). | macOS, Linux, Windows |
 | <span id="mouse_button_down"></span>[`mouse_button_down`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#mouse_button_down) | Press and hold a mouse button at (x,y) via background X11 delivery. | Linux |
@@ -122,7 +120,7 @@ Type text into a field or window. [Reference](/cua-driver/reference/mcp-tools/cl
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
-| <span id="type_text"></span>[`type_text`](/cua-driver/reference/mcp-tools/click-and-type#type_text) | Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. | macOS, Linux, Windows |
+| <span id="type_text"></span>[`type_text`](/cua-driver/reference/mcp-tools/click-and-type#type_text) | Insert at the token or focused element with AXSelectedText. | macOS, Linux, Windows |
 
 ## Key and shortcut tools
 
@@ -130,8 +128,8 @@ Press keys and keyboard shortcuts. [Reference](/cua-driver/reference/mcp-tools/c
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
-| <span id="press_key"></span>[`press_key`](/cua-driver/reference/mcp-tools/click-and-type#press_key) | Press and release one key. | macOS, Linux, Windows |
-| <span id="hotkey"></span>[`hotkey`](/cua-driver/reference/mcp-tools/click-and-type#hotkey) | Press a key combination: e.g. | macOS, Linux, Windows |
+| <span id="press_key"></span>[`press_key`](/cua-driver/reference/mcp-tools/click-and-type#press_key) | Press and release one key (return, tab, escape, arrows, space, delete, home, end, pageup, pagedown, f1–f12, letter or digit). | macOS, Linux, Windows |
+| <span id="hotkey"></span>[`hotkey`](/cua-driver/reference/mcp-tools/click-and-type#hotkey) | Send a shortcut such as ["cmd","s"]. | macOS, Linux, Windows |
 
 ## Value and clipboard tools
 
@@ -139,7 +137,7 @@ Set element values and read or write the clipboard. [Reference](/cua-driver/refe
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
-| <span id="set_value"></span>[`set_value`](/cua-driver/reference/mcp-tools/click-and-type#set_value) | Set an element's value by `element_token`. | macOS, Linux, Windows |
+| <span id="set_value"></span>[`set_value`](/cua-driver/reference/mcp-tools/click-and-type#set_value) | Replace a token's value. | macOS, Linux, Windows |
 | <span id="clipboard_read"></span>[`clipboard_read`](/cua-driver/reference/mcp-tools/click-and-type#clipboard_read) | List available system clipboard types and optionally return privacy-sensitive plain text. | macOS, Linux, Windows |
 | <span id="clipboard_write"></span>[`clipboard_write`](/cua-driver/reference/mcp-tools/click-and-type#clipboard_write) | Replace the system clipboard with exactly one value: plain text, an image from an absolute local path, or a file URL from an absolute local path. | macOS, Linux, Windows |
 
@@ -149,8 +147,8 @@ Run several action tools, or a script that drives them, in one call. [Reference]
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
-| <span id="run_steps"></span>[`run_steps`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#run_steps) | The default way to act: run one or more action tools in ONE call, in order, stop at the first failure, and (with `observe`) get what changed in the same response. | macOS, Linux, Windows |
-| <span id="run_script"></span>[`run_script`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#run_script) | Run a JavaScript program that drives apps through Cua Driver, in ONE call: loops, conditions, reads and checks between actions, and only the result comes back. | macOS, Linux, Windows |
+| <span id="run_steps"></span>[`run_steps`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#run_steps) | Batch up to 64 known actions or checks in order (60 s total). | macOS, Linux, Windows |
+| <span id="run_script"></span>[`run_script`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#run_script) | Run an async JavaScript function body for loops, branches or checks between actions. | macOS, Linux, Windows |
 
 ## Page tools
 
@@ -203,15 +201,13 @@ Show, animate and style the agent cursor. [Reference](/cua-driver/reference/mcp-
 
 ## Recording tools
 
-Record and replay trajectories. [Reference](/cua-driver/reference/mcp-tools/batch-recording-and-settings#recording-tools).
+Record trajectories. [Reference](/cua-driver/reference/mcp-tools/batch-recording-and-settings#recording-tools).
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
-| <span id="start_recording"></span>[`start_recording`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#start_recording) | Start trajectory recording for the calling session. | macOS, Linux, Windows |
+| <span id="start_recording"></span>[`start_recording`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#start_recording) | Record actions in this session to output_dir. | macOS, Linux, Windows |
 | <span id="stop_recording"></span>[`stop_recording`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#stop_recording) | Stop trajectory recording. | macOS, Linux, Windows |
 | <span id="get_recording_state"></span>[`get_recording_state`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#get_recording_state) | Report the current trajectory recorder state: whether recording is enabled, the output directory (when enabled), and the 1-based counter for the next turn folder that will be written. | macOS, Linux, Windows |
-| <span id="replay_trajectory"></span>[`replay_trajectory`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#replay_trajectory) | DEPRECATED, removed in the first release after 26 Nov 2026. | macOS, Linux, Windows |
-| <span id="install_ffmpeg"></span>[`install_ffmpeg`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#install_ffmpeg) | DEPRECATED, removed in the first release after 26 Nov 2026. | macOS, Linux, Windows |
 
 ## Configuration and maintenance tools
 

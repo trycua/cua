@@ -63,6 +63,7 @@ jobs:
           python -m venv /tmp/cov
           /tmp/cov/bin/pip install -q "daytona==$(cat tests/compat/daytona/PINNED)"
           (cd tests/compat/daytona/ts && npm ci --no-audit --no-fund -q)
+          /tmp/cov/bin/python tests/compat/daytona/test_surface.py
           /tmp/cov/bin/python tests/compat/daytona/surface.py --check
           /tmp/cov/bin/python tests/compat/daytona/catalogue.py
           /tmp/cov/bin/python tests/compat/daytona/surface.py --markdown /tmp/matrix.md

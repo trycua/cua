@@ -14,7 +14,7 @@ class RuntimeTests(unittest.TestCase):
     def test_profiles_keep_managed_policy_and_remove_inherited_approval(self):
         inherited = {'CUA_DRIVER_PERMISSION_MODE': 'unrestricted',
                      'CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS': '1',
-                     'CUA_DRIVER_SESSION_POLICY_FILE': 'old-manifest',
+                     'CUA_DRIVER_CAPABILITY_MANIFEST_FILE': 'old-manifest',
                      'CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED': '1',
                      'CUA_DRIVER_MANAGED_POLICY_FILE': 'managed.yaml'}
         env = profile_environment({'mode': 'standard'}, inherited)

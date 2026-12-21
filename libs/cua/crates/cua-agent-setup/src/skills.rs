@@ -357,6 +357,25 @@ mod tests {
             );
             assert!(s.files >= 1);
         }
+        // Every shipped SKILL.md front matter is standard YAML, and a YAML
+        // parser reads the same name and description as `front_matter`.
+        for d in BUNDLED.dirs() {
+            let md = d
+                .get_file(d.path().join("SKILL.md"))
+                .and_then(|f| f.contents_utf8())
+                .unwrap_or_else(|| panic!("{}: no SKILL.md", d.path().display()));
+            let rest = md.strip_prefix("---\n").unwrap();
+            let fm = &rest[..rest.find("\n---").unwrap()];
+            let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(fm)
+                .unwrap_or_else(|e| panic!("{}: invalid YAML: {e}", d.path().display()));
+            let (name, description, _) = front_matter(md).unwrap();
+            assert_eq!(yaml["name"].as_str(), Some(name.as_str()));
+            assert_eq!(
+                yaml["description"].as_str(),
+                Some(description.as_str()),
+                "{name}"
+            );
+        }
         // cua-driver carries its own release version, not the cua one.
         let driver = bundled().into_iter().find(|s| s.name == "cua-driver");
         let md = BUNDLED

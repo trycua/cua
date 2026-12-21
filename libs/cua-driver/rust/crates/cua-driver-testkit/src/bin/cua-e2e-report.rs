@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use cua_driver_testkit::e2e::{
-    environment_schema_supported, read_json_lines, validate_catalog, CaseDeclaration, CaseResult,
-    EnvironmentRecord, EnvironmentStatus, DECLARATION_SCHEMA,
+    environment_schema_supported, read_json_lines, validate_catalog, validate_trajectory_catalog,
+    CaseDeclaration, CaseResult, EnvironmentRecord, EnvironmentStatus, DECLARATION_SCHEMA,
 };
 
 fn value(args: &[String], name: &str) -> Option<String> {
@@ -27,7 +27,7 @@ fn print_help() {
     println!(
         "cua-e2e-report\n\n\
 Usage:\n  cua-e2e-report --declarations <jsonl> --results <jsonl> [OPTIONS]\n\n\
-Options:\n  --artifact-root <dir>  Resolve and validate linked evidence artifacts\n  --environment <jsonl>  Include the runner environment record\n  --output <path>        Write Markdown to a file instead of stdout\n  --require-video        Require valid trajectory video evidence\n  -h, --help             Print this help"
+Options:\n  --artifact-root <dir>  Resolve and validate linked evidence artifacts\n  --environment <jsonl>  Include the runner environment record\n  --output <path>        Write Markdown to a file instead of stdout\n  --require-trajectory   Require all turns and any requested videos\n  --require-video        Require valid trajectory video evidence\n  -h, --help             Print this help"
     );
 }
 
@@ -101,12 +101,17 @@ fn main() {
         }
         environment_record = Some(record);
     }
-    let summary = match validate_catalog(
-        &declarations,
-        &results,
-        artifact_root.as_deref(),
-        require_video,
-    ) {
+    let validation = if !require_video && args.iter().any(|arg| arg == "--require-trajectory") {
+        validate_trajectory_catalog(&declarations, &results, artifact_root.as_deref())
+    } else {
+        validate_catalog(
+            &declarations,
+            &results,
+            artifact_root.as_deref(),
+            require_video,
+        )
+    };
+    let summary = match validation {
         Ok(summary) => summary,
         Err(errors) => {
             eprintln!("invalid E2E report:\n{}", errors.join("\n"));

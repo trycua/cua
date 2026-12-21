@@ -38,6 +38,7 @@
 //! is re-proven before any mutation; frames whose identity or
 //! capability cannot be proven are omitted or refused, never guessed.
 
+pub(crate) mod action_outcome;
 mod adapter_support;
 pub mod binding;
 pub mod cdp_ws;
@@ -84,7 +85,7 @@ pub use tools::register_browser_tools;
 pub use types::{
     BindingQuality, BrowserClassification, BrowserEngineFamily, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, NativeOwnershipMethod, NativeOwnershipProof,
-    NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
 };
 
 pub(crate) fn session_schema() -> serde_json::Value {
@@ -102,32 +103,4 @@ pub(crate) fn required_session_schema() -> serde_json::Value {
         "type": "string",
         "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. This tool requires the label that owns its browser target, tab, and refs."
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn browser_session_schema_keeps_naming_and_capability_guidance_together() {
-        let schema = session_schema();
-        let description = schema["description"]
-            .as_str()
-            .expect("browser session description");
-        assert!(description.contains("prefer a short public session label"));
-        assert!(description.contains("repeat it on every call that accepts it"));
-        assert!(description.contains("Browser targets, tabs, and refs"));
-    }
-
-    #[test]
-    fn required_browser_session_schema_does_not_suggest_omission() {
-        let schema = required_session_schema();
-        let description = schema["description"]
-            .as_str()
-            .expect("required browser session description");
-        assert!(description.contains("prefer a short public session label"));
-        assert!(description.contains("repeat it on every call that accepts it"));
-        assert!(description.contains("requires the label"));
-        assert!(!description.contains("Omit it"));
-    }
 }

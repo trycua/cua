@@ -43,8 +43,7 @@ const UNCONFIRMED_STEPS: usize = 8;
 /// slave device. A session has a keyboard exactly while it is in
 /// [`uinput_keyboards`]: [`plugged_keyboard`] adds it once it is warm, and
 /// [`unplug_keyboard`] removes it. Closing the device makes the kernel
-/// discard whatever the server has not read. `models/virtual_keyboard.md`
-/// charts the lifecycle.
+/// discard whatever the server has not read. See `models/virtual_keyboard.tla`.
 struct Keyboard {
     device: Mutex<VirtualDevice>,
     slave_id: i32,
@@ -792,8 +791,8 @@ fn deliver(
     drop(borrowed);
     // The master pair is retained for reuse. Per-call teardown would hot-plug
     // a uinput keyboard and churn the XInput hierarchy on every keystroke
-    // batch — enough to crash LibreOffice VCL. The pair goes back to the pool
-    // on end_session / idle / startup recovery instead.
+    // batch — enough to crash LibreOffice VCL. The pair is released (pooled, or
+    // removed under the opt-in) on end_session / idle / startup recovery instead.
     unsafe { x11::xlib::XCloseDisplay(display) };
     result
 }

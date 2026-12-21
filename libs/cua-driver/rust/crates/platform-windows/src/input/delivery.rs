@@ -77,22 +77,10 @@ pub fn delivery_mode_schema() -> Value {
     // builder so it can never drift from the consistency gate, while keeping the
     // Windows-specific prose (UIA Invoke / PostMessage / background_unavailable).
     cua_driver_core::tool_schema::delivery_mode_schema_with(
-        "Input delivery mode. 'background' (default) never swaps foreground: \
-         it routes through UIA Invoke / PostMessage and the window is never \
-         raised. For targets whose input stack silently drops posted events \
-         (Chromium/Electron content, GTK buttons, VCL/LibreOffice accelerators) \
-         the tool returns a structured background_unavailable error rather than \
-         fronting. 'foreground' is the explicit escalation: a brief \
-         SetForegroundWindow swap + SendInput, restoring the prior foreground \
-         afterward. \
-         IMPORTANT: 'background' is not a hint to weigh — it is the mandatory \
-         first attempt. Do NOT pass 'foreground' preemptively because a target \
-         'looks like' GTK/Chromium/Electron; the DRIVER decides when background \
-         is impossible and tells you so via a background_unavailable error (or a \
-         verified no-op). Only THEN re-issue the same action with 'foreground'. \
-         The lists above are the driver's detectors, not a checklist for you to \
-         front on a guess — fronting up-front needlessly steals the user's focus \
-         and is a bug, not a shortcut. Matches the macOS delivery_mode surface.",
+        "Always try background first (default). UIA Invoke or PostMessage keeps the user's \
+         window in front. Only retry with foreground after background_unavailable or a \
+         verified no-op. Never infer this from the app type. Foreground activates the target \
+         for SendInput, then attempts to restore prior focus.",
     )
 }
 
@@ -154,7 +142,9 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // flag mouse clicks broadly. Canvas-style drag works in practice;
         // caller can still opt to retry with delivery_mode:"background" on the
         // drag path if the click error wasn't actually load-bearing.
-        return matches!(kind, MouseClick);
+        // GDK reads modifier state from the thread keyboard state, so a posted
+        // chord arrives without its modifiers like any other Win32 target.
+        return matches!(kind, MouseClick) || posted_modifiers_are_ignored(kind);
     }
     if is_vcl_target_window(hwnd) {
         // VCL (LibreOffice / OpenOffice family) routes accelerator keys
@@ -169,7 +159,19 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // of pretending to succeed.
         return matches!(kind, Keystroke | KeyCombo);
     }
-    false
+    // Every other Win32 target (classic Edit / RichEdit, dialogs, Notepad,
+    // WinForms, Qt, ...) reads modifiers through GetKeyState or
+    // TranslateAccelerator. A posted WM_KEYDOWN(VK_CONTROL) does not update
+    // that state, so Ctrl+Z arrives as a bare `z` and is typed into the
+    // document while PostMessage reports success (#7711).
+    posted_modifiers_are_ignored(kind)
+}
+
+/// A posted modifier key never reaches `GetKeyState`, so a background chord
+/// lands as its bare key on any target not proven to read modifiers from the
+/// message itself. Refuse it rather than type the wrong key.
+fn posted_modifiers_are_ignored(kind: EventKind) -> bool {
+    matches!(kind, EventKind::KeyCombo)
 }
 
 fn wpf_drops_event(kind: EventKind, target_is_foreground: bool) -> bool {
@@ -427,7 +429,6 @@ mod tests {
         let description = schema["description"]
             .as_str()
             .expect("delivery_mode description");
-        assert!(description.contains("Only THEN re-issue the same action with 'foreground'"));
         assert!(!description.contains("bring_to_front"));
     }
 

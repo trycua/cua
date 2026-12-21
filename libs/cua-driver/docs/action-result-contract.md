@@ -45,6 +45,7 @@ an unconfirmed action.
 | `delivery.mode` | `background`, `foreground`, `not_applicable`, `unknown` |
 | `evidence[].kind` | `value_readback`, `window_change` |
 | `evidence[].detail` | optional human readback behind the evidence |
+| `committed` | optional; `committed`, `not_committed`, `unproven` |
 | `summary` | optional; the result text, verbatim |
 | `error.code` / `error.hint` | only with `effect: refused` |
 | `hint` | optional; one short sentence saying what to do next (see [Recovery hints](#recovery-hints)) |
@@ -56,7 +57,7 @@ The action-result tools are:
 
 `click`, `double_click`, `right_click`, `scroll`, `drag`, `mouse_drag`,
 `parallel_mouse_drag`, `move_cursor`, `mouse_button_down`, `mouse_button_up`,
-`type_text`, `type_text_chars`, `press_key`, `hotkey`, `set_value`,
+`type_text`, `press_key`, `hotkey`, `set_value`,
 `set_window_frame`, `invoke_menu`, `browser_click`, `browser_pointer`, and
 `browser_type`.
 
@@ -78,7 +79,6 @@ P1 items now resolve as follows:
 | --- | --- |
 | `type_text`, `click`, `drag`, `scroll` (P0) | shipped: action-result tools |
 | `set_value`, `right_click`, `double_click`, `press_key`, `hotkey` | shipped: action-result tools |
-| `type_text_chars` | shipped: a hidden alias of `type_text` with the same result |
 | `get_window_state`, `get_desktop_state`, `zoom` | not applicable: read-only |
 | `page`, `launch_app` | not applicable: their own typed results, not input rungs |
 
@@ -99,6 +99,22 @@ The invariants are:
 - `partial` has `delivery.delivered_count`;
 - `refused` has neither delivery nor evidence;
 - `error` appears only on `refused`.
+
+Contract 0.9 adds `committed` separately from delivery and value readback
+(RFC #4009). On macOS, `set_value` retypes native non-secure single-line
+bound fields, selecting the old value in UTF-16 units, then ends editing.
+`committed` means the typed value survived and the control lost keyboard
+focus; a refused gesture or replaced value is `not_committed`, and a value
+that cannot be read back after the gesture is `unproven`. An AX-only
+value echo is at most `unproven`, and a write to web content is always
+`unproven`. Other actions omit the field, except native
+`type_text`, which reports `unproven` because it does not end editing. Secure
+fields keep AX-only writes: a masked or unreadable value gives no safe length
+for a whole-value selection.
+
+Typed writes already use the application's edit model, so they do not run
+the document net-zero edit used after direct AX writes. Neither a committed
+field nor an edited document proves the file was saved.
 
 ## Recovery hints
 

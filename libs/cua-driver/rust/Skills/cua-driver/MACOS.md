@@ -65,8 +65,14 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   activation intent and raises its window to be key. Even when
   delivered to a backgrounded pid via `hotkey`, the downstream app
   pulls focus. For an exactly bound Chromium page, use
-  `browser_navigate`; otherwise use `launch_app({bundle_id, urls})`
-  to create a separately addressable window. Do not emulate navigation
+  `browser_navigate`; otherwise, in Chrome, open a window of your own
+  with `launch_app` and `creates_new_application_instance: true`,
+  `additional_arguments: ["--new-window", url]` (plus
+  `--profile-directory=<profile>` for a specific profile), then diff
+  `list_windows` before and after to find its window ID. Use the pid and
+  window ID from that diff, not the ones `launch_app` returns. With Chrome
+  already running, `launch_app({bundle_id, urls})` opens a tab in the
+  user's frontmost window, not a separate one. Do not emulate navigation
   by writing the omnibox and pressing Return in a background window.
 - **Tab-switching shortcuts in browsers (`⌘1..⌘9`, `⌘]`, `⌘[`,
   `⌘⇧[`, `⌘⇧]`) are visibly disruptive even when delivered to a
@@ -74,7 +80,8 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   the window re-renders the new tab's content, and the user sees their
   tabs flipping. The typed browser route can inspect and mutate a returned
   `tab_id` without driving this native shortcut. For unsupported browsers,
-  prefer separately addressable windows over visible tab switching.
+  prefer a window of your own over visible tab switching; the
+  `--new-window` route above is for Chrome only.
 
 Reading frontmost state is fine (`osascript -e 'tell application
 "System Events" to get name of first application process whose
@@ -83,19 +90,30 @@ frontmost is true'`). Mutating it is not.
 **Corollary: the AXMenuBar rule.** Do not manually drive a background
 application's `AXMenuBarItem`: the visible macOS menu bar belongs to the
 frontmost app, and command items may be disabled otherwise. Use `invoke_menu`
-for a known application-menu path. With the app in the background it resolves
-the whole path without opening a menu and never activates the app. Both the
-app's focused and main window must identify the requested window before menu
-lookup and again before dispatch; a sibling or unreadable context is refused
-with `window_not_key`. A requested window ID alone does not bind the app-wide
-menu. The tool does not silently change documents to satisfy this check. If macOS
-keeps the item unavailable to a background app it refuses with
+for a known application-menu path. With the app in the background it never
+brings the app to the front. It first makes the requested window the app's key
+window inside the app (in-app key-window records, no raise), as `hotkey` does,
+and leaves it key once the command has run (a refused call hands key back).
+Both the app's focused and main window must then identify the requested window
+before menu lookup and again before dispatch;
+when that cannot be confirmed the call is refused with `window_not_key`, and
+the refusal names the app's key window, when it can be read, as
+`key_window_id`. Retry an app-wide command (View, Window, Help) in the
+background bound to that window; use the foreground only for a command about
+the requested window's own document. The tool does not silently change
+documents to satisfy this check. An enabled item is pressed without opening its
+menu. An item the app disables only because it is inactive (TextEdit's Edit >
+Paste) is pressed after the app is told the window is key and the menu levels
+above the item are opened, so AppKit re-validates it; any menu left open is
+closed (the result says if it may still be open) and the app is told it is no
+longer active. The menu is on screen for a moment. If macOS still keeps the item unavailable it refuses with
 `background_unavailable` (then, if the user allows it, `bring_to_front` first).
-One exception: a disabled Save (the ⌘S item) of a document window is saved
-through the app's scripting interface instead, still in the background, and the
-result says so; TextEdit disables Save whenever it is behind the user's window.
-A Save is verified on disk. A background `hotkey` whose combo is a menu item's
-key equivalent (⌘S, ⌘W, ⌘C, ...) in a native app takes the same route, because
+One exception: a Save (the ⌘S item) of a document window that stays disabled is
+saved through the app's scripting interface instead, still in the background,
+and the result says so; TextEdit disables Save whenever it is behind the user's
+window.
+A Save is verified on disk. A scripted save that was sent but did not confirm (the app still reports unsaved changes, answered something unexpected, or its modified flag could not be read afterwards), or that timed out after 30 s and may have reached the app, returns `save_indeterminate` with `effect: "indeterminate"`: read the document's state (the window's edited mark or the file on disk) before saving again, and do not resend the save in the foreground blindly. A timeout for an app macOS had not yet asked Automation consent for, whose consent is still pending or was declined, sent nothing and is refused with `background_unavailable`. A background `hotkey` or `press_key` whose combo is a
+menu item's key equivalent (⌘S, ⌘W, ⌘C, ...) in a native app takes the same route, because
 background key events never reach an app's menus; no keys are sent. With `x`,`y`
 or an element in web content, the field is focused by a pixel focus click
 first, so a background ⌘V in a WebKit app (Tauri, WKWebView) pastes into it
@@ -161,14 +179,10 @@ When a cua-driver call surprises you, diagnose cua-driver first:
   and `tree_format:"elements"` for structured rows. `full_output:true` restores
   the old payload (both forms, `_note`, `background_input`, 2 000 nodes).
 - **Empty `tree_markdown`?** `get_window_state` returns **both** the
-  AX tree and a screenshot by default: there's nothing to configure and
-  no capture mode to pick. An empty tree means the surface isn't AX (a
-  non-AX surface: Electron/Chromium/canvas), and the response carries
+  AX tree and a screenshot by default. On a surface without AX support
+  (such as a canvas), the tree is empty and the response carries
   `degraded: true`, so act by **`px`** off the screenshot that's
-  already in the same response. `capture_mode` is **deprecated and
-  ignored** (still accepted so old callers don't error, but it has no
-  effect; tree + screenshot come back regardless); don't reach for
-  `get_config` to "switch modes," there is no mode to switch.
+  already in the same response.
 - **`has_screenshot: false`?** The window capture failed (transient
   race against a close, or the window has no backing store yet).
   Re-snapshot; if persistent, pick a different `window_id` via
@@ -588,24 +602,56 @@ the z-stack, macOS's "switch to Space with windows for app" follow is
 suppressed, and the user's front window keeps key status, so their
 typing keeps landing there.
 
-### Menus opened in the background keep the user's keyboard
+### Menus are not opened in a covered background window
 
-A popup button, a `<select>`, or a context menu opened in a background
-app takes key focus from the user's front window for as long as the menu
-is open (AppKit's menu tracking steals it). While a background action
-runs, Cua Driver watches for that and hands key focus straight back, so
-the user's window never loses it. The menu stays open and its items are
-chosen with `click` on the `AXMenuItem` (or in one call with
-`set_value` on the popup). Keyboard navigation of such a menu with
-`press_key` is not the route; pick the item by element.
+Opening a menu in a background app (a popup button, a `<select>`, a
+context menu) brings the app's window above the user's window as the menu
+appears, and no client can stop that. Cua Driver can put the user's window
+back, but only a frame or two later, so the user still sees the window
+jump. In the background, Cua Driver therefore never opens a menu in a
+window that another app's window covers:
 
-Opening a menu also brings the app's window above the user's window for a
-moment, and no client can stop that. So in the background, a `click` on a
-web `<select>` in Chrome or an Electron app is refused before anything is
-sent (`select_menu_would_raise_window`): choose the option with
-`set_value` on the same element, which types the option's text into the
-closed control and never opens the menu. Native popups and context menus
-still open and flash the window briefly.
+- A web `<select>` in Chrome or an Electron app: `set_value` types the
+  option's text into the closed control and the menu never opens. A
+  `click` on it is refused (`select_menu_would_raise_window`).
+- A native popup button (`AXPopUpButton`): AppKit lists its items only
+  while the menu is open. `set_value` chooses the item by typing its title
+  into the closed popup (AppKit type-select) when the app takes it, and
+  reads the popup back (`popup_route: "type_select"`). AppKit applies
+  type-select only in an app it counts as active, which a background app
+  usually is not, so for the length of the typing the driver makes it
+  count itself active with AppKit's own activation event, sent to that app
+  alone: the user's app stays frontmost and keeps the keyboard, and no
+  window moves. When the app still does not take it (or showing it active
+  would put one of its panels on screen), `set_value` is refused with
+  `background_unavailable`, reason `popup_menu_would_raise_window`, and
+  nothing changes; `type_select` says why and the refusal gives the
+  current value. `click` and `right_click` on the popup, and `press_key`
+  of up, down, space or return on it, would open the menu and are refused
+  the same way.
+- A menu button (a SwiftUI `Menu`, `AXMenuButton`): it has no `set_value`
+  route, since its items exist only in the open menu, so `click` presses
+  it and the menu opens. The window rises over the user's for a frame
+  before Cua Driver puts it back, which must not interrupt the user. So
+  the press first waits until the user has not pressed a key or mouse
+  button for 3 s and has not moved the pointer for 0.5 s (a held button
+  counts as busy), reads that state once more 150 ms later, right before
+  pressing, and waits at most 8 s. If they are still busy then, nothing
+  is sent and the call returns
+  `user_busy`, which is temporary: retry the same action in a few
+  seconds. This is macOS only; Windows and Linux background actions do
+  not raise windows.
+- A context menu (an element that lists `show_menu`): `right_click`, or
+  `click` with `button:"right"`, is refused with `background_unavailable`,
+  reason `context_menu_would_raise_window`. Run the same command from the
+  menu bar with `invoke_menu`, or with its keyboard shortcut.
+
+If the user agrees to the window coming forward, call `bring_to_front`
+for it first; the menu then opens normally. A menu that is already open,
+or a window that already sits above every other app's window, is used as
+before. If an app still raises its window or activates itself during
+`set_value`, Cua Driver puts the user's window back and the result says so
+in `user_disturbance`.
 
 ### Apps that activate themselves
 
@@ -627,8 +673,15 @@ window there with `set_window_frame` inside that rectangle, so the app,
 and any window it brings forward, stays off the user's screen. The
 calling session owns the display: `agent_display({action:"remove",
 display_id})`, `end_session`, the idle timeout or the daemon exiting
-removes it, and macOS moves its windows back to the main screen.
-`{action:"list"}` returns the displays this daemon created. Screenshots of
+removes it. The driver first tries to return windows moved there by
+`set_window_frame` to their original frames and minimized state. If
+the original screen is gone, it fits them on the main screen. After a
+crash the next daemon on that socket retries from its local journal.
+Windows opened on the agent display have no saved location. Stage
+Manager controls grouping and may keep a returned window in its strip.
+`{action:"list"}` lists the displays and describes parked windows and their
+return frames. Move a window back early with `set_window_frame` to clear
+its saved location. Screenshots of
 a virtual display are 1:1 pixels, not Retina. The tool uses private
 CoreGraphics classes and returns an error, rather than a display, on a
 macOS build that lacks them. It is macOS only: Linux and Windows do not
@@ -892,8 +945,11 @@ the refusal says the menu may still be open, press `escape` on the window
 before other input.
 
 A `get_window_state` read lists only the menu bar's titles and says
-`menus collapsed`; pass `query` to find an item in any menu, or run it with
-`invoke_menu`. A missed path segment lists the items at that level.
+`menus collapsed`, with or without `query` or `full_output`. It never reads the
+items of a closed menu: macOS builds them by running the app's own menu code,
+which can freeze the app (Chrome's Share submenu waits on a system service).
+The items of a menu that is already open are listed. Run an item with
+`invoke_menu`; a missed path segment lists the items at that level.
 
 ```bash
 cua-driver invoke_menu \
@@ -982,7 +1038,7 @@ above (`invoke_menu` with a path such as `["Go", "Downloads"]`).
 
 ### LibreOffice, Numbers and other editors in the background
 
-With `window_id`, `type_text`, `press_key` and `hotkey` post keys to that exact window: the driver makes it the app's key window through in-app key-window records (no raise, no activation, real pointer untouched), confirms that the app's focused window and focused element are in that window, posts, and hands key back. This also covers another window or dialog of the app holding focus, and a LibreOffice that was never activated. When the switch cannot be confirmed the call is refused with `window_not_key` and no key is sent. A second window of the same app (Find & Replace, another document) is no longer `same_pid_keyboard_ambiguity`. A command key whose menu route is refused (item disabled while the app is in the background) falls through to key events in that window. Recipe: pass `window_id` on every call; go to the cell with Name Box navigation (`type_text` `A1\n`), type with `\n` and `\t`, read the cell back; run commands (Paste Special, Format, Save) with `invoke_menu({pid, window_id, path})` rather than clicking the menu bar. A `background_unavailable` refusal here means use `get_window_state` and act by element, not stop. Calc lists only the visible cells, so an address outside the view is a `not_found`: click the Name Box (the combo box named after the current cell), type the address and `\n`, then type the value. A sheet tab is an `AXRadioButton` without actions: switch with `press_key` `ctrl+pagedown` or `invoke_menu`. A `window_not_key` refusal now names the window that holds focus (Tip of the Day, Confirmation, Delete Contents): answer that dialog with its own `window_id`, then retry.
+With `window_id`, `type_text`, `press_key` and `hotkey` post keys to that exact window: the driver makes it the app's key window through in-app key-window records (no raise, no activation, real pointer untouched), confirms that the app's focused window and focused element are in that window, posts, and hands key back. This also covers another window or dialog of the app holding focus, and a LibreOffice that was never activated. When the switch cannot be confirmed the call is refused with `window_not_key` and no key is sent. A second window of the same app (Find & Replace, another document) is no longer `same_pid_keyboard_ambiguity`. When the menu route of a command key returns `background_unavailable` (the item is disabled while the app is in the background), the combo falls through to key events in that window only in LibreOffice, whose VCL handles its shortcuts from key events; in any other native app (Numbers, TextEdit) `hotkey` refuses it with `background_unavailable` and no key sent, with an escalation to `delivery_mode:"foreground"`. The exception is Save: a disabled Save of a file-backed document is saved in the background through its scripting interface when the driver may send the app Apple Events: Automation already granted, or, unless the daemon runs with `--no-automation-prompts`, allowed by the user at macOS's consent prompt within 30 s. Recipe: pass `window_id` on every call; go to the cell with Name Box navigation (`type_text` `A1\n`), type with `\n` and `\t`, read the cell back; run commands (Paste Special, Format, Save) with `invoke_menu({pid, window_id, path})` rather than clicking the menu bar. A `background_unavailable` refusal here means use `get_window_state` and act by element, not stop. Calc lists only the visible cells, so an address outside the view is a `not_found`: click the Name Box (the combo box named after the current cell), type the address and `\n`, then type the value. A sheet tab is an `AXRadioButton` without actions: switch with `press_key` `ctrl+pagedown` or `invoke_menu`. A `window_not_key` refusal now names the window that holds focus (Tip of the Day, Confirmation, Delete Contents): answer that dialog with its own `window_id`, then retry.
 
 ### Preview: export before resizing
 

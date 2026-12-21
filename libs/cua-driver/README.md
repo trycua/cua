@@ -1,6 +1,6 @@
 # Cua Driver
 
-Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS apps without stealing focus.
+Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS, Windows, and Linux apps without stealing focus.
 
 See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the modern
 stdio profile, legacy compatibility, bundled skill resources, and HTTP limits.
@@ -41,20 +41,16 @@ see the extension contract for the stable codes.
 
 ## Get Cua Driver
 
-**Get Cua Driver with Cua Spaces (recommended on a Mac).** Cua Spaces for Mac
-(macOS 26 or later) carries Cua Driver, runs it in the background, keeps it up
-to date and connects Claude Code and Codex to it. Download it from
-[cua.ai/download](https://cua.ai/download). Permissions are granted to Cua Spaces,
-and its Cua Driver page shows whether Cua Driver is running, with **Repair** and
-**Test now**. See [how the install works](https://cua.ai/docs/cua-driver/guides/cua-spaces).
-
-**Install Cua Driver on its own.** For Windows, Linux, older macOS, or if you
-don't want Cua Spaces:
+Install the standalone Cua Driver CLI on macOS 14+, Windows, or Linux (no Cua
+Spaces, no VM, and no sandbox needed):
 
 ```bash
 /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"   # macOS and Linux
 irm https://cua.ai/driver/install.ps1 | iex                       # Windows (PowerShell)
 ```
+
+Already using Cua Spaces on macOS 26+? Cua Spaces also bundles Cua Driver: see
+[Get Cua Driver with Cua Spaces](https://cua.ai/docs/cua-driver/guides/cua-spaces).
 
 ## Integration surfaces
 
@@ -71,23 +67,6 @@ The language packages are for client applications, not agents. They contain no
 language-native MCP facade and have no `/sdk`, `/mcp`, or `/native` public
 suffix. MCP remains implemented by the `cua-driver` executable as the
 runtime-neutral agent boundary.
-
-## Computer History macOS preview
-
-> **Deprecated.** Computer History is deprecated. It is off by default, agents are no longer told to call `history_status` or `history_query`, and both tools will be removed in the release after 26 Nov 2026. To remove stored data, run `cua-driver history delete --yes`.
-
-Nightly macOS builds can provide an opt-in, encrypted history of actions
-performed through Cua Driver. The preview stores a strict metadata allowlist,
-stays local, and exposes permission-gated `history_status` and `history_query`
-tools for read-only agent hydration. It never stores screenshots, typed text,
-clipboard contents, raw arguments or results, accessibility trees, paths,
-window titles, or URLs.
-
-See [Try the Computer History macOS
-preview](docs/computer-history-preview.md) for installation, lifecycle,
-inspection, deletion, and stable-channel return instructions. The [architecture
-and staged plan](docs/computer-history-architecture.md) defines the format,
-security boundary, release gates, and later NVIDIA OpenShell integration.
 
 ## Permission modes
 
@@ -213,7 +192,6 @@ Contributor documentation:
 - `docs/action-support.md` is the empirical platform behavior ledger.
 - `docs/test-harnesses-guide.md` explains fixture and runner ownership.
 - `docs/linux-desktop-validation.md` covers representative Linux sessions.
-- `docs/linux-support-completion-plan.md` preserves the historical Linux plan.
 
 ## Claude Code registration
 
@@ -223,12 +201,33 @@ Register the standard MCP server:
 claude mcp add --transport stdio cua-driver -- cua-driver mcp
 ```
 
-The old `--claude-code-computer-use-compat` flag has been removed, and
-`cua-driver` now exits with an error that names it. It had no effect on the
-tool surface, so delete it from older registrations and use the command above.
 There is no standalone `screenshot` tool. Use `get_window_state` for a window
 tree plus screenshot, `get_desktop_state` for a full-display screenshot, and
 `zoom` for a cropped region.
+
+### Text-only models
+
+Some model endpoints reject any request that carries an image, and one
+screenshot in the history ends the session. Start the server with
+`--text-only` for those models:
+
+```bash
+claude mcp add --transport stdio cua-driver -- cua-driver mcp --text-only
+```
+
+The MCP process then sends every tool that accepts `include_screenshot` a
+`false` value and replaces any image the driver still returns (for example
+from `zoom` or `get_desktop_state`) with a text note. Text, `snapshot_id`, and
+`element_token` values are unchanged, so the model works from the
+accessibility tree. `--text-only` cannot be combined with
+`CUA_DRIVER_MCP_ENVELOPES=1`.
+
+If the daemon stops or restarts, the standard stdio proxy keeps the MCP
+connection open. The next tool list or tool call reconnects using the same
+startup rules, including automatic launch of the installed app on standalone
+macOS. If reconnection fails, the request returns an error and a later request
+can try again. The proxy never replays an interrupted call. Refresh window
+state before using snapshot IDs or element tokens after a restart.
 
 ## macOS process identity and permissions
 

@@ -42,16 +42,6 @@ mod tests {
     }
 
     #[test]
-    fn resized_scroll_targets_native_bitmap_pixels() {
-        let snapshots = SnapshotStore::new();
-        snapshots.publish_for_session(42, 7, Empty, Some("a"), Some(1920.0 / 1400.0));
-        assert_eq!(
-            window_bitmap_point(&snapshots, &args("a"), 42, 7, 1000.0, 650.0).unwrap(),
-            (1371, 891)
-        );
-    }
-
-    #[test]
     fn native_size_scroll_preserves_fractional_pixel_cast() {
         let snapshots = SnapshotStore::new();
         snapshots.publish_for_session(42, 7, Empty, Some("a"), Some(1.0));

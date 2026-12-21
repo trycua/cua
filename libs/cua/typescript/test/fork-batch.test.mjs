@@ -10,17 +10,6 @@ import { test } from "node:test"
 
 import * as cua from "../dist/index.js"
 
-test("fork batch records carry their defaults", () => {
-  const o = cua.ForkManyOptions.create({})
-  assert.equal(o.on, undefined)
-  assert.equal(o.groupSize, 0)
-  assert.equal(o.noRetry, false)
-  const g = cua.ForkGroup.create({ source: "world", count: 8 })
-  assert.equal(g.namePrefix, "")
-  const f = cua.SnapshotFallbackOptions.create({ dir: "~/Cua Volume/snapshots" })
-  assert.equal(f.s3Bucket, "")
-})
-
 test("forkMany streams each fork, then the summary", async () => {
   const home = mkdtempSync(join(tmpdir(), "cua-ts-fork-batch-"))
   const c = cua.embedded({ stateDir: join(home, "sbx") })

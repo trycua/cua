@@ -3,14 +3,11 @@
 
 //! Per-daemon isolation from the developer's real per-user state.
 //!
-//! The driver resolves its own persistent state (Computer History admission,
-//! the `~/.cua-driver` config, telemetry markers, extension installs, release
+//! The driver resolves its own persistent state (config, telemetry markers, extension installs, release
 //! channel, libei restore tokens, ...) from `HOME`, the XDG base directories,
 //! and on Windows `LOCALAPPDATA` / `USERPROFILE`. A test-owned daemon that
 //! inherits those values reads whatever the developer's installed product left
-//! behind, so the same test can pass in CI and fail on a maintainer's machine
-//! (for example, a real `admission.json` that makes a debug daemon request
-//! History admission and exit before binding, #4094).
+//! behind, so the same test can pass in CI and fail on a maintainer’s machine.
 //!
 //! Isolation is deliberately limited to the locations the driver derives its
 //! own state from. Locations the operating system uses to discover installed

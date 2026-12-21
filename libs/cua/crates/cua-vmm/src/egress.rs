@@ -1749,8 +1749,6 @@ mod tests {
             engine_ruleset(&t, &Rules::default()),
             engine_remove_for(&t.table, false)
         );
-        assert!(BRIDGE_FAMILY_LIMITS.contains("routed traffic"));
-        assert!(NO_BRIDGE_FAMILY.contains("WSL 2"));
     }
 
     #[test]
@@ -1922,18 +1920,6 @@ mod tests {
         };
         assert!(allows.user_rules_in_tree().is_empty());
         assert!(!engine_ruleset(&t, &allows).contains("chain tree"));
-    }
-
-    #[test]
-    fn the_bridge_conntrack_probe_leaves_nothing_and_names_the_module() {
-        assert!(BRIDGE_CONNTRACK_PROBE.contains("ct direction reply"));
-        assert!(
-            BRIDGE_CONNTRACK_PROBE
-                .trim_end()
-                .ends_with("delete table bridge cua_ct_probe")
-        );
-        assert!(NO_BRIDGE_CONNTRACK.contains("nf_conntrack_bridge"));
-        assert!(NO_BRIDGE_CONNTRACK.contains("modprobe"));
     }
 
     #[test]

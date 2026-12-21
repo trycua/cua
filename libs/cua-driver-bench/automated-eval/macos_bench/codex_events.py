@@ -32,7 +32,6 @@ CUA_CLASSES = {
     "browser_pointer": "click",
     "get_window_state": "observe",
     "get_desktop_state": "observe",
-    "get_accessibility_tree": "observe",
     "get_browser_state": "observe",
     "list_windows": "observe",
     "list_apps": "observe",

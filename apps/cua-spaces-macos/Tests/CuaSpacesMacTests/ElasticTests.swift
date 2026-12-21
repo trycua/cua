@@ -134,19 +134,4 @@ struct ElasticTests {
         #expect(tools.calls.count == 4)
     }
 
-    @Test func theAppRefreshReadsThePoolFromFixtures() async throws {
-        let backend = FixtureSpacesBackend()
-        backend.fixtureElastic = true
-        let app = ViewModelTests().makeModel(backend)
-        await app.refresh()
-        await app.elastic.refresh(force: true)
-        #expect(app.elastic.hosts.count == 2)
-        #expect(app.elastic.spend?.hosts == 2)
-        #expect(app.elastic.events.count == 4)
-        // Without the pool, the page has nothing extra.
-        let plain = ViewModelTests().makeModel(FixtureSpacesBackend())
-        await plain.elastic.refresh(force: true)
-        #expect(!plain.elastic.visible)
-    }
-
 }

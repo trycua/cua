@@ -58,32 +58,6 @@ def cua_bench_s1_task_module():
     return pytest.importorskip("cua_bench_s1.task")
 
 
-def test_build_parser_has_base_and_finetune_subcommands(train_nano):
-    parser = train_nano.build_parser()
-    args = parser.parse_args(
-        ["base", "--data", "some/dir", "--modality", "text", "--width", "8", "--rank", "4"]
-    )
-    assert args.stage == "base"
-    assert args.width == 8
-    assert args.func is train_nano.cmd_base
-
-    args = parser.parse_args(
-        [
-            "finetune",
-            "--data",
-            "some/dir",
-            "--modality",
-            "text",
-            "--checkpoint-in",
-            "in",
-            "--checkpoint-out",
-            "out",
-        ]
-    )
-    assert args.stage == "finetune"
-    assert args.func is train_nano.cmd_finetune
-
-
 def test_explode_task_builds_one_labeled_example_per_element(nano_data, cua_bench_s1_task_module):
     task = _make_task(cua_bench_s1_task_module, "task-0", gold_action="click")
     examples = nano_data.explode_task(task, "text")

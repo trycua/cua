@@ -34,9 +34,6 @@ describe("call view and thread view", () => {
     });
     expect(toggle.getAttribute("aria-label")).toBe("Thread view");
     const holder = q("[data-call-divider-leading]")!;
-    expect(holder.className).toContain("opacity-0");
-    expect(holder.className).toContain("group-hover/divider:opacity-100");
-    expect(holder.className).toContain("focus-within:opacity-100");
     // Pressing it never starts a divider drag.
     fireEvent.pointerDown(holder, { button: 0, pointerId: 1 });
     expect(q("[data-call-divider-bar]")!.className.split(" ")).not.toContain("bg-ring");

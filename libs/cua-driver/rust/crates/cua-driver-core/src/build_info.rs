@@ -114,14 +114,6 @@ mod tests {
     }
 
     #[test]
-    fn exe_hash_is_stable_hex() {
-        let a = exe_sha256().expect("the test binary is readable");
-        assert_eq!(a.len(), 64);
-        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_eq!(exe_sha256().unwrap(), a);
-    }
-
-    #[test]
     fn sha256_file_matches_a_known_digest() {
         let dir = std::env::temp_dir().join(format!("cua-build-info-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

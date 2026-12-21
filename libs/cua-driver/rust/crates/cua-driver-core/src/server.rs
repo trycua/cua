@@ -21,6 +21,12 @@ use crate::tool::ToolRegistry;
 #[async_trait::async_trait]
 pub trait ToolProvider: Send + Sync {
     fn tools_list(&self) -> serde_json::Value;
+    /// Most providers synthesize their inventory, but an SDK adapter can
+    /// borrow the startup snapshot for call admission. Listing stays fresh.
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(self.tools_list())
+    }
+
     fn is_known_tool(&self, _name: &str) -> bool {
         true
     }
@@ -378,6 +384,7 @@ pub enum ToolOperation {
     BrowserBind,
     BrowserSnapshotDomRefsV1,
     BrowserSnapshotSemanticV2,
+    BrowserScreenshot,
     BrowserClickTrusted,
     BrowserClickDomEvent,
     BrowserTypeInsertText,
@@ -411,6 +418,7 @@ impl ToolOperation {
             Self::BrowserBind => "browser_bind",
             Self::BrowserSnapshotDomRefsV1 => "browser_snapshot_dom_refs_v1",
             Self::BrowserSnapshotSemanticV2 => "browser_snapshot_semantic_v2",
+            Self::BrowserScreenshot => "browser_screenshot",
             Self::BrowserClickTrusted => "browser_click_trusted",
             Self::BrowserClickDomEvent => "browser_click_dom_event",
             Self::BrowserTypeInsertText => "browser_type_insert_text",
@@ -442,14 +450,23 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
         args.and_then(|value| value.get(key))
             .and_then(serde_json::Value::as_str)
     };
-    match crate::tool::renamed_tool(tool_name).unwrap_or(tool_name) {
+    match tool_name {
         "page" => match string_arg("action") {
             Some("get_text") => ToolOperation::GetText,
             Some("query_dom") => ToolOperation::QueryDom,
             _ => ToolOperation::Other,
         },
         "get_browser_state" => {
-            if string_arg("target_id").is_some() {
+            // Observation runs before schema coercion, so a string "false"
+            // is the same request as the boolean.
+            let screenshot_only = match args.and_then(|value| value.get("include_snapshot")) {
+                Some(serde_json::Value::Bool(include)) => !include,
+                Some(serde_json::Value::String(text)) => text.trim().eq_ignore_ascii_case("false"),
+                _ => false,
+            };
+            if string_arg("target_id").is_some() && screenshot_only {
+                ToolOperation::BrowserScreenshot
+            } else if string_arg("target_id").is_some() {
                 match string_arg("snapshot_format") {
                     Some("semantic_v2") => ToolOperation::BrowserSnapshotSemanticV2,
                     None | Some("dom_refs_v1") => ToolOperation::BrowserSnapshotDomRefsV1,
@@ -953,25 +970,65 @@ async fn handle_request_inner(
     provider: &dyn ToolProvider,
     transport_session: Option<&str>,
 ) -> Response {
-    let era = match crate::mcp_wire::classify_request(&req) {
-        Ok(era) => era,
-        Err(response) => return response,
-    };
-    if req.method == "tools/call" {
-        if let Err(response) =
-            crate::mcp_wire::validate_tool_call(&req, id.clone(), era, &provider.tools_list())
-        {
-            return response;
-        }
+    match admit_request(req, id, provider) {
+        Ok(call) => call.dispatch(transport_session).await,
+        Err(response) => response,
     }
-    let method = req.method.clone();
-    let response =
-        if let Some(response) = crate::mcp_wire::handle_metadata_request(&req, id.clone()) {
+}
+
+/// The provider and immutable request stay together between admission,
+/// observation and dispatch. An adapter cannot swap in a different call.
+pub struct AdmittedRequest<'a> {
+    request: Request,
+    id: serde_json::Value,
+    era: crate::mcp_wire::ProtocolEra,
+    provider: &'a dyn ToolProvider,
+}
+
+pub fn admit_request(
+    request: Request,
+    id: serde_json::Value,
+    provider: &dyn ToolProvider,
+) -> Result<AdmittedRequest<'_>, Response> {
+    let era = crate::mcp_wire::classify_request(&request)?;
+    if request.method == "tools/call" {
+        crate::mcp_wire::validate_tool_call(
+            &request,
+            id.clone(),
+            era,
+            &provider.admission_inventory(),
+        )?;
+    }
+    Ok(AdmittedRequest {
+        request,
+        id,
+        era,
+        provider,
+    })
+}
+
+impl AdmittedRequest<'_> {
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    pub async fn dispatch(self, transport_session: Option<&str>) -> Response {
+        let Self {
+            request,
+            id,
+            era,
+            provider,
+        } = self;
+        let method = request.method.clone();
+        let response = if let Some(response) =
+            crate::mcp_wire::handle_metadata_request(&request, id.clone())
+        {
             response
         } else {
-            dispatch_request(req, id, provider, transport_session, era).await
+            dispatch_request(request, id, provider, transport_session, era).await
         };
-    crate::mcp_wire::finish_response(era, &method, response)
+        crate::mcp_wire::finish_response(era, &method, response)
+    }
 }
 
 async fn dispatch_request(
@@ -992,6 +1049,9 @@ async fn dispatch_request(
             Err(e) => Response::error(id, -32602, format!("Invalid params: {e}")),
             Ok(mut call) => {
                 crate::tool_args::sanitize_reserved_args(&mut call.args);
+                // Authorization and dispatch see the integer window id a
+                // decimal-string argument names (#5617).
+                cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
                 if let Err(error) = authorize_tool_call(&call.name, &call.args) {
                     return Response::ok(
                         id,
@@ -1844,19 +1904,26 @@ mod observation_tests {
     }
 
     #[test]
-    fn observer_enum_labels_are_fixed() {
-        assert_eq!(DurationBucket::Under10Ms.as_str(), "lt_10ms");
-        assert_eq!(DurationBucket::Ms5000OrMore.as_str(), "gte_5000ms");
-        assert_eq!(OutputType::Empty.as_str(), "empty");
-        assert_eq!(OutputSizeBucket::MiB1OrMore.as_str(), "gte_1mib");
-        assert_eq!(ToolErrorClass::TransportError.as_str(), "transport_error");
+    fn screenshot_only_browser_reads_have_their_own_operation() {
+        use serde_json::{json, Value};
+        for include_snapshot in [json!(false), json!("false"), json!(" FALSE ")] {
+            let args = json!({"target_id": "bt-1", "tab_id": "tab-1", "include_snapshot": include_snapshot});
+            assert_eq!(
+                tool_operation("get_browser_state", Some(&args)),
+                ToolOperation::BrowserScreenshot
+            );
+        }
+        for include_snapshot in [json!(true), json!("true"), Value::Null] {
+            let args = json!({"target_id": "bt-1", "tab_id": "tab-1", "include_snapshot": include_snapshot});
+            assert_eq!(
+                tool_operation("get_browser_state", Some(&args)),
+                ToolOperation::BrowserSnapshotDomRefsV1
+            );
+        }
+        let bind = json!({"pid": 1, "window_id": 2, "include_snapshot": false});
         assert_eq!(
-            ToolRefusalCode::BrowserConsentRevoked.as_str(),
-            "browser_consent_revoked"
-        );
-        assert_eq!(
-            ToolOperation::BrowserSnapshotSemanticV2.as_str(),
-            "browser_snapshot_semantic_v2"
+            tool_operation("get_browser_state", Some(&bind)),
+            ToolOperation::BrowserBind
         );
     }
 }

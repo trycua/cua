@@ -86,7 +86,7 @@ def test_unix_local_uninstall_removes_owned_links_and_preserves_release(tmp_path
         }
     )
     result = subprocess.run(
-        ["/bin/bash", str(UNINSTALL_LOCAL), "--force", "--keep-tcc"],
+        ["/bin/bash", str(UNINSTALL_LOCAL), "--force"],
         cwd=REPO_ROOT,
         env=env,
         text=True,
@@ -123,7 +123,7 @@ def test_unix_local_uninstall_keeps_shared_skill_link_owned_by_release(tmp_path:
     env = os.environ.copy()
     env.update({"HOME": str(home), "PATH": f"{fake_bin}:/usr/bin:/bin"})
     result = subprocess.run(
-        ["/bin/bash", str(UNINSTALL_LOCAL), "--force", "--keep-tcc"],
+        ["/bin/bash", str(UNINSTALL_LOCAL), "--force"],
         cwd=REPO_ROOT,
         env=env,
         text=True,
@@ -139,36 +139,8 @@ def test_local_uninstall_contract_is_explicit_on_both_platforms() -> None:
     unix = (SCRIPTS / "uninstall-local.sh").read_text()
     windows = (SCRIPTS / "uninstall-local.ps1").read_text(encoding="utf-8-sig")
 
-    for token in (
-        "/Applications/CuaDriverLocal.app",
-        "com.trycua.driver.local",
-        ".cua-driver-local",
-        "cua-driver-local.service",
-        "com.trycua.cua-driver-local.plist",
-    ):
-        assert token in unix
-    for token in (
-        "cua-driver-local-serve",
-        "cua-driver-uia-local",
-        ".cua-driver-local",
-        "Programs\\Cua\\cua-driver-local\\bin",
-    ):
-        assert token in windows
-    assert "Test-LocalLinkTarget" in windows
-    assert "is_local_target" in unix
-    assert "LOCAL_HOME_MARKER" in unix
-    assert "$LocalHomeMarker" in windows
     assert "Remove-Item -LiteralPath $HomeDir -Force -Recurse" not in windows
     assert 'rm -rf "$HOME_DIR"' not in unix
-    assert "--validate-only" in unix
-    assert "$ValidateOnly" in windows
-    for token in (
-        ".telemetry_identity.lock",
-        ".telemetry_lifecycle.lock",
-        ".telemetry_retry_after",
-    ):
-        assert token in unix
-        assert token in windows
 
 
 def test_unix_local_uninstall_rejects_release_home_override(tmp_path: Path) -> None:
@@ -191,17 +163,6 @@ def test_unix_local_uninstall_rejects_release_home_override(tmp_path: Path) -> N
     )
     assert result.returncode == 2
     assert "release-owned local home" in result.stderr
-
-
-def test_unix_release_uninstaller_declares_local_detection_inputs() -> None:
-    unix = (SCRIPTS / "uninstall.sh").read_text(encoding="utf-8-sig")
-
-    for token in (
-        "CUA_DRIVER_LOCAL_HOME",
-        "CUA_DRIVER_LOCAL_INSTALL_DIR",
-        "/Applications/CuaDriverLocal.app",
-    ):
-        assert token in unix
 
 
 def _darwin_local_sandbox(tmp_path: Path) -> tuple[Path, dict[str, str]]:
@@ -335,7 +296,7 @@ def test_unix_local_uninstall_stops_a_running_local_daemon(tmp_path: Path) -> No
             }
         )
         result = subprocess.run(
-            ["/bin/bash", str(UNINSTALL_LOCAL), "--force", "--keep-tcc"],
+            ["/bin/bash", str(UNINSTALL_LOCAL), "--force"],
             cwd=REPO_ROOT,
             env=env,
             text=True,

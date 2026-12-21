@@ -264,7 +264,7 @@ impl Tool for ScrollTool {
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
                     "x":{"type":"number","description":"Window-local screenshot-pixel X of the scroll target. Pass with y and without element_token."},
                     "y":{"type":"number","description":"Window-local screenshot-pixel Y of the scroll target. Pass with x and without element_token."},
-                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for get_desktop_state screen coordinates. Default \"window\"."},
+                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for get_desktop_state screen coordinates; it always uses the real pointer, so it refuses an explicit delivery_mode \"background\" (omit delivery_mode or pass \"foreground\"). Default \"window\"."},
                     "coordinate_frame": coordinate_frame_schema(),
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
@@ -487,11 +487,6 @@ impl Tool for ScrollTool {
             }
         }
 
-        if !isolated_background {
-            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
-                return refusal;
-            }
-        }
         if let Some(element) = token.clone() {
             let idx = element.index;
             // WebKitGTK acknowledges the AT-SPI scroll action without moving
@@ -527,6 +522,13 @@ impl Tool for ScrollTool {
                     }
                     Ok(Err(_)) => {}
                 }
+            }
+        }
+        // The AT-SPI element route above is focus-free, as click's is; the
+        // Chromium refusal guards only the raw pointer and wheel input below.
+        if !isolated_background {
+            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
+                return refusal;
             }
         }
         if hyprland_foreground(delivery) {
@@ -830,7 +832,7 @@ impl Tool for ScrollTool {
                     )
                     .map(|(value, _report)| value)
                 } else {
-                    x11_scroll()
+                    crate::input::focus_guard::guarded(Some(pid), x11_scroll).map(|((), _)| ())
                 }
             },
         )

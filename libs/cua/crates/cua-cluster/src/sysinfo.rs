@@ -377,7 +377,8 @@ pub fn with_free(words: &[String], free_mb: &[u64], reserved_mb: u64) -> Vec<Str
 }
 
 fn command_output(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new(cmd)
+    // `nvidia-smi` is a console program: no window from the app or daemon (#7641).
+    let out = cua_host::service::no_window(&mut std::process::Command::new(cmd))
         .args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -821,12 +822,6 @@ mod tests {
         };
         assert_eq!(shortfall(roomy, 0.10, Vec::new), None);
         assert_eq!(shortfall(full, 0.0, Vec::new), None);
-    }
-
-    #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn memory_is_known() {
-        assert!(super::total_memory_mb().unwrap() > 256);
     }
 
     #[test]

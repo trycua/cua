@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.11.0](https://github.com/trycua/cua/compare/lume-v0.10.0...lume-v0.11.0) (2026-12-12)
+
+
+### Features
+
+* **lume:** forward guest vsock ports to host Unix sockets (--vsock-unix) ([#9501](https://github.com/trycua/cua/issues/9501)) ([da36fa6](https://github.com/trycua/cua/commit/da36fa6bf8adc8d20b4c3b11ff168fa1d47afd99))
+
+## [0.10.0](https://github.com/trycua/cua/compare/lume-v0.9.0...lume-v0.10.0) (2026-12-08)
+
+
+### Features
+
+* **lume:** add --audio-device host|null-output|none to lume run ([#9290](https://github.com/trycua/cua/issues/9290)) ([521fd29](https://github.com/trycua/cua/commit/521fd29aba0223741e193e36ee610316fda0d6f1))
+
 ## [0.9.0](https://github.com/trycua/cua/compare/lume-v0.8.0...lume-v0.9.0) (2026-11-24)
 
 

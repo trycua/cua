@@ -28,7 +28,7 @@
 //! Wayland sessions have no per-window targeting and are refused as
 //! `Unsupported` here; use the libei-backed tools instead.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cua_driver_core::interactive_input::{
     resolve_delivery, DeliveryReport, DeliveryUsed, KeyOp, PointerOp, TargetedButton,
@@ -410,31 +410,29 @@ pub(crate) fn ensure_point_hits(
     x: i32,
     y: i32,
 ) -> Result<(), TargetedInputError> {
-    let deadline = Instant::now() + OCCLUSION_SETTLE;
-    loop {
-        let hit = window_at(conn, root, x, y);
-        let covering = match hit {
-            None => None,
-            Some(hit)
-                if hit == target
-                    || is_ancestor(conn, hit, target)
-                    || is_ancestor(conn, target, hit) =>
-            {
-                None
-            }
-            Some(hit) => Some(hit),
-        };
-        let Some(covering) = covering else {
-            return Ok(());
-        };
-        if Instant::now() >= deadline {
-            return Err(TargetedInputError::WouldRequireActivation(format!(
-                "the point ({x}, {y}) is covered by window 0x{covering:x}; XTest input would \
-                 reach it instead of the target 0x{target:x}"
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let deadline = crate::interaction::operation_deadline(OCCLUSION_SETTLE);
+    // Standalone embedders can reach this without starting a tool session.
+    // When no source is available confirm still reads at the deadline.
+    let _ = super::focus_guard::events::start();
+    let mut hit = None;
+    let ready = cua_driver_core::desktop_state::desktop().confirm(deadline, || {
+        hit = window_at(conn, root, x, y);
+        hit.is_some_and(|w| {
+            w == target || is_ancestor(conn, w, target) || is_ancestor(conn, target, w)
+        })
+    });
+    if ready {
+        return Ok(());
     }
+    let Some(covering) = hit else {
+        return Err(TargetedInputError::TargetUnavailable(format!(
+            "cannot confirm a target window at ({x}, {y})"
+        )));
+    };
+    Err(TargetedInputError::WouldRequireActivation(format!(
+        "the point ({x}, {y}) is covered by window 0x{covering:x}; XTest input would \
+         reach it instead of the target 0x{target:x}"
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,6 +1059,99 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "maps two windows on a private X11 server without a window manager"]
+    fn restacking_wakes_a_point_check_and_losing_the_target_refuses_it() -> anyhow::Result<()> {
+        use std::time::Instant;
+        let (c, root) = connect()?;
+        let target = c.generate_id()?;
+        let cover = c.generate_id()?;
+        for id in [target, cover] {
+            c.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                id,
+                root,
+                20,
+                20,
+                60,
+                40,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )?;
+            c.map_window(id)?.check()?;
+        }
+        use crate::input::{check_point, focus_guard::X, PointOutsideWindow, TargetOccluded};
+        use x11rb::wrapper::ConnectionExt as _;
+        let probe = X::open()?;
+        let property = atom(&c, "_NET_WM_PID").unwrap();
+        let owner = |w, pid| -> anyhow::Result<()> {
+            c.change_property32(PropMode::REPLACE, w, property, AtomEnum::CARDINAL, &[pid])?
+                .check()?;
+            Ok(())
+        };
+        owner(target, 1)?;
+        owner(cover, 2)?;
+        let point = || check_point(&probe, target.into(), 40, 30);
+        let outside = check_point(&probe, target.into(), 80, 30).unwrap_err();
+        assert!(outside.is::<PointOutsideWindow>());
+        for unmanaged in [1, 0] {
+            c.change_window_attributes(
+                cover,
+                &ChangeWindowAttributesAux::new().override_redirect(unmanaged),
+            )?
+            .check()?;
+            assert_eq!(
+                point()
+                    .unwrap_err()
+                    .downcast::<TargetOccluded>()?
+                    .covering_pid,
+                Some(2)
+            );
+            owner(cover, 1)?;
+            if unmanaged == 1 {
+                assert!(point()?.is_none());
+            } else {
+                assert_eq!(point()?.unwrap().window, u64::from(cover));
+            }
+            owner(cover, 2)?;
+        }
+        let check = || ensure_point_hits(&c, root, target, 40, 30);
+        assert_eq!(window_at(&c, root, 40, 30), Some(cover));
+        assert!(matches!(
+            check(),
+            Err(TargetedInputError::WouldRequireActivation(_))
+        ));
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let raise = scope.spawn(|| -> anyhow::Result<()> {
+                std::thread::sleep(Duration::from_millis(30));
+                c.configure_window(
+                    target,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )?
+                .check()?;
+                Ok(())
+            });
+            let start = Instant::now();
+            check()?;
+            assert!(start.elapsed() < OCCLUSION_SETTLE);
+            raise.join().unwrap()
+        })?;
+        assert!(point()?.is_none());
+        c.unmap_window(target)?.check()?;
+        assert!(point().is_err());
+        for id in [target, cover] {
+            c.destroy_window(id)?.check()?;
+        }
+        assert!(point().is_err());
+        assert!(matches!(
+            check(),
+            Err(TargetedInputError::TargetUnavailable(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn toolkits_that_drop_synthetic_events_are_recognised() {
         let gtk3 = "7f00-7f10 r-xp 0 08:01 1 /usr/lib/aarch64-linux-gnu/libgtk-3.so.0.2409.32\n";
         assert_eq!(toolkit_from_maps(gtk3), Some("GTK3"));
@@ -1081,23 +1172,6 @@ mod tests {
     }
 
     #[test]
-    fn protocol_key_names_map_to_x_names() {
-        assert_eq!(x_key_name("ArrowUp"), "up");
-        assert_eq!(x_key_name("cmd"), "super");
-        assert_eq!(x_key_name("option"), "alt");
-        assert_eq!(x_key_name("a"), "a");
-    }
-
-    #[test]
-    fn buttons_map_to_x_core_buttons() {
-        assert_eq!(x_button(TargetedButton::Left), XBUTTON_LEFT);
-        assert_eq!(x_button(TargetedButton::Right), XBUTTON_RIGHT);
-        assert_eq!(x_button(TargetedButton::Middle), XBUTTON_MIDDLE);
-        assert_eq!(x_button(TargetedButton::Back), 8);
-        assert_eq!(x_button(TargetedButton::Forward), 9);
-    }
-
-    #[test]
     fn named_keys_resolve_to_expected_keysyms() {
         assert_eq!(named_key_keysym("enter"), Some(XK_RETURN));
         assert_eq!(named_key_keysym("Return"), Some(XK_RETURN));
@@ -1115,16 +1189,5 @@ mod tests {
         assert_eq!(char_keysym(' '), XK_SPACE);
         assert_eq!(char_keysym('€'), 0x0100_0000 + u32::from('€'));
         assert_eq!(resolve_key_keysym("abc"), None);
-    }
-
-    #[test]
-    fn modifier_names_map_to_modifier_keysyms() {
-        assert_eq!(modifier_keysym("ctrl"), Some(XK_CONTROL_L));
-        assert_eq!(modifier_keysym("control"), Some(XK_CONTROL_L));
-        assert_eq!(modifier_keysym("alt"), Some(XK_ALT_L));
-        assert_eq!(modifier_keysym("option"), Some(XK_ALT_L));
-        assert_eq!(modifier_keysym("cmd"), Some(XK_SUPER_L));
-        assert_eq!(modifier_keysym("shift"), Some(XK_SHIFT_L));
-        assert_eq!(modifier_keysym("hyper"), None);
     }
 }

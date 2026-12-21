@@ -353,7 +353,7 @@ pub fn daemon_json() -> String {
         "default-address-pools": [{"base": wsl::ADDRESS_POOL, "size": 24}],
         "default-runtime": "runsc",
         "runtimes": {
-            "runsc": {"path": "/usr/local/bin/runsc", "runtimeArgs": ["--allow-suid"]},
+            "runsc": {"path": "/usr/local/bin/runsc", "runtimeArgs": ["--allow-suid", "--overlay2=none", "--host-uds=create"]},
             "cua-runsc": {"path": "/usr/local/lib/cua/cua-runsc", "runtimeArgs": ["--allow-suid"]}
         },
         "log-driver": "local",
@@ -1162,6 +1162,16 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&daemon_json()).unwrap();
         assert_eq!(v["default-runtime"], "runsc");
         assert_eq!(v["runtimes"]["runsc"]["path"], "/usr/local/bin/runsc");
+        // A container Space's files survive stop and start; the memory
+        // checkpoint wrapper keeps gVisor's overlay.
+        assert_eq!(
+            v["runtimes"]["runsc"]["runtimeArgs"],
+            serde_json::json!(["--allow-suid", "--overlay2=none", "--host-uds=create"])
+        );
+        assert_eq!(
+            v["runtimes"]["cua-runsc"]["runtimeArgs"],
+            serde_json::json!(["--allow-suid"])
+        );
         assert_eq!(v["bip"], wsl::BRIDGE_CIDR);
         assert_eq!(v["default-address-pools"][0]["base"], wsl::ADDRESS_POOL);
     }
@@ -1272,9 +1282,6 @@ mod tests {
         assert_eq!(a[a.len() - 2], "127.0.0.1:40123");
         assert_eq!(a[a.len() - 1], "cua@10.232.0.2");
         assert!(a.contains(&"-T".to_string()));
-        // The script prints one line of numbers a second, from docker-proxy only.
-        assert!(PORTS_SCRIPT.contains("docker-proxy"));
-        assert!(PORTS_SCRIPT.contains("sleep 1"));
     }
 
     #[test]
@@ -1331,7 +1338,6 @@ mod tests {
             "New-NetNat -Name 'cua-runtime' -InternalIPInterfaceAddressPrefix 10.232.0.0/24"
         ));
         assert!(own.contains("-SwitchName 'cua-runtime'"));
-        assert!(ip_script().contains("Get-NetNeighbor"));
         assert!(probe_script().contains(&vm_name()));
     }
 }

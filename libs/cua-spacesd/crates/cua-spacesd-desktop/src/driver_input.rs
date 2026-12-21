@@ -254,27 +254,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn policies_map_to_driver_delivery() {
-        assert_eq!(interactive_mode(SessionPolicy::ViewOnly), None);
-        assert_eq!(
-            interactive_mode(SessionPolicy::BackgroundOnly),
-            Some(drv::InteractiveDeliveryMode::Background)
-        );
-        assert_eq!(
-            interactive_mode(SessionPolicy::AllowActivation),
-            Some(drv::InteractiveDeliveryMode::PersistentForeground)
-        );
-        assert_eq!(
-            targeted_delivery(SessionPolicy::BackgroundOnly),
-            drv::TargetedDelivery::Background
-        );
-        assert_eq!(
-            targeted_delivery(SessionPolicy::AllowActivation),
-            drv::TargetedDelivery::Foreground
-        );
-    }
-
-    #[test]
     fn protocol_events_map_to_driver_events() {
         let batch = InteractiveInputBatch {
             session_id: cua_media_protocol::WindowSessionId(String::new()),
@@ -318,25 +297,6 @@ mod tests {
         };
         assert_eq!(
             driver_batch(&unknown).unwrap_err().code,
-            ProviderErrorCode::Unsupported
-        );
-    }
-
-    #[test]
-    fn driver_errors_keep_their_meaning() {
-        assert_eq!(
-            interactive_error(drv::InteractiveInputError::WouldRequireActivation(
-                "x".into()
-            ))
-            .code,
-            ProviderErrorCode::WouldRequireActivation
-        );
-        assert_eq!(
-            targeted_error(drv::TargetedInputError::WouldRequireActivation("x".into())).code,
-            ProviderErrorCode::WouldRequireActivation
-        );
-        assert_eq!(
-            targeted_error(drv::TargetedInputError::Unsupported("x".into())).code,
             ProviderErrorCode::Unsupported
         );
     }

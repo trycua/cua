@@ -87,7 +87,7 @@ fn first_snapshot_after_launch(launch: usize) {
         serde_json::json!({
             "pid": pid,
             "window_id": window_id,
-            "capture_mode": "ax",
+
             "timeout_ms": 10_000
         }),
     );

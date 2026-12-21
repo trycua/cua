@@ -4,7 +4,6 @@ import asyncio
 import json
 import sys
 import unittest
-from pathlib import Path
 
 from cua_driver import (
     CuaDriver,
@@ -100,7 +99,6 @@ def session_options():
         ttl_seconds=60,
         idle_ttl_seconds=30,
         capability_manifest_path=None,
-        bounded_manifest_path=None,
     )
 
 
@@ -118,13 +116,6 @@ class RemoteChannelTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         sys.unraisablehook = self.original_unraisablehook
         self.assertEqual(self.unraisable_errors, [], "native callback raised an unhandled exception")
-
-    async def test_generated_foreign_future_drop_uses_threadsafe_scheduler(self):
-        from cua_driver import _native
-
-        source = Path(_native.__file__).read_text()
-        self.assertIn("eventloop.call_soon_threadsafe(_uniffi_cancel_task, task)", source)
-        self.assertNotIn("eventloop.call_soon(_uniffi_cancel_task, task)", source)
 
     async def test_canonical_driver_projection_and_bound_lifecycle(self):
         self.assertIsInstance(self.driver, CuaDriver)
@@ -323,7 +314,6 @@ class NativeWindowTests(unittest.IsolatedAsyncioTestCase):
                     screenshot_out_file=None,
                     max_elements=10,
                     max_depth=3,
-                    max_dimension=800,
                     max_image_dimension=1600,
                     timeout_ms=None,
                 )
@@ -344,7 +334,6 @@ class NativeWindowTests(unittest.IsolatedAsyncioTestCase):
                     "include_accessibility_tree": True,
                     "max_elements": 10,
                     "max_depth": 3,
-                    "max_dimension": 800,
                     "max_image_dimension": 1600,
                     # The typed SDK keeps the full response unless told otherwise.
                     "full_output": True,

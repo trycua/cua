@@ -18,11 +18,17 @@ running daemon. Apps that use `CuaDriver.create()` do not.
 <Tabs items={['macOS', 'Windows', 'Linux']}>
   <Tab value="macOS">
 
-Save a LaunchAgent at `~/Library/LaunchAgents/com.trycua.cua-driver.plist`
-(from a repo checkout, `bash libs/cua-driver/scripts/install-local.sh --autostart`
-writes it for you):
+For the release app, run this once in your macOS desktop session. It creates
+a per-user LaunchAgent and refuses to overwrite an existing file. Customize
+the `serve` arguments and environment before running it. The example disables
+Automation prompts and sets the keyboard gap.
 
-```xml skip="host-install"
+```bash skip="host-install"
+(
+  set -eC
+  umask 077
+  mkdir -p "$HOME/Library/LaunchAgents"
+  cat > "$HOME/Library/LaunchAgents/com.trycua.cua-driver.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -34,21 +40,46 @@ writes it for you):
   <array>
     <string>/Applications/CuaDriver.app/Contents/MacOS/cua-driver</string>
     <string>serve</string>
+    <string>--no-automation-prompts</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CUA_DRIVER_KEY_GAP_MS</key>
+    <string>7</string>
+  </dict>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
 </dict>
 </plist>
+PLIST
+)
 ```
+
+To authorize attachment to an existing browser profile at **every** start,
+add `<string>--grant</string>` and `<string>existing-profile</string>` as two
+entries after `serve`. Only add grants you intend to keep. Put other launch
+settings such as `CUA_DRIVER_FAST_PATH` in `EnvironmentVariables`.
+
+Stop any manually started daemon with `cua-driver stop`, then load the job:
 
 ```bash skip="host-install"
-launchctl load ~/Library/LaunchAgents/com.trycua.cua-driver.plist
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.trycua.cua-driver.plist"
 ```
 
-The LaunchAgent daemon is attributed to `com.trycua.driver`, so its grants
-persist across reboots.
+To change settings, run `launchctl bootout "gui/$(id -u)/com.trycua.cua-driver"`,
+edit the file and repeat the bootstrap command. To disable autostart, boot
+out the job and move the file out of `~/Library/LaunchAgents`. The local
+development installer manages a separate `com.trycua.cua-driver-local` job.
+
+When the daemon is down, `cua-driver mcp` and `cua-driver permissions grant`
+start this LaunchAgent rather than a second daemon, so the daemon keeps the
+agent's `serve` arguments. While the plist is installed but unloaded, they stop
+and print the `launchctl load` command instead, so an agent you unloaded stays
+off.
 
   </Tab>
   <Tab value="Windows">
@@ -103,7 +134,8 @@ cua-driver status
 cua-driver stop
 ```
 
-`stop` ends the daemon; the autostart entry brings it back at the next logon.
+`stop` ends the daemon. With the macOS `KeepAlive` setting above, launchd
+starts it again immediately with the same arguments and environment.
 
 ### Pin a permission mode
 
@@ -178,10 +210,11 @@ cua-driver update --apply
 ```
 
 `check-update` only checks (`--json` for scripts, `--no-cache` to skip the
-1-hour cache); `update --apply` runs the canonical installer. Then restart the
-daemon with your usual start command (`cua-driver permissions grant`,
-`cua-driver autostart kick`, or `cua-driver serve`), keeping any mode flags. The
-same check is the `check_for_update` MCP tool.
+1-hour cache). The `check_for_update` MCP tool runs the same check.
+`update --apply` runs the canonical installer. On macOS it reloads the active
+LaunchAgent above with its saved arguments and environment. An unloaded job
+stays unloaded. For other setups, restart the daemon with your usual start
+command, keeping any mode flags and environment settings.
 
 The check reads the version the installer itself would install, so it agrees
 with `curl -fsSL https://cua.ai/driver/install.sh | bash`, and it does not spend
@@ -209,6 +242,11 @@ update and channel commands refuse with pacman guidance (builds with
 The Cua Driver inside Cua Spaces for Mac updates with the app. Its update and
 channel commands refuse and point to **Cua Spaces > Check for Updates…**, so a
 second standalone driver is never installed beside it.
+
+The Cua Driver inside the `cua-driver` Python package updates with pip:
+`python -m pip install --upgrade cua-driver`. Its update and channel commands
+refuse and print that command. If you also use the standalone installer, the copy
+that comes first on your `PATH` is the one that runs.
 
 ### Before updating to 0.35
 
@@ -382,8 +420,7 @@ agent does (click, type, press keys, scroll, drag), and no ripple or bounce. Eac
 - `cursor.motion.effects.glow`, `.ripple` and `.squish`: a glow while it moves,
   a ring on each click, and a small press on each click.
 
-For example, `cua-driver config set cursor.halo off`. The old `cursor.marks`
-setting is retired: it is still accepted, but it does nothing.
+For example, run `cua-driver config set cursor.halo off` to disable the glow.
 
 The cursor shows its session name when you hover over it, or while two or more
 agent cursors are on screen, and never while it moves. The `cursor.badges`
@@ -404,8 +441,10 @@ cua-driver get_agent_cursor_state '{"session":"research"}'
 `set_agent_cursor_enabled` hides or shows it; `set_agent_cursor_motion` tunes
 movement: `style` picks the trajectory (`signature_arc` by default, or
 `spring_settle`, `magnetic`, `comet_swoop`, `adaptive`, `classic`), `timing`
-picks `native`, `fitts`, or `fixed`, and `effects` turns the trail, glow,
-magnet, ripple, and squish on or off. The shell shortcut is
+picks `steady` (default), `relaxed`, `calm`, `native`, `fitts`, `deliberate`, or
+`fixed`, and `effects` turns the trail, glow, magnet, ripple, and squish on or
+off. Cursor motion runs asynchronously and retargets smoothly without stalling
+input dispatch. The shell shortcut is
 `cua-driver cursor motion --session research --style comet_swoop`. Labels longer than 28 characters are shortened.
 
 A custom theme is a dotLottie archive with a `cua/theme.json` manifest
@@ -508,99 +547,12 @@ cua-driver recording render \
 ```
 
 The renderer zooms around each recorded action; `--scale` sets the strength
-and `--no-zoom` gives a plain render. All options:
+and `--no-zoom` gives a plain render. `--fast-forward` keeps each action and
+the 1.5 s after it at real speed and squeezes each idle stretch between
+actions into 0.6 s, labelled with how long it really took (`+18 s`). The
+labels need an ffmpeg built with the `drawtext` filter. All options:
 [`cua-driver recording`](/cua-driver/reference/cli) and the
 [recording tools](/cua-driver/reference/mcp-tools).
-
-## Computer History
-
-<Callout type="warn">
-  Computer History is deprecated. It is off by default, agents are no longer told to call `history_status` or `history_query`, and both tools will be removed in the release after 26 Nov 2026. To remove stored data, run `cua-driver history delete --yes`.
-</Callout>
-
-Computer History keeps an encrypted local record of actions performed through
-Cua Driver, so an agent can pick up where a previous run stopped. It is an
-opt-in preview in nightly builds (see [Channels](#channels)) on macOS, Windows, and Linux, and
-records nothing outside Cua-mediated actions.
-
-```bash test="cli-shape" id="cua-driver-history-enable"
-cua-driver channel set nightly
-cua-driver update --apply
-cua-driver history enable
-cua-driver history status
-```
-
-`enable` creates a key in the macOS Keychain, Windows Credential Manager, or
-Linux Secret Service (which must be unlocked; there is no plaintext fallback)
-and starts capture. Defaults: 7-day retention, 100 MiB quota, no network I/O.
-
-| Command | Effect |
-| --- | --- |
-| `cua-driver history list 50` | Newest 50 events. Add `--json` for scripts. |
-| `cua-driver history show 42` | One event by sequence number. |
-| `cua-driver history pause` / `resume` / `disable` | Stop or restart capture; existing history is kept. |
-| `cua-driver history delete --yes` | Destroy the key and the encrypted store. |
-
-```bash test="cli-shape" id="cua-driver-history-list"
-cua-driver history list 50
-cua-driver history show 42
-cua-driver history pause
-cua-driver history resume
-cua-driver history delete --yes
-```
-
-History stores timestamps, opaque IDs, capability names, app identity, and
-fixed outcome categories. It never stores screenshots, typed text,
-keystrokes, clipboard, tool arguments or results, accessibility trees, file
-paths, window titles, or URLs. Deleting destroys the key; it cannot erase
-backups or snapshots of the ciphertext.
-
-### Let an agent read history
-
-A runtime that admits the preview exposes two read-only tools:
-`history_status` (capability `history.status`) and `history_query`
-(`history.query`, at most 200 events, filters `limit`, `session_id`,
-`since_sequence`, `until_sequence`). Every call passes the normal
-[permission stack](/cua-driver/guides/permissions); a bounded manifest must
-name both:
-
-```yaml test="config" id="yaml-config"
-version: 3
-expires_after: 1h
-idle_timeout: 10m
-resources:
-  computer_history:
-    operations:
-      - status
-      - query
-allow:
-  tools:
-    - history_status
-    - history_query
-```
-
-Having the tools does not make a model use them. For "continue" or "what did I
-do" requests, give the agent a trusted instruction (or run the
-status-then-query preflight in your host) to check history first, treat events
-as metadata, and verify current state before acting. A query that returns
-events appends an encrypted access record. Agents cannot enable, pause,
-delete, or export history.
-
-| Error | Fix |
-| --- | --- |
-| `history_preview_not_admitted` | Restart a development daemon with `cua-driver serve --experimental-history`. |
-| `history_key_locked`, `history_key_unavailable` | Unlock the login keychain or start a Secret Service. |
-| `history_quota_reached` | Delete history; the action that hit the limit still ran. |
-| `history_storage_corrupt` | `cua-driver history delete --yes`, then enable again. |
-
-The event schema (CloudEvents 1.0, `urn:cua-driver:schema:history-event:v0`)
-and storage profile are specified in the
-[agent integration RFC](https://github.com/trycua/cua/blob/main/libs/cua-driver/docs/computer-history-agent-integration-rfc.md).
-
-<Callout type="info">
-  To return to stable: `cua-driver history disable`, `cua-driver channel set stable`,
-  `cua-driver update --apply`. History is kept unless you delete it.
-</Callout>
 
 ## Telemetry
 
@@ -618,7 +570,10 @@ cua-driver telemetry reset-id
 process. The switches every Cua program shares also turn it off:
 `DO_NOT_TRACK=1`, `CUA_TELEMETRY=0` and `cua telemetry off` (see
 [Telemetry and privacy](/cua-sdk/concepts/telemetry)). `inspect` builds an event locally without sending it; `reset-id`
-creates a new installation ID (`uninstall --purge` removes local state).
+creates a new installation ID. The uninstaller keeps your ID and preferences
+by default. To delete them and any local history files saved by older releases,
+pass `--purge` on Linux or macOS. On Windows, set
+`$env:CUA_DRIVER_RS_UNINSTALL_PURGE = '1'` before running the uninstaller.
 
 Events carry the product version, OS family and major version, architecture,
 transport, built-in tool names (any other tool is `other`), and bucketed

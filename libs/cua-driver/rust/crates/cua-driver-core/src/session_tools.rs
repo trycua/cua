@@ -1,27 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Session lifecycle and per-session capture-scope tools.
+//! Session lifecycle tools.
 //!
 //! A session is lifecycle identity for an agent run (see [`crate::session`]).
 //! It owns the agent cursor, per-run configuration, recording, cleanup, and
 //! telemetry. A trusted transport lease receives one implicit session when a
 //! session-requiring call omits a public label; explicit labels remain an
 //! optional coordination mechanism inside the same trusted namespace.
-//!
-//! The daemon may mirror an explicit `session` arg into reserved transport
-//! fields, but lifecycle and policy tools accept only the public `session`
-//! name. Transport metadata can never mint or alter capture policy.
 
-use crate::capture_scope::{bind_session, get_session, BindError};
 use crate::protocol::ToolResult;
 use crate::tool::{Tool, ToolDef};
 use crate::tool_args::parse_typed_input;
 use async_trait::async_trait;
 use cua_driver_contract::{
-    CaptureScope, CursorMotionStyle, EndSessionInput, GetSessionInput, ListSessionsInput,
-    ListSessionsOutput, SessionClientKindOutput, SessionLifecycleState, SessionOutput,
-    SessionTransportOutput, StartSessionInput,
+    CursorMotionStyle, EndSessionInput, GetSessionInput, ListSessionsInput, ListSessionsOutput,
+    SessionClientKindOutput, SessionLifecycleState, SessionOutput, SessionTransportOutput,
+    StartSessionInput,
 };
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -163,23 +158,6 @@ impl Tool for StartSessionTool {
         let Some(id) = session_id_of(&args) else {
             return ToolResult::error("start_session requires an authenticated transport lease or a non-empty `session` label.");
         };
-        if let Some(raw) = args.get("capture_scope") {
-            let Some(raw) = raw.as_str() else {
-                return ToolResult::error(
-                    "start_session.capture_scope must be one of: auto, window, desktop.",
-                )
-                .with_structured(json!({ "code": "invalid_capture_scope" }));
-            };
-            if CaptureScope::parse(raw).is_none() {
-                return ToolResult::error(format!(
-                    "invalid capture_scope '{raw}'; expected auto, window, or desktop"
-                ))
-                .with_structured(json!({
-                    "code": "invalid_capture_scope",
-                    "capture_scope": raw,
-                }));
-            }
-        }
         if let Some(error) = invalid_cursor_motion(&args) {
             return error;
         }
@@ -187,25 +165,9 @@ impl Tool for StartSessionTool {
             Ok(input) => input,
             Err(result) => return result,
         };
-        let requested = input.capture_scope;
-        let legacy_capture = requested.is_some();
         let public_label = public_label_of(&args);
         let owner = owner_transport_of(&args, &id);
         let (transport, client_kind) = crate::session::infer_transport_metadata(&owner);
-        if let Some(requested) = requested {
-            if let Some(existing) = get_session(&id) {
-                if existing.policy != requested {
-                    return ToolResult::error(
-                        "session already uses a different deprecated capture policy",
-                    )
-                    .with_structured(json!({
-                        "code": "session_policy_conflict",
-                        "capture_scope": existing.policy.as_str(),
-                        "requested_capture_scope": requested.as_str(),
-                    }));
-                }
-            }
-        }
         // Tombstone removal and owner binding are one atomic lifecycle
         // transition. A guessed public label cannot be claimed in the gap
         // between revival and activation.
@@ -219,46 +181,25 @@ impl Tool for StartSessionTool {
             lifecycle_idle_ttl_of(&args),
         ) {
             Ok(revived) => revived,
+            Err(crate::session::DispatchRefusal::OwnedByOtherTransport(holder)) => {
+                return crate::tool::session_owned_by_other_transport_refusal(
+                    public_label.as_deref(),
+                    holder,
+                );
+            }
             Err(_) => {
                 return ToolResult::error("session is not available to this transport")
                     .with_structured(json!({ "code": "session_unavailable" }));
             }
         };
-        let scope = if legacy_capture {
-            match bind_session(&id, requested) {
-                Ok((bound, _)) => bound,
-                Err(BindError::Conflict {
-                    existing,
-                    requested,
-                }) => {
-                    return ToolResult::error(format!(
-                        "session '{id}' already uses capture_scope='{existing}'; capture scope is immutable until the session ends"
-                    ))
-                    .with_structured(json!({
-                        "code": "session_policy_conflict",
-                        "session": id,
-                        "capture_scope": existing.as_str(),
-                        "requested_capture_scope": requested.as_str(),
-                    }));
-                }
-                Err(BindError::Ended) => {
-                    return ToolResult::error(format!("session '{id}' could not be revived"))
-                        .with_structured(json!({ "code": "session_ended", "session": id }));
-                }
-            }
-        } else {
-            get_session(&id).unwrap_or_else(|| {
-                crate::capture_scope::SessionCaptureScope::new(CaptureScope::Auto)
-            })
-        };
-        // Platform overlays keep their own late-command tombstones. Clear
-        // those only after core revival and capture-policy binding both
-        // succeeded, so a failed declaration cannot revive render state.
+        // Clear platform overlay tombstones only after successful revival.
         if revived {
             crate::session::fire_session_revive_for_owner(&id, &owner);
         }
         let structured = serde_json::to_value(cua_driver_contract::StartSessionOutput {
-            state: scope.output(&response_session_label(&args, &id)),
+            state: cua_driver_contract::SessionStateOutput {
+                session: response_session_label(&args, &id),
+            },
             active: true,
             revived,
             cursor_motion: input.cursor_motion.clone(),
@@ -266,13 +207,8 @@ impl Tool for StartSessionTool {
         })
         .expect("start_session output serializes");
         ToolResult::text(format!(
-            "✅ Session '{}' is active{}.",
-            public_label.as_deref().unwrap_or("implicit"),
-            if legacy_capture {
-                " with deprecated capture_scope compatibility"
-            } else {
-                ""
-            }
+            "✅ Session '{}' is active.",
+            public_label.as_deref().unwrap_or("implicit")
         ))
         .with_structured(structured)
     }
@@ -523,7 +459,7 @@ mod tests {
             .await;
         assert_eq!(bad_effect.is_error, Some(true));
         // Nothing was started by a rejected call.
-        assert!(get_session(&id).is_none());
+        assert!(!crate::session::has_session_activity(&id));
     }
 
     #[tokio::test]
@@ -550,37 +486,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_policy_is_immutable_and_ended_id_gets_fresh_policy() {
-        let id = format!("session-tool-policy-{}", std::process::id());
-        let start = StartSessionTool;
-        let first = start
-            .invoke(json!({"session": id, "capture_scope": "window"}))
-            .await;
-        assert_ne!(first.is_error, Some(true));
-        assert_eq!(
-            first.structured_content.as_ref().unwrap()["capture_scope"],
-            "window"
-        );
-
-        let conflict = start
-            .invoke(json!({"session": id, "capture_scope": "desktop"}))
-            .await;
-        assert_eq!(conflict.is_error, Some(true));
-        assert_eq!(result_code(&conflict), Some("session_policy_conflict"));
-
-        EndSessionTool.invoke(json!({"session": id})).await;
-        assert!(get_session(&id).is_none());
-        let revived = start
-            .invoke(json!({"session": id, "capture_scope": "desktop"}))
-            .await;
-        assert_ne!(revived.is_error, Some(true));
-        let structured = revived.structured_content.as_ref().unwrap();
-        assert_eq!(structured["capture_scope"], "desktop");
-        assert_eq!(structured["effective_scope"], "desktop");
-        assert_eq!(structured["revived"], true);
-    }
-
-    #[tokio::test]
     async fn successful_explicit_revival_notifies_session_owned_subsystems_once() {
         let id = format!("session-tool-revive-hook-{}", std::process::id());
         let notifications = Arc::new(AtomicUsize::new(0));
@@ -593,16 +498,12 @@ mod tests {
         });
         let start = StartSessionTool;
 
-        let fresh = start
-            .invoke(json!({"session": id, "capture_scope": "window"}))
-            .await;
+        let fresh = start.invoke(json!({"session": id})).await;
         assert_ne!(fresh.is_error, Some(true));
         assert_eq!(notifications.load(Ordering::SeqCst), 0);
 
         EndSessionTool.invoke(json!({"session": id})).await;
-        let revived = start
-            .invoke(json!({"session": id, "capture_scope": "desktop"}))
-            .await;
+        let revived = start.invoke(json!({"session": id})).await;
         assert_ne!(revived.is_error, Some(true));
         assert_eq!(
             revived.structured_content.as_ref().unwrap()["revived"],
@@ -610,9 +511,7 @@ mod tests {
         );
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
 
-        let idempotent = start
-            .invoke(json!({"session": id, "capture_scope": "desktop"}))
-            .await;
+        let idempotent = start.invoke(json!({"session": id})).await;
         assert_ne!(idempotent.is_error, Some(true));
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
         EndSessionTool.invoke(json!({"session": id})).await;
@@ -663,7 +562,6 @@ mod tests {
             "session": id,
             "_public_session_label": "shared-label",
             "_transport_session_id": owner_a,
-            "capture_scope": "auto"
         });
         let started = StartSessionTool.invoke(owned_args.clone()).await;
         assert_ne!(started.is_error, Some(true));
@@ -696,7 +594,10 @@ mod tests {
 
         let stolen = StartSessionTool.invoke(foreign).await;
         assert_eq!(stolen.is_error, Some(true));
-        assert_eq!(result_code(&stolen), Some("session_unavailable"));
+        assert_eq!(
+            stolen.structured_content.as_ref().unwrap()["refusal"]["code"],
+            "session_owned_by_other_transport"
+        );
 
         EndSessionTool.invoke(owned_args).await;
     }

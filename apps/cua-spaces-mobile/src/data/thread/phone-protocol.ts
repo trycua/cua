@@ -3,7 +3,7 @@
 
 /**
  * The wire for what the phone needs beyond the thread: tool rows, starting a task, changes and diffs. Shapes are the
- * ones agreed with the daemon (see docs/DESIGN.md; snake_case on the wire, camelCase
+ * ones agreed with the daemon (snake_case on the wire, camelCase
  * here). The sample backend produces these same JSON shapes and the live backend reads them, so a sample row and a
  * live row take the same path through the same mappers.
  */

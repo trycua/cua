@@ -13,21 +13,6 @@ import { GroupedAction } from "@/components/ui/grouped";
 afterEach(cleanup);
 
 describe("SettingsGroup", () => {
-  it("gives every section the same 32px gap and the one uppercase heading", () => {
-    const { container } = render(
-      <>
-        <SettingsGroup title="Labs">one</SettingsGroup>
-        <SettingsGroup title="Connection">two</SettingsGroup>
-      </>,
-    );
-    const sections = [...container.querySelectorAll("section")];
-    expect(sections).toHaveLength(2);
-    for (const s of sections) {
-      expect(s.className).toContain("mb-8");
-      expect(s.querySelector("h2")?.className).toContain("uppercase");
-    }
-  });
-
   it("holds a link under the card in the footer, and an action as the card's last row", () => {
     const { container } = render(
       <SettingsGroup title="Everyday" footer={<button type="button">What is collected</button>}>

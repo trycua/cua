@@ -29,7 +29,7 @@ before sharing.
 | `stale_element_token` | Call `get_window_state` again and use a fresh `element_token`. The refusal lists the process's current snapshots, so you can tell whether you already hold a newer one. The accessibility route still works. |
 | `screenshot_context_missing` | A window-relative pixel action came before a screenshot read of that window in the same session. Call `get_window_state` (with its screenshot) first, using the same `session` label for one-shot CLI calls. |
 | `invalid_arguments` (`unknown argument element_index`) | Action tools take `element_token` only; read it from the latest `get_window_state` row. |
-| `desktop_scope_disabled` | A legacy window-less call: pass a window target, or `target: {kind: "desktop", display_id: "primary"}`. |
+| `desktop_scope_disabled` | Pass a window target for window pixels. For coordinates from `get_desktop_state`, pass `target: {kind: "desktop", display_id: "primary"}`. |
 
 ## Extra copies of CuaDriver.app
 
@@ -103,6 +103,16 @@ then `cua-driver permissions grant` to use Cua Driver's own.
 
 Cua Driver refuses a route it cannot deliver safely instead of reporting a
 silent success. These are the cases callers hit most.
+
+### Windows web editors need input events
+
+In an embedded Chromium web editor, UIA can change a textarea's value without
+providing the input-event payload the editor consumes. Background `type_text`
+with an `element_token` in that web content returns `background_unavailable`
+before changing the value. Use `set_value` when assigning a field value is the
+intended operation. For typing, use a supported browser input route or explicitly
+select foreground delivery. A value readback alone does not prove that an
+event-driven editor received the text.
 
 ### Canvas apps and games need the foreground
 

@@ -15,6 +15,11 @@ inputs:
     description: "Token for the gh fallback download."
     default: ${{ github.token }}
 
+outputs:
+  cache-hit:
+    description: "Whether the protoc cache restored an exact key match."
+    value: ${{ steps.cache.outputs.cache-hit }}
+
 runs:
   using: composite
   steps:
@@ -79,7 +84,13 @@ runs:
             --pattern "$ASSET" --dir "$tmp" --clobber
         fi
         mkdir -p "$DIR"
-        unzip -q -o "${tmp}/${ASSET}" -d "$DIR"
+        if command -v cygpath >/dev/null 2>&1; then
+          # Git Bash on the Windows on Arm image has no unzip; the bsdtar that
+          # ships with Windows reads zip archives.
+          "$(cygpath -u -S)/tar.exe" -xf "$(cygpath -w "${tmp}/${ASSET}")" -C "$DIR"
+        else
+          unzip -q -o "${tmp}/${ASSET}" -d "$DIR"
+        fi
         chmod +x "$DIR/bin/protoc"* 2>/dev/null || true
     - name: Add protoc to PATH
       shell: bash

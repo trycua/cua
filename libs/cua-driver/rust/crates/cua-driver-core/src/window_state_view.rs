@@ -84,19 +84,19 @@ pub fn schema_properties() -> Value {
         "tree_format": {
             "type": "string",
             "enum": ["markdown", "elements", "both"],
-            "description": "Which tree representation to return. Default \"markdown\": the compact `tree_markdown` only, where a row `[N]` is addressed with element_token `<snapshot_id>:N`. \"elements\": the structured `elements` array only (per-element element_token, frame, parent_index, value), plus `observations`: display-only rows such as static text, with role, label, value and frame but no element_token, for reading and verify_state only. \"both\": the two together, as before; roughly doubles the size."
+            "description": "Default \"markdown\" lists rows [N] in tree_markdown. \"elements\" returns structured rows with tokens, frames, parents and values, plus display-only observations (no tokens). \"both\" returns both formats."
         },
         "since": {
             "type": "string",
-            "description": "A `snapshot_id` from an earlier get_window_state of the same window, or \"latest\" for this window's most recent read with the same query/max_elements/max_depth. Use it on every re-read after acting. Returns only what changed against that snapshot: `+` added rows, `~` changed rows, `-` removed rows (removed ids are the old snapshot's), or `no change`. Falls back to a full read when the snapshot is unknown, expired, belongs to another window, or was read with a different query/max_elements/max_depth; `since_status` says which. The response still carries a NEW snapshot_id and its element_tokens; rows not listed keep their previous [N] unless a `reindexed:` line says otherwise. Every tree read also returns the window's `ui_tree_revision`: it stays the same while reads of the same view see the same rows, and grows when they change. Pass it as `ui_tree_revision` on an action to have the action refused with `stale_revision`, before any input, when a later read saw the tree change."
+            "description": "Diff against a snapshot_id or \"latest\" for the same window, query and limits. + added, ~ changed, - removed (old indices). Use the new snapshot_id even for unchanged rows. Indices persist unless reindexed. since_status explains a full read if the baseline is unavailable or incompatible. Pass ui_tree_revision on actions to refuse stale_revision before input if a later read saw changes."
         },
         "verbose": {
             "type": "boolean",
-            "description": "Default false. Set true to include the `_note` string and the full `background_input` capability report (macOS), which are omitted by default to save context."
+            "description": "Include _note and the full macOS background_input report. Default false."
         },
         "full_output": {
             "type": "boolean",
-            "description": "Default false. Set true to restore the previous full response: both `elements` and `tree_markdown`, all metadata, and the platform's own walk limits unless max_elements / max_depth are passed. Does not combine with `since`."
+            "description": "Both trees, all metadata and platform walk limits unless overridden. Incompatible with since. Default false."
         },
         "display_only": {
             "type": "boolean",
@@ -218,11 +218,11 @@ impl ViewOptions {
     /// when none is saved, while `full_output` and internal observation reads
     /// keep the platform cap.
     ///
-    /// A `query` read filters the walked rows afterwards, so a small node
-    /// budget would hide matches that sit past it (an Electron form field
-    /// after a long list read back as zero matches). The filter already keeps
-    /// the response small, so a query searches with at least the platform
-    /// cap.
+    /// On a `query` read the walkers count `max_elements` against matching
+    /// rows, not visited nodes (`WalkBudget::count_matches`), so a match far
+    /// past `max_elements` non-matching nodes is still found. An explicit
+    /// value caps the matches; without one a query takes the platform cap,
+    /// never the small model-facing default.
     pub fn max_elements(
         &self,
         args: &Value,
@@ -232,12 +232,7 @@ impl ViewOptions {
     ) -> usize {
         let has_query = has_query(args);
         if let Some(n) = args.get("max_elements").and_then(Value::as_u64) {
-            let n = n.max(1) as usize;
-            return if has_query {
-                n.max(limits.max_elements)
-            } else {
-                n
-            };
+            return n.max(1) as usize;
         }
         if has_query || self.full_output || observation_only {
             return limits.max_elements;
@@ -988,7 +983,7 @@ fn parse_rows(md: &str) -> Vec<Row> {
                 indent,
                 index,
                 identity: identity_of(indent, after),
-                key: after.to_owned(),
+                key: strip_bounds(after).to_owned(),
                 text: rest.to_owned(),
             });
         } else if let Some(last) = rows.last_mut() {
@@ -996,13 +991,37 @@ fn parse_rows(md: &str) -> Vec<Row> {
                 // Continuation of a multi-line row (an action name with a
                 // newline in it).
                 last.key.push('\n');
-                last.key.push_str(line);
+                last.key.push_str(strip_bounds(line));
                 last.text.push('\n');
                 last.text.push_str(line);
             }
         }
     }
     rows
+}
+
+/// Drop a trailing ` @(cx,cy) WxH` row-bounds suffix (the Linux text tree
+/// appends the element's centre and size). Geometry shifts on a scroll, a move
+/// or a relayout without the row's content changing, so the diff compares
+/// rows without it; the rendered row text keeps it.
+fn strip_bounds(s: &str) -> &str {
+    let Some(at) = s.rfind(" @(") else { return s };
+    let tail = &s[at + 3..];
+    let ok = (|| {
+        let (cx, rest) = tail.split_once(',')?;
+        let (cy, rest) = rest.split_once(") ")?;
+        let (w, h) = rest.split_once('x')?;
+        let num = |t: &str| {
+            let t = t.strip_prefix('-').unwrap_or(t);
+            !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+        };
+        Some(num(cx) && num(cy) && num(w) && num(h))
+    })();
+    if ok == Some(true) {
+        &s[..at]
+    } else {
+        s
+    }
 }
 
 fn identity_of(indent: usize, after_index: &str) -> String {
@@ -1229,12 +1248,6 @@ mod tests {
     }
 
     #[test]
-    fn display_only_is_advertised_in_every_backend_schema() {
-        let schema = extend_input_schema(json!({"type": "object", "properties": {}}));
-        assert_eq!(schema["properties"]["display_only"]["type"], "boolean");
-    }
-
-    #[test]
     fn display_only_requires_a_screenshot_only_read() {
         assert_eq!(display_only(&json!({})).ok(), Some(false));
         assert_eq!(
@@ -1316,6 +1329,47 @@ mod tests {
     }
 
     #[test]
+    fn row_bounds_moving_is_not_a_change() {
+        // The Linux text tree ends rows with ` @(cx,cy) WxH`; a scroll or
+        // relayout shifts every one without any row's content changing.
+        let at = |dy: i64, count: &str| {
+            let mut md = String::from("- [0] frame \"W\" @(300,200) 600x400\n");
+            for i in 1..=15 {
+                md.push_str(&format!(
+                    "  - [{i}] push button \"B{i}\" [actions=[click]] @(100,{}) 80x20\n",
+                    40 + i * 21 + dy
+                ));
+            }
+            md.push_str(&format!(
+                "  - label = \"Count: {count}\" @(210,{}) 404x17\n",
+                20 + dy
+            ));
+            md
+        };
+        let old = at(0, "1");
+        let moved = at(-63, "1");
+        assert!(diff_markdown(&old, &moved).unwrap().is_empty());
+        let report = diff_markdown(&old, &at(-63, "2")).unwrap();
+        assert_eq!(
+            (
+                report.added.len(),
+                report.changed.len(),
+                report.removed.len()
+            ),
+            (0, 1, 0)
+        );
+        assert!(report
+            .render("sA", Some("sB"), None)
+            .contains("~ label = \"Count: 2\" @(210,"));
+        // Small enough that `since` returns the diff, not `too_much_changed`.
+        let new = at(-63, "2");
+        assert!(report.render_len() * 100 <= new.len() * DIFF_MAX_PERCENT_OF_FULL);
+        // Only a whole trailing suffix is dropped.
+        assert_eq!(strip_bounds("a \"x @(1,2) 3x4\" y"), "a \"x @(1,2) 3x4\" y");
+        assert_eq!(strip_bounds("a @(-1,2) 3x4"), "a");
+    }
+
+    #[test]
     fn multiline_action_rows_stay_one_row() {
         let md = "- [0] AXWindow\n  - [1] AXButton \"x\" [actions=[press,name:move\ntarget:0x0\nselector:(null)]]\n  - [2] AXButton \"y\"";
         assert_eq!(parse_rows(md).len(), 3);
@@ -1352,10 +1406,12 @@ mod tests {
         max_depth: None,
     };
     const NONE_SAVED: WalkDefaults = WalkDefaults {
+        timeout_ms: None,
         max_elements: None,
         max_depth: None,
     };
     const SAVED: WalkDefaults = WalkDefaults {
+        timeout_ms: None,
         max_elements: Some(800),
         max_depth: Some(10),
     };
@@ -1420,11 +1476,18 @@ mod tests {
         );
     }
 
+    /// An explicit `max_elements` on a query read caps matching rows, which
+    /// the walkers count instead of visited nodes; an omitted one takes the
+    /// platform cap rather than the small model-facing default.
     #[test]
-    fn query_reads_search_past_a_small_node_budget() {
+    fn query_reads_cap_matches_not_nodes() {
         let o = opts(json!({}));
         assert_eq!(
             o.max_elements(&json!({"query": "Log"}), MAC, NONE_SAVED, false),
+            2000
+        );
+        assert_eq!(
+            o.max_elements(&json!({"query": "Log"}), MAC, SAVED, false),
             2000
         );
         assert_eq!(
@@ -1434,7 +1497,7 @@ mod tests {
                 NONE_SAVED,
                 false
             ),
-            2000
+            80
         );
         assert_eq!(
             o.max_elements(

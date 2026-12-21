@@ -12392,7 +12392,7 @@
    "usage": "cua daemon [OPTIONS] <COMMAND>"
   },
   {
-   "abstract": "Local runtimes (cua-vmm)",
+   "abstract": "Local sandbox runtimes",
    "aliases": [],
    "arguments": [],
    "flags": [],
@@ -14994,6 +14994,22 @@
        "takes_value": true,
        "type": "string",
        "value_name": "RUNTIME"
+      },
+      {
+       "aliases": [],
+       "default_value": null,
+       "env": null,
+       "help": "Whether a local container Space keeps its files when it stops: `keep` (default; `/tmp` is memory and starts empty) or `discard` (it starts warm and can take memory checkpoints, and its root filesystem is gone after a stop). Other kinds keep their disk",
+       "hidden": false,
+       "is_optional": true,
+       "multiple_values": false,
+       "name": "files",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "takes_value": true,
+       "type": "string",
+       "value_name": "keep|discard"
       },
       {
        "aliases": [],

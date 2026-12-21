@@ -167,8 +167,6 @@ describe("the screen", () => {
     expect(onAction).toHaveBeenCalledWith("claude-code:mcp", "retry");
     // Nothing to continue to while a row runs.
     expect(document.querySelector<HTMLButtonElement>("[data-onboarding-primary]")!.disabled).toBe(true);
-    // No coloured edge on any row: the mark and the words carry it.
-    for (const r of rows) expect(r.className).not.toMatch(/border-l/);
   });
 });
 

@@ -190,13 +190,10 @@ impl Tool for DragTool {
     fn def(&self) -> &ToolDef {
         DRAG_DEF.get_or_init(|| ToolDef {
             name: "drag".into(),
-            description: "Press-drag-release gesture from (from_x, from_y) to (to_x, to_y) in \
-                          window-local screenshot pixels. Background delivery on X11 is one real held \
-                          gesture on the session's virtual master pointer (path mpx_pointer: press, \
-                          interpolated motion, release) — it lands on GTK/VCL/Qt/Chromium; a point \
-                          covered by another application's window is refused (target_occluded), one \
-                          covered by this app's own dialog is retargeted to it. Headless servers fall \
-                          back to XSendEvent. duration_ms (default 500), steps (default 20). No focus steal.".into(),
+            description: "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) \
+                holds the button through the path. Another app covering the point causes target_occluded. \
+                A covering dialog in this app can receive the gesture. Headless X11 may use XSendEvent or \
+                refuse with background_unavailable if the app drops synthetic input.".into(),
             input_schema: json!({"type":"object","required":["from_x","from_y","to_x","to_y"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},
@@ -756,22 +753,21 @@ impl Tool for DragTool {
                 "drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
                 move || {
-                    let (outcome, guard) =
-                        crate::input::focus_guard::guarded_settled(Some(pid), || {
-                            Ok(crate::input::send_virtual_pointer_drag(
-                                &cursor_id_for_task,
-                                &crate::input::VirtualPointerDrag {
-                                    target_window: xid,
-                                    button,
-                                    path: vec![
-                                        (sfx.round() as i32, sfy.round() as i32),
-                                        (stx.round() as i32, sty.round() as i32),
-                                    ],
-                                    duration_ms,
-                                    steps,
-                                },
-                            ))
-                        })?;
+                    let (outcome, guard) = crate::input::focus_guard::guarded(Some(pid), || {
+                        Ok(crate::input::send_virtual_pointer_drag(
+                            &cursor_id_for_task,
+                            &crate::input::VirtualPointerDrag {
+                                target_window: xid,
+                                button,
+                                path: vec![
+                                    (sfx.round() as i32, sfy.round() as i32),
+                                    (stx.round() as i32, sty.round() as i32),
+                                ],
+                                duration_ms,
+                                steps,
+                            },
+                        ))
+                    })?;
                     outcome.map(|mut effect| {
                         effect.focus_guard = guard;
                         effect

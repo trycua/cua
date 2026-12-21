@@ -123,7 +123,7 @@ fn snapshot(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
         serde_json::json!({
             "pid": pid as i64,
             "window_id": window_id,
-            "capture_mode": "ax"
+
         }),
     )
 }
@@ -1525,6 +1525,117 @@ fn harness_winforms_background_windowless_key_refuses_without_focus() {
 
 #[test]
 #[ignore]
+fn harness_winforms_background_element_text_reaches_exact_control() {
+    // #6104: element-addressed background text that falls back to posted
+    // WM_CHAR must reach the element's own HWND, not the thread's focused
+    // control (the decoy here) or the frame when nothing is focused.
+    let case = native_background_case(
+        "winforms",
+        "type_text",
+        Targeting::Ax,
+        DriverRoute::PostMessage,
+    );
+    run_native_keyboard_case(case, |pid, wid, state_path, driver| {
+        let snap = snapshot(driver, pid, wid);
+        let token = element_token_by_id(&snap, "char-target");
+        let (response, passed) = observe_background(driver, pid, wid, |driver| {
+            let before = keyboard_fixture_state(state_path);
+            let response = driver.call(
+                "type_text",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": token,
+                    "text": "Ab1", "delivery_mode": "background"
+                }),
+            );
+            assert!(
+                !response.is_error(),
+                "native background text: {}",
+                response.text()
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let state = keyboard_fixture_state(state_path);
+                if state["char_target_chars"] == "Ab1" {
+                    println!("native background text before={before} after={state}");
+                    assert_eq!(state["decoy_chars"], before["decoy_chars"]);
+                    assert_eq!(state["decoy_text"], before["decoy_text"]);
+                    assert_eq!(state["focus_changes"], before["focus_changes"]);
+                    assert_eq!(state["decoy_focused"], before["decoy_focused"]);
+                    assert_eq!(
+                        state["activations"], before["activations"],
+                        "target activated during background text"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "text did not reach exact native control: {state}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            response
+        });
+        assert_eq!(response.structured()["route"], "synthetic_events");
+        delivered_with_fixture_state(passed)
+    });
+}
+
+#[test]
+#[ignore]
+fn harness_winforms_background_list_item_click_selects() {
+    let mut case = native_background_case(
+        "winforms",
+        "left_click",
+        Targeting::Ax,
+        DriverRoute::UiaSelection,
+    );
+    case.cell_id = "windows-winforms-list-item-left-click-ax-background".into();
+    run_native_keyboard_case(case, |pid, wid, state_path, driver| {
+        let snap = snapshot(driver, pid, wid);
+        let index = ax::element_index_containing(snap.text(), "\"List bravo\"")
+            .unwrap_or_else(|| panic!("list item not in snapshot: {}", snap.text()));
+        let (_, passed) = observe_background(driver, pid, wid, |driver| {
+            let before = keyboard_fixture_state(state_path);
+            assert_eq!(before["list_selected"], "", "list starts with a selection");
+            let response = driver.call(
+                "click",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid, "element_token": snap.element_token(index),
+                    "delivery_mode": "background"
+                }),
+            );
+            assert!(
+                !response.is_error(),
+                "background list item click: {}",
+                response.text()
+            );
+            assert!(
+                response.text().contains("SelectionItem.Select"),
+                "list item click took another route: {}",
+                response.text()
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let state = keyboard_fixture_state(state_path);
+                if state["list_selected"] == "List bravo" {
+                    assert_eq!(state["activations"], before["activations"]);
+                    assert_eq!(state["decoy_focused"], before["decoy_focused"]);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "list item click did not select the item: {state}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            response
+        });
+        delivered_with_fixture_state(passed)
+    });
+}
+
+#[test]
+#[ignore]
 fn harness_winforms_foreground_element_key_reaches_exact_control() {
     let case = native_foreground_case(
         "winforms",
@@ -1816,7 +1927,7 @@ fn harness_wpf_modal_messagebox() {
             let modal_snap = driver.call(
                 "get_window_state",
                 serde_json::json!({
-                    "pid": pid as i64, "window_id": modal_wid, "capture_mode": "ax"
+                    "pid": pid as i64, "window_id": modal_wid
                 }),
             );
             let modal_text = modal_snap.text();
@@ -1903,7 +2014,7 @@ fn harness_wpf_owned_popup() {
             let owned_snap = driver.call(
                 "get_window_state",
                 serde_json::json!({
-                    "pid": pid as i64, "window_id": owned_wid, "capture_mode": "ax"
+                    "pid": pid as i64, "window_id": owned_wid
                 }),
             );
             let owned_text = owned_snap.text();
@@ -1969,7 +2080,7 @@ fn harness_wpf_layered_popup_capture() {
             let cap = driver.call(
                 "get_window_state",
                 serde_json::json!({
-                    "pid": pid as i64, "window_id": layered_wid, "capture_mode": "vision"
+                    "pid": pid as i64, "window_id": layered_wid
                 }),
             );
             let img_b64 = cap.raw["result"]["content"]
@@ -2391,6 +2502,18 @@ fn harness_wpf_checkbox_toggle() {
             let snap = snapshot(driver, pid, wid);
             let idx =
                 ax::element_index_by_id(snap.text(), "chk-agreed").expect("chk-agreed missing");
+            // The Markdown row carries the toggle state next to the ID (#6385).
+            let chk_row = |text: &str| {
+                text.lines()
+                    .find(|l| l.contains("id=chk-agreed"))
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let before = chk_row(snap.text());
+            assert!(
+                before.contains("selected=false"),
+                "unchecked chk-agreed row lacks selected=false: {before}"
+            );
             // CheckBox exposes UIA TogglePattern (actions=[toggle]), not Invoke.
             // cua-driver's click tool tries UIA Invoke first; for elements that
             // don't support it the PostMessage fallback path runs. Use
@@ -2414,6 +2537,11 @@ fn harness_wpf_checkbox_toggle() {
                     .filter(|l| l.contains("agreed="))
                     .collect::<Vec<_>>()
                     .join(" / ")
+            );
+            let after = chk_row(post.text());
+            assert!(
+                after.contains("selected=true"),
+                "checked chk-agreed row lacks selected=true: {after}"
             );
             println!("✅ harness_wpf_checkbox_toggle: agreed=True");
             Vec::new()

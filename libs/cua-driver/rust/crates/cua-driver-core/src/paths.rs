@@ -31,6 +31,11 @@ pub struct AppPaths {
     pub user_home: Option<PathBuf>,
     /// The product home, `<user_home>/.<namespace>`.
     pub home: Option<PathBuf>,
+    /// The package home the installers lay `packages/` and
+    /// `release-channel` into: `CUA_DRIVER_RS_HOME` when it is not empty,
+    /// else `.<namespace>` under `USERPROFILE` on Windows and `HOME`
+    /// elsewhere.
+    pub package_home: Option<PathBuf>,
     /// Per-user cache directory that holds the socket and pid file.
     pub cache_dir: PathBuf,
     /// Per-user state directory.
@@ -50,9 +55,6 @@ pub struct AppPaths {
     /// home's `skills`. On Windows this product home is under `USERPROFILE`
     /// even when `HOME` is set.
     pub skills_dir: Option<PathBuf>,
-    /// Computer-history store: `CUA_DRIVER_RS_HOME/computer-history`, else
-    /// [`Self::state_dir`]'s.
-    pub history_root: PathBuf,
 }
 
 impl AppPaths {
@@ -74,12 +76,8 @@ impl AppPaths {
         let socket = socket(namespace, &cache_dir);
         let pid_file = pid_file(namespace, &cache_dir);
         let state_dir = state_dir(namespace, env);
-        let history_root = env(DRIVER_HOME_OVERRIDE)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| state_dir.clone())
-            .join("computer-history");
         let skills_dir = skills_home(namespace, env).map(|home| home.join("skills"));
+        let package_home = package_home(namespace, env);
         Self {
             config_file: home.as_ref().map(|home| home.join("config.json")),
             telemetry_dir: env(TELEMETRY_HOME_OVERRIDE)
@@ -89,11 +87,11 @@ impl AppPaths {
             cache_dir: PathBuf::from(cache_dir),
             user_home,
             home,
+            package_home,
             state_dir,
             socket,
             pid_file,
             skills_dir,
-            history_root,
         }
     }
 
@@ -198,6 +196,18 @@ fn skills_home(namespace: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Optio
         var_string(env, "USERPROFILE")
     } else {
         var_string(env, "HOME")
+    }?;
+    Some(PathBuf::from(user_home).join(format!(".{namespace}")))
+}
+
+fn package_home(namespace: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(home) = env(DRIVER_HOME_OVERRIDE).filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    let user_home = if cfg!(windows) {
+        env("USERPROFILE")
+    } else {
+        env("HOME")
     }?;
     Some(PathBuf::from(user_home).join(format!(".{namespace}")))
 }

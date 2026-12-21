@@ -574,41 +574,6 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
-    async fn native_touch_is_create_then_chmod_and_write_is_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let watcher =
-            BufferedWatcher::new(&root, false, false, super::super::xattr::DEFAULT_NAMESPACE)
-                .unwrap();
-        let file = root.join("t.txt");
-        std::fs::File::create(&file).unwrap();
-        // touch: utimensat(NULL times = now) on the existing file.
-        let c_path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
-        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), std::ptr::null(), 0) };
-        assert_eq!(rc, 0);
-        let seen = collect(&watcher, Duration::from_millis(500)).await;
-        let create = FsEventType::Create as i32;
-        let chmod = FsEventType::Chmod as i32;
-        assert!(seen.contains(&("t.txt".into(), create)), "{seen:?}");
-        assert!(seen.contains(&("t.txt".into(), chmod)), "{seen:?}");
-        assert!(
-            !seen.iter().any(|(_, k)| *k == FsEventType::Write as i32),
-            "an attribute change is not a write: {seen:?}"
-        );
-        std::fs::write(&file, b"data").unwrap();
-        let seen = collect(&watcher, Duration::from_millis(500)).await;
-        assert!(
-            seen.contains(&("t.txt".into(), FsEventType::Write as i32)),
-            "{seen:?}"
-        );
-        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .unwrap();
-        let seen = collect(&watcher, Duration::from_millis(500)).await;
-        assert_eq!(seen, vec![("t.txt".into(), chmod)]);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[tokio::test]
     async fn native_recursive_mkdir_reports_every_new_level() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

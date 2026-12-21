@@ -117,6 +117,10 @@ pub struct ContainerReport {
     /// and `fusermount3`, work for the Space user); `None` when unknown.
     #[serde(default)]
     pub gvisor_allow_suid: Option<bool>,
+    /// Whether runsc is registered with `--overlay2=none`, so a container
+    /// Space's files survive stop and start; `None` when unknown.
+    #[serde(default)]
+    pub gvisor_keeps_files: Option<bool>,
 }
 
 /// A host check for `cua runtime doctor`.
@@ -672,11 +676,13 @@ pub async fn doctor() -> DoctorReport {
                     container.runtimes = rt.runtimes().await.unwrap_or_default();
                     container.gvisor = container.runtimes.iter().any(|r| r == "runsc");
                     if container.gvisor {
-                        container.gvisor_allow_suid =
-                            rt.runtime_args("runsc").await.ok().flatten().map(|a| {
-                                a.iter()
-                                    .any(|x| x == "--allow-suid" || x == "--allow-suid=true")
-                            });
+                        let args = rt.runtime_args("runsc").await.ok().flatten();
+                        container.gvisor_allow_suid = args.as_ref().map(|a| {
+                            a.iter()
+                                .any(|x| x == "--allow-suid" || x == "--allow-suid=true")
+                        });
+                        container.gvisor_keeps_files =
+                            args.as_deref().map(crate::container::gvisor::keeps_files);
                     }
                     container_status.ready = true;
                     container_status.detail = if container.gvisor {
@@ -1473,16 +1479,6 @@ fn lume_builtin_allowed() -> bool {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "qemu")]
-    #[test]
-    fn a_windows_pc_with_winget_can_have_qemu_set_up() {
-        assert_eq!(
-            windows_qemu_step(true).as_deref(),
-            Some("winget install -e --id SoftwareFreedomConservancy.QEMU")
-        );
-        assert_eq!(windows_qemu_step(false), None);
-    }
-
     /// The disk-space source is process-wide: tests that read or fake it take turns.
     #[cfg(windows)]
     static DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1874,38 +1870,6 @@ mod tests {
                     "passt",
                 ],
             ]
-        );
-    }
-
-    #[test]
-    fn apt_qemu_plan_render_matches_command_arguments() {
-        assert_eq!(
-            QemuPackageManager::Apt.render(),
-            "sudo -n apt-get update && sudo -n apt-get install -y qemu-system-x86 \
-             qemu-system-arm qemu-utils qemu-efi-aarch64 ovmf openssh-client passt"
-        );
-    }
-
-    #[test]
-    fn dnf_qemu_plan_render_matches_command_arguments() {
-        assert_eq!(
-            QemuPackageManager::Dnf.commands("dnf"),
-            [vec![
-                "-n",
-                "dnf",
-                "install",
-                "-y",
-                "qemu-kvm",
-                "qemu-img",
-                "edk2-ovmf",
-                "edk2-aarch64",
-                "openssh",
-                "passt",
-            ]]
-        );
-        assert_eq!(
-            QemuPackageManager::Dnf.render(),
-            "sudo -n dnf install -y qemu-kvm qemu-img edk2-ovmf edk2-aarch64 openssh passt"
         );
     }
 

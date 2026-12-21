@@ -58,36 +58,23 @@ pub fn note_intentional() {
     end_detached();
 }
 
-/// The lease an action keeps after its result returned, and its id.
-static DETACHED: Mutex<Option<(u64, Option<SuppressionLease>)>> = Mutex::new(None);
-static NEXT_DETACHED: AtomicU64 = AtomicU64::new(1);
+// The native dispatcher checks this deadline before acting. No tail
+// thread reads windows, retains the desktop lane or delivers reports.
+type Pending = (std::time::Instant, Option<SuppressionLease>);
+static DETACHED: Mutex<Option<Pending>> = Mutex::new(None);
 
-fn detached() -> std::sync::MutexGuard<'static, Option<(u64, Option<SuppressionLease>)>> {
+fn detached() -> std::sync::MutexGuard<'static, Option<Pending>> {
     DETACHED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Keep `lease` armed after its action returned, replacing any earlier one.
-/// Returns the id [`holds_detached`] and [`release_detached`] take.
-pub fn detach(lease: Option<SuppressionLease>) -> u64 {
-    let id = NEXT_DETACHED.fetch_add(1, Ordering::Relaxed);
-    let previous = detached().replace((id, lease));
-    drop(previous);
-    id
-}
-
-/// Whether the lease detached as `id` is still held.
-pub fn holds_detached(id: u64) -> bool {
-    detached().as_ref().is_some_and(|(held, _)| *held == id)
-}
-
-/// Release the lease detached as `id`, if it is still the one held.
-pub fn release_detached(id: u64) {
-    let mut slot = detached();
-    let released = slot.take_if(|(held, _)| *held == id);
-    drop(slot);
-    drop(released);
+pub(crate) fn detach(lease: Option<SuppressionLease>, until: std::time::Instant) {
+    if let Some(l) = &lease {
+        l.limit(until);
+    }
+    let prior = detached().replace((until, lease));
+    drop(prior);
 }
 
 /// Release the detached lease. The driver's next action supersedes the
@@ -99,7 +86,9 @@ pub fn end_detached() {
 
 #[cfg(test)]
 pub(crate) fn has_detached() -> bool {
-    detached().is_some()
+    detached()
+        .as_ref()
+        .is_some_and(|(end, _)| *end > std::time::Instant::now())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +124,17 @@ impl UndoWatch {
 
     pub fn epoch(&self) -> Epoch {
         self.0.armed
+    }
+
+    /// Whether this watch may still undo: it has left nothing alone and the
+    /// driver activated no app since it was armed.
+    pub fn is_armed(&self) -> bool {
+        !self.has_left() && self.0.armed.is_current()
+    }
+
+    /// Leave every change alone from now on, as after a `Leave`.
+    pub fn leave(&self) {
+        *self.left() = true;
     }
 
     /// Whether this watch has left a change alone.
@@ -177,6 +177,47 @@ const USER_SWITCH_WINDOW_S: f64 = 1.0;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+}
+
+/// The event types that mean the user is working the mouse or keyboard:
+/// button down and up (left, right, other), drags, key down and up, modifier
+/// changes and scrolling. Pointer motion is read separately, with a shorter
+/// threshold: a hand that has just moved the pointer is about to click or type,
+/// but a pointer at rest on a trackpad is not a gesture to wait out.
+const USER_INPUT_EVENTS: [u32; 13] = [1, 2, 3, 4, 6, 7, 10, 11, 12, 22, 25, 26, 27];
+
+/// What the user is doing with the real hardware right now, for
+/// [`cua_driver_core::user_activity`]: whether a mouse button is down, and how
+/// long ago the last button, key, modifier or scroll event was.
+///
+/// Both readings come from the HID system state, which counts only events
+/// that entered through the HID layer (the hardware). Events the driver posts
+/// straight to a process (`SLEventPostToPid`, the route of every background
+/// action) never enter it, so they are not mistaken for the user. A driver
+/// action that posts at the HID tap (foreground delivery, a desktop-scope
+/// click) is visible here; that errs toward waiting, never toward flashing.
+pub fn user_activity() -> cua_driver_core::user_activity::Activity {
+    const HID_SYSTEM_STATE: i32 = 1;
+    let button_held =
+        (0..3).any(|button| unsafe { CGEventSourceButtonState(HID_SYSTEM_STATE, button) });
+    let since_last_input = USER_INPUT_EVENTS
+        .into_iter()
+        .map(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, kind) })
+        .filter(|since| since.is_finite() && *since >= 0.0)
+        .min_by(f64::total_cmp)
+        .map(std::time::Duration::from_secs_f64);
+    let since_pointer_motion = {
+        const MOUSE_MOVED: u32 = 5;
+        let since =
+            unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, MOUSE_MOVED) };
+        (since.is_finite() && since >= 0.0).then(|| std::time::Duration::from_secs_f64(since))
+    };
+    cua_driver_core::user_activity::Activity {
+        button_held,
+        since_last_input,
+        since_pointer_motion,
+    }
 }
 
 /// Whether the user pressed a mouse button or a modifier key on the real
@@ -197,6 +238,18 @@ fn user_switched_recently() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watch_is_disarmed_once_it_leaves_a_change() {
+        let armed = Epoch::now();
+        let watch = UndoWatch::armed_at(armed);
+        assert_eq!(watch.decide_with(|| armed, || true), Decision::Leave);
+        assert!(!watch.is_armed());
+        let watch = UndoWatch::armed_at(armed);
+        watch.leave();
+        assert!(!watch.is_armed());
+        assert_eq!(watch.decide_with(|| armed, || false), Decision::Leave);
+    }
 
     #[test]
     fn an_undo_needs_its_own_epoch_and_no_user_input() {

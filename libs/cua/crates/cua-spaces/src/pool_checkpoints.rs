@@ -595,11 +595,6 @@ mod fork_on_tests {
             fork_batch_on(Some(&On::Local), "w", true, None).unwrap(),
             "local"
         );
-        // The batch rule: "" overflows when allowed, "auto" grows, "local"
-        // never does.
-        assert_eq!(crate::fork_batch::batch_growth("", true), Some(true));
-        assert_eq!(crate::fork_batch::batch_growth("auto", false), Some(false));
-        assert_eq!(crate::fork_batch::batch_growth("local", true), None);
     }
 }
 

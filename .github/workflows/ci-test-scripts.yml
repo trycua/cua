@@ -8,7 +8,17 @@ on:
       - ".github/actions/**"
       - "docs/contributing/TESTING.md"
       - "libs/cua-driver/rust/README.md"
-      - "libs/cua-driver/rust/**/Cargo.toml"
+      - "CLAUDE.md"
+      - "libs/cua/**/Cargo.toml"
+      - "libs/cua-spacesd/**/Cargo.toml"
+      - "libs/cua-spacesd/crates/cua-spacesd-desktop/tests/no_native_input.rs"
+      - "libs/cua-driver/**/Cargo.toml"
+      - "libs/cua-driver/rust/**/*.rs"
+      - "libs/cua-driver/rust/crates/*/models/**"
+      - ".cursor/skills/formally-verify-cua-driver/**"
+      - ".cursor/skills/verify-cua-spaces/**"
+      - "skills/gui-automation/**"
+      - "libs/cua/skills/gui-automation/**"
       - "libs/cua-driver/rust/crates/*/tests/**"
       - ".github/release-attribution-config.json"
       - ".github/release-manifest.schema.json"
@@ -133,8 +143,6 @@ jobs:
             libs/cua-driver/scripts/tests/test_uninstall_*.py \
             libs/cua-driver/scripts/tests/test_installer_bash32_syntax.py \
             .github/scripts/tests/test_driver_script_encoding.py
-      - name: Test Computer History purge during uninstall
-        run: /bin/bash libs/cua-driver/scripts/tests/uninstall-history-purge-test.sh
 
   windows-uninstall:
     needs: quick
@@ -188,9 +196,6 @@ jobs:
 
       - name: Test Cua Driver install and uninstall scripts
         run: python -m pytest libs/cua-driver/scripts/tests/ -v
-
-      - name: Test Computer History purge during uninstall
-        run: bash libs/cua-driver/scripts/tests/uninstall-history-purge-test.sh
 
       - name: Test private evidence cache, envelope, and sanitizer contracts
         run: python -m pytest libs/cua-driver/tests/perception-demo/ -v

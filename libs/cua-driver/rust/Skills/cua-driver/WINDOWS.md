@@ -47,15 +47,6 @@ strict no-foreground:
 > `delivery_mode:"foreground"` (the rung where fronting is explicitly opted
 > into). A `background` call will never raise, restack, flash, or steal focus.
 
-> **Removed: the legacy `"auto"` mode.** Earlier builds had a third
-> Windows-only `dispatch:"auto"` mode (silent SendInput fallback on
-> known-problematic targets). It was removed in the macOS-alignment pass
-> because it could front the target _without the caller opting in_:
-> breaking the no-foreground contract macOS guarantees. Any unrecognised
-> value (including a stray `"auto"`) now resolves to `"background"`. If you
-> have notes/snippets that pass `dispatch:"auto"`, switch to an explicit
-> `delivery_mode:"foreground"` for the cases that need fronting.
-
 ### Always try `delivery_mode:"background"` first
 
 The hit-test fallback above means **`delivery_mode:"background"` is the correct
@@ -142,7 +133,9 @@ frontmost state:
   helps but does not block activation for apps that call
   `SetForegroundWindow` themselves on startup (Edge, most browsers,
   Office, most installers). **Never use `Start-Process` to launch a
-  visible app.** Use `launch_app`: it goes through
+  visible app**, except for a program that needs administrator rights
+  (see [Programs that need administrator rights](#programs-that-need-administrator-rights)).
+  Use `launch_app`: it goes through
   `SW_SHOWNOACTIVATE` and wraps an internal `VK_NONAME keybd_event`
   trick that the OS treats as "user activity from another window," so
   the target's own `SetForegroundWindow` call is denied per Windows
@@ -262,19 +255,17 @@ best-effort: `SetForegroundWindow` from non-UIAccess processes is subject
 to Windows' foreground-lock and may silently no-op: failures are logged
 at `tracing::trace!` and not surfaced as errors.
 
-**`hotkey` modifier dispatch on Chromium/Electron (Windows).** When
-the target is detected as a Chromium-family window (`Chrome_WidgetWin_*`
-class, covering every Chromium browser AND every Electron app: Chrome,
-Edge, Brave, Arc, Vivaldi, Slack, VS Code, Discord, Teams, Notion),
-`hotkey` with modifiers routes through `PostMessage(WM_KEYDOWN/UP)`
-instead of `SendInput`: no foreground swap. Chromium's
-`Browser::HandleKeyboardEvent` reads modifier state from the WM_KEYDOWN
-LPARAM bits, NOT from `GetKeyState`, so PostMessage delivery works for
-real accelerators (Ctrl+T, Ctrl+W, Ctrl+L, Ctrl+Shift+B, etc.). The
-SendInput-swap path (`send_key_synthesized`) remains the dispatch for
-**non-Chromium Win32 + modifiers**: classic apps (LibreOffice, FAR,
-classic Notepad) use `TranslateAccelerator` which requires the system
-modifier state updated, and PostMessage can't do that.
+**Background key chords are refused on Windows.** `hotkey`, and
+`press_key` with `modifiers`, deliver background keys with
+`PostMessage(WM_KEYDOWN/UP)`. A posted modifier never updates
+`GetKeyState`, which classic Win32 controls, `TranslateAccelerator`,
+Chromium's renderer and most toolkits read, so the chord would land as its
+bare key (Ctrl+Z typing `z` into classic Notepad). A
+`delivery_mode:"background"` chord therefore returns
+`background_unavailable` (`event_kind:"key_combo"`); retry that one action
+with `delivery_mode:"foreground"`, which uses SendInput and sets real
+modifier state. XAML/UWP `hotkey` targets keep their UIA accelerator route,
+and a WPF window that already holds foreground keeps the posted route.
 
 **`modifier` on a _background_ click is a Windows residual.** A
 backgrounded click delivers through UIA `Invoke` or `PostMessage`, and
@@ -341,6 +332,7 @@ gone wrong: re-read "The no-foreground contract" above.
 | Intent                             | Use                                                                                             | Don't use                                                                            |
 | ---------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | Open / launch a Win32 app          | `launch_app({path: "C:\\Program Files\\…\\foo.exe"})` or `{name: "foo"}`                        | `Start-Process`, `cmd /c start`, `& "C:\\path\\foo.exe"`                             |
+| Start an app that needs admin rights | ask the user, then `Start-Process <exe> -Verb RunAs` ([details](#programs-that-need-administrator-rights)) | `launch_app` (never elevates)                                                        |
 | Open / launch a UWP / packaged app | `launch_app({aumid: "Microsoft.Foo_8wekyb3d8bbwe!App"})`                                        | `explorer.exe shell:AppsFolder\\<AUMID>`, Start Menu typing                          |
 | Open a URL in the default browser  | `launch_app({urls: ["https://example.com"]})`                                                   | `Start-Process "https://…"`, `explorer.exe ms-edge:…`, `cmd /c start "" "https://…"` |
 | Find a pid                         | `list_apps` or `launch_app`'s return                                                            | `Get-Process`, `tasklist`, Win+S typing                                              |
@@ -357,7 +349,9 @@ gone wrong: re-read "The no-foreground contract" above.
 The **only** legitimate use of `SetForegroundWindow` or
 `Start-Process` with a foreground app is when the user **explicitly**
 asked for frontmost state ("bring Edge to the front", "make
-Calculator visible", "I want to see it"). Reaching for it because a
+Calculator visible", "I want to see it"). The other exception is starting a
+program that needs administrator rights, after the user agreed (see
+[Programs that need administrator rights](#programs-that-need-administrator-rights)). Reaching for it because a
 tool call returned something confusing is wrong: diagnose first.
 
 When a cua-driver surprises you, diagnose cua-driver first:
@@ -388,13 +382,10 @@ When a cua-driver surprises you, diagnose cua-driver first:
   element px action (x,y clicks off the screenshot) on visible content
   (acceptable for exploration; pair with screenshots).
 - **Empty tree, or a snapshot with no image?** `get_window_state`
-  returns **both** the UIA tree and a screenshot by default: there is no
-  capture mode to pick. If the tree came back empty, the response is
+  returns **both** the UIA tree and a screenshot by default.
+  If the tree came back empty, the response is
   `degraded` (no UIA provider: retry once for lazy trees, see the note
-  above); act by **px** off the screenshot in the same response. The
-  `capture_mode` param is **deprecated and ignored**: it's still accepted
-  so old callers don't error, but both the tree and the image come back
-  regardless of what you pass.
+  above). Act by **px** off the screenshot in the same response.
 - **Need full-display capture?** Use `get_desktop_state` only for a desktop
   coordinate loop. To verify a specific window, use
   `get_window_state(pid, window_id)` instead; it works while backgrounded.
@@ -470,12 +461,45 @@ your prior tool calls earned.
    needs:
    - No admin elevation for normal use (UIA, PostMessage, UWP
      activation all work from a standard user token).
-   - UAC elevation **only** for `autostart` registration if a
-     system-wide scheduled task is requested (per-user task is
-     non-elevated and the default).
+   - Registering the default per-user autostart task requires an
+     elevated process because the task uses `RunLevel=Highest`.
+     When `install.ps1` reaches registration in an unelevated shell,
+     it requests UAC elevation to run `cua-driver autostart enable`.
    - SmartScreen: on a fresh install, Windows Defender SmartScreen
      may flag the unsigned binary on first run. Click "More info →
      Run anyway" once.
+
+### Programs that need administrator rights
+
+`launch_app` never requests administrator rights, and has no option to.
+When the Driver itself is elevated, it launches with a standard-user token
+so the app does not inherit administrator rights (#3607). A program that
+checks for them itself, such as the uninstaller of a per-machine install,
+then starts and refuses to continue (for example: "This installation can
+only be uninstalled by a user with administrative privileges.").
+
+The Driver cannot start such a program for you. The route is:
+
+1. Ask the user first. Starting a program with administrator rights is
+   their decision, and Windows asks them to approve it in a UAC prompt on
+   the secure desktop, which the Driver can neither see nor click.
+2. Once they agree, start it outside the Driver, or have the user start it
+   (right-click → **Run as administrator**). From PowerShell:
+   ```powershell
+   Start-Process "C:\path\to\program.exe" -Verb RunAs
+   ```
+   This is an allowed `Start-Process` launch of a visible app: it
+   brings the program to the front, and the user has to approve the UAC
+   prompt anyway.
+3. Drive its windows with the Driver as usual (`list_windows`,
+   `get_window_state`, `click`). Windows blocks a lower-integrity process
+   from sending input to a higher-integrity window (UIPI), so this works
+   only when the Driver runs at the same or a higher integrity level than
+   the program. Check `check_permissions`: `elevated: true` with
+   `integrity_level: "High"` can drive an elevated program. A Driver at
+   Medium integrity cannot send it input (background actions return
+   `background_uipi_blocked`) and may not be able to read it either. Tell
+   the user instead of retrying.
 
 ## Using cua-driver from the shell
 

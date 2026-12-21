@@ -52,11 +52,11 @@ Serve MCP and call tools from the shell; run the daemon; grant permissions and d
 | <span id="cua-driver-policy"></span>[`cua-driver policy`](/cua-driver/reference/cli/serve-and-configure#cua-driver-policy) | Validate YAML or Rego permission policies and dry-run tool calls offline. |
 | <span id="cua-driver-policy-check"></span>[`cua-driver policy check`](/cua-driver/reference/cli/serve-and-configure#cua-driver-policy-check) | Validate a policy file or dry-run a tool call against one or two policy layers. |
 | <span id="cua-driver-kwin-capture"></span>[`cua-driver kwin-capture`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture) | Turn exact KWin window capture and activation on or off (Linux). |
-| <span id="cua-driver-kwin-capture-status"></span>[`cua-driver kwin-capture status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture-status) | Show the setting and the desktop entry. |
+| <span id="cua-driver-kwin-capture-status"></span>[`cua-driver kwin-capture status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture-status) | Show the setting, the desktop entry and the Cua KWin helper. |
 | <span id="cua-driver-kwin-capture-on"></span>[`cua-driver kwin-capture on`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture-on) | Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks. |
-| <span id="cua-driver-kwin-capture-off"></span>[`cua-driver kwin-capture off`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture-off) | Turn it off and remove the desktop entry. |
+| <span id="cua-driver-kwin-capture-off"></span>[`cua-driver kwin-capture off`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture-off) | Turn it off, remove the desktop entry and unload the Cua KWin helper. |
 | <span id="cua-driver-doctor"></span>[`cua-driver doctor`](/cua-driver/reference/cli/serve-and-configure#cua-driver-doctor) | Run platform-aware diagnostic probes. |
-| <span id="cua-driver-diagnose"></span>[`cua-driver diagnose`](/cua-driver/reference/cli/serve-and-configure#cua-driver-diagnose) | Print a pasteable install-layout and permission-attribution report. |
+| <span id="cua-driver-diagnose"></span>[`cua-driver diagnose`](/cua-driver/reference/cli/serve-and-configure#cua-driver-diagnose) | Print a diagnostic report to paste into an issue. |
 | <span id="cua-driver-test"></span>[`cua-driver test`](/cua-driver/reference/cli/serve-and-configure#cua-driver-test) | Check that Cua Driver works on this computer. |
 | <span id="cua-driver-config"></span>[`cua-driver config`](/cua-driver/reference/cli/serve-and-configure#cua-driver-config) | Read or mutate persistent driver configuration. |
 | <span id="cua-driver-config-show"></span>[`cua-driver config show`](/cua-driver/reference/cli/serve-and-configure#cua-driver-config-show) | Print the full config. |
@@ -85,44 +85,34 @@ Serve MCP and call tools from the shell; run the daemon; grant permissions and d
 | <span id="cua-driver-channel-status"></span>[`cua-driver channel status`](/cua-driver/reference/cli/serve-and-configure#cua-driver-channel-status) | Show selected and current release channels. |
 | <span id="cua-driver-channel-set"></span>[`cua-driver channel set`](/cua-driver/reference/cli/serve-and-configure#cua-driver-channel-set) | Save stable or nightly as the update channel. |
 
-### Skills, recording and history
+### Skills and recording
 
-The agent skill pack, signed extensions and the perception parser; trajectory recording; the Computer History preview. [Reference](/cua-driver/reference/cli/skills-recording-and-history).
+The agent skill pack, signed extensions, perception and trajectory recording. [Reference](/cua-driver/reference/cli/skills-and-recording).
 
 | Command | Description |
 | --- | --- |
-| <span id="cua-driver-skills"></span>[`cua-driver skills`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-skills) | Install, update, inspect, or remove the optional agent skill pack. |
-| <span id="cua-driver-skills-install"></span>[`cua-driver skills install`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-skills-install) | Fetch the versioned skill pack and link detected agents. |
-| <span id="cua-driver-skills-update"></span>[`cua-driver skills update`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-skills-update) | Refresh the local skill pack and links. |
-| <span id="cua-driver-skills-uninstall"></span>[`cua-driver skills uninstall`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-skills-uninstall) | Remove agent skill links. |
-| <span id="cua-driver-skills-status"></span>[`cua-driver skills status`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-skills-status) | Report local skill-pack and per-agent link state. |
-| <span id="cua-driver-skills-path"></span>[`cua-driver skills path`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-skills-path) | Print the local skill-pack path. |
-| <span id="cua-driver-extension"></span>[`cua-driver extension`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-extension) | Inspect and manage signed, target-specific optional extensions. |
-| <span id="cua-driver-extension-list"></span>[`cua-driver extension list`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-extension-list) | List registry-known extensions and local state. |
-| <span id="cua-driver-extension-info"></span>[`cua-driver extension info`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-extension-info) | Compatibility alias for installed extension status. |
-| <span id="cua-driver-extension-inspect"></span>[`cua-driver extension inspect`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-extension-inspect) | Verify and preview license, source, provenance, and hashes without mutation. |
-| <span id="cua-driver-extension-status"></span>[`cua-driver extension status`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-extension-status) | Verify installed integrity and optionally run the self-test hook. |
-| <span id="cua-driver-extension-install"></span>[`cua-driver extension install`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-extension-install) | Verify, stage, and durably activate an extension. |
-| <span id="cua-driver-extension-update"></span>[`cua-driver extension update`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-extension-update) | Verify and atomically activate a newer extension version. |
-| <span id="cua-driver-extension-remove"></span>[`cua-driver extension remove`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-extension-remove) | Remove only a fully validated, manager-owned extension tree. |
-| <span id="cua-driver-extension-path"></span>[`cua-driver extension path`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-extension-path) | Compatibility command that prints the exact active version directory. |
-| <span id="cua-driver-perception"></span>[`cua-driver perception`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-perception) | Parse a local PNG with the installed optional perception extension. |
-| <span id="cua-driver-perception-parse"></span>[`cua-driver perception parse`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-perception-parse) | Parse one local PNG into canonical visual regions. |
-| <span id="cua-driver-recording"></span>[`cua-driver recording`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-recording) | Control trajectory recording on a running daemon. |
-| <span id="cua-driver-recording-start"></span>[`cua-driver recording start`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-recording-start) | Start trajectory recording to a directory. |
-| <span id="cua-driver-recording-stop"></span>[`cua-driver recording stop`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-recording-stop) | Stop trajectory recording. |
-| <span id="cua-driver-recording-status"></span>[`cua-driver recording status`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-recording-status) | Print the current recording state. |
-| <span id="cua-driver-recording-render"></span>[`cua-driver recording render`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-recording-render) | Render a recorded trajectory directory to an MP4. |
-| <span id="cua-driver-history"></span>[`cua-driver history`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-history) | Encrypted, metadata-only Computer History early preview: lifecycle and local inspection. |
-| <span id="cua-driver-history-enable"></span>[`cua-driver history enable`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-history-enable) | Turn on the Computer History preview (admits it on a local daemon if needed). |
-| <span id="cua-driver-history-disable"></span>[`cua-driver history disable`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-history-disable) | Turn Computer History off; recorded chunks stay until deleted. |
-| <span id="cua-driver-history-pause"></span>[`cua-driver history pause`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-history-pause) | Pause recording without turning the preview off. |
-| <span id="cua-driver-history-resume"></span>[`cua-driver history resume`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-history-resume) | Resume recording after pause. |
-| <span id="cua-driver-history-status"></span>[`cua-driver history status`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-history-status) | Print the Computer History state. |
-| <span id="cua-driver-history-flush"></span>[`cua-driver history flush`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-history-flush) | Seal the current chunk to disk now. |
-| <span id="cua-driver-history-list"></span>[`cua-driver history list`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-history-list) | List recent metadata-only events. |
-| <span id="cua-driver-history-show"></span>[`cua-driver history show`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-history-show) | Print one event by its sequence number. |
-| <span id="cua-driver-history-delete"></span>[`cua-driver history delete`](/cua-driver/reference/cli/skills-recording-and-history#cua-driver-history-delete) | Delete the encrypted chunks and their native credential-store key. |
+| <span id="cua-driver-skills"></span>[`cua-driver skills`](/cua-driver/reference/cli/skills-and-recording#cua-driver-skills) | Install, update, inspect, or remove the optional agent skill pack. |
+| <span id="cua-driver-skills-install"></span>[`cua-driver skills install`](/cua-driver/reference/cli/skills-and-recording#cua-driver-skills-install) | Fetch the versioned skill pack and link detected agents. |
+| <span id="cua-driver-skills-update"></span>[`cua-driver skills update`](/cua-driver/reference/cli/skills-and-recording#cua-driver-skills-update) | Refresh the local skill pack and links. |
+| <span id="cua-driver-skills-uninstall"></span>[`cua-driver skills uninstall`](/cua-driver/reference/cli/skills-and-recording#cua-driver-skills-uninstall) | Remove agent skill links. |
+| <span id="cua-driver-skills-status"></span>[`cua-driver skills status`](/cua-driver/reference/cli/skills-and-recording#cua-driver-skills-status) | Report local skill-pack and per-agent link state. |
+| <span id="cua-driver-skills-path"></span>[`cua-driver skills path`](/cua-driver/reference/cli/skills-and-recording#cua-driver-skills-path) | Print the local skill-pack path. |
+| <span id="cua-driver-extension"></span>[`cua-driver extension`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension) | Inspect and manage signed, target-specific optional extensions. |
+| <span id="cua-driver-extension-list"></span>[`cua-driver extension list`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-list) | List registry-known extensions and local state. |
+| <span id="cua-driver-extension-info"></span>[`cua-driver extension info`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-info) | Compatibility alias for installed extension status. |
+| <span id="cua-driver-extension-inspect"></span>[`cua-driver extension inspect`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-inspect) | Verify and preview license, source, provenance, and hashes without mutation. |
+| <span id="cua-driver-extension-status"></span>[`cua-driver extension status`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-status) | Verify installed integrity and optionally run the self-test hook. |
+| <span id="cua-driver-extension-install"></span>[`cua-driver extension install`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-install) | Verify, stage, and durably activate an extension. |
+| <span id="cua-driver-extension-update"></span>[`cua-driver extension update`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-update) | Verify and atomically activate a newer extension version. |
+| <span id="cua-driver-extension-remove"></span>[`cua-driver extension remove`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-remove) | Remove only a fully validated, manager-owned extension tree. |
+| <span id="cua-driver-extension-path"></span>[`cua-driver extension path`](/cua-driver/reference/cli/skills-and-recording#cua-driver-extension-path) | Compatibility command that prints the exact active version directory. |
+| <span id="cua-driver-perception"></span>[`cua-driver perception`](/cua-driver/reference/cli/skills-and-recording#cua-driver-perception) | Parse a local PNG with the installed optional perception extension. |
+| <span id="cua-driver-perception-parse"></span>[`cua-driver perception parse`](/cua-driver/reference/cli/skills-and-recording#cua-driver-perception-parse) | Parse one local PNG into canonical visual regions. |
+| <span id="cua-driver-recording"></span>[`cua-driver recording`](/cua-driver/reference/cli/skills-and-recording#cua-driver-recording) | Control trajectory recording on a running daemon. |
+| <span id="cua-driver-recording-start"></span>[`cua-driver recording start`](/cua-driver/reference/cli/skills-and-recording#cua-driver-recording-start) | Start trajectory recording to a directory. |
+| <span id="cua-driver-recording-stop"></span>[`cua-driver recording stop`](/cua-driver/reference/cli/skills-and-recording#cua-driver-recording-stop) | Stop trajectory recording. |
+| <span id="cua-driver-recording-status"></span>[`cua-driver recording status`](/cua-driver/reference/cli/skills-and-recording#cua-driver-recording-status) | Print the current recording state. |
+| <span id="cua-driver-recording-render"></span>[`cua-driver recording render`](/cua-driver/reference/cli/skills-and-recording#cua-driver-recording-render) | Render a recorded trajectory directory to an MP4. |
 
 ## Global options
 

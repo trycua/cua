@@ -1,8 +1,8 @@
 name: "CD: Cua Spaces build (shadow)"
 
-# Phase 1 of CUA-1991 (design: docs/design/desktop-release-build-once-promote.md,
-# trycua/cua#5704). A signed, notarized and attested build of Cua Spaces for
-# every change to the release inputs on main, kept as an Actions artifact.
+# Phase 1 of CUA-1991 (trycua/cua#5704). Build, sign, notarize and attest
+# Cua Spaces for every change to the release inputs on main. Keep the build
+# as an Actions artifact.
 # NOTHING CONSUMES IT YET: cd-cua-spaces.yml still builds and publishes the
 # release from the tag, unchanged. This workflow only measures what building
 # once per commit costs (see the cost summary at the end of each run).
@@ -163,7 +163,7 @@ jobs:
       - name: Look for a live build of this tree
         id: marker
         if: inputs.channel != 'nightly' && (github.event_name != 'workflow_dispatch' || !inputs.force)
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: marker
           key: ${{ steps.tree.outputs.key }}
@@ -344,7 +344,7 @@ jobs:
         uses: ./.github/actions/setup-protoc
       - name: Restore wasm-bindgen
         id: wasm-bindgen
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/wasm-bindgen
@@ -1062,7 +1062,7 @@ jobs:
           echo "$GITHUB_SHA $GITHUB_RUN_ID" > marker/build
       - name: Save the marker
         if: needs.plan.outputs.skip != 'true' && needs.attest.result == 'success'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: marker
           key: ${{ needs.plan.outputs.marker_key }}

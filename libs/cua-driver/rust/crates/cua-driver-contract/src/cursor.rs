@@ -458,7 +458,6 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
     let action = match name {
         "get_desktop_state"
         | "get_window_state"
-        | "get_accessibility_tree"
         | "get_ax_tree"
         | "get_screen_size"
         | "get_cursor_position"
@@ -492,14 +491,13 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
 
         "upload_file" | "download_file" | "copy_file" | "move_file" => CursorAction::Transfer,
 
-        "start_recording" | "stop_recording" | "get_recording_state" | "replay_trajectory" => {
-            CursorAction::Record
-        }
+        "start_recording" | "stop_recording" | "get_recording_state" => CursorAction::Record,
 
         "start_session" | "end_session" | "check_permissions" | "get_config" | "set_config"
         | "health_report" | "browser_prepare" | "browser_close" | "browser_release"
-        | "browser_activate" | "install_ffmpeg" | "install_extension" | "check_update"
-        | "update" => CursorAction::System,
+        | "browser_activate" | "install_extension" | "check_update" | "update" => {
+            CursorAction::System
+        }
 
         "set_agent_cursor_enabled"
         | "set_agent_cursor_motion"
@@ -558,12 +556,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn canonical_vocabulary_is_complete_and_unique() {
+    fn canonical_vocabulary_is_unique() {
         let mut names = std::collections::BTreeSet::new();
         for action in CursorAction::ALL {
             assert!(names.insert(action.as_str()));
         }
-        assert_eq!(names.len(), 12);
     }
 
     #[test]

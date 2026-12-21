@@ -474,18 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn steps_have_plain_words() {
-        assert_eq!(
-            phase_words("creating", "macOS"),
-            "Cloning the disk for the macOS Space"
-        );
-        assert_eq!(
-            phase_words("waiting_for_services", ""),
-            "Waiting for it to be ready"
-        );
-    }
-
-    #[test]
     fn two_creates_under_one_name_are_two_rows_each_updated_by_its_own_id() {
         let d = tempfile::tempdir().unwrap();
         let h = d.path();

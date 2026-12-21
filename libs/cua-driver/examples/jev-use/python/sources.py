@@ -95,7 +95,9 @@ class CandidateSource(Protocol):
 
     def find(self, role: str, name: str) -> Control | None: ...
 
-    def click(self, control: Control, *, candidate_id: str, description: str) -> Candidate | None: ...
+    def click(
+        self, control: Control, *, candidate_id: str, description: str
+    ) -> Candidate | None: ...
 
     def type_text(
         self, control: Control, text: str, *, candidate_id: str, description: str
@@ -250,9 +252,7 @@ class NativeAccessibilitySource:
         return Control("ax", native.role_class, native.label, native.value, native)
 
     def find(self, role: str, name: str) -> Control | None:
-        matches = [
-            item for item in self.controls if item.role_class == role and item.label == name
-        ]
+        matches = [item for item in self.controls if item.role_class == role and item.label == name]
         return self.control(matches[0]) if len(matches) == 1 else None
 
     def _target(self) -> dict[str, Any]:

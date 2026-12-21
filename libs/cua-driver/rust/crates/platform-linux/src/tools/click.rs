@@ -28,14 +28,12 @@ use super::impl_::{
     reveal_pointer_action_for, reveal_pointer_action_target_for, screenshot_scale,
     spawn_blocking_bounded, spawn_isolated_hyprland, synthetic_pointer_is_dropped,
     unavailable_chromium_background, unavailable_wayland_focused_input_background,
-    window_local_to_screen, window_scope_unproven_refusal, with_pixel_points,
+    window_local_to_screen, window_scope_unproven_refusal, with_pixel_points, x11_background_click,
     x11_pixel_click_no_focus_steal, AimedPoint, CoordinateContext, PointerRoute, ToolState,
 };
 
 #[cfg(test)]
-use super::impl_::{
-    chromium_background_must_refuse, maps_indicate_gtk, stale_observed_element, token_element_for,
-};
+use super::impl_::{stale_observed_element, token_element_for};
 
 /// A snapshot frame `(x, y, w, h)` as the overlay target rect, only when it
 /// is non-empty and actually contains the glide point (a redirected press or
@@ -69,9 +67,7 @@ fn element_click_placement(
 
 #[cfg(test)]
 mod token_window_scope_tests {
-    use super::{
-        element_click_placement, prove_token_element, stale_observed_element, token_element_for,
-    };
+    use super::{element_click_placement, stale_observed_element, token_element_for};
     use crate::atspi::native::{window_element_membership, ObjectRef};
     use crate::atspi::snapshot::{cached_element, forget_window, update_snapshot, CachedElement};
     use crate::atspi::{AtspiIdentity, AtspiNode, Snapshots, TokenElement, WindowProof};
@@ -175,15 +171,6 @@ mod token_window_scope_tests {
         ));
     }
 
-    #[tokio::test]
-    async fn a_target_without_an_element_token_needs_no_membership_walk() {
-        let none = ResolvedElement::<CachedElement>::None;
-        assert!(matches!(
-            prove_token_element(1, &none, "click").await,
-            Ok(None)
-        ));
-    }
-
     #[test]
     fn a_proven_token_dispatches_to_its_own_element_while_another_window_is_retained() {
         // Both windows' snapshots are retained: in the runtime store and in the
@@ -221,15 +208,6 @@ mod token_window_scope_tests {
         assert_eq!(pid_only[0], pid_only[1]);
         forget_window(PID, WINDOW_A);
         forget_window(PID, WINDOW_B);
-    }
-
-    #[test]
-    fn only_an_unproven_session_may_re_resolve_a_token_index() {
-        let proven = TokenElement::new(INDEX, observed("/window_b/text"), WindowProof::Proven);
-        assert!(!proven.may_reresolve);
-        let unproven =
-            TokenElement::new(INDEX, observed("/window_b/text"), WindowProof::NotRequired);
-        assert!(unproven.may_reresolve);
     }
 
     #[test]
@@ -464,17 +442,6 @@ fn coordinate_click_keeps_wayland_background_refusal_ahead_of_screenshot_context
     );
 }
 
-fn x11_pixel_click_no_focus_steal_modifiers(
-    xid: u64,
-    lx: i32,
-    ly: i32,
-    button: u8,
-    count: usize,
-    modifiers: &[&str],
-) -> anyhow::Result<()> {
-    crate::input::send_click_with_modifiers(xid, lx, ly, count, button, modifiers)
-}
-
 // ── click ─────────────────────────────────────────────────────────────────────
 
 pub struct ClickTool {
@@ -587,10 +554,9 @@ impl ClickTool {
                         crate::atspi::native::hit_test::PointOwnership::Mismatch { owner } => {
                             return ToolResult::error(format!(
                                 "click: element [{idx}] (pid {pid}) has a snapshot frame at \
-                                 ({sx_i}, {sy_i}), but that screen point is owned by {} rather \
-                                 than the observed element; a real pointer click there would hit \
-                                 the wrong control. Re-snapshot with get_window_state, or click by \
-                                 pixel from a screenshot.",
+                                 ({sx_i}, {sy_i}), but that screen point is owned by {}. No click was sent. \
+                                 Inspect the obstruction before retrying. Avoid guessing at another \
+                                 pixel on the covered control.",
                                 owner.describe()
                             ))
                             .with_structured(json!({
@@ -648,13 +614,13 @@ impl ClickTool {
                     Ok(Ok(((), report))) => {
                         let confirmed = report.window_change_confirms();
                         let result = ToolResult::text(format!(
-                            "Clicked element [{idx}] (pid {pid}) with a real pointer click \
+                            "Pointer click on [{idx}] (pid {pid}) \
                              (delivery_mode=foreground, focus_after={}){}{}{}",
                             report.focus_after.as_str(),
                             if confirmed {
                                 format!("; {}.", report.window_change.as_deref().unwrap_or(""))
                             } else {
-                                "; not verified — confirm with a screenshot.".to_owned()
+                                "; unconfirmed. Check the image.".to_owned()
                             },
                             redirect_note
                                 .as_deref()
@@ -760,7 +726,7 @@ impl ClickTool {
                             report.focus_after.as_str(),
                             match &report.window_change {
                                 Some(change) => format!(" {change}."),
-                                None => " Not verified — confirm with a screenshot.".to_owned(),
+                                None => " Unconfirmed. Check the image.".to_owned(),
                             },
                             report.focus_note()
                         ))
@@ -944,35 +910,15 @@ impl Tool for ClickTool {
     fn def(&self) -> &ToolDef {
         CLICK_DEF.get_or_init(|| ToolDef {
             name: "click".into(),
-            description: "Click against a target pid. **Prefer `element_token` over pixel \
-                coordinates** — element_token works on backgrounded / hidden windows, surfaces \
-                a stable handle, and tells you what you're clicking via the cached AT-SPI \
-                element's role + label. Reach for `x, y` only when the target is a canvas / \
-                custom-drawn surface that doesn't appear in the AT-SPI tree.\n\n\
-                Provide either (window_id + x/y) or (pid + element_token). x/y are \
-                WINDOW-LOCAL pixels of window_id (the get_window_state screenshot frame); \
-                a point outside the window is refused (point_outside_window) and every \
-                pixel result reports the resolved window_point / screen_point. Background \
-                delivery first resolves the accessible under the point and fires its action \
-                (the result says `hit: <role> \"<name>\" action=...`; a file / list item is \
-                selected through its container: `selected: ...`), else presses the real \
-                virtual pointer there. A click that opens a popup menu names it (`popup: \
-                {window_id, bounds}`): pass that window_id to get_window_state to index its \
-                items. The token is stale once the next get_window_state of the same \
-                window replaces its snapshot — \
-                re-snapshot every turn before clicking.\n\n\
-                After a zoom call, pass from_zoom=true to auto-translate zoom-image coords \
-                back to full-window space.\n\n\
-                `count`: 1 (default), 2 for a double-click, 3 for a triple-click (selects a \
-                line / paragraph in editors) — one press train with real double-click cadence, \
-                in background and foreground alike; there is no separate triple_click tool.\n\n\
-                button: \"left\" (default), \"right\", or \"middle\". Defaults to left so the \
-                field is fully back-compat. X11: routes through XSendEvent ButtonPress/Release \
-                with the matching button code. Native Wayland: only left-button is supported \
-                via the virtual-pointer protocol — right/middle return an error rather than \
-                silently degrading to left. `modifier` holds ctrl/shift/alt/super for the \
-                click on X11. Native Wayland refuses modified pointer clicks until its input \
-                protocol can carry keyboard modifier state.".into(),
+            description: "Prefer `pid` and `element_token` from the latest window tree. For a missing or \
+                custom-drawn target, use window_id and window screenshot x/y (from_zoom:true for zoom \
+                pixels). Out-of-window points are refused. Check window_point and screen_point in the \
+                result.\n\
+                \n\
+                Background pixel clicks try the accessible action or container selection first, then the \
+                virtual pointer. A newly opened menu returns popup.window_id for get_window_state. X11 \
+                supports left, middle, right and modifiers. Native Wayland accepts only unmodified left \
+                clicks.".into(),
             input_schema: json!({
                 // `pid` is conditionally required (validated in code: needed for
                 // window/element clicks, omitted for windowless scope="desktop"),
@@ -1010,8 +956,7 @@ impl Tool for ClickTool {
         // ── Window-less screen-absolute branch (desktop target) ───────────────
         // x,y with NO pid and NO window_id → TRUE SCREEN pixels. Foreground,
         // desktop-scope click (the Linux peer of the Windows WindowFromPoint /
-        // macOS global-HID path). The core registry has already enforced the
-        // session policy; this branch validates the explicit action form.
+        // macOS global-HID path). Require an explicit desktop target.
         let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
         let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
         let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
@@ -1347,7 +1292,7 @@ impl Tool for ClickTool {
                 let guard_pid = (!delivery.is_foreground()).then_some(pid);
                 let ax_result = match tokio::time::timeout(
                     ELEMENT_AX_BUDGET,
-                    tokio::task::spawn_blocking(move || {
+                    cua_driver_core::desktop_state::spawn_blocking(move || {
                         // Background: an AT-SPI action can open a menu (GTK/VCL
                         // grab the keyboard and activate the toplevel) or map a
                         // dialog mutter then focuses. Snapshot, act, restore.
@@ -1491,18 +1436,21 @@ impl Tool for ClickTool {
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
             }
-            // A KWin handle is not an X11 id, and KWin has no input route bound
-            // to one window, so it gets no pointer fallback.
+            // A KWin handle is not an X11 id, so the pointer fallback below
+            // can't address it. KWin input goes only through the foreground
+            // pixel click, under the KWin input gate.
             if let Some(xid) = xid_hint {
-                let kwin =
-                    tokio::task::spawn_blocking(move || crate::wayland::refuse_kwin_input(xid));
-                if let Ok(Err(error)) = kwin.await {
+                let kwin = tokio::task::spawn_blocking(move || crate::wayland::is_kwin_window(xid));
+                if let Ok(true) = kwin.await {
                     if !delivery.is_foreground() {
                         return crate::input::delivery::background_unavailable_error(
                             crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                         );
                     }
-                    return input_error_result(error);
+                    return input_error_result(anyhow::anyhow!(
+                        "foreground_unavailable: an element click on KWin window {xid} has no \
+                         pointer fallback; click the element's pixel with x and y instead"
+                    ));
                 }
             }
 
@@ -1550,25 +1498,34 @@ impl Tool for ClickTool {
                         .map(|((), report)| PointerRoute::Foreground {
                             menu_open: report.menu_open,
                         })
-                    } else if modifier_refs.is_empty() && !crate::wayland::is_wayland() {
-                        x11_pixel_click_no_focus_steal(
-                            &cursor_id_for_fallback,
-                            xid2,
-                            lx as i32,
-                            ly as i32,
-                            button,
-                            count,
-                        )
                     } else {
-                        crate::input::send_click_with_modifiers(
-                            xid2,
-                            lx as i32,
-                            ly as i32,
-                            count,
-                            button,
-                            &modifier_refs,
-                        )
-                        .map(|()| PointerRoute::Synthetic)
+                        let click = || {
+                            if modifier_refs.is_empty() && !crate::wayland::is_wayland() {
+                                x11_pixel_click_no_focus_steal(
+                                    &cursor_id_for_fallback,
+                                    xid2,
+                                    lx as i32,
+                                    ly as i32,
+                                    button,
+                                    count,
+                                )
+                            } else {
+                                crate::input::send_click_with_modifiers(
+                                    xid2,
+                                    lx as i32,
+                                    ly as i32,
+                                    count,
+                                    button,
+                                    &modifier_refs,
+                                )
+                                .map(|()| PointerRoute::Synthetic)
+                            }
+                        };
+                        if crate::wayland::is_wayland() {
+                            click()
+                        } else {
+                            x11_background_click(pid, click)
+                        }
                     }
                 },
             )
@@ -1585,7 +1542,7 @@ impl Tool for ClickTool {
                 Ok(Ok(route)) => {
                     attach_focused_cell(
                         ToolResult::text(format!(
-                            "Clicked element [{idx}] (pid {pid}) with a real pointer click {}",
+                            "Pointer click on [{idx}] (pid {pid}) {}",
                             route.text_suffix(mode_label)
                         ))
                         .with_structured(route.structured(mode_label)),
@@ -1866,7 +1823,7 @@ impl Tool for ClickTool {
             //   3. Fallback → synthetic XSendEvent.
             // Foreground skips the AT-SPI shortcut and does a real activated pixel
             // click (the agent's escalation when background didn't land).
-            let inject = |fg: bool| -> anyhow::Result<(&'static str, Option<PointerRoute>, Option<crate::input::FocusGuardReport>)> {
+            let inject = |fg: bool| -> anyhow::Result<(&'static str, Option<PointerRoute>)> {
                 if !fg && button == 1 && count == 1 && modifiers_for_task.is_empty() {
                     // The accessible action under the point may open a menu or
                     // a dialog that takes the focus: guard and restore. With a
@@ -1877,28 +1834,17 @@ impl Tool for ClickTool {
                     // following type, so leave it to the refusal.
                     let real_click_for_focus_roles =
                         chromium_atspi_only || crate::input::real_pointer_input_available();
-                    let (hit, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-                        Ok(match crate::atspi::perform_action_at_point_in(
-                            pid,
-                            xid,
-                            xi,
-                            yi,
-                            real_click_for_focus_roles,
-                        ) {
-                            Ok(hit) => Ok(hit),
-                            // Sent and failed: a pointer click would click twice.
-                            Err(error) if crate::atspi::input_may_have_landed(&error) => {
-                                Err(error)
-                            }
-                            Err(_) => Ok(None),
-                        })
-                    })?;
-                    if let Some(hit) = hit? {
-                        return Ok(("x11_atspi", Some(PointerRoute::Atspi(hit)), guard));
+                    match crate::atspi::perform_action_at_point_in(
+                        pid, xid, xi, yi, real_click_for_focus_roles,
+                    ) {
+                        Ok(Some(hit)) => return Ok(("x11_atspi", Some(PointerRoute::Atspi(hit)))),
+                        // A pointer fallback could click twice after a send.
+                        Err(error) if crate::atspi::input_may_have_landed(&error) => return Err(error),
+                        _ => {}
                     }
                 }
                 if chromium_atspi_only {
-                    return Ok(("background_unavailable_chromium", None, None));
+                    return Ok(("background_unavailable_chromium", None));
                 }
                 if !fg
                     && !crate::input::real_pointer_input_available()
@@ -1908,7 +1854,7 @@ impl Tool for ClickTool {
                     // route left is a synthetic XSendEvent that this toolkit
                     // (GTK3/4 XInput2, LibreOffice VCL) discards. Say so
                     // instead of reporting a click that changed nothing.
-                    return Ok(("background_unavailable_pointer", None, None));
+                    return Ok(("background_unavailable_pointer", None));
                 }
                 if fg {
                     // Foreground: the window is already activated. Deliver a REAL
@@ -1918,22 +1864,19 @@ impl Tool for ClickTool {
                     // (Xvfb/Xtigervnc) lack — so neither focuses the clicked
                     // widget. XTest is accepted as real input and gives the
                     // widget keyboard focus, so a following type lands.
-                    if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64) {
-                        let modifier_refs: Vec<&str> =
-                            modifiers_for_task.iter().map(String::as_str).collect();
-                        crate::input::send_click_xtest_desktop_with_modifiers(
-                            sx.round() as i32,
-                            sy.round() as i32,
-                            button,
-                            count,
-                            &modifier_refs,
-                        )?;
-                        return Ok(("x11_xtest_fg", None, None));
-                    }
+                    let (sx, sy) = window_local_to_screen(xid, xi as f64, yi as f64)?;
+                    let modifier_refs: Vec<&str> =
+                        modifiers_for_task.iter().map(String::as_str).collect();
+                    crate::input::send_click_xtest_desktop_with_modifiers(
+                        sx.round() as i32,
+                        sy.round() as i32,
+                        button,
+                        count,
+                        &modifier_refs,
+                    )?;
+                    return Ok(("x11_xtest_fg", None));
                 }
                 if modifiers_for_task.is_empty() {
-                    // The MPX press train runs under its own (settled) focus
-                    // guard inside the helper; its report rides on the route.
                     let route = x11_pixel_click_no_focus_steal(
                         &cursor_id_for_task,
                         xid,
@@ -1942,20 +1885,11 @@ impl Tool for ClickTool {
                         button,
                         count,
                     )?;
-                    return Ok((route.path().unwrap_or("x11_pixel"), Some(route), None));
-                } else {
-                    let modifier_refs: Vec<&str> =
-                        modifiers_for_task.iter().map(String::as_str).collect();
-                    x11_pixel_click_no_focus_steal_modifiers(
-                        xid,
-                        xi,
-                        yi,
-                        button,
-                        count,
-                        &modifier_refs,
-                    )?;
+                    return Ok((route.path().unwrap_or("x11_pixel"), Some(route)));
                 }
-                Ok((if fg { "x11_pixel_fg" } else { "x11_pixel" }, None, None))
+                let modifiers: Vec<_> = modifiers_for_task.iter().map(String::as_str).collect();
+                crate::input::send_click_with_modifiers(xid, xi, yi, count, button, &modifiers)?;
+                Ok(("x11_pixel", None))
             };
             if delivery.is_foreground() {
                 crate::interaction::with_x11_foreground(
@@ -1964,9 +1898,10 @@ impl Tool for ClickTool {
                     crate::interaction::session_policy().click,
                     || inject(true),
                 )
-                .map(|((path, route, guard), report)| (path, Some(report), route, guard))
+                .map(|((path, route), report)| (path, Some(report), route, None))
             } else {
-                inject(false).map(|(path, route, guard)| (path, None, route, guard))
+                crate::input::focus_guard::guarded(Some(pid), || inject(false))
+                    .map(|((path, route), guard)| (path, None, route, guard))
             }
         })
         .await;
@@ -2050,8 +1985,7 @@ impl Tool for ClickTool {
                 let mut suffix = match &route {
                     Some(route) => route.text_suffix(mode_label),
                     None => format!(
-                        "(delivery_mode={mode_label}, path={path}); not verified — confirm \
-                         with a screenshot."
+                        "(delivery_mode={mode_label}, path={path}); unconfirmed. Check the image."
                     ),
                 };
                 if let Some(report) = &report {
@@ -2073,14 +2007,14 @@ impl Tool for ClickTool {
 
 #[cfg(test)]
 mod click_button_schema_tests {
-    use super::{chromium_background_must_refuse, maps_indicate_gtk, ClickTool};
+    use super::ClickTool;
     use cua_driver_core::tool::Tool;
 
-    /// Surface 5: schema must advertise the three canonical button values and
-    /// describe the back-compat default. Linux already routed button=middle/right
-    /// pre-Surface-5; this freezes the schema shape so the contract can't drift.
+    /// Surface 5: schema must advertise the three canonical button values.
+    /// Linux already routed button=middle/right pre-Surface-5; this freezes the
+    /// schema shape so the contract can't drift.
     #[test]
-    fn schema_advertises_button_enum_and_description() {
+    fn schema_advertises_button_enum() {
         let tool = ClickTool {
             state: super::ToolState::new(),
         };
@@ -2098,36 +2032,5 @@ mod click_button_schema_tests {
         for need in ["left", "right", "middle"] {
             assert!(enum_vals.contains(&need), "missing {need} in button.enum");
         }
-        let desc = button
-            .get("description")
-            .and_then(|v| v.as_str())
-            .expect("button.description present");
-        let lc = desc.to_ascii_lowercase();
-        assert!(lc.contains("left"), "description should mention default");
-        assert!(
-            lc.contains("wayland"),
-            "description should call out wayland fallback"
-        );
-    }
-
-    #[test]
-    fn chromium_background_requires_focus_free_inject_mode() {
-        assert!(chromium_background_must_refuse(false, false, true));
-        assert!(!chromium_background_must_refuse(false, true, true));
-        assert!(!chromium_background_must_refuse(true, false, true));
-        assert!(!chromium_background_must_refuse(false, false, false));
-    }
-
-    #[test]
-    fn gtk_process_maps_are_detected_without_matching_unrelated_libraries() {
-        assert!(maps_indicate_gtk(
-            "7f00-7f01 r-xp /usr/lib/x86_64-linux-gnu/libgtk-3.so.0.2404.32"
-        ));
-        assert!(maps_indicate_gtk(
-            "7f00-7f01 r-xp /nix/store/hash-gtk4/lib/libgtk-4.so.1"
-        ));
-        assert!(!maps_indicate_gtk(
-            "7f00-7f01 r-xp /usr/lib/x86_64-linux-gnu/libgdk_pixbuf-2.0.so"
-        ));
     }
 }

@@ -19,21 +19,22 @@
 //! Win32-only so the unit tests don't depend on UIA initialisation.
 
 use anyhow::{bail, Result};
+use cua_driver_core::desktop_state::{desktop, Dispatch};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, TRUE, WPARAM};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, TRUE, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     VIRTUAL_KEY,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowTextW,
-    GetWindowThreadProcessId, IsChild, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetWindowThreadProcessId, IsChild, IsWindow, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN,
+    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 use crate::typing_turn::{restores_previous, ForegroundNotRestored, TypingTurn};
 use crate::win32::{foreground_matches_target_or_owned_window, windows::ForegroundTarget};
@@ -41,17 +42,21 @@ use cua_driver_core::type_pacing;
 
 // ── XAML / UWP host detection ────────────────────────────────────────────────
 //
-// Two routing signals, OR'd:
+// Three routing signals, OR'd:
 //   1. Top-level window class name matches a known XAML host class.
-//   2. Owning process .exe basename matches a known XAML-hosted .exe.
+//   2. Owning process .exe basename matches an unambiguous XAML-hosted .exe.
+//   3. An ambiguous basename (see `AMBIGUOUS_XAML_HOST_EXES`) matches AND
+//      independent evidence supports XAML (packaged image path, or a descendant
+//      XAML host class).
 //
-// The EXE-basename signal is the more reliable of the two: cross-session
-// `GetClassNameW` can return nothing, and modern apps like Win 11 Notepad
-// keep the legacy `"Notepad"` window class even though they render XAML
-// underneath. Diagnostic data captured by `tools::DebugWindowInfoTool`
-// (see CUA-543) confirms `notepad.exe` is the reliable signal for modern
-// Notepad; class name is not.
+// Cross-session `GetClassNameW` can return nothing, and both Notepads keep the
+// legacy `Notepad` class, so the class check alone misses modern Notepad. The
+// basename alone is wrong too: Windows 10's `C:\Windows\System32\notepad.exe`
+// is classic Win32, while Windows 11 runs a XAML Notepad of the same name from
+// `...\WindowsApps\`.
 
+/// Window classes that identify a XAML / WinUI3 / UWP host. Matched against the
+/// top-level class first, then (for ambiguous basenames) against descendants.
 const XAML_HOST_CLASSES: &[&str] = &[
     "ApplicationFrameWindow",
     "WinUIDesktopWin32WindowClass",
@@ -59,13 +64,21 @@ const XAML_HOST_CLASSES: &[&str] = &[
     "Microsoft.UI.Content.DesktopChildSiteBridge",
 ];
 
+/// Exe basenames that are XAML hosts on their own: only a UWP/packaged host
+/// process ever owns a window under these names.
 const XAML_HOST_EXES: &[&str] = &[
-    "notepad.exe",              // Win 11 modern Notepad (UWP-packaged)
     "calculatorapp.exe",        // UWP Calculator
     "calc.exe",                 // some Win 11 builds expose the stub directly
     "applicationframehost.exe", // generic UWP frame host
     "photos.exe",               // UWP Photos
     "systemsettings.exe",       // modern Settings
+];
+
+/// Exe basenames that exist BOTH as a classic Win32 app and as a XAML host
+/// depending on the OS version / packaging, so the basename alone must never
+/// decide the routing. Corroborated by `exe_path_routes_as_xaml`.
+const AMBIGUOUS_XAML_HOST_EXES: &[&str] = &[
+    "notepad.exe", // Win 10 classic Win32 Notepad vs Win 11 WinUI3 Notepad (MSIX)
 ];
 
 fn class_name(hwnd: HWND) -> Option<String> {
@@ -78,40 +91,96 @@ fn class_name(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn owning_exe_basename(hwnd: HWND) -> Option<String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
+/// Full image path of the process owning `hwnd`. `None` when the process can't
+/// be queried (protected process, dead window, cross-session refusal).
+fn owning_exe_path(hwnd: HWND) -> Option<String> {
     let mut pid: u32 = 0;
     let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if tid == 0 || pid == 0 {
         return None;
     }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = [0u16; 1024];
-    let mut len: u32 = buf.len() as u32;
-    let result = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    };
-    let _ = unsafe { CloseHandle(handle) };
-    if result.is_err() || len == 0 {
-        return None;
-    }
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
-    let name = path
-        .rsplit(['\\', '/'])
+    crate::win32::apps::process_executable_path(pid)
+}
+
+/// Lowercased basename of an image path (`C:\Windows\System32\Notepad.EXE` ->
+/// `notepad.exe`).
+fn exe_basename_of(path: &str) -> String {
+    path.rsplit(['\\', '/'])
         .next()
-        .unwrap_or(&path)
-        .to_ascii_lowercase();
-    Some(name)
+        .unwrap_or(path)
+        .to_ascii_lowercase()
+}
+
+fn owning_exe_basename(hwnd: HWND) -> Option<String> {
+    owning_exe_path(hwnd).map(|p| exe_basename_of(&p))
+}
+
+/// `true` when `path` is a packaged (MSIX / Store) payload. Windows 11's modern
+/// Notepad, Calculator, Photos and Settings all run from `...\WindowsApps\...`,
+/// while the classic Win32 apps with the same names live in `C:\Windows\System32`.
+pub fn is_packaged_exe_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("\\windowsapps\\") || lower.contains("/windowsapps/")
+}
+
+/// `true` when `cls` is one of the XAML host window classes.
+pub fn is_xaml_host_class(cls: &str) -> bool {
+    XAML_HOST_CLASSES.contains(&cls)
+}
+
+/// `true` when this exe basename identifies a XAML host on its own. Comparison
+/// is case-insensitive so callers can pass a raw image name.
+fn exe_basename_is_xaml_host(basename: &str) -> bool {
+    XAML_HOST_EXES.contains(&basename.to_ascii_lowercase().as_str())
+}
+
+/// `true` when this exe basename is XAML-hosted only on some installs and
+/// therefore needs corroboration (`exe_path_routes_as_xaml`).
+fn exe_basename_is_ambiguous_xaml_host(basename: &str) -> bool {
+    AMBIGUOUS_XAML_HOST_EXES.contains(&basename.to_ascii_lowercase().as_str())
+}
+
+/// `true` when a descendant window of `hwnd` carries a XAML host class. WinUI3
+/// desktop apps keep a plain Win32 top-level frame and host their XAML tree in a
+/// child HWND (`Microsoft.UI.Content.DesktopChildSiteBridge`), so the top-level
+/// class check alone cannot see them.
+pub fn has_xaml_descendant_window(hwnd: u64) -> bool {
+    let parent = HWND(hwnd as *mut _);
+    if parent.0.is_null() {
+        return false;
+    }
+
+    unsafe extern "system" fn find_xaml_class(child: HWND, lparam: LPARAM) -> BOOL {
+        let found = &mut *(lparam.0 as *mut bool);
+        if let Some(cls) = class_name(child) {
+            if is_xaml_host_class(&cls) {
+                *found = true;
+                return FALSE; // stop the walk: one hit is enough
+            }
+        }
+        TRUE
+    }
+
+    let mut found = false;
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(parent),
+            Some(find_xaml_class),
+            LPARAM(&mut found as *mut bool as isize),
+        );
+    }
+    found
+}
+
+/// `true` when a process with image `path` should take the XAML route. An
+/// unambiguous basename decides alone; an ambiguous one also needs a packaged
+/// (MSIX) image path or a XAML host class below the window, which
+/// `has_xaml_descendant` reports and is only asked for when needed.
+pub fn exe_path_routes_as_xaml(path: &str, has_xaml_descendant: impl FnOnce() -> bool) -> bool {
+    let exe = exe_basename_of(path);
+    exe_basename_is_xaml_host(&exe)
+        || (exe_basename_is_ambiguous_xaml_host(&exe)
+            && (is_packaged_exe_path(path) || has_xaml_descendant()))
 }
 
 /// Names a window as `<title> (<process>)` so a refusal says which foreign
@@ -140,20 +209,21 @@ fn foreign_foreground_error(actual: HWND, detail: &str) -> anyhow::Error {
 /// mechanism). See module docs + CUA-543 for the routing rationale.
 pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
     let h = HWND(hwnd as *mut _);
-    if let Some(cls) = class_name(h) {
-        if XAML_HOST_CLASSES.iter().any(|known| cls == *known) {
-            return true;
-        }
+    if class_name(h)
+        .as_deref()
+        .map(is_xaml_host_class)
+        .unwrap_or(false)
+    {
+        return true;
     }
-    if let Some(exe) = owning_exe_basename(h) {
-        if XAML_HOST_EXES.iter().any(|known| exe == *known) {
-            return true;
-        }
-    }
-    false
+    owning_exe_path(h)
+        .map(|path| exe_path_routes_as_xaml(&path, || has_xaml_descendant_window(hwnd)))
+        .unwrap_or(false)
 }
 
 const KEY_DELAY_MS: u64 = 4;
+
+pub(crate) const POST_TARGET_ANSWER_MS: u32 = 2000;
 
 /// If any UI thread under the target has a focused child window that's a
 /// descendant of `parent`, return that child. Otherwise `None`. Used to retarget
@@ -237,16 +307,9 @@ fn focused_descendant(parent: HWND) -> Option<HWND> {
 /// short interval.
 pub fn wait_for_focused_descendant(hwnd: u64, timeout: Duration) -> Option<u64> {
     let parent = HWND(hwnd as *mut _);
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(target) = focused_descendant(parent) {
-            return Some(target.0 as usize as u64);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        sleep(Duration::from_millis(10));
-    }
+    desktop().until(Instant::now() + timeout, |_| {
+        focused_descendant(parent).map(|target| target.0 as u64)
+    })
 }
 
 /// Post a Unicode character as WM_CHAR.
@@ -336,6 +399,17 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
     // race with text-insertion side effects on the focus.
     let h = focused_descendant(h_parent).unwrap_or(h_parent);
     post_text_messages(h, text, inter_char_ms)
+}
+
+/// Post `text` to an already admitted native control, without retargeting to
+/// a focused descendant. When no window in the session is active the target
+/// thread has no focused HWND, so the frame route drops element-addressed
+/// text; the control's own HWND still receives it (#6104).
+pub fn post_type_text_to_hwnd_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> Result<()> {
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        anyhow::bail!(msg);
+    }
+    post_text_messages(HWND(hwnd as *mut _), text, inter_char_ms)
 }
 
 fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
@@ -429,23 +503,29 @@ const POST_CHUNK_UNITS: usize = 32;
 /// returns once the target has gone around its loop after everything posted
 /// so far. Bounded and best effort: a hung target just times out.
 fn wait_for_target_pump(h: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
-    };
     for _ in 0..2 {
-        let mut out = 0usize;
-        let _ = unsafe {
-            SendMessageTimeoutW(
-                h,
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                250,
-                Some(&mut out),
-            )
-        };
+        crate::input::inject::answers_within(h, 250);
     }
+}
+
+pub(crate) fn post_target_answers(hwnd: u64) -> Result<bool> {
+    let h = HWND(hwnd as *mut _);
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        // Match PostMessageW without letting type_text read desktop focus for a dead target.
+        return Err(
+            windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+                windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0,
+            ))
+            .into(),
+        );
+    }
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        bail!(msg);
+    }
+    Ok(crate::input::inject::answers_within(
+        focused_descendant(h).unwrap_or(h),
+        POST_TARGET_ANSWER_MS,
+    ))
 }
 
 /// Press a named key (and optional modifiers) via WM_KEYDOWN/WM_KEYUP.
@@ -608,6 +688,7 @@ pub fn send_key_synthesized_after_focus(
     }
 
     with_confirmed_foreground(target, "key delivery", focus, |_, _, turn| unsafe {
+        Dispatch::current().admit()?;
         let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
         if sent > 0 {
             *turn = TypingTurn::Undrained;
@@ -704,6 +785,7 @@ pub fn send_text_synthesized_paced_after_focus(
                     ));
                 }
                 let events = batch_events(batch);
+                Dispatch::current().admit()?;
                 let read = att.send_and_await_read(&events, Duration::from_secs(2));
                 *turn = match read {
                     UnitRead::Read => TypingTurn::Drained,
@@ -759,6 +841,7 @@ pub fn send_text_synthesized_paced_after_focus(
         for unit in &units {
             events.extend_from_slice(&unit_events(unit)[..2]);
         }
+        Dispatch::current().admit()?;
         let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
         if sent > 0 {
             *turn = TypingTurn::Undrained;
@@ -778,21 +861,15 @@ pub fn send_text_synthesized_paced_after_focus(
 }
 
 fn wait_for_exact_foreground(target: HWND, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if unsafe { GetForegroundWindow() } == target {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        sleep(Duration::from_millis(10));
-    }
+    desktop().confirm(
+        Dispatch::current().limit(Instant::now() + timeout),
+        || unsafe { GetForegroundWindow() == target },
+    )
 }
 
 /// The active and focus HWNDs of `hwnd`'s GUI thread, as that thread's own
 /// input queue records them. Read without attaching.
-fn gui_thread_active_and_focus(hwnd: HWND) -> Option<(HWND, HWND)> {
+pub(crate) fn gui_thread_active_and_focus(hwnd: HWND) -> Option<(HWND, HWND)> {
     let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
     if thread == 0 {
         return None;
@@ -820,16 +897,9 @@ fn thread_activation_processed(foreground: HWND) -> bool {
 }
 
 fn wait_for_thread_activation(foreground: HWND, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if thread_activation_processed(foreground) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        sleep(Duration::from_millis(10));
-    }
+    desktop().confirm(Dispatch::current().limit(Instant::now() + timeout), || {
+        thread_activation_processed(foreground)
+    })
 }
 
 fn activation_not_processed_error(
@@ -863,12 +933,12 @@ fn with_confirmed_foreground<T>(
     body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
 ) -> Result<T> {
     let previous = unsafe { GetForegroundWindow() };
-    let _ = unsafe { crate::input::force_foreground_assisted(target) };
+    let worker = crate::focus::begin(target, previous, true)?;
+    if worker.first && previous != target {
+        let _ = unsafe { crate::input::force_foreground_assisted(target) };
+    }
     if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
         let actual = unsafe { GetForegroundWindow() };
-        if !previous.0.is_null() && previous != target {
-            let _ = unsafe { SetForegroundWindow(previous) };
-        }
         bail!(
             "foreground_unavailable: Windows did not confirm exact target HWND {:?} for {operation} \
              within 500 ms (actual foreground HWND {:?}). Windows refused the foreground \
@@ -882,17 +952,11 @@ fn with_confirmed_foreground<T>(
     // the foreground pointer. Confirm it without attaching.
     if !wait_for_thread_activation(target, Duration::from_millis(500)) {
         let error = activation_not_processed_error(target, target, operation);
-        if !previous.0.is_null() && previous != target {
-            let _ = unsafe { SetForegroundWindow(previous) };
-        }
         return Err(error);
     }
 
     let Some(foreground_target) = crate::win32::capture_foreground_target(target.0 as usize as u64)
     else {
-        if !previous.0.is_null() && previous != target {
-            let _ = unsafe { SetForegroundWindow(previous) };
-        }
         bail!(
             "foreground_unavailable: exact target HWND {:?} disappeared before {operation}; \
              no input was sent",
@@ -903,21 +967,25 @@ fn with_confirmed_foreground<T>(
     let mut attachment: Option<InputQueueAttachment> = None;
     let mut turn = TypingTurn::NotSent;
     let mut result = (|| {
+        // Confirm exact target foreground before `focus()` so any nested
+        // click fallback inside `focus_cached_element_for_foreground` can
+        // reuse this active foreground guard in `Phase::Holding`.
+        worker.validate(|| {
+            anyhow::ensure!(
+                unsafe { GetForegroundWindow() } == target && thread_activation_processed(target),
+                "foreground_unavailable: target lost foreground before element focus"
+            );
+            Ok(())
+        })?;
         focus()?;
-        let deadline = Instant::now() + Duration::from_millis(250);
-        let actual = loop {
-            let actual = unsafe { GetForegroundWindow() };
-            if foreground_matches_target_or_owned_window(
-                foreground_target,
-                actual.0 as usize as u64,
-            ) {
-                break actual;
-            }
-            if Instant::now() >= deadline {
-                break actual;
-            }
-            sleep(Duration::from_millis(10));
-        };
+        let deadline = Dispatch::current().limit(Instant::now() + Duration::from_millis(250));
+        let actual = desktop()
+            .until(deadline, |_| {
+                let actual = unsafe { GetForegroundWindow() };
+                foreground_matches_target_or_owned_window(foreground_target, actual.0 as u64)
+                    .then_some(actual)
+            })
+            .unwrap_or_default();
         if !foreground_matches_target_or_owned_window(foreground_target, actual.0 as usize as u64) {
             bail!(
                 "foreground_unavailable: exact target HWND {:?} or a verified same-process \
@@ -935,6 +1003,18 @@ fn with_confirmed_foreground<T>(
         }
         // Attach before inserting anything: attaching resets the shared key
         // state, which must not race with modifiers the body is about to send.
+        worker.validate(|| {
+            anyhow::ensure!(
+                unsafe { GetForegroundWindow() } == actual
+                    && thread_activation_processed(actual)
+                    && foreground_matches_target_or_owned_window(
+                        foreground_target,
+                        actual.0 as u64
+                    ),
+                "foreground_unavailable: target changed during queue attachment"
+            );
+            Ok(())
+        })?;
         attachment = InputQueueAttachment::attach(actual);
         body(attachment.as_ref(), foreground_target, &mut turn)
     })();
@@ -970,12 +1050,11 @@ fn with_confirmed_foreground<T>(
     }
     drop(attachment);
     if !restores_previous(turn) {
+        worker
+            .leave_focus("Windows lost the foreground or did not confirm the input queue drained");
         // Marked even when the target was already in front: a caller that
         // fronted it (browser setup) must not restore its own prior window.
         return result.map_err(|error| ForegroundNotRestored { error, turn }.into());
-    }
-    if !previous.0.is_null() && previous != target {
-        let _ = unsafe { SetForegroundWindow(previous) };
     }
     result
 }
@@ -1273,7 +1352,6 @@ impl InputQueueAttachment {
         let sentinel = [sentinel_key_input(false), sentinel_key_input(true)];
         let sent = unsafe { SendInput(&sentinel, std::mem::size_of::<INPUT>() as i32) };
         if sent as usize != sentinel.len() {
-            sleep(Duration::from_millis(40));
             return false;
         }
         let deadline = Instant::now() + timeout;
@@ -1638,6 +1716,70 @@ fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
 }
 
 #[cfg(test)]
+mod xaml_host_detection_tests {
+    use super::*;
+
+    #[test]
+    fn notepad_basename_is_ambiguous_not_sufficient() {
+        // Windows 10's System32 notepad.exe is a classic Win32 app; Windows 11's
+        // packaged notepad.exe is WinUI3. Same basename, so it must never be a
+        // sufficient signal on its own.
+        assert!(exe_basename_is_ambiguous_xaml_host("notepad.exe"));
+        assert!(exe_basename_is_ambiguous_xaml_host("NOTEPAD.EXE"));
+        assert!(!exe_basename_is_xaml_host("notepad.exe"));
+    }
+
+    #[test]
+    fn packaged_paths_are_detected_case_insensitively() {
+        assert!(is_packaged_exe_path(
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0_x64__8wekyb3d8bbwe\notepad.exe"
+        ));
+        assert!(is_packaged_exe_path(
+            r"c:\program files\windowsapps\microsoft.windowscalculator_11.0_x64__8wekyb3d8bbwe\calculatorapp.exe"
+        ));
+        assert!(!is_packaged_exe_path(r"C:\Windows\System32\notepad.exe"));
+        assert!(!is_packaged_exe_path(
+            r"C:\Program Files\Notepad++\notepad++.exe"
+        ));
+    }
+
+    #[test]
+    fn basename_extraction_handles_both_separators_and_case() {
+        assert_eq!(
+            exe_basename_of(r"C:\Windows\System32\Notepad.EXE"),
+            "notepad.exe"
+        );
+        assert_eq!(
+            exe_basename_of("C:/Windows/System32/notepad.exe"),
+            "notepad.exe"
+        );
+        assert_eq!(exe_basename_of("notepad.exe"), "notepad.exe");
+    }
+
+    #[test]
+    fn notepad_routes_as_xaml_only_with_corroboration() {
+        let classic = r"C:\Windows\System32\notepad.exe";
+        let packaged = r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0_x64__8wekyb3d8bbwe\Notepad\Notepad.exe";
+        assert!(!exe_path_routes_as_xaml(classic, || false));
+        assert!(exe_path_routes_as_xaml(classic, || true));
+        assert!(exe_path_routes_as_xaml(packaged, || false));
+        assert!(exe_path_routes_as_xaml(
+            r"C:\Windows\SystemApps\SystemSettings.exe",
+            || false
+        ));
+        assert!(!exe_path_routes_as_xaml(
+            r"C:\Windows\System32\mspaint.exe",
+            || true
+        ));
+    }
+
+    #[test]
+    fn null_hwnd_has_no_xaml_descendant() {
+        assert!(!has_xaml_descendant_window(0));
+    }
+}
+
+#[cfg(test)]
 mod extended_key_tests {
     use super::*;
 
@@ -1784,50 +1926,20 @@ mod text_unit_tests {
     }
 }
 
-#[cfg(test)]
-mod post_text_unit_tests {
-    use super::*;
-
-    fn packets(text: &str) -> Vec<Option<u16>> {
-        text_units(text)
-            .into_iter()
-            .map(|u| match u {
-                TextUnit::Packet(c) => Some(c),
-                TextUnit::Return | TextUnit::Tab => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn supplementary_scalar_is_two_surrogate_units() {
-        assert_eq!(packets("\u{1F600}"), vec![Some(0xD83D), Some(0xDE00)]);
-    }
-
-    #[test]
-    fn crlf_is_one_return_and_symbols_survive() {
-        assert_eq!(
-            packets("a\r\nb\n~é"),
-            vec![Some(97), None, Some(98), None, Some(126), Some(0xE9)]
-        );
-    }
-}
-
-/// Micro-benchmark and correctness check for background `WM_CHAR` text
-/// delivery into a real EDIT control. Run on a Windows desktop session:
-/// `cargo test -p platform-windows --lib bench_post_type_text -- --ignored --nocapture`
+/// Correctness check for background `WM_CHAR` text delivery into a real EDIT
+/// control. Run on a Windows desktop session:
+/// `cargo test -p platform-windows --lib batched_post_keeps_order -- --ignored --nocapture`
 #[cfg(test)]
 mod type_text_bench {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::Arc;
-    use std::time::Instant;
     use windows::core::w;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowTextLengthW, GetWindowTextW,
-        PeekMessageW, SetWindowTextW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WS_POPUP,
+        PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WS_POPUP,
     };
 
     /// An EDIT control with its own message pump on a worker thread.
@@ -1892,12 +2004,6 @@ mod type_text_bench {
                 String::from_utf16_lossy(&buf[..got as usize])
             }
         }
-
-        fn clear(&self) {
-            unsafe {
-                let _ = SetWindowTextW(self.hwnd, w!(""));
-            }
-        }
     }
 
     impl Drop for Edit {
@@ -1906,37 +2012,6 @@ mod type_text_bench {
             if let Some(pump) = self.pump.take() {
                 let _ = pump.join();
             }
-        }
-    }
-
-    #[test]
-    #[ignore = "benchmark; needs an interactive Windows desktop session"]
-    fn bench_post_type_text() {
-        let edit = Edit::new();
-        let text = "The quick brown fox jumps over the lazy dog, then types 1234567890 in a field.";
-        let n = text.chars().count();
-        // 30 is the old default; 0 is the new one.
-        for (label, delay_ms) in [
-            ("paced (before, delay_ms=30)", 30u64),
-            ("batched (after, delay_ms=0)", 0),
-        ] {
-            let mut runs = Vec::new();
-            for _ in 0..9 {
-                edit.clear();
-                let started = Instant::now();
-                post_type_text_with_delay(edit.hwnd.0 as u64, text, delay_ms).expect("post");
-                runs.push(started.elapsed().as_secs_f64() * 1000.0);
-                assert_eq!(
-                    edit.text(),
-                    text,
-                    "{label}: every character landed in order"
-                );
-            }
-            runs.sort_by(|a, b| a.total_cmp(b));
-            eprintln!(
-                "BENCH wm_char {label} chars={n} p50_ms={:.1} min_ms={:.1} max_ms={:.1}",
-                runs[4], runs[0], runs[8]
-            );
         }
     }
 

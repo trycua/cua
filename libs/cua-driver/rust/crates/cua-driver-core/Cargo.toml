@@ -14,14 +14,13 @@ rego = ["dep:regorus"]
 # offered unless the operator turns it off at runtime. Without this feature
 # the tool is not offered at all.
 script = ["dep:rquickjs"]
-# OS credential-store history key provider (Linux Secret Service, Windows Credential Manager).
-keyring = ["dep:keyring"]
 
 [dependencies]
 cua-driver-contract = { path = "../cua-driver-contract" }
 tokio = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `unbounded_depth` lets the CDP reader accept deep DOM replies under its own bound.
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -51,16 +50,8 @@ url = "2.5"
 # Canonical (NFD) comparison of app names (`app_names`), as macOS stores
 # file names decomposed; already in the graph through `url`'s IDNA support.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-chacha20poly1305 = { workspace = true }
-hkdf = { workspace = true }
-zeroize = { workspace = true }
-coset = { workspace = true }
-ciborium = { workspace = true }
 time = { workspace = true }
-getrandom = { workspace = true }
-keyring = { version = "4.1.6", default-features = false, features = ["v1"], optional = true }
 fs2 = { workspace = true }
-hmac = { workspace = true }
 # Validate the raw wire payload; serde permits some shapes the schema rejects.
 jsonschema = { version = "0.46", default-features = false }
 # Private per-request working directory for the optional perception worker.
@@ -69,6 +60,8 @@ rquickjs = { version = "0.14", default-features = false, features = ["std"], opt
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+memmap2 = "0.9"
+rustix = { version = "1.1", features = ["fs", "net", "shm"] }
 
 # Used by `cursor_sampler::sample_cursor` to poll the OS mouse position
 # during video recording, and by `perception_client::containment` for the
@@ -78,6 +71,8 @@ libc = "0.2"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Memory",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",

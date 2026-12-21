@@ -83,7 +83,6 @@ async def test_direct_sandboxes_are_listed_and_connectable_by_their_own_names(ba
     assert (await backend.connect(a.sandbox_id)).sandbox_id == a.sandbox_id
     assert await backend.kill(a.sandbox_id) is True
     assert await backend.kill(a.sandbox_id) is False
-    assert asyncio.get_running_loop()
 
 
 async def test_a_kill_racing_a_create_does_not_remove_the_machine_under_it(backend):

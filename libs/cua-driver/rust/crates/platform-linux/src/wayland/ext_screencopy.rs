@@ -32,6 +32,7 @@ use wayland_client::{
     event_created_child,
     protocol::{
         wl_buffer::WlBuffer,
+        wl_callback::WlCallback,
         wl_output::WlOutput,
         wl_registry,
         wl_shm::{self, WlShm},
@@ -72,10 +73,45 @@ struct CapState {
     stride: u32,
     done: bool,
     stopped: bool,
-    // Frame outcome
-    ready: bool,
-    failed: bool,
-    fail_reason: Option<u32>,
+    frame: FrameOutcome,
+}
+
+/// The one frame's outcome. A failure is final: a later `ready` never
+/// clears it, and a later `failed` replaces its reason.
+#[derive(Debug, Default, PartialEq)]
+enum FrameOutcome {
+    #[default]
+    Pending,
+    Ready,
+    Failed(Option<u32>),
+}
+
+impl FrameOutcome {
+    fn record(&mut self, event: ext_image_copy_capture_frame_v1::Event) {
+        use ext_image_copy_capture_frame_v1::Event as Ev;
+        match event {
+            Ev::Ready if *self == Self::Pending => *self = Self::Ready,
+            Ev::Failed { reason } => {
+                *self = Self::Failed(reason.into_result().ok().map(|r| r as u32));
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&self, stopped: bool) -> anyhow::Result<()> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::Failed(reason) => {
+                anyhow::bail!("ext-image-copy-capture frame failed (reason={reason:?})")
+            }
+            Self::Pending if stopped => {
+                anyhow::bail!("ext-image-copy-capture session stopped before the frame was ready")
+            }
+            Self::Pending => {
+                anyhow::bail!("ext-image-copy-capture frame timed out without ready event")
+            }
+        }
+    }
 }
 
 /// Capture the first `wl_output` via ext-image-copy-capture-v1, return raw
@@ -102,14 +138,32 @@ pub fn screenshot_via_ext_copy() -> anyhow::Result<Vec<u8>> {
         anyhow::anyhow!("compositor does not expose ext_output_image_capture_source_manager_v1")
     })?;
     let source: ExtImageCaptureSourceV1 = source_mgr.create_source(&output, &qh, ());
-    copy_source(&mut queue, &mut state, source)
+    copy_source(&conn, &mut queue, &mut state, source, None)
 }
 
 /// Capture the toplevel whose `ext_foreign_toplevel_handle_v1` carries
 /// `identifier`, return raw PNG bytes. The compositor copies that window's
 /// own content, so covering windows and other workspaces never show.
 pub fn screenshot_toplevel(identifier: &str) -> anyhow::Result<Vec<u8>> {
-    let conn = Connection::connect_to_env()?;
+    toplevel_copy(Connection::connect_to_env()?, identifier, None)
+}
+
+/// [`screenshot_toplevel`] on the attested niri socket, with every round
+/// trip bounded by `deadline`, so a stalled niri ends the copy instead of
+/// hanging it.
+pub(super) fn screenshot_niri_toplevel(
+    identifier: &str,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Vec<u8>> {
+    let conn = Connection::from_socket(super::niri::attested_wayland_socket()?)?;
+    toplevel_copy(conn, identifier, Some(deadline))
+}
+
+fn toplevel_copy(
+    conn: Connection,
+    identifier: &str,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<Vec<u8>> {
     let mut queue = conn.new_event_queue::<CapState>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
@@ -118,7 +172,7 @@ pub fn screenshot_toplevel(identifier: &str) -> anyhow::Result<Vec<u8>> {
         toplevel_capture: true,
         ..CapState::default()
     };
-    queue.roundtrip(&mut state)?;
+    sync(&conn, &mut queue, &mut state, deadline)?;
     if state.toplevel_list.is_none() {
         anyhow::bail!("compositor does not expose ext_foreign_toplevel_list_v1");
     }
@@ -128,7 +182,7 @@ pub fn screenshot_toplevel(identifier: &str) -> anyhow::Result<Vec<u8>> {
         )
     })?;
     for _ in 0..3 {
-        queue.roundtrip(&mut state)?;
+        sync(&conn, &mut queue, &mut state, deadline)?;
     }
 
     let handle = state
@@ -137,14 +191,30 @@ pub fn screenshot_toplevel(identifier: &str) -> anyhow::Result<Vec<u8>> {
         .find_map(|(handle, known)| (known == identifier).then(|| handle.clone()))
         .ok_or_else(|| anyhow::anyhow!("the compositor no longer lists toplevel {identifier:?}"))?;
     let source: ExtImageCaptureSourceV1 = source_mgr.create_source(&handle, &qh, ());
-    copy_source(&mut queue, &mut state, source)
+    copy_source(&conn, &mut queue, &mut state, source, deadline)
 }
 
-/// Copy one frame of `source` into a wl_shm buffer and PNG-encode it.
+/// One round trip, bounded by `deadline` when there is one.
+fn sync(
+    conn: &Connection,
+    queue: &mut EventQueue<CapState>,
+    state: &mut CapState,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<()> {
+    match deadline {
+        Some(deadline) => super::bounded_roundtrip(conn, queue, state, deadline),
+        None => queue.roundtrip(state).map(drop).map_err(Into::into),
+    }
+}
+
+/// Copy one frame of `source` into a wl_shm buffer and PNG-encode it. With a
+/// `deadline`, no wait outlasts it.
 fn copy_source(
+    conn: &Connection,
     queue: &mut EventQueue<CapState>,
     state: &mut CapState,
     source: ExtImageCaptureSourceV1,
+    deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<Vec<u8>> {
     let qh = queue.handle();
     let copy_mgr = state.copy_mgr.clone().ok_or_else(|| {
@@ -163,9 +233,13 @@ fn copy_source(
     );
 
     // Wait for the session to announce buffer dimensions + format + done.
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while !state.done && !state.stopped && std::time::Instant::now() < deadline {
-        queue.roundtrip(state)?;
+    let within = |wait: Duration| {
+        let until = std::time::Instant::now() + wait;
+        deadline.map_or(until, |deadline| deadline.min(until))
+    };
+    let specs_by = within(Duration::from_secs(3));
+    while !state.done && !state.stopped && std::time::Instant::now() < specs_by {
+        sync(conn, queue, state, deadline)?;
         if state.width > 0 && state.height > 0 && state.fmt.is_some() {
             // Some compositors don't emit `done` explicitly — proceed once
             // we have geometry + format.
@@ -239,25 +313,19 @@ fn copy_source(
     let frame: ExtImageCopyCaptureFrameV1 = session.create_frame(&qh, ());
     frame.attach_buffer(&buffer);
     frame.capture();
-    queue.roundtrip(state)?;
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !state.ready && !state.failed && !state.stopped && std::time::Instant::now() < deadline {
-        queue.roundtrip(state)?;
-    }
-    if state.failed {
-        super::cleanup_mmap(ptr, size, fd);
-        anyhow::bail!(
-            "ext-image-copy-capture frame failed (reason={:?})",
-            state.fail_reason
-        );
-    }
-    if !state.ready {
-        super::cleanup_mmap(ptr, size, fd);
-        if state.stopped {
-            anyhow::bail!("ext-image-copy-capture session stopped before the frame was ready");
+    let frame_by = within(Duration::from_secs(5));
+    while state.frame == FrameOutcome::Pending
+        && !state.stopped
+        && std::time::Instant::now() < frame_by
+    {
+        if let Err(error) = sync(conn, queue, state, deadline) {
+            super::cleanup_mmap(ptr, size, fd);
+            return Err(error);
         }
-        anyhow::bail!("ext-image-copy-capture frame timed out without ready event");
+    }
+    if let Err(error) = state.frame.finish(state.stopped) {
+        super::cleanup_mmap(ptr, size, fd);
+        return Err(error);
     }
 
     // Copy + encode + cleanup.
@@ -268,7 +336,7 @@ fn copy_source(
     session.destroy();
     source.destroy();
     pool.destroy();
-    queue.roundtrip(state).ok();
+    sync(conn, queue, state, deadline).ok();
     super::cleanup_mmap(ptr, size, fd);
 
     Ok(png)
@@ -315,6 +383,8 @@ fn encode_buffer_to_png(
 }
 
 // ── Wayland Dispatch impls ───────────────────────────────────────────────
+
+wayland_client::delegate_dispatch!(CapState: [WlCallback: super::Answered] => super::Answered);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for CapState {
     fn event(
@@ -541,14 +611,77 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for CapState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        use ext_image_copy_capture_frame_v1::Event as Ev;
-        match event {
-            Ev::Ready => state.ready = true,
-            Ev::Failed { reason } => {
-                state.failed = true;
-                state.fail_reason = reason.into_result().ok().map(|r| r as u32);
-            }
-            _ => {}
+        state.frame.record(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameOutcome;
+    use ext_image_copy_capture_frame_v1::{Event as Ev, FailureReason};
+    use wayland_client::WEnum;
+    use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1;
+
+    fn failed(reason: WEnum<FailureReason>) -> Ev {
+        Ev::Failed { reason }
+    }
+
+    fn outcome(events: Vec<Ev>) -> FrameOutcome {
+        let mut frame = FrameOutcome::default();
+        for event in events {
+            frame.record(event);
         }
+        frame
+    }
+
+    fn finish(events: Vec<Ev>, stopped: bool) -> Result<(), String> {
+        outcome(events).finish(stopped).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn frame_outcome_matches_the_previous_flag_priority() {
+        let stopped_early = "ext-image-copy-capture session stopped before the frame was ready";
+        let timed_out = "ext-image-copy-capture frame timed out without ready event";
+        let reason_2 = "ext-image-copy-capture frame failed (reason=Some(2))";
+        assert_eq!(finish(vec![], false), Err(timed_out.into()));
+        assert_eq!(finish(vec![], true), Err(stopped_early.into()));
+        assert_eq!(finish(vec![Ev::Ready], false), Ok(()));
+        assert_eq!(finish(vec![Ev::Ready], true), Ok(()));
+        assert_eq!(
+            finish(vec![failed(WEnum::Value(FailureReason::Stopped))], false),
+            Err(reason_2.into())
+        );
+        assert_eq!(
+            finish(vec![failed(WEnum::Unknown(99))], true),
+            Err("ext-image-copy-capture frame failed (reason=None)".into())
+        );
+        assert_eq!(
+            finish(
+                vec![Ev::Ready, failed(WEnum::Value(FailureReason::Stopped))],
+                true
+            ),
+            Err(reason_2.into())
+        );
+        assert_eq!(
+            finish(
+                vec![failed(WEnum::Value(FailureReason::Stopped)), Ev::Ready],
+                false
+            ),
+            Err(reason_2.into())
+        );
+        assert_eq!(
+            outcome(vec![
+                failed(WEnum::Value(FailureReason::Unknown)),
+                failed(WEnum::Value(FailureReason::BufferConstraints)),
+            ]),
+            FrameOutcome::Failed(Some(1))
+        );
+        assert_eq!(
+            outcome(vec![
+                failed(WEnum::Value(FailureReason::Stopped)),
+                failed(WEnum::Unknown(7))
+            ]),
+            FrameOutcome::Failed(None)
+        );
     }
 }

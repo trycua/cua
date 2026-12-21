@@ -34,7 +34,7 @@ fn background_scroll_on_a_qt_list_moves_it_or_refuses() {
         dir.path(),
         "cua-honesty-user-scroll",
     );
-    let registry = platform_linux::tools::build_registry(false);
+    let registry = platform_linux::tools::build_registry();
     let rt = runtime();
     for _ in 0..3 {
         for qt_active in [true, false] {

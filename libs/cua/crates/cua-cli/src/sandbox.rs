@@ -3555,6 +3555,24 @@ async fn logs(
             return Ok(0);
         }
         if let Some(id) = container {
+            // The engine the Space runs on: the built-in runtime's when it
+            // exists, else the one `docker` would use (Docker Desktop and
+            // the built-in runtime both answer on a Windows host).
+            let mut engines: Vec<String> = Vec::new();
+            if cua_vmm::managed::exists() {
+                engines.push(cua_vmm::managed::endpoint());
+            }
+            if let Some(ep) = cua_vmm::container::engine::discover()
+                && !engines.contains(&ep.uri)
+            {
+                engines.push(ep.uri);
+            }
+            for uri in &engines {
+                if let Ok(Some(text)) = cua_vmm::container::console_log(uri, &id, tail).await {
+                    out.write_all(text.as_bytes()).ok();
+                    return Ok(0);
+                }
+            }
             let o = tokio::process::Command::new("docker")
                 .args(["logs", "--tail", &tail.to_string(), &id])
                 .output()
@@ -4306,16 +4324,9 @@ mod tests {
         assert_eq!(t.a.runtime, Some(Runtime::Qemu));
         let t = p(&["--on", "direct:[::1]:3211"]).unwrap();
         assert_eq!(t.a.on, Some(On::Direct("[::1]:3211".into())));
-        // Engines and kinds are not locations; the error points at the flag.
-        for (bad, hint) in [
-            ("qemu", "--runtime qemu"),
-            ("lume", "--runtime lume"),
-            ("docker", "--kind container"),
-            ("vm", "--kind vm"),
-        ] {
-            let e = p(&["--on", bad]).err().unwrap().to_string();
-            assert!(e.contains(hint), "{bad}: {e}");
-        }
+        // A kind is not a location; the error points at the flag.
+        let e = p(&["--on", "vm"]).err().unwrap().to_string();
+        assert!(e.contains("--kind vm"), "{e}");
         assert!(
             p(&["--kind", "qemu"])
                 .err()
@@ -4330,33 +4341,6 @@ mod tests {
                 .to_string()
                 .contains("--kind vm")
         );
-        // The flags `create` never shipped are gone.
-        for gone in ["--vm", "--container", "--provider", "--url", "--local"] {
-            assert!(p(&[gone]).is_err(), "{gone}");
-        }
-    }
-
-    #[test]
-    fn launch_keeps_its_shipped_flags_as_deprecated_aliases() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct T {
-            #[command(flatten)]
-            a: LaunchArgs,
-        }
-        let p = |args: &[&str]| {
-            T::try_parse_from(["t", "linux"].iter().chain(args))
-                .unwrap()
-                .a
-        };
-        let c = p(&[]).into_create().unwrap();
-        assert_eq!((c.on, c.kind), (None, None), "launch uses the user default");
-        let c = p(&["--local", "--vm"]).into_create().unwrap();
-        assert_eq!((c.on, c.kind), (Some(On::Local), Some(Kind::Vm)));
-        let c = p(&["--on", "local", "--kind", "container"])
-            .into_create()
-            .unwrap();
-        assert_eq!((c.on, c.kind), (Some(On::Local), Some(Kind::Container)));
     }
 
     #[test]
@@ -4440,33 +4424,7 @@ mod tests {
             a: CreateArgs,
         }
         let p = |args: &[&str]| T::try_parse_from(["t", "linux"].iter().chain(args));
-        assert!(!p(&[]).unwrap().a.keep_on_failure);
-        assert!(p(&["--keep-on-failure"]).unwrap().a.keep_on_failure);
-        assert!(!p(&[]).unwrap().a.headless);
-        assert!(p(&["--headless"]).unwrap().a.headless);
         assert!(p(&["--headless", "--view"]).is_err(), "no desktop to view");
-        let launch = LaunchArgs {
-            image: Some("linux".into()),
-            local: false,
-            on: None,
-            pool: None,
-            name: Some("cua-e2e-x".into()),
-            vm: false,
-            kind: None,
-            runtime: None,
-            cpu: None,
-            memory: None,
-            disk: None,
-            region: None,
-            ports: vec![],
-            ttl: Some(600),
-            keep_on_failure: true,
-            ended: EndedCloudArgs::default(),
-        };
-        let create = launch.into_create().unwrap();
-        assert!(create.keep_on_failure);
-        assert_eq!(create.ttl, Some(600), "launch passes --ttl on");
-
         let info = SandboxInfo {
             name: "cua-e2e-kept".into(),
             kind: "container".into(),
@@ -4805,8 +4763,6 @@ mod tests {
     fn default_images_are_overridable_by_env() {
         let env = |name: &str| match name {
             "CUA_IMAGE_LINUX" => Some("registry.example/linux:1".to_string()),
-            // The old name still works (deprecated).
-            "CUA_DEFAULT_WINDOWS_IMAGE" => Some(" registry.example/windows:2 ".to_string()),
             _ => None,
         };
         let (linux, os) = resolve_image_with("linux", None, env).unwrap();
@@ -4816,9 +4772,6 @@ mod tests {
             resolve_image_with("ubuntu", None, env).unwrap().0,
             "registry.example/linux:1"
         );
-        let (windows, os) = resolve_image_with("windows", None, env).unwrap();
-        assert_eq!(windows, "registry.example/windows:2");
-        assert_eq!(os.as_deref(), Some("windows"));
         // An empty override is ignored.
         let empty = |_: &str| Some("  ".to_string());
         assert_eq!(

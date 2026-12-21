@@ -1318,13 +1318,6 @@ impl WindowGeometryProvider for CuaWindowGeometryProvider {
 }
 
 /// Publish the origin-desktop overlay's per-platform status exactly once.
-///
-/// The cross-platform contract in AGENTS.md requires that a platform which
-/// cannot meet the contract *publish that limitation* rather than substitute
-/// misleading behaviour. Before this, `update_cursor` ended in a bare
-/// `let _ = (..)` on every non-Windows platform: presence cursors were
-/// accepted, acknowledged, and silently dropped, so an operator had no way to
-/// tell a working overlay from an absent one.
 fn announce_desktop_overlay_support() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -2391,8 +2384,7 @@ pub fn host_cursor_config() -> cursor_overlay::CursorConfig {
 /// available while nothing renders.
 #[cfg(target_os = "macos")]
 fn platform_registry() -> Result<ToolRegistry, ProviderError> {
-    let registry =
-        platform_macos::register_tools_with_cursor(host_cursor_config(), false, false, None);
+    let registry = platform_macos::register_tools_with_cursor(host_cursor_config(), false, None);
     // System cursor shape reporting is independent of the agent-cursor
     // overlay: a remote viewer wants the I-beam even when Cua draws no cursor
     // of its own. It needs only a Window Server session, so it is gated on
@@ -2410,7 +2402,7 @@ fn platform_registry() -> Result<ToolRegistry, ProviderError> {
 /// thread to pump it).
 #[cfg(target_os = "windows")]
 fn platform_registry() -> Result<ToolRegistry, ProviderError> {
-    let registry = platform_windows::register_tools_with_cursor(host_cursor_config(), false);
+    let registry = platform_windows::register_tools_with_cursor(host_cursor_config());
     mark_overlay_ready();
     Ok(registry)
 }
@@ -2428,7 +2420,7 @@ fn platform_registry() -> Result<ToolRegistry, ProviderError> {
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         config.enabled = false;
     }
-    let registry = platform_linux::register_tools_with_cursor(config, false);
+    let registry = platform_linux::register_tools_with_cursor(config);
     mark_overlay_ready();
     Ok(registry)
 }

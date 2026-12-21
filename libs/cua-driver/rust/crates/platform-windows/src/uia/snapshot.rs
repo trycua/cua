@@ -15,6 +15,7 @@ pub struct RetainedElement {
     pub center: (i32, i32),
     pub rect: Option<(i32, i32, i32, i32)>,
     pub msaa_role: Option<i32>,
+    pub in_web_content: bool,
     pub read_while_minimized: bool,
 }
 
@@ -31,6 +32,7 @@ impl RetainedElement {
             center,
             rect: None,
             msaa_role: None,
+            in_web_content: false,
             read_while_minimized,
         }
     }
@@ -53,6 +55,22 @@ impl RetainedElement {
         let result = unsafe { element.SetFocus() };
         std::mem::forget(element);
         result.map_err(|e| anyhow::anyhow!("UIA SetFocus failed: {e}"))
+    }
+
+    /// The native control associated with the snapshot's rectangle. Looking
+    /// it up by point now could silently substitute a newly covering sibling.
+    pub(crate) fn cached_native_window_handle(&self) -> Option<u64> {
+        if !self.is_uia() || self.ptr == 0 {
+            return None;
+        }
+        // SAFETY: this retained reference owns the interface for the call.
+        let element = std::mem::ManuallyDrop::new(unsafe {
+            IUIAutomationElement::from_raw(self.ptr as *mut _)
+        });
+        unsafe { element.CachedNativeWindowHandle() }
+            .ok()
+            .filter(|handle| !handle.0.is_null())
+            .map(|handle| handle.0 as u64)
     }
 
     /// Read the admitted element's own HWND without asking its provider to focus.
@@ -168,6 +186,7 @@ impl Clone for RetainedElement {
             center: self.center,
             rect: self.rect,
             msaa_role: self.msaa_role,
+            in_web_content: self.in_web_content,
             read_while_minimized: self.read_while_minimized,
         }
     }
@@ -210,6 +229,7 @@ impl UiaSnapshot {
                 center: (node.center_x, node.center_y),
                 rect: node.rect,
                 msaa_role: node.msaa_role,
+                in_web_content: node.in_web_content,
                 read_while_minimized: false,
             };
             if node.element_index.is_some() {

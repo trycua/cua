@@ -5499,10 +5499,25 @@ async fn send_input<T, E: std::fmt::Display>(
 /// Send `doAction(index)`. `Some(accepted)` is the toolkit's answer and `None`
 /// an unanswered call (dispatched, outcome unknown). An error reply is
 /// [`InputMayHaveLanded`]: the toolkit may have run the action before failing.
+///
+/// The app's pid is looked up before the action is sent, so an action that
+/// uses up the operation budget still holds its app; the hold is armed after
+/// the send, so its probe queues behind the action on the same connection.
 async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Result<Option<bool>> {
     crate::input::action::admit(|| ())?;
+    let pid = action_app_pid(ap).await;
     let sent = call(ap.do_action(index)).await;
-    hold_until_action_returns(ap).await;
+    if let Some(pid) = pid {
+        hold_app(
+            pid,
+            hold_until_answered(
+                ap.inner().connection().clone(),
+                ap.inner().destination().to_string(),
+                ap.inner().path().to_string(),
+                pid,
+            ),
+        );
+    }
     match sent {
         Some(Ok(accepted)) => Ok(Some(accepted)),
         Some(Err(error)) => Err(InputMayHaveLanded(format!("doAction failed: {error}")).into()),
@@ -5518,49 +5533,132 @@ async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Re
 /// dialog's window is still safe and ends the hold.
 const ACTION_HOLD_CAP: Duration = Duration::from_secs(60 * 60);
 
+/// How long the pid lookup before an action may take. It goes to the bus
+/// daemon, not the app, and has its own bound so that an operation budget
+/// the action then uses up cannot leave the action's app unheld.
+const ACTION_PID_LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How often a hold rechecks that its app is alive while its probe waits.
+const ACTION_HOLD_TICK: Duration = Duration::from_secs(1);
+
+/// The pause before the next probe when the bus refused or lost the last one.
+const ACTION_PROBE_BACKOFF: Duration = Duration::from_secs(2);
+
 fn held_apps() -> &'static Mutex<HashMap<u32, tokio::sync::watch::Receiver<bool>>> {
     static APPS: OnceLock<Mutex<HashMap<u32, tokio::sync::watch::Receiver<bool>>>> =
         OnceLock::new();
     APPS.get_or_init(Default::default)
 }
 
-/// Hold the action's app until a call queued behind the action is answered.
-async fn hold_until_action_returns(ap: &atspi::proxy::action::ActionProxy<'_>) {
-    let bus = ap.inner().destination().to_string();
-    let path = ap.inner().path().to_string();
-    let Ok(dbus) = atspi::zbus::fdo::DBusProxy::new(ap.inner().connection()).await else {
-        return;
+/// The pid of the process that owns the action's bus name.
+async fn action_app_pid(ap: &atspi::proxy::action::ActionProxy<'_>) -> Option<u32> {
+    let name = atspi::zbus::names::BusName::try_from(ap.inner().destination().to_string()).ok()?;
+    let lookup = async {
+        let dbus = atspi::zbus::fdo::DBusProxy::new(ap.inner().connection()).await?;
+        dbus.get_connection_unix_process_id(name).await
     };
-    let Ok(name) = atspi::zbus::names::BusName::try_from(bus.clone()) else {
-        return;
-    };
-    let Some(Ok(pid)) = call(dbus.get_connection_unix_process_id(name)).await else {
-        return;
-    };
-    hold_app(pid, async move {
-        let started = std::time::Instant::now();
-        while started.elapsed() < ACTION_HOLD_CAP
+    match tokio::time::timeout(ACTION_PID_LOOKUP_TIMEOUT, lookup).await {
+        Ok(Ok(pid)) => Some(pid),
+        Ok(Err(error)) => {
+            dlog!("action app pid lookup failed: {error}");
+            None
+        }
+        Err(_) => {
+            dlog!("action app pid lookup timed out");
+            None
+        }
+    }
+}
+
+/// What one `GetState` probe sent behind an action says about the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeReply {
+    /// The app's dispatch answered, or the app is gone from the bus: the
+    /// action has returned.
+    Answered,
+    /// The bus daemon gave up waiting for the app. The probe is no longer
+    /// pending anywhere, so the next one can be sent.
+    Expired,
+    /// The bus refused the probe or the connection failed: the app's state
+    /// is unknown. Wait before asking again.
+    Unknown,
+}
+
+/// Classify a probe reply: `Ok` is an answer, `Err` carries the D-Bus error
+/// name when the reply was an error message, `None` for a connection error.
+/// Only errors the app itself or a bus without the app sends release the
+/// hold; the daemon's own timeouts and limits say nothing about the app.
+fn probe_reply(reply: std::result::Result<(), Option<&str>>) -> ProbeReply {
+    match reply {
+        Ok(()) => ProbeReply::Answered,
+        Err(Some(
+            "org.freedesktop.DBus.Error.NoReply"
+            | "org.freedesktop.DBus.Error.Timeout"
+            | "org.freedesktop.DBus.Error.TimedOut",
+        )) => ProbeReply::Expired,
+        Err(Some(
+            "org.freedesktop.DBus.Error.LimitsExceeded" | "org.freedesktop.DBus.Error.NoMemory",
+        ))
+        | Err(None) => ProbeReply::Unknown,
+        Err(Some(_)) => ProbeReply::Answered,
+    }
+}
+
+fn probe_error_name(error: &zbus::Error) -> Option<String> {
+    match error {
+        zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
+        zbus::Error::FDO(error) => Some(zbus::DBusError::name(&**error).to_string()),
+        _ => None,
+    }
+}
+
+/// Resolve once a `GetState` call queued behind the action is answered, the
+/// app exits, or [`ACTION_HOLD_CAP`] passes. One probe is in flight at a time:
+/// a probe dropped on a timeout would still sit in the wedged app's queue,
+/// and hundreds of them would hit the daemon's pending-reply limit.
+async fn hold_until_answered(conn: atspi::zbus::Connection, bus: String, path: String, pid: u32) {
+    let started = std::time::Instant::now();
+    let alive = || {
+        started.elapsed() < ACTION_HOLD_CAP
             && std::path::Path::new(&format!("/proc/{pid}")).exists()
-        {
-            let Ok(conn) = shared_connection().await else {
-                return;
-            };
-            let probe = conn.connection().call_method(
-                Some(bus.as_str()),
-                path.as_str(),
-                Some("org.a11y.atspi.Accessible"),
-                "GetState",
-                &(),
-            );
-            // Any answer, even an error, means the dispatch is free again.
-            if tokio::time::timeout(Duration::from_secs(5), probe)
-                .await
-                .is_ok()
-            {
-                return;
+    };
+    while alive() {
+        let probe = conn.call_method(
+            Some(bus.as_str()),
+            path.as_str(),
+            Some("org.a11y.atspi.Accessible"),
+            "GetState",
+            &(),
+        );
+        tokio::pin!(probe);
+        let mut tick = tokio::time::interval(ACTION_HOLD_TICK);
+        tick.tick().await;
+        let reply = loop {
+            tokio::select! {
+                reply = &mut probe => break reply,
+                _ = tick.tick() => {
+                    if !alive() {
+                        return;
+                    }
+                }
+            }
+        };
+        let verdict = match &reply {
+            Ok(_) => probe_reply(Ok(())),
+            Err(error) => probe_reply(Err(probe_error_name(error).as_deref())),
+        };
+        match verdict {
+            ProbeReply::Answered => return,
+            ProbeReply::Expired => {}
+            ProbeReply::Unknown => {
+                dlog!(
+                    "action hold probe for pid {pid} inconclusive: {:?}",
+                    reply.err()
+                );
+                tokio::time::sleep(ACTION_PROBE_BACKOFF).await;
             }
         }
-    });
+    }
 }
 
 fn hold_app(pid: u32, probe: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -5586,6 +5684,20 @@ pub async fn action_still_running(pid: u32, wait: Duration) -> bool {
         .await
         .is_ok();
     !returned
+}
+
+/// The pids whose element action has still not returned after `wait`.
+pub async fn apps_still_running_action(wait: Duration) -> Vec<u32> {
+    let held: Vec<u32> = held_apps().lock().unwrap().keys().copied().collect();
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut running = Vec::new();
+    for pid in held {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if action_still_running(pid, left).await {
+            running.push(pid);
+        }
+    }
+    running
 }
 
 #[cfg(test)]
@@ -5939,6 +6051,92 @@ mod input_dispatch_tests {
             &raised.context("context added by a caller")
         ));
         assert_eq!(take(), ["action:0", "action:1", "action:2"]);
+    }
+
+    /// A GTK 3 app running a modal dialog inside an action: the bus daemon
+    /// answers each `GetState` for it with the next of `errors`, then the app
+    /// answers once the dialog closes.
+    struct ModalApp {
+        errors: Mutex<Vec<zbus::fdo::Error>>,
+        dialog_closed: Arc<tokio::sync::Notify>,
+        calls: Arc<Mutex<usize>>,
+    }
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl ModalApp {
+        async fn get_state(&self) -> zbus::fdo::Result<Vec<u32>> {
+            *self.calls.lock().unwrap() += 1;
+            let error = self.errors.lock().unwrap().pop();
+            if let Some(error) = error {
+                return Err(error);
+            }
+            self.dialog_closed.notified().await;
+            Ok(vec![0, 0])
+        }
+    }
+
+    #[test]
+    fn a_hold_outlasts_bus_timeouts_and_limits_and_ends_when_the_app_answers() {
+        let Some((_bus, service, client)) = fake_accessible(Arc::default()) else {
+            return;
+        };
+        let dialog_closed = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(Mutex::new(0));
+        let path = format!("{PATH}/modal");
+        runtime()
+            .block_on(service.object_server().at(
+                path.as_str(),
+                ModalApp {
+                    errors: Mutex::new(vec![
+                        zbus::fdo::Error::LimitsExceeded("too many pending replies".into()),
+                        zbus::fdo::Error::NoReply("no reply within the timeout".into()),
+                    ]),
+                    dialog_closed: dialog_closed.clone(),
+                    calls: calls.clone(),
+                },
+            ))
+            .unwrap();
+        let hold = runtime().spawn(super::hold_until_answered(
+            client.clone(),
+            SERVICE.into(),
+            path,
+            std::process::id(),
+        ));
+        // NoReply sends the next probe at once; LimitsExceeded waits out the
+        // backoff first. Neither ends the hold.
+        std::thread::sleep(super::ACTION_PROBE_BACKOFF + Duration::from_secs(1));
+        assert!(!hold.is_finished(), "a bus error released the hold");
+        assert_eq!(*calls.lock().unwrap(), 3, "one probe at a time");
+
+        dialog_closed.notify_one();
+        runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), hold).await })
+            .expect("the app's answer released the hold")
+            .unwrap();
+        assert_eq!(*calls.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn an_action_that_uses_up_the_budget_still_finds_its_app() {
+        let Some((_bus, _service, client)) = fake_accessible(Arc::default()) else {
+            return;
+        };
+        let button = runtime().block_on(async {
+            atspi::proxy::action::ActionProxy::builder(&client)
+                .destination(SERVICE)
+                .unwrap()
+                .path(PATH)
+                .unwrap()
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .unwrap()
+        });
+        let pid = bounded_for(
+            Duration::ZERO,
+            async { Ok(super::action_app_pid(&button).await) },
+            || Err(anyhow::anyhow!("operation backstop")),
+        );
+        assert_eq!(pid.unwrap(), Some(std::process::id()));
     }
 
     #[test]
@@ -11850,8 +12048,38 @@ mod editable_insert_length_tests {
 
 #[cfg(test)]
 mod action_hold_tests {
-    use super::{action_still_running, hold_app, runtime};
+    use super::{action_still_running, hold_app, probe_reply, runtime, ProbeReply};
     use std::time::Duration;
+
+    #[test]
+    fn only_the_app_or_a_bus_without_it_releases_a_hold() {
+        for name in [
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.Timeout",
+            "org.freedesktop.DBus.Error.TimedOut",
+        ] {
+            assert_eq!(probe_reply(Err(Some(name))), ProbeReply::Expired, "{name}");
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.LimitsExceeded",
+            "org.freedesktop.DBus.Error.NoMemory",
+        ] {
+            assert_eq!(probe_reply(Err(Some(name))), ProbeReply::Unknown, "{name}");
+        }
+        assert_eq!(probe_reply(Err(None)), ProbeReply::Unknown);
+
+        assert_eq!(probe_reply(Ok(())), ProbeReply::Answered);
+        for name in [
+            "org.freedesktop.DBus.Error.UnknownObject",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.InvalidArgs",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+        ] {
+            assert_eq!(probe_reply(Err(Some(name))), ProbeReply::Answered, "{name}");
+        }
+    }
 
     #[test]
     fn an_app_is_held_until_its_latest_action_returns() {

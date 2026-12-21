@@ -2093,18 +2093,78 @@ pub(crate) async fn keys_refused_while_action_runs(pid: u32, xid: u64) -> Option
     if !crate::atspi::native::action_still_running(pid, ACTION_RETURN_WAIT).await {
         return None;
     }
-    let message = format!(
+    Some(action_running_refusal(format!(
         "pid {pid} is still running the element action sent to it, most likely a dialog \
          that opened inside that accessibility call. No key was sent: a key event now would \
          freeze the app for good. Close the dialog with a pointer click on its Cancel or \
          close button, then open it again with the app's keyboard shortcut and type there."
-    );
-    Some(ToolResult::error(message.clone()).with_structured(json!({
+    )))
+}
+
+/// [`keys_refused_while_action_runs`] for `scope:"desktop"` keys, which go to
+/// whichever app has keyboard focus. When the focused app cannot be read
+/// while some app is still running an element action, the key may land in
+/// that app, so it is refused too.
+pub(crate) async fn keys_refused_for_focused_app_while_action_runs() -> Option<ToolResult> {
+    let running = crate::atspi::native::apps_still_running_action(ACTION_RETURN_WAIT).await;
+    if running.is_empty() {
+        return None;
+    }
+    let focused = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        tokio::task::spawn_blocking(focused_input_pid),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten();
+    match focused {
+        Some(pid) if running.contains(&pid) => keys_refused_while_action_runs(pid, 0).await,
+        Some(_) => None,
+        None => Some(action_running_refusal(format!(
+            "pid {} is still running the element action sent to it, most likely a dialog \
+             that opened inside that accessibility call, and the app with keyboard focus \
+             could not be read. No key was sent: a key event to that app would freeze it for \
+             good. Close the dialog with a pointer click on its Cancel or close button, or \
+             pass the pid of the app the keys are for.",
+            running[0]
+        ))),
+    }
+}
+
+/// The pid of the app that receives desktop keys, when the session can say.
+fn focused_input_pid() -> Option<u32> {
+    use crate::wayland::{niri, shell_helper, sway_ipc, umbriel_ipc};
+    if !crate::wayland::is_wayland() {
+        return crate::x11::active_window().and_then(crate::x11::window_pid);
+    }
+    let deadline = || crate::interaction::operation_deadline(std::time::Duration::from_millis(500));
+    if niri::is_session() {
+        return niri::list_windows()
+            .ok()?
+            .into_iter()
+            .find(|window| window.focused)?
+            .pid;
+    }
+    if umbriel_ipc::is_session() {
+        return umbriel_ipc::focused(deadline()).ok()?.map(|(pid, _)| pid);
+    }
+    if std::env::var_os("SWAYSOCK").is_some() {
+        return sway_ipc::focused(deadline()).ok()?.map(|(pid, _)| pid);
+    }
+    if shell_helper::available() {
+        return shell_helper::trusted_focus(deadline()).ok()??.0;
+    }
+    None
+}
+
+fn action_running_refusal(message: String) -> ToolResult {
+    ToolResult::error(message.clone()).with_structured(json!({
         "status": "refused",
         "effect": "refused",
         "code": "app_running_element_action",
         "refusal": { "code": "app_running_element_action", "message": message },
-    })))
+    }))
 }
 
 /// Tell the caller when the element action it just sent is still running:

@@ -1517,11 +1517,7 @@ fn describe_tree_source(
     header: &mut String,
 ) -> Option<String> {
     // A withheld tree has no application-wide rows to warn about.
-    if let Some(reason) = tr
-        .degraded_reason
-        .as_deref()
-        .filter(|r| r.starts_with("atspi_window_unscoped:"))
-    {
+    if let Some(reason) = tr.withheld() {
         header.push_str(&format!("⚠️ {reason}\n"));
         return Some(reason.to_owned());
     }

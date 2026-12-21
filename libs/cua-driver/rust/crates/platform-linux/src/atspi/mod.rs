@@ -166,6 +166,14 @@ impl AtspiTreeResult {
         }
     }
 
+    /// Why the window's tree was withheld, if it was. Its missing nodes then
+    /// say nothing about what the window shows.
+    pub(crate) fn withheld(&self) -> Option<&str> {
+        self.degraded_reason
+            .as_deref()
+            .filter(|reason| reason.starts_with("atspi_window_unscoped:"))
+    }
+
     /// `max_elements` caps a `query` read's matching rows, as the walk
     /// counted them; the filter cuts any the walk could not count in time
     /// (an unlabelled control's "of M" total) and says the tree was cut.

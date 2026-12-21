@@ -1093,8 +1093,6 @@ impl Tool for GetWindowStateTool {
                 let mut invalidated = Vec::new();
 
                 if let Some(mut tr) = tree_opt {
-                    let source_trusted = tr.trusted;
-                    let source_degraded_reason = tr.degraded_reason.clone();
                     let count = tr
                         .nodes
                         .iter()
@@ -1104,23 +1102,8 @@ impl Tool for GetWindowStateTool {
                         "window_id={xid} pid={pid} elements={count} walk_ms={}\n",
                         tr.elapsed_ms
                     );
-                    if tr.truncated {
-                        header.push_str(&cua_driver_core::walk_budget::truncation_note(
-                            tr.truncation_reason.as_deref(),
-                            timeout_ms,
-                            tr.nodes_visited,
-                            tr.nodes_pending,
-                        ));
-                        header.push('\n');
-                    } else if let Some(reason) = &tr.frame_suppressed {
-                        header.push_str(&format!("⚠️ element frames omitted: {reason}\n"));
-                    } else if !tr.bounds_complete {
-                        header.push_str(
-                            "⚠️ bounds phase ran out of time: some elements have no frame \
-                             (element_token clicks still work; pixel targeting may not). \
-                             Retry with a larger timeout_ms if you need frames.\n",
-                        );
-                    }
+                    let source_reason =
+                        describe_tree_source(&tr, binds_window, timeout_ms, &mut header);
                     header.push('\n');
                     let markdown_slot = content.len();
                     let markdown_header = header.clone();
@@ -1319,18 +1302,9 @@ impl Tool for GetWindowStateTool {
                     // daemon isn't on the desktop session bus so the registry is
                     // empty), or it's a non-AX surface (canvas/WebGL). Mark it
                     // degraded so callers don't read `elements: []` as authoritative.
-                    if !target_scoped {
+                    if let Some(reason) = source_reason {
                         structured["degraded"] = json!(true);
-                        structured["degraded_reason"] = json!("accessibility_window_identity_unproven: tree is application-scoped; exact-window element tokens and bounds are unavailable");
-                    } else if !source_trusted {
-                        structured["degraded"] = json!(true);
-                        structured["degraded_reason"] = json!(source_degraded_reason
-                            .unwrap_or_else(|| {
-                                "x11_property_fallback_partial: AT-SPI was unavailable and \
-                                 Cua Driver only recovered window metadata. Treat it as \
-                                 discovery evidence; it cannot prove checked state."
-                                    .to_owned()
-                            }));
+                        structured["degraded_reason"] = json!(reason);
                     } else if count == 0 && tr.truncated {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] =
@@ -1536,6 +1510,52 @@ impl Tool for GetWindowStateTool {
     }
 }
 
+fn describe_tree_source(
+    tr: &crate::atspi::AtspiTreeResult,
+    target_scoped: bool,
+    timeout_ms: u64,
+    header: &mut String,
+) -> Option<String> {
+    // A withheld tree has no application-wide rows to warn about.
+    if let Some(reason) = tr.withheld() {
+        header.push_str(&format!("⚠️ {reason}\n"));
+        return Some(reason.to_owned());
+    }
+    if tr.truncated {
+        header.push_str(&cua_driver_core::walk_budget::truncation_note(
+            tr.truncation_reason.as_deref(),
+            timeout_ms,
+            tr.nodes_visited,
+            tr.nodes_pending,
+        ));
+        header.push('\n');
+    } else if let Some(reason) = &tr.frame_suppressed {
+        header.push_str(&format!("⚠️ element frames omitted: {reason}\n"));
+    } else if !tr.bounds_complete {
+        header.push_str(
+            "⚠️ bounds phase ran out of time: some elements have no frame \
+             (element_token clicks still work; pixel targeting may not). \
+             Retry with a larger timeout_ms if you need frames.\n",
+        );
+    }
+
+    if tr.nodes.is_empty() && !tr.trusted && tr.degraded_reason.is_some() {
+        // Nothing was read, so there is no application-wide tree to warn about.
+        return tr.degraded_reason.clone();
+    }
+    if !target_scoped {
+        return Some("accessibility_window_identity_unproven: tree is application-scoped; exact-window element tokens and bounds are unavailable".into());
+    }
+    (!tr.trusted).then(|| {
+        tr.degraded_reason.clone().unwrap_or_else(|| {
+            "x11_property_fallback_partial: AT-SPI was unavailable and \
+             Cua Driver only recovered window metadata. Treat it as \
+             discovery evidence; it cannot prove checked state."
+                .to_owned()
+        })
+    })
+}
+
 /// One-line, model-facing explanation of a partial tree and what to do about
 /// it. Shared by the text header and the structured `degraded_reason`.
 fn surface_identity_unproven_error(xid: u64, reason: String) -> Value {
@@ -1551,6 +1571,36 @@ fn surface_identity_unproven_error(xid: u64, reason: String) -> Value {
 mod get_window_state_actions_tests {
     use super::*;
     use crate::atspi::AtspiNode;
+
+    #[test]
+    fn withheld_kwin_tree_preserves_reason_without_bounds_retry() {
+        let tree = crate::atspi::AtspiTreeResult::kwin_unavailable(std::time::Duration::ZERO);
+        let mut header = String::new();
+        let reason = describe_tree_source(&tree, false, 500, &mut header).unwrap();
+        assert!(tree.bounds_complete);
+        assert!(reason.starts_with("atspi_window_unscoped:"));
+        assert_eq!(Some(&reason), tree.degraded_reason.as_ref());
+        assert_eq!(header, format!("⚠️ {reason}\n"));
+        assert!(!header.contains("application-scoped"));
+        assert!(!header.contains("bounds phase ran out of time"));
+        assert!(!header.contains("Retry"));
+    }
+
+    #[test]
+    fn an_unanswered_walk_keeps_its_reason_without_a_matched_window() {
+        let mut tree = crate::atspi::AtspiTreeResult {
+            degraded_reason: Some("atspi_app_unresponsive: retry".into()),
+            truncated: true,
+            truncation_reason: Some("app_unresponsive".into()),
+            ..Default::default()
+        };
+        let reason = |tree: &_| describe_tree_source(tree, false, 500, &mut String::new());
+        assert_eq!(reason(&tree).unwrap(), "atspi_app_unresponsive: retry");
+        tree.nodes.push(node(Vec::new()));
+        assert!(reason(&tree)
+            .unwrap()
+            .starts_with("accessibility_window_identity_unproven:"));
+    }
 
     fn node(actions: Vec<String>) -> AtspiNode {
         AtspiNode {

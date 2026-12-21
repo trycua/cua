@@ -315,6 +315,9 @@ fn resolve_window_for_recording(
         };
     }
     if crate::wayland::is_wayland() {
+        if let Some(window) = window_id.and_then(|id| kwin_window_for_recording(&windows, id)) {
+            return Some(window.clone());
+        }
         // Foreign-toplevel protocol object ids are scoped to one Wayland
         // connection. Recording hooks open a fresh connection, so re-resolve
         // the target by pid instead of comparing an id from the action call.
@@ -324,6 +327,25 @@ fn resolve_window_for_recording(
     } else {
         windows.into_iter().next()
     }
+}
+
+/// The window a KWin handle names: KWin handles outlive one connection, and a
+/// KWin tree covers only its own window. A popup has no tree, so its owner
+/// stands in for it.
+#[cfg(target_os = "linux")]
+fn kwin_window_for_recording(
+    windows: &[crate::x11::WindowInfo],
+    window_id: u64,
+) -> Option<&crate::x11::WindowInfo> {
+    use crate::wayland::kwin_capture;
+    if !kwin_capture::listed(window_id) {
+        return None;
+    }
+    let target = match kwin_capture::popup_owner(window_id) {
+        Some(owner) => kwin_capture::known_id_for(&owner)?,
+        None => window_id,
+    };
+    windows.iter().find(|window| window.xid == target)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -370,6 +392,36 @@ mod tests {
         // No surviving peer window.
         assert_eq!(fallback_xid_if_closed(&[(20, false)], 20), None);
         assert_eq!(fallback_xid_if_closed(&[], 20), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kwin_recording_reads_the_window_acted_on() {
+        use crate::wayland::kwin_capture;
+        let window = |xid| crate::x11::WindowInfo {
+            xid,
+            pid: Some(7),
+            app_name: "app".into(),
+            title: "t".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let first = kwin_capture::register_window("recorded-first");
+        let second = kwin_capture::register_window("recorded-second");
+        let popup = kwin_capture::register_popup("recorded-popup", "recorded-second");
+        let windows = [window(first), window(second), window(popup)];
+        let recorded = |id| super::kwin_window_for_recording(&windows, id).map(|w| w.xid);
+        assert_eq!(recorded(first), Some(first));
+        assert_eq!(recorded(second), Some(second));
+        assert_eq!(recorded(popup), Some(second));
+        // Another adapter's id, or a window that has closed.
+        assert_eq!(recorded(1), None);
+        let closed = kwin_capture::register_window("recorded-closed");
+        assert_eq!(recorded(closed), None);
     }
 
     #[test]

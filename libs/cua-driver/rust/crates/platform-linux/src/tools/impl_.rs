@@ -145,10 +145,13 @@ pub(crate) fn pid_fallback_window_resolver(
         if crate::wayland::is_wayland() && crate::wayland::umbriel_ipc::is_session() {
             return crate::wayland::umbriel_ipc::window_for_pid(pid).map(|w| w.id);
         }
-        let windows: Vec<crate::x11::WindowInfo> = crate::wayland::list_windows_dispatch(Some(pid))
-            .into_iter()
-            .filter(|w| w.pid == Some(pid))
-            .collect();
+        // A tooltip stacks highest but never takes the keyboard.
+        let windows: Vec<crate::x11::WindowInfo> = crate::wayland::kwin_capture::without_popups(
+            crate::wayland::list_windows_dispatch(Some(pid)),
+        )
+        .into_iter()
+        .filter(|w| w.pid == Some(pid))
+        .collect();
         if crate::wayland::is_wayland() {
             return topmost_on_screen_window(&windows);
         }
@@ -220,6 +223,21 @@ mod pid_window_resolver_tests {
         let unranked = win(1, None, true, 1920, 1080);
         assert_eq!(
             topmost_window_at(&[ranked, unranked], 7, 10.0, 10.0),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_kwin_popup_is_a_point_target_but_not_a_pid_only_default() {
+        let popup = crate::wayland::kwin_capture::register_popup("pid-default-popup", "main");
+        let windows = vec![
+            win(1, Some(1), true, 800, 600),
+            win(2, Some(2), true, 400, 300),
+            win(popup, Some(9), true, 100, 20),
+        ];
+        assert_eq!(topmost_window_at(&windows, 7, 10.0, 10.0), Some(popup));
+        assert_eq!(
+            topmost_on_screen_window(&crate::wayland::kwin_capture::without_popups(windows)),
             Some(2)
         );
     }

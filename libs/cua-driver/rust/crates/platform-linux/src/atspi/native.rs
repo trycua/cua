@@ -5499,10 +5499,39 @@ async fn send_input<T, E: std::fmt::Display>(
 /// Send `doAction(index)`. `Some(accepted)` is the toolkit's answer and `None`
 /// an unanswered call (dispatched, outcome unknown). An error reply is
 /// [`InputMayHaveLanded`]: the toolkit may have run the action before failing.
+///
+/// The app's pid is looked up before the action is sent (refusing to send
+/// unheld if the daemon cannot identify the owner). For GTK 3 apps using the
+/// ATK bridge, the hold is armed *before* dispatching `doAction`, with a `Drop`
+/// guard that starts the single queued `GetState` probe once the call finishes
+/// or is cancelled mid-await by an outer backstop.
 async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Result<Option<bool>> {
-    let _sending = hold_until_action_returns(ap).await;
     crate::input::action::admit(|| ())?;
-    match call(ap.do_action(index)).await {
+    if remaining_budget().is_zero() {
+        return Ok(None);
+    }
+    let Some(pid) = action_app_pid(ap).await else {
+        return Err(anyhow!(
+            "could not resolve pid for AT-SPI target {}; refusing to send doAction unheld",
+            ap.inner().destination()
+        ));
+    };
+    if remaining_budget().is_zero() {
+        return Ok(None);
+    }
+    let hold = is_gtk3_process(pid).then(|| {
+        ActionHoldGuard::arm(
+            pid,
+            HoldProbe::Dbus {
+                conn: ap.inner().connection().clone(),
+                bus: ap.inner().destination().to_string(),
+                path: ap.inner().path().to_string(),
+            },
+        )
+    });
+    let sent = call(ap.do_action(index)).await;
+    drop(hold);
+    match sent {
         Some(Ok(accepted)) => Ok(Some(accepted)),
         Some(Err(error)) => Err(InputMayHaveLanded(format!("doAction failed: {error}")).into()),
         None => Ok(None),
@@ -5517,77 +5546,483 @@ async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Re
 /// dialog's window is still safe and ends the hold.
 const ACTION_HOLD_CAP: Duration = Duration::from_secs(60 * 60);
 
-fn held_apps() -> &'static Mutex<HashMap<u32, tokio::sync::watch::Receiver<bool>>> {
-    static APPS: OnceLock<Mutex<HashMap<u32, tokio::sync::watch::Receiver<bool>>>> =
-        OnceLock::new();
+/// How long the pid lookup before an action may take. It goes to the bus
+/// daemon, not the app, and has its own bound so that an operation budget
+/// the action then uses up cannot leave the action's app unheld.
+const ACTION_PID_LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How often a hold rechecks that its app is alive while its probe waits.
+const ACTION_HOLD_TICK: Duration = Duration::from_secs(1);
+
+/// The pause before the next probe when the bus refused or lost the last one.
+const ACTION_PROBE_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Maximum bytes read from `/proc/<pid>/maps` when checking for GTK 3.
+const ACTION_HOLD_MAX_MAPS: u64 = 8 << 20;
+
+fn exe_is_non_gtk3_browser(pid: u32) -> bool {
+    let Some(name) = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|file| file.to_string_lossy().into_owned())
+        })
+    else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let base = lower.strip_suffix(" (deleted)").unwrap_or(&lower);
+    matches!(
+        base,
+        "chrome"
+            | "chromium"
+            | "chromium-browser"
+            | "electron"
+            | "code"
+            | "code-insiders"
+            | "brave"
+            | "msedge"
+            | "vivaldi-bin"
+            | "firefox"
+            | "firefox-bin"
+            | "firefox-esr"
+            | "librewolf"
+    )
+}
+
+/// True when `/proc/<pid>/maps` indicates a GTK 3 process using the ATK bridge,
+/// excluding GTK 4, Qt (even with the GTK 3 platform theme), Chromium/Electron,
+/// and Firefox so non-GTK3 toolkits pay no post-action hold cost or false key
+/// refusals.
+fn maps_indicate_gtk3_atk(maps: &str) -> bool {
+    maps.contains("libgtk-3.so")
+        && maps.contains("libatk-bridge-2.0.so")
+        && !maps.contains("libgtk-4.so")
+        && !maps.contains("libQt5Gui")
+        && !maps.contains("libQt6Gui")
+        && !maps.contains("libcef.so")
+        && !maps.contains("libelectron")
+        && !maps.contains("libxul.so")
+}
+
+fn is_gtk3_process(pid: u32) -> bool {
+    use std::io::Read;
+    if exe_is_non_gtk3_browser(pid) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(format!("/proc/{pid}/maps")) else {
+        return false;
+    };
+    let mut maps = String::new();
+    if file
+        .take(ACTION_HOLD_MAX_MAPS)
+        .read_to_string(&mut maps)
+        .is_err()
+    {
+        return false;
+    }
+    maps_indicate_gtk3_atk(&maps)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeStatus {
+    /// The app answered the probe, or is gone from the bus.
+    Answered,
+    /// The target process is no longer live (exited or zombie).
+    Exited,
+    /// [`ACTION_HOLD_CAP`] elapsed without an answer.
+    TimedOut,
+    /// A newer action arrived while probing; hand off to probe behind it.
+    Superseded,
+}
+
+#[cfg(test)]
+type ProbeFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ProbeStatus> + Send>>;
+
+enum HoldProbe {
+    Dbus {
+        conn: atspi::zbus::Connection,
+        bus: String,
+        path: String,
+    },
+    #[cfg(test)]
+    Custom(Box<dyn FnOnce() -> ProbeFuture + Send>),
+}
+
+impl HoldProbe {
+    async fn run(self, pid: u32, observed_gen: u64) -> ProbeStatus {
+        match self {
+            Self::Dbus { conn, bus, path } => {
+                hold_until_answered_until(conn, bus, path, pid, move || {
+                    is_superseded(pid, observed_gen)
+                })
+                .await
+            }
+            #[cfg(test)]
+            Self::Custom(probe) => probe().await,
+        }
+    }
+}
+
+struct HeldApp {
+    generation: u64,
+    in_flight: usize,
+    in_flight_tx: tokio::sync::watch::Sender<usize>,
+    probe_running: bool,
+    target: Option<HoldProbe>,
+    done: tokio::sync::watch::Sender<bool>,
+    answered: tokio::sync::watch::Receiver<bool>,
+}
+
+fn held_apps() -> &'static Mutex<HashMap<u32, HeldApp>> {
+    static APPS: OnceLock<Mutex<HashMap<u32, HeldApp>>> = OnceLock::new();
     APPS.get_or_init(Default::default)
 }
 
-/// Hold the app of the action about to be sent until a call queued behind
-/// the action is answered. That call goes out once the returned guard drops,
-/// so an action that times out or is cancelled still holds its app.
-async fn hold_until_action_returns(
-    ap: &atspi::proxy::action::ActionProxy<'_>,
-) -> Option<tokio::sync::oneshot::Sender<()>> {
-    let bus = ap.inner().destination().to_string();
-    let path = ap.inner().path().to_string();
-    let conn = ap.inner().connection().clone();
-    let dbus = atspi::zbus::fdo::DBusProxy::new(&conn).await.ok()?;
-    let name = atspi::zbus::names::BusName::try_from(bus.clone()).ok()?;
-    let pid = call(dbus.get_connection_unix_process_id(name))
-        .await?
-        .ok()?;
-    let (sending, sent) = tokio::sync::oneshot::channel::<()>();
-    hold_app(pid, async move {
-        let _ = sent.await;
-        let started = std::time::Instant::now();
-        while started.elapsed() < ACTION_HOLD_CAP
-            && std::path::Path::new(&format!("/proc/{pid}")).exists()
-        {
-            let probe = conn.call_method(
-                Some(bus.as_str()),
-                path.as_str(),
-                Some("org.a11y.atspi.Accessible"),
-                "GetState",
-                &(),
-            );
-            // Any answer, even an error, means the dispatch is free again.
-            if tokio::time::timeout(Duration::from_secs(5), probe)
-                .await
-                .is_ok()
-            {
-                return;
-            }
-        }
-    });
-    Some(sending)
+fn is_superseded(pid: u32, observed_gen: u64) -> bool {
+    held_apps()
+        .lock()
+        .unwrap()
+        .get(&pid)
+        .is_some_and(|entry| entry.generation != observed_gen)
 }
 
-fn hold_app(pid: u32, probe: impl std::future::Future<Output = ()> + Send + 'static) {
-    let (done, answered) = tokio::sync::watch::channel(false);
-    held_apps().lock().unwrap().insert(pid, answered.clone());
-    runtime().spawn(async move {
-        probe.await;
-        let mut apps = held_apps().lock().unwrap();
-        if apps.get(&pid).is_some_and(|rx| rx.same_channel(&answered)) {
-            apps.remove(&pid);
+/// Arms an action hold before `doAction` is awaited and starts (or updates)
+/// the single per-PID probe worker on drop, including cancellation mid-await.
+struct ActionHoldGuard {
+    armed: Option<(u32, HoldProbe)>,
+}
+
+impl ActionHoldGuard {
+    fn arm(pid: u32, probe: HoldProbe) -> Self {
+        arm_action_hold(pid);
+        Self {
+            armed: Some((pid, probe)),
         }
-        let _ = done.send(true);
-    });
+    }
+}
+
+impl Drop for ActionHoldGuard {
+    fn drop(&mut self) {
+        if let Some((pid, probe)) = self.armed.take() {
+            finish_action_dispatch(pid, probe);
+        }
+    }
+}
+
+/// The pid of the process that owns the action's bus name, queried directly
+/// from `org.freedesktop.DBus` without constructing a property-caching proxy.
+async fn action_app_pid(ap: &atspi::proxy::action::ActionProxy<'_>) -> Option<u32> {
+    let conn = ap.inner().connection();
+    let dest = ap.inner().destination().as_str();
+    let lookup = async {
+        let reply = conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetConnectionUnixProcessID",
+                &(dest,),
+            )
+            .await?;
+        reply.body().deserialize::<u32>()
+    };
+    match tokio::time::timeout(ACTION_PID_LOOKUP_TIMEOUT, lookup).await {
+        Ok(Ok(pid)) => Some(pid),
+        Ok(Err(error)) => {
+            dlog!("action app pid lookup failed: {error}");
+            None
+        }
+        Err(_) => {
+            dlog!("action app pid lookup timed out");
+            None
+        }
+    }
+}
+
+/// What one `GetState` probe sent behind an action says about the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeReply {
+    /// The app's dispatch answered, or the app is gone from the bus: the
+    /// action has returned.
+    Answered,
+    /// The bus daemon gave up waiting for the app. The probe is no longer
+    /// pending anywhere, so the next one can be sent.
+    Expired,
+    /// The bus refused the probe or the connection failed: the app's state
+    /// is unknown. Wait before asking again.
+    Unknown,
+}
+
+/// Classify a probe reply: `Ok` is an answer, `Err` carries the D-Bus error
+/// name when the reply was an error message, `None` for a connection error.
+/// Only explicit object-dispatch errors from the app or no-owner bus errors
+/// release the hold; daemon timeouts expire the single probe, and all other
+/// errors (such as `Disconnected`, `AccessDenied`, `Failed`, `IOError`, or
+/// `LimitsExceeded`) stay `Unknown` so the hold is never falsely dropped.
+fn probe_reply(reply: std::result::Result<(), Option<&str>>) -> ProbeReply {
+    match reply {
+        Ok(())
+        | Err(Some(
+            "org.freedesktop.DBus.Error.UnknownObject"
+            | "org.freedesktop.DBus.Error.UnknownMethod"
+            | "org.freedesktop.DBus.Error.UnknownInterface"
+            | "org.freedesktop.DBus.Error.InvalidArgs"
+            | "org.freedesktop.DBus.Error.UnknownProperty"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.DBus.Error.ServiceUnknown",
+        )) => ProbeReply::Answered,
+        Err(Some(
+            "org.freedesktop.DBus.Error.NoReply"
+            | "org.freedesktop.DBus.Error.Timeout"
+            | "org.freedesktop.DBus.Error.TimedOut",
+        )) => ProbeReply::Expired,
+        Err(_) => ProbeReply::Unknown,
+    }
+}
+
+fn probe_error_name(error: &zbus::Error) -> Option<String> {
+    match error {
+        zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
+        zbus::Error::FDO(error) => Some(zbus::DBusError::name(&**error).to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+async fn hold_until_answered(
+    conn: atspi::zbus::Connection,
+    bus: String,
+    path: String,
+    pid: u32,
+) -> ProbeStatus {
+    hold_until_answered_until(conn, bus, path, pid, || false).await
+}
+
+/// Resolve once a `GetState` call queued behind the action is answered, the
+/// app exits, [`ACTION_HOLD_CAP`] passes, or `superseded()` becomes true after
+/// the current in-flight probe completes. One probe is in flight at a time:
+/// a probe dropped on a timeout would still sit in the wedged app's queue,
+/// and hundreds of them would hit the daemon's pending-reply limit.
+async fn hold_until_answered_until(
+    conn: atspi::zbus::Connection,
+    bus: String,
+    path: String,
+    pid: u32,
+    superseded: impl Fn() -> bool,
+) -> ProbeStatus {
+    let started = std::time::Instant::now();
+    let check_alive = || -> Option<ProbeStatus> {
+        if !crate::proc_fs::is_process_live(pid) {
+            return Some(ProbeStatus::Exited);
+        }
+        if started.elapsed() >= ACTION_HOLD_CAP {
+            return Some(ProbeStatus::TimedOut);
+        }
+        None
+    };
+    loop {
+        if let Some(status) = check_alive() {
+            return status;
+        }
+        if superseded() {
+            return ProbeStatus::Superseded;
+        }
+        let probe = conn.call_method(
+            Some(bus.as_str()),
+            path.as_str(),
+            Some("org.a11y.atspi.Accessible"),
+            "GetState",
+            &(),
+        );
+        tokio::pin!(probe);
+        let mut tick = tokio::time::interval(ACTION_HOLD_TICK);
+        tick.tick().await;
+        let reply = loop {
+            tokio::select! {
+                reply = &mut probe => break reply,
+                _ = tick.tick() => {
+                    if let Some(status) = check_alive() {
+                        return status;
+                    }
+                }
+            }
+        };
+        let verdict = match &reply {
+            Ok(_) => probe_reply(Ok(())),
+            Err(error) => probe_reply(Err(probe_error_name(error).as_deref())),
+        };
+        match verdict {
+            ProbeReply::Answered => return ProbeStatus::Answered,
+            ProbeReply::Expired => {
+                if superseded() {
+                    return ProbeStatus::Superseded;
+                }
+            }
+            ProbeReply::Unknown => {
+                dlog!(
+                    "action hold probe for pid {pid} inconclusive: {:?}",
+                    reply.err()
+                );
+                tokio::time::sleep(ACTION_PROBE_BACKOFF).await;
+                if superseded() {
+                    return ProbeStatus::Superseded;
+                }
+            }
+        }
+    }
+}
+
+fn arm_action_hold(pid: u32) {
+    let mut apps = held_apps().lock().unwrap();
+    if let Some(entry) = apps.get_mut(&pid) {
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.in_flight += 1;
+        let _ = entry.in_flight_tx.send_replace(entry.in_flight);
+    } else {
+        let (in_flight_tx, _) = tokio::sync::watch::channel(1usize);
+        let (done, answered) = tokio::sync::watch::channel(false);
+        apps.insert(
+            pid,
+            HeldApp {
+                generation: 1,
+                in_flight: 1,
+                in_flight_tx,
+                probe_running: false,
+                target: None,
+                done,
+                answered,
+            },
+        );
+    }
+}
+
+fn finish_action_dispatch(pid: u32, probe: HoldProbe) {
+    let should_spawn = {
+        let mut apps = held_apps().lock().unwrap();
+        let Some(entry) = apps.get_mut(&pid) else {
+            return;
+        };
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        let _ = entry.in_flight_tx.send_replace(entry.in_flight);
+        entry.target = Some(probe);
+        if entry.in_flight == 0 && !entry.probe_running {
+            entry.probe_running = true;
+            true
+        } else {
+            false
+        }
+    };
+    if should_spawn {
+        runtime().spawn(run_hold_worker(pid));
+    }
+}
+
+/// Strictly one worker task per held `pid`. Runs the latest queued probe once
+/// no `doAction` is in flight, coalescing repeated actions without spawning
+/// concurrent probe loops, and releases the hold only when the generation is
+/// still unchanged (or the process exited) with no action in flight.
+async fn run_hold_worker(pid: u32) {
+    loop {
+        let step = {
+            let mut apps = held_apps().lock().unwrap();
+            let Some(entry) = apps.get_mut(&pid) else {
+                return;
+            };
+            if entry.in_flight > 0 {
+                Err(entry.in_flight_tx.subscribe())
+            } else if let Some(probe) = entry.target.take() {
+                Ok((entry.generation, probe))
+            } else {
+                if let Some(removed) = apps.remove(&pid) {
+                    let _ = removed.done.send(true);
+                }
+                return;
+            }
+        };
+        let (observed_gen, probe) = match step {
+            Ok(pair) => pair,
+            Err(mut in_flight_rx) => {
+                if in_flight_rx.wait_for(|&count| count == 0).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        let status = probe.run(pid, observed_gen).await;
+        let done = {
+            let mut apps = held_apps().lock().unwrap();
+            let Some(entry) = apps.get_mut(&pid) else {
+                return;
+            };
+            if entry.in_flight == 0
+                && (entry.generation == observed_gen || matches!(status, ProbeStatus::Exited))
+            {
+                apps.remove(&pid).map(|removed| removed.done)
+            } else {
+                None
+            }
+        };
+        if let Some(done) = done {
+            let _ = done.send(true);
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+fn hold_app(pid: u32, probe: impl std::future::Future<Output = ()> + Send + 'static) {
+    arm_action_hold(pid);
+    finish_action_dispatch(
+        pid,
+        HoldProbe::Custom(Box::new(move || {
+            Box::pin(async move {
+                probe.await;
+                ProbeStatus::Answered
+            })
+        })),
+    );
+}
+
+/// True when any app currently has an active element-action hold (non-waiting).
+pub fn has_held_apps() -> bool {
+    !held_apps().lock().unwrap().is_empty()
+}
+
+/// True when `pid` currently has an active element-action hold (non-waiting).
+pub fn is_app_held(pid: u32) -> bool {
+    held_apps().lock().unwrap().contains_key(&pid)
 }
 
 /// True when an element action sent to `pid` has not returned after `wait`:
 /// the app is most likely running a dialog inside that action.
 pub async fn action_still_running(pid: u32, wait: Duration) -> bool {
-    let returned = async {
-        // Another action may have been sent while this waited.
-        loop {
-            let latest = held_apps().lock().unwrap().get(&pid).cloned();
-            let Some(mut answered) = latest else { return };
-            let _ = answered.wait_for(|done| *done).await;
-        }
+    let Some(mut answered) = held_apps()
+        .lock()
+        .unwrap()
+        .get(&pid)
+        .map(|entry| entry.answered.clone())
+    else {
+        return false;
     };
-    tokio::time::timeout(wait, returned).await.is_err()
+    let returned = tokio::time::timeout(wait, answered.wait_for(|done| *done))
+        .await
+        .is_ok();
+    !returned
+}
+
+/// The pids whose element action has still not returned after `wait`.
+pub async fn apps_still_running_action(wait: Duration) -> Vec<u32> {
+    let held: Vec<u32> = held_apps().lock().unwrap().keys().copied().collect();
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut running = Vec::new();
+    for pid in held {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if action_still_running(pid, left).await {
+            running.push(pid);
+        }
+    }
+    running
 }
 
 #[cfg(test)]
@@ -5941,6 +6376,111 @@ mod input_dispatch_tests {
             &raised.context("context added by a caller")
         ));
         assert_eq!(take(), ["action:0", "action:1", "action:2"]);
+    }
+
+    /// A GTK 3 app running a modal dialog inside an action: the bus daemon
+    /// answers each `GetState` for it with the next of `errors`, then the app
+    /// answers once the dialog closes.
+    struct ModalApp {
+        errors: Mutex<Vec<zbus::fdo::Error>>,
+        dialog_closed: Arc<tokio::sync::Notify>,
+        third_call: Arc<tokio::sync::Notify>,
+        calls: Arc<Mutex<usize>>,
+    }
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl ModalApp {
+        async fn get_state(&self) -> zbus::fdo::Result<Vec<u32>> {
+            let call_no = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            let error = self.errors.lock().unwrap().pop();
+            if let Some(error) = error {
+                return Err(error);
+            }
+            if call_no == 3 {
+                self.third_call.notify_one();
+            }
+            self.dialog_closed.notified().await;
+            Ok(vec![0, 0])
+        }
+    }
+
+    #[test]
+    fn a_hold_outlasts_bus_timeouts_and_limits_and_ends_when_the_app_answers() {
+        let Some((_bus, service, client)) = fake_accessible(Arc::default()) else {
+            return;
+        };
+        let dialog_closed = Arc::new(tokio::sync::Notify::new());
+        let third_call = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(Mutex::new(0));
+        let path = format!("{PATH}/modal");
+        runtime()
+            .block_on(service.object_server().at(
+                path.as_str(),
+                ModalApp {
+                    errors: Mutex::new(vec![
+                        zbus::fdo::Error::LimitsExceeded("too many pending replies".into()),
+                        zbus::fdo::Error::NoReply("no reply within the timeout".into()),
+                    ]),
+                    dialog_closed: dialog_closed.clone(),
+                    third_call: third_call.clone(),
+                    calls: calls.clone(),
+                },
+            ))
+            .unwrap();
+        let hold = runtime().spawn(super::hold_until_answered(
+            client.clone(),
+            SERVICE.into(),
+            path,
+            std::process::id(),
+        ));
+        // NoReply sends the next probe at once; LimitsExceeded waits out the
+        // backoff first. Neither ends the hold.
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(
+                    super::ACTION_PROBE_BACKOFF + Duration::from_secs(10),
+                    third_call.notified(),
+                )
+                .await
+            })
+            .expect("third probe arrived after NoReply and LimitsExceeded backoff");
+        assert!(!hold.is_finished(), "a bus error released the hold");
+        assert_eq!(*calls.lock().unwrap(), 3, "one probe at a time");
+
+        dialog_closed.notify_one();
+        let status = runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), hold).await })
+            .expect("the app's answer released the hold")
+            .unwrap();
+        assert_eq!(status, super::ProbeStatus::Answered);
+        assert_eq!(*calls.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn an_action_that_uses_up_the_budget_still_finds_its_app() {
+        let Some((_bus, _service, client)) = fake_accessible(Arc::default()) else {
+            return;
+        };
+        let button = runtime().block_on(async {
+            atspi::proxy::action::ActionProxy::builder(&client)
+                .destination(SERVICE)
+                .unwrap()
+                .path(PATH)
+                .unwrap()
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .unwrap()
+        });
+        let pid = bounded_for(
+            Duration::ZERO,
+            async { Ok(super::action_app_pid(&button).await) },
+            || Err(anyhow::anyhow!("operation backstop")),
+        );
+        assert_eq!(pid.unwrap(), Some(std::process::id()));
     }
 
     #[test]
@@ -11852,8 +12392,84 @@ mod editable_insert_length_tests {
 
 #[cfg(test)]
 mod action_hold_tests {
-    use super::{action_still_running, hold_app, runtime};
+    use super::{
+        action_still_running, hold_app, is_app_held, maps_indicate_gtk3_atk, probe_reply, runtime,
+        ActionHoldGuard, HoldProbe, ProbeReply, ProbeStatus,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn only_the_app_or_a_bus_without_it_releases_a_hold() {
+        for name in [
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.Timeout",
+            "org.freedesktop.DBus.Error.TimedOut",
+        ] {
+            assert_eq!(probe_reply(Err(Some(name))), ProbeReply::Expired, "{name}");
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.LimitsExceeded",
+            "org.freedesktop.DBus.Error.NoMemory",
+            "org.freedesktop.DBus.Error.Disconnected",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.Failed",
+            "org.freedesktop.DBus.Error.IOError",
+            "org.example.UnexpectedError",
+        ] {
+            assert_eq!(probe_reply(Err(Some(name))), ProbeReply::Unknown, "{name}");
+        }
+        assert_eq!(probe_reply(Err(None)), ProbeReply::Unknown);
+
+        assert_eq!(probe_reply(Ok(())), ProbeReply::Answered);
+        for name in [
+            "org.freedesktop.DBus.Error.UnknownObject",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.InvalidArgs",
+            "org.freedesktop.DBus.Error.UnknownProperty",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+        ] {
+            assert_eq!(probe_reply(Err(Some(name))), ProbeReply::Answered, "{name}");
+        }
+    }
+
+    #[test]
+    fn gtk3_detection_excludes_other_toolkits_and_browsers() {
+        let gtk3 = "7f00-7f10 r-xp 0 /usr/lib/libgtk-3.so.0.2409.32\n\
+                    7f10-7f20 r-xp 0 /usr/lib/libatk-bridge-2.0.so.0.0.0\n";
+        assert!(maps_indicate_gtk3_atk(gtk3));
+        assert!(!maps_indicate_gtk3_atk(
+            "7f00-7f10 r-xp 0 /usr/lib/libgtk-3.so.0\n"
+        ));
+        assert!(!maps_indicate_gtk3_atk(
+            "7f10-7f20 r-xp 0 /usr/lib/libatk-bridge-2.0.so.0\n"
+        ));
+        assert!(!maps_indicate_gtk3_atk(
+            "7f00-7f10 r-xp 0 /usr/lib/libgtk-4.so.1\n"
+        ));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/libgtk-4.so.1\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/libQt6Gui.so.6\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/libQt5Gui.so.5\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/libcef.so\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/electron/libelectron.so\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/firefox/libxul.so\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(""));
+    }
 
     #[test]
     fn an_app_is_held_until_its_latest_action_returns() {
@@ -11862,37 +12478,175 @@ mod action_hold_tests {
             || runtime().block_on(action_still_running(pid, Duration::from_millis(20)));
         assert!(!still_running());
 
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+
         let (end_first, first_ended) = tokio::sync::oneshot::channel::<()>();
-        hold_app(pid, async move {
-            let _ = first_ended.await;
-        });
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let (first_done_tx, mut first_done_rx) = tokio::sync::watch::channel(false);
+        {
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let first_started = first_started.clone();
+            hold_app(pid, async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(now, Ordering::SeqCst);
+                first_started.notify_one();
+                let _ = first_ended.await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                let _ = first_done_tx.send(true);
+            });
+        }
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), first_started.notified()).await
+            })
+            .expect("first probe started");
         assert!(still_running());
 
         let (end_second, second_ended) = tokio::sync::oneshot::channel::<()>();
-        hold_app(pid, async move {
-            let _ = second_ended.await;
-        });
+        let second_started = Arc::new(tokio::sync::Notify::new());
+        {
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let second_started = second_started.clone();
+            hold_app(pid, async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(now, Ordering::SeqCst);
+                second_started.notify_one();
+                let _ = second_ended.await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        // The second hold waits behind the first so only one probe runs at a time.
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
         end_first.send(()).unwrap();
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    first_done_rx.wait_for(|&done| done).await.unwrap();
+                    second_started.notified().await;
+                })
+                .await
+            })
+            .expect("first probe completed and worker started second probe");
         assert!(
             still_running(),
             "an earlier action's return released a later one"
         );
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
 
-        // A key already waiting on one action also waits for the next one.
-        let waiting = runtime().spawn(action_still_running(pid, Duration::from_millis(300)));
-        std::thread::sleep(Duration::from_millis(50));
-        let (end_third, third_ended) = tokio::sync::oneshot::channel::<()>();
-        hold_app(pid, async move {
-            let _ = third_ended.await;
-        });
         end_second.send(()).unwrap();
+        assert!(!runtime().block_on(action_still_running(pid, Duration::from_secs(5))));
+        assert!(!is_app_held(pid));
+    }
+
+    #[test]
+    fn repeated_holds_coalesce_to_one_probe_at_a_time() {
+        let pid = u32::MAX - 2;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let middle_ran = Arc::new(AtomicBool::new(false));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let last_started = Arc::new(tokio::sync::Notify::new());
+        let (end_first, first_ended) = tokio::sync::oneshot::channel::<()>();
+        let (end_last, last_ended) = tokio::sync::oneshot::channel::<()>();
+
+        {
+            let runs = runs.clone();
+            let first_started = first_started.clone();
+            hold_app(pid, async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                first_started.notify_one();
+                let _ = first_ended.await;
+            });
+        }
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), first_started.notified()).await
+            })
+            .expect("first probe started");
+
+        {
+            let runs = runs.clone();
+            let middle_ran = middle_ran.clone();
+            hold_app(pid, async move {
+                middle_ran.store(true, Ordering::SeqCst);
+                runs.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        {
+            let runs = runs.clone();
+            let last_started = last_started.clone();
+            hold_app(pid, async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                last_started.notify_one();
+                let _ = last_ended.await;
+            });
+        }
+
+        end_first.send(()).unwrap();
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), last_started.notified()).await
+            })
+            .expect("latest queued probe started");
+        assert!(!middle_ran.load(Ordering::SeqCst));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(is_app_held(pid));
+
+        end_last.send(()).unwrap();
+        assert!(!runtime().block_on(action_still_running(pid, Duration::from_secs(5))));
+        assert!(!is_app_held(pid));
+    }
+
+    #[test]
+    fn dropping_armed_hold_guard_on_cancel_starts_probe_and_keeps_holding() {
+        let pid = u32::MAX - 3;
+        let probe_started = Arc::new(tokio::sync::Notify::new());
+        let (end_probe, probe_ended) = tokio::sync::oneshot::channel::<()>();
+        let started_flag = Arc::new(AtomicBool::new(false));
+        let guard = ActionHoldGuard::arm(
+            pid,
+            HoldProbe::Custom(Box::new({
+                let probe_started = probe_started.clone();
+                let started_flag = started_flag.clone();
+                move || {
+                    Box::pin(async move {
+                        started_flag.store(true, Ordering::SeqCst);
+                        probe_started.notify_one();
+                        let _ = probe_ended.await;
+                        ProbeStatus::Answered
+                    })
+                }
+            })),
+        );
+        assert!(is_app_held(pid));
+        assert!(runtime().block_on(action_still_running(pid, Duration::from_millis(20))));
         assert!(
-            runtime().block_on(waiting).unwrap(),
-            "the replaced action's return let a waiting key through"
+            !started_flag.load(Ordering::SeqCst),
+            "probe must not start until doAction completes or is cancelled"
         );
 
-        end_third.send(()).unwrap();
+        let timed_out = runtime().block_on(async move {
+            tokio::time::timeout(Duration::from_millis(10), async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            })
+            .await
+            .is_err()
+        });
+        assert!(timed_out);
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), probe_started.notified()).await
+            })
+            .expect("probe started when cancelled guard dropped");
+        assert!(is_app_held(pid));
+
+        end_probe.send(()).unwrap();
         assert!(!runtime().block_on(action_still_running(pid, Duration::from_secs(5))));
+        assert!(!is_app_held(pid));
     }
 }
 

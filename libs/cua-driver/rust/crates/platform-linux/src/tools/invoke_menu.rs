@@ -229,7 +229,8 @@ impl Tool for InvokeMenuTool {
                 ), pid)
                 .await,
                 Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
-                    menu_command_outcome_unknown(delivery, &error)
+                    note_action_still_running(menu_command_outcome_unknown(delivery, &error), pid)
+                        .await
                 }
                 Ok(Err(error)) => background_menu_error(error),
                 Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),
@@ -286,7 +287,7 @@ impl Tool for InvokeMenuTool {
         .await;
 
         match outcome {
-            Ok(Ok(())) => ToolResult::text(
+            Ok(Ok(())) => note_action_still_running(ToolResult::text(
                 "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=foreground); verify the command's semantic effect from fresh state.",
             )
             .with_structured(json!({
@@ -305,9 +306,10 @@ impl Tool for InvokeMenuTool {
                 .evidence(menu_command_evidence())
                 .build()
                 .expect("invoke_menu record is valid"),
-            ),
+            ), pid)
+            .await,
             Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
-                menu_command_outcome_unknown(delivery, &error)
+                note_action_still_running(menu_command_outcome_unknown(delivery, &error), pid).await
             }
             Ok(Err(error)) => menu_refusal(format!("invoke_menu: {error}")),
             Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),

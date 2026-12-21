@@ -15,13 +15,13 @@ use crate::routes::LinuxPointer as _;
 
 use super::impl_::{
     coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
-    desktop_keys_refused_while_action_runs, desktop_to_window_local, drag_steps, foreground_budget,
-    foreground_hyprland_refusal, hyprland_foreground, hyprland_input_result, input_error_result,
-    invalid_pointer_arguments, isolated_hyprland_background, isolated_hyprland_refusal,
-    isolated_hyprland_result, isolated_hyprland_task_error, keys_refused_while_action_runs,
-    named_session_cursor_key, overlay_glide_to_for, overlay_snap_to_for, parse_mouse_button,
-    press_x11_drag_start, resolve_cursor_key, screenshot_scale, spawn_blocking_bounded,
-    spawn_isolated_hyprland, synthetic_pointer_is_dropped, unavailable_chromium_background,
+    desktop_to_window_local, drag_steps, foreground_budget, foreground_hyprland_refusal,
+    hyprland_foreground, hyprland_input_result, input_error_result, invalid_pointer_arguments,
+    isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
+    isolated_hyprland_task_error, named_session_cursor_key, overlay_glide_to_for,
+    overlay_snap_to_for, parse_mouse_button, press_x11_drag_start, resolve_cursor_key,
+    screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
+    synthetic_pointer_is_dropped, unavailable_chromium_background,
     unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_background, window_local_to_screen, CoordinateContext, PointerRoute,
     ToolState,
@@ -236,11 +236,6 @@ impl Tool for DragTool {
             if wayland && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
             }
-            if !modifiers.is_empty() {
-                if let Some(refusal) = desktop_keys_refused_while_action_runs().await {
-                    return refusal;
-                }
-            }
             let path = if wayland { "wayland_desktop" } else { "xtest" };
             let space = match desktop_input_space().await {
                 Ok(space) => space,
@@ -304,12 +299,6 @@ impl Tool for DragTool {
             None => return ToolResult::error("window_id is required on Linux."),
         };
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
-        // A foreground gesture presses its modifiers as real keys.
-        if delivery.is_foreground() && !modifiers.is_empty() {
-            if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
-                return refusal;
-            }
-        }
         let isolated_background = isolated_hyprland_background(delivery);
         let gtk3_drag = !delivery.is_foreground()
             && modifiers.is_empty()

@@ -14,16 +14,16 @@ use std::{fs, sync::Arc};
 use super::impl_::{
     announce_keyboard_target, atspi_text_outcome_unknown, atspi_up, atspi_write,
     attach_focus_guard, background_keyboard_refusal, background_virtual_text,
-    coordinate_frame_is_desktop, coordinate_frame_schema, desktop_keys_refused_while_action_runs,
-    focus_by_pixel, focus_hyprland_foreground, focus_nested_inject_target,
-    foreground_hyprland_refusal, foreground_structured, hyprland_foreground, hyprland_input_result,
-    inject_terminal_input, input_error_result, invalid_pointer_arguments, is_chromium_embedder,
-    is_popup_keyboard_grab, is_terminal_process, is_webkitgtk_embedder,
-    isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, keys_refused_while_action_runs, named_session_cursor_key,
-    position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
-    resolve_cursor_key, spawn_blocking_bounded, spawn_isolated_hyprland, stale_observed_element,
-    text_typing_budget, unavailable_chromium_background,
+    coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
+    focus_hyprland_foreground, focus_nested_inject_target, foreground_hyprland_refusal,
+    foreground_structured, hyprland_foreground, hyprland_input_result, inject_terminal_input,
+    input_error_result, invalid_pointer_arguments, is_chromium_embedder, is_popup_keyboard_grab,
+    is_terminal_process, is_webkitgtk_embedder, isolated_hyprland_background,
+    isolated_hyprland_refusal, isolated_hyprland_result, isolated_hyprland_task_error,
+    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
+    named_session_cursor_key, position_named_session_keyboard_cursor, prove_token_element,
+    refuse_if_disabled, resolve_cursor_key, spawn_blocking_bounded, spawn_isolated_hyprland,
+    stale_observed_element, text_typing_budget, unavailable_chromium_background,
     unavailable_wayland_focused_input_background, unavailable_webkit_keyboard_background,
     values_agree, with_cleanup_warning, KeyRoute, ToolState,
 };
@@ -372,7 +372,7 @@ impl Tool for TypeTextTool {
             };
             let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
                 .into_owned();
-            if let Some(refusal) = desktop_keys_refused_while_action_runs().await {
+            if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
                 return refusal;
             }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
@@ -413,13 +413,6 @@ impl Tool for TypeTextTool {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let token = match prove_token_element(pid, &resolved, "type_text").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
-        };
-        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "type_text").await {
-            return refusal;
-        }
         let (resolved_elem_idx, resolved_window_id) = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element {
                 element_index,
@@ -479,10 +472,17 @@ impl Tool for TypeTextTool {
                 }
             }
         };
-        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
             return refusal;
         }
+        let token = match prove_token_element(pid, &resolved, "type_text").await {
+            Ok(token) => token,
+            Err(refusal) => return refusal,
+        };
+        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "type_text").await {
+            return refusal;
+        }
+        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         if isolated_hyprland_background(delivery)
             && resolved_elem_idx.is_none()
             && args.get("x").is_none()

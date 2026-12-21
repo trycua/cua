@@ -2085,36 +2085,189 @@ const ACTION_RETURN_WAIT: std::time::Duration = std::time::Duration::from_millis
 /// first key event it gets deadlocks the app for good (#7931). A pointer
 /// click or closing the dialog's window is still safe.
 pub(crate) async fn keys_refused_while_action_runs(pid: u32, xid: u64) -> Option<ToolResult> {
-    let pid = if pid != 0 {
-        pid
+    if !crate::atspi::native::has_held_apps() {
+        return None;
+    }
+    let resolved_pid = if pid != 0 {
+        Some(pid)
     } else {
-        crate::x11::window_pid(xid)?
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tokio::task::spawn_blocking(move || resolve_window_pid(xid)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+    };
+    let Some(pid) = resolved_pid else {
+        let running = crate::atspi::native::apps_still_running_action(ACTION_RETURN_WAIT).await;
+        if running.is_empty() {
+            return None;
+        }
+        return Some(action_running_refusal(format!(
+            "pid {} is still running the element action sent to it, most likely a dialog \
+             that opened inside that accessibility call, and the target window's pid could not \
+             be determined. No key was sent: a key event to that app would freeze it for good. \
+             Close the dialog with a pointer click on its Cancel or close button, or pass the \
+             pid of the app the keys are for.",
+            running[0]
+        )));
     };
     if !crate::atspi::native::action_still_running(pid, ACTION_RETURN_WAIT).await {
         return None;
     }
-    let message = format!(
+    Some(action_running_refusal(format!(
         "pid {pid} is still running the element action sent to it, most likely a dialog \
          that opened inside that accessibility call. No key was sent: a key event now would \
          freeze the app for good. Close the dialog with a pointer click on its Cancel or \
          close button, then open it again with the app's keyboard shortcut and type there."
-    );
-    Some(ToolResult::error(message.clone()).with_structured(json!({
+    )))
+}
+
+/// [`keys_refused_while_action_runs`] for `scope:"desktop"` keys, which go to
+/// whichever app has keyboard focus. Checks whether any hold is active and
+/// resolves focus before waiting, so healthy focused apps pay zero wait and
+/// held focused apps wait at most once. When the focused app cannot be read
+/// while some app is still running an element action, the key may land in
+/// that app, so it is refused too.
+pub(crate) async fn keys_refused_for_focused_app_while_action_runs() -> Option<ToolResult> {
+    if !crate::atspi::native::has_held_apps() {
+        return None;
+    }
+    let focused = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        tokio::task::spawn_blocking(focused_input_pid),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten()
+    .filter(|&pid| pid != 0);
+    match focused {
+        Some(pid) if !crate::atspi::native::is_app_held(pid) => None,
+        Some(pid) => keys_refused_while_action_runs(pid, 0).await,
+        None => {
+            let running = crate::atspi::native::apps_still_running_action(ACTION_RETURN_WAIT).await;
+            if running.is_empty() {
+                return None;
+            }
+            Some(action_running_refusal(format!(
+                "pid {} is still running the element action sent to it, most likely a dialog \
+                 that opened inside that accessibility call, and the app with keyboard focus \
+                 could not be read. No key was sent: a key event to that app would freeze it for \
+                 good. Close the dialog with a pointer click on its Cancel or close button, or \
+                 pass the pid of the app the keys are for.",
+                running[0]
+            )))
+        }
+    }
+}
+
+/// Resolve the owning pid of `xid` across the active session's X11 or Wayland
+/// window tables without querying AT-SPI (so a wedged GTK 3 app cannot stall
+/// the check).
+fn resolve_window_pid(xid: u64) -> Option<u32> {
+    if xid == 0 {
+        return None;
+    }
+    if !crate::wayland::is_wayland() {
+        return crate::x11::window_pid(xid)
+            .or_else(|| {
+                crate::x11::list_windows(None)
+                    .into_iter()
+                    .find(|window| window.xid == xid)
+                    .and_then(|window| window.pid)
+            })
+            .filter(|&pid| pid != 0);
+    }
+    use crate::wayland::{
+        hyprland, kwin_access, kwin_capture, kwin_helper, niri, shell_helper, sway_ipc, umbriel_ipc,
+    };
+    if hyprland::is_session() {
+        return hyprland::window_for_address(xid)
+            .map(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    if niri::is_session() {
+        return niri::window_for_id(xid)
+            .ok()
+            .and_then(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    if umbriel_ipc::is_session() {
+        return umbriel_ipc::list_windows()
+            .and_then(|windows| windows.into_iter().find(|window| window.id == xid))
+            .map(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    if std::env::var_os("SWAYSOCK").is_some() {
+        return sway_ipc::list_windows()
+            .and_then(|windows| windows.into_iter().find(|window| window.id == xid))
+            .map(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    if shell_helper::available() {
+        return shell_helper::list_windows(None)
+            .and_then(|windows| windows.into_iter().find(|window| window.xid == xid))
+            .and_then(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    if kwin_capture::may_be_session() && kwin_access::allowed() {
+        if let Ok(windows) = kwin_capture::list_windows() {
+            return windows
+                .into_iter()
+                .find(|window| window.xid == xid)
+                .and_then(|window| window.pid)
+                .filter(|&pid| pid != 0);
+        }
+    }
+    if let Some(windows) = kwin_helper::list_window_infos() {
+        return windows
+            .into_iter()
+            .find(|window| window.xid == xid)
+            .and_then(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    crate::x11::window_pid(xid).filter(|&pid| pid != 0)
+}
+
+/// The pid of the app that receives desktop keys, when the session can say.
+fn focused_input_pid() -> Option<u32> {
+    use crate::wayland::{hyprland, niri, shell_helper, sway_ipc, umbriel_ipc};
+    if !crate::wayland::is_wayland() {
+        return crate::x11::active_window().and_then(resolve_window_pid);
+    }
+    if hyprland::is_session() {
+        return hyprland::active_window_pid().ok().flatten();
+    }
+    let deadline = || crate::interaction::operation_deadline(std::time::Duration::from_millis(500));
+    if niri::is_session() {
+        return niri::list_windows()
+            .ok()?
+            .into_iter()
+            .find(|window| window.focused)?
+            .pid;
+    }
+    if umbriel_ipc::is_session() {
+        return umbriel_ipc::focused(deadline()).ok()?.map(|(pid, _)| pid);
+    }
+    if std::env::var_os("SWAYSOCK").is_some() {
+        return sway_ipc::focused(deadline()).ok()?.map(|(pid, _)| pid);
+    }
+    if shell_helper::available() {
+        return shell_helper::trusted_focus(deadline()).ok()??.0;
+    }
+    None
+}
+
+fn action_running_refusal(message: String) -> ToolResult {
+    ToolResult::error(message.clone()).with_structured(json!({
         "status": "refused",
         "effect": "refused",
         "code": "app_running_element_action",
         "refusal": { "code": "app_running_element_action", "message": message },
-    })))
-}
-
-/// [`keys_refused_while_action_runs`] for a key sent to whatever has the
-/// focus. A focused native Wayland app has no X focus, so it is not covered.
-pub(crate) async fn desktop_keys_refused_while_action_runs() -> Option<ToolResult> {
-    let pid = tokio::task::spawn_blocking(crate::input::core_focus_owner_pid)
-        .await
-        .ok()
-        .flatten()?;
-    keys_refused_while_action_runs(pid, 0).await
+    }))
 }
 
 /// Tell the caller when the element action it just sent is still running:
@@ -5011,11 +5164,7 @@ pub(crate) async fn focus_by_pixel(
     }
     // Brief settle so the renderer registers focus before the keystrokes.
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    // The click may itself have run an element action that opened a dialog.
-    match keys_refused_while_action_runs(pid, window_id.unwrap_or(0)).await {
-        Some(refusal) => Err(refusal),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// Map a keyboard tool's PX focus point into the window-local frame the

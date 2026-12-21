@@ -12,12 +12,12 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use super::impl_::{
-    background_key_route, coordinate_frame_is_desktop, coordinate_frame_schema,
-    desktop_keys_refused_while_action_runs, focus_by_pixel, focus_hyprland_foreground,
-    focus_nested_inject_target, foreground_budget, foreground_hyprland_action,
-    foreground_hyprland_key, foreground_hyprland_refusal, hyprland_foreground,
-    inject_terminal_input, input_error_result, invalid_pointer_arguments, isolated_hyprland_action,
-    isolated_hyprland_background, isolated_hyprland_refusal, key_route_result,
+    background_key_route, coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
+    focus_hyprland_foreground, focus_nested_inject_target, foreground_budget,
+    foreground_hyprland_action, foreground_hyprland_key, foreground_hyprland_refusal,
+    hyprland_foreground, inject_terminal_input, input_error_result, invalid_pointer_arguments,
+    isolated_hyprland_action, isolated_hyprland_background, isolated_hyprland_refusal,
+    key_route_result, keys_refused_for_focused_app_while_action_runs,
     keys_refused_while_action_runs, position_named_session_keyboard_cursor, prove_token_element,
     resolve_cursor_key, spawn_blocking_bounded, split_key_combo, stale_observed_element,
     unavailable_chromium_background, unavailable_gtk_keyboard_background,
@@ -94,7 +94,7 @@ impl Tool for PressKeyTool {
             let key = input.key;
             let display = key.clone();
             let modifiers = input.modifiers.unwrap_or_default();
-            if let Some(refusal) = desktop_keys_refused_while_action_runs().await {
+            if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
                 return refusal;
             }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
@@ -134,17 +134,14 @@ impl Tool for PressKeyTool {
         mods.extend(combo_mods);
 
         // Resolve the element token into both its owning window and exact
-        // child. Foreground delivery establishes child focus inside the
-        // verified top-level activation transaction; background XSendEvent
-        // retains the historical direct-window path.
+        // child. Foreground delivery grabs the child's focus just before the
+        // verified top-level activation transaction (GTK restacks its toplevel
+        // on GrabFocus, which inside the transaction would revoke its proof);
+        // background XSendEvent retains the historical direct-window path.
         let window_id_arg = args.opt_u64("window_id");
         let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
             Ok(r) => r,
             Err(e) => return e,
-        };
-        let token = match prove_token_element(pid, &resolved, "press_key").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
         };
         let resolved_element_index = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element { element_index, .. } => {
@@ -206,15 +203,19 @@ impl Tool for PressKeyTool {
                 }
             }
         };
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
+        let token = match prove_token_element(pid, &resolved, "press_key").await {
+            Ok(token) => token,
+            Err(refusal) => return refusal,
+        };
 
         // ── px form: pixel-click to focus, then the key goes to the focused element ──
         // Reuses click's translation + delivery_mode; after it, deliver via the plain
         // background path (the focus-click already handled fronting when fg). Pass x,y
         // (no element_token) for Chromium/Electron surfaces the AX path can't focus.
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
-        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
-            return refusal;
-        }
         if isolated_hyprland_background(delivery) {
             if xid_opt.is_none() {
                 return isolated_hyprland_refusal(
@@ -416,10 +417,12 @@ impl Tool for PressKeyTool {
         // Foreground: GrabFocus the addressed element before the activation
         // transaction, as hotkey does. GTK presents the toplevel on GrabFocus,
         // and that restack inside the transaction would revoke its own proof.
-        if let Some(element) = token.clone().filter(|_| delivery.is_foreground()) {
+        if let Some(element) = token.as_ref().filter(|_| delivery.is_foreground()).cloned() {
             let element_index = element.index;
-            let focused =
-                tokio::task::spawn_blocking(move || crate::atspi::focus_token(pid, &element)).await;
+            let focused = spawn_blocking_bounded("press_key", foreground_budget(1), move || {
+                crate::atspi::focus_token(pid, &element)
+            })
+            .await;
             match focused {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => {

@@ -17,13 +17,13 @@ use super::impl_::{
     apply_foreground_report, atspi_click_outcome_unknown, atspi_outcome_unknown,
     attach_focus_guard, capture_admission_error, checked_element_local_coords,
     coordinate_frame_schema, desktop_click_awaits_cursor_arrival, desktop_frame_requested,
-    desktop_frame_unmapped, desktop_input_space, desktop_keys_refused_while_action_runs,
-    desktop_to_window_local, element_is_menu_role, element_needs_real_click, element_screen_center,
-    emit_cursor_hook, foreground_budget, foreground_hyprland_action, foreground_hyprland_refusal,
-    foreground_structured, hyprland_foreground, input_error_result, isolated_hyprland_action,
+    desktop_frame_unmapped, desktop_input_space, desktop_to_window_local, element_is_menu_role,
+    element_needs_real_click, element_screen_center, emit_cursor_hook, foreground_budget,
+    foreground_hyprland_action, foreground_hyprland_refusal, foreground_structured,
+    hyprland_foreground, input_error_result, isolated_hyprland_action,
     isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, keys_refused_while_action_runs, named_session_cursor_key,
-    non_ax_escalation, note_action_still_running, parse_mouse_button, prepare_desktop_click_cursor,
+    isolated_hyprland_task_error, named_session_cursor_key, non_ax_escalation,
+    note_action_still_running, parse_mouse_button, prepare_desktop_click_cursor,
     prove_token_element, push_evidence, refuse_if_disabled, require_point_args, resolve_cursor_key,
     resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
     screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
@@ -982,11 +982,6 @@ impl Tool for ClickTool {
                 Ok(input) => input,
                 Err(result) => return result,
             };
-            if !modifiers.is_empty() {
-                if let Some(refusal) = desktop_keys_refused_while_action_runs().await {
-                    return refusal;
-                }
-            }
             let button = parse_mouse_button(input.button.unwrap_or(ClickButton::Left).as_str());
             let n = input.count.unwrap_or(1);
             if n == 0 {
@@ -1104,12 +1099,6 @@ impl Tool for ClickTool {
             Err(e) => return e,
         };
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
-        // A foreground click presses its modifiers as real keys.
-        if delivery.is_foreground() && !modifiers.is_empty() {
-            if let Some(refusal) = keys_refused_while_action_runs(pid, 0).await {
-                return refusal;
-            }
-        }
         let count = click_train(args.u64_or("count", 1));
         let isolated_background = isolated_hyprland_background(delivery);
         // Surface 5: reject unknown buttons so a typo can't silently fall through

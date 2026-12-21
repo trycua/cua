@@ -65,24 +65,31 @@ impl Tool for SetValueTool {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let token = match prove_token_element(pid, &resolved, "set_value").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
-        };
-        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "set_value").await {
-            return refusal;
-        }
-        let (token, xid) = match (token, &resolved) {
-            (
-                Some(token),
-                cua_driver_core::element_token::ResolvedElement::Element { window_id, .. },
-            ) => (token, *window_id),
+        let xid = match &resolved {
+            cua_driver_core::element_token::ResolvedElement::Element { window_id, .. } => {
+                *window_id
+            }
             _ => {
                 return ToolResult::error(
                     "set_value requires element_token to address the target element.",
                 )
             }
         };
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
+        let token = match prove_token_element(pid, &resolved, "set_value").await {
+            Ok(Some(token)) => token,
+            Ok(None) => {
+                return ToolResult::error(
+                    "set_value requires element_token to address the target element.",
+                )
+            }
+            Err(refusal) => return refusal,
+        };
+        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "set_value").await {
+            return refusal;
+        }
         let idx = token.index;
         let value_for_task = value.clone();
         let xid_opt = Some(xid);
@@ -142,9 +149,6 @@ impl Tool for SetValueTool {
                     .unwrap_or_else(|| input_error_result(error))
             }
         };
-        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
-            return refusal;
-        }
         // 2. No accessibility write route. A combo box is opened with a click
         //    and the option picked from its popup (whose items only exist and
         //    act while it is open), then the popup is closed. Anything else is

@@ -611,6 +611,18 @@ pub struct WarmPool {
     inner: Arc<Inner>,
 }
 
+/// Keeps a member out of [`WarmPool::sweep_strays`] while `rt.claim` is in flight.
+struct ClaimGuard {
+    inner: Arc<Inner>,
+    name: String,
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        self.inner.claiming.lock().unwrap().remove(&self.name);
+    }
+}
+
 struct Inner {
     shapes: Mutex<HashMap<String, Shape>>,
     host: Arc<dyn PoolHost>,
@@ -622,6 +634,8 @@ struct Inner {
     refilling: Mutex<HashSet<String>>,
     /// Members being started (not yet in a shape).
     starting: Mutex<HashSet<String>>,
+    /// Members being claimed (removed from a shape, not yet renamed).
+    claiming: Mutex<HashSet<String>>,
     /// [`WarmPool::drain`] ran: nothing starts any more.
     closed: std::sync::atomic::AtomicBool,
     /// Wakes what waits for [`WarmPool::drain`] ([`WarmPool::or_closed`]).
@@ -911,6 +925,7 @@ impl WarmPool {
                 claims: Mutex::new(HashMap::new()),
                 refilling: Mutex::new(HashSet::new()),
                 starting: Mutex::new(HashSet::new()),
+                claiming: Mutex::new(HashSet::new()),
                 closed: Default::default(),
                 closed_signal: Default::default(),
                 pid: std::process::id(),
@@ -1061,7 +1076,8 @@ impl WarmPool {
         // The shape's own member first; else a bigger one the experiment
         // keeps warm ([`serves`]), whose shape then pays for the claim.
         let shapes_known = self.inner.shapes.lock().unwrap().len();
-        let Some((member, rt, key)) = self.take_member(&key, &want, backend).await else {
+        let Some((member, rt, key, claim_guard)) = self.take_member(&key, &want, backend).await
+        else {
             tracing::debug!(space = %spec.name, shapes_known, "warm pool: no member for this create");
             return None;
         };
@@ -1071,6 +1087,7 @@ impl WarmPool {
             hostname: Some(spec.name.clone()),
         };
         let claimed = rt.claim(&member.name, &spec.name, &identity).await;
+        drop(claim_guard);
         let claim_ms = started.elapsed().as_millis() as u64;
         let inst = match claimed {
             Ok(i) => i,
@@ -1142,7 +1159,7 @@ impl WarmPool {
         own: &str,
         want: &StartSpec,
         backend: BackendKind,
-    ) -> Option<(Member, Arc<dyn VmmRuntime>, String)> {
+    ) -> Option<(Member, Arc<dyn VmmRuntime>, String, ClaimGuard)> {
         let deadline = Instant::now() + WARM_WAIT_MAX;
         let mut waited = false;
         loop {
@@ -1182,6 +1199,11 @@ impl WarmPool {
                         .rposition(|m| m.prepared)
                         .or(shape.members.len().checked_sub(1));
                     if let Some(m) = at.map(|i| shape.members.remove(i)) {
+                        self.inner.claiming.lock().unwrap().insert(m.name.clone());
+                        let guard = ClaimGuard {
+                            inner: self.inner.clone(),
+                            name: m.name.clone(),
+                        };
                         if waited {
                             tracing::info!(
                                 shape = key.as_str(),
@@ -1194,7 +1216,7 @@ impl WarmPool {
                                 "claiming a warm Space bigger than the one asked for"
                             );
                         }
-                        return Some((m, shape.rt.clone(), key.clone()));
+                        return Some((m, shape.rt.clone(), key.clone(), guard));
                     }
                 }
                 keys.iter().any(|k| {
@@ -2408,6 +2430,7 @@ impl WarmPool {
                     .flat_map(|s| s.members.iter().map(|m| m.name.clone()))
                     .collect();
                 k.extend(self.inner.starting.lock().unwrap().iter().cloned());
+                k.extend(self.inner.claiming.lock().unwrap().iter().cloned());
                 k
             };
             for name in present.into_iter().filter(|n| !known.contains(n)) {
@@ -2803,6 +2826,8 @@ mod tests {
         dropped: Mutex<Vec<String>>,
         /// The image of every start, in order.
         images: Mutex<Vec<String>>,
+        /// Optional `(entered, release)` barrier to pause `claim` before renaming.
+        claim_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     }
 
     fn instance(name: &str) -> Instance {
@@ -2860,6 +2885,11 @@ mod tests {
                     backend: "fake",
                     op: "claim",
                 });
+            }
+            let gate = self.claim_gate.lock().unwrap().clone();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
             }
             let mut all = self.instances.lock().unwrap();
             let mut spec = all
@@ -2964,6 +2994,7 @@ mod tests {
         runtime_down: AtomicBool,
         wake_ms: std::sync::atomic::AtomicU64,
         wakes: std::sync::atomic::AtomicU64,
+        present_rt: Mutex<Option<Arc<FakeRuntime>>>,
     }
 
     impl Default for FakeHost {
@@ -2985,6 +3016,7 @@ mod tests {
                 runtime_down: AtomicBool::new(false),
                 wake_ms: Default::default(),
                 wakes: Default::default(),
+                present_rt: Mutex::new(None),
             }
         }
     }
@@ -3066,7 +3098,16 @@ mod tests {
             }
         }
         async fn members_present(&self, _: BackendKind) -> Option<Vec<String>> {
-            None
+            let rt = self.present_rt.lock().unwrap().clone()?;
+            let names = rt
+                .instances
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, s)| s.pool_member)
+                .map(|(n, _)| n.clone())
+                .collect();
+            Some(names)
         }
         fn on_battery(&self) -> bool {
             false
@@ -4441,5 +4482,36 @@ mod tests {
             f.host.prepared.lock().unwrap().is_empty(),
             "and was not prepared again"
         );
+    }
+
+    #[tokio::test]
+    async fn sweep_strays_does_not_delete_member_being_claimed() {
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        let s0 = spec("one", "t0");
+        let key = keep_warm_space(&f, &s0).await;
+        until_ready(&f, &key, 1).await;
+
+        *f.host.present_rt.lock().unwrap() = Some(f.rt.clone());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *f.rt.claim_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+
+        let pool = f.pool.clone();
+        let claim_task = tokio::spawn(async move {
+            pool.claim(&spec("claimed", "t1"), BackendKind::Container, true)
+                .await
+        });
+        entered.notified().await;
+
+        // Maintenance stray sweep runs while `rt.claim` is in flight.
+        f.pool.sweep_strays().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        release.notify_one();
+        let inst = claim_task
+            .await
+            .unwrap()
+            .expect("sweep_strays must not delete a member that is actively being claimed");
+        assert_eq!(inst.name, "claimed");
     }
 }

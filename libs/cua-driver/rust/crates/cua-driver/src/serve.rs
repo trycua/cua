@@ -1363,6 +1363,7 @@ async fn serve_claimed_socket(
 ) -> anyhow::Result<()> {
     use std::os::windows::io::AsRawHandle as _;
     use tokio::net::windows::named_pipe::ServerOptions;
+    let endpoint = cua_driver_core::paths::normalize_socket_path(socket_path);
 
     cua_driver_core::authorization::validate_startup_authorization()?;
 
@@ -1451,12 +1452,12 @@ async fn serve_claimed_socket(
         let created = if sec_attrs_ptr.is_null() {
             ServerOptions::new()
                 .first_pipe_instance(first_pipe_instance)
-                .create(socket_path)
+                .create(&endpoint)
         } else {
             unsafe {
                 ServerOptions::new()
                     .first_pipe_instance(first_pipe_instance)
-                    .create_with_security_attributes_raw(socket_path, sec_attrs_ptr)
+                    .create_with_security_attributes_raw(&endpoint, sec_attrs_ptr)
             }
         };
         let server = match created {

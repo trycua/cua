@@ -656,7 +656,7 @@ pub fn inventory(delivery: &str, menus: bool, foreground: bool, desktop: bool) -
             "view":{"type":"integer","description":"Required with actions. Single use."},
             "window":{"type":"integer","description":"A single new dialog or sole remaining parent is auto-selected. To switch manually, pass a listed ID without actions."},
             "query":{"type":"string","maxLength":256,"description":"Filter returned rows by substring (case-insensitive, a|b for either)."},
-            "format":{"enum":["png","jpeg"],"description":"Screenshot encoding. Default PNG."},
+            "format":{"type":"string","enum":["png","jpeg"],"description":"Screenshot encoding. Default PNG."},
             "quality":{"type":"integer","minimum":1,"maximum":95,"description":"JPEG only. Default 85."},
             "max_width":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Cap screenshot dimensions in pixels. Use returned image coordinates."},
             "image_only":{"type":"boolean","description":"Return a screenshot without accessibility rows."},
@@ -1201,6 +1201,8 @@ mod tests {
             let validator = jsonschema::validator_for(schema).unwrap();
             for valid in [
                 json!({}),
+                json!({"format":"png"}),
+                json!({"format":"jpeg","quality":85,"max_width":720}),
                 json!({"view":1,"actions":[{"set":{"row":0,"value":"Blue"}},{"click":{"row":2}}]}),
                 json!({"view":1,"actions":[{"click":{"name":"Save"}},{"double_click":{"point":[3,4]}},
                     {"type":{"point":[1,2],"value":"Hi"}},{"type":{"name":"Title","value":"Draft"}},
@@ -1209,7 +1211,10 @@ mod tests {
                     "wait_for":"change","wait_ms":500}),
             ] {
                 assert!(validator.is_valid(&valid), "{valid}");
-                serde_json::from_value::<Turn>(valid).unwrap();
+                serde_json::from_value::<Turn>(valid)
+                    .unwrap()
+                    .capture()
+                    .unwrap();
             }
             // Counting properties needs keywords strict clients reject, so the
             // parser alone enforces one action per item.
@@ -1217,6 +1222,10 @@ mod tests {
             assert!(validator.is_valid(&two));
             assert!(serde_json::from_value::<Turn>(two).is_err());
             for invalid in [
+                json!({"format":0}),
+                json!({"format":"raw"}),
+                json!({"format":"jpeg","quality":96}),
+                json!({"max_width":0}),
                 json!({"actions":[{"click":{"pid":1}}]}),
                 json!({"actions":[{"scroll":{"x":1,"y":2,"direction":"north","amount":3}}]}),
                 json!({"actions":[{"set":{"row":0}}]}),

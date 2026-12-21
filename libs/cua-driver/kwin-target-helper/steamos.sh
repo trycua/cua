@@ -28,7 +28,7 @@ if [[ $1 != --build ]]; then
     if qdbus6 org.kde.KWin /Effects org.kde.kwin.Effects.loadedEffects 2>/dev/null | grep -Fx cua_kwin_target_helper >/dev/null; then
       fail "Run cua-driver kwin-capture off before removing the loaded helper."
     fi
-    rm -f -- "$dropin" "$target"
+    rm -f -- "$target" "$dropin"
     systemctl --user daemon-reload
     exit 0
   fi
@@ -86,16 +86,20 @@ g++ -std=c++20 -O2 -fPIC -fvisibility=hidden -fvisibility-inlines-hidden "${flag
 /usr/bin/ldd -r "$work/helper.so" > "$work/libs" 2>&1
 if grep -Ev 'linux-vdso|=> /usr/lib/|/lib64/ld-linux' "$work/libs"; then fail "Unexpected or unresolved dependency."; fi
 
+# The drop-in marks the plugin as ours, so it goes in first and comes out last:
+# an interrupted run can then be repeated or uninstalled.
+if [[ $1 == --install ]]; then
+  mkdir -p "$(dirname "$dropin")"
+  staged=$(mktemp "$dropin.XXXXXX")
+  printf '%s\n' "$config" > "$staged"
+  mv -T "$staged" "$dropin"
+fi
 mkdir -p -m 700 "$(dirname "$target")"
 staged=$(mktemp "$target.XXXXXX")
 install -m 644 "$work/helper.so" "$staged"
 mv -T "$staged" "$target"
 sha256sum "$target"
 if [[ $1 == --install ]]; then
-  mkdir -p "$(dirname "$dropin")"
-  staged=$(mktemp "$dropin.XXXXXX")
-  printf '%s\n' "$config" > "$staged"
-  mv -T "$staged" "$dropin"
   systemctl --user daemon-reload
   echo "At your next Plasma login, run cua-driver kwin-capture on to load the helper."
 fi

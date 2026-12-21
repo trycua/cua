@@ -91,6 +91,11 @@ windows (Java, Wine and other X11-only apps) alike. Any other event is held back
 the action with `input_interrupted` instead of reporting success. A release
 follows its press, so no key or button is left held down.
 
+KWin can route pointer events to server-side decorations. The gate accepts
+motion and button presses on the armed window's own decoration only. During
+an interactive move or resize, motion passes only while that exact window
+is moving or resizing and a button accepted by the gate is still down.
+
 Limits of the gate:
 
 - It gates only devices whose libei client name starts with `cua-driver `

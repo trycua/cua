@@ -71,7 +71,7 @@ def test_the_automated_driver_bound_pull_request_qualifies():
     assert decide() == ('driver-bound', 'automated cua-sandbox driver-bound pull request')
     assert decide(head_sha='', queue_ref=QUEUE)[0] == 'driver-bound'
     # A smaller bump that touched only some of the owned files, the pyproject among them.
-    some = modified(sync.PYPROJECT, 'uv.lock')
+    some = modified(sync.PYPROJECT, sync.FILES[-1])
     assert decide(pull_request(changed_files=2), fake_api(some))[0] == 'driver-bound'
 
 
@@ -79,7 +79,7 @@ def test_the_allowlist_is_the_sync_scripts_file_list():
     # The helper reads the list from the sync script itself, so the two cannot drift.
     assert gate.ALLOWED == frozenset(sync.FILES)
     assert gate.REQUIRED == sync.PYPROJECT in gate.ALLOWED
-    assert len(sync.FILES) == len(set(sync.FILES)) == 8
+    assert len(sync.FILES) == len(set(sync.FILES)) == 7
     assert gate.BRANCH in (ROOT / '.github/workflows/release-please.yml').read_text()
 
 
@@ -142,26 +142,26 @@ def test_a_fork_or_missing_head_repository_never_matches(repo):
 
 
 @pytest.mark.parametrize('files, changed', [
-    (ALL_FILES + modified('libs/python/cua-sandbox/cua_sandbox/__init__.py'), 9),
-    (ALL_FILES + modified('libs/cua-driver/rust/src/main.rs'), 9),
-    (ALL_FILES + modified('.github/workflows/ci-quick.yml'), 9),
-    (ALL_FILES + modified('bin/ci'), 9),
-    (ALL_FILES + modified('.github/scripts/ci_gate_driver_bound.py'), 9),
-    (modified(*sync.FILES[1:]), 7),  # no pyproject
+    (ALL_FILES + modified('libs/python/cua-sandbox/cua_sandbox/__init__.py'), len(ALL_FILES) + 1),
+    (ALL_FILES + modified('libs/cua-driver/rust/src/main.rs'), len(ALL_FILES) + 1),
+    (ALL_FILES + modified('.github/workflows/ci-quick.yml'), len(ALL_FILES) + 1),
+    (ALL_FILES + modified('bin/ci'), len(ALL_FILES) + 1),
+    (ALL_FILES + modified('.github/scripts/ci_gate_driver_bound.py'), len(ALL_FILES) + 1),
+    (modified(*sync.FILES[1:]), len(ALL_FILES) - 1),  # no pyproject
     ([], 0),
-    (ALL_FILES[:-1] + [{'filename': 'uv.lock', 'status': 'renamed', 'previous_filename': 'bin/ci'}], 8),
-    (ALL_FILES[:-1] + [{'filename': 'uv.lock', 'status': 'modified', 'previous_filename': 'bin/ci'}], 8),
-    (ALL_FILES[:-1] + [{'filename': 'uv.lock', 'status': 'modified', 'previous_filename': None}], 8),
-    (ALL_FILES[:-1] + [{'filename': 'uv.lock', 'status': 'added'}], 8),
-    (ALL_FILES[:-1] + [{'filename': 'uv.lock', 'status': 'removed'}], 8),
-    (ALL_FILES[:-1] + [{'filename': 'uv.lock'}], 8),
-    (ALL_FILES[:-1] + [{'status': 'modified'}], 8),
-    (ALL_FILES[:-1] + ['uv.lock'], 8),
-    (ALL_FILES[:-1] + ALL_FILES[:1], 8),  # a repeated entry hiding a missing one
-    (ALL_FILES, 9),  # the listing missed a file
-    (ALL_FILES, 7),
+    (ALL_FILES[:-1] + [{'filename': sync.FILES[-1], 'status': 'renamed', 'previous_filename': 'bin/ci'}], len(ALL_FILES)),
+    (ALL_FILES[:-1] + [{'filename': sync.FILES[-1], 'status': 'modified', 'previous_filename': 'bin/ci'}], len(ALL_FILES)),
+    (ALL_FILES[:-1] + [{'filename': sync.FILES[-1], 'status': 'modified', 'previous_filename': None}], len(ALL_FILES)),
+    (ALL_FILES[:-1] + [{'filename': sync.FILES[-1], 'status': 'added'}], len(ALL_FILES)),
+    (ALL_FILES[:-1] + [{'filename': sync.FILES[-1], 'status': 'removed'}], len(ALL_FILES)),
+    (ALL_FILES[:-1] + [{'filename': sync.FILES[-1]}], len(ALL_FILES)),
+    (ALL_FILES[:-1] + [{'status': 'modified'}], len(ALL_FILES)),
+    (ALL_FILES[:-1] + [sync.FILES[-1]], len(ALL_FILES)),
+    (ALL_FILES[:-1] + ALL_FILES[:1], len(ALL_FILES)),  # a repeated entry hiding a missing one
+    (ALL_FILES, len(ALL_FILES) + 1),  # the listing missed a file
+    (ALL_FILES, len(ALL_FILES) - 1),
     (ALL_FILES, None),
-    (ALL_FILES, '8'),
+    (ALL_FILES, str(len(ALL_FILES))),
     (ALL_FILES, True),
 ])
 def test_anything_beyond_the_owned_files_is_refused(files, changed):

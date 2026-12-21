@@ -2107,6 +2107,16 @@ pub(crate) async fn keys_refused_while_action_runs(pid: u32, xid: u64) -> Option
     })))
 }
 
+/// [`keys_refused_while_action_runs`] for a key sent to whatever has the
+/// focus. A focused native Wayland app has no X focus, so it is not covered.
+pub(crate) async fn desktop_keys_refused_while_action_runs() -> Option<ToolResult> {
+    let pid = tokio::task::spawn_blocking(crate::input::core_focus_owner_pid)
+        .await
+        .ok()
+        .flatten()?;
+    keys_refused_while_action_runs(pid, 0).await
+}
+
 /// Tell the caller when the element action it just sent is still running:
 /// the app then answers no accessibility read and must get no key (#7931).
 pub(crate) async fn note_action_still_running(result: ToolResult, pid: u32) -> ToolResult {
@@ -5001,7 +5011,11 @@ pub(crate) async fn focus_by_pixel(
     }
     // Brief settle so the renderer registers focus before the keystrokes.
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    Ok(())
+    // The click may itself have run an element action that opened a dialog.
+    match keys_refused_while_action_runs(pid, window_id.unwrap_or(0)).await {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
 }
 
 /// Map a keyboard tool's PX focus point into the window-local frame the

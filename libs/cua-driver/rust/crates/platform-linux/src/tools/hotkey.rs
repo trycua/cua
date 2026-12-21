@@ -12,13 +12,13 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use super::impl_::{
-    background_key_route, focus_by_pixel, focus_hyprland_foreground, focus_nested_inject_target,
-    foreground_budget, foreground_hyprland_action, foreground_hyprland_key,
-    foreground_hyprland_refusal, hyprland_foreground, input_error_result,
-    invalid_pointer_arguments, is_chromium_embedder, is_modifier, isolated_hyprland_action,
-    isolated_hyprland_background, isolated_hyprland_refusal, key_route_result,
-    keys_refused_while_action_runs, position_named_session_keyboard_cursor, prove_token_element,
-    resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
+    background_key_route, desktop_keys_refused_while_action_runs, focus_by_pixel,
+    focus_hyprland_foreground, focus_nested_inject_target, foreground_budget,
+    foreground_hyprland_action, foreground_hyprland_key, foreground_hyprland_refusal,
+    hyprland_foreground, input_error_result, invalid_pointer_arguments, is_chromium_embedder,
+    is_modifier, isolated_hyprland_action, isolated_hyprland_background, isolated_hyprland_refusal,
+    key_route_result, keys_refused_while_action_runs, position_named_session_keyboard_cursor,
+    prove_token_element, resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
     stale_observed_element, unavailable_chromium_background, unavailable_gtk_keyboard_background,
     unavailable_qt_shortcut_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_keyboard_background, wm_chord_background, KeyRoute, ToolState,
@@ -79,6 +79,9 @@ impl Tool for HotkeyTool {
                 return ToolResult::error("keys must include at least one non-modifier key.");
             };
             let display = keys.join("+");
+            if let Some(refusal) = desktop_keys_refused_while_action_runs().await {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -201,6 +204,9 @@ impl Tool for HotkeyTool {
         let mods_for_wayland = mods.clone();
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
 
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
         if isolated_hyprland_background(delivery) {
             if xid_opt.is_none() {
                 return isolated_hyprland_refusal(
@@ -238,9 +244,6 @@ impl Tool for HotkeyTool {
                 },
             )
             .await;
-        }
-        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
-            return refusal;
         }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;

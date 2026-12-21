@@ -14,13 +14,13 @@ use std::{fs, sync::Arc};
 use super::impl_::{
     announce_keyboard_target, atspi_text_outcome_unknown, atspi_up, atspi_write,
     attach_focus_guard, background_keyboard_refusal, background_virtual_text,
-    coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
-    focus_hyprland_foreground, focus_nested_inject_target, foreground_hyprland_refusal,
-    foreground_structured, hyprland_foreground, hyprland_input_result, inject_terminal_input,
-    input_error_result, invalid_pointer_arguments, is_chromium_embedder, is_popup_keyboard_grab,
-    is_terminal_process, is_webkitgtk_embedder, isolated_hyprland_background,
-    isolated_hyprland_refusal, isolated_hyprland_result, isolated_hyprland_task_error,
-    keys_refused_while_action_runs, named_session_cursor_key,
+    coordinate_frame_is_desktop, coordinate_frame_schema, desktop_keys_refused_while_action_runs,
+    focus_by_pixel, focus_hyprland_foreground, focus_nested_inject_target,
+    foreground_hyprland_refusal, foreground_structured, hyprland_foreground, hyprland_input_result,
+    inject_terminal_input, input_error_result, invalid_pointer_arguments, is_chromium_embedder,
+    is_popup_keyboard_grab, is_terminal_process, is_webkitgtk_embedder,
+    isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
+    isolated_hyprland_task_error, keys_refused_while_action_runs, named_session_cursor_key,
     position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
     resolve_cursor_key, spawn_blocking_bounded, spawn_isolated_hyprland, stale_observed_element,
     text_typing_budget, unavailable_chromium_background,
@@ -372,6 +372,9 @@ impl Tool for TypeTextTool {
             };
             let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
                 .into_owned();
+            if let Some(refusal) = desktop_keys_refused_while_action_runs().await {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -477,6 +480,9 @@ impl Tool for TypeTextTool {
             }
         };
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
         if isolated_hyprland_background(delivery)
             && resolved_elem_idx.is_none()
             && args.get("x").is_none()
@@ -512,9 +518,6 @@ impl Tool for TypeTextTool {
                 Ok(result) => isolated_hyprland_result(result),
                 Err(error) => isolated_hyprland_task_error(error, false),
             };
-        }
-        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
-            return refusal;
         }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;

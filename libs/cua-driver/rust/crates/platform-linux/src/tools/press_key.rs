@@ -12,14 +12,15 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use super::impl_::{
-    background_key_route, coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
-    focus_hyprland_foreground, focus_nested_inject_target, foreground_budget,
-    foreground_hyprland_action, foreground_hyprland_key, foreground_hyprland_refusal,
-    hyprland_foreground, inject_terminal_input, input_error_result, invalid_pointer_arguments,
-    isolated_hyprland_action, isolated_hyprland_background, isolated_hyprland_refusal,
-    key_route_result, keys_refused_while_action_runs, position_named_session_keyboard_cursor,
-    prove_token_element, resolve_cursor_key, spawn_blocking_bounded, split_key_combo,
-    stale_observed_element, unavailable_chromium_background, unavailable_gtk_keyboard_background,
+    background_key_route, coordinate_frame_is_desktop, coordinate_frame_schema,
+    desktop_keys_refused_while_action_runs, focus_by_pixel, focus_hyprland_foreground,
+    focus_nested_inject_target, foreground_budget, foreground_hyprland_action,
+    foreground_hyprland_key, foreground_hyprland_refusal, hyprland_foreground,
+    inject_terminal_input, input_error_result, invalid_pointer_arguments, isolated_hyprland_action,
+    isolated_hyprland_background, isolated_hyprland_refusal, key_route_result,
+    keys_refused_while_action_runs, position_named_session_keyboard_cursor, prove_token_element,
+    resolve_cursor_key, spawn_blocking_bounded, split_key_combo, stale_observed_element,
+    unavailable_chromium_background, unavailable_gtk_keyboard_background,
     unavailable_qt_shortcut_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_keyboard_background, wm_chord_background, KeyRoute, ToolState,
 };
@@ -93,6 +94,9 @@ impl Tool for PressKeyTool {
             let key = input.key;
             let display = key.clone();
             let modifiers = input.modifiers.unwrap_or_default();
+            if let Some(refusal) = desktop_keys_refused_while_action_runs().await {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -208,6 +212,9 @@ impl Tool for PressKeyTool {
         // background path (the focus-click already handled fronting when fg). Pass x,y
         // (no element_token) for Chromium/Electron surfaces the AX path can't focus.
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
         if isolated_hyprland_background(delivery) {
             if xid_opt.is_none() {
                 return isolated_hyprland_refusal(
@@ -234,9 +241,6 @@ impl Tool for PressKeyTool {
                 },
             )
             .await;
-        }
-        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
-            return refusal;
         }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;

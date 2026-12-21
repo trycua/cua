@@ -21,6 +21,8 @@ export CUA_E2E_DECLARATIONS_FILE="${ARTIFACT_DIR}/cases.jsonl"
 export CUA_E2E_ENVIRONMENT_FILE="${ARTIFACT_DIR}/environment.jsonl"
 export CUA_E2E_BROWSER_PROVENANCE_FILE="${ARTIFACT_DIR}/browser-provenance.jsonl"
 export CUA_E2E_RESULTS_FILE="${ARTIFACT_DIR}/results.jsonl"
+evidence_flag=--require-video
+if [[ "${CUA_E2E_VIDEO:-}" == retry ]]; then evidence_flag=--require-trajectory; fi
 export CUA_E2E_RECORDINGS_ROOT="${ARTIFACT_DIR}/recordings"
 export CUA_TEST_WORKSPACE_ROOT="${RUST_ROOT}"
 export CUA_TEST_DRIVER_BIN="${CUA_TEST_DRIVER_BIN:-${RUST_ROOT}/target/release/cua-driver}"
@@ -188,6 +190,12 @@ if [[ -n "${PREBUILT_DIR}" ]]; then
   # Match cargo test's working directory and manifest environment.
   test_cmd=(env "CARGO_MANIFEST_DIR=${test_dir}" "${test_exe}")
   report_cmd=(env "CARGO_MANIFEST_DIR=${report_dir}" "${report_exe}")
+elif [[ "${HOST_OS}" == Darwin && -n "${CUA_E2E_DESKTOP:-}" ]]; then
+  test_dir="${RUST_ROOT}"
+  report_dir="${RUST_ROOT}"
+  runner=(python3 "${SCRIPT_DIR}/lib/desktop_e2e.py" run)
+  test_cmd=("${runner[@]}" test -p cua-driver-e2e --test standalone_browser_behavior_test --)
+  report_cmd=("${runner[@]}" run -p cua-driver-testkit --bin cua-e2e-report --)
 else
   test_dir="${RUST_ROOT}"
   report_dir="${RUST_ROOT}"
@@ -198,12 +206,23 @@ else
 fi
 
 failure_count=0
+next_product="${CUA_E2E_BROWSER_SHARD:-}"
 for test_name in "${tests[@]}"; do
-  echo "[RUN] ${test_name}"
+  case "${next_product}" in
+    chrome) export CUA_E2E_BROWSER_PRODUCTS=chrome; next_product=edge ;;
+    edge) export CUA_E2E_BROWSER_PRODUCTS=edge; next_product=chrome ;;
+    "") ;;
+    *) echo "Invalid browser shard: ${next_product}" >&2; exit 2 ;;
+  esac
+  echo "[RUN] ${test_name} (${CUA_E2E_BROWSER_PRODUCTS:-installed})"
+  before="$(wc -l < "${CUA_E2E_RESULTS_FILE}")"
   test_status=0
   cua_e2e_run_case "${test_name}" "${ARTIFACT_DIR}/${test_name}.log" "${test_dir}" \
     "${test_cmd[@]}" "${test_name}" --ignored --exact --nocapture --test-threads=1 || test_status=$?
   if [[ "${test_status}" != 0 ]]; then
+    failure_count=$((failure_count + 1))
+  elif [[ -n "${next_product}" ]] && (( $(wc -l < "${CUA_E2E_RESULTS_FILE}") <= before )); then
+    echo "No result for ${test_name} on ${CUA_E2E_BROWSER_PRODUCTS}" >&2
     failure_count=$((failure_count + 1))
   fi
 done
@@ -214,7 +233,7 @@ set +e
   --environment "${CUA_E2E_ENVIRONMENT_FILE}" \
   --results "${CUA_E2E_RESULTS_FILE}" \
   --artifact-root "${ARTIFACT_DIR}" \
-  --require-video \
+  "${evidence_flag}" \
   --output "${ARTIFACT_DIR}/summary.md")
 report_status=$?
 set -e

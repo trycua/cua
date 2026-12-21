@@ -55,7 +55,6 @@ pub(crate) struct RuntimeOptions {
     /// runtime may inspect TCC state but must never raise Cua-owned prompts.
     pub host_owns_permission_ux: bool,
     pub host_bundle_id: Option<String>,
-    pub compatibility_mode: bool,
     #[cfg_attr(
         not(all(target_os = "linux", not(target_env = "musl"))),
         allow(dead_code)
@@ -71,7 +70,7 @@ pub(crate) struct RuntimeOptions {
 }
 
 impl RuntimeOptions {
-    pub(crate) fn embedded(compatibility_mode: bool) -> Self {
+    pub(crate) fn embedded() -> Self {
         Self {
             cursor: CursorConfig {
                 enabled: false,
@@ -79,7 +78,6 @@ impl RuntimeOptions {
             },
             host_owns_permission_ux: true,
             host_bundle_id: None,
-            compatibility_mode,
             prepare_desktop_environment: true,
             register_host_tools: None,
             authorization_ceiling: None,
@@ -90,7 +88,6 @@ impl RuntimeOptions {
     }
 
     pub(crate) fn embedded_with_ceiling(
-        compatibility_mode: bool,
         authorization_ceiling: SessionModeCeiling,
         compatibility_permission_mode: PermissionMode,
         compatibility_manifest: Option<Arc<SessionManifest>>,
@@ -101,7 +98,7 @@ impl RuntimeOptions {
                 compatibility_permission_mode,
                 compatibility_manifest,
             )),
-            ..Self::embedded(compatibility_mode)
+            ..Self::embedded()
         }
     }
 }
@@ -319,10 +316,6 @@ impl DriverRuntime {
 
     pub(crate) fn is_known_tool(&self, name: &str) -> bool {
         self.is_running() && self.registry.is_known_tool(name)
-    }
-
-    pub(crate) fn history(&self) -> Option<Arc<cua_driver_core::history::HistoryManager>> {
-        self.is_running().then(|| self.registry.history()).flatten()
     }
 
     pub(crate) async fn invoke(&self, name: &str, args: Value) -> Option<CoreToolResult> {
@@ -638,7 +631,6 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
         platform_macos::register_tools_with_cursor_and_provider(
             options.authorization_host.clone(),
             options.cursor.clone(),
-            options.compatibility_mode,
             options.host_owns_permission_ux,
             options.host_bundle_id.clone(),
         )
@@ -649,7 +641,6 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
         platform_windows::register_tools_with_cursor_and_provider(
             options.authorization_host.clone(),
             options.cursor.clone(),
-            options.compatibility_mode,
         )
     };
 
@@ -659,7 +650,6 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
         platform_linux::register_tools_with_cursor_and_provider(
             options.authorization_host.clone(),
             options.cursor.clone(),
-            options.compatibility_mode,
         )
     };
 
@@ -753,14 +743,14 @@ mod tests {
         )
         .unwrap();
         let mut options =
-            RuntimeOptions::embedded_with_ceiling(false, ceiling, PermissionMode::Standard, None);
+            RuntimeOptions::embedded_with_ceiling(ceiling, PermissionMode::Standard, None);
         options.authorization_host = Some(Arc::new(TestProtectedHost));
         options
     }
 
     #[test]
     fn every_registered_tool_schema_matches_the_dispatch_argument_check() {
-        let registry = build_registry(&RuntimeOptions::embedded(false));
+        let registry = build_registry(&RuntimeOptions::embedded());
         // These schemas declare `additionalProperties: true`.
         let open = [
             "get_browser_state",
@@ -783,7 +773,7 @@ mod tests {
 
     #[test]
     fn canonical_inventory_advertises_unavailable_perception_tool() {
-        let inventory = tool_inventory(RuntimeOptions::embedded(false));
+        let inventory = tool_inventory(RuntimeOptions::embedded());
         let tools = inventory["tools"].as_array().unwrap();
         assert_eq!(
             tools
@@ -801,7 +791,7 @@ mod tests {
                 cua_driver_core::perception_client::PerceptionClient::unavailable(),
             );
         }
-        let mut options = RuntimeOptions::embedded(false);
+        let mut options = RuntimeOptions::embedded();
         options.register_host_tools = Some(register);
         let inventory = tool_inventory(options);
         assert_eq!(
@@ -827,10 +817,7 @@ mod tests {
         );
 
         runtime
-            .invoke(
-                "start_session",
-                serde_json::json!({"session": public, "capture_scope": "auto"}),
-            )
+            .invoke("start_session", serde_json::json!({"session": public}))
             .await
             .unwrap();
         assert!(cua_driver_core::session::has_session_activity(&internal));
@@ -871,10 +858,7 @@ mod tests {
             runtime.compatibility_context.runtime_scope_key()
         );
         runtime
-            .invoke(
-                "start_session",
-                serde_json::json!({"session": public, "capture_scope": "auto"}),
-            )
+            .invoke("start_session", serde_json::json!({"session": public}))
             .await
             .unwrap();
         let output = tempfile::tempdir().unwrap();

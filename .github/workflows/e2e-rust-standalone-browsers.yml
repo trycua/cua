@@ -23,9 +23,11 @@ env:
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_TIMEOUT: "120"
   CARGO_HTTP_MULTIPLEXING: "false"
-  # Failed cases are rerun once inside the gate; a pass on the rerun is
-  # reported as flaky, two failures fail. See scripts/ci/lib/e2e-retry-once.sh.
+  # Linux retries once and reports flakes. Windows failures stay fatal.
   CUA_E2E_RETRY_ONCE: "1"
+  # Preserve structured evidence on every attempt. Encode video on retries
+  # and in tests that check frames, or opt into every clip for diagnostics.
+  CUA_E2E_VIDEO: ${{ vars.CUA_E2E_VIDEO || 'retry' }}
   # Cua programs and packages run here never send usage telemetry.
   CUA_TELEMETRY: "0"
   DO_NOT_TRACK: "1"
@@ -87,21 +89,19 @@ jobs:
           retention-days: 1
 
   browser-windows:
-    name: "${{ matrix.label }} / ${{ matrix.products }}"
+    name: "${{ matrix.label }} / ${{ matrix.products }} first"
     needs: [source, build-windows]
     strategy:
       fail-fast: false
       matrix:
-        # One Windows job per browser: each case drives every listed browser
-        # in turn, and with both in one job the build plus the two browsers
-        # ran 43-60 minutes against the 60-minute job limit (cancelled on
-        # 2 Dec 2026). Split, each job does about half the browser work.
+        # Complementary case shards keep both desktops busy if one
+        # product is slower. Each case still runs once on each browser.
         include:
           - label: Windows
-            artifact: rust-browser-windows-chrome
+            artifact: rust-browser-windows-chrome-first
             products: chrome
           - label: Windows
-            artifact: rust-browser-windows-edge
+            artifact: rust-browser-windows-edge-first
             products: edge
     runs-on: windows-latest
     timeout-minutes: 60
@@ -112,6 +112,10 @@ jobs:
       CUA_TEST_DRIVER_STDERR: "1"
       CUA_E2E_BROWSER_STDERR: "1"
       CUA_E2E_BROWSER_PRODUCTS: ${{ matrix.products }}
+      CUA_E2E_BROWSER_SHARD: ${{ matrix.products }}
+      # This lane has no automatic retry. Record on an explicit GitHub
+      # rerun without scheduling extra executions for a failed matrix.
+      CUA_E2E_VIDEO: ${{ github.run_attempt > 1 && 'always' || vars.CUA_E2E_VIDEO || 'retry' }}
       CUA_TEST_REQUIRE_PROTECTED_WINDOWS_BROWSER: "1"
       # GitHub-hosted Windows runs the job, and so the Driver, with an
       # elevated administrator token. The isolated-launch case must prove the

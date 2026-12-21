@@ -1,10 +1,10 @@
 {
   "libs/cua-driver/rust/crates/cua-perception": "0.2.3",
-  "libs/cua-driver": "0.78.1",
+  "libs/cua-driver": "0.82.0",
   "libs/lume": "0.11.0",
   "libs/python/cua-sandbox": "0.11.18",
-  "libs/cua": "0.31.28",
-  "libs/cua-spacesd": "0.19.5",
-  "apps/cua-spaces-macos": "0.41.78",
-  "libs/cua-bench": "0.4.40"
+  "libs/cua": "0.33.0",
+  "libs/cua-spacesd": "0.21.0",
+  "apps/cua-spaces-macos": "0.43.0",
+  "libs/cua-bench": "0.4.44"
 }

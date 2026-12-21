@@ -193,6 +193,25 @@ def queue_workflows(cfg: dict) -> set[str]:
     return set(cfg.get('queue', {}).get('workflows', []))
 
 
+def driver_platform(files: list[str]) -> str:
+    """Narrow only a single platform's implementation. Git lists both sides of moves."""
+    platforms = set()
+    for path in files:
+        if path.startswith("docs/") and path.endswith((".md", ".mdx")):
+            continue
+        match = re.fullmatch(
+            r"libs/cua-driver/rust/crates/platform-(linux|windows|macos)/src/.+\.rs"
+            r"|scripts/docs-generators/cli-specs/cua-driver-mcp-(linux|windows|macos)\.json",
+            path,
+        )
+        if not match:
+            return "all"
+        platforms.add(match[1] or match[2])
+    if len(platforms) != 1 or not any(p.startswith("libs/cua-driver/") for p in files):
+        return "all"
+    return platforms.pop()
+
+
 def decide_workflow(workflow: str, files: list[str], cfg: dict, graph: ci_graph.Graph,
                     merge_queue: bool = False) -> int:
     """The execution side of the same decision: one workflow, skip or run. In the merge queue a workflow
@@ -207,6 +226,14 @@ def decide_workflow(workflow: str, files: list[str], cfg: dict, graph: ci_graph.
     if out:
         with open(out, 'a') as fh:
             fh.write(f'skip={"true" if skip else "false"}\nareas={",".join(areas)}\n')
+            if workflow in ('e2e-cua-driver-release-gate.yml', 'e2e-rust-linux.yml'):
+                fh.write(f'driver_platform={driver_platform(files)}\n')
+            if workflow == 'e2e-cua-driver-release-gate.yml':
+                # Reuse the same complete diff for the path decision. Git quotes unusual
+                # filenames, so never infer that a quoted or empty list is out of scope.
+                from cua_driver_e2e_gate_paths import gated
+                run = not files or any(path.startswith('"') or gated(path) for path in files)
+                fh.write(f'driver_gated={str(run).lower()}\n')
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
     if summary:
         with open(summary, 'a') as fh:

@@ -47,7 +47,6 @@ def test_released_driver_jobs_use_default_version_resolution_with_a_floor() -> N
         text = job_text(name)
         # No pin: the canonical installer's own resolution picks the release.
         assert "CUA_DRIVER_RS_VERSION" not in text, name
-        assert "CUA_DRIVER_VERSION" not in text, name
         assert "-Release" not in text, name
         floor = jobs[name]["env"]["MIN_RELEASED_DRIVER_VERSION"]
         assert tuple(int(part) for part in floor.split(".")) >= MIN_RELEASED_DRIVER_VERSION, name

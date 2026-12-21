@@ -47,53 +47,40 @@
    "read_only": true
   },
   {
-   "description": "Walk a running app's AT-SPI tree and return it ONCE, as compact Markdown by default (`tree_format:\"markdown\"`). Every actionable element is tagged `[N]` (an element_index); its element_token is `<snapshot_id>:N`, where `snapshot_id` is printed in the response header and returned in structuredContent. A row ends with `@(cx,cy) WxH` when AT-SPI reports usable bounds: the element's centre and size in window screenshot pixels, the x,y that `click` and `move_cursor` take, so a hover target can be addressed from the text alone. Pass `tree_format:\"elements\"` for the structured `elements` array instead (explicit `element_token`, `role`, `label`, `value`, `enabled`, `selected`, `actions`, `frame: {x,y,w,h}` when AT-SPI reports usable bounds, `parent_index`, `depth`), or `\"both\"` for both (about twice the size). Set `query` to project the tree to matching rows plus their ancestor chain while preserving original indices; `total_element_count` reports the complete snapshot.\n\nSize: a read is bounded by default (`max_elements` 250 actionable nodes, or the saved `get_window_state.max_elements` from `set_config`; `get_config` shows it). When the walk stops at that budget the response says `Tree truncated at max_elements=…` and `truncated: true`; pass a larger `max_elements`, or `query` / `max_depth`, to reach the rest. `_note` is omitted unless `verbose:true`. `full_output:true` restores the previous full response: both representations, all metadata, and the walker's own limits (≤5 000 nodes).\n\nDIFF READS: pass `since: <snapshot_id>` from an earlier read of the same window to get only what changed: `+` added rows, `~` changed rows, `-` removed rows (their ids are the old snapshot's), or `no change since …`. Rows not listed keep their previous `[N]` unless a `reindexed:` line says otherwise. The response carries a NEW snapshot_id: use it in element_tokens. An unknown, expired, other-window or differently-scoped (query/max_elements/max_depth) `since` falls back to a full read and `since_status` says why. The focused element is not reported on Linux yet.\n\nAlways returns BOTH the element tree AND a screenshot — ground on both and cross-check (the tree lies on some surfaces). Choose the modality at ACTION time: an element ax action (element_token → accessibility rung) or an element px action (x,y → pixel rung off this screenshot). capture_mode is deprecated and ignored. On Wayland, where output capture cannot prove the requested surface's identity, the truthful tree is returned without a screenshot and `screenshot_error.code` is `surface_identity_unproven`.\n\nThe mirror image: pass `include_accessibility_tree:false` to SKIP the AT-SPI walk entirely and return just the screenshot plus window metadata (window_bounds, app_name, window_title) — the capture-only path for a live window preview / picture-in-picture. Setting BOTH `include_accessibility_tree:false` and `include_screenshot:false` is an error. Optional `max_dimension` caps the returned screenshot's long edge in pixels for a cheap thumbnail.\n\nOptional `max_elements` / `max_depth` bound the AT-SPI walk (Electron / large web apps produce 10k+ element trees). Markdown and structured elements are truncated identically. Default: `max_elements` 250, or the saved `get_window_state.max_elements` / `get_window_state.max_depth`.\n\nTIME BUDGET: `timeout_ms` bounds the whole AT-SPI walk. Without an explicit or saved timeout, a window's first snapshot gets a 2000 ms cold-start budget so Chromium/Electron can finish publishing its initial tree. Explicit values are always honored. Large apps (LibreOffice, GIMP, file managers) can exceed the budget; the call then returns the PARTIAL tree with `truncated: true`, `truncation_reason`, `nodes_visited`/`nodes_pending` and `elements_complete: false`. Every element listed is real and clickable; elements after the cut are simply missing. Retry with a larger `timeout_ms` (e.g. 5000) or narrow with `query`/`max_depth` when the element you need is absent.\n\nSCREENSHOT SCALE: the screenshot is delivered at or below 1.15 megapixels (long edge <= max_image_dimension, 1568 by default), because larger images are downsized before a model reads them and its pixel coordinates would then be uniformly short. Element `screenshot_frame`s and x/y for the pointer tools are pixels of the delivered screenshot (`frame` stays in screen coordinates, as on every platform); `frame_scale` < 1 reports the downsizing. An explicit per-call `max_image_dimension` (0 = native) replaces this cap.\n\nPOPUP MENUS: a context menu / popover / combo list is an override-redirect window that list_windows never shows. A click or right_click that opened one names it in its result (`popup: {window_id, bounds, title}`); pass that window_id here to walk the popup's own AT-SPI toplevel so its menu items get element indices (then click them by element_token). Omitting window_id while a popup of this pid is open walks that popup.",
+   "description": "Read a window's AT-SPI tree and screenshot. Compare both. For row [N] use element_token `<snapshot_id>:N`. Each tree read replaces this session's tokens for that window. Use `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are partial.\n\n`@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px and 1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface cannot be identified.\n\nFor an open context menu or popover, read the click result's `popup.window_id` to get its item tokens. These windows are absent from list_windows.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
-     "capture_mode": {
-      "description": "DEPRECATED and ignored. get_window_state always returns BOTH the element tree and a screenshot — ground on both. The modality is chosen at action time by how you address the target: an element ax action (element_token) or an element px action (x,y). Any value (including the old \"som\"/\"screenshot\" aliases) is accepted but has no effect.",
-      "enum": [
-       "ax",
-       "vision"
-      ],
-      "type": "string"
-     },
      "display_only": {
       "description": "Default false. With include_accessibility_tree:false, returns pixels for display without registering an action capture or replacing the agent snapshot. The image cannot ground input actions.",
       "type": "boolean"
      },
      "full_output": {
-      "description": "Default false. Set true to restore the previous full response: both `elements` and `tree_markdown`, all metadata, and the platform's own walk limits unless max_elements / max_depth are passed. Does not combine with `since`.",
+      "description": "Both trees, all metadata and platform walk limits unless overridden. Incompatible with since. Default false.",
       "type": "boolean"
      },
      "include_accessibility_tree": {
-      "description": "Default true — walk the AT-SPI tree and return it (per `tree_format`) alongside the screenshot. Set false to SKIP the AT-SPI walk entirely and return just the screenshot plus window metadata (window_bounds, app_name, window_title) — the capture-only path for a live window preview / picture-in-picture. Mirrors include_screenshot. Setting BOTH include_accessibility_tree:false AND include_screenshot:false is an error (nothing to return).",
+      "description": "Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required.",
       "type": "boolean"
      },
      "include_screenshot": {
-      "description": "Default true — returns a grounding screenshot alongside the tree. Set false to skip the grab and return tree only (the cheap path for re-indexing before an element ax action).",
+      "description": "Default true. False returns the tree only.",
       "type": "boolean"
      },
      "max_depth": {
-      "description": "Cap on the AT-SPI tree walk depth. Anonymous panel/section/filler/grouping/scroll pane wrappers (no name, description, value or action, such as Electron's nested divs) do not count toward it. Omit for the default (uncapped, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deeply nested apps.",
-      "minimum": 1,
-      "type": "integer"
-     },
-     "max_dimension": {
-      "description": "Legacy optional cap on the returned screenshot's long edge. Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted.",
+      "description": "AT-SPI depth excluding anonymous wrappers. Uncapped unless a default is saved for reads without query or full_output.",
       "minimum": 1,
       "type": "integer"
      },
      "max_elements": {
-      "description": "Cap on total AT-SPI nodes walked. Default 250, or the saved get_window_state.max_elements (5 000 with full_output:true); the response states when the tree was cut. Raise it to read further into a large window. With query it caps the rows that match instead (default 5 000): rows that do not match cost nothing, and timeout_ms bounds the search.",
+      "description": "Walk limit (default 250 or saved setting, 5000 with full_output). With query, limits matching rows instead (default 5000). timeout_ms bounds the search.",
       "minimum": 1,
       "type": "integer"
      },
      "max_image_dimension": {
-      "description": "Per-call long-edge override. This value wins over configured and legacy limits; 0 returns native-resolution PNG bytes. Omit to preserve configured behavior.",
+      "description": "Override the screenshot long-edge limit in pixels. 0 gives native resolution.",
       "minimum": 0,
       "type": "integer"
      },
@@ -102,7 +89,7 @@
       "type": "integer"
      },
      "query": {
-      "description": "Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count. A query that matches nothing says `0 of N elements match`.",
+      "description": "Case-insensitive substring (a|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count.",
       "type": "string"
      },
      "screenshot_out_file": {
@@ -114,18 +101,18 @@
       "type": "string"
      },
      "since": {
-      "description": "A `snapshot_id` from an earlier get_window_state of the same window, or \"latest\" for this window's most recent read with the same query/max_elements/max_depth. Use it on every re-read after acting. Returns only what changed against that snapshot: `+` added rows, `~` changed rows, `-` removed rows (removed ids are the old snapshot's), or `no change`. Falls back to a full read when the snapshot is unknown, expired, belongs to another window, or was read with a different query/max_elements/max_depth; `since_status` says which. The response still carries a NEW snapshot_id and its element_tokens; rows not listed keep their previous [N] unless a `reindexed:` line says otherwise. Every tree read also returns the window's `ui_tree_revision`: it stays the same while reads of the same view see the same rows, and grows when they change. Pass it as `ui_tree_revision` on an action to have the action refused with `stale_revision`, before any input, when a later read saw the tree change.",
+      "description": "Diff against a snapshot_id or \"latest\" for the same window, query and limits. + added, ~ changed, - removed (old indices). Use the new snapshot_id even for unchanged rows. Indices persist unless reindexed. since_status explains a full read if the baseline is unavailable or incompatible. Pass ui_tree_revision on actions to refuse stale_revision before input if a later read saw changes.",
       "type": "string"
      },
      "timeout_ms": {
       "default": 1000,
-      "description": "Wall-clock budget in milliseconds for the accessibility-tree walk (default 1000, min 100, max 120000). Set get_window_state.timeout_ms to change the default for all reads. Only when unset does Linux give the first read 2000 ms. Bounds the WHOLE walk. When the budget runs out the tool returns the PARTIAL tree it has, flagged with `truncated: true`, `truncation_reason`, `nodes_visited`, `nodes_pending` and `elements_complete: false`; retry with a larger value (e.g. 5000) or narrow with `query` / `max_depth`.",
+      "description": "Tree walk budget in ms (default 1000, configurable via get_window_state.timeout_ms). Linux allows 2000 ms on the first read if unset. On timeout the tree is partial (truncated:true, elements_complete:false). Raise the budget or narrow the read.",
       "maximum": 120000,
       "minimum": 100,
       "type": "integer"
      },
      "tree_format": {
-      "description": "Which tree representation to return. Default \"markdown\": the compact `tree_markdown` only, where a row `[N]` is addressed with element_token `<snapshot_id>:N`. \"elements\": the structured `elements` array only (per-element element_token, frame, parent_index, value), plus `observations`: display-only rows such as static text, with role, label, value and frame but no element_token, for reading and verify_state only. \"both\": the two together, as before; roughly doubles the size.",
+      "description": "Default \"markdown\" lists rows [N] in tree_markdown. \"elements\" returns structured rows with tokens, frames, parents and values, plus display-only observations (no tokens). \"both\" returns both formats.",
       "enum": [
        "markdown",
        "elements",
@@ -134,11 +121,11 @@
       "type": "string"
      },
      "verbose": {
-      "description": "Default false. Set true to include the `_note` string and the full `background_input` capability report (macOS), which are omitted by default to save context.",
+      "description": "Include _note and the full macOS background_input report. Default false.",
       "type": "boolean"
      },
      "window_id": {
-      "description": "Native window identifier from list_windows, or the `popup.window_id` a click / right_click result named (an open context menu / popover; its menu items then get element indices). Omitted: the pid's open popup menu when one is mapped, else its focused / active / largest window.",
+      "description": "ID from list_windows or popup.window_id from a click. Defaults to the open popup, then the focused, active or largest window of pid.",
       "type": "integer"
      }
     },
@@ -489,7 +476,7 @@
    "read_only": false
   },
   {
-   "description": "Click against a target pid. **Prefer `element_token` over pixel coordinates** — element_token works on backgrounded / hidden windows, surfaces a stable handle, and tells you what you're clicking via the cached AT-SPI element's role + label. Reach for `x, y` only when the target is a canvas / custom-drawn surface that doesn't appear in the AT-SPI tree.\n\nProvide either (window_id + x/y) or (pid + element_token). x/y are WINDOW-LOCAL pixels of window_id (the get_window_state screenshot frame); a point outside the window is refused (point_outside_window) and every pixel result reports the resolved window_point / screen_point. Background delivery first resolves the accessible under the point and fires its action (the result says `hit: <role> \"<name>\" action=...`; a file / list item is selected through its container: `selected: ...`), else presses the real virtual pointer there. A click that opens a popup menu names it (`popup: {window_id, bounds}`): pass that window_id to get_window_state to index its items. The token is stale once the next get_window_state of the same window replaces its snapshot — re-snapshot every turn before clicking.\n\nAfter a zoom call, pass from_zoom=true to auto-translate zoom-image coords back to full-window space.\n\n`count`: 1 (default), 2 for a double-click, 3 for a triple-click (selects a line / paragraph in editors) — one press train with real double-click cadence, in background and foreground alike; there is no separate triple_click tool.\n\nbutton: \"left\" (default), \"right\", or \"middle\". Defaults to left so the field is fully back-compat. X11: routes through XSendEvent ButtonPress/Release with the matching button code. Native Wayland: only left-button is supported via the virtual-pointer protocol — right/middle return an error rather than silently degrading to left. `modifier` holds ctrl/shift/alt/super for the click on X11. Native Wayland refuses modified pointer clicks until its input protocol can carry keyboard modifier state. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
+   "description": "Prefer `pid` and `element_token` from the latest window tree. For a missing or custom-drawn target, use window_id and window screenshot x/y (from_zoom:true for zoom pixels). Out-of-window points are refused. Check window_point and screen_point in the result.\n\nBackground pixel clicks try the accessible action or container selection first, then the virtual pointer. A newly opened menu returns popup.window_id for get_window_state. X11 supports left, middle, right and modifiers. Native Wayland accepts only unmodified left clicks. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -509,7 +496,7 @@
       "type": "string"
      },
      "coordinate_frame": {
-      "description": "Frame of x/y (and from_x/from_y/to_x/to_y). Default \"window\": window-local screenshot pixels as returned by get_window_state. \"desktop\": full-screen pixels as returned by get_desktop_state, translated to the target window. Passing scope:\"desktop\" together with pid/window_id means the same thing.",
+      "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates.",
       "enum": [
        "window",
        "desktop"
@@ -528,7 +515,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Input delivery mode. 'background' (default) never activates or raises the target window. On X11 it injects via XTEST / the XInput2 master pointer (no focus steal). On Wayland it goes through libei + xdg-desktop-portal, which injects to the compositor's input focus — Wayland's security model has no per-window background targeting, so a specific non-focused window cannot be aimed at; when no libei backend is available the tool returns a structured background_unavailable error. 'foreground' is the explicit escalation: activate the target (X11 _NET_ACTIVE_WINDOW; Wayland compositor activate), inject, then restore the prior active window — a brief focus swap unless the target was already active. Matches the macOS / Windows delivery_mode surface.",
+      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
       "enum": [
        "background",
        "foreground"
@@ -597,7 +584,7 @@
       "type": "object"
      },
      "ui_tree_revision": {
-      "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
+      "description": "Revision from get_window_state. A later read showing changes, or a missing revision, causes stale_revision before input. Changes between reads are not monitored.",
       "minimum": 0,
       "type": "integer"
      },
@@ -621,14 +608,14 @@
    "read_only": false
   },
   {
-   "description": "Double-click at (x,y) or an element_token (AT-SPI bounds). Background delivery on X11 sends real button events from the session's virtual master pointer (path mpx_pointer); a point covered by another application's window is refused (target_occluded), one covered by this app's own dialog is retargeted to it (retargeted_to). No focus steal. Provide either (window_id + x/y) or (pid + element_token). After a zoom call, pass from_zoom=true to auto-translate zoom-image coords.",
+   "description": "Double-click an element_token or window_id and screenshot x/y. Use from_zoom:true for zoom pixels. The X11 background virtual pointer (mpx_pointer) refuses points covered by another app (target_occluded) and redirects to a covering dialog owned by this app (retargeted_to).",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
      "coordinate_frame": {
-      "description": "Frame of x/y (and from_x/from_y/to_x/to_y). Default \"window\": window-local screenshot pixels as returned by get_window_state. \"desktop\": full-screen pixels as returned by get_desktop_state, translated to the target window. Passing scope:\"desktop\" together with pid/window_id means the same thing.",
+      "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates.",
       "enum": [
        "window",
        "desktop"
@@ -641,7 +628,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Input delivery mode. 'background' (default) never activates or raises the target window. On X11 it injects via XTEST / the XInput2 master pointer (no focus steal). On Wayland it goes through libei + xdg-desktop-portal, which injects to the compositor's input focus — Wayland's security model has no per-window background targeting, so a specific non-focused window cannot be aimed at; when no libei backend is available the tool returns a structured background_unavailable error. 'foreground' is the explicit escalation: activate the target (X11 _NET_ACTIVE_WINDOW; Wayland compositor activate), inject, then restore the prior active window — a brief focus swap unless the target was already active. Matches the macOS / Windows delivery_mode surface.",
+      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
       "enum": [
        "background",
        "foreground"
@@ -666,7 +653,7 @@
       "type": "string"
      },
      "ui_tree_revision": {
-      "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
+      "description": "Revision from get_window_state. A later read showing changes, or a missing revision, causes stale_revision before input. Changes between reads are not monitored.",
       "minimum": 0,
       "type": "integer"
      },
@@ -690,14 +677,14 @@
    "read_only": false
   },
   {
-   "description": "Right-click at (x,y) or an element_token (AT-SPI bounds). Background delivery on X11 sends real button events from the session's virtual master pointer (path mpx_pointer); a point covered by another application's window is refused (target_occluded), one covered by this app's own dialog is retargeted to it (retargeted_to), one outside the window is refused (point_outside_window; x/y are window-local pixels, the result reports window_point / screen_point). No focus steal. When a context menu opens, the result names it (`popup: {window_id, bounds, title}`): call get_window_state(pid, window_id=<that id>) to index its menu items and click them by element_token. Provide either (window_id + x/y) or (pid + element_token). After a zoom call, pass from_zoom=true to auto-translate zoom-image coords.",
+   "description": "Right-click an element_token or window_id and screenshot x/y. Use from_zoom:true for zoom pixels. Read popup.window_id with get_window_state to target menu items by token.\n\nCheck window_point and screen_point. Points outside the window return point_outside_window. The X11 background virtual pointer (mpx_pointer) refuses points covered by another app (target_occluded) and redirects to a covering dialog owned by this app (retargeted_to).",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
      "coordinate_frame": {
-      "description": "Frame of x/y (and from_x/from_y/to_x/to_y). Default \"window\": window-local screenshot pixels as returned by get_window_state. \"desktop\": full-screen pixels as returned by get_desktop_state, translated to the target window. Passing scope:\"desktop\" together with pid/window_id means the same thing.",
+      "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates.",
       "enum": [
        "window",
        "desktop"
@@ -710,7 +697,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Input delivery mode. 'background' (default) never activates or raises the target window. On X11 it injects via XTEST / the XInput2 master pointer (no focus steal). On Wayland it goes through libei + xdg-desktop-portal, which injects to the compositor's input focus — Wayland's security model has no per-window background targeting, so a specific non-focused window cannot be aimed at; when no libei backend is available the tool returns a structured background_unavailable error. 'foreground' is the explicit escalation: activate the target (X11 _NET_ACTIVE_WINDOW; Wayland compositor activate), inject, then restore the prior active window — a brief focus swap unless the target was already active. Matches the macOS / Windows delivery_mode surface.",
+      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
       "enum": [
        "background",
        "foreground"
@@ -742,7 +729,7 @@
       "type": "string"
      },
      "ui_tree_revision": {
-      "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
+      "description": "Revision from get_window_state. A later read showing changes, or a missing revision, causes stale_revision before input. Changes between reads are not monitored.",
       "minimum": 0,
       "type": "integer"
      },
@@ -766,7 +753,7 @@
    "read_only": false
   },
   {
-   "description": "Press-drag-release gesture from (from_x, from_y) to (to_x, to_y) in window-local screenshot pixels. Background delivery on X11 is one real held gesture on the session's virtual master pointer (path mpx_pointer: press, interpolated motion, release) — it lands on GTK/VCL/Qt/Chromium; a point covered by another application's window is refused (target_occluded), one covered by this app's own dialog is retargeted to it. Headless servers fall back to XSendEvent. duration_ms (default 500), steps (default 20). No focus steal. Limits and fallbacks: `get_guide({topic:\"drag\"})`.",
+   "description": "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds the button through the path. A covering app causes target_occluded. A dialog in this app can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. Unsupported background input returns background_unavailable. Limits and fallbacks: `get_guide({topic:\"drag\"})`.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -782,7 +769,7 @@
       "type": "string"
      },
      "coordinate_frame": {
-      "description": "Frame of x/y (and from_x/from_y/to_x/to_y). Default \"window\": window-local screenshot pixels as returned by get_window_state. \"desktop\": full-screen pixels as returned by get_desktop_state, translated to the target window. Passing scope:\"desktop\" together with pid/window_id means the same thing.",
+      "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates.",
       "enum": [
        "window",
        "desktop"
@@ -795,7 +782,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Input delivery mode. 'background' (default) never activates or raises the target window. On X11 it injects via XTEST / the XInput2 master pointer (no focus steal). On Wayland it goes through libei + xdg-desktop-portal, which injects to the compositor's input focus — Wayland's security model has no per-window background targeting, so a specific non-focused window cannot be aimed at; when no libei backend is available the tool returns a structured background_unavailable error. 'foreground' is the explicit escalation: activate the target (X11 _NET_ACTIVE_WINDOW; Wayland compositor activate), inject, then restore the prior active window — a brief focus swap unless the target was already active. Matches the macOS / Windows delivery_mode surface.",
+      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
       "enum": [
        "background",
        "foreground"
@@ -852,7 +839,7 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
       "properties": {
        "display_id": {
         "type": "string"
@@ -887,7 +874,7 @@
       "type": "number"
      },
      "ui_tree_revision": {
-      "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
+      "description": "Revision from get_window_state. A later read showing changes, or a missing revision, causes stale_revision before input. Changes between reads are not monitored.",
       "minimum": 0,
       "type": "integer"
      },
@@ -924,7 +911,7 @@
       "type": "string"
      },
      "coordinate_frame": {
-      "description": "Frame of x/y (and from_x/from_y/to_x/to_y). Default \"window\": window-local screenshot pixels as returned by get_window_state. \"desktop\": full-screen pixels as returned by get_desktop_state, translated to the target window. Passing scope:\"desktop\" together with pid/window_id means the same thing.",
+      "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates.",
       "enum": [
        "window",
        "desktop"
@@ -1036,7 +1023,7 @@
     "additionalProperties": false,
     "properties": {
      "coordinate_frame": {
-      "description": "Frame of x/y (and from_x/from_y/to_x/to_y). Default \"window\": window-local screenshot pixels as returned by get_window_state. \"desktop\": full-screen pixels as returned by get_desktop_state, translated to the target window. Passing scope:\"desktop\" together with pid/window_id means the same thing.",
+      "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates.",
       "enum": [
        "window",
        "desktop"
@@ -1186,14 +1173,14 @@
    "read_only": false
   },
   {
-   "description": "Type text to a window via XSendEvent (KeyPress/KeyRelease). No focus steal. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
+   "description": "Type via AT-SPI or key events. Foreground input can change focus. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
      "coordinate_frame": {
-      "description": "Frame of x/y (and from_x/from_y/to_x/to_y). Default \"window\": window-local screenshot pixels as returned by get_window_state. \"desktop\": full-screen pixels as returned by get_desktop_state, translated to the target window. Passing scope:\"desktop\" together with pid/window_id means the same thing.",
+      "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates.",
       "enum": [
        "window",
        "desktop"
@@ -1208,7 +1195,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Input delivery mode. 'background' (default) never activates or raises the target window. On X11 it injects via XTEST / the XInput2 master pointer (no focus steal). On Wayland it goes through libei + xdg-desktop-portal, which injects to the compositor's input focus — Wayland's security model has no per-window background targeting, so a specific non-focused window cannot be aimed at; when no libei backend is available the tool returns a structured background_unavailable error. 'foreground' is the explicit escalation: activate the target (X11 _NET_ACTIVE_WINDOW; Wayland compositor activate), inject, then restore the prior active window — a brief focus swap unless the target was already active. Matches the macOS / Windows delivery_mode surface.",
+      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
       "enum": [
        "background",
        "foreground"
@@ -1243,7 +1230,7 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
       "properties": {
        "display_id": {
         "type": "string"
@@ -1274,7 +1261,7 @@
       "type": "string"
      },
      "ui_tree_revision": {
-      "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
+      "description": "Revision from get_window_state. A later read showing changes, or a missing revision, causes stale_revision before input. Changes between reads are not monitored.",
       "minimum": 0,
       "type": "integer"
      },
@@ -1283,7 +1270,7 @@
       "type": "integer"
      },
      "x": {
-      "description": "Pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the AX path can't reach. Window-local pixels of the target window's own get_window_state screenshot by default (same convention as click); for get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\") — a bare pid+x/y is otherwise misinterpreted as window-local and can focus the wrong widget.",
+      "description": "With y and no token, click before typing to focus a rendered field. Use window screenshot pixels. For get_desktop_state pixels set scope:\"desktop\" or coordinate_frame:\"desktop\" to avoid clicking the wrong field.",
       "type": "number"
      },
      "y": {
@@ -1300,14 +1287,14 @@
    "read_only": false
   },
   {
-   "description": "Press a key via XSendEvent to a window. No focus steal. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
+   "description": "Press and release a key in the target window. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
      "coordinate_frame": {
-      "description": "Frame of x/y (and from_x/from_y/to_x/to_y). Default \"window\": window-local screenshot pixels as returned by get_window_state. \"desktop\": full-screen pixels as returned by get_desktop_state, translated to the target window. Passing scope:\"desktop\" together with pid/window_id means the same thing.",
+      "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates.",
       "enum": [
        "window",
        "desktop"
@@ -1316,7 +1303,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Input delivery mode. 'background' (default) never activates or raises the target window. On X11 it injects via XTEST / the XInput2 master pointer (no focus steal). On Wayland it goes through libei + xdg-desktop-portal, which injects to the compositor's input focus — Wayland's security model has no per-window background targeting, so a specific non-focused window cannot be aimed at; when no libei backend is available the tool returns a structured background_unavailable error. 'foreground' is the explicit escalation: activate the target (X11 _NET_ACTIVE_WINDOW; Wayland compositor activate), inject, then restore the prior active window — a brief focus swap unless the target was already active. Matches the macOS / Windows delivery_mode surface.",
+      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
       "enum": [
        "background",
        "foreground"
@@ -1358,7 +1345,7 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
       "properties": {
        "display_id": {
         "type": "string"
@@ -1385,7 +1372,7 @@
       "type": "object"
      },
      "ui_tree_revision": {
-      "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
+      "description": "Revision from get_window_state. A later read showing changes, or a missing revision, causes stale_revision before input. Changes between reads are not monitored.",
       "minimum": 0,
       "type": "integer"
      },
@@ -1411,7 +1398,7 @@
    "read_only": false
   },
   {
-   "description": "Press a combination of keys simultaneously, e.g. [\"ctrl\",\"c\"] for Copy. Delivered to the target window without focus steal (real key events from a virtual master keyboard on X11); target does NOT need to be frontmost. Window-manager chords cannot reach the WM that way: alt+F4 on a window target closes that window through the WM (_NET_CLOSE_WINDOW, effect confirmed when it unmaps); super+*, alt+tab, ctrl+alt+* and other WM bindings are refused with code wm_chord_unavailable — use bring_to_front / list_windows / kill_app or delivery_mode:\"foreground\" instead.",
+   "description": "Send a chord such as [\"ctrl\",\"c\"]. X11 background input uses a virtual keyboard. Window-targeted Alt+F4 asks the window manager to close the window and checks for unmapping. Other window manager shortcuts such as Alt+Tab and Super combinations return wm_chord_unavailable in background mode.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -1419,7 +1406,7 @@
     "properties": {
      "delivery_mode": {
       "default": "background",
-      "description": "Input delivery mode. 'background' (default) never activates or raises the target window. On X11 it injects via XTEST / the XInput2 master pointer (no focus steal). On Wayland it goes through libei + xdg-desktop-portal, which injects to the compositor's input focus — Wayland's security model has no per-window background targeting, so a specific non-focused window cannot be aimed at; when no libei backend is available the tool returns a structured background_unavailable error. 'foreground' is the explicit escalation: activate the target (X11 _NET_ACTIVE_WINDOW; Wayland compositor activate), inject, then restore the prior active window — a brief focus swap unless the target was already active. Matches the macOS / Windows delivery_mode surface.",
+      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
       "enum": [
        "background",
        "foreground"
@@ -1458,7 +1445,7 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
       "properties": {
        "display_id": {
         "type": "string"
@@ -1485,7 +1472,7 @@
       "type": "object"
      },
      "ui_tree_revision": {
-      "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
+      "description": "Revision from get_window_state. A later read showing changes, or a missing revision, causes stale_revision before input. Changes between reads are not monitored.",
       "minimum": 0,
       "type": "integer"
      },
@@ -1519,7 +1506,7 @@
     "properties": {
      "delivery_mode": {
       "default": "background",
-      "description": "Input delivery mode. 'background' (default) never activates or raises the target window. On X11 it injects via XTEST / the XInput2 master pointer (no focus steal). On Wayland it goes through libei + xdg-desktop-portal, which injects to the compositor's input focus — Wayland's security model has no per-window background targeting, so a specific non-focused window cannot be aimed at; when no libei backend is available the tool returns a structured background_unavailable error. 'foreground' is the explicit escalation: activate the target (X11 _NET_ACTIVE_WINDOW; Wayland compositor activate), inject, then restore the prior active window — a brief focus swap unless the target was already active. Matches the macOS / Windows delivery_mode surface.",
+      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
       "enum": [
        "background",
        "foreground"
@@ -1540,7 +1527,7 @@
       "type": "string"
      },
      "ui_tree_revision": {
-      "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
+      "description": "Revision from get_window_state. A later read showing changes, or a missing revision, causes stale_revision before input. Changes between reads are not monitored.",
       "minimum": 0,
       "type": "integer"
      },
@@ -1583,7 +1570,7 @@
       "type": "string"
      },
      "coordinate_frame": {
-      "description": "Frame of x/y (and from_x/from_y/to_x/to_y). Default \"window\": window-local screenshot pixels as returned by get_window_state. \"desktop\": full-screen pixels as returned by get_desktop_state, translated to the target window. Passing scope:\"desktop\" together with pid/window_id means the same thing.",
+      "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates.",
       "enum": [
        "window",
        "desktop"
@@ -1596,7 +1583,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Input delivery mode. 'background' (default) never activates or raises the target window. On X11 it injects via XTEST / the XInput2 master pointer (no focus steal). On Wayland it goes through libei + xdg-desktop-portal, which injects to the compositor's input focus — Wayland's security model has no per-window background targeting, so a specific non-focused window cannot be aimed at; when no libei backend is available the tool returns a structured background_unavailable error. 'foreground' is the explicit escalation: activate the target (X11 _NET_ACTIVE_WINDOW; Wayland compositor activate), inject, then restore the prior active window — a brief focus swap unless the target was already active. Matches the macOS / Windows delivery_mode surface.",
+      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
       "enum": [
        "background",
        "foreground"
@@ -1637,7 +1624,7 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
       "properties": {
        "display_id": {
         "type": "string"
@@ -1664,7 +1651,7 @@
       "type": "object"
      },
      "ui_tree_revision": {
-      "description": "The `ui_tree_revision` of the get_window_state read this action was planned from. The action is refused with `stale_revision`, before any input is delivered, when a later read of the same window saw the tree change or the driver has no revision for the window. It covers changes a read has observed: the driver does not watch the window between reads.",
+      "description": "Revision from get_window_state. A later read showing changes, or a missing revision, causes stale_revision before input. Changes between reads are not monitored.",
       "minimum": 0,
       "type": "integer"
      },
@@ -1803,7 +1790,7 @@
    "read_only": true
   },
   {
-   "description": "Move the synthetic agent cursor without changing the user's pointer. With target {kind: \"window\", pid, window_id}, x/y are window screenshot pixels (as for click); the background app is also hovered through a pointer of Cua's own, so hover styles, hover-only controls and tooltips appear while the user's pointer stays put (on X11 a second XInput2 master pointer; on Hyprland Cua's input seat), and the result says whether the app saw the hover (hover_delivered). On X11 the call is atomic: it moves, waits dwell_ms and returns what the hover caused (tooltip text and pixels, popups, focus, changed region), so no later call depends on where a pointer was left; follow with get_window_state and act by element token. Wayland compositors other than Hyprland have no per-window hover: the result says hover_delivered=false with code hover_unavailable; On X11, scope=desktop with dwell_ms moves the user's real pointer, waits and returns the same observation (the only way to see a GTK3 tooltip). Without a target, x/y are screen coordinates for the overlay only. Only an explicit scope=desktop request moves the real OS pointer in get_desktop_state coordinates.",
+   "description": "With target {kind:\"window\",pid,window_id}, hover at window screenshot x/y using a separate pointer on X11 or Hyprland. Check hover_delivered. Other Wayland compositors return hover_unavailable. X11 waits dwell_ms and reports tooltip, popup, focus and region changes. Read the window for newly revealed element tokens.\n\nWithout a target, screen x/y move only the overlay. Only explicit scope:\"desktop\" moves the user's pointer in get_desktop_state coordinates. On X11 use that scope with dwell_ms for GTK3 tooltips.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -1834,7 +1821,7 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
       "properties": {
        "display_id": {
         "type": "string"
@@ -2189,20 +2176,12 @@
    "read_only": true
   },
   {
-   "description": "Update cua-driver-rs configuration. capture_mode / max_image_dimension take effect immediately.\n\nPass each setting as its own field: `{\"capture_mode\": \"som\", \"max_image_dimension\": 0}`.\n\n`cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. `cursor.motion: \"default\"` clears every saved cursor motion default.\n\n`cursor.badges` (`minimal` default, `verbose`, or `off`) sets the agent cursor badge for every cursor at once.\n\n`cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, `off` or `default`. All apply to every cursor at once. The cursor never draws action marks (`cursor.marks` is retired and ignored).\n\n`get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` (1 or more), or `0` to clear, are saved defaults for `get_window_state` reads that omit the argument and pass no `query` or `full_output`. A per-call argument always wins. They apply to every session at once.",
+   "description": "Update cua-driver-rs configuration. Changes to max_image_dimension take effect immediately.\n\nPass each setting as its own field, e.g. `{\"max_image_dimension\": 0}`.\n\n`cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. `cursor.motion: \"default\"` clears every saved cursor motion default.\n\n`cursor.badges` (`minimal` default, `verbose`, or `off`) sets the agent cursor badge for every cursor at once.\n\n`cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, `off` or `default`. All apply to every cursor at once.\n\n`get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` (1 or more), or `0` to clear, are saved defaults for `get_window_state` reads that omit the argument and pass no `query` or `full_output`. A per-call argument always wins. They apply to every session at once.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
-     "capture_mode": {
-      "description": "Default capture mode for get_window_state. (\"som\"/\"screenshot\" still decode as deprecated aliases.)",
-      "enum": [
-       "ax",
-       "vision"
-      ],
-      "type": "string"
-     },
      "cursor.badges": {
       "description": "Agent cursor badge. minimal (default): no badge at rest; a brief chip for a foreground moment or a key combo, and the session name on hover or when two or more agent cursors are on screen. verbose: the earlier badge with the session name and delivery/target chips on every action. off: no badge. Applies immediately to every cursor.",
       "enum": [
@@ -2224,15 +2203,6 @@
      },
      "cursor.halo": {
       "description": "Agent cursor halo: a soft glow in the cursor's colour behind the arrow, so it is easier to follow on any background. on (default). off: no halo. Applies immediately to every cursor.",
-      "enum": [
-       "on",
-       "off",
-       "default"
-      ],
-      "type": "string"
-     },
-     "cursor.marks": {
-      "description": "Retired and ignored: the agent cursor never draws action marks, so it is always a plain arrow whatever the agent does. Still accepted so existing configs and callers keep working.",
       "enum": [
        "on",
        "off",
@@ -2370,23 +2340,6 @@
    "read_only": false
   },
   {
-   "description": "DEPRECATED, removed in the first release after 26 Nov 2026. Instead: list_windows and list_apps for what is open, and get_window_state for one window's accessibility tree. Return a lightweight snapshot of the desktop: running processes and on-screen visible windows with their bounds and owner pid.\n\nFor the full AT-SPI subtree of a single window (with interactive element indices you can click by), use get_window_state instead — this is a fast discovery read.",
-   "destructive": false,
-   "idempotent": true,
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
-      "type": "string"
-     }
-    },
-    "type": "object"
-   },
-   "name": "get_accessibility_tree",
-   "read_only": true
-  },
-  {
    "description": "Capture a cropped JPEG of a window region (x1,y1)–(x2,y2) in screenshot pixels, with 20% padding. Output is at most 500 px wide. Corners, not a size: x1,y1 is the top-left and x2,y2 the bottom-right (x,y,width,height is also accepted and converted).\n\nAfter a zoom, pass from_zoom=true to click/type_text to auto-translate coordinates back to full-window space. Coordinate actions return `screenshot_context_missing` when no current snapshot contains a screenshot owned by this session. `from_zoom` actions return `zoom_context_missing` when the zoom was never created or was replaced; call `get_window_state`, then `zoom`, again on the same connection.",
    "destructive": false,
    "idempotent": true,
@@ -2482,7 +2435,7 @@
    "read_only": false
   },
   {
-   "description": "Read-only browser inspection. Mode 1 (bind): pass pid + window_id of a native browser window to classify it, correlate it to a CDP target (exact-or-refuse), and mint a session-scoped target id plus tab ids. Mode 2 (snapshot): pass target_id + tab_id. Provide a complete pair: (pid, window_id) OR (target_id, tab_id). The dom_refs_v1 compatibility format returns composed DOM refs. semantic_v2 joins accessibility, DOM, layout, and viewport state; ranks visible content before retained/offscreen state; and returns a semantic outline, typed action refs, content refs, scoped reads, and opaque continuation. Never performs setup: a browser that is not attached yet refuses with browser_consent_required or browser_requires_setup, and detail.next_call names the browser_prepare call that attaches it. Use this route for any web page in Chrome, Edge or Brave; desktop pointer tools move the user's pointer. Setup and recovery: `get_guide({topic:\"browser\"})`.",
+   "description": "Read-only browser inspection. Mode 1 (bind): pass pid + window_id of a native browser window to classify it, correlate it to a CDP target (exact-or-refuse), and mint a session-scoped target id plus tab ids. Mode 2 (snapshot): pass target_id + tab_id. Provide a complete pair: (pid, window_id) OR (target_id, tab_id). The dom_refs_v1 compatibility format returns composed DOM refs. semantic_v2 joins accessibility, DOM, layout, and viewport state; ranks visible content before retained/offscreen state; and returns a semantic outline, typed action refs, content refs, scoped reads, and opaque continuation. Never performs setup: a browser that is not attached yet refuses with browser_consent_required or browser_requires_setup, and detail.next_call names the browser_prepare call that attaches it. Use this route for any web page in Chrome, Edge, Brave or Dia; desktop pointer tools move the user's pointer. Setup and recovery: `get_guide({topic:\"browser\"})`.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -2595,7 +2548,7 @@
    "read_only": true
   },
   {
-   "description": "Attach the browser tools to a browser. For a page in the user's running Chrome, Edge or Brave, call it once with pid, window_id, session and strategy {\"kind\":\"existing_profile\"} when get_browser_state refuses with browser_consent_required or browser_requires_setup; then call get_browser_state again and act with browser_click, browser_type or browser_pointer. It attaches, or refuses with nothing changed and says why. Explicitly prepare an owned DevTools endpoint for a browser. pid is required for an existing process or existing-profile attachment, and optional only for allow_launch=true with an isolated profile. Existing endpoints are detected without side effects. Acting setup for an isolated profile follows the runtime permission mode and optional capability manifest. It requires allow_launch=true, launches a separate browser, and never copies, modifies, or terminates the requested user profile. Without pid, only a platform-attested system Chrome/Edge installation (or a root-owned package payload on Linux) is eligible; redirects and user-controlled locations fail closed. Existing-profile attachment is explicit and follows the runtime's immutable permission mode: standard requires an explicit --grant existing-profile launch grant or an embedding authorization host, bounded requires a launch-approved exact resource manifest, and unrestricted requires explicit trusted startup risk acceptance. Ordinary MCP transport approval never proves profile authorization. On proven platforms, an authorized request also permits one bounded exact-window setup: open the recognized browser product's fixed remote-debugging page, toggle its uniquely matched per-instance checkbox, prove the PID-owned loopback endpoint, and close the temporary tab. Every visible effect is reported; ambiguity is refused. Where attaching would bring the browser in front of the user's app (macOS Chrome shows its own remote-debugging prompt in front whenever the driver opens a new browser connection; sessions for the same browser share one approved connection, kept for up to 30 minutes idle and 8 hours in total, so later sessions do not prompt again), existing-profile attachment refuses with background_unavailable unless delivery_mode is \"foreground\" (the app that was in front is brought back afterwards) or the browser window is on another Space than the user's, where it attaches in the background while the driver reverts the browser's own brief activations. A driver-owned isolated launch result carries an advisory lifecycle object: the browser process ends with the calling session after idle_expires_in_seconds without session activity, an isolated_named profile persists after the session and an isolated_new profile does not, and explicit end, disconnect, revocation or shutdown end it earlier. Setup and recovery: `get_guide({topic:\"browser\"})`.",
+   "description": "Attach the browser tools to a browser. For a page in the user's running Chrome, Edge, Brave or Dia (macOS), call it once with pid, window_id, session and strategy {\"kind\":\"existing_profile\"} when get_browser_state refuses with browser_consent_required or browser_requires_setup; then call get_browser_state again and act with browser_click, browser_type or browser_pointer. It attaches, or refuses with nothing changed and says why. Explicitly prepare an owned DevTools endpoint for a browser. pid is required for an existing process or existing-profile attachment, and optional only for allow_launch=true with an isolated profile. Existing endpoints are detected without side effects. Acting setup for an isolated profile follows the runtime permission mode and optional capability manifest. It requires allow_launch=true, launches a separate browser, and never copies, modifies, or terminates the requested user profile. Without pid, only a platform-attested system Chrome/Edge installation (or a root-owned package payload on Linux) is eligible; redirects and user-controlled locations fail closed. Existing-profile attachment is explicit and follows the runtime's immutable permission mode: standard requires an explicit --grant existing-profile launch grant or an embedding authorization host, bounded requires a launch-approved exact resource manifest, and unrestricted requires explicit trusted startup risk acceptance. Ordinary MCP transport approval never proves profile authorization. On proven platforms, an authorized request also permits one bounded exact-window setup: open the recognized browser product's fixed remote-debugging page, toggle its uniquely matched per-instance checkbox, prove the PID-owned loopback endpoint, and close the temporary tab. Every visible effect is reported; ambiguity is refused. Where attaching would bring the browser in front of the user's app (macOS Chrome shows its own remote-debugging prompt in front whenever the driver opens a new browser connection; sessions for the same browser share one approved connection, kept for up to 30 minutes idle and 8 hours in total, so later sessions do not prompt again), existing-profile attachment refuses with background_unavailable unless delivery_mode is \"foreground\" (the app that was in front is brought back afterwards) or the browser window is on another Space than the user's, where it attaches in the background while the driver reverts the browser's own brief activations. A driver-owned isolated launch result carries an advisory lifecycle object: the browser process ends with the calling session after idle_expires_in_seconds without session activity, an isolated_named profile persists after the session and an isolated_new profile does not, and explicit end, disconnect, revocation or shutdown end it earlier. Setup and recovery: `get_guide({topic:\"browser\"})`.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -3134,7 +3087,7 @@
    "read_only": false
   },
   {
-   "description": "Start trajectory recording for the calling session. Each action-tool invocation (click, right_click, scroll, type_text, press_key, hotkey, set_value) from that session writes a turn folder under `output_dir`. Without `session`, every call on the same connection is recorded, including named-session calls. Other connections and session lifecycle calls (`start_session` / `end_session`) are not recorded. CLI recordings started with `cua-driver recording start` are daemon-wide.\n\nEach turn folder holds:\n\n- `before_state.json` / `after_state.json` — application AX/UIA/AT-SPI state immediately before and after the action.\n- `before.png` / `after.png` — target-window screenshots immediately before and after the action.\n- `evidence.json` — capture status and a stable classification when an expected artifact could not be captured.\n- `app_state.json` — post-action AX/UIA snapshot for the target pid.\n- `screenshot.png` — compatibility alias of `after.png`.\n- `action.json` — tool name, full input arguments, result summary, result-error flag, pid, click point (when applicable), ISO-8601 timestamp.\n- `click.png` — for dispatched click-family actions only, `before.png` with a red marker at the click point. A call refused before target resolution is explicitly not applicable instead.\n\nThe per-turn accessibility walk is bounded like `get_window_state`: `state_timeout_ms` (default 1000) caps each before/after walk, a walk that runs out of budget records the PARTIAL tree, and `evidence.json` carries `truncated`, `truncation_reason`, `nodes_visited`, `nodes_pending` and `timeout_ms` for that phase. A provider that stops answering is abandoned after the budget plus a short grace and the phase is classified `state_capture_timeout`. Actions refused before dispatch (for example an unknown or expired `capture_id`) skip the state walk; their state is classified `not_applicable` / `action_refused_before_dispatch`. Pass `include_accessibility_tree: false` to record screenshots and actions without state.\n\nPass `redact_values` with any secret the session will type (for example a password): each occurrence in a turn's text files is replaced with `[redacted]`, and such turns are not replayed.\n\nTurn folders are named `turn-00001/`, `turn-00002/`, etc.  Turn numbering restarts at 1 each time recording is (re-)started.\n\n`<output_dir>/session.json` describes the whole recording: `schema_version`, `started_at_unix_ms` (the wall-clock start in Unix epoch milliseconds, unchanged when recording stops), `video` and `cursor`. `started_at_monotonic_ms` holds the same value for older readers; it is not a monotonic clock reading.\n\n**Video is off by default.** Pass `record_video: true` to also capture the main display to `<output_dir>/recording.mp4` (H.264 / 30 fps) for the lifetime of the session. The recording is torn down automatically when the MCP client disconnects.\n\n**macOS uses native ScreenCaptureKit** (daemon-owned SCStream + SCRecordingOutput) under the daemon's Screen Recording grant, with no ffmpeg subprocess. Requires macOS 15.0+. On macOS 26 (Tahoe), the first direct capture can also show a one-time consent asking to let Cua Driver bypass the system private window picker and directly access your screen and audio; choose Allow, or run `cua-driver permissions grant` beforehand to answer it up front. The recorder captures screen video only and does not enable system-audio capture.\n\n**Windows + Linux X11 use an ffmpeg subprocess** (`gdigrab` / `x11grab` + libx264). Requires ffmpeg on PATH (winget install Gyan.FFmpeg / apt install ffmpeg); when ffmpeg is missing or fails on startup the per-turn capture (screenshots + action.json) still runs and the session's `last_error` field carries the diagnostic.\n\n**Linux Wayland routes by compositor**: GNOME uses the trusted Shell helper's frames, wlroots compositors use `wf-recorder`, and compositors without wlr-screencopy (KDE/KWin) record the monitor the user grants through the xdg-desktop-portal ScreenCast (one consent dialog per install; requires a build with the `portal-capture` feature and ffmpeg on PATH). Unsupported combinations report the exact limitation in `last_error`.\n\nState persists for the life of the daemon; a restart resets to disabled with no on-disk state. Call `stop_recording` to disable + finalize the mp4.",
+   "description": "Record actions in this session to output_dir. Omitting session covers all sessions on this connection. Other connections and session lifecycle calls are excluded. CLI recording is daemon-wide. Supply redact_values for secrets in text files. Screenshots and video can still show secrets.\n\nEach turn-00001/ etc. stores action.json (arguments, result, pid, point and timestamp), before/after screenshots and accessibility state, evidence.json for missing or partial captures, and click.png for dispatched clicks. app_state.json and screenshot.png provide compatibility copies. A stalled provider gives state_capture_timeout. A pre-dispatch refusal skips capture (action_refused_before_dispatch). Numbering restarts at 1. session.json includes schema_version, video, cursor and started_at_unix_ms (also the legacy started_at_monotonic_ms).\n\nOptional recording.mp4 captures the main display (H.264, 30 fps). macOS 15+ uses ScreenCaptureKit under the daemon's Screen Recording grant without system audio. macOS 26 may show a one-time direct capture prompt. See `cua-driver permissions grant`. Windows and X11 require ffmpeg. Wayland uses the trusted GNOME helper, wf-recorder on wlroots or a user-granted portal monitor (portal-capture build and ffmpeg). Video failure leaves turn capture running. Check last_error.\n\nCall stop_recording to finalize video. Disconnect stops capture and daemon restart disables recording.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -3142,7 +3095,7 @@
     "properties": {
      "include_accessibility_tree": {
       "default": true,
-      "description": "Default true. Set false to skip the per-turn before/after accessibility walks entirely; screenshots, click markers and action.json are still recorded and state is classified `state_capture_disabled`.",
+      "description": "Default true. False skips both walks (state_capture_disabled) and keeps screenshots, click markers and action.json.",
       "type": "boolean"
      },
      "output_dir": {
@@ -3150,11 +3103,11 @@
       "type": "string"
      },
      "record_video": {
-      "description": "Capture the main display to <output_dir>/recording.mp4. Default: false. Set to true to also capture the main display to recording.mp4 (otherwise only the per-turn screenshots + JSON are recorded). On macOS this uses native ScreenCaptureKit (macOS 15.0+); macOS 26 can show a one-time direct screen-capture consent on first use (see `cua-driver permissions grant`). On Windows + Linux it requires ffmpeg on PATH.",
+      "description": "Also capture the main display to recording.mp4. Default false.",
       "type": "boolean"
      },
      "redact_values": {
-      "description": "Secret values, such as passwords or tokens, that must never be written to the recording. Every occurrence in a turn's action.json and state files is replaced with `[redacted]`, and the turn is marked `redacted: true` so replay_trajectory skips it. The values are held in memory only, never written, and cleared when recording stops. Screenshots and video are not altered.",
+      "description": "Secret values, such as passwords or tokens, that must never be written to the recording. Every occurrence in a turn's action.json and state files is replaced with `[redacted]`, and the turn is marked `redacted: true`. The values are held in memory only, never written, and cleared when recording stops. Screenshots and video are not altered.",
       "items": {
        "minLength": 1,
        "type": "string"
@@ -3169,7 +3122,7 @@
      },
      "state_timeout_ms": {
       "default": 1000,
-      "description": "Wall-clock budget in milliseconds for EACH per-turn before/after accessibility walk (same default and bounds as get_window_state's timeout_ms). A walk that runs out records the partial tree and marks it truncated in evidence.json.",
+      "description": "Budget in ms for each before/after tree walk. Timeouts record a partial tree and flag truncation in evidence.json.",
       "maximum": 120000,
       "minimum": 100,
       "type": "integer"
@@ -3218,76 +3171,12 @@
    "read_only": true
   },
   {
-   "description": "DEPRECATED, removed in the first release after 26 Nov 2026. Instead: call the recorded steps yourself with run_steps (replay clicks blindly from old coordinates; keep start_recording for recording). Replay a recorded trajectory by re-invoking every turn's tool call in lexical order. `dir` must point at a directory previously written by `start_recording`. Each `turn-NNNNN/` is parsed for `action.json`, and the recorded tool is called with its recorded `arguments` via the same dispatch path an MCP / CLI call uses.\n\nCaveats:\n- Element-token actions (`click({pid, element_token})` etc.) will fail because element tokens are per-snapshot and don't survive across sessions. Pixel clicks (`click({pid, x, y})`) and all keyboard tools replay cleanly. Failures are reported but don't stop replay unless `stop_on_error` is true.\n- `get_window_state` and other read-only tools are NOT currently recorded, so replays do not re-populate the per-(pid, window_id) element cache.\n- If recording is ENABLED while replay runs, the replay itself is recorded into the currently configured output directory.  That's deliberate: recording a replay against a new build and diffing the two trajectories is the regression-test workflow.",
-   "destructive": true,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "delay_ms": {
-      "description": "Milliseconds to sleep between turns, for human-observable pacing. Default 500.",
-      "maximum": 10000,
-      "minimum": 0,
-      "type": "integer"
-     },
-     "dir": {
-      "description": "Trajectory directory previously written by `start_recording`. Absolute or ~-rooted.",
-      "type": "string"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
-      "type": "string"
-     },
-     "stop_on_error": {
-      "description": "Stop replay on the first tool-call error. Default true — set false to best-effort through the full trajectory.",
-      "type": "boolean"
-     }
-    },
-    "required": [
-     "dir"
-    ],
-    "type": "object"
-   },
-   "name": "replay_trajectory",
-   "read_only": false
-  },
-  {
-   "description": "DEPRECATED, removed in the first release after 26 Nov 2026. Instead: install ffmpeg with your package manager (brew install ffmpeg, winget install Gyan.FFmpeg, or apt/dnf/pacman install ffmpeg). Install the ffmpeg binary used by start_recording's video capture (Linux/Windows; macOS records natively and needs no ffmpeg). Two-step and confirmed: called without `confirm` it only REPORTS the exact install command for this platform's package manager; pass `confirm: true` to actually run it. No-op if ffmpeg is already on PATH. ffmpeg is run as a separate process, never linked into the driver.",
-   "destructive": true,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "confirm": {
-      "description": "Run the install command. Without it, only the planned command is reported.",
-      "type": "boolean"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
-      "type": "string"
-     }
-    },
-    "type": "object"
-   },
-   "name": "install_ffmpeg",
-   "read_only": false
-  },
-  {
-   "description": "Optionally create or return a lifecycle session before acting. For multi-call work, prefer a short public `session` label and repeat it on every call that accepts it; an omitted value uses the authenticated transport lease's implicit session instead. This tool is optional because an ordinary action can create or reuse a named run directly. Use it to set the initial cursor theme before acting or to revive a public name after it has ended; ordinary actions never revive ended names. `capture_scope` is deprecated compatibility input; new callers select window or desktop modality per action. Idempotent.",
+   "description": "Optionally create or return a lifecycle session before acting. For multi-call work, prefer a short public `session` label and repeat it on every call that accepts it; an omitted value uses the authenticated transport lease's implicit session instead. This tool is optional because an ordinary action can create or reuse a named run directly. Use it to set the initial cursor theme before acting or to revive a public name after it has ended; ordinary actions never revive ended names. Select window or desktop modality per action. Idempotent.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
-    "additionalProperties": true,
+    "additionalProperties": false,
     "properties": {
-     "capture_scope": {
-      "description": "Deprecated compatibility policy. New callers select window or desktop\nmodality on each action instead of storing it on the session.",
-      "enum": [
-       "auto",
-       "window",
-       "desktop"
-      ],
-      "type": "string"
-     },
      "cursor_badge": {
       "additionalProperties": false,
       "description": "Optional initial cursor badge settings. The host applies them before the cursor is\nfirst made visible. Omitted fields keep the session's current value; a new session\nshows its label. A later `set_agent_cursor_badge` call wins.",
@@ -3536,7 +3425,7 @@
    "read_only": true
   },
   {
-   "description": "The default way to act: run one or more action tools in ONE call, in order, stop at the first failure, and (with `observe`) get what changed in the same response. Use it whenever you know the next action(s) and would otherwise re-read the window after them: fill three fields, click, and see the result in one call instead of five. Even a single step plus `observe:{}` replaces an action call followed by a get_window_state call. Each step is `{tool, args}` where `tool` is one of click, double_click, right_click, set_value, type_text, press_key, hotkey, scroll, drag, move_cursor and `args` are exactly that tool's arguments. `pid` and `window_id` (or `app`/`window`) on run_steps itself are the default window of every step that names none. Reads (get_window_state, zoom) do not run between steps: one there is skipped; a get_window_state last is the `observe`, a zoom last runs after it. Steps pass the same checks as direct calls. Element tokens and element_index values come from a get_window_state read before the batch; a step that changes the UI can invalidate later element targets, so put element-targeted actions before the actions that reshuffle the window, or target later steps by role/name. A token that went stale is retried once on the element with the same role and label, if exactly one matches.\n\nReturns per-step status (`ok` or the error message) and, when `observe` is given, ONE bounded get_window_state read after the last executed step (after a failure caused by a dialog holding focus, that dialog is read, even without `observe`). A step refused because its app ignores background input says how to re-send it; `foreground_fallback:true` retries such steps in the foreground once (the window is activated). That read is a `since:\"latest\"` diff by default: only the rows that changed since your last read of the window, plus a new snapshot_id. Without `observe` nothing is read. `delay_ms` pauses between steps (max 2000). At most 64 steps; `delivery_mode` on run_steps is the default for its steps.\n\nTARGET BY NAME (no earlier read needed, so one batch can cross screens): a step can be written `{\"click\": {...args}}` as well as `{tool, args}`, and its args may name the target instead of carrying a token: `role` (button, textfield, link, checkbox, menuitem, ...; AX/UIA/AT-SPI names also work), `name` (the element's label; exact match wins over substring, case-insensitive), `nth` (0-based, when several match), and `app` (app name or bundle id) and/or `window` (title substring) instead of pid/window_id. The batch reads the window fresh, waits up to 3 s (step `timeout_ms`, max 10000) for the element to appear, and acts on it; with only `app` it uses that app's frontmost window, so a dialog that opened on top is found. Later steps inherit the window, so name `app` once. The first lookup in a window also reads it once for `observe`, so the end diff shows what the batch changed even in a window you never read. Several matches fail with the candidates listed; add `nth` or a fuller name.\n\nWAITS AND CHECKS: a step may add `wait_for` (checked before its action) and `expect` (one check or up to 4, checked after it); a step may also be only a check. A check is {role?, name?, text?, gone?, value?, value_contains?, enabled?, selected?, app?, window?, timeout_ms?}: `text` matches any row of the tree, static text included; `gone:true` waits for it to disappear. Checks poll until they hold or time out (wait_for 5 s, expect 2 s, max 10 s), and a check that does not hold fails the step with what was found instead. The report says which step failed, in which phase (wait_for, find, action, expect) and why. Whole batch: at most 60 s.\n\nExample (fill a form, submit, confirm the dialog, check the result):\n{\"steps\":[{\"set_value\":{\"app\":\"Safari\",\"role\":\"textfield\",\"name\":\"Email\",\"value\":\"ada@example.com\"}},{\"click\":{\"role\":\"button\",\"name\":\"Submit\"},\"expect\":[{\"role\":\"button\",\"name\":\"Confirm\"}]},{\"click\":{\"role\":\"button\",\"name\":\"Confirm\"},\"expect\":[{\"name\":\"Confirm\",\"gone\":true},{\"text\":\"Thanks\"}]}],\"observe\":{}} Batching rules: `get_guide({topic:\"batching\"})`.",
+   "description": "Batch up to 64 known actions or checks in order (60 s total). Each action uses the same arguments and safeguards as a direct call. Results list each step and stop at the first failed lookup, action or check. Add `observe:{}` for a final window diff, even with one action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final get_window_state becomes the observation and a final zoom runs after it.\n\nUse tokens from the preceding read before the UI changes. A stale token can be retried once on a unique role and label match. For controls revealed by earlier steps, use `role` and/or `name` for a fresh lookup. Names match case-insensitively, exact before substring. Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps inherit the window. With `app` alone the frontmost window is used.\n\n`wait_for` polls before the action and `expect` after it (10 s max per check). `text` includes static rows. `gone:true` waits for disappearance.\nFor example, {\"pid\":42,\"window_id\":7,\"steps\":[{\"set_value\":{\"name\":\"City\",\"value\":\"Lima\"}},{\"click\":{\"name\":\"Save\"},\"expect\":[{\"text\":\"Saved\"}]}],\"observe\":{}} Batching rules: `get_guide({topic:\"batching\"})`.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -3561,11 +3450,11 @@
       "type": "string"
      },
      "foreground_fallback": {
-      "description": "When a step is refused because its target ignores background input (Electron, LibreOffice and other toolkits), retry it once with delivery_mode:\"foreground\": the window is activated and the pointer may move. Default false.",
+      "description": "If background input is refused as unsupported, retry once in the foreground. Activates the window and may move the pointer. Default false.",
       "type": "boolean"
      },
      "observe": {
-      "description": "Optional end-of-batch observation: arguments for ONE get_window_state call. `pid` and `window_id` default to those of the last step that names both. Defaults to since=\"latest\" (only what changed since your last read of that window with the same query/max_elements/max_depth; a full read when there is none), include_screenshot=false and max_elements=250; pass include_screenshot=true to see the window, or since=null for a full read. Omit to read nothing. {} observes the last window.",
+      "description": "Arguments for one final get_window_state. {} reads the last window with since=\"latest\", include_screenshot=false and max_elements=250. Use since=null for a full read or include_screenshot=true for an image. Omit to skip.",
       "type": "object"
      },
      "pid": {
@@ -3577,7 +3466,7 @@
       "type": "string"
      },
      "steps": {
-      "description": "Ordered actions. Execution stops at the first failing step. Each step is {tool, args}, {tool, <argument fields beside tool>} or {<tool>: args}, plus optional wait_for / expect / timeout_ms; a step may also be only a wait_for or expect check.",
+      "description": "Ordered {tool,args}, {tool,...args} or {<tool>:args} steps. May include wait_for, expect or timeout_ms. Check-only steps are allowed.",
       "items": {
        "additionalProperties": true,
        "properties": {
@@ -3644,7 +3533,7 @@
    "read_only": false
   },
   {
-   "description": "Run a JavaScript program that drives apps through Cua Driver, in ONE call: loops, conditions, reads and checks between actions, and only the result comes back. Use it when the flow needs logic (a loop over rows, a branch on what the app shows, a retry); use run_steps for a fixed list of steps.\n\nThe script is the body of an async function: use `await`, and `return` a JSON value. It runs in a sandbox with no filesystem, network, process, timers or environment; the only API is `cua`:\n- `await cua.getApp(\"TextEdit\" | \"com.apple.TextEdit\" | {pid, windowId})` → app (follows the app's frontmost window unless a windowId is given)\n- `await cua.launch(nameOrBundleId)` → app; `cua.listApps()`, `cua.listWindows({pid?})`, `cua.sleep(ms)`, `cua.computer.target`\n- app.getState(opts?) → get_window_state result (`tree_markdown` or `tree_diff`, `snapshot_id`; pass get_window_state options such as {since:\"latest\"})\n- app.query({role?, name?, text?}) → matching elements across the app's windows {element_token, role, label, value, enabled, selected, frame}, then matching static-text rows {role, label, value, text, display_only} (read text such as a status line from their `value`)\n- app.waitFor({role?, name?, text?, gone?, value?, timeout_ms?}) and app.verify(predicate | predicates) (verify_state)\n- app.click(t), doubleClick(t), rightClick(t), typeText(text, t?), pressKey(\"return\" | \"cmd+s\", t?), hotkey([\"cmd\",\"s\"]), scroll(t, direction, amount?), setValue(t, value), drag([x,y], [x,y]), zoom([x1,y1,x2,y2])\nwhere a target `t` is {role, name, nth?} (found fresh, waits up to 3 s), an element_token string, a row number from this app's last getState(), or [x, y] window pixels.\n- `cua.call(tool, args)` for any other allowed tool: click, double_click, right_click, set_value, type_text, press_key, hotkey, scroll, drag, launch_app, list_apps, list_windows, get_window_state, verify_state, zoom.\nA failed driver call throws a CuaError (catch it to recover). Every call goes through the same session, permission and approval checks as a direct call.\n\nLimits: `timeout_ms` wall time (default 30000, max 120000), `max_calls` driver calls (default 100, max 500), 32 MiB heap. Returns the return value, console output, and a per-call log; an error names the script line, the call and the reason.\n\nExample:\nconst app = await cua.getApp(\"Calculator\");\nfor (const key of [\"7\", \"multiply\", \"6\", \"equals\"]) await app.click({role: \"button\", name: key});\nconst [display] = await app.query({role: \"statictext\"});\nreturn display.value; Batching rules: `get_guide({topic:\"batching\"})`.",
+   "description": "Run an async JavaScript function body for loops, branches or checks between actions. For a fixed sequence use run_steps. Await calls and return a JSON value. The sandbox provides `cua` only (no filesystem, network, process, timers or environment). Normal session, permission and approval checks apply. Failed calls throw CuaError.\n\n`cua.getApp(nameOrBundleId | {pid,windowId})` follows the frontmost window unless pinned. Also available are launch(nameOrBundleId), listApps(), listWindows({pid?}), sleep(ms) and computer.target.\n`app.getState(opts?)` accepts get_window_state options. `app.query({role?,name?,text?})` returns matching elements across windows then display-only text rows. Use waitFor({role?,name?,text?,gone?,value?,timeout_ms?}) or verify(predicate | predicates) for checks.\nUse app.click(t), doubleClick(t), rightClick(t), typeText(text,t?), pressKey(key,t?), hotkey(keys), scroll(t,direction,amount?), setValue(t,value), drag([x,y],[x,y]) or zoom([x1,y1,x2,y2]). Target `t` can be {role,name,nth?} (fresh lookup, 3 s), an element token, a row from app.getState() or window pixels [x,y]. `cua.call(tool,args)` runs allowed driver tools.\n\nReturns the value, console output and call log. Errors include the line, call and reason. Heap limit 32 MiB.\nconst app = await cua.getApp({pid:42,windowId:7});\nfor (const key of [\"7\",\"multiply\",\"6\",\"equals\"]) await app.click({role:\"button\",name:key});\nreturn (await app.query({role:\"statictext\"}))[0].value; Batching rules: `get_guide({topic:\"batching\"})`.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {

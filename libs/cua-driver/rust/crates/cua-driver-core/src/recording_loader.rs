@@ -303,10 +303,7 @@ fn is_click_class_tool(name: &str) -> bool {
 }
 
 fn is_click_or_type_class_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "click" | "double_click" | "right_click" | "type_text" | "type_text_chars"
-    )
+    matches!(name, "click" | "double_click" | "right_click" | "type_text")
 }
 
 // ── turn-*/action.json → action spans ────────────────────────────────────────

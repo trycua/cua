@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::ClickButton;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     action_record::ActionTransport,
     protocol::ToolResult,
@@ -11,11 +12,12 @@ use cua_driver_core::{
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
-use windows::Win32::UI::Accessibility::{UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID};
+use windows::Win32::UI::Accessibility::{
+    UIA_ButtonControlTypeId, UIA_PaneControlTypeId, UIA_CONTROLTYPE_ID,
+};
 
 use crate::uia::snapshot::RetainedElement;
 
-use super::gesture_focus::GestureFocus;
 use super::impl_::{
     bitmap_to_screen, element_target_rect, is_windowless_desktop_action, minimized_element_refusal,
     overlay_glide_to, overlay_glide_to_target, pin_overlay_above, prepare_pixel_click,
@@ -182,7 +184,11 @@ fn click_control_info(
             let kind = unsafe { view.CurrentControlType() }.unwrap_or_default();
             // The cached native handle alone cannot authorize a focus change.
             // Re-read it under the same provider deadline for dialog buttons.
-            let button = if dialog && kind == UIA_ButtonControlTypeId {
+            let button = if dialog
+                && (kind == UIA_ButtonControlTypeId
+                    || kind == UIA_PaneControlTypeId
+                    || kind == UIA_CONTROLTYPE_ID(0))
+            {
                 element.native_window_handle()
             } else {
                 None
@@ -530,49 +536,14 @@ impl Tool for ClickTool {
             // window-local pixel coords via PostMessage).  Windows-only schema
             // extras (`button`; `action` limited to "expand"; no
             // `debug_image_out`) apply here.
-            description: "Left-click against a target pid. **Prefer `element_token` over \
-                pixel coordinates** — element_token works on backgrounded / minimized / \
-                hidden / off-desktop windows, surfaces a stable handle that survives \
-                rebuilds, and tells you what you're clicking via the cached element's \
-                role + label. Reach for `x, y` only when the target is a canvas / video / \
-                WebGL / custom-drawn surface that doesn't appear in the UIA tree.\n\n\
-                Two addressing modes:\n\n\
-                - `element_token` (from the last `get_window_state` snapshot \
-                of that window) — performs the UIA Invoke pattern on the cached element via \
-                PostMessage. No cursor move, no focus steal. Requires a prior \
-                `get_window_state(pid, window_id)` in this turn; the token is stale once \
-                the next snapshot of the same window replaces it.\n\n\
-                - `x`, `y` (window-local screenshot pixels, top-left origin of the PNG \
-                returned by `get_window_state`). On `delivery_mode:\"background\"` (the \
-                default), cua-driver FIRST does a UIA hit-test at the resolved \
-                screen position: if the deepest invokable element under that point exposes \
-                `InvokePattern`, it's invoked through the accessibility channel — same \
-                background-safe path as the `element_token` mode, no foreground swap, no \
-                visible flash. **This makes pixel clicks on UWP / WinUI3 / Win11 packaged \
-                apps work flash-free out of the box** — agents should default to \
-                `delivery_mode:\"background\"` even on XAML hosts whose CoreInput dispatcher \
-                drops raw PostMessage. The PostMessage(WM_LBUTTONDOWN/UP) fallback only \
-                runs when the UIA hit-test misses (canvas / video / WebGL / custom-drawn \
-                surfaces with no UIA peer), and on those targets `delivery_mode:\"background\"` \
-                returns a structured `background_unavailable` error if PostMessage is \
-                known to drop too — at which point you switch to `delivery_mode:\"foreground\"`. \
-                **Always try the default `background` click first and let that error be \
-                your signal — do NOT pass `foreground` preemptively because the target \
-                'looks like' GTK/Chromium/etc. The driver decides when background is \
-                impossible; a guessed foreground click needlessly steals the user's focus.** \
-                `count: 2` posts two down/up pairs for a double-click. Pixel clicks need \
-                a visible on-screen window to anchor the coordinate conversion (errors \
-                with `pid X has no on-screen window` otherwise).\n\n\
-                Exactly one of `element_token` or (`x` AND `y`) must be provided. \
-                `pid` is required for window scope and omitted for desktop scope. After a `zoom` call, \
-                pass `from_zoom=true` to auto-translate zoom-image coords back to \
-                full-window space.\n\n\
-                Windows-only convenience: `button: \"left\"|\"right\"|\"middle\"` switches \
-                the mouse button (Swift exposes right-click as a separate `right_click` \
-                tool). `action: \"expand\"` on an `element_token` opens the element \
-                through UIA ExpandCollapsePattern (the dropdown half of an MSAA split \
-                button); other actions use the default invoke. `debug_image_out` isn't \
-                supported yet.".into(),
+            description: "Use an element_token from this turn's latest get_window_state for UIA actions, including \
+                on minimized or hidden windows. Use action:\"expand\" for a dropdown. For custom surfaces \
+                use x/y in the visible window's screenshot (from_zoom:true for zoom pixels). Choose \
+                exactly one addressing mode. Window scope requires pid. Desktop scope omits it.\n\
+                \n\
+                Try background first. Pixel clicks try UIA Invoke before PostMessage. If neither can \
+                deliver, background_unavailable signals that foreground input may be needed. Foreground \
+                clicks can take focus. debug_image_out is unsupported.".into(),
             input_schema: json!({
                 "type":"object","properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -603,8 +574,7 @@ impl Tool for ClickTool {
 
         // ── Window-less screen-absolute branch (desktop target) ───────────────
         // When the caller gives x,y with NO pid/window_id, treat x,y as TRUE
-        // SCREEN pixels. The core registry has already enforced the session's
-        // effective capture scope; this local check validates the action form.
+        // SCREEN pixels only for an explicit desktop target.
         let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
         let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
         let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
@@ -696,7 +666,7 @@ impl Tool for ClickTool {
             // Click the HWND that owned the pixel before the driver overlay
             // moved there. The active SendInput path performs the foreground
             // swap and UIPI checks needed for Chromium and retained-mode apps.
-            let send_result = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+            let send_result = spawn_blocking(move || -> anyhow::Result<u64> {
                 let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::send_click_synthesized_desktop_mods(
                     hwnd_u, sx, sy, count, &button, &mod_refs,
@@ -792,7 +762,7 @@ impl Tool for ClickTool {
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows = tokio::task::spawn_blocking({
+                let windows = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -949,10 +919,9 @@ impl Tool for ClickTool {
                     },
                 );
                 let btn_fg = button.clone();
-                let focus = GestureFocus::capture(hwnd, pid);
                 let mods_owned = modifiers.clone();
                 let activate = delivery == DeliveryMode::Foreground;
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -969,7 +938,6 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                focus.restore_after_gesture();
                 let half = if want_expand { "dropdown" } else { "press" };
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
@@ -1028,7 +996,7 @@ impl Tool for ClickTool {
             // WPF/WinUI menus and tree nodes whose visual click target is
             // transient or scroll-adjusted.
             if action_req.as_deref() == Some("expand") {
-                let expand = tokio::task::spawn_blocking({
+                let expand = spawn_blocking({
                     let admitted = admitted.clone();
                     move || -> anyhow::Result<()> {
                         let _admission = &admitted;
@@ -1128,8 +1096,7 @@ impl Tool for ClickTool {
                 }
                 let btn_fg = btn.clone();
                 let mods_owned = modifiers.clone();
-                let focus = GestureFocus::capture(hwnd, pid);
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1140,7 +1107,6 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                focus.restore_after_gesture();
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
@@ -1198,7 +1164,7 @@ impl Tool for ClickTool {
                         }
                     }));
                 }
-                let posted = tokio::task::spawn_blocking({
+                let posted = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1230,7 +1196,7 @@ impl Tool for ClickTool {
             //   - count > 1 (double-click semantics aren't an Invoke
             //     concept — PostMessage produces the actual WM_LBUTTONDBLCLK)
             let use_uia_invoke = (btn == "left" || btn == "middle") && count == 1;
-            let result = tokio::task::spawn_blocking({
+            let result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || -> anyhow::Result<BackgroundElementClick> {
                     let _admission = &admitted;
@@ -1336,7 +1302,7 @@ impl Tool for ClickTool {
             if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "click") {
                 return refusal;
             }
-            let sent = tokio::task::spawn_blocking({
+            let sent = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -1446,9 +1412,8 @@ impl Tool for ClickTool {
             // background-safe and would deliver the click without the
             // foreground swap the caller asked for).
             if delivery == DeliveryMode::Foreground {
-                let focus = GestureFocus::capture(hwnd, pid);
                 let mods_owned = modifiers.clone();
-                let send_result = tokio::task::spawn_blocking({
+                let send_result = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1459,7 +1424,6 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                focus.restore_after_gesture();
                 return match send_result {
                     Ok(Ok(())) => {
                         let click_word = match count {
@@ -1496,7 +1460,7 @@ impl Tool for ClickTool {
                 && count == 1
                 && crate::input::is_chromium_target_window(hwnd)
             {
-                let posted = tokio::task::spawn_blocking({
+                let posted = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1524,7 +1488,7 @@ impl Tool for ClickTool {
             // fully occluded structured refusal.
             if delivery.is_background() && crate::input::is_chromium_target_window(hwnd) {
                 let btn2 = btn.clone();
-                let inj = tokio::task::spawn_blocking({
+                let inj = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1547,7 +1511,7 @@ impl Tool for ClickTool {
             }
             let use_uia = (btn == "left" || btn == "middle") && count == 1;
             if use_uia {
-                let outcome = tokio::task::spawn_blocking({
+                let outcome = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1571,7 +1535,7 @@ impl Tool for ClickTool {
                 && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseClick)
             {
                 let btn2 = btn.clone();
-                let inj = tokio::task::spawn_blocking({
+                let inj = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -1602,7 +1566,7 @@ impl Tool for ClickTool {
 
             // bitmap pixels -> screen (DWM-frame origin + inset). Use
             // post_click_screen so we don't double-ClientToScreen.
-            let result = tokio::task::spawn_blocking({
+            let result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;

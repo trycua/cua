@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::PressKeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -101,25 +102,13 @@ impl Tool for PressKeyTool {
     fn def(&self) -> &ToolDef {
         PRESS_DEF.get_or_init(|| ToolDef {
             name: "press_key".into(),
-            // Description ported from Swift `PressKeyTool.swift` with
-            // Windows-specific transport note (PostMessage WM_KEYDOWN/UP).
-            description: "Press and release a single key. Background delivery uses \
-                PostMessage(WM_KEYDOWN/WM_KEYUP) without fronting the target; explicit \
-                foreground delivery uses SendInput.\n\n\
-                Optional `window_id` selects a specific HWND when the pid owns more than one; \
-                without it the first visible top-level window for the pid is used.\n\n\
-                Key vocabulary: return, tab, escape, up/down/left/right, space, delete, home, \
-                end, pageup, pagedown, f1-f12, plus any letter or digit. Optional `modifiers` \
-                array takes ctrl/shift/alt/win. For true combinations (ctrl+c), `hotkey` is a \
-                cleaner surface. A posted modifier never reaches GetKeyState, so background \
-                delivery of a key with modifiers returns background_unavailable instead of \
-                typing the bare key; retry it with delivery_mode:\"foreground\".\n\n\
-                `element_token` addresses the cached UIA control. Foreground delivery focuses \
-                it before sending the key. Background native-control delivery posts to its \
-                exact HWND without focus preparation, or returns background_unavailable when \
-                no safe exact target exists. Embedded WebView elements retain their background \
-                focus-click route; do not rely on a native background key establishing focus \
-                for later keys without an element_token.".into(),
+            description: "Press and release one key. Specify window_id when the pid owns multiple windows. \
+                Background uses PostMessage. Modifiers require foreground delivery (SendInput). Use hotkey \
+                for chords.\n\
+                \n\
+                With element_token, foreground focuses the control first. Background posts to the exact \
+                native HWND without establishing focus for later keys. WebView targets may use a focus \
+                click. Unsafe background delivery returns background_unavailable.".into(),
             input_schema: json!({
                 "type":"object","required":["key"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -157,7 +146,7 @@ impl Tool for PressKeyTool {
             };
             position_keyboard_cursor(&self.state, &args, hwnd, None).await;
             let key_display = key.clone();
-            return match tokio::task::spawn_blocking(move || {
+            return match spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
                 crate::input::send_key_synthesized(hwnd, &key, &modifiers)
             })
@@ -236,7 +225,7 @@ impl Tool for PressKeyTool {
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows = tokio::task::spawn_blocking({
+                let windows = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -287,7 +276,7 @@ impl Tool for PressKeyTool {
         let background_webview_focus = elem_idx.is_some()
             && delivery.is_background()
             && crate::input::has_chromium_descendant(hwnd)
-            && tokio::task::spawn_blocking({
+            && spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let native = admitted
@@ -359,7 +348,7 @@ impl Tool for PressKeyTool {
                 let point = admitted.as_ref().map(|element| element.center);
                 (idx, point)
             });
-            let send_result = tokio::task::spawn_blocking({
+            let send_result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -388,7 +377,7 @@ impl Tool for PressKeyTool {
                 return refusal;
             }
         }
-        let result = tokio::task::spawn_blocking({
+        let result = spawn_blocking({
             let admitted = admitted.clone();
             move || {
                 let _admission = &admitted;

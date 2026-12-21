@@ -283,11 +283,6 @@ impl Tool for LaunchAppTool {
         let name_opt = args.opt_str("name");
         let urls: Vec<String> = args.str_array("urls");
         let additional_arguments: Vec<String> = args.str_array("additional_arguments");
-        if args.get("cdp_debugging_port").is_some() {
-            return ToolResult::error(
-                cua_driver_core::launch_guard::CDP_DEBUGGING_PORT_LAUNCH_REFUSAL,
-            );
-        }
         if launch_path_opt
             .as_deref()
             .into_iter()

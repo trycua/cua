@@ -195,6 +195,28 @@ def test_a_verified_release_installs(fixture: Fixture) -> None:
     assert fixture.installed()
 
 
+@linux_only
+def test_slim_cli_archive_is_preferred_when_published(fixture: Fixture) -> None:
+    fixture.with_cosign()
+    version = "0.81.0"
+    tag = f"cua-driver-rs-v{version}"
+    directory = fixture.releases / tag
+    directory.mkdir()
+    _, legacy_data = tarball(version)
+    cli_name = f"cua-driver-rs-{version}-linux-x86_64-cli.tar.gz"
+    (directory / cli_name).write_bytes(legacy_data)
+    write_sums(directory, cli_name, legacy_data, "good")
+    (directory / f"{cli_name}.sigstore.json").write_text(
+        f"valid-for {WORKFLOW_IDENTITY}{tag}"
+    )
+
+    result = fixture.install(version)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert f"verified {cli_name} against SHA256SUMS" in result.stdout
+    assert f"verified the Sigstore signature of {cli_name}" in result.stdout
+    assert fixture.installed()
+
+
 KWIN_HINT = "==> KWin window capture is off; `cua-driver kwin-capture on` turns it on"
 
 

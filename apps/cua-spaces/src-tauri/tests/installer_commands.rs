@@ -59,7 +59,7 @@ async fn plan_shows_the_exact_target_and_path_hint_before_installing() {
     let cua = fake_cua(tmp.path(), VERSION);
     let cli = installer(tmp.path(), Some(cua.clone()), "/usr/bin:/bin", false);
     let plan = cli.plan().await;
-    let target = tmp.path().join("home/.local/bin/cua");
+    let target = tmp.path().join("home/.local/bin/cua-spaces");
     assert_eq!(plan.target, target.display().to_string());
     assert_eq!(plan.source.as_deref(), Some(cua.to_str().unwrap()));
     assert!(!plan.installed && !plan.on_path && !plan.up_to_date);
@@ -83,7 +83,7 @@ async fn install_copies_the_sidecar_and_is_idempotent() {
     let plan = cli.install(&CliInstallRequest::default()).await.unwrap();
     assert!(plan.installed && plan.up_to_date);
     assert_eq!(plan.installed_version.as_deref(), Some("cua 9.9.9"));
-    let target = tmp.path().join("home/.local/bin/cua");
+    let target = tmp.path().join("home/.local/bin/cua-spaces");
     assert!(!target.symlink_metadata().unwrap().file_type().is_symlink());
     // Without consent to modify PATH the profile is untouched.
     assert!(!tmp.path().join("home/.zshrc").exists());
@@ -93,7 +93,7 @@ async fn install_copies_the_sidecar_and_is_idempotent() {
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert_eq!(names, ["cua"]);
+    assert_eq!(names, ["cua-spaces"]);
 }
 
 #[cfg(unix)]
@@ -104,7 +104,7 @@ async fn install_symlinks_into_a_stable_app_bundle() {
     let cli = installer(tmp.path(), Some(cua.clone()), "/usr/bin", true);
     let plan = cli.install(&CliInstallRequest::default()).await.unwrap();
     assert_eq!(plan.method, Some(InstallMethod::Symlink));
-    let target = tmp.path().join("home/.local/bin/cua");
+    let target = tmp.path().join("home/.local/bin/cua-spaces");
     assert_eq!(std::fs::read_link(&target).unwrap(), cua);
     assert!(plan.up_to_date);
 }
@@ -134,7 +134,7 @@ async fn plan_reports_an_earlier_cua_on_path_that_would_shadow_the_install() {
     let cua = fake_cua(tmp.path(), VERSION);
     let other = tmp.path().join("other/bin");
     std::fs::create_dir_all(&other).unwrap();
-    std::fs::write(other.join("cua"), "#!/bin/sh\necho old\n").unwrap();
+    std::fs::write(other.join("cua-spaces"), "#!/bin/sh\necho old\n").unwrap();
     let bin = tmp.path().join("home/.local/bin");
     let path_env = std::env::join_paths([other.clone(), bin]).unwrap();
     let cli = installer(tmp.path(), Some(cua), path_env.to_str().unwrap(), false);
@@ -142,7 +142,7 @@ async fn plan_reports_an_earlier_cua_on_path_that_would_shadow_the_install() {
     assert!(plan.on_path);
     assert_eq!(
         plan.shadowed_by.as_deref(),
-        Some(other.join("cua").to_str().unwrap())
+        Some(other.join("cua-spaces").to_str().unwrap())
     );
 }
 

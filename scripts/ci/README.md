@@ -251,12 +251,13 @@ least 40 cells. The Electron job also covers the Windows WebView2 route and
 the checks independent of the action host. Filtered diagnostics and quick
 runs use one shared job and cannot issue a canonical certification.
 
-The Linux and Windows E2E workflows cache Rust dependencies/build products
-per OS and lane, and cache npm downloads for the Electron fixture on exact-ref
-dispatches. A dispatch against a different reviewed SHA may restore a Rust
-cache but cannot save it. Exact-ref branch dispatches save only in that branch's
-GitHub cache scope; Windows RDP parity replays cannot save a cache. No fixture `node_modules`,
-recording, result, or certification artifact is cached.
+The Linux and Windows desktop jobs share the existing `cua-driver-e2e-shared`
+Rust cache per OS. Native, capture, installer and fast-link jobs only restore it.
+A dispatch against a different reviewed SHA may restore the cache but cannot
+save it. Exact-ref branch dispatches save only in that branch's GitHub cache
+scope. Windows RDP parity replays cannot save a cache. The Electron fixture
+caches npm downloads on exact-ref branch dispatches. No fixture `node_modules`,
+recording, result or certification artifact is cached.
 
 To measure the change, compare the wall time of each job and its build/test
 step in successive cold- and warm-cache full-matrix runs at a stable candidate.
@@ -349,9 +350,7 @@ deadlines, and a sacrificial binary proves the temporary identity works before
 the release build begins. The certificate is trusted only on that ephemeral
 runner and its removal is attempted with a bounded cleanup. The lane is
 supplemental while the hosted image and temporary identity differ from the
-release-parity Lume seed; it does not replace the Lume gate. Hosted jobs omit the
-Lume-only encrypted history gate and `--experimental-history`; the desktop
-behavior matrix does not depend on them.
+release-parity Lume seed. It does not replace the Lume gate.
 
 Run the Wayland wrapper through `nix develop .#cua-driver-wayland-e2e`. It
 creates a pure Wayland session with Xwayland disabled and delegates every
@@ -383,8 +382,7 @@ not offer.
 Every Wayland mode unsets inherited `WAYLAND_SOCKET`, `NIRI_SOCKET`,
 `SWAYSOCK`, `I3SOCK`, `HYPRLAND_INSTANCE_SIGNATURE`,
 `DBUS_SESSION_BUS_ADDRESS`, and `AT_SPI_BUS_ADDRESS` before it starts its
-compositor, then starts its own session bus, AT-SPI bus, and Secret Service
-with keyrings under its runtime directory. It asks the AT-SPI launcher for
+compositor, then starts its own session bus and AT-SPI bus. It asks the AT-SPI launcher for
 dbus-daemon through `ATSPI_DBUS_IMPLEMENTATION`, because inside a systemd user
 unit a launcher built to prefer dbus-broker would activate services through
 the host's systemd user manager. at-spi2-core 2.60.1 in the Nix shells honours
@@ -468,21 +466,48 @@ Use this runbook when the canary issue opens, or when users report that default 
 
 ## Cua Driver desktop E2E: quick lane on PRs, full suite after merge and at release
 
-The stable tag run certifies the exact tag commit with every desktop E2E lane (Linux, Windows, macOS hosted, standalone browsers). `E2E: Cua Driver release gate` (`.github/workflows/e2e-cua-driver-release-gate.yml`) runs the same lanes earlier, without publishing. It has two sizes:
+The stable tag run certifies the exact tag commit with every desktop E2E lane (Linux, Windows, macOS hosted, standalone browsers). `E2E: Cua Driver release gate` (`.github/workflows/e2e-cua-driver-release-gate.yml`) runs the same lanes earlier, without publishing. It selects checks using the event and the diff.
 
-- **Quick lane (pull requests).** The core paths on each OS, on the Electron harness: the `shared` lane on Windows, Linux and hosted macOS (click, type, scroll, drag, focus, background input), plus, on hosted macOS, the WKWebView harness next to Electron (Electron is the Chromium engine; `type_text` into both broke in #8089) and the whole `native` lane (`launch_app`, focus and installed-app tests, which the Electron filter would skip), plus the Linux verification-skill proof that `E2E: Rust Linux interactive` already runs on PRs. The Tauri, WebView2, WPF, WinUI3 and GTK harnesses, the capture and installer lanes and the standalone browser lanes are left to the full run. The quick lane passes `lane: shared` and `harness_filter: electron` to the Windows and Linux workflows, and `quick=true` to the hosted macOS dispatch (not a certification: its result artifact is named `rust-macos-hosted-quick-result-*`).
-- **Full suite.** Every lane, 26 to 47 minutes each. It runs after merge and at release.
+- **Quick checks on pull requests** run shared Electron actions on Linux and Windows. Same-repository PRs also run hosted macOS Electron, WKWebView and native checks. The separate Linux verification workflow checks real background clicks.
+- **Platform selection** uses the base commit's selector and the complete Git diff with rename detection disabled. When all implementation changes are Rust sources under one platform crate's `src/`, only that platform runs. Reference docs and the matching generated CLI spec may accompany those edits. Windows-only PRs exercise both Electron and Tauri in one job with an 80-cell minimum. Mixed platforms, shared crates, build inputs and unknown paths retain the broader checks. The `e2e-gate` label requests the broad quick matrix, including the Linux proof, and keeps Tauri on Windows-only PRs. Forks cannot dispatch hosted macOS, so a macOS-only fork keeps the Linux and Windows gate.
+- **Merge queue checks** exercise the merged tree on Linux and on the Windows native, capture and installer lanes. Windows-only and Linux-only changes select that OS. The queue retains both for macOS changes because the hosted macOS matrix exceeds the queue timeout.
+- **Full runs** cover every platform after merge, nightly and at release. Only PR, queue and hosted quick jobs opt into faster release linking. A fast build cannot produce a release certification.
+
+On hosted Windows and macOS, two jobs build the release driver and the selected
+debug test binaries in parallel. The test job uses one Cargo test invocation
+with `--no-run`. Filtered Windows PRs do that work in the shared job without an
+upload. The Windows installer and migration smoke still build independently.
+Each hosted Mac stages and signs its own install, seeds permissions and checks
+the daemon SHA. The Tauri shard builds its packaged custom-protocol fixture.
+Linux native and capture use the same run's installer smoke build.
+
+The transfer archives expire after one day. Rerun the build jobs as well if
+a retry needs expired artifacts. Consumers check the run, commit, OS, CPU,
+workspace, target path and executable digests before running any transferred
+test. The absolute paths matter because Cargo embeds them in test binaries.
+Shared evidence retains results, logs and recordings for 14 days and excludes
+duplicate installer packages and visible binary copies.
 
 | Trigger | When | Size | Result |
 | --- | --- | --- | --- |
 | Push to `main` | The pushed commits touch a gated path (`.github/scripts/cua_driver_e2e_gate_paths.py`). Runs queue; a burst of merges leaves one pending run for the newest commit | full | A failure alerts (`workflow-failure-alerts.yml`, Alertmanager) and opens or updates the issue below |
 | Nightly, 06:00 UTC | main's HEAD | full | Same. The first fully clean full run closes the issue |
 | Stable tag run | The exact release commit (`cd-rust-cua-driver.yml`) | full | Blocks publishing until every lane is green |
-| Pull request | The `e2e-gate` label is present, or the PR touches any Cua Driver crate, test app, build input or fixture, or the gate itself (docs and changelogs excluded; `.github/scripts/cua_driver_e2e_gate_paths.py`). A narrower name-based list let #8089 and #8220 ship unseen. Fork PRs cannot dispatch the hosted macOS lane (it needs a same-repo branch and `actions: write`), so it is skipped for them without exposing any secret; a maintainer pushes the branch or relabels to get it. A cua-driver-rs Release Please PR skips the lanes on the PR, in the merge queue and on its push to `main`, because the stable tag run reruns every lane on that exact commit. `.github/scripts/cua_driver_release_pr_skip.py` grants the skip only when the release bot opened the PR from this repository's exact `release-please--branches--main--components--cua-driver-rs` branch into `main`, it is not a draft, it carries `autorelease: pending` (or `autorelease: tagged` after merge) and not `e2e-gate`, and its full changed-file list is only the release files Release Please writes for cua-driver-rs. Any other release PR (cua-perception included), an unreadable file list or an API error runs the lanes; the `e2e-gate` label always does | quick | The quick lanes run on the PR merge commit. |
+| Pull request | The `e2e-gate` label is present, or the PR touches any Cua Driver crate, test app, build input or fixture, or the gate itself (docs and changelogs excluded; `.github/scripts/cua_driver_e2e_gate_paths.py`). A narrower name-based list let #8089 and #8220 ship unseen. Fork PRs cannot dispatch the hosted macOS lane (it needs a same-repo branch and `actions: write`), so it is skipped for them without exposing any secret; a maintainer pushes the branch or relabels to get it. A cua-driver-rs Release Please PR skips the lanes on the PR, in the merge queue and on its push to `main`, because the stable tag run reruns every lane on that exact commit. `.github/scripts/cua_driver_release_pr_skip.py` grants the skip only when the release bot opened the PR from this repository's exact `release-please--branches--main--components--cua-driver-rs` branch into `main`, it is not a draft, it carries `autorelease: pending` (or `autorelease: tagged` after merge) and not `e2e-gate`, and its full changed-file list is only the release files Release Please writes for cua-driver-rs. Any other release PR (cua-perception included), an unreadable file list or an API error runs the lanes; the `e2e-gate` label always does | quick | Linux and Windows run on the PR merge commit. Hosted macOS checks the PR head SHA. |
 | Other pull requests | Everything else | none | The lanes are skipped and `E2E gate / result` passes at once. |
 
 A failed full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)" (the title predates the post-merge run). The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. A break the quick lane could not see, a Windows break included, is already on `main` when the full run finds it, so it is **fixed forward** with a new PR; the stable tag gate blocks a release until `main` is green again.
 
-**Retry once.** Inside each lane a failed case is rerun once (`lib/e2e-retry-once.sh`, and `Invoke-CargoTest` in the Windows runner). A pass on the retry is flaky: it is listed under "Flaky cases" in the job summary and in the tracking issue, and does not fail the gate. Two failures are a real failure. The first attempt's rows, videos and log are kept under `retried-attempts/` in the lane artifact.
+**Retry once.** In lanes with retry enabled a failed case is rerun once (`lib/e2e-retry-once.sh`, and `Invoke-CargoTest` in the Windows runner). A pass on the retry is flaky: it is listed under "Flaky cases" in the job summary and in the tracking issue, and does not fail the gate. Two failures are a real failure. The first attempt's rows, trajectory and log are kept under `retried-attempts/` in the lane artifact. Windows standalone browser failures remain fatal. This lane records video on a GitHub rerun of the job and schedules no extra tests.
 
-**Required check.** Branch protection cannot require a check by path, so the workflow always runs and `E2E gate / result` is the one check to require on `main`. It is green when the lanes are not needed. A repository admin has to add it under Settings, Branches. Until then the gate is advisory on pull requests; the label, path and release-PR triggers still run the quick lanes. The hosted macOS quick lanes take about 40 to 45 minutes (`shared`, Electron and WKWebView) and 45 minutes (`native`) in parallel, so a gated PR waits roughly 45 to 50 minutes.
+Hosted jobs default to `CUA_E2E_VIDEO=retry`. Preflight and frame assertions
+still record video on the first attempt. Other cells retain structured
+evidence and encode video on replay. Set the repository variable
+`CUA_E2E_VIDEO=always` for first-attempt video on every cell.
+
+On hosted Windows and macOS the two existing Chrome and Edge runners
+alternate products in opposite order. Each standalone test runs once per
+product before retries. Linux keeps its product-specific installations and
+the hosted macOS Helium lane stays separate.
+
+**Required check.** Branch protection cannot require a check by path, so the workflow always runs and `E2E gate / result` is the one check to require on `main`. It is green when the lanes are not needed. A repository admin has to add it under Settings, Branches. Until then the gate is advisory on pull requests; the label, path and release-PR triggers still run the quick lanes. Compare the slowest required job and total runner time separately when evaluating changes.

@@ -307,103 +307,29 @@ impl Tool for GetWindowStateTool {
             // Windows-specific adaptations (UIA instead of AX; no SkyLight
             // Space validation; no per-call `javascript` field — that's a
             // macOS AppleScript hook).
-            description: "Walk a running app's UIA tree and return it ONCE, as compact \
-                Markdown by default (`tree_format:\"markdown\"`). Every actionable element is \
-                tagged `[N]` (an element_index); its element_token is `<snapshot_id>:N`, where \
-                `snapshot_id` is printed in the response header and returned in structuredContent. \
-                Pass `tree_format:\"elements\"` for the structured `elements` array instead \
-                (explicit `element_token`, `frame`, `parent_index`, `value`, `actions` per row), \
-                or `\"both\"` for both (about twice the size). Rows in `elements` and \
-                `observations` carry `automation_id` when UIA reports an AutomationId. \
-                `Edit` elements carry \
-                `is_password` (`true` for a password field), and the Markdown row marks a \
-                password field with `password`.\n\n\
-                Size: a read is bounded by default (`max_elements` 250, or the saved \
-                `get_window_state.max_elements` from `set_config`; `get_config` shows it). When the walk stops at \
-                that budget the response says `Tree truncated at max_elements=…` and `truncated: \
-                true`; pass a larger `max_elements`, or `query` / `max_depth`, to reach the rest. \
-                `_note` is omitted unless `verbose:true`. `full_output:true` restores the \
-                previous full response: both representations, all metadata, and the platform's \
-                walk limits (≤5 000 elements, depth ≤25).\n\n\
-                DIFF READS: pass `since: <snapshot_id>` from an earlier read of the same window \
-                to get only what changed: `+` added rows, `~` changed rows, `-` removed rows \
-                (their ids are the old snapshot's), or `no change since …`. Rows not listed keep \
-                their previous `[N]` unless a `reindexed:` line says otherwise. The response \
-                carries a NEW snapshot_id: use it in element_tokens. An unknown, expired, \
-                other-window or differently-scoped (query/max_elements/max_depth) `since` falls \
-                back to a full read and `since_status` says why. The focused element is not \
-                reported on Windows yet.\n\n\
-                INVARIANT: call `get_window_state` once per turn per (pid, window_id) before \
-                any element action against that window. This session's next snapshot of the \
-                same (pid, window_id) replaces this one, stales its element tokens, and lists \
-                the replaced ids in `invalidated_snapshot_ids`. A screenshot-only read \
-                (`include_accessibility_tree:false`) keeps the current snapshot's rows and \
-                tokens valid, and `display_only:true` also leaves its pixel frame alone.\n\n\
-                The UIA tree walked is the window's tree (HWND-scoped); the screenshot and \
-                window bounds reported come from the same `window_id`. This is the source of \
-                truth for which window the caller intends to reason about — the driver never \
-                picks a window implicitly.\n\n\
-                `window_id` MUST belong to `pid`; the call returns `isError: true` otherwise. \
-                The driver does not auto-fall-back to a different window.\n\n\
-                Set `query` to a case-insensitive substring (`a|b` for either) to project the \
-                tree to matching rows plus their ancestor chain, or to a `0 of N elements \
-                match` line when none matches. \
-                Original element indices are preserved. `total_element_count` reports the \
-                unprojected walked snapshot; `returned_element_count` reports the projection. \
-                `elements_complete` describes the underlying walk and is unaffected by query \
-                projection.\n\n\
-                Always returns BOTH the element tree AND a screenshot — ground on both \
-                and cross-check (the tree lies on some surfaces). Choose the modality at \
-                ACTION time: an element ax action (element_token → \
-                accessibility rung) or an element px action (x,y → pixel rung off this \
-                screenshot). capture_mode is deprecated and ignored.\n\n\
-                The mirror image: pass `include_accessibility_tree:false` to SKIP the \
-                UIA walk entirely and return just the screenshot plus window metadata \
-                (window_bounds, app_name, window_title) — the capture-only path for a \
-                live window preview / picture-in-picture. Setting BOTH \
-                `include_accessibility_tree:false` and `include_screenshot:false` is an \
-                error. Optional `max_image_dimension` overrides the configured screenshot \
-                long-edge limit for this call; pass 0 for native resolution. Legacy \
-                `max_dimension` remains a cap on the configured limit.\n\n\
-                COORDINATES: x/y for the pointer tools are pixels of the delivered \
-                screenshot, top-left origin. In the `elements` array, `frame` is the \
-                element's rectangle in screen coordinates (the `scope:\"desktop\"` space) and \
-                `screenshot_frame` is the same rectangle in screenshot pixels: click the \
-                centre of `screenshot_frame`, never of `frame`, or the click lands offset by \
-                the window's screen position and any downsizing. `frame_scale` < 1 reports \
-                that the screenshot was downsized from the captured window.\n\n\
-                Uses `IUIAutomationCacheRequest` to batch-fetch all element properties in a \
-                single COM call (Chrome's ~5000-element tree returns in ~2-3s instead of \
-                timing out at 4s with per-property RPCs).\n\n\
-                Optional `max_elements` / `max_depth` bound the UIA walk (Electron / large web \
-                apps produce 10k+ element trees). Markdown and structured elements are \
-                truncated identically. `elements_complete` is false when a bound skips a node \
-                or subtree; ending exactly at a bound remains complete. Default: \
-                `max_elements` 250, depth ≤25, or the saved `get_window_state.max_elements` / \
-                `get_window_state.max_depth`.\n\n\
-                CHROMIUM COVERAGE: a browser-owned permission bubble can be \
-                composited outside the requested native window. Chromium-family \
-                snapshots therefore describe this limit in structuredContent.capture_coverage. \
-                After a verified ineffective window action, take a \
-                fresh get_desktop_state snapshot, act explicitly in desktop scope if needed, \
-                then verify with another fresh desktop snapshot. \
-                This is separate from page JavaScript dialogs, which remain on \
-                browser_dialog.\n\n\
-                Windows requires no special permissions.".into(),
+            description: "Read the UIA tree and screenshot of one HWND. window_id must belong to pid. No other \
+                window is substituted. Read before element actions and use `<snapshot_id>:N` as the \
+                element_token for row [N]. A new tree replaces this session's tokens for that window. Use \
+                `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are \
+                partial. UIA may supply automation_id and flag password fields with is_password.\n\
+                \n\
+                Cross-check the image. Click in delivered screenshot pixels (centre of screenshot_frame). \
+                `frame` uses desktop coordinates and frame_scale reports resizing. Browser permission \
+                bubbles can lie outside the window. Check capture_coverage. For page dialogs use \
+                browser_dialog. After an ineffective action, use a fresh get_desktop_state only if \
+                authorized for desktop input, then verify with another desktop snapshot.".into(),
             input_schema: cua_driver_core::window_state_view::extend_input_schema(json!({"type":"object","required":["pid","window_id"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "pid":{"type":"integer","description":"Process ID from `list_apps`."},
                 "window_id":{"type":"integer","description":"HWND of the target window. Must belong to `pid`. Enumerate via `list_windows` or read from `launch_app`'s `windows` array."},
-                "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
-                "include_accessibility_tree":{"type":"boolean","description":"Default true — walk the UIA tree and return it (per `tree_format`) alongside the screenshot. Set false to SKIP the UIA walk entirely and return just the screenshot plus window metadata (window_bounds, app_name, window_title) — the capture-only path for a live window preview / picture-in-picture. Mirrors include_screenshot. Setting BOTH include_accessibility_tree:false AND include_screenshot:false is an error (nothing to return)."},
-                "include_screenshot":{"type":"boolean","description":"Default true — returns a grounding screenshot alongside the tree. Set false to skip the grab and return tree only (the cheap path for re-indexing before an element ax action)."},
+                "include_accessibility_tree":{"type":"boolean","description":"Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required."},
+                "include_screenshot":{"type":"boolean","description":"Default true. False returns the tree only."},
                 "screenshot_out_file":{"type":"string","description":"When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead."},
-                "query":{"type":"string","description":"Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count; elements_complete continues to describe the underlying unprojected walk. A query that matches nothing says `0 of N elements match`."},
-                "max_elements":{"type":"integer","minimum":1,"description":"Cap on the total number of UIA nodes walked. Truncates depth-first; markdown and structured elements truncate together. Default 250, or the saved get_window_state.max_elements (5 000 with full_output:true); the response states when the tree was cut. Raise it to read further into a large window. With query it caps the rows that match instead (default 5 000): rows that do not match cost nothing, and timeout_ms bounds the search."},
-                "max_depth":{"type":"integer","minimum":1,"description":"Cap on the UIA-tree walk depth. Anonymous Group/Pane/Custom wrappers (no name, value, automation id, help or action, such as Electron's nested divs) do not count toward it; the raw depth stays capped at 25. Omit for the default (25, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deep menu / Electron trees."},
+                "query":{"type":"string","description":"Case-insensitive substring (a|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count."},
+                "max_elements":{"type":"integer","minimum":1,"description":"Walk limit (default 250 or saved setting, 5000 with full_output). With query, limits matching rows instead (default 5000). timeout_ms bounds the search."},
+                "max_depth":{"type":"integer","minimum":1,"description":"UIA depth excluding anonymous Group/Pane/Custom wrappers. Raw depth capped at 25. Saved default applies without query or full_output."},
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
-                "max_image_dimension":{"type":"integer","minimum":0,"description":"Per-call long-edge limit for the returned screenshot, in pixels (aspect ratio preserved). Explicit values override configured behavior; 0 returns native resolution. Omit to preserve the configured default."},
-                "max_dimension":{"type":"integer","minimum":1,"description":"Legacy optional cap on the returned screenshot's long edge, in pixels (aspect ratio preserved). Applied on top of the configured max_image_dimension ceiling when max_image_dimension is omitted; the tighter wins."}
+                "max_image_dimension":{"type":"integer","minimum":0,"description":"Override the screenshot long-edge limit in pixels. 0 gives native resolution."}
             },"additionalProperties":false})),
             // Swift annotation: idempotent: false (each call is a fresh snapshot).
             read_only: true, destructive: false, idempotent: false, open_world: false,
@@ -472,9 +398,8 @@ impl Tool for GetWindowStateTool {
         .ok()
         .flatten();
         use cua_driver_core::tool_args::ArgsExt;
-        // The canonical per-call value overrides all configured limits,
-        // including `0` for native resolution. The legacy field retains its
-        // previous cap-folding behavior when the canonical field is omitted.
+        // The per-call value overrides configured limits, including `0`
+        // for native resolution.
         let max_image_dimension = match args.get("max_image_dimension") {
             Some(value) => match value.as_u64().and_then(|v| u32::try_from(v).ok()) {
                 Some(value) => Some(value),
@@ -486,27 +411,8 @@ impl Tool for GetWindowStateTool {
             },
             None => None,
         };
-        let max_dimension = args
-            .get("max_dimension")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok())
-            .map(|v| v.max(1));
-        let max_dim = {
-            let cfg = self.state.config.read().unwrap();
-            cua_driver_core::image_utils::ImageDimensionLimits {
-                configured: cfg.max_image_dimension,
-                legacy_max_dimension: max_dimension,
-                max_image_dimension,
-            }
-            .resolve()
-        };
-        // `capture_mode` is DEPRECATED and ignored — get_window_state always
-        // returns BOTH the UIA tree and a screenshot now, so the agent grounds on
-        // both and cross-checks (the UIA tree lies often enough that a grounding
-        // screenshot should always be present). The modality is chosen at action
-        // time: an element ax action (element_index) or an element px action (x,y).
-        // We don't read the arg; it stays in the schema only so old callers don't
-        // trip additionalProperties:false.
+        let max_dim = max_image_dimension
+            .unwrap_or_else(|| self.state.config.read().unwrap().max_image_dimension);
         let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
             Ok(view) => view,
             Err(refusal) => return refusal,

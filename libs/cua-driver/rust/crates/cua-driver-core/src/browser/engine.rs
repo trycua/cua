@@ -1739,7 +1739,12 @@ impl BrowserEngine {
                     .platform
                     .is_only_exact_native_window(pid, window_id)
                     .await?;
-                match cardinality_exact_candidate(&native.title, &candidates, only_native_window) {
+                match cardinality_exact_candidate(
+                    &native.title,
+                    native.title_shape,
+                    &candidates,
+                    only_native_window,
+                ) {
                     Some(exact) => (exact, BindingQuality::Exact),
                     None => (candidate, BindingQuality::Heuristic),
                 }
@@ -1765,7 +1770,12 @@ impl BrowserEngine {
                     .platform
                     .is_only_exact_native_window(pid, window_id)
                     .await?;
-                match cardinality_exact_candidate(&native.title, &candidates, only_native_window) {
+                match cardinality_exact_candidate(
+                    &native.title,
+                    native.title_shape,
+                    &candidates,
+                    only_native_window,
+                ) {
                     Some(exact) => (exact, BindingQuality::Exact),
                     None => {
                         let message = format!(
@@ -1796,8 +1806,12 @@ impl BrowserEngine {
         // Tabs = page targets living in the bound CDP window. Selection is a
         // separate proof from native-window correlation: a representative CDP
         // target is only a window handle and must never be reported as active.
-        let selected_cdp_target_id =
-            selected_tab_target_id(&native.title, &candidates, candidate.cdp_window_id);
+        let selected_cdp_target_id = selected_tab_target_id(
+            &native.title,
+            native.title_shape,
+            &candidates,
+            candidate.cdp_window_id,
+        );
         let mut tabs = IndexMap::new();
         for c in candidates.iter().filter(|c| match candidate.cdp_window_id {
             Some(window_id) => c.cdp_window_id == Some(window_id),
@@ -2045,8 +2059,13 @@ impl BrowserEngine {
                     .platform
                     .is_only_exact_native_window(record.pid, record.window_id)
                     .await?;
-                cardinality_exact_candidate(&native.title, &candidates, only_native_window)
-                    .is_some_and(|candidate| candidate.cdp_window_id == Some(bound_window_id))
+                cardinality_exact_candidate(
+                    &native.title,
+                    native.title_shape,
+                    &candidates,
+                    only_native_window,
+                )
+                .is_some_and(|candidate| candidate.cdp_window_id == Some(bound_window_id))
             };
             if !correlation_still_exact {
                 let loss = diagnose_correlation_loss(

@@ -214,47 +214,6 @@ def test_golden_image_preflight_requires_python3(tmp_path: Path) -> None:
     assert completed.stderr == "Missing golden-image dependency: python3\n"
 
 
-def _fake_keychain_list(tmp_path: Path, *keychains: str) -> Path:
-    fake_bin = tmp_path / "bin"
-    listed = "".join(f'    \\"{keychain}\\"\\n' for keychain in keychains)
-    _write_executable(
-        fake_bin / "security",
-        f'[ "$1 $2 $3" = "list-keychains -d user" ] || exit 9\nprintf "{listed}"\n',
-    )
-    return fake_bin
-
-
-def test_login_keychain_must_stay_in_the_user_search_list(tmp_path: Path) -> None:
-    login = "/Users/lume/Library/Keychains/login.keychain-db"
-    signing = "/Users/lume/Library/Keychains/cua-driver-signing.keychain-db"
-    fake_bin = _fake_keychain_list(tmp_path, signing)
-
-    completed = _run(
-        RUN_ALL,
-        'PATH="$TEST_FAKE_BIN:$PATH"\nrequire_login_keychain_searchable "$TEST_LOGIN"\n',
-        env={"TEST_FAKE_BIN": str(fake_bin), "TEST_LOGIN": login},
-    )
-
-    assert completed.returncode == 2
-    assert "missing from the user Keychain search list" in completed.stderr
-    assert f'"{login}"' in completed.stderr
-
-
-def test_searchable_login_keychain_passes_the_history_preflight(tmp_path: Path) -> None:
-    login = "/Users/lume/Library/Keychains/login.keychain-db"
-    signing = "/Users/lume/Library/Keychains/cua-driver-signing.keychain-db"
-    fake_bin = _fake_keychain_list(tmp_path, signing, login)
-
-    completed = _run(
-        RUN_ALL,
-        'PATH="$TEST_FAKE_BIN:$PATH"\nrequire_login_keychain_searchable "$TEST_LOGIN"\n',
-        env={"TEST_FAKE_BIN": str(fake_bin), "TEST_LOGIN": login},
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert completed.stderr == ""
-
-
 def _fake_python_with_tk(tmp_path: Path, patchlevel: str | None) -> Path:
     fake_bin = tmp_path / "bin"
     real = shutil.which("python3")
@@ -1133,7 +1092,7 @@ def test_full_matrix_clears_inherited_retry_filters(tmp_path: Path) -> None:
     assert output.read_text(encoding="utf-8") == "cell=\nharness=\nlane=\n"
 
 
-def test_unrestricted_daemon_admits_the_history_preview(tmp_path: Path) -> None:
+def test_unrestricted_daemon_uses_explicit_approval(tmp_path: Path) -> None:
     fake_open = tmp_path / "bin/open"
     output = tmp_path / "open-args.txt"
     _write_executable(fake_open, 'printf "%s\\n" "$@" > "$CUA_TEST_OPEN_ARGS"\n')
@@ -1155,52 +1114,28 @@ def test_unrestricted_daemon_admits_the_history_preview(tmp_path: Path) -> None:
         "--permission-mode",
         "unrestricted",
         "--dangerously-bypass-approvals",
-        "--experimental-history",
     ]
 
 
-def test_history_hook_p99_parser_is_exact(tmp_path: Path) -> None:
-    report = tmp_path / "history-hook-benchmark.txt"
-    report.write_text(
-        "accepted: p50=10ns p95=20ns p99=30ns n=2000\n"
-        "full_queue: p50=4ns p95=5ns p99=6ns n=20000\n",
-        encoding="utf-8",
-    )
-    completed = _run(
-        RUN_ALL,
-        'printf "accepted=%s\\n" "$(history_hook_p99_ns accepted "$REPORT")"\n'
-        'printf "full=%s\\n" "$(history_hook_p99_ns full_queue "$REPORT")"\n',
-        env={"REPORT": str(report)},
-    )
-    assert completed.returncode == 0, completed.stderr
-    assert _fields(completed.stdout) == {"accepted": "30", "full": "6"}
-
-
-def test_required_keychains_unlock_login_without_retaining_password(
+def test_signing_keychain_unlock_does_not_retain_password(
     tmp_path: Path,
 ) -> None:
     signing_keychain = tmp_path / "signing.keychain-db"
-    login_keychain = tmp_path / "login.keychain-db"
     signing_keychain.touch()
-    login_keychain.touch()
     fake_security = tmp_path / "bin/security"
     log = tmp_path / "security.log"
     _write_executable(
         fake_security,
         """printf '%s\\n' "$*" >> "$CUA_TEST_SECURITY_LOG"
-if [ "$1" = list-keychains ]; then
-    printf '    "%s"\\n' "$CUA_E2E_SIGNING_KEYCHAIN" "$CUA_E2E_LOGIN_KEYCHAIN"
-fi
 """,
     )
     completed = _run(
         RUN_ALL,
-        "unlock_required_keychains\n"
+        "unlock_signing_keychain\n"
         'printf "password_present=%s\\n" "${CUA_E2E_SIGNING_KEYCHAIN_PASSWORD+x}"\n',
         env={
             "PATH": f"{fake_security.parent}:{os.environ['PATH']}",
             "CUA_E2E_SIGNING_KEYCHAIN": str(signing_keychain),
-            "CUA_E2E_LOGIN_KEYCHAIN": str(login_keychain),
             "CUA_E2E_SIGNING_KEYCHAIN_PASSWORD": "fixture-password",
             "CUA_TEST_SECURITY_LOG": str(log),
         },
@@ -1209,18 +1144,14 @@ fi
     assert "password_present=" in completed.stdout
     assert log.read_text(encoding="utf-8").splitlines() == [
         f"unlock-keychain -p fixture-password {signing_keychain}",
-        f"unlock-keychain -p fixture-password {login_keychain}",
-        "list-keychains -d user",
     ]
 
 
-def test_required_keychains_accept_already_unlocked_noninteractive_keychains(
+def test_signing_keychain_accepts_unlocked_noninteractive_use(
     tmp_path: Path,
 ) -> None:
     signing_keychain = tmp_path / "signing.keychain-db"
-    login_keychain = tmp_path / "login.keychain-db"
     signing_keychain.touch()
-    login_keychain.touch()
     fake_security = tmp_path / "bin/security"
     fake_codesign = tmp_path / "bin/codesign"
     security_log = tmp_path / "security.log"
@@ -1228,21 +1159,6 @@ def test_required_keychains_accept_already_unlocked_noninteractive_keychains(
     _write_executable(
         fake_security,
         """printf '%s\n' "$*" >> "$CUA_TEST_SECURITY_LOG"
-if [ "$1" = list-keychains ]; then
-    printf '    "%s"\n' "$CUA_E2E_SIGNING_KEYCHAIN" "$CUA_E2E_LOGIN_KEYCHAIN"
-fi
-command="$1"
-shift
-if [ "$command" = find-generic-password ]; then
-    while [ "$#" -gt 0 ]; do
-        if [ "$1" = -s ]; then
-            printf '%s' "$2"
-            exit 0
-        fi
-        shift
-    done
-    exit 1
-fi
 """,
     )
     _write_executable(
@@ -1252,11 +1168,10 @@ fi
     )
     completed = _run(
         RUN_ALL,
-        "unlock_required_keychains\n",
+        "unlock_signing_keychain\n",
         env={
             "PATH": f"{fake_codesign.parent}:{os.environ['PATH']}",
             "CUA_E2E_SIGNING_KEYCHAIN": str(signing_keychain),
-            "CUA_E2E_LOGIN_KEYCHAIN": str(login_keychain),
             "CUA_E2E_SIGNING_KEYCHAIN_PASSWORD": "",
             "CUA_TEST_SECURITY_LOG": str(security_log),
             "CUA_TEST_CODESIGN_LOG": str(codesign_log),
@@ -1271,29 +1186,14 @@ fi
     )
     probe_binary = codesign_calls[0].rsplit(" ", 1)[1]
     assert codesign_calls[1] == f"--verify --strict {probe_binary}"
-    security_calls = security_log.read_text(encoding="utf-8").splitlines()
-    assert len(security_calls) == 4
-    assert security_calls[0].startswith("add-generic-password -a cua-driver-keychain-probe -s ")
-    service = security_calls[0].split(" -s ", 1)[1].split(" -w ", 1)[0]
-    assert security_calls[0].endswith(f" -w {service} {login_keychain}")
-    assert security_calls[1] == (
-        f"find-generic-password -a cua-driver-keychain-probe -s {service} "
-        f"-w {login_keychain}"
-    )
-    assert security_calls[2] == (
-        f"delete-generic-password -a cua-driver-keychain-probe -s {service} "
-        f"{login_keychain}"
-    )
-    assert security_calls[3] == "list-keychains -d user"
+    assert not security_log.exists()
 
 
-def test_required_keychains_fail_when_noninteractive_keychain_is_locked(
+def test_signing_keychain_fails_when_noninteractive_keychain_is_locked(
     tmp_path: Path,
 ) -> None:
     signing_keychain = tmp_path / "signing.keychain-db"
-    login_keychain = tmp_path / "login.keychain-db"
     signing_keychain.touch()
-    login_keychain.touch()
     fake_codesign = tmp_path / "bin/codesign"
     probe_tmp = tmp_path / "probe-tmp"
     probe_tmp.mkdir()
@@ -1306,11 +1206,10 @@ exit 1
     )
     completed = _run(
         RUN_ALL,
-        "unlock_required_keychains\n",
+        "unlock_signing_keychain\n",
         env={
             "PATH": f"{fake_codesign.parent}:{os.environ['PATH']}",
             "CUA_E2E_SIGNING_KEYCHAIN": str(signing_keychain),
-            "CUA_E2E_LOGIN_KEYCHAIN": str(login_keychain),
             "CUA_E2E_SIGNING_KEYCHAIN_PASSWORD": "",
             "CUA_TEST_SECURITY_LOG": str(log),
             "TMPDIR": str(probe_tmp),
@@ -1322,75 +1221,6 @@ exit 1
         "--force --timestamp=none --sign"
     )
     assert list(probe_tmp.iterdir()) == []
-
-
-def test_login_keychain_probe_deletes_item_after_failed_read(tmp_path: Path) -> None:
-    login_keychain = tmp_path / "login.keychain-db"
-    login_keychain.touch()
-    fake_security = tmp_path / "bin/security"
-    log = tmp_path / "security.log"
-    _write_executable(
-        fake_security,
-        """printf '%s\n' "$*" >> "$CUA_TEST_SECURITY_LOG"
-if [ "$1" = find-generic-password ]; then
-    exit 1
-fi
-""",
-    )
-    completed = _run(
-        RUN_ALL,
-        'probe_login_keychain "$CUA_E2E_LOGIN_KEYCHAIN"\n',
-        env={
-            "PATH": f"{fake_security.parent}:{os.environ['PATH']}",
-            "CUA_E2E_LOGIN_KEYCHAIN": str(login_keychain),
-            "CUA_TEST_SECURITY_LOG": str(log),
-        },
-    )
-    assert completed.returncode == 1
-    calls = log.read_text(encoding="utf-8").splitlines()
-    assert [call.split(" ", 1)[0] for call in calls] == [
-        "add-generic-password",
-        "find-generic-password",
-        "delete-generic-password",
-    ]
-
-
-def test_login_keychain_probe_reports_repeated_cleanup_failure(tmp_path: Path) -> None:
-    login_keychain = tmp_path / "login.keychain-db"
-    login_keychain.touch()
-    fake_security = tmp_path / "bin/security"
-    log = tmp_path / "security.log"
-    _write_executable(
-        fake_security,
-        """printf '%s\n' "$*" >> "$CUA_TEST_SECURITY_LOG"
-if [ "$1" = find-generic-password ]; then
-    exit 3
-fi
-if [ "$1" = delete-generic-password ]; then
-    exit 7
-fi
-""",
-    )
-    completed = _run(
-        RUN_ALL,
-        'probe_login_keychain "$CUA_E2E_LOGIN_KEYCHAIN"\n',
-        env={
-            "PATH": f"{fake_security.parent}:{os.environ['PATH']}",
-            "CUA_E2E_LOGIN_KEYCHAIN": str(login_keychain),
-            "CUA_TEST_SECURITY_LOG": str(log),
-        },
-    )
-    assert completed.returncode == 7
-    calls = log.read_text(encoding="utf-8").splitlines()
-    assert [call.split(" ", 1)[0] for call in calls] == [
-        "add-generic-password",
-        "find-generic-password",
-        "delete-generic-password",
-        "delete-generic-password",
-    ]
-    assert "cleanup failed; retrying the bounded delete once" in completed.stderr
-    assert "cleanup failed after two bounded delete attempts" in completed.stderr
-    assert "temporary item cua-driver-keychain-probe-" in completed.stderr
 
 
 def test_bounded_command_kills_the_entire_subprocess_group(tmp_path: Path) -> None:

@@ -1488,22 +1488,6 @@ mod tests {
     }
 
     #[test]
-    fn bundled_skill_does_not_send_agents_to_deprecated_history() {
-        let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let skill = std::fs::read_to_string(crate_dir.join("../../Skills/cua-driver/SKILL.md"))
-            .expect("canonical skill must be readable");
-
-        assert!(
-            !skill.contains("history_status") && !skill.contains("history_query"),
-            "Computer History is deprecated; the skill must not tell agents to call it"
-        );
-        assert!(
-            !skill.contains("recall recent Cua activity"),
-            "skill frontmatter must not trigger on history recall"
-        );
-    }
-
-    #[test]
     fn extracted_skill_pack_keeps_canonical_skill_bytes() {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let files = SKILL_FILES

@@ -359,7 +359,7 @@ before they are all there.
 
 `--prefix` is resolved first (`..` and symlinks included) and refused when the
 app or `cua-local` would land on, or inside, anything the released Cua Spaces
-owns: `/Applications`, `~/.cua`, `~/.local/bin/cua`, `~/.lume`, `~/Cua Volume`.
+owns: `/Applications`, `~/.cua`, `~/.local/bin/cua-spaces`, `~/.local/bin/cua`, `~/.lume`, `~/Cua Volume`.
 
 The Local build shares nothing with the released app. Every name comes from
 `CuaChannel::Local` (`libs/cua/crates/cua-home/src/channel.rs`):
@@ -368,7 +368,7 @@ The Local build shares nothing with the released app. Every name comes from
 |---|---|---|
 | App | `/Applications/Cua Spaces.app` | `~/Applications/Cua Spaces Local.app` |
 | Bundle id | `com.trycua.spaces.macos` | `com.trycua.spaces.macos.local` |
-| CLI | `~/.local/bin/cua` | `~/.local/bin/cua-local` |
+| CLI | `~/.local/bin/cua-spaces` | `~/.local/bin/cua-local` |
 | Home | `~/.cua` | `~/.cua-local` |
 | Backend | production | staging (`CUA_ENV=prod` opts in) |
 | URL scheme | `cua://` | `cua-local://` |
@@ -388,7 +388,7 @@ It copies the app to a staging folder, signs it, checks the signature, the bundl
 and that there is no update feed, and only then swaps it in. If the copy does
 not verify it puts the previous Local app back. It refuses to replace anything
 at the Local path that is not a Cua Spaces Local bundle, and it never writes to
-`/Applications/Cua Spaces.app`, `~/.local/bin/cua`, `~/.cua` or `~/.lume`.
+`/Applications/Cua Spaces.app`, `~/.local/bin/cua-spaces`, `~/.local/bin/cua`, `~/.cua` or `~/.lume`.
 `cua-local` is a link to the `cua` inside the app; no shell profile is edited,
 so put `~/.local/bin` on your PATH. It names itself in what it prints: its help,
 its hints and its error messages tell you to run `cua-local host setup`, never

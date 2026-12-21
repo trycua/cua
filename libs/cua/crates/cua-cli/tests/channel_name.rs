@@ -235,7 +235,7 @@ fn hints_and_errors_name_the_cli_that_printed_them() {
     assert!(
         says(
             &err,
-            "cua: unauthenticated: not signed in to cua.ai; run `cua auth login` first"
+            "cua-spaces: unauthenticated: not signed in to cua.ai; run `cua auth login` first"
         ),
         "{err}"
     );
@@ -257,7 +257,7 @@ fn hints_and_errors_name_the_cli_that_printed_them() {
     assert!(
         says(
             &err,
-            "cua: not found: this computer is not set up for access (run `cua host setup`)"
+            "cua-spaces: not found: this computer is not set up for access (run `cua-spaces host setup`)"
         ),
         "{err}"
     );

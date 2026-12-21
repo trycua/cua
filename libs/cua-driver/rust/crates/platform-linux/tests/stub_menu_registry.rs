@@ -3,8 +3,9 @@
 
 #![cfg(not(target_os = "linux"))]
 
-fn assert_menu_definition(compat: bool) {
-    let registry = platform_linux::tools::build_registry(compat);
+#[test]
+fn registry_constructs_portable_menu_stub() {
+    let registry = platform_linux::tools::build_registry();
     let definition = registry.get_def("invoke_menu").expect("menu stub exists");
     let contract = cua_driver_contract::tool_contract("invoke_menu").unwrap();
     assert_eq!(
@@ -29,14 +30,4 @@ fn assert_menu_definition(compat: bool) {
             .count(),
         1
     );
-}
-
-#[test]
-fn standard_registry_constructs_portable_menu_stub() {
-    assert_menu_definition(false);
-}
-
-#[test]
-fn compat_registry_constructs_portable_menu_stub() {
-    assert_menu_definition(true);
 }

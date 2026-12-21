@@ -76,6 +76,7 @@ struct Feed(preview::Publisher);
 impl Drop for Feed {
     fn drop(&mut self) {
         self.0.latest.send_replace(None);
+        self.0.state.send_replace(None);
     }
 }
 
@@ -227,7 +228,9 @@ impl Camera {
                     let repaints = *changes.borrow_and_update();
                     let at = Instant::now();
                     last = Some(at);
-                    let frame = match preview(&driver, window).await {
+                    let frame = match capture_frame(|| read_preview(&driver, window, Some(&feed.0)))
+                        .await
+                    {
                         Ok(frame) => frame,
                         // A lost process ends the watch. Anything else is
                         // reported to the next check and retried on demand.
@@ -243,8 +246,8 @@ impl Camera {
                                 window,
                                 sequence: film.sequence,
                                 repaints,
-                                at,
-                                image,
+                                at: at.into_std(),
+                                payload: image,
                             }));
                         }
                     });
@@ -279,6 +282,14 @@ impl Camera {
         self.worker.is_finished()
             || self.film.borrow().ended
             || self.lease.borrow().elapsed() >= IDLE
+    }
+
+    /// Stream exit and lease expiry both publish the terminal film state.
+    /// A worker panic closes the sender, which also ends this wait.
+    pub async fn wait_for_end(&self) {
+        if !self.ended() {
+            let _ = self.film.clone().wait_for(|film| film.ended).await;
+        }
     }
 
     /// Bind a new view's frame. True for the first view of this watch.
@@ -316,15 +327,12 @@ impl Camera {
             "window":self.window, "frames":frames, "overwritten":lost,
             "samples":samples, "new_frames":changes, "ended":ended
         }));
-        log.push(format!(
-            "Live: {} samples, {} new frames for window {} ({}), {} overwritten this turn{}.",
-            samples,
-            changes,
-            self.window,
-            self.backend,
-            lost,
-            if ended { "; stream ended" } else { "" }
-        ));
+        if let Some(reason) = self.fault() {
+            log.push(format!(
+                "Preview unavailable for window {}: {reason}",
+                self.window
+            ));
+        }
         if replay {
             film.replay(&mut log.content);
         }
@@ -428,11 +436,16 @@ where
     read().await?.context("preview unavailable")
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub async fn preview(driver: &Driver, window: u64) -> Result<Value> {
-    capture_frame(|| read_preview(driver, window)).await
+    capture_frame(|| read_preview(driver, window, None)).await
 }
 
-async fn read_preview(driver: &Driver, window: u64) -> Result<Option<Value>> {
+async fn read_preview(
+    driver: &Driver,
+    window: u64,
+    watch: Option<&preview::Publisher>,
+) -> Result<Option<Value>> {
     let result = call(
         driver,
         "get_window_state",
@@ -444,6 +457,9 @@ async fn read_preview(driver: &Driver, window: u64) -> Result<Option<Value>> {
     .await?;
     let data = structured(&result)?;
     ensure!(data["display_only"] == true, "preview unavailable");
+    if let Some(watch) = watch.filter(|_| !result.is_error) {
+        watch.observe(driver, window, &data).await;
+    }
     if result.images.is_empty() && !data["screenshot_error"].is_null() {
         super::check_surface(window, &data, driver.foreground)?;
         return Ok(None);
@@ -581,6 +597,30 @@ mod tests {
         assert_eq!(history["frames"][0]["sequence"], 4);
         camera.report(&mut log, false);
         assert_eq!(log.history.unwrap()["new_frames"], 0);
+        assert!(log.content.is_empty());
+    }
+
+    #[tokio::test]
+    async fn capture_faults_stay_visible_until_a_new_frame_arrives() {
+        let frame = json!({"data":"current"});
+        let (sender, mut camera) = camera(&frame);
+        let mut log = Journal::new(0);
+        sender.send_modify(|film| film.fail(Instant::now(), "blocked".into()));
+        camera.report(&mut log, false);
+        assert_eq!(
+            log.content[0]["text"],
+            "Preview unavailable for window 1: blocked"
+        );
+        sender.send_modify(|film| {
+            film.push(Instant::now(), frame);
+        });
+        camera.report(&mut log, false);
+        assert_eq!(log.content.len(), 1);
+        camera.report(&mut log, true);
+        assert!(log.content[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Do not use for input"));
     }
 
     #[tokio::test]

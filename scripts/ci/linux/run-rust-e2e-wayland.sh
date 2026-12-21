@@ -28,7 +28,6 @@ CAGE_PID=""
 COMPOSITOR_PID=""
 DBUS_PID=""
 ATSPI_PID=""
-KEYRING_PID=""
 
 # SIGTERM, then SIGKILL after a 5 second grace, so a wedged or stopped
 # process cannot hold cleanup. Children of this shell are also reaped.
@@ -54,9 +53,6 @@ cleanup() {
     # socket and lock it binds in /tmp.
     pkill -TERM -P "${CAGE_PID}" 2>/dev/null || true
     stop_process "${CAGE_PID}"
-  fi
-  if [[ -n "${KEYRING_PID}" ]]; then
-    stop_process "${KEYRING_PID}"
   fi
   if [[ -n "${DBUS_PID}" ]]; then
     stop_process "${DBUS_PID}"
@@ -205,53 +201,6 @@ fi
 dbus_info="$(dbus-daemon --config-file="${dbus_config}" --fork --print-address=1 --print-pid=1)"
 export DBUS_SESSION_BUS_ADDRESS="$(sed -n '1p' <<< "${dbus_info}")"
 DBUS_PID="$(sed -n '2p' <<< "${dbus_info}")"
-
-# The shared lane exercises the encrypted Computer History lifecycle. Give its
-# Linux key provider the same unlocked Secret Service that the canonical X11
-# lane provisions, but on this lane's private disposable session bus.
-if [[ "${CUA_E2E_INTERNAL_LANE:-all}" == "shared" \
-    || "${CUA_E2E_INTERNAL_LANE:-all}" == "all" ]]; then
-  if ! command -v gnome-keyring-daemon >/dev/null 2>&1; then
-    echo "gnome-keyring-daemon is required for the shared Wayland history gate" >&2
-    exit 1
-  fi
-  # The history gate purges the cua-driver-local credential from whichever
-  # Secret Service it reaches. Give the daemon its own home and data
-  # directories so the disposable keyring never touches the user's.
-  mkdir -m 700 "${RUNTIME_DIR}/keyring-home"
-  keyring_environment="$(
-    printf 'test-password' \
-      | HOME="${RUNTIME_DIR}/keyring-home" \
-        XDG_DATA_HOME="${RUNTIME_DIR}/keyring-home/.local/share" \
-        gnome-keyring-daemon --unlock --components=secrets
-  )"
-  eval "${keyring_environment}"
-  deadline=$((SECONDS + 15))
-  while ((SECONDS < deadline)); do
-    if gdbus call --session \
-        --dest org.freedesktop.secrets \
-        --object-path /org/freedesktop/secrets \
-        --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
-      break
-    fi
-    sleep 0.2
-  done
-  if ! gdbus call --session \
-      --dest org.freedesktop.secrets \
-      --object-path /org/freedesktop/secrets \
-      --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
-    echo "Secret Service did not become ready on the private Wayland session bus" >&2
-    exit 1
-  fi
-  # The daemon detaches from this shell; stop it by the bus name it owns.
-  KEYRING_PID="$(
-    gdbus call --session \
-      --dest org.freedesktop.DBus \
-      --object-path /org/freedesktop/DBus \
-      --method org.freedesktop.DBus.GetConnectionUnixProcessID org.freedesktop.secrets \
-      | sed -n 's/^(uint32 \([0-9]*\),)$/\1/p'
-  )"
-fi
 
 # A private session bus does not activate the desktop accessibility stack by
 # itself. Start the repo-pinned AT-SPI launcher, then require org.a11y.Bus to

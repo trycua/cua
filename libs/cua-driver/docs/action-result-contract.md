@@ -57,7 +57,7 @@ The action-result tools are:
 
 `click`, `double_click`, `right_click`, `scroll`, `drag`, `mouse_drag`,
 `parallel_mouse_drag`, `move_cursor`, `mouse_button_down`, `mouse_button_up`,
-`type_text`, `type_text_chars`, `press_key`, `hotkey`, `set_value`,
+`type_text`, `press_key`, `hotkey`, `set_value`,
 `set_window_frame`, `invoke_menu`, `browser_click`, `browser_pointer`, and
 `browser_type`.
 
@@ -79,7 +79,6 @@ P1 items now resolve as follows:
 | --- | --- |
 | `type_text`, `click`, `drag`, `scroll` (P0) | shipped: action-result tools |
 | `set_value`, `right_click`, `double_click`, `press_key`, `hotkey` | shipped: action-result tools |
-| `type_text_chars` | shipped: a hidden alias of `type_text` with the same result |
 | `get_window_state`, `get_desktop_state`, `zoom` | not applicable: read-only |
 | `page`, `launch_app` | not applicable: their own typed results, not input rungs |
 

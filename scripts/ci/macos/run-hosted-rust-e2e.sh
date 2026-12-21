@@ -15,7 +15,7 @@ LANE="${CUA_E2E_INTERNAL_LANE:-}"
 BOOTSTRAP_DIR="${REPO_ROOT}/artifacts/cua-driver/macos-hosted-bootstrap"
 BROWSER_ARTIFACT_DIR="${REPO_ROOT}/artifacts/cua-driver/macos-standalone-browser"
 # The browser lane certifies every installed product the Lume seed carries,
-# or one product when sharded via CUA_E2E_BROWSER_PRODUCT (chrome|edge|helium).
+# or an explicit shard. Chrome and Edge are both installed on the hosted image.
 BROWSER_PRODUCT="${CUA_E2E_BROWSER_PRODUCT:-}"
 STANDALONE_BROWSER_PRODUCTS="chrome,edge"
 # app path|code-signing identifier|vendor team, matching the driver's pid-free
@@ -113,7 +113,7 @@ capture_diagnostics() {
   if [[ -x "${INSTALLED_BIN}" ]]; then
     "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" status \
       > "${BOOTSTRAP_DIR}/daemon-status.txt" 2>&1
-    "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" permissions status --json \
+    "${INSTALLED_BIN}" permissions status --json \
       > "${BOOTSTRAP_DIR}/permissions-final.json" 2> "${BOOTSTRAP_DIR}/permissions-final.err"
     codesign -dvvv -r- "${LOCAL_APP}" \
       > "${BOOTSTRAP_DIR}/codesign-final.txt" 2>&1
@@ -206,13 +206,10 @@ if [[ -n "${BROWSER_PRODUCT}" ]]; then
   [[ "${LANE}" == browser ]] \
     || fail "CUA_E2E_BROWSER_PRODUCT is valid only for the browser lane"
   case "${BROWSER_PRODUCT}" in
-    chrome)
-      STANDALONE_BROWSER_PRODUCTS="chrome"
-      STANDALONE_BROWSER_APPS=("/Applications/Google Chrome.app|com.google.Chrome|EQHXZ8M8AV")
-      ;;
-    edge)
-      STANDALONE_BROWSER_PRODUCTS="edge"
-      STANDALONE_BROWSER_APPS=("/Applications/Microsoft Edge.app|com.microsoft.edgemac|UBF8T346G9")
+    chrome|edge)
+      # Verify both vendor installations before alternating products. Each
+      # product has a different first case on the two independent desktops.
+      export CUA_E2E_BROWSER_SHARD="${BROWSER_PRODUCT}"
       ;;
     helium)
       [[ "${CUA_E2E_INCLUDE_HELIUM:-0}" == 1 ]] \
@@ -354,6 +351,9 @@ mark_phase "gui-probe"
 bash "${SCRIPT_DIR}/probe-hosted-runner.sh"
 
 mkdir -p "${CARGO_TARGET_DIR}"
+if [[ -n "${CUA_E2E_DESKTOP:-}" ]]; then
+  python3 "${REPO_ROOT}/scripts/ci/lib/desktop_e2e.py" restore tests
+fi
 KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
 mark_phase "signing-bootstrap"
 run_bounded 30 security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}"
@@ -468,7 +468,7 @@ DAEMON_STARTED=1
 
 PERMISSIONS_READY=0
 for _ in {1..60}; do
-  if "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" permissions status --json \
+  if "${INSTALLED_BIN}" permissions status --json \
       > "${BOOTSTRAP_DIR}/permissions.json" 2> "${BOOTSTRAP_DIR}/permissions.err" \
       && jq -e '
         .accessibility == true
@@ -551,6 +551,9 @@ WATCHDOG_PID=$!
 
 export CUA_E2E_INSTALLED_DRIVER_BIN="${INSTALLED_BIN}"
 export CUA_E2E_MACOS_DAEMON_SOCKET="${DAEMON_SOCKET}"
+# install-local already staged this exact SHA in the job's fresh target dir.
+# The signed daemon is running and its source SHA was checked above.
+export CUA_E2E_SKIP_BUILD=1
 export CUA_E2E_FRESH_FIXTURE_STATE=1
 mark_phase "matrix-${LANE}"
 echo "[E2E] Running hosted macOS ${LANE} lane"

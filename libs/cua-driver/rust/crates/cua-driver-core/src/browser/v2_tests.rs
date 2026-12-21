@@ -38,7 +38,8 @@ use super::tools::{
 use super::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeOwnershipMethod,
-    NativeOwnershipProof, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
+    Rect,
 };
 
 // ── Scripted Chromium fixture ────────────────────────────────────────────────
@@ -1300,6 +1301,7 @@ impl BrowserPlatform for FixturePlatform {
                 owner_pid: pid,
                 detail: None,
             },
+            title_shape: NativeTitleShape::Full,
         })
     }
 
@@ -6101,6 +6103,7 @@ fn same_bounds_peer_fixture(st: &mut FixtureState, peer_title: &str) {
             owner_pid: 1,
             detail: None,
         },
+        title_shape: NativeTitleShape::Full,
     };
     st.native_peers = Some(vec![native(7, "Fixture - Chrome"), native(8, peer_title)]);
 }

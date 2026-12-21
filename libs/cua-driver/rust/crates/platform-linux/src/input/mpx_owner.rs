@@ -93,7 +93,9 @@ impl Owner {
 
     pub(super) fn from_pointer_name(name: &str) -> Option<Self> {
         let mut parts = name
-            .strip_prefix("CUA v1.")?
+            .strip_prefix(super::MasterEvents::Core.prefix())
+            .or_else(|| name.strip_prefix(super::MasterEvents::XiOnly.prefix()))?
+            .strip_prefix("v1.")?
             .strip_suffix(" pointer")?
             .split('.');
         let domain = parts.next()?;

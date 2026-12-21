@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::HotkeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -34,45 +35,21 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "hotkey".into(),
-        description:
-            "Press a key combination — e.g. `[\"cmd\", \"c\"]` for Copy, \
-             `[\"cmd\", \"shift\", \"4\"]` for screenshot selection. Follows the same \
-             `delivery_mode` ladder as click/type_text — it does NOT raise the \
-             window by default:\n\
-             • `background` (default): post the combo to the target pid WITHOUT \
-               fronting or raising it — uses the macOS 14+ auth-message envelope. \
-               Chromium/Electron renderers often drop it anyway; an unverifiable \
-               result for one carries `escalation.recommended: \"foreground\"`. With an AX target, \
-               focus that exact element first. No top-level focus steal. \
-               `window_id` here only targets the combo; it does not raise. Background \
-               key events never reach a native app's menus, so when the combo is a \
-               menu item's key equivalent (cmd+s, cmd+w, ...) and the app is not in \
-               front, that menu item runs through accessibility instead (a disabled \
-               Save is saved through the app's scripting interface using Apple Events \
-               and verified on disk; this requires per-app Automation consent and \
-               may show macOS’s first-use consent prompt; denied permission refuses the save); \
-               a menu item macOS keeps disabled in the background is refused \
-               with `background_unavailable`. With serve --no-automation-prompts, \
-               scripting without granted consent refuses with `automation_consent_required`, \
-               without keyboard fallback.\n\
-             • `foreground`: briefly front the window (NSMenu path, < 1 ms via \
-               SLPSSetFrontProcessWithOptions) so native menu key-equivalents \
-               (Cmd+Z, Cmd+W) dispatch, then restore the prior frontmost — the \
-               explicit escalation for menu-bar shortcuts on non-Chromium apps that \
-               ignore a background combo. With an AX target or x,y, the focused field \
-               receives the chord through the foreground HID queue (needed by native \
-               Chromium fields such as the omnibox). Requires window_id.\n\n\
-             A combo is never driver-verifiable (no read-back) → effect:\"unverifiable\"; \
-             confirm via screenshot. NOTE: a keyboard combo does NOT focus a text \
-             field — to type into a backgrounded Electron input, establish real \
-             renderer focus with a PIXEL click first, then `type_text`. If an app only \
-             accepts paste, call `clipboard_write`, then `clipboard_read` and verify its \
-             types (and text when applicable) before selecting or replacing editor content; \
-             only then send Cmd+V.\n\n\
-             Recognized modifiers: cmd/command, shift, option/alt, ctrl/control, fn. \
-             Non-modifier keys use the same vocabulary as `press_key`. Order: \
-             modifiers first, one non-modifier last."
-            .into(),
+        description: "Send a shortcut such as [\"cmd\",\"s\"]. Put modifiers (cmd/command, shift, option/alt, \
+            ctrl/control, fn) before the key. Background targets the pid without raising the window. \
+            An AX token targets the field. Renderers may drop posted keys. Foreground requires \
+            window_id, fronts the window and attempts to restore focus.\n\
+            \n\
+            Background native shortcuts use accessible menu items. Saving through Apple Events \
+            requires per-app Automation consent and may show macOS’s first-use consent prompt. The \
+            driver verifies scripted saves on disk, and denied permission refuses the save. With \
+            --no-automation-prompts, missing consent returns automation_consent_required without \
+            keyboard fallback. For a menu item macOS keeps disabled in the background, expect \
+            background_unavailable.\n\
+            \n\
+            Check an unverifiable chord before retrying. Use a pixel click for renderer focus before \
+            type_text. For paste, verify clipboard_write with clipboard_read (types and text when \
+            applicable) before selecting or replacing content, then send Cmd+V.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "required": ["keys"],
@@ -211,7 +188,7 @@ impl Tool for HotkeyTool {
             let display = raw_keys.join("+");
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::keyboard::press_key_global(prompt, &key, &modifier_refs)
             })
@@ -356,7 +333,7 @@ impl Tool for HotkeyTool {
         // window's focused field is positively browser chrome.
         if !fg && px.is_none() && element_index.is_none() && is_paste_combo(&modifiers, &key) {
             if let Some(wid) = window_id {
-                let chrome = tokio::task::spawn_blocking(move || {
+                let chrome = spawn_blocking(move || {
                     super::type_text::is_browser_pid(pid)
                         && super::type_text::window_focus_is_browser_chrome_field(pid, wid)
                 })
@@ -480,7 +457,7 @@ impl Tool for HotkeyTool {
         // window centre, so a keyboard-first session stays visible.
         if !coordinate_focus {
             let element_center = match element_guard.clone() {
-                Some(guard) => tokio::task::spawn_blocking(move || unsafe {
+                Some(guard) => spawn_blocking(move || unsafe {
                     crate::ax::bindings::element_screen_center(
                         guard.as_ptr() as crate::ax::bindings::AXUIElementRef
                     )
@@ -514,7 +491,7 @@ impl Tool for HotkeyTool {
             prior_front,
             "hotkey.CGEvent",
             || async move {
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
                     let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                     match (fg, coordinate_focus, window_id, element_ptr) {
@@ -591,11 +568,9 @@ impl Tool for HotkeyTool {
                     ""
                 };
                 let chromium_embedder = !fg
-                    && tokio::task::spawn_blocking(move || {
-                        super::type_text::is_chromium_embedder(pid)
-                    })
-                    .await
-                    .unwrap_or(false);
+                    && spawn_blocking(move || super::type_text::is_chromium_embedder(pid))
+                        .await
+                        .unwrap_or(false);
                 let structured = delivered_structured(fg, chromium_embedder);
                 let note = if structured.get("escalation").is_some() {
                     format!(" {}", super::CHROMIUM_BACKGROUND_KEY_NOTE)

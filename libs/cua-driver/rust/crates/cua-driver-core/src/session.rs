@@ -28,8 +28,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use cua_driver_contract::CaptureScope;
-
 pub const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 
 type SessionEndHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
@@ -143,13 +141,11 @@ pub struct SessionStartObservation {
     pub revived: bool,
     pub transport: SessionTransport,
     pub client_kind: SessionClientKind,
-    pub capture_scope: CaptureScope,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionObservationState {
     pub ended: bool,
-    pub capture_scope: CaptureScope,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1376,17 +1372,6 @@ pub fn begin_tool_call_with_state(
         return None;
     }
 
-    let capture_scope = if is_start {
-        args.get("capture_scope")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default()
-    } else {
-        observed_state
-            .map(|state| state.capture_scope)
-            .or_else(|| crate::capture_scope::get_session(session_id).map(|state| state.policy))
-            .unwrap_or_default()
-    };
     let capture_modality = capture_modality_for(tool_name, args);
     if !is_end {
         if let Some(observer) = SESSION_OBSERVER.get() {
@@ -1401,7 +1386,6 @@ pub fn begin_tool_call_with_state(
                     revived,
                     transport,
                     client_kind,
-                    capture_scope,
                 },
             );
         }
@@ -1855,9 +1839,6 @@ pub fn retry_session_cleanup(session_id: &str) -> SessionCleanupReport {
         )
     };
 
-    // Part of the tracked cleanup, so a revival waiting on it cannot have
-    // its new capture policy cleared by this end.
-    crate::capture_scope::clear_session(session_id);
     let mut successes = Vec::new();
     let mut failures = Vec::new();
     let mut lifecycle = loop {
@@ -1990,19 +1971,15 @@ fn revoke_sessions_matching(keep: impl Fn(&str) -> bool) -> usize {
 /// otherwise an operator revocation could be bypassed by reusing the same
 /// public session label on another transport.
 pub fn forget_ended_sessions_with_prefix(prefix: &str) -> usize {
-    let forgotten = {
-        let mut lifecycle = lifecycle();
-        let before = lifecycle.episodes.len();
-        lifecycle
-            .episodes
-            .retain(|session, episode| !session.starts_with(prefix) || episode.live().is_some());
-        lifecycle
-            .closed_transports
-            .retain(|owner, _| !owner.starts_with(prefix));
-        before - lifecycle.episodes.len()
-    };
-    crate::capture_scope::clear_sessions_with_prefix(prefix);
-    forgotten
+    let mut lifecycle = lifecycle();
+    let before = lifecycle.episodes.len();
+    lifecycle
+        .episodes
+        .retain(|session, episode| !session.starts_with(prefix) || episode.live().is_some());
+    lifecycle
+        .closed_transports
+        .retain(|owner, _| !owner.starts_with(prefix));
+    before - lifecycle.episodes.len()
 }
 
 /// Whether `fire_session_end` has already run for this `session_id`. The
@@ -2949,7 +2926,6 @@ mod tests {
         drop(begin(released, owner_a).unwrap());
         for label in &explicit {
             drop(begin(label, owner_a).unwrap());
-            crate::capture_scope::bind_session(label, None).unwrap();
             assert!(end_session_for_owner(label, owner_a));
         }
         drop(begin(owner_b, owner_b).unwrap());
@@ -2989,11 +2965,6 @@ mod tests {
             assert!(is_session_ended(label), "{label}");
             assert!(!recreates_on_next_call(label, owner_b));
             assert_eq!(begin(label, owner_b).err(), Some(DispatchRefusal::Ended));
-            assert_eq!(
-                crate::capture_scope::bind_session(label, None).err(),
-                Some(crate::capture_scope::BindError::Ended)
-            );
-            assert!(crate::capture_scope::get_session(label).is_none());
         }
         // A's late call is still refused, since its ended labels name it.
         assert_eq!(
@@ -3777,7 +3748,7 @@ mod tests {
     }
 
     #[test]
-    fn a_revival_during_a_slow_end_keeps_its_capture_policy() {
+    fn a_revival_during_a_slow_end_stays_active() {
         let sid = "__cua_runtime_slow-end:named";
         let owner = "slow-end-owner";
         let start = || {
@@ -3806,13 +3777,12 @@ mod tests {
         let end = std::thread::spawn(|| end_session(sid));
         entered_rx.recv().unwrap();
         // The end is waiting on a cursor reader; a revival in that window
-        // runs the cleanup itself and then binds its new policy.
+        // runs the cleanup itself before activating the new episode.
         assert_eq!(start(), Ok(true));
-        crate::capture_scope::bind_session(sid, Some(CaptureScope::Desktop)).unwrap();
         release_tx.send(()).unwrap();
         end.join().unwrap();
 
-        assert!(crate::capture_scope::get_session(sid).is_some());
+        assert!(has_session_activity(sid));
         drop(reader);
         end_session(sid);
     }
@@ -4018,7 +3988,7 @@ mod tests {
         let explicit = "test-observer-explicit-IJ90";
         begin_tool_call(
             "start_session",
-            &serde_json::json!({"session": explicit, "capture_scope": "desktop"}),
+            &serde_json::json!({"session": explicit}),
             true,
             SessionTransport::McpStdio,
             SessionClientKind::Mcp,
@@ -4067,10 +4037,7 @@ mod tests {
             true,
             SessionTransport::Daemon,
             SessionClientKind::Direct,
-            Some(SessionObservationState {
-                ended: false,
-                capture_scope: CaptureScope::Window,
-            }),
+            Some(SessionObservationState { ended: false }),
         )
         .unwrap();
 
@@ -4080,7 +4047,6 @@ mod tests {
                 && observation.declaration == SessionDeclaration::StartSession
                 && !observation.revived
                 && observation.client_kind == SessionClientKind::Mcp
-                && observation.capture_scope == CaptureScope::Desktop
         }));
         assert!(starts.iter().any(|(id, observation)| {
             id == idle
@@ -4093,7 +4059,6 @@ mod tests {
         assert!(starts.iter().any(|(id, observation)| {
             id == runtime_owned
                 && observation.declaration == SessionDeclaration::ImplicitFirstAction
-                && observation.capture_scope == CaptureScope::Window
         }));
         drop(starts);
 

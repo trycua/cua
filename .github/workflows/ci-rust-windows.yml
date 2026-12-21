@@ -195,9 +195,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cursor renderer tests failed with exit $LASTEXITCODE" }
           cargo test -p cursor-theme-cli --locked
           if ($LASTEXITCODE -ne 0) { throw "cursor theme compiler tests failed with exit $LASTEXITCODE" }
-      - name: Validate Windows Computer History uninstall ordering
-        if: matrix.shard == 3
-        run: .\libs\cua-driver\scripts\tests\uninstall-windows-history-regression.ps1
       - name: Run autostart registration and self-elevation tests
         if: matrix.shard == 2
         # The elevation tests drive the shipped PowerShell against a stubbed

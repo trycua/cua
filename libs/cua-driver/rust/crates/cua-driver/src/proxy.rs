@@ -12,13 +12,13 @@
 //! private service explicitly. The MCP client never sees that ownership
 //! boundary — it receives the same JSON-RPC envelope.
 //!
-//! Why this lives in `cua-driver` and not `mcp-server`:
-//!   `cua_driver_core::server` defines the shared JSON-RPC protocol. The
-//!   proxy speaks that protocol on the client side, while the server side is the daemon's
-//!   line-delimited JSON UDS protocol, owned by `crate::serve`.
-//!   Putting the proxy here avoids `mcp-server → cua-driver` reverse
-//!   coupling.
+//! v1 carries requests, replies and events on one connection. The
+//! unversioned control socket + one-shot calls below only support released
+//! daemons. Neither path retries a possibly executed tool call.
 
+pub(crate) mod stream;
+
+use cua_driver_core::ipc::lanes::{Client, Surface};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -81,18 +81,7 @@ pub async fn run_direct(
             }
             Ok(request) if request.is_notification() => continue,
             Ok(request) => {
-                let admission = protocol_session.validate(&request).and_then(|era| {
-                    if request.method == "tools/call" {
-                        mcp_wire::validate_tool_call(
-                            &request,
-                            request.id.clone().unwrap_or_default(),
-                            era,
-                            &sdk.tools_list(),
-                        )?;
-                    }
-                    Ok(era)
-                });
-                if let Err(response) = admission {
+                if let Err(response) = protocol_session.validate(&request) {
                     writer
                         .write_all(serde_json::to_string(&response)?.as_bytes())
                         .await?;
@@ -122,6 +111,12 @@ pub async fn run_direct(
     }
 
     sdk.shutdown().await.map_err(anyhow::Error::msg)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Registry {
+    Mcp { text_only: bool },
+    Cli,
 }
 
 /// The canonical registry behind one stdio connection. Every request gets
@@ -162,9 +157,15 @@ impl DirectTransport {
     pub async fn call(&self, mut request: Request, text_only: bool) -> Response {
         let sdk = &self.sdk;
         if text_only {
-            cua_driver_core::text_only::prepare_tool_call(&mut request, &sdk.tools_list());
+            cua_driver_core::text_only::prepare_tool_call(&mut request, sdk.inventory());
         }
         apply_direct_session_identity(&mut request, &self.session);
+        let id = request.id.clone().unwrap_or_default();
+        let admitted = match cua_driver_core::server::admit_request(request, id, sdk.as_ref()) {
+            Ok(admitted) => admitted,
+            Err(response) => return response,
+        };
+        let request = admitted.request();
         let session_context = request.tool_call().ok().and_then(|call| {
             sdk.begin_tool_call(
                 &call.name,
@@ -174,18 +175,11 @@ impl DirectTransport {
             )
         });
         let timer = tool_observation_timer(
-            &request,
+            request,
             |name| sdk.is_known_tool(name),
             StdioExecutionPath::DirectDaemon,
         );
-        let id = request.id.clone().unwrap_or(serde_json::Value::Null);
-        let mut response = cua_driver_core::server::handle_request_with_transport_session(
-            request,
-            id,
-            sdk.as_ref(),
-            &self.session,
-        )
-        .await;
+        let mut response = admitted.dispatch(Some(&self.session)).await;
         if text_only {
             cua_driver_core::text_only::strip_images(&mut response);
         }
@@ -197,6 +191,73 @@ impl DirectTransport {
             observe_proxy_tool_completed(outcome);
         }
         response
+    }
+
+    /// The daemon owns admission, tool observations, the session and all
+    /// authorization. No client-supplied identity can reach the dispatcher.
+    pub(crate) async fn daemon_call(&self, mut request: Request, registry: Registry) -> Response {
+        let text_only = matches!(registry, Registry::Mcp { text_only: true });
+        let id = request.id.clone().unwrap_or_default();
+        let inventory = self.sdk.inventory();
+        if text_only {
+            cua_driver_core::text_only::prepare_tool_call(&mut request, inventory);
+        }
+        let Ok(mut call) = request.tool_call() else {
+            return Response::error(id, -32602, "Invalid tool call");
+        };
+        cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
+        let cli = matches!(registry, Registry::Cli);
+        // Match released CLI ownership: explicit labels persist across
+        // processes, anonymous calls have a disposable connection owner.
+        let named = cli
+            && call
+                .args
+                .get("session")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| !name.is_empty() && name != "default");
+        let owner = if named { "cli-explicit" } else { &self.session };
+        let result = crate::serve::invoke_daemon_tool(
+            &self.sdk,
+            DaemonRequest {
+                method: "call".into(),
+                name: Some(call.name.clone()),
+                args: Some(call.args),
+                session_id: Some(owner.to_owned()),
+                observation_origin: Some(if cli {
+                    ToolObservationOrigin::Direct
+                } else {
+                    ToolObservationOrigin::McpProxy
+                }),
+                client_kind: cli.then_some(cua_driver_core::daemon::DaemonClientKind::Cli),
+            },
+        )
+        .await;
+        if cli {
+            // DirectTransport::drop owns anonymous cleanup. An ordinary
+            // CLI exits after its receipt, but a persistent caller can use
+            // more than one command without hitting its own tombstone.
+            return if result.ok {
+                Response::ok(id, result.result.unwrap_or_default())
+            } else {
+                Response::error(
+                    id,
+                    i64::from(result.exit_code.unwrap_or(1)),
+                    result.error.unwrap_or_default(),
+                )
+            };
+        }
+        let mut reply = proxy_tool_result_response(
+            id,
+            daemon_response_to_tool_result(
+                &call.name,
+                result,
+                proxy_output_schema(inventory, &call.name),
+            ),
+        );
+        if text_only {
+            cua_driver_core::text_only::strip_images(&mut reply);
+        }
+        reply
     }
 }
 
@@ -238,18 +299,7 @@ pub(crate) fn stamp_direct_session_identity(
     );
 }
 
-/// Run the MCP stdio proxy. Reads JSON-RPC lines from stdin, forwards
-/// the body of each `tools/list` / `tools/call` to the daemon at
-/// `socket_path`, and writes the daemon's response back as a proper
-/// JSON-RPC envelope.
-///
-/// Implements the core protocol's EOF, parse-error, notification, and
-/// response rules while forwarding method dispatch to the daemon.
-///
-/// Fails fast if the daemon isn't reachable, so MCP clients see a
-/// clear startup error instead of a "successful" handshake that
-/// advertises zero tools and then errors on every call. Matches
-/// Swift `makeProxy`'s `fetchProxyToolList` pre-check.
+/// Select the session protocol before forwarding any action.
 pub async fn run_proxy(
     socket_path: String,
     text_only: bool,
@@ -259,6 +309,11 @@ pub async fn run_proxy(
     check_compatibility(&socket_path).await?;
     if crate::mcp_envelope::configured()? {
         return crate::mcp_envelope::proxy(&socket_path).await;
+    }
+
+    let surface = Surface::Tools { text_only };
+    if let Some(client) = Client::connect(&socket_path, surface).await? {
+        return stream::relay(&socket_path, surface, client, grants).await;
     }
 
     let session = DaemonSession::open(&socket_path).await?;
@@ -465,6 +520,7 @@ where
                 let mut response = handle_proxy_request(
                     req,
                     id,
+                    era,
                     socket_path,
                     cached_tools_list,
                     session_id,
@@ -505,9 +561,6 @@ where
 }
 
 fn proxy_knows_tool(cached_tools_list: &serde_json::Value, name: &str) -> bool {
-    if name == "type_text_chars" || cua_driver_core::tool::renamed_tool(name).is_some() {
-        return true;
-    }
     cached_tools_list
         .get("tools")
         .and_then(serde_json::Value::as_array)
@@ -736,11 +789,6 @@ fn fetch_tools_list_from_daemon(
                 "capabilities": capabilities,
                 "risk": risk,
             });
-            if let Some(deprecated) = t.get("deprecated") {
-                tool.as_object_mut()
-                    .expect("MCP tool entry is an object")
-                    .insert("deprecated".into(), deprecated.clone());
-            }
             // Do not derive a new schema when an older daemon omitted it:
             // mixed-version proxies must advertise only the result contract
             // that the executing daemon actually owns.
@@ -798,17 +846,7 @@ fn proxy_output_schema<'a>(
     let tools = tools.get("tools")?.as_array()?;
     tools
         .iter()
-        .find(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(name))
-        .or_else(|| {
-            let current = if name == "type_text_chars" {
-                Some("type_text")
-            } else {
-                cua_driver_core::tool::renamed_tool(name)
-            }?;
-            tools
-                .iter()
-                .find(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(current))
-        })?
+        .find(|tool| tool.get("name").and_then(serde_json::Value::as_str) == Some(name))?
         .get("outputSchema")
 }
 
@@ -840,18 +878,12 @@ fn daemon_owns_tool_observation(result: &serde_json::Value) -> bool {
 async fn handle_proxy_request(
     req: Request,
     id: serde_json::Value,
+    era: mcp_wire::ProtocolEra,
     socket_path: &str,
     cached_tools_list: &Arc<serde_json::Value>,
     session_id: &str,
     daemon_observes_tool_calls: bool,
 ) -> Response {
-    let era = match mcp_wire::classify_request(&req) {
-        Ok(era) => era,
-        Err(response) => return response,
-    };
-    if let Err(response) = mcp_wire::validate_tool_call(&req, id.clone(), era, cached_tools_list) {
-        return response;
-    }
     let method = req.method.clone();
     let response = if let Some(response) = mcp_wire::handle_metadata_request(&req, id.clone()) {
         response
@@ -1296,6 +1328,7 @@ mod tests {
         let response = handle_proxy_request(
             request,
             serde_json::json!(19),
+            mcp_wire::ProtocolEra::Legacy,
             socket.to_str().unwrap(),
             &cached_tools,
             "refusal-test-session",
@@ -1657,10 +1690,6 @@ mod tests {
             ]
         });
         assert!(proxy_knows_tool(&cached, "click"));
-        assert!(
-            proxy_knows_tool(&cached, "type_text_chars"),
-            "deprecated alias stays bounded/known"
-        );
         assert!(!proxy_knows_tool(&cached, "click/private-user-value"));
         assert!(!proxy_knows_tool(&cached, ""));
     }

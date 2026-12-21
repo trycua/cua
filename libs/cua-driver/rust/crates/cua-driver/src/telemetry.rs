@@ -398,7 +398,6 @@ pub fn inspect_event(event_name: &str) -> Result<Value, String> {
             ("concurrent_sessions_bucket", Value::String("1".into())),
             ("entry_transport", Value::String("mcp_stdio".into())),
             ("client_kind", Value::String("mcp".into())),
-            ("capture_scope", Value::String("auto".into())),
             ("execution_mode", Value::String(execution_mode().into())),
         ]),
         event::AGENT_SESSION_ENDED => bounded_properties(&[
@@ -422,7 +421,6 @@ pub fn inspect_event(event_name: &str) -> Result<Value, String> {
             ("multi_cursor_bucket", Value::String("1".into())),
             ("observed_multiple_transports", Value::Bool(false)),
             ("client_kind", Value::String("mcp".into())),
-            ("capture_scope", Value::String("auto".into())),
             ("execution_mode", Value::String(execution_mode().into())),
         ]),
         event::PERMISSIONS_GATE_STARTED => bounded_properties(&[
@@ -518,7 +516,6 @@ struct AgentSessionState {
     started: std::time::Instant,
     entry_transport: Transport,
     client_kind: cua_driver_core::session::SessionClientKind,
-    capture_scope: cua_driver_core::CaptureScope,
     transport_bits: u8,
     tool_count: u64,
     computer_action_count: u64,
@@ -539,13 +536,11 @@ impl AgentSessionState {
     fn new(
         entry_transport: Transport,
         client_kind: cua_driver_core::session::SessionClientKind,
-        capture_scope: cua_driver_core::CaptureScope,
     ) -> Self {
         Self {
             started: std::time::Instant::now(),
             entry_transport,
             client_kind,
-            capture_scope,
             transport_bits: transport_bit(entry_transport),
             tool_count: 0,
             computer_action_count: 0,
@@ -570,9 +565,6 @@ impl AgentSessionState {
         capture_modality: Option<cua_driver_core::session::CaptureModality>,
         outcome: &cua_driver_core::server::ToolCompletionObservation,
     ) {
-        if is_history_tool(&outcome.tool_name) {
-            return;
-        }
         self.transport_bits |= transport_bit(transport);
         self.used_window_modality |= matches!(
             capture_modality,
@@ -621,10 +613,7 @@ impl AgentSessionState {
                 | "set_agent_cursor_badge"
                 | "get_agent_cursor_state"
         );
-        self.used_recording |= matches!(
-            tool_name,
-            "start_recording" | "stop_recording" | "replay_trajectory"
-        );
+        self.used_recording |= matches!(tool_name, "start_recording" | "stop_recording");
         self.used_config_write |= tool_name == "set_config";
     }
 
@@ -712,10 +701,6 @@ impl AgentSessionState {
                 "client_kind",
                 Value::String(self.client_kind.as_str().into()),
             ),
-            (
-                "capture_scope",
-                Value::String(capture_scope(self.capture_scope).into()),
-            ),
             ("execution_mode", Value::String(execution_mode().into())),
         ])
     }
@@ -736,14 +721,6 @@ fn session_transport(transport: cua_driver_core::session::SessionTransport) -> T
         cua_driver_core::session::SessionTransport::Daemon => Transport::Daemon,
         cua_driver_core::session::SessionTransport::McpStdio => Transport::McpStdio,
         cua_driver_core::session::SessionTransport::McpHttp => Transport::McpHttp,
-    }
-}
-
-fn capture_scope(scope: cua_driver_core::CaptureScope) -> &'static str {
-    match scope {
-        cua_driver_core::CaptureScope::Auto => "auto",
-        cua_driver_core::CaptureScope::Window => "window",
-        cua_driver_core::CaptureScope::Desktop => "desktop",
     }
 }
 
@@ -817,11 +794,7 @@ impl cua_driver_core::session::SessionObserver for TelemetryObserver {
             }
             sessions.insert(
                 session_id.to_owned(),
-                AgentSessionState::new(
-                    transport,
-                    observation.client_kind,
-                    observation.capture_scope,
-                ),
+                AgentSessionState::new(transport, observation.client_kind),
             );
             sessions.len()
         };
@@ -844,10 +817,6 @@ impl cua_driver_core::session::SessionObserver for TelemetryObserver {
                 (
                     "client_kind",
                     Value::String(observation.client_kind.as_str().into()),
-                ),
-                (
-                    "capture_scope",
-                    Value::String(capture_scope(observation.capture_scope).into()),
                 ),
                 ("execution_mode", Value::String(execution_mode().into())),
             ]),
@@ -983,9 +952,6 @@ pub(crate) fn capture_tool_completed(
     outcome: cua_driver_core::server::ToolCompletionObservation,
     transport: Transport,
 ) {
-    if is_history_tool(&outcome.tool_name) {
-        return;
-    }
     let is_first_value_candidate =
         outcome.computer_action && outcome.success && !outcome.refusal_code.is_refusal();
     if !is_enabled() || !should_capture_tool_completion(Instant::now(), is_first_value_candidate) {
@@ -997,10 +963,6 @@ pub(crate) fn capture_tool_completed(
         Value::String(execution_mode().into()),
     );
     capture_bounded(event::MCP_TOOL_COMPLETED, properties, transport);
-}
-
-fn is_history_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "history_status" | "history_query")
 }
 
 #[derive(Debug)]
@@ -1798,7 +1760,6 @@ pub(crate) fn capture_cli_completed(
         "stop" => "stop",
         "status" => "status",
         "recording" => "recording",
-        "history" => "history",
         "dump_docs" => "dump_docs",
         "update" => "update",
         "check_update" => "check_update",
@@ -1955,7 +1916,6 @@ fn fixed_cli_command(command: &str) -> &'static str {
         "stop" => "stop",
         "status" => "status",
         "recording" => "recording",
-        "history" => "history",
         "dump_docs" => "dump_docs",
         "update" => "update",
         "check_update" => "check_update",
@@ -1972,10 +1932,6 @@ fn fixed_cli_command(command: &str) -> &'static str {
 }
 
 fn fixed_tool_name(tool_name: &str) -> String {
-    if tool_name == "type_text_chars" {
-        return "type_text".into();
-    }
-    let tool_name = cua_driver_core::tool::renamed_tool(tool_name).unwrap_or(tool_name);
     if cua_driver_core::tool::default_capabilities_for(tool_name).is_empty() {
         "other".into()
     } else {
@@ -1994,18 +1950,6 @@ fn fixed_cli_operation(command: &str, operation: &str) -> &'static str {
             "stop" => "stop",
             "status" => "status",
             "render" => "render",
-            _ => "other",
-        },
-        "history" => match operation {
-            "enable" => "enable",
-            "disable" => "disable",
-            "pause" => "pause",
-            "resume" => "resume",
-            "status" => "status",
-            "flush" => "flush",
-            "list" => "list",
-            "show" => "show",
-            "delete" => "delete",
             _ => "other",
         },
         "permissions" => match operation {
@@ -3244,7 +3188,6 @@ mod tests {
         let mut state = AgentSessionState::new(
             Transport::McpStdio,
             cua_driver_core::session::SessionClientKind::PythonSdk,
-            cua_driver_core::CaptureScope::Auto,
         );
         state.started = std::time::Instant::now() - Duration::from_secs(75);
         state.observe(
@@ -3306,7 +3249,6 @@ mod tests {
         assert_eq!(properties["client_kind"], "python_sdk");
         assert_eq!(properties["used_window_modality"], true);
         assert_eq!(properties["used_desktop_modality"], true);
-        assert_eq!(properties["capture_scope"], "auto");
 
         let serialized = serde_json::to_string(&properties)
             .unwrap()
@@ -3326,41 +3268,6 @@ mod tests {
                 "aggregate contains {forbidden}: {serialized}"
             );
         }
-    }
-
-    #[test]
-    fn history_reads_do_not_change_tool_or_agent_session_telemetry() {
-        use cua_driver_core::server::{
-            DurationBucket, OutputSizeBucket, OutputType, ToolCompletionObservation, ToolErrorClass,
-        };
-        let mut state = AgentSessionState::new(
-            Transport::McpStdio,
-            cua_driver_core::session::SessionClientKind::PythonSdk,
-            cua_driver_core::CaptureScope::Auto,
-        );
-        for tool_name in ["history_status", "history_query"] {
-            assert!(is_history_tool(tool_name));
-            state.observe(
-                Transport::McpHttp,
-                false,
-                Some(cua_driver_core::session::CaptureModality::Desktop),
-                &ToolCompletionObservation {
-                    tool_name: tool_name.into(),
-                    operation: cua_driver_core::server::ToolOperation::NotApplicable,
-                    computer_action: false,
-                    success: true,
-                    error_class: ToolErrorClass::None,
-                    refusal_code: cua_driver_core::server::ToolRefusalCode::None,
-                    duration_bucket: DurationBucket::Under10Ms,
-                    output_type: OutputType::Text,
-                    output_size_bucket: OutputSizeBucket::Under1KiB,
-                },
-            );
-        }
-        assert_eq!(state.tool_count, 0);
-        assert_eq!(state.transport_bits, transport_bit(Transport::McpStdio));
-        assert!(!state.used_desktop_modality);
-        assert!(!state.had_successful_tool);
     }
 
     #[test]
@@ -3393,7 +3300,6 @@ mod tests {
         let mut state = AgentSessionState::new(
             Transport::McpStdio,
             cua_driver_core::session::SessionClientKind::Mcp,
-            cua_driver_core::CaptureScope::Window,
         );
         state.observe(Transport::McpStdio, true, None, &outcome);
         let session_properties =
@@ -3429,7 +3335,6 @@ mod tests {
             let mut state = AgentSessionState::new(
                 Transport::McpStdio,
                 cua_driver_core::session::SessionClientKind::Mcp,
-                cua_driver_core::CaptureScope::Window,
             );
             state.observe(
                 Transport::McpStdio,
@@ -3501,7 +3406,6 @@ mod tests {
                     revived: false,
                     transport: SessionTransport::McpStdio,
                     client_kind: cua_driver_core::session::SessionClientKind::Mcp,
-                    capture_scope: cua_driver_core::CaptureScope::Auto,
                 },
             );
             capture_tool_completed(
@@ -3603,7 +3507,6 @@ mod tests {
     #[test]
     fn cli_tool_names_are_fixed_and_content_free() {
         assert_eq!(fixed_tool_name("click"), "click");
-        assert_eq!(fixed_tool_name("type_text_chars"), "type_text");
         assert_eq!(fixed_tool_name("../../private/secret"), "other");
         assert_eq!(fixed_tool_name("https://example.com/private"), "other");
     }
@@ -3612,9 +3515,6 @@ mod tests {
     fn cli_operations_and_client_kinds_are_revalidated_in_the_worker() {
         assert_eq!(fixed_cli_operation("recording", "start"), "start");
         assert_eq!(fixed_cli_operation("recording", "/private/path"), "other");
-        assert_eq!(fixed_cli_command("history"), "history");
-        assert_eq!(fixed_cli_operation("history", "query-secret"), "other");
-        assert_eq!(fixed_cli_operation("history", "show"), "show");
         assert_eq!(fixed_cli_operation("doctor", "start"), "not_applicable");
         assert_eq!(
             fixed_cli_client_kind("mcp_config", "claude_code"),

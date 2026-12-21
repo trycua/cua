@@ -1781,18 +1781,186 @@ mod hyprland_frame_tests {
             None
         );
     }
+
+    fn kwin_window(xid: u64, title: &str, app_name: &str) -> crate::x11::WindowInfo {
+        crate::x11::WindowInfo {
+            xid,
+            pid: Some(42),
+            app_name: app_name.into(),
+            title: title.into(),
+            is_on_screen: true,
+            z_index: Some(0),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }
+    }
+
+    #[test]
+    fn kwin_correlates_unique_title_and_single_window_qt_suffix() {
+        let first = kwin_window(0xE000_0001, "Alpha", "kate");
+        let second = kwin_window(0xE000_0002, "Beta", "kate");
+        let owned = [&first, &second];
+        let frames = [(0, "frame", "Alpha"), (1, "frame", "Beta")];
+        assert_eq!(correlate_kwin_frame(&frames, &owned, first.xid, 2), Some(0));
+        assert_eq!(
+            correlate_kwin_frame(&frames, &owned, second.xid, 2),
+            Some(1)
+        );
+
+        // Single Qt top-level may omit the desktop application suffix.
+        for sep in [" — ", " -- "] {
+            let qt = kwin_window(0xE000_0003, &format!("Document{sep}kate"), "kate");
+            assert_eq!(
+                correlate_kwin_frame(&[(0, "frame", "Document")], &[&qt], qt.xid, 1),
+                Some(0)
+            );
+            // Suffix form is rejected if another window or seed exists, or if
+            // the app suffix does not match.
+            assert_eq!(
+                correlate_kwin_frame(&[(0, "frame", "Document")], &[&qt], qt.xid, 2),
+                None
+            );
+            assert_eq!(
+                correlate_kwin_frame(&[(0, "frame", "Document")], &[&qt, &second], qt.xid, 1),
+                None
+            );
+            let wrong_app = kwin_window(0xE000_0004, &format!("Document{sep}other"), "kate");
+            assert_eq!(
+                correlate_kwin_frame(&[(0, "frame", "Document")], &[&wrong_app], wrong_app.xid, 1),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn kwin_withholds_ambiguous_untitled_or_non_window_frames() {
+        let dup_a = kwin_window(0xE000_0001, "Same", "kate");
+        let dup_b = kwin_window(0xE000_0002, "Same", "kate");
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "frame", "Same")], &[&dup_a, &dup_b], dup_a.xid, 1),
+            None
+        );
+
+        let untitled = kwin_window(0xE000_0003, "   ", "kate");
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "frame", "")], &[&untitled], untitled.xid, 1),
+            None
+        );
+
+        let single = kwin_window(0xE000_0004, "Unique", "kate");
+        // Two matching AT-SPI frames are ambiguous.
+        assert_eq!(
+            correlate_kwin_frame(
+                &[(0, "frame", "Unique"), (1, "panel", "Unique")],
+                &[&single],
+                single.xid,
+                2,
+            ),
+            None
+        );
+        // Non-window roles (e.g., menu / tooltip) are ignored.
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "menu", "Unique")], &[&single], single.xid, 1),
+            None
+        );
+        // Qt filler/panel top-levels are accepted.
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "filler", "Unique")], &[&single], single.xid, 1),
+            Some(0)
+        );
+    }
+}
+
+fn is_kwin_window_role(role: &str) -> bool {
+    matches!(
+        role,
+        "frame" | "window" | "dialog" | "alert" | "file chooser" | "filler" | "panel"
+    )
+}
+
+/// Correlate a KWin top-level window against AT-SPI top-level `(ordinal, role, name)`
+/// entries by unique title. A single Qt top-level may omit the desktop application
+/// suffix (`" — <app_name>"` or `" -- <app_name>"`).
+fn correlate_kwin_frame(
+    frames: &[(usize, &str, &str)],
+    owned: &[&crate::x11::WindowInfo],
+    xid: u64,
+    seed_count: usize,
+) -> Option<usize> {
+    let target = owned.iter().find(|w| w.xid == xid)?;
+    let title = target.title.trim();
+    if title.is_empty() || owned.iter().filter(|w| w.title.trim() == title).count() != 1 {
+        return None;
+    }
+    let single = owned.len() == 1 && seed_count == 1;
+    let mut found = None;
+    for &(ordinal, role, name) in frames {
+        if !is_kwin_window_role(role) {
+            continue;
+        }
+        // A single Qt top-level may omit the desktop application suffix.
+        let name = name.trim();
+        if name == title
+            || (single
+                && !name.is_empty()
+                && title.strip_prefix(name).is_some_and(|tail| {
+                    [" — ", " -- "]
+                        .iter()
+                        .any(|sep| tail.strip_prefix(sep) == Some(target.app_name.as_str()))
+                }))
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(ordinal);
+        }
+    }
+    found
 }
 
 /// Resolve native window `xid` to the ordinal of the application top-level that
 /// renders it, or `None` when that cannot be proven. `None` means the walk stays
-/// application-wide: callers that merely want a tree carry on, and callers that
-/// need window identity must refuse.
+/// application-wide except on KWin, which withholds ambiguous trees: callers
+/// that merely want a tree carry on, and callers that need window identity must
+/// refuse.
 async fn resolve_window_frame(
     conn: &AccessibilityConnection,
     pid: u32,
     xid: u64,
     seeds: &[RawObjectRef],
 ) -> Option<usize> {
+    if crate::wayland::is_kwin_window(xid) {
+        use crate::wayland::kwin_capture;
+        // Plasma gives exact window IDs, but Qt may expose client-local frames.
+        // Match a unique title on both sides instead of guessing by position.
+        if kwin_capture::popup_owner(xid).is_some() {
+            return None;
+        }
+        let windows = bounded_blocking(kwin_capture::list_windows).await?.ok()?;
+        let owned: Vec<_> = windows.iter().filter(|w| w.pid == Some(pid)).collect();
+        let target = owned.iter().find(|w| w.xid == xid)?;
+        let title = target.title.trim();
+        if title.is_empty() || owned.iter().filter(|w| w.title.trim() == title).count() != 1 {
+            return None;
+        }
+        let mut frames = Vec::new();
+        for (ordinal, oref) in seeds.iter().enumerate() {
+            let acc = call(accessible_for(conn, oref)).await?.ok()?;
+            let role = accessible_role_name(&acc).await?.ok()?;
+            if !is_kwin_window_role(&role) {
+                continue;
+            }
+            let name = call(acc.name()).await?.ok()?;
+            frames.push((ordinal, role, name));
+        }
+        let borrowed: Vec<_> = frames
+            .iter()
+            .map(|(ordinal, role, name)| (*ordinal, role.as_str(), name.as_str()))
+            .collect();
+        return correlate_kwin_frame(&borrowed, &owned, xid, seeds.len());
+    }
     let hyprland = crate::wayland::is_wayland() && crate::wayland::hyprland::is_session();
     // Before the single-root shortcut: niri may list a window whose root is
     // not exported yet, and the one root then belongs to another window.
@@ -2082,6 +2250,13 @@ async fn collect_visited_bounded_opts<'a>(
     } else {
         resolve_window_frame(conn, pid, xid, &seeds).await
     };
+    if scoped_frame.is_none() && crate::wayland::is_kwin_window(xid) {
+        return Ok(Some(Collected {
+            visited: Vec::new(),
+            scoped_frame: None,
+            truncation: None,
+        }));
+    }
     // Wake the application once, then settle each window once. A concurrent
     // walk of the same pid or window waits for these, within half its own
     // budget, instead of walking a tree that is still empty.

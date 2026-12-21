@@ -143,10 +143,6 @@ impl Tool for PressKeyTool {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let token = match prove_token_element(pid, &resolved, "press_key").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
-        };
         let resolved_element_index = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element { element_index, .. } => {
                 Some(*element_index)
@@ -207,15 +203,19 @@ impl Tool for PressKeyTool {
                 }
             }
         };
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
+        let token = match prove_token_element(pid, &resolved, "press_key").await {
+            Ok(token) => token,
+            Err(refusal) => return refusal,
+        };
 
         // ── px form: pixel-click to focus, then the key goes to the focused element ──
         // Reuses click's translation + delivery_mode; after it, deliver via the plain
         // background path (the focus-click already handled fronting when fg). Pass x,y
         // (no element_token) for Chromium/Electron surfaces the AX path can't focus.
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
-        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
-            return refusal;
-        }
         if isolated_hyprland_background(delivery) {
             if xid_opt.is_none() {
                 return isolated_hyprland_refusal(
@@ -417,10 +417,12 @@ impl Tool for PressKeyTool {
         // Foreground: GrabFocus the addressed element before the activation
         // transaction, as hotkey does. GTK presents the toplevel on GrabFocus,
         // and that restack inside the transaction would revoke its own proof.
-        if let Some(element) = token.clone().filter(|_| delivery.is_foreground()) {
+        if let Some(element) = token.as_ref().filter(|_| delivery.is_foreground()).cloned() {
             let element_index = element.index;
-            let focused =
-                tokio::task::spawn_blocking(move || crate::atspi::focus_token(pid, &element)).await;
+            let focused = spawn_blocking_bounded("press_key", foreground_budget(1), move || {
+                crate::atspi::focus_token(pid, &element)
+            })
+            .await;
             match focused {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => {

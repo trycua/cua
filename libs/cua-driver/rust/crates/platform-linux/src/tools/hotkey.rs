@@ -112,10 +112,6 @@ impl Tool for HotkeyTool {
             Ok(resolved) => resolved,
             Err(error) => return error,
         };
-        let token = match prove_token_element(pid, &resolved, "hotkey").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
-        };
         let resolved_element_index = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element { element_index, .. } => {
                 Some(*element_index)
@@ -178,6 +174,13 @@ impl Tool for HotkeyTool {
                 }
             }
         };
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
+        let token = match prove_token_element(pid, &resolved, "hotkey").await {
+            Ok(token) => token,
+            Err(refusal) => return refusal,
+        };
 
         // Parse keys array (preferred) or fall back to legacy key+modifiers.
         let (key, mods) = if let Some(arr) = args.get("keys").and_then(|v| v.as_array()) {
@@ -205,9 +208,6 @@ impl Tool for HotkeyTool {
         let mods_for_wayland = mods.clone();
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
 
-        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
-            return refusal;
-        }
         if isolated_hyprland_background(delivery) {
             if xid_opt.is_none() {
                 return isolated_hyprland_refusal(

@@ -58,10 +58,12 @@ What `standard` allows:
 
 Input that would land on a macOS security or consent prompt (an administrator
 password sheet, a privacy "would like to access" alert, an Accessibility or
-Gatekeeper warning) is refused with `security_prompt_protected` in `standard`
-and `bounded` mode; answering it is the user's call. Reading the prompt stays
-allowed. Only `unrestricted` mode lets input reach it, for disposable machines
-such as a VM being prepared unattended.
+Gatekeeper warning) or a Linux polkit authentication agent / desktop credential
+prompt (`polkit-gnome`, `polkit-kde`, `hyprpolkitagent`, `gcr-prompter`,
+`kwallet`, `pinentry`, `ssh-askpass`) is refused with
+`security_prompt_protected` in `standard` and `bounded` mode; answering it is
+the user's call. Reading the prompt stays allowed. Only `unrestricted` mode lets
+input reach it, for disposable machines such as a VM being prepared unattended.
 
 ### Without CLI flags
 

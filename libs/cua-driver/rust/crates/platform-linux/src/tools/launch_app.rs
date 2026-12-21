@@ -299,6 +299,17 @@ impl Tool for LaunchAppTool {
             return ToolResult::error("Provide at least one of: launch_path, name, or urls.");
         }
 
+        // X11 window managers activate a newly mapped window, which takes the
+        // user's focus. Record it before spawning so it can be put back, as the
+        // other background tools do.
+        let focus = if crate::wayland::is_wayland() {
+            None
+        } else {
+            tokio::task::spawn_blocking(crate::input::focus_guard::FocusSnapshot::capture)
+                .await
+                .ok()
+                .flatten()
+        };
         // Snapshot the top-levels before spawning so a window created by an
         // already-running service (D-Bus activation) can be told apart.
         let windows_before: std::collections::HashSet<u64> =
@@ -414,6 +425,14 @@ impl Tool for LaunchAppTool {
                     .unwrap_or_else(|_| LaunchedWindows::default());
                     let windows: Vec<Value> =
                         resolved.windows.iter().map(window_record_json).collect();
+                    let focus_guard = match focus {
+                        Some(snapshot) => {
+                            tokio::task::spawn_blocking(move || snapshot.restore_if_changed(None))
+                                .await
+                                .ok()
+                        }
+                        None => None,
+                    };
                     let mut text = message;
                     let mut structured = json!({
                         "pid": resolved.pid,
@@ -424,6 +443,9 @@ impl Tool for LaunchAppTool {
                         "windows": windows,
                         "launcher_pid": launcher_pid,
                     });
+                    if let Some(report) = focus_guard.filter(|report| report.changed) {
+                        structured["focus_restored"] = json!(report.restored);
+                    }
                     if resolved.handed_off {
                         match resolved.pid {
                             Some(pid) => {

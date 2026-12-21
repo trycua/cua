@@ -6,6 +6,7 @@ import dbus
 import json
 import os
 import sys
+import threading
 import time
 import tempfile
 
@@ -299,6 +300,183 @@ check(
     "14 click on Xwayland X while armed for X: reaches X",
     got == ["X click 1"] and st["dropped"] == 0,
     (got, st),
+)
+
+# delta-1 cases (ours, c3b barrier-before-disarm): CloseInput while armed is
+# the barrier — nothing the gated client has queued or sends afterwards may
+# reach any window; the close returns the arm's final counts; the latch ends
+# only with the closer's connection.
+activate("A")
+fresh()
+a = arm("A")
+drv.tap(30)  # passes before the close
+priv2 = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+closer2 = dbus.Interface(
+    priv2.get_object("org.cua.KWinTarget", "/org/cua/KWinTarget"),
+    "org.cua.KWinTarget",
+)
+closed = json.loads(str(closer2.CloseInput()))
+time.sleep(0.5)
+drv.tap(30)  # sent AFTER the close: the latch must hold it back
+got = log()
+check(
+    "15 close while armed: barrier holds post-close input, counts reported",
+    closed.get("closed") is True
+    and closed.get("passed", 0) >= 1  # press-count semantics: a tap counts 1 passed (releases pass silently)
+    and "drained" in closed
+    and got == ["A key a"],
+    (closed, got),
+)
+priv2.close()
+time.sleep(0.5)
+fresh()
+drv.tap(30)  # latch released with the closer: ungated, focused A gets it
+got = log()
+check(
+    "16 close latch ends with the closer's connection: ungated again",
+    got == ["A key a"],
+    (got,),
+)
+
+activate("A")
+fresh()
+arm("A")
+codes = list(range(30, 39))  # 9 taps (evdev QWERTY: a s d f g h j k l), ~120 ms apart
+sent = []
+stop = threading.Event()
+
+
+def send_burst():
+    for c in codes:
+        if stop.is_set():
+            return
+        drv.tap(c)
+        sent.append(c)
+        time.sleep(0.07)
+
+
+t = threading.Thread(target=send_burst)
+t.start()
+time.sleep(0.3)  # close mid-stream
+priv3 = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+closer3 = dbus.Interface(
+    priv3.get_object("org.cua.KWinTarget", "/org/cua/KWinTarget"),
+    "org.cua.KWinTarget",
+)
+closed = json.loads(str(closer3.CloseInput()))
+t.join()
+stop.set()
+time.sleep(0.5)
+got = log()
+landed = [g.split()[-1] for g in got]
+codes_ch = {30: "a", 31: "s", 32: "d", 33: "f", 34: "g", 35: "h", 36: "j", 37: "k", 38: "l"}
+expected_prefix = [codes_ch[c] for c in sent[: len(landed)]]
+k = len(landed)
+check(
+    "17 close mid-delivery: landed keys are an ordered prefix, tail held back",
+    closed.get("closed") is True
+    and closed.get("drained") is True
+    and 0 < k < len(sent)
+    and landed == expected_prefix
+    and closed.get("dropped", 0) >= len(sent) - k,  # press-count semantics: held-back presses
+    (closed, landed, sent),
+)
+priv3.close()
+time.sleep(0.3)
+
+# delta-1.1 case (ours): the arm owner disconnects mid-closing. The close
+# owns the drain through the owner's death — counts + an honest owner_left
+# marker in the reply — and the close latch holds the gated client's
+# post-death events back until the closer's own connection ends.
+activate("A")
+fresh()
+priv4 = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+owner4 = dbus.Interface(
+    priv4.get_object("org.cua.KWinTarget", "/org/cua/KWinTarget"),
+    "org.cua.KWinTarget",
+)
+json.loads(str(owner4.ArmInput(win("A")["uuid"], "cua-driver 4242")))
+codes18 = list(range(30, 36))  # 6 taps, ~120 ms apart
+sent18 = []
+
+
+def send_burst18():
+    for c in codes18:
+        drv.tap(c)
+        sent18.append(c)
+        time.sleep(0.07)
+
+
+t18 = threading.Thread(target=send_burst18)
+t18.start()
+time.sleep(0.25)  # close mid-stream
+priv5 = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+closer5 = dbus.Interface(
+    priv5.get_object("org.cua.KWinTarget", "/org/cua/KWinTarget"),
+    "org.cua.KWinTarget",
+)
+# The owner must die WHILE CloseInput's drain owns the arm — the call
+# blocks on the server, so close the owner's connection from a timer.
+t_owner = threading.Timer(0.15, priv4.close)
+t_owner.start()
+closed18 = json.loads(str(closer5.CloseInput()))
+t_owner.join()
+t18.join()
+time.sleep(0.5)
+got = log()
+landed = [g.split()[-1] for g in got]
+drv.tap(30)  # the client outlives its arm's owner: the latch must hold it
+time.sleep(0.4)
+held = log()
+priv5.close()  # the closer leaves: the latch ends
+time.sleep(0.4)
+fresh()
+drv.tap(30)
+released = log()
+check(
+    "18 owner dies mid-closing: close owns the drain, latch holds until the closer leaves",
+    closed18.get("closed") is True
+    and closed18.get("owner_left") is True
+    and closed18.get("drained") is True
+    and 0 < len(landed) < len(sent18)
+    and held == got  # raw lines vs raw lines (landed is the char extract)
+    and released == ["A key a"],
+    (closed18, landed, sent18, held, released),
+)
+
+# delta-1.3 case (ours): an arm that has seen NO events closes promptly —
+# one quiet window, not the 15 s cap — with drained=true honestly earned,
+# zero counts, and the latch holding post-close input until the closer ends.
+activate("A")
+fresh()
+a19 = arm("A")
+priv6 = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+closer6 = dbus.Interface(
+    priv6.get_object("org.cua.KWinTarget", "/org/cua/KWinTarget"),
+    "org.cua.KWinTarget",
+)
+t0 = time.monotonic()
+closed19 = json.loads(str(closer6.CloseInput()))
+dur19 = time.monotonic() - t0
+time.sleep(0.4)
+drv.tap(30)  # post-close: the latch must hold it
+time.sleep(0.4)
+held19 = log()
+priv6.close()
+time.sleep(0.4)
+fresh()
+drv.tap(30)
+released19 = log()
+check(
+    "19 idle arm closes after one quiet window, not the cap",
+    closed19.get("closed") is True
+    and closed19.get("drained") is True
+    and closed19.get("passed", -1) == 0
+    and closed19.get("dropped", -1) == 0
+    and dur19 < 5.0  # one quiet window (~360 ms floor), far under the 15 s cap
+    and held19 == []
+    and released19 == ["A key a"],
+    (closed19, round(dur19, 3), held19, released19),
 )
 print("gate suite", sum(results), "/", len(results))
 if not all(results):

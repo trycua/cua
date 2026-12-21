@@ -932,7 +932,7 @@ impl Tool for GetWindowStateTool {
         // not a promise. Old consumers ignore the extra field.
         // A display-only frame cannot ground input, so skip the input probe:
         // previews poll several times a second.
-        if !display_only {
+        if !display_only && (observation_only || view.retains_background_input(&structured)) {
             let capture_available = screenshot_dims.is_some();
             let report = tokio::task::spawn_blocking(move || {
                 let facts = crate::ax::exact_target::gather_background_facts(pid, window_id, None);

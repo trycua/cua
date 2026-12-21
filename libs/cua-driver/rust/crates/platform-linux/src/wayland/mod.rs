@@ -1323,6 +1323,9 @@ impl WindowRoute {
                 kwin_capture::capture(xid, pid)
                     .map_err(|error| {
                         tracing::debug!("KWin window capture refused: {error:#}");
+                        if error.is::<kwin_capture::WindowMinimized>() {
+                            return error;
+                        }
                         surface_identity_unproven(xid, "KWin could not capture this exact window")
                     })
                     .into()

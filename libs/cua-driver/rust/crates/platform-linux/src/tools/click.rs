@@ -1443,22 +1443,20 @@ impl Tool for ClickTool {
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
             }
-            // A KWin handle is not an X11 id, so the pointer fallback below
-            // can't address it. KWin input goes only through the foreground
-            // pixel click, under the KWin input gate.
-            if let Some(xid) = xid_hint {
-                let kwin = tokio::task::spawn_blocking(move || crate::wayland::is_kwin_window(xid));
-                if let Ok(true) = kwin.await {
-                    if !delivery.is_foreground() {
-                        return crate::input::delivery::background_unavailable_error(
-                            crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-                        );
-                    }
+            if crate::wayland::is_wayland() {
+                if !modifiers.is_empty() {
                     return input_error_result(anyhow::anyhow!(
-                        "foreground_unavailable: an element click on KWin window {xid} has no \
-                         pointer fallback; click the element's pixel with x and y instead"
+                        "modified element clicks are unavailable on native Wayland: the pointer route cannot carry keyboard modifier state"
                     ));
                 }
+                if !delivery.is_foreground() {
+                    return crate::input::delivery::background_unavailable_error(
+                        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
+                    );
+                }
+                return input_error_result(anyhow::anyhow!(
+                    "foreground_unavailable: this Wayland element has no pointer fallback. Use invoke_menu for a menu command or click a verified pixel with x and y."
+                ));
             }
 
             // The AX route was unavailable. Fall back to a real MPX pointer
@@ -1469,23 +1467,14 @@ impl Tool for ClickTool {
                 "element click",
                 foreground_budget(0),
                 move || -> anyhow::Result<PointerRoute> {
-                    // Refuse before resolving coordinates: the refusal does not
-                    // depend on where the element is, and a window without
-                    // compositor geometry must not turn it into a lookup error.
                     let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                    if crate::wayland::is_wayland() && !modifier_refs.is_empty() {
-                        anyhow::bail!(
-                            "modified element clicks are unavailable on native Wayland: \
-                         the pointer route cannot carry keyboard modifier state"
-                        );
-                    }
                     let (xid2, lx, ly) = checked_element_local_coords(pid, &token, xid_hint)?;
                     // An explicit X11 foreground request needs the real XTest path
                     // even for a plain click. Some native widgets (notably GTK
                     // selectable rows) expose bounds but no AT-SPI Action and
                     // ignore a targeted XSendEvent; limiting XTest to modified
                     // clicks made those rows addressable but not selectable.
-                    if delivery.is_foreground() && !crate::wayland::is_wayland() {
+                    if delivery.is_foreground() {
                         let (_, sx, sy) = placement
                             .ok_or_else(|| anyhow::anyhow!("element screen bounds unavailable"))?;
                         crate::interaction::with_x11_foreground(
@@ -1507,7 +1496,7 @@ impl Tool for ClickTool {
                         })
                     } else {
                         let click = || {
-                            if modifier_refs.is_empty() && !crate::wayland::is_wayland() {
+                            if modifier_refs.is_empty() {
                                 x11_pixel_click_no_focus_steal(
                                     &cursor_id_for_fallback,
                                     xid2,
@@ -1528,11 +1517,7 @@ impl Tool for ClickTool {
                                 .map(|()| PointerRoute::Synthetic)
                             }
                         };
-                        if crate::wayland::is_wayland() {
-                            click()
-                        } else {
-                            x11_background_click(pid, click)
-                        }
+                        x11_background_click(pid, click)
                     }
                 },
             )

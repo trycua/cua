@@ -5,9 +5,10 @@ The native KWin capture adapter uses Plasma window-management UUIDs and
 `org.kde.KWin.ScreenShot2.CaptureWindow` with that UUID and checks the returned
 `windowId`. It does not crop the active desktop or activate the target.
 
-`bring_to_front` and `invoke_menu` are the calls that change focus. They activate
-the exact UUID through Plasma window management and confirm the window's state
-from KWin, and they send no global input afterwards.
+`bring_to_front` and foreground `invoke_menu` activate the exact UUID through
+Plasma window management and confirm the window's state from KWin. Background
+`invoke_menu` uses the command's published AT-SPI action directly and refuses
+when it would need to open a menu.
 
 The optional Cua KWin helper is not required for this capture path. The adapter
 alone does not enable KWin raw keyboard or pointer input; the helper's input
@@ -121,8 +122,18 @@ activate an absent Activity Manager service.
 
 If Plasma window management is unavailable, discovery retains the existing
 helper/AT-SPI fallbacks. Those fallback IDs are not KWin UUIDs and do not become
-eligible for native KWin capture. A native capture error does not fall back to
-an unrelated desktop crop: it returns `surface_identity_unproven`.
+eligible for native KWin capture. The driver never substitutes a desktop crop.
+
+KWin can keep the last rendered image while a minimized window's controls
+change. If KWin reports the window minimized before or after a capture,
+`get_window_state` returns `screenshot_frame_valid:false` and
+`screenshot_error.code:"window_minimized"`. The accessibility tree remains
+available. A screenshot-only request fails without publishing an image or
+capture ID. Restore the window before relying on pixels.
+
+When one process publishes multiple windows or AT-SPI trees, the driver
+requires a unique match between the KWin caption and an accessible frame name. Two
+indistinguishable windows can still be captured independently by UUID.
 
 Captures exclude the pointer and window shadow, include decorations, and use
 logical resolution to match the reported window coordinate frame. KWin can return
@@ -167,7 +178,8 @@ cargo test -p cua-driver-e2e --test kwin_native_capture_test --locked -- \
 This manual test creates two fullscreen windows with identical PID and title
 but different solid colors. Both screenshots must retain their own color,
 including the covered window. It checks repeated capture, logical dimensions,
-owner mismatch, closure, resize, stable IDs and minimized visibility. Run it
+owner mismatch, closure, resize, stable IDs, ambiguous accessibility trees,
+background menu delivery without raising the window, and refusal of stale minimized captures. Run it
 at scale 1 and scale 2. It also checks exact refusal codes for raw foreground
 input and semantic-click pointer fallback without dispatching to X11, that none
 of them raises the covered window, and that `bring_to_front` refuses a wrong owner

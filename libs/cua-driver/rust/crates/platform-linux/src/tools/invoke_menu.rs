@@ -190,9 +190,9 @@ impl Tool for InvokeMenuTool {
             return menu_refusal("invoke_menu: window_id does not belong to pid".into());
         }
 
-        if !crate::wayland::is_wayland() && !delivery.is_foreground() {
+        if !delivery.is_foreground() {
             let outcome = cua_driver_core::desktop_state::spawn_blocking(move || {
-                crate::input::focus_guard::guarded(Some(pid), || {
+                let invoke = || {
                     crate::atspi::native::invoke_menu_path_in(
                         pid,
                         window_id,
@@ -200,7 +200,12 @@ impl Tool for InvokeMenuTool {
                         crate::atspi::native::MenuOpening::Forbidden,
                     )
                     .and_then(require_menu_reply)
-                })
+                };
+                if crate::wayland::is_wayland() {
+                    invoke().map(|value| (value, None))
+                } else {
+                    crate::input::focus_guard::guarded(Some(pid), invoke)
+                }
             })
             .await;
             return match outcome {

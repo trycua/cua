@@ -518,6 +518,23 @@ async fn capture_pid(
         .context("KWin popup ownership no longer verified")
 }
 
+fn minimized(properties: &Properties) -> anyhow::Result<bool> {
+    Ok(bool::try_from(
+        properties
+            .get("minimized")
+            .context("KWin omitted minimized")?,
+    )?)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The KWin window is minimized and its last image may be stale.")]
+pub(crate) struct WindowMinimized;
+
+fn require_unminimized(properties: &Properties) -> anyhow::Result<()> {
+    ensure!(!minimized(properties)?, WindowMinimized);
+    Ok(())
+}
+
 pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
     let (uuids, stacking) = window_snapshot(Connection::connect_to_env()?)?;
     let pids = window_pids(Connection::connect_to_env()?, &uuids)?;
@@ -562,11 +579,6 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
                     .context("KWin omitted desktops")?
                     .try_clone()?,
             )?;
-            let minimized = bool::try_from(
-                properties
-                    .get("minimized")
-                    .context("KWin omitted minimized")?,
-            )?;
             let xid = {
                 let mut registry = ids()
                     .lock()
@@ -580,7 +592,7 @@ pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
                 pid: owning_pid(&properties, pids.get(&uuid).copied()).ok(),
                 app_name: text(&properties, "resourceClass")?.to_owned(),
                 title: text(&properties, "caption")?.to_owned(),
-                is_on_screen: !minimized
+                is_on_screen: !minimized(&properties)?
                     && width > 0
                     && height > 0
                     && (desktops.is_empty() || desktops.contains(&desktop))
@@ -758,6 +770,7 @@ pub fn capture(window_id: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
             pid.is_none_or(|pid| pid == actual_pid),
             "KWin window PID mismatch"
         );
+        require_unminimized(&before)?;
         let (result, mut reader) = request_image(
             &connection,
             &owner,
@@ -791,6 +804,7 @@ pub fn capture(window_id: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
                     == actual_pid,
             "KWin window changed during capture"
         );
+        require_unminimized(&after)?;
         let (width, height) = logical_size(
             (number(&result, "width")?, number(&result, "height")?),
             coordinate(&result, "scale")?,
@@ -974,6 +988,23 @@ fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_minimized_window_cannot_supply_a_current_frame() {
+        let state = |value: bool| Properties::from([("minimized".into(), value.into())]);
+        assert!(require_unminimized(&state(false)).is_ok());
+        assert!(require_unminimized(&state(true))
+            .unwrap_err()
+            .is::<WindowMinimized>());
+        for invalid in [
+            Properties::new(),
+            Properties::from([("minimized".into(), 0u32.into())]),
+        ] {
+            assert!(!require_unminimized(&invalid)
+                .unwrap_err()
+                .is::<WindowMinimized>());
+        }
+    }
 
     #[test]
     fn a_window_capture_is_delivered_in_the_window_frame() {

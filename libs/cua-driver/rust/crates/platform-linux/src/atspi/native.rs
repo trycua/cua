@@ -1026,7 +1026,81 @@ impl<T> ApplicationSelection<T> {
 /// answers it, that was a second full CALL_TIMEOUT.
 struct ResolvedApp<'a> {
     app: AccessibleProxy<'a>,
-    children: Option<Vec<atspi::ObjectRefOwned>>,
+    children: Option<Vec<RawObjectRef>>,
+    scoped_frame: Option<usize>,
+}
+
+const REGISTRATION_WINDOW_TAG: u64 = 1 << 52;
+
+fn is_registration_window(xid: u64) -> bool {
+    (REGISTRATION_WINDOW_TAG..2 * REGISTRATION_WINDOW_TAG).contains(&xid)
+}
+
+fn registration_window_id(pid: u32, bus: &str, frame: &RawObjectRef) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut key = DefaultHasher::new();
+    (pid, bus, &frame.name, &frame.path).hash(&mut key);
+    REGISTRATION_WINDOW_TAG | (key.finish() & (REGISTRATION_WINDOW_TAG - 1))
+}
+
+fn unique_match<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn registered_frames<'a>(
+    apps: &'a [ResolvedApp<'_>],
+) -> impl Iterator<Item = (usize, usize, &'a str, &'a RawObjectRef)> {
+    apps.iter().enumerate().flat_map(|(app_index, app)| {
+        let bus = app.app.inner().destination().as_str();
+        app.children
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(move |(ordinal, frame)| (app_index, ordinal, bus, frame))
+    })
+}
+
+fn registration_frame(pid: u32, xid: u64, apps: &[ResolvedApp<'_>]) -> Option<(usize, usize)> {
+    unique_match(
+        registered_frames(apps).filter_map(|(index, ordinal, bus, frame)| {
+            (registration_window_id(pid, bus, frame) == xid).then_some((index, ordinal))
+        }),
+    )
+}
+
+fn is_window_role(role: &str) -> bool {
+    matches!(
+        role,
+        "frame" | "window" | "dialog" | "alert" | "file chooser"
+    )
+}
+
+async fn registered_window(
+    conn: &AccessibilityConnection,
+    pid: u32,
+    xid: u64,
+    apps: &[ResolvedApp<'_>],
+) -> Option<(usize, usize)> {
+    if is_registration_window(xid) {
+        return registration_frame(pid, xid, apps);
+    }
+    let (locations, seeds): (Vec<_>, Vec<_>) = registered_frames(apps)
+        .map(|(index, ordinal, _, frame)| ((index, ordinal), frame.clone()))
+        .unzip();
+    let matched = resolve_window_frame(conn, pid, xid, &seeds).await?;
+    locations.get(matched).copied()
+}
+
+async fn application_frames(app: &AccessibleProxy<'_>) -> Option<Vec<RawObjectRef>> {
+    let children = call(app.get_children()).await?.ok()?;
+    Some(
+        children
+            .iter()
+            .filter_map(RawObjectRef::from_atspi)
+            .collect(),
+    )
 }
 
 /// Locate the application accessible whose backing process is `pid`.
@@ -1034,7 +1108,7 @@ async fn app_for_pid<'a>(
     conn: &'a AccessibilityConnection,
     pid: u32,
 ) -> Result<Option<AccessibleProxy<'a>>> {
-    Ok(resolve_app_for_pid(conn, pid).await?.map(|r| r.app))
+    Ok(resolve_app_for_pid(conn, pid, 0).await?.map(|r| r.app))
 }
 
 /// Best-effort executable/process name for `pid`, read from `/proc/<pid>/comm`
@@ -1050,6 +1124,7 @@ fn process_name(pid: u32) -> Option<String> {
 async fn resolve_app_for_pid<'a>(
     conn: &'a AccessibilityConnection,
     pid: u32,
+    xid: u64,
 ) -> Result<Option<ResolvedApp<'a>>> {
     let zconn = conn.connection();
     // Every AT-SPI round-trip below can block on an app whose main loop isn't
@@ -1125,20 +1200,35 @@ async fn resolve_app_for_pid<'a>(
                 continue;
             }
         };
-        let children = match call(app.get_children()).await {
-            Some(Ok(children)) => Some(children),
-            Some(Err(error)) => {
-                dlog!("  get_children failed for pid {pid}: {error:#}");
-                None
-            }
-            None => {
-                dlog!("  get_children timed out for pid {pid}");
-                None
-            }
-        };
+        let children = application_frames(&app).await;
         let has_children = children.as_ref().is_some_and(|c| !c.is_empty());
         dlog!("  matching app has_children={has_children}");
-        selection.consider_matching(ResolvedApp { app, children }, has_children);
+        selection.consider_matching(
+            ResolvedApp {
+                app,
+                children,
+                scoped_frame: None,
+            },
+            has_children,
+        );
+    }
+    if xid != 0
+        && crate::wayland::is_wayland()
+        && (is_registration_window(xid)
+            || (selection.populated.len() > 1 && crate::wayland::kwin_capture::listed(xid)))
+    {
+        let count = selection.populated.len();
+        if count == 0 {
+            return Ok(None);
+        }
+        let Some((app_index, ordinal)) =
+            registered_window(conn, pid, xid, &selection.populated).await
+        else {
+            anyhow::bail!("window_scope_unproven: window {xid} does not identify a unique frame among {count} AT-SPI applications for pid {pid}");
+        };
+        let mut selected = selection.populated.swap_remove(app_index);
+        selected.scoped_frame = Some(ordinal);
+        return Ok(Some(selected));
     }
     match selection.into_selected() {
         Ok(Some(app)) => Ok(Some(app)),
@@ -1175,11 +1265,12 @@ async fn resolve_app_for_pid<'a>(
                 Some(Ok(app)) => app,
                 _ => return Ok(None),
             };
-            let children = match call(app.get_children()).await {
-                Some(Ok(children)) => Some(children),
-                _ => None,
-            };
-            Ok(Some(ResolvedApp { app, children }))
+            let children = application_frames(&app).await;
+            Ok(Some(ResolvedApp {
+                app,
+                children,
+                scoped_frame: None,
+            }))
         }
         Err(count) => Err(anyhow!(
             "ambiguous AT-SPI application selection for pid {pid}: \
@@ -2147,10 +2238,7 @@ async fn resolve_window_frame(
         for (ordinal, oref) in seeds.iter().enumerate() {
             let acc = call(accessible_for(conn, oref)).await?.ok()?;
             let role = accessible_role_name(&acc).await?.ok()?;
-            if !matches!(
-                role.as_str(),
-                "frame" | "window" | "dialog" | "alert" | "file chooser"
-            ) {
+            if !is_window_role(&role) {
                 continue;
             }
             let title = call(acc.name()).await?.ok()?;
@@ -2189,6 +2277,11 @@ async fn resolve_window_frame(
             correlate_hyprland_frame(&frames, &clients, target)
         };
     }
+    if crate::wayland::is_wayland() && !crate::wayland::shell_helper::gnome_shell_session() {
+        if let Some(ordinal) = (0..seeds.len()).find(|&i| accessibility_window_id(pid, i) == xid) {
+            return Some(ordinal);
+        }
+    }
     if seeds.len() == 1 {
         // One top-level: on X11, and on compositors without a GNOME Shell,
         // the caller's window is the only thing this application could be
@@ -2202,6 +2295,9 @@ async fn resolve_window_frame(
         if proven {
             return Some(0);
         }
+    }
+    if crate::wayland::is_wayland() {
+        return None;
     }
     // A popup menu / popover is an override-redirect window the WM's client
     // list never carries: describe it from the server directly, and let it
@@ -2226,10 +2322,7 @@ async fn resolve_window_frame(
             Some(Ok(role)) => role,
             _ => continue,
         };
-        let real_window = matches!(
-            role.as_str(),
-            "frame" | "window" | "dialog" | "alert" | "file chooser"
-        );
+        let real_window = is_window_role(&role);
         let popup_toplevel = matches!(role.as_str(), "window" | "menu" | "popup menu");
         if !(real_window || (popup && popup_toplevel)) {
             continue;
@@ -2297,7 +2390,8 @@ async fn collect_visited_bounded_opts<'a>(
     let ResolvedApp {
         app,
         children: probed,
-    } = match resolve_app_for_pid(conn, pid).await? {
+        scoped_frame: registered_frame,
+    } = match resolve_app_for_pid(conn, pid, xid).await? {
         Some(a) => a,
         None => {
             if deadline_passed() {
@@ -2323,26 +2417,11 @@ async fn collect_visited_bounded_opts<'a>(
     // chrome. `frame_ordinal` is the seed's position in `get_children()` order
     // and is likewise inherited, so every node carries the identity of the
     // top-level window it belongs to.
-    let (seeds, app_answered): (Vec<RawObjectRef>, bool) = match probed {
-        Some(children) => (
-            children
-                .iter()
-                .filter_map(RawObjectRef::from_atspi)
-                .collect(),
-            true,
-        ),
-        None => match call(app.get_children()).await {
-            Some(Ok(children)) => (
-                children
-                    .iter()
-                    .filter_map(RawObjectRef::from_atspi)
-                    .collect(),
-                true,
-            ),
-            _ => (Vec::new(), false),
-        },
+    let seeds = match probed {
+        Some(seeds) => Some(seeds),
+        None => application_frames(&app).await,
     };
-    if !app_answered {
+    let Some(seeds) = seeds else {
         // The application registered with AT-SPI but never answered
         // `GetChildren`: LibreOffice with its bridge half-initialised, or a
         // modal-grabbed app. Report it as unresponsive rather than as an
@@ -2366,14 +2445,14 @@ async fn collect_visited_bounded_opts<'a>(
             }
         });
         return Ok(Some(unresponsive_collected()));
-    }
+    };
 
     // Resolve which seed is the caller's window before walking, from the same
     // child list the walk is about to seed from. Re-reading `get_children()`
     // later could observe a different window set, and an ordinal resolved
     // against one list but applied to another names the wrong window.
-    let scoped_frame = if xid == 0 {
-        None
+    let scoped_frame = if registered_frame.is_some() || xid == 0 {
+        registered_frame
     } else {
         resolve_window_frame(conn, pid, xid, &seeds).await
     };
@@ -2391,7 +2470,7 @@ async fn collect_visited_bounded_opts<'a>(
         name: app.inner().destination().to_string(),
         path: app.inner().path().to_string(),
     };
-    let mut woken = wake_once(pid, || {
+    let mut woken = wake_once(pid, &app_ref.name, || {
         let (zconn, app_ref) = (zconn.clone(), app_ref.clone());
         async move {
             let _ = tokio::time::timeout(
@@ -3726,17 +3805,17 @@ fn still_unresponsive(pid: u32) -> bool {
 /// return a flag that turns true once it is answered or timed out. A walk
 /// whose budget runs out first leaves the wake in flight for the next walk
 /// instead of sending it again.
-fn wake_once<F>(pid: u32, wake: impl FnOnce() -> F) -> tokio::sync::watch::Receiver<bool>
+fn wake_once<F>(pid: u32, bus: &str, wake: impl FnOnce() -> F) -> tokio::sync::watch::Receiver<bool>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    static WAKES: OnceLock<Mutex<HashMap<u32, tokio::sync::watch::Receiver<bool>>>> =
-        OnceLock::new();
+    type Wakes = HashMap<(u32, String), tokio::sync::watch::Receiver<bool>>;
+    static WAKES: OnceLock<Mutex<Wakes>> = OnceLock::new();
     WAKES
         .get_or_init(Default::default)
         .lock()
         .unwrap()
-        .entry(pid)
+        .entry((pid, bus.to_owned()))
         .or_insert_with(|| {
             let (done, woken) = tokio::sync::watch::channel(false);
             let wake = wake();
@@ -4041,6 +4120,8 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo>
                 _ => return Ok(Vec::new()),
             };
             let mut out: Vec<WindowInfo> = Vec::new();
+            let mut registrations = Vec::new();
+            let mut counts = HashMap::<u32, usize>::new();
             for app_ref in apps {
                 // Skip apps that can't answer the pid query (modal-grabbed) and
                 // apps that don't match the filter.
@@ -4053,6 +4134,10 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo>
                         continue;
                     }
                 }
+                *counts.entry(cpid).or_default() += 1;
+                registrations.push((cpid, app_ref));
+            }
+            for (cpid, app_ref) in registrations {
                 let app_ref = match RawObjectRef::from_atspi(&app_ref) {
                     Some(app_ref) => app_ref,
                     None => continue,
@@ -4083,10 +4168,7 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo>
                         .await
                         .and_then(|r| r.ok())
                         .unwrap_or_default();
-                    if !matches!(
-                        role.as_str(),
-                        "frame" | "window" | "dialog" | "alert" | "file chooser"
-                    ) {
+                    if !is_window_role(&role) {
                         continue;
                     }
                     let title = call(frame.name())
@@ -4119,8 +4201,11 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo>
                         Some((observed_x, observed_y)),
                     )
                     .unwrap_or((observed_x, observed_y));
-                    // Stable, non-zero, unique per (pid, frame ordinal).
-                    let xid = accessibility_window_id(cpid, i);
+                    let xid = if counts[&cpid] > 1 && crate::wayland::is_wayland() {
+                        registration_window_id(cpid, &app_ref.name, &frame_ref)
+                    } else {
+                        accessibility_window_id(cpid, i)
+                    };
                     let z_index = z_index_from_stacking(&stacking, cpid, &title);
                     out.push(WindowInfo {
                         xid,
@@ -4153,6 +4238,15 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo>
                     });
                 }
             }
+            let framed: HashSet<_> = out
+                .iter()
+                .filter_map(|window| window.pid.filter(|&pid| window.xid != u64::from(pid)))
+                .collect();
+            out.retain(|window| {
+                !window
+                    .pid
+                    .is_some_and(|pid| window.xid == u64::from(pid) && framed.contains(&pid))
+            });
             Ok::<_, anyhow::Error>(out)
         };
         match tokio::time::timeout(OP_TIMEOUT, work).await {
@@ -4778,7 +4872,7 @@ fn screen_to_window_coords(xid: u64, screen_x: i32, screen_y: i32) -> Option<(i3
     use x11rb::rust_connection::RustConnection;
 
     let (conn, _) = RustConnection::connect(None).ok()?;
-    let window = xid as u32;
+    let window = u32::try_from(xid).ok()?;
 
     // Get window geometry to find its screen position.
     let geom = conn.get_geometry(window).ok()?.reply().ok()?;
@@ -5080,17 +5174,8 @@ fn resolve_menu_segment(
 ) -> Result<Option<usize>> {
     let depth = path.len() - 1;
     let mut matches = exact_menu_path_matches(visited, path);
-    if matches.len() > 1 {
-        if let Some(scope) = scoped_frame {
-            let scoped: Vec<usize> = matches
-                .iter()
-                .copied()
-                .filter(|index| visited[*index].frame_ordinal == scope)
-                .collect();
-            if !scoped.is_empty() {
-                matches = scoped;
-            }
-        }
+    if let Some(scope) = scoped_frame {
+        matches.retain(|&index| visited[index].frame_ordinal == scope);
     }
     if matches.len() > 1 {
         matches = dedupe_menu_matches(visited, matches);
@@ -5178,9 +5263,19 @@ pub fn invoke_menu_path_in(
     bounded(
         async {
             let conn = shared_connection().await?;
-            let collected = collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
-                .await?
-                .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+            let walk = || async {
+                let collected =
+                    collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
+                        .await?
+                        .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+                if crate::wayland::is_wayland() && xid != 0 && collected.scoped_frame.is_none() {
+                    anyhow::bail!(
+                        "window_scope_unproven: cannot associate the menu with window {xid}"
+                    );
+                }
+                Ok::<_, anyhow::Error>(collected)
+            };
+            let collected = walk().await?;
             let last = path.len() - 1;
             match resolve_menu_segment(&collected.visited, collected.scoped_frame, path)? {
                 Some(index) => {
@@ -5228,10 +5323,7 @@ pub fn invoke_menu_path_in(
             }
             drop(collected);
             for depth in 0..path.len() {
-                let collected =
-                    collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
-                        .await?
-                        .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+                let collected = walk().await?;
                 let index = resolve_menu_segment(
                     &collected.visited,
                     collected.scoped_frame,
@@ -5780,6 +5872,52 @@ mod input_dispatch_tests {
             accessible_role_name(&acc).await
         });
         assert_eq!(role.unwrap().unwrap(), atspi::Role::Button.name());
+    }
+
+    #[test]
+    fn a_frame_handle_survives_reordering_but_never_selects_another_registration() {
+        use super::{registration_frame, registration_window_id, RawObjectRef, ResolvedApp};
+        let Some((_bus, _service, client)) = fake_accessible(Default::default()) else {
+            return;
+        };
+        let pid = 123;
+        let frame = |bus: &str, path: &str| RawObjectRef {
+            name: bus.into(),
+            path: path.into(),
+        };
+        let make_app = |bus: &'static str| ResolvedApp {
+            app: runtime()
+                .block_on(
+                    atspi::proxy::accessible::AccessibleProxy::builder(&client)
+                        .destination(bus)
+                        .unwrap()
+                        .path(PATH)
+                        .unwrap()
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build(),
+                )
+                .unwrap(),
+            children: Some(vec![frame(bus, PATH), frame(bus, GET_ROLE_ONLY)]),
+            scoped_frame: None,
+        };
+        let mut apps = [make_app(":1.21"), make_app(":1.22")];
+        let id = registration_window_id(pid, ":1.21", &frame(":1.21", PATH));
+        assert!(super::is_registration_window(id));
+        assert!(id < 1 << 53);
+        assert!(!super::is_registration_window(
+            super::accessibility_window_id(pid, 0)
+        ));
+        for a in 0..2 {
+            for b in 0..2 {
+                assert_eq!(registration_frame(pid, id, &apps), Some((a, b)));
+                assert_eq!(registration_frame(pid + 1, id, &apps), None);
+                apps[a].children.as_mut().unwrap().reverse();
+            }
+            apps.reverse();
+        }
+        assert_eq!(registration_frame(pid, id, &apps[1..]), None);
+        apps[1] = make_app(":1.21");
+        assert_eq!(registration_frame(pid, id, &apps), None);
     }
 
     fn landed(error: &anyhow::Error) -> bool {
@@ -6436,21 +6574,23 @@ pub fn perform_action_at_point_in(
         INPUT_QUERY_BUDGET,
         async {
             let conn = shared_connection().await?;
-            let Some(app) = app_for_pid(conn, pid).await? else {
+            let Some(ResolvedApp {
+                app,
+                children,
+                scoped_frame,
+            }) = resolve_app_for_pid(conn, pid, xid).await?
+            else {
                 return Ok(None);
             };
-            let seeds: Vec<RawObjectRef> = match call(app.get_children()).await {
-                Some(Ok(children)) => children
-                    .into_iter()
-                    .filter_map(|child| RawObjectRef::from_atspi(&child))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let scoped = if xid == 0 {
-                None
+            let seeds = children.unwrap_or_default();
+            let scoped = if scoped_frame.is_some() || xid == 0 {
+                scoped_frame
             } else {
                 resolve_window_frame(conn, pid, xid, &seeds).await
             };
+            if scoped.is_none() && requires_frame_identity(xid) {
+                return Ok(None);
+            }
             // The toolkit's `Window` coordinate frame is not always the X11
             // client window the caller's pixels are relative to: VCL
             // (LibreOffice) measures from the WM frame, title bar included,
@@ -6459,7 +6599,9 @@ pub fn perform_action_at_point_in(
             let (hit_x, hit_y) = match scoped {
                 Some(ordinal) => {
                     let frame_origin = decoration_frame_origin(conn, &app, &seeds[ordinal]).await;
-                    let client_origin = x11_window_origin(xid);
+                    let client_origin = (!crate::wayland::is_wayland())
+                        .then(|| x11_window_origin(xid))
+                        .flatten();
                     at_point_toolkit_coords((win_x, win_y), client_origin, frame_origin)
                 }
                 None => (win_x, win_y),
@@ -8668,8 +8810,8 @@ pub(crate) fn x11_window_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
 
+    let window = u32::try_from(xid).ok()?;
     let (conn, _) = RustConnection::connect(None).ok()?;
-    let window = xid as u32;
     let geom = conn.get_geometry(window).ok()?.reply().ok()?;
     let trans = conn
         .translate_coordinates(window, geom.root, 0, 0)
@@ -8689,7 +8831,7 @@ fn x11_top_level_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
     use x11rb::rust_connection::RustConnection;
 
     let (conn, _) = RustConnection::connect(None).ok()?;
-    let mut window = xid as u32;
+    let mut window = u32::try_from(xid).ok()?;
     loop {
         let tree = conn.query_tree(window).ok()?.reply().ok()?;
         if tree.parent == tree.root || tree.parent == x11rb::NONE {
@@ -8732,7 +8874,14 @@ fn gtk_frame_extents(xid: u64) -> Option<(i32, i32)> {
         return None;
     }
     let reply = conn
-        .get_property(false, xid as u32, atom, AtomEnum::CARDINAL, 0, 4)
+        .get_property(
+            false,
+            u32::try_from(xid).ok()?,
+            atom,
+            AtomEnum::CARDINAL,
+            0,
+            4,
+        )
         .ok()?
         .reply()
         .ok()?;
@@ -9296,9 +9445,13 @@ pub(crate) fn snapshot_binds_window(
     (trusted && window_scoped) || unscoped_walk_proven()
 }
 
+fn requires_frame_identity(xid: u64) -> bool {
+    is_registration_window(xid) || crate::wayland::kwin_capture::listed(xid)
+}
+
 pub fn snapshot_binds_window_for(pid: u32, xid: u64, window_scoped: bool, trusted: bool) -> bool {
     snapshot_binds_window(
-        crate::wayland::kwin_capture::listed(xid)
+        requires_frame_identity(xid)
             || crate::wayland::is_wayland()
                 && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session()),
         window_scoped,
@@ -9360,8 +9513,8 @@ pub(super) fn kwin_window_proof(
 /// KWin walks put the requested frame first. A stale identity must never be
 /// resolved by index in a differently ordered application-wide walk.
 pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Result<WindowProof> {
-    let kwin = crate::wayland::kwin_capture::listed(xid);
-    let shell_windows = if kwin {
+    let exact = requires_frame_identity(xid);
+    let shell_windows = if exact {
         None
     } else {
         if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
@@ -9385,7 +9538,7 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
             let element_frame = element.find(&visited).map(|v| v.frame_ordinal);
-            if kwin {
+            if exact {
                 return kwin_window_proof(element_frame, scoped_frame);
             }
             window_element_membership(element_frame, scoped_frame, || {
@@ -10844,6 +10997,13 @@ mod coord_tests {
     }
 
     #[test]
+    fn a_qt_split_button_does_not_activate_its_popup_or_take_focus() {
+        let actions = ["ShowMenu".into(), "SetFocus".into()];
+        assert_eq!(activation_index("button menu", &actions), None);
+        assert_eq!(activation_index("menu item", &["Press".into()]), Some(0));
+    }
+
+    #[test]
     fn a_text_view_action_list_has_no_activation_index() {
         let text_view: Vec<String> = [
             "buffer.delete-line",
@@ -10940,7 +11100,7 @@ mod budget_tests {
         };
         let walk = move |budget: Duration| {
             OP_DEADLINE.scope(tokio::time::Instant::now() + budget, async move {
-                let mut woken = wake_once(u32::MAX, slow_wake);
+                let mut woken = wake_once(u32::MAX, ":1.1", slow_wake);
                 let in_time = within_half_budget(woken.wait_for(|done| *done))
                     .await
                     .is_some();

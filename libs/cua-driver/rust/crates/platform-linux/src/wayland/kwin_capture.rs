@@ -314,6 +314,18 @@ pub(crate) fn popup_owner(window_id: u64) -> Option<String> {
         .map(|record| record.owner.clone())
 }
 
+#[cfg(test)]
+pub(crate) fn register_popup(uuid: &str) -> u64 {
+    let mut registry = ids().lock().unwrap();
+    let id = registry.id_for(uuid).unwrap();
+    let record = PopupRecord {
+        owner: "main".into(),
+        pid: 7,
+    };
+    registry.popup_owners.insert(id, record);
+    id
+}
+
 pub(crate) fn listed(window_id: u64) -> bool {
     ids()
         .lock()

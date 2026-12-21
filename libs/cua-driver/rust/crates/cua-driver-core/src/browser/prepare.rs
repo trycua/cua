@@ -1113,10 +1113,17 @@ fn prepare_profile(profile: &PrepareProfile) -> Result<PreparedProfile, BrowserR
     })
 }
 
+async fn is_security_prompt_open(platform: &Arc<dyn super::platform::BrowserPlatform>) -> bool {
+    let platform = Arc::clone(platform);
+    crate::desktop_state::spawn_blocking(move || platform.security_prompt_open())
+        .await
+        .unwrap_or(false)
+}
+
 async fn wait_for_spawned_endpoint(
     child: &mut dyn IsolatedBrowserProcess,
     profile: &Path,
-    security_prompt_open: &(dyn Fn() -> bool + Send + Sync),
+    platform: &Arc<dyn super::platform::BrowserPlatform>,
 ) -> Result<OwnedEndpoint, BrowserRefusal> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let port_file = profile.join("DevToolsActivePort");
@@ -1124,7 +1131,7 @@ async fn wait_for_spawned_endpoint(
     loop {
         // A browser waiting on a keychain prompt can sit there until the
         // timeout; stop as soon as the prompt shows instead.
-        if security_prompt_open() {
+        if is_security_prompt_open(platform).await {
             return Err(security_prompt_refusal(false));
         }
         if let Some(status) = child.try_wait().map_err(|error| {
@@ -1410,7 +1417,7 @@ impl BrowserEngine {
         self.isolated_launch_breaker.admit(Instant::now())?;
         // Never add a browser while an OS security prompt is waiting: each
         // launch that reads a keychain secret would stack another one.
-        if self.platform.security_prompt_open() {
+        if is_security_prompt_open(&self.platform).await {
             return Err(security_prompt_refusal(true));
         }
         let managed_extension_policy = self.platform.managed_extension_policy(&executable);
@@ -1448,28 +1455,27 @@ impl BrowserEngine {
                 return Err(error);
             }
         };
-        let platform = self.platform.clone();
-        let security_prompt_open = move || platform.security_prompt_open();
-        let launched = match wait_for_spawned_endpoint(
-            child.as_mut(),
-            &prepared_profile.path,
-            &security_prompt_open,
-        )
-        .await
-        {
-            Ok(endpoint) => attest_spawned_endpoint(self, i64::from(child.id()), endpoint)
+        let launched =
+            match wait_for_spawned_endpoint(child.as_mut(), &prepared_profile.path, &self.platform)
                 .await
-                .and_then(|endpoint| {
-                    // Chromium reads its keychain secret during startup; a
-                    // prompt that showed up just before DevTools answered
-                    // still stops this launch.
-                    match security_prompt_open() {
-                        true => Err(security_prompt_refusal(false)),
-                        false => Ok(endpoint),
+            {
+                Ok(endpoint) => {
+                    match attest_spawned_endpoint(self, i64::from(child.id()), endpoint).await {
+                        Ok(endpoint) => {
+                            // Chromium reads its keychain secret during startup; a
+                            // prompt that showed up just before DevTools answered
+                            // still stops this launch.
+                            if is_security_prompt_open(&self.platform).await {
+                                Err(security_prompt_refusal(false))
+                            } else {
+                                Ok(endpoint)
+                            }
+                        }
+                        Err(error) => Err(error),
                     }
-                }),
-            Err(error) => Err(error),
-        };
+                }
+                Err(error) => Err(error),
+            };
         let endpoint = match launched {
             Ok(endpoint) => {
                 self.isolated_launch_breaker.record_success();

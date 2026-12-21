@@ -80,7 +80,13 @@ fn is_a_client(active: &[Window], clients: &[Window]) -> Option<bool> {
 
 /// List top-level windows, optionally filtered by pid.
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
-    list_windows_inner(filter_pid).unwrap_or_default()
+    list_windows_checked(filter_pid).unwrap_or_default()
+}
+
+/// Fallible top-level window enumeration over X11, returning an error when
+/// connecting to the X server or querying its window list fails.
+pub fn list_windows_checked(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
+    list_windows_inner(filter_pid)
 }
 
 /// Launchers share the same native subscription as input. Only window

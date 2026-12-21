@@ -377,6 +377,7 @@ fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
                 anyhow::anyhow!("the exact Chromium remote-debugging consent action became stale")
             })?;
         let (center_x, center_y) = exact_button_center(&tree.bounds, index)?;
+        crate::security_prompt::refuse_active_prompt()?;
         if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
             crate::wayland::click_focused((center_x, center_y).into(), 1, 1)
         } else {

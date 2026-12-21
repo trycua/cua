@@ -62,8 +62,11 @@ Gatekeeper warning) or a Linux polkit authentication agent / desktop credential
 prompt (`polkit-gnome`, `polkit-kde`, `hyprpolkitagent`, `gcr-prompter`,
 `kwallet`, `pinentry`, `ssh-askpass`) is refused with
 `security_prompt_protected` in `standard` and `bounded` mode; answering it is
-the user's call. Reading the prompt stays allowed. Only `unrestricted` mode lets
-input reach it, for disposable machines such as a VM being prepared unattended.
+the user's call. On Linux, GNOME Shell's in-process polkit modal dialog and
+Wayland layer-shell prompts are not yet enumerated as separate toplevel windows,
+so they are not detected by this guard. Reading the prompt stays allowed. Only
+`unrestricted` mode lets input reach it, for disposable machines such as a VM
+being prepared unattended.
 
 ### Without CLI flags
 

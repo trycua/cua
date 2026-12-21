@@ -557,6 +557,15 @@ pub fn list_windows(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo> {
     native::list_windows(filter_pid)
 }
 
+/// Fallible AT-SPI top-level window enumeration, returning an error when the
+/// accessibility bus cannot be reached, its registry fails, or the walk times
+/// out.
+pub fn list_windows_checked(
+    filter_pid: Option<u32>,
+) -> anyhow::Result<Vec<crate::x11::WindowInfo>> {
+    native::list_windows_checked(filter_pid)
+}
+
 /// Resolve a window-local pixel to the actionable AT-SPI element at that point
 /// and perform its primary action — the no-focus-steal way to land a *pixel*
 /// click on toolkits (GTK) that drop synthetic X11 pointer events. Returns

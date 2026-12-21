@@ -787,7 +787,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
     }
 
     fn security_prompt_open(&self) -> bool {
-        crate::security_prompt::security_prompt_on_screen()
+        crate::security_prompt::credential_prompt_on_screen()
     }
 
     fn standalone_trusted_input_background_limitation(&self) -> Option<&'static str> {

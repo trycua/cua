@@ -335,13 +335,17 @@ fn dispatched(direct: bool, data: &Value) -> bool {
 // Translate only typed failures, never provider text or app content.
 fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
     if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
-        Some("background_unavailable. Only the host can grant foreground input.")
+        if step["tool"] == "click" {
+            Some("background_unavailable. Use set directly on a field or combo box. Only the host can grant foreground input.")
+        } else {
+            Some("background_unavailable. Only the host can grant foreground input.")
+        }
     } else if step["tool"] == "drag"
         && (code == Some("target_occluded") || step["code"] == "target_occluded")
     {
         Some("target_occluded. Choose an exposed path between the same controls. For a vertical drag, try another x within both rows.")
-    } else if step["tool"] == "set_value" && step["code"] == "set_value_unavailable" {
-        Some("No accessibility write route. In Chromium, click the field and type, or attach to the page.")
+    } else if code == Some("set_value_unavailable") || step["code"] == "set_value_unavailable" {
+        Some("No accessibility write route. Inspect the field first. For Chromium/Electron, type into the field or use an approved browser attachment.")
     } else if step["phase"] == "find" && step["code"] == "ambiguous" {
         Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
     } else {
@@ -371,14 +375,15 @@ fn failure_receipt(code: Option<&str>, step: &Value, fallback: &str) -> String {
     error.chars().take(1100).collect()
 }
 
-fn needs_edit_review(data: &Value) -> bool {
+fn needs_edit_review(data: &Value, effect: Option<ActionEffect>) -> bool {
     use cua_driver_contract::ActionCommit;
     let step = &data["steps"][0];
     step["tool"] == "set_value"
-        && matches!(
-            step["committed"].as_str().and_then(ActionCommit::from_wire),
-            Some(ActionCommit::Unproven | ActionCommit::NotCommitted)
-        )
+        && (effect == Some(ActionEffect::SuspectedNoop)
+            || matches!(
+                step["committed"].as_str().and_then(ActionCommit::from_wire),
+                Some(ActionCommit::Unproven | ActionCommit::NotCommitted)
+            ))
 }
 
 fn click_after_edit(action: &program::Action, next: Option<&program::Action>) -> bool {
@@ -655,6 +660,7 @@ impl Live {
         log: &mut Journal,
     ) -> Result<Option<(View, Camera)>> {
         turn.validate_observation()?;
+        let capture = turn.capture()?;
         let (mut now, front) = match self.discover(log).await {
             Ok(windows) => windows,
             Err(err) => {
@@ -741,7 +747,9 @@ impl Live {
             } else {
                 program::WaitFor::Change
             });
-            now = self.wait(camera.as_mut(), until, end, log).await?;
+            now = self
+                .wait(camera.as_mut(), current.unwrap(), until, end, log)
+                .await?;
             next = select(&self.windows, &now, current);
         }
         if let (Some(role), Some(parent), Some(popup)) = (tooltip_role, current, next) {
@@ -783,9 +791,9 @@ impl Live {
             .as_ref()
             .filter(|c| c.media.retry_ready())
             .map(|c| c.window);
-        if let Some(old) =
-            camera.take_if(|c| Some(c.window) != next || c.ended() || retry.is_some())
-        {
+        if let Some(old) = camera.take_if(|c| {
+            Some(c.window) != next || c.ended() || retry.is_some() || c.settings != capture
+        }) {
             old.close().await;
         }
         // AX and capture can straddle a dialog appearing. Reconcile once
@@ -798,8 +806,14 @@ impl Live {
         for attempt in 0..2 {
             let Some(id) = next else { break };
             if camera.is_none() {
-                let opened =
-                    Camera::open(&self.driver, id, self.preview.clone(), retry == Some(id)).await?;
+                let opened = Camera::open(
+                    &self.driver,
+                    id,
+                    self.preview.clone(),
+                    retry == Some(id),
+                    capture,
+                )
+                .await?;
                 started = opened.media == source::Media::Running;
                 *camera = Some(opened);
                 if started {
@@ -816,6 +830,7 @@ impl Live {
                 }
             }
             let mut args = turn.observation(self.driver.target.pid, id);
+            capture.apply(&mut args, false);
             if let Some(ms) = walk_timeout {
                 args["timeout_ms"] = json!(ms);
             }
@@ -873,7 +888,10 @@ impl Live {
             return Ok(None);
         };
         let mut camera = camera.take().context("window watch closed")?;
-        match self.observe(id, result, data, &mut camera, turn.image_only, log) {
+        match self
+            .observe(id, result, data, &mut camera, turn.image_only, log)
+            .await
+        {
             Ok(view) => Ok(Some((view, camera))),
             Err(error) => {
                 camera.close().await;
@@ -884,21 +902,22 @@ impl Live {
 
     async fn wait(
         &self,
-        camera: Option<&mut Camera>,
+        mut camera: Option<&mut Camera>,
+        window: u64,
         until: program::WaitFor,
         end: Instant,
         log: &mut Journal,
     ) -> Result<Windows> {
-        let Some(camera) = camera else {
+        if camera.is_none() && matches!(until, program::WaitFor::Change) {
             return self.windows(log).await;
-        };
+        }
         // Subscribe before the authoritative window read. A modal can
         // open without repainting its parent.
         let mut events = cua_driver_core::desktop_state::desktop().subscribe();
         loop {
             let now = self.windows(log).await?;
-            if !stable(&self.windows, &now, camera.window)
-                || camera.ended()
+            if !stable(&self.windows, &now, window)
+                || camera.as_deref().is_some_and(Camera::ended)
                 || Instant::now() >= end
             {
                 return Ok(now);
@@ -907,6 +926,9 @@ impl Live {
                 _ = events.structure_changed(Duration::from_millis(120)) => false,
                 _ = tokio::time::sleep_until(end) => true,
                 _ = async {
+                    let Some(camera) = camera.as_deref_mut() else {
+                        return std::future::pending::<()>().await;
+                    };
                     match until {
                         program::WaitFor::Change => {
                             camera.wait_for_change(end.saturating_duration_since(Instant::now())).await;
@@ -1034,8 +1056,8 @@ impl Live {
                     tokio::time::sleep_until((Instant::now() + dwell).min(deadline)).await;
                 }
             }
-            if n < actions.len() && needs_edit_review(&data) {
-                log.fail(format!("Stopped after action {n}. Check the edited value."));
+            if n < actions.len() && needs_edit_review(&data, effect) {
+                log.fail(format!("Stopped after action {n}. Check the edited value. For Chromium/Electron, use type or an approved browser attachment."));
                 break;
             }
             if action.is_text_block() {
@@ -1060,7 +1082,13 @@ impl Live {
                 let until = (started + os::edit_window_wait()).min(deadline);
                 if Instant::now() < until {
                     let now = self
-                        .wait(Some(camera), program::WaitFor::Window, until, log)
+                        .wait(
+                            Some(camera),
+                            view.window,
+                            program::WaitFor::Window,
+                            until,
+                            log,
+                        )
                         .await?;
                     if !stable(&self.windows, &now, view.window) {
                         log.fail(format!(
@@ -1150,7 +1178,7 @@ impl Live {
         }
     }
 
-    fn observe(
+    async fn observe(
         &mut self,
         id: u64,
         r: ToolResult,
@@ -1187,7 +1215,7 @@ impl Live {
             log.push("Image for observation only. Coordinate input unavailable.");
         }
         camera.renew(&frame);
-        log.content.push(frame);
+        log.content.push(camera.settings.encode(frame).await?);
         Ok(view)
     }
 }
@@ -1505,15 +1533,19 @@ mod tests {
     #[test]
     fn only_uncertain_replacements_interrupt_a_live_plan() {
         let review = |tool: &str, commit: &str| {
-            needs_edit_review(&json!({"ok":true,"steps":[{"tool":tool,"committed":commit}]}))
+            needs_edit_review(
+                &json!({"ok":true,"steps":[{"tool":tool,"committed":commit}]}),
+                None,
+            )
         };
         assert!(review("set_value", "unproven"));
         assert!(review("set_value", "not_committed"));
         assert!(!review("set_value", "committed"));
         assert!(!review("type_text", "unproven"));
-        assert!(!needs_edit_review(
-            &json!({"ok":true,"steps":[{"tool":"set_value"}]})
-        ));
+        let set = json!({"ok":true,"steps":[{"tool":"set_value"}]});
+        assert!(!needs_edit_review(&set, None));
+        assert!(!needs_edit_review(&set, Some(ActionEffect::Unverifiable)));
+        assert!(needs_edit_review(&set, Some(ActionEffect::SuspectedNoop)));
     }
 
     #[test]
@@ -1658,6 +1690,16 @@ mod tests {
         assert_eq!(
             failure_hint(Some("background_unavailable"), &step),
             Some("background_unavailable. Only the host can grant foreground input.")
+        );
+        assert!(failure_hint(
+            None,
+            &json!({"tool":"click","code":"background_unavailable"})
+        )
+        .unwrap()
+        .contains("set directly"));
+        assert_eq!(
+            failure_hint(Some("set_value_unavailable"), &Value::Null),
+            failure_hint(None, &set)
         );
         step["phase"] = json!("action");
         assert_eq!(failure_hint(None, &step), None);

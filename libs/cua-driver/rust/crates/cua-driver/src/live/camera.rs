@@ -12,6 +12,8 @@ use super::{
     structured, window_image, Driver, Journal,
 };
 use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use cua_driver_core::image_utils::{png_bytes_to_jpeg, ScreenshotEncoding};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -25,38 +27,78 @@ const FALLBACK: Duration = Duration::from_millis(160);
 const MIN_PERIOD: Duration = Duration::from_millis(80);
 pub(super) const FIRST_FRAME: Duration = Duration::from_millis(450);
 
-/// The verification capture must have exactly the actor frame's dimensions
-/// and encoding, even when the client requested a non-default size or JPEG.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Keep native anchors lossless. Only transcode the image sent to the caller,
+/// never the source used for changed-pixel checks. Size is applied once by
+/// the SDK, which also maps the actor's input coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Capture {
     pub max_dim: u32,
-    pub encoding: cua_driver_core::image_utils::ScreenshotEncoding,
+    pub encoding: ScreenshotEncoding,
 }
 
 impl Default for Capture {
     fn default() -> Self {
         Self {
             max_dim: 1024,
-            encoding: cua_driver_core::image_utils::ScreenshotEncoding::Png,
+            encoding: ScreenshotEncoding::Png,
         }
     }
 }
 
 impl Capture {
+    pub fn parse(args: &Value) -> Result<Self> {
+        let max_dim = match args.get("max_width").filter(|n| !n.is_null()) {
+            None => Self::default().max_dim,
+            Some(n) => n
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .context("max_width must be a positive integer")?,
+        };
+        let encoding = ScreenshotEncoding::from_args(
+            "format",
+            args.get("format"),
+            "quality",
+            args.get("quality"),
+        )
+        .map_err(anyhow::Error::msg)?;
+        Ok(Self { max_dim, encoding })
+    }
+
     pub fn apply(self, args: &mut Value, browser: bool) {
         args["max_image_dimension"] = json!(self.max_dim);
-        if browser || cfg!(target_os = "macos") {
-            use cua_driver_core::image_utils::ScreenshotEncoding;
-            match self.encoding {
-                ScreenshotEncoding::Png => args["screenshot_format"] = json!("png"),
+        // CDP viewport images are read-only. All native surfaces use the
+        // same lossless source regardless of the requested wire encoding.
+        if browser {
+            args["screenshot_format"] = json!(match self.encoding {
+                ScreenshotEncoding::Png => "png",
                 ScreenshotEncoding::Jpeg { quality } => {
-                    args["screenshot_format"] = json!("jpeg");
                     args["screenshot_quality"] = json!(quality);
+                    "jpeg"
                 }
-            }
+            });
         }
     }
+
+    pub async fn encode(self, mut frame: Value) -> Result<Value> {
+        let ScreenshotEncoding::Jpeg { quality } = self.encoding else {
+            return Ok(frame);
+        };
+        if frame["mimeType"] == "image/jpeg" {
+            return Ok(frame);
+        }
+        ensure!(frame["mimeType"] == "image/png", "expected a PNG frame");
+        let data = frame["data"].take();
+        let jpeg = tokio::task::spawn_blocking(move || -> Result<String> {
+            let png = STANDARD.decode(data.as_str().context("missing image data")?)?;
+            Ok(STANDARD.encode(png_bytes_to_jpeg(&png, quality)?))
+        })
+        .await??;
+        ensure!(jpeg.len() <= super::MAX_FRAME_BYTES, "oversized JPEG frame");
+        Ok(json!({"type":"image","mimeType":"image/jpeg","data":jpeg}))
+    }
 }
+
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(300);
 const HISTORY: usize = 4;
@@ -232,15 +274,6 @@ impl Camera {
         window: u64,
         publisher: preview::Publisher,
         retry: bool,
-    ) -> Result<Self> {
-        Self::open_with(driver, window, publisher, retry, Capture::default()).await
-    }
-
-    pub async fn open_with(
-        driver: &Driver,
-        window: u64,
-        publisher: preview::Publisher,
-        retry: bool,
         settings: Capture,
     ) -> Result<Self> {
         let source = Source::prepare(driver, window, retry).await?;
@@ -360,6 +393,13 @@ impl Camera {
         self.view_sequence = self.film.borrow().sequence;
         self.lease.send_replace(Instant::now());
         self.anchor.replace(digest(frame)).is_none()
+    }
+
+    /// A semantic view keeps the watch alive but grants no pixel input.
+    pub fn renew_tree(&mut self) {
+        self.view_sequence = self.film.borrow().sequence;
+        self.lease.send_replace(Instant::now());
+        self.anchor = None;
     }
 
     /// Why the latest capture after this view failed, until a capture succeeds.
@@ -567,6 +607,16 @@ mod tests {
             worker: tokio::spawn(std::future::pending()),
         };
         (sender, camera)
+    }
+
+    #[tokio::test]
+    async fn a_tree_only_renewal_revokes_the_previous_pixel_anchor() {
+        let frame = json!({"data":"first"});
+        let (_sender, mut camera) = camera(&frame);
+        assert!(camera.anchor.is_some());
+        camera.renew_tree();
+        assert!(camera.anchor.is_none());
+        assert!(camera.renew(&frame));
     }
 
     #[tokio::test]

@@ -3,8 +3,8 @@
 
 //! `cua-driver mcp` packs the canonical registry into `apps`, `computer` and
 //! the capability-gated `browser` and `recording` routers. `--legacy-mcp`
-//! lists the registry itself, and `--pid` serves `computer` alone. Nothing
-//! here lists windows or sends input.
+//! lists the registry itself, and `--pid` serves `computer` alone. Only the
+//! opt-in GTK test lists windows and sends input.
 
 use cua_driver_testkit::RawDriver;
 use serde_json::{json, Value};
@@ -124,6 +124,15 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         apps.get("launch").is_some(),
         names(&registry).contains(&"launch_app")
     );
+
+    assert!(apps.get("focus").is_none());
+    let capture = &tools[1]["inputSchema"]["properties"];
+    assert_eq!(capture["format"]["enum"], json!(["png", "jpeg"]));
+    assert_eq!(capture["quality"]["maximum"], 95);
+    assert_eq!(capture["max_width"]["minimum"], 1);
+    let reply = packed.call("apps", json!({"select":7,"focus":true}));
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(text(&reply).contains("--foreground"));
 
     // The same skill resources, after the live preview.
     let skills = legacy.request("resources/list", json!({}));
@@ -347,6 +356,17 @@ fn codemode_separates_download_approval_and_preflights_before_any_effect() {
         .as_str()
         .unwrap()
         .contains("interface Win"));
+    let contract = inventory[0]["description"].as_str().unwrap();
+    for member in [
+        "cua.apps()",
+        "window_id",
+        "cdp:",
+        "attach(",
+        "max_width",
+        "quality",
+    ] {
+        assert!(contract.contains(member), "missing {member}");
+    }
     for name in [
         "apps",
         "browser",
@@ -372,6 +392,11 @@ fn codemode_separates_download_approval_and_preflights_before_any_effect() {
         (
             "cua.sleep(0); cua.window().click(2,{modifer:[]})",
             "modifer",
+        ),
+        ("cua.sleep(0); cua.window({pid:1, unknown:2})", "unknown"),
+        (
+            "cua.sleep(0); cua.window().attach({approved:true})",
+            "approved",
         ),
         ("cua.sleep(0); const a = ;", "script"),
     ] {
@@ -412,4 +437,73 @@ fn codemode_supports_typed_synchronous_and_awaited_calls_and_caught_failures() {
     let stale = client.call("computer", json!({"script":"cua.sleep(0)","view":1}));
     assert_eq!(stale["result"]["isError"], true);
     assert_eq!(stale["result"]["_meta"]["ai.cua/live"]["attempted"], 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "isolated Xvfb, Openbox and GTK3 with AT-SPI"]
+fn codemode_observes_a_delayed_prompt_and_its_surviving_parent() {
+    use cua_driver_testkit::{harness_app, ChildReaper};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let mut client = Client::start(&["--direct", "--codemode"]).expect("start driver");
+    let exe = std::env::var_os("HARNESS_GTK3_EXE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| harness_app("harness-gtk3", "CuaTestHarness.Gtk3"));
+    let mut reaper = ChildReaper::new();
+    let mut launch = |prompt: bool| {
+        let child = Command::new(&exe)
+            .env("CUA_GTK3_DELAYED_PROMPT", if prompt { "1" } else { "0" })
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        reaper.push(child);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let list = client.call("computer", json!({}));
+            let apps: Vec<Value> = serde_json::from_str(text(&list)).unwrap();
+            if let Some(window) = apps
+                .iter()
+                .find(|a| a["pid"] == pid)
+                .and_then(|app| app["window_id"].as_u64())
+            {
+                break (pid, window);
+            }
+            assert!(Instant::now() < deadline, "no window for {pid}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let (pid, parent) = launch(true);
+    launch(false); // Leave another process in front.
+    let open = client.call(
+        "computer",
+        json!({"script":format!(r#"
+        const w = cua.window({pid})
+        w.set({{name:"txt-input"}}, "new value")
+        const prompt = w.snapshot()
+        try {{ w.click(0) }} catch (e) {{
+            if (e.message.includes("window changed")) return prompt
+            throw e
+        }}
+        throw Error("old handle accepted a click")
+    "#)}),
+    );
+    assert_eq!(open["result"]["isError"], false, "{open}");
+    let meta = &open["result"]["_meta"]["ai.cua/live"];
+    assert_ne!(meta["window"].as_u64().unwrap(), parent);
+    assert!(open["result"]["content"]
+        .to_string()
+        .contains("Keep private"));
+    let close = client.call("computer", json!({
+        "view":meta["view"],
+        "script":r#"const w = cua.window(); w.click({name:"Keep private"}); return w.snapshot()"#
+    }));
+    assert_eq!(close["result"]["isError"], false, "{close}");
+    let next = &close["result"]["_meta"]["ai.cua/live"];
+    assert_eq!(next["window"], parent);
+    assert_ne!(next["view"], meta["view"]);
+    assert!(close["result"]["content"]
+        .to_string()
+        .contains("private=True value=new value"));
 }

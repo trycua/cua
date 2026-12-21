@@ -7,11 +7,11 @@
 
 use super::*;
 use crate::live::{
-    dispatched, failure_hint, needs_edit_review, os, program::Control, stable, FrameCheck, View,
+    dispatched, failure_receipt, needs_edit_review, os, program::Control, stable, FrameCheck, View,
 };
+use cua_driver_contract::ActionEffect;
 use cua_driver_core::batch_tools::locate::query_rows;
-
-type Entry = (Option<i64>, u64, String);
+use tokio::time::Instant;
 
 pub(super) fn launch_args(name: &str, opts: &Value) -> Result<Value> {
     ensure!(!name.trim().is_empty(), "expected an app name");
@@ -43,17 +43,8 @@ pub(super) fn launch_args(name: &str, opts: &Value) -> Result<Value> {
     Ok(launch)
 }
 
-fn front(windows: &[Entry]) -> Option<&Entry> {
-    if let [only] = windows {
-        return Some(only);
-    }
-    let mut stack = std::collections::BTreeMap::new();
-    for window in windows {
-        if stack.insert(window.0?, window).is_some() {
-            return None;
-        }
-    }
-    stack.last_key_value().map(|(_, w)| *w)
+fn app_key(name: &str) -> String {
+    name.trim().to_lowercase().replace('-', " ")
 }
 
 fn locator(t: &Value) -> Result<Value> {
@@ -117,10 +108,34 @@ impl Host<'_> {
         let apps = self.live.visible().await?;
         let mut apps = apps.iter().collect::<Vec<_>>();
         apps.sort_by(|a, b| b.1.front.0.cmp(&a.1.front.0).then(a.0.cmp(b.0)));
-        Ok(Value::Array(apps.into_iter().map(|(pid,app)| json!({
-            "pid":pid, "name":app.name, "frontWindowId":front(&app.windows).map(|w| w.1),
-            "windows":app.windows.iter().map(|(_,id,title)|json!({"id":id,"title":title})).collect::<Vec<_>>()
-        })).collect()))
+        let mut result = Vec::with_capacity(apps.len());
+        let browsers = self.desktop.lists("get_browser_state");
+        for (&pid, app) in apps {
+            let front = app.front_window();
+            let mut item = json!({
+                "pid":pid, "name":app.name, "window_id":front.map(|w| w.1),
+                "windows":app.windows.iter().map(|(_,id,title)|json!({
+                    "window_id":id,"title":title,"front":front.map(|w| w.1==*id)
+                })).collect::<Vec<_>>()
+            });
+            if browsers {
+                if let Some(class) = os::browser(pid).await {
+                    let selected = self
+                        .active
+                        .map(|i| &self.handles[i])
+                        .or(self.live.selected.as_ref());
+                    let attached = selected.is_some_and(|w| {
+                        w.target.pid == pid
+                            && w.browser.is_some()
+                            && w.target.verify().is_ok()
+                            && front.is_some_and(|f| f.1 == w.id)
+                    });
+                    item["browser"] = browser::hint(&class, front.map(|w| w.2.as_str()), attached);
+                }
+            }
+            result.push(item);
+        }
+        Ok(Value::Array(result))
     }
 
     pub(super) async fn resolve(&self, reference: &Value) -> Result<Window> {
@@ -134,7 +149,7 @@ impl Host<'_> {
         let pid = reference
             .get("pid")
             .or_else(|| reference.is_number().then_some(reference));
-        let id = reference.get("windowId");
+        let id = reference.get("window_id");
         let title = reference
             .get("title")
             .map(string)
@@ -144,7 +159,7 @@ impl Host<'_> {
             !reference.is_object() || id.is_some() || pid.is_some() || title.is_some(),
             "empty window reference"
         );
-        let name = reference.as_str().map(|name| name.trim().to_lowercase());
+        let name = reference.as_str().map(app_key);
         ensure!(
             name.as_ref().is_none_or(|n| !n.is_empty()),
             "expected a nonempty app name"
@@ -152,14 +167,14 @@ impl Host<'_> {
         let apps = self.live.visible().await?;
         let exact = name
             .as_ref()
-            .is_some_and(|n| apps.values().any(|a| a.name.to_lowercase() == *n));
+            .is_some_and(|n| apps.values().any(|a| app_key(&a.name) == *n));
         let mut matches = Vec::new();
         for (p, app) in apps {
             if pid.is_some_and(|v| *v != p) {
                 continue;
             }
             if let Some(name) = &name {
-                let app_name = app.name.to_lowercase();
+                let app_name = app_key(&app.name);
                 if !(if exact {
                     app_name == *name
                 } else {
@@ -179,22 +194,36 @@ impl Host<'_> {
                 matches.push((rank, window, name, p));
             }
         }
+        // A PID/name lookup in a view-bound script must not silently
+        // rebind the caller's row to a newly frontmost modal.
+        if self.view.is_some() && id.is_none() && title.is_none() && !reference.is_null() {
+            if let Some(old) = self
+                .active
+                .map(|i| &self.handles[i])
+                .or(self.live.selected.as_ref())
+            {
+                if !matches.is_empty() && matches.iter().all(|m| m.3 == old.target.pid) {
+                    old.target.verify()?;
+                    return Ok(old.clone());
+                }
+            }
+        }
         let first = matches
             .first()
             .context("no matching window, use cua.apps()")?;
         if matches.len() > 1 {
             ensure!(
                 reference.is_null() || (title.is_none() && matches.iter().all(|m| m.3 == first.3)),
-                "ambiguous window, pass {{pid,windowId}} from cua.apps()"
+                "ambiguous window, pass {{pid,window_id}} from cua.apps()"
             );
             ensure!(
                 matches.iter().all(|m| m.0.is_some()),
-                "unknown window order, pass windowId"
+                "unknown window order, pass window_id"
             );
             matches.sort_by_key(|m| std::cmp::Reverse(m.0));
             ensure!(
                 matches[0].0 != matches[1].0,
-                "ambiguous window order, pass windowId"
+                "ambiguous window order, pass window_id"
             );
         }
         let (_, id, title, pid) = matches.remove(0);
@@ -234,7 +263,7 @@ impl Host<'_> {
                     && self.view == w.epoch
             })
             .map(|(v, _)| v)
-            .context("row or pixel requires the current view, call snapshot({native:true}) first")
+            .context("row or pixel requires the current view. Pass view beside script, or take a native snapshot first.")
     }
 
     async fn pixels(&mut self, i: usize) -> Result<()> {
@@ -253,7 +282,12 @@ impl Host<'_> {
         }
         if t.is_array() {
             let point = serde_json::from_value(t.clone()).context("expected [x,y]")?;
-            let target = self.view(i)?.target(&Control::Pixel(point))?;
+            let view = self.view(i)?;
+            ensure!(
+                view.pixels.is_some(),
+                "pixels need snapshot({{image:true, native:true}})"
+            );
+            let target = view.target(&Control::Pixel(point))?;
             self.pixels(i).await?;
             return Ok(target);
         }
@@ -275,6 +309,7 @@ impl Host<'_> {
                 i,
                 Options {
                     native: true,
+                    image: Some(true),
                     ..Options::default()
                 },
             )
@@ -347,6 +382,28 @@ impl Host<'_> {
         Ok(points)
     }
 
+    pub(super) async fn settle_edit(&mut self) -> Result<()> {
+        if let Some(end) = self
+            .edit_deadline
+            .take()
+            .filter(|end| *end > Instant::now())
+        {
+            let window = self.handles[self.active.context("missing window")?].id;
+            // A script may have edited by name before its first snapshot.
+            // Listen for a delayed dialog even without an open camera.
+            self.live
+                .wait(
+                    None,
+                    window,
+                    crate::live::program::WaitFor::Window,
+                    end,
+                    self.log,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn guard(&mut self, id: u64) -> Result<()> {
         let now = self.live.windows(self.log).await?;
         ensure!(now.contains_key(&id), "window closed");
@@ -386,33 +443,52 @@ impl Host<'_> {
             ),
             _ => None,
         };
+        let edit = step.get("set_value").is_some() || step.get("type_text").is_some();
+        let started = Instant::now();
         let dispatch = self.live.dispatch(id, session, step);
         #[cfg(target_os = "windows")]
         let dispatch = platform_windows::input::mouse::ClickAnchor::scope(anchor, dispatch);
-        let result = cua_driver_core::window_observation::with_observer(dispatch).await?;
+        let (result, step_result) = cua_driver_core::window_observation::with_observer(
+            cua_driver_core::batch_tools::with_step_result(dispatch),
+        )
+        .await;
+        let result = result?;
         let data = structured(&result).unwrap_or_default();
-        if result.is_error || !dispatched(direct, &data) {
-            if let Some(hint) = failure_hint(result.error_code.as_deref(), &data["steps"][0]) {
-                bail!("{hint}")
-            }
-            bail!("{}", result.text.chars().take(560).collect::<String>())
+        let outcome = result.action.as_ref().or(step_result.as_ref());
+        if result.is_error
+            || !dispatched(direct, &data)
+            || matches!(
+                outcome.map(|r| r.effect),
+                Some(ActionEffect::Refused | ActionEffect::Partial)
+            )
+        {
+            bail!(
+                "{}",
+                failure_receipt(
+                    result.error_code.as_deref(),
+                    &data["steps"][0],
+                    &result.text
+                )
+            )
         }
-        ensure!(!needs_edit_review(&data), "set unconfirmed. Inspect the field before retrying. For Chromium try type(text, target, {{replace:true}}) or attach().");
+        if edit {
+            self.edit_deadline = Some(started + os::edit_window_wait());
+        }
+        ensure!(
+            !needs_edit_review(&data, outcome.map(|r| r.effect)),
+            "set unconfirmed. Inspect the field before retrying. For Chromium/Electron use type(text, target, {{replace:true}}) or an approved attach()."
+        );
         Ok(())
     }
 
     async fn focus(&mut self, id: u64) -> Result<()> {
         ensure!(self.driver().foreground, "focus requires --foreground");
-        self.guard(id).await?;
-        let pid = self.driver().target.pid;
-        let args = json!({"pid":pid,"window_id":id});
-        let data = structured(&checked(
-            call(self.driver(), "bring_to_front", args).await?,
-        )?)?;
         ensure!(
-            os::activation_verified(&data, pid, id).await,
-            "could not verify activation of this window"
+            self.desktop.lists("bring_to_front"),
+            "focus is not enabled by the host"
         );
+        self.guard(id).await?;
+        self.live.focus_window(id).await?;
         self.guard(id).await?;
         Ok(())
     }
@@ -428,6 +504,12 @@ impl Host<'_> {
         let a = arg(args, 0);
         let b = arg(args, 1);
         let c = arg(args, 2);
+        self.visual = matches!(op, "drag" | "hover" | "scroll" | "resize")
+            || a.is_array() && op == "click"
+            || b.is_array() && matches!(op, "type" | "key");
+        if op == "click" {
+            self.settle_edit().await?;
+        }
         let step = match op {
             "focus" => {
                 self.focus(id).await?;
@@ -572,9 +654,11 @@ impl Host<'_> {
                 self.log
                     .push("The process exited during close. No dispatch receipt was available.");
             }
-            self.live.stop().await;
-            self.active = None;
             self.view = None;
+            if self.driver().target.exited() || self.live.windows(self.log).await?.is_empty() {
+                self.live.stop().await;
+                self.active = None;
+            }
             return Ok(Value::Null);
         }
         result?;
@@ -616,12 +700,9 @@ mod tests {
     }
 
     #[test]
-    fn front_window_requires_unambiguous_z_order() {
-        let app = [(Some(1), 41, String::new()), (Some(2), 42, String::new())];
-        assert_eq!(front(&app).unwrap().1, 42);
-        assert!(front(&[app[0].clone(), (None, 42, String::new())]).is_none());
-        assert!(front(&[app[0].clone(), (Some(1), 42, String::new())]).is_none());
-        assert_eq!(front(&[(None, 43, String::new())]).unwrap().1, 43);
+    fn app_names_accept_hyphenated_desktop_names() {
+        assert_eq!(app_key("Google-chrome"), app_key("Google Chrome"));
+        assert_ne!(app_key("Other Chrome"), app_key("Google Chrome"));
     }
 
     #[test]

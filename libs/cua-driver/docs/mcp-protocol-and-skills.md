@@ -139,49 +139,84 @@ It uses isolated state and makes no model or account calls. CI runs this probe
 on Linux, macOS, and Windows. This proves server/SDK interoperability, not
 native skill activation in a particular host.
 
-## Experimental script tool
+## App selection and screenshots
 
-Start `cua-driver mcp --codemode` for a `computer` script tool and a separate
-`browser_download` confirmation when policy permits downloads. The default
-packed surface, `--legacy-mcp`, `--pid`, and the SDK keep their existing
-interfaces. The script tool requires an enabled `run_script` and a compatible
-daemon or `--direct`. Use `--foreground` only when the host permits activation,
-pointer movement and screen crops. A background session refuses `win.focus()`.
+The default packed MCP surface lists visible apps with `apps({})`. A record
+includes the PID, the front window's `window_id` and, for an app with several
+windows, `window_ids`. When stacking order is unknown, `window_id` can be
+`null`. Select an app with `apps({select: pid})`. In an authorized
+`--foreground` session, `focus: true` also brings the selected or launched
+window to the front. Selection alone leaves focus unchanged.
 
-Send `{}` to list apps. In the next call, send a JavaScript function body
-in `script`. For example, given a PID from the app list, use
+The next `computer({})` returns a window image and numbered controls.
+To limit transfer size, use
+`computer({format: "jpeg", quality: 75, max_width: 800})`. PNG is the
+default. JPEG quality ranges from 1 to 95 and defaults to 85. The driver
+fits the image within the requested pixel limit on both axes, preserving
+the aspect ratio. The default limit is 1024. Use coordinates in the
+returned image. A new limit on an action call applies to the next image.
+The driver checks the lossless frame before dispatching pixel input.
+
+## Experimental desktop and browser scripts
+
+Run `cua-driver mcp --codemode` to opt in. It exposes `computer` and, when
+policy permits, a separate `browser_download` confirmation. The script tool
+requires an enabled `run_script` and a compatible daemon or `--direct`.
+The host chooses delivery. `--foreground` permits activation, pointer
+movement and screen crops. A background session refuses `w.focus()`.
+
+Send `computer({})` to list open apps. In a script, `cua.apps()` returns
+the same records. Browser records include their engine, product, CDP
+capability and a hint from the visible window title. Discovery neither
+opens a debugger connection nor reads private tabs. For an existing window
+whose `browser.cdp` is `"attach"`, pass the PID and window ID to a script
+like this one.
+
+```js
+const w = cua.window({pid: 1234, window_id: 42}).attach()
+return w.tabs()
+```
+
+Attachment requires the driver's normal host authorization. A browser
+can support CDP and still refuse attachment. The selected tab persists
+on `cua.window()`. If several tabs are candidates, choose one with
+`w.tab(id)` from `w.tabs()`. This leaves the user's active tab alone.
+Page actions use DOM refs or locators and revalidate their targets before
+mutation. Use `{native: true, name: "…"}` for browser chrome. A page
+screenshot cannot authorize native pixel input.
+
+For native input, set a field or choose a combo box option directly with
+`w.set(row, value)`. Include the returned `view` beside `script` when
+using native rows or pixels from a previous reply. A script can also
+obtain fresh rows and use them in the same call.
 
 ```js
 const w = cua.window(1234)
-const fields = w.query({ role: "textbox", name: "Search" })
-if (fields.length === 1) w.type("Berlin", fields[0].row, { replace: true })
-return fields.length
+const fields = w.query({name: "Search"})
+if (fields.length === 1 && fields[0].row != null) w.set(fields[0].row, "Berlin")
 ```
 
-Calls finish in order, with or without `await`. The tool description uses
+The last window supplies an updated view. A new dialog or a sole surviving
+parent can become the observed window. The old handle stays pinned.
+Inspect the returned `window_id` and resume with `cua.window()` and the
+new view in the next call. Ambiguous changes require explicit selection.
+Named controls are resolved at dispatch. A changed row or pixel frame stops
+input. Check earlier effects before repeating an operation.
+
+Page views and ordinary field edits usually need only text. Native
+inspection and visual actions include a screenshot. Request one with
+`w.snapshot({image: true})`, or use `image: false` for a tree alone.
+`w.snapshot({native: true, tree: false, format: "jpeg", quality: 75,
+max_width: 800})` returns only a native image. `cua.desktop()` accepts
+the same encoding and size options. Only a window image can supply
+coordinates for native input.
+
+Calls finish in order with or without `await`. The tool description uses
 [the runtime declaration](../rust/crates/cua-driver/src/live/code/contract.d.ts).
 Rust erases type annotations and checks syntax, known receivers, literal
-option names and arity before execution. Computed values are checked at each
-call. A runtime exception can follow successful input. Inspect the latest
-state before repeating a step. The QuickJS limits apply, with a 16 KiB
-script and a nesting/complexity limit.
-
-The last window supplies a fresh image and tree. Use
-`w.snapshot({ image: false })` for just the tree or
-`w.snapshot({ tree: false, screenshot_format: "png" })` for just the image.
-JPEG is the default. For a native row or window-relative pixel from a reply,
-include its top-level `view` number beside `script` on the next call, or
-take a fresh snapshot in that script. Named controls are resolved again at
-dispatch. Switching windows invalidates the input view.
-
-For web content, call `w.attach()` on a browser window. Attachment uses
-the driver's normal authorization and can refuse setup. A grant must come
-from the host. Use `w.tabs()` and `w.tab(id)` to select a specific tab
-without bringing it forward. Page refs and locators use the bound browser
-tools. After attachment, use `{ native: true, name: "…" }` for browser
-chrome and `w.snapshot({ native: true })` for window pixels. A page
-screenshot cannot authorize native pixel input. DOM keys target editable
-controls.
+option names and arity before execution. Computed values are checked at
+each call. The QuickJS limits apply, with a 16 KiB script and a nesting
+and complexity limit.
 
 For a separate driver-owned profile, use the returned handle from
 `const page = w.attach({ profile: { mode: "isolated_new" } })`. This

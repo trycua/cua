@@ -77,7 +77,7 @@ Every command also accepts the [global options](/cua-driver/reference/cli#global
 
 Run the stdio MCP server.
 
-On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. It serves the packed surface: apps selects an app, computer observes and acts on it, and browser and recording appear when policy lists their tools. Unlisted legacy tool names stay callable. --pid PID serves only computer, locked to that process. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity, and serves the legacy tool surface. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint. --legacy-mcp, --socket, --text-only and embedded hosts always get the legacy tool surface.
+On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. It serves the packed surface: apps selects an app, computer observes and acts on it, and browser and recording appear when policy lists their tools. Unlisted legacy tool names stay callable. --pid PID serves only computer, locked to that process. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint. An explicit socket defaults to the legacy surface. Use --codemode for desktop and browser scripts with the direct runtime or a compatible daemon. --legacy-mcp, --text-only and embedded hosts select the legacy tool surface.
 
 ```text output
 cua-driver mcp [OPTIONS]
@@ -95,6 +95,7 @@ cua-driver mcp [OPTIONS]
 | <span id="cua-driver-mcp--embedded"></span>`--embedded` | boolean | `false` | Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app. |
 | <span id="cua-driver-mcp--text-only"></span>`--text-only` | boolean | `false` | Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note. |
 | <span id="cua-driver-mcp--foreground"></span>`--foreground` | boolean | `false` | Let computer change focus, move the real pointer and capture screen crops. Default delivery is background. |
+| <span id="cua-driver-mcp--codemode"></span>`--codemode` | boolean | `false` | Serve experimental desktop and browser scripts with separate download approval. |
 | <span id="cua-driver-mcp--legacy-mcp"></span>`--legacy-mcp` | boolean | `false` | Serve the full legacy tool surface instead of the packed apps and computer surface. |
 
 **Examples**

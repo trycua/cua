@@ -14,6 +14,8 @@ use tokio::{sync::mpsc, time::Instant};
 #[derive(Serialize)]
 struct Step {
     action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<&'static str>,
     start_ms: u64,
     end_ms: Option<u64>,
     ok: Option<bool>,
@@ -78,6 +80,7 @@ impl Journal {
     pub fn begin(&mut self, action: &Action) {
         self.steps.push(Step {
             action: action.name().into(),
+            tool: None,
             start_ms: self.elapsed(),
             end_ms: None,
             ok: None,
@@ -90,10 +93,17 @@ impl Journal {
         self.requested += 1;
         self.steps.push(Step {
             action: op.into(),
+            tool: None,
             start_ms: self.elapsed(),
             end_ms: None,
             ok: None,
         });
+    }
+
+    // A Win method can use either native input or a browser tool.
+    // Record the registry route without copying targets, text or URLs.
+    pub fn browser_step(&mut self, tool: &'static str) {
+        self.steps.last_mut().expect("script operation").tool = Some(tool);
     }
 
     pub fn end_script(&mut self, ok: bool) {
@@ -215,6 +225,21 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_routed_actions_name_a_browser_tool() {
+        let mut log = Journal::new(0);
+        log.begin_script("click");
+        log.end_script(true);
+        log.begin_script("click");
+        log.browser_step("browser_click");
+        log.end_script(false);
+        let reply = log.finish(None);
+        let steps = &reply["_meta"]["ai.cua/live"]["timeline"]["steps"];
+        assert!(steps[0].get("tool").is_none());
+        assert_eq!(steps[1]["tool"], "browser_click");
+        assert_eq!(steps[1]["ok"], false);
+    }
 
     #[test]
     fn receipts_use_typed_evidence_and_never_echo_platform_success_messages() {

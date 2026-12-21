@@ -6,8 +6,31 @@
 //! evidence, a debugger address, or change the host's delivery mode.
 
 use super::*;
+use cua_driver_core::browser::{types::BrowserProcessRole, BrowserClassification};
 use cua_driver_core::{batch_tools::locate::query_rows, browser::ScriptInput};
 use observation::rows;
+
+/// This describes a supported operation, never evidence of consent or a
+/// reachable endpoint. The only tab hint here is the public window title.
+pub(super) fn hint(class: &BrowserClassification, title: Option<&str>, attached: bool) -> Value {
+    let cdp = if attached {
+        "attached"
+    } else if class.supports_cdp
+        && matches!(
+            class.process_role,
+            BrowserProcessRole::StandaloneConsumer | BrowserProcessRole::EmbeddedApplication
+        )
+    {
+        "attach"
+    } else {
+        "unavailable"
+    };
+    let mut value = json!({"engine":class.engine, "product":class.product_kind,"cdp":cdp});
+    if let Some(title) = title.filter(|t| !t.is_empty()) {
+        value["activeTabHint"] = json!(title);
+    }
+    value
+}
 
 #[derive(Clone)]
 struct Tabs {
@@ -58,6 +81,10 @@ impl Binding {
             dialog: None,
             previous: None,
         }
+    }
+
+    pub(super) fn choices(&self) -> Option<Value> {
+        self.selected.is_none().then(|| json!(self.tabs.list))
     }
 
     fn args(&self) -> Result<Value> {
@@ -195,6 +222,10 @@ impl Host<'_> {
     }
 
     pub(super) async fn attach(&mut self, mut i: usize, opts: &Value) -> Result<Value> {
+        ensure!(
+            self.desktop.lists("get_browser_state"),
+            "browser access is not enabled"
+        );
         let mut setup = self.anchor(i);
         let mut bound = None;
         if let Some(profile) = opts.get("profile") {
@@ -234,6 +265,10 @@ impl Host<'_> {
         let tabs = if let Some(tabs) = bound {
             tabs
         } else {
+            ensure!(
+                self.desktop.lists("browser_prepare"),
+                "browser setup is not enabled"
+            );
             let (data, _) = self.browser_call("browser_prepare", setup).await?;
             let effects: Vec<_> = data["side_effects"]
                 .as_object()
@@ -267,7 +302,7 @@ impl Host<'_> {
             self.list_tabs(i).await?
         };
         self.handles[i].browser = Some(Binding::new(tabs));
-        self.native = self.binding(i)?.selected.is_none();
+        self.native = false;
         Ok(self.handles[i].info(i))
     }
 
@@ -280,8 +315,8 @@ impl Host<'_> {
                 args["query"] = json!(query)
             }
         }
-        args["include_screenshot"] = json!(opts.image);
-        if opts.image {
+        args["include_screenshot"] = json!(opts.image == Some(true));
+        if opts.image == Some(true) {
             opts.capture.apply(&mut args, true)
         }
         let (data, reply) = self.browser_call("get_browser_state", args).await?;
@@ -291,7 +326,7 @@ impl Host<'_> {
         if let State::Ready(pair) = std::mem::replace(&mut self.live.state, State::Idle) {
             pair.1.close().await;
         }
-        let frame = if opts.image {
+        let frame = if opts.image == Some(true) {
             let [image] = reply.images.as_slice() else {
                 bail!("no tab image")
             };
@@ -308,8 +343,18 @@ impl Host<'_> {
 
     pub(super) async fn page_snapshot(&mut self, i: usize, opts: &Options) -> Result<Observation> {
         let (data, frame) = self.read_page(i, opts).await?;
-        let mut snapshot = json!({"rows":rows(&elements(&data))});
-        let mut header = format!("Tab {} · viewport, use refs", data["tab_id"]);
+        self.page_observation(i, opts, data, frame)
+    }
+
+    fn page_observation(
+        &mut self,
+        i: usize,
+        opts: &Options,
+        data: Value,
+        frame: Option<Value>,
+    ) -> Result<Observation> {
+        let mut snapshot = json!({"window_id":self.handles[i].id,"rows":rows(&elements(&data))});
+        let mut header = String::from("CDP page · use refs");
         if opts.tree {
             let id = string(&data["snapshot"]["id"])?;
             let tree = string(&data["outline"])?;
@@ -360,28 +405,24 @@ impl Host<'_> {
         Ok(Observation {
             snapshot,
             frame,
-            encoding: opts.capture.encoding,
+            capture: opts.capture,
             header,
         })
     }
 
     async fn page_elements(&mut self, i: usize) -> Result<Vec<Value>> {
-        let (data, _) = self
-            .read_page(
-                i,
-                &Options {
-                    image: false,
-                    ..Options::default()
-                },
-            )
-            .await?;
+        let (data, _) = self.read_page(i, &Options::default()).await?;
         Ok(elements(&data))
     }
 
     pub(super) async fn page_query(&mut self, i: usize, t: &Value) -> Result<Vec<Value>> {
-        // Returning an image must not invalidate the refs just returned.
-        self.options.tree = false;
-        query_rows(&self.page_elements(i).await?, "", t).map_err(anyhow::Error::msg)
+        // Publish this exact read. A second DOM read would invalidate the
+        // refs just returned and a screenshot adds nothing to the query.
+        let opts = Options::default();
+        let (data, frame) = self.read_page(i, &opts).await?;
+        let found = query_rows(&elements(&data), "", t).map_err(anyhow::Error::msg)?;
+        self.observation = Some(self.page_observation(i, &opts, data, frame)?);
+        Ok(found)
     }
 
     pub(super) async fn page(&mut self, i: usize, op: &str, args: &[Value]) -> Result<Value> {
@@ -393,7 +434,6 @@ impl Host<'_> {
             let tabs = self.list_tabs(i).await?;
             let list = json!(tabs.list);
             self.binding_mut(i).tabs = tabs;
-            self.native = self.binding(i)?.selected.is_none();
             return Ok(list);
         }
         if op == "tab" {
@@ -496,10 +536,11 @@ impl Host<'_> {
                 "browser_set_input_files"
             }
             "download" => {
-                ensure!(self.downloads_listed, "browser_download is not enabled");
+                ensure!(
+                    self.desktop.lists("browser_download"),
+                    "browser_download is not enabled"
+                );
                 let download = Download::new(params, b)?;
-                // An image-only read preserves the exact pending ref.
-                self.options.tree = false;
                 let request = download.request.clone();
                 self.download = Some(download);
                 return Ok(request);
@@ -521,12 +562,12 @@ impl Host<'_> {
             }
             _ => bail!("unknown browser action {op}"),
         };
+        self.log.browser_step(tool);
         let call = self.browser_call(tool, params);
         let (mut data, _) = match gesture {
             Some(input) => input.scope(call).await?,
             None => call.await?,
         };
-        self.options.tree = true;
         self.view = None;
         if op == "dialog" || data["dialog"]["present"] == true {
             let dialog = if op == "dialog" {
@@ -556,6 +597,31 @@ impl Host<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_only_advertises_a_supported_cdp_operation() {
+        use cua_driver_core::browser::{BrowserEngineFamily, BrowserProduct};
+        let mut class = BrowserClassification {
+            is_browser: true,
+            engine: BrowserEngineFamily::Chromium,
+            product_kind: BrowserProduct::GoogleChrome,
+            product: None,
+            channel: None,
+            process_role: BrowserProcessRole::StandaloneConsumer,
+            supports_cdp: true,
+        };
+        assert_eq!(
+            hint(&class, Some("Visible"), false),
+            json!({"engine":"chromium","product":"google_chrome","cdp":"attach","activeTabHint":"Visible"})
+        );
+        assert_eq!(hint(&class, None, true)["cdp"], "attached");
+        class.process_role = BrowserProcessRole::Helper;
+        assert_eq!(hint(&class, None, false)["cdp"], "unavailable");
+        class.process_role = BrowserProcessRole::StandaloneConsumer;
+        class.supports_cdp = false;
+        assert_eq!(hint(&class, None, false)["cdp"], "unavailable");
+        assert!(hint(&class, None, false).get("activeTabHint").is_none());
+    }
 
     #[test]
     fn typed_browser_failures_stop_the_script_even_without_an_mcp_error() {
@@ -591,7 +657,7 @@ mod tests {
             json!({"name":"Address","native":true}),
             Value::Null,
         ] {
-            assert!(!dom_input("click", &[target.clone()]));
+            assert!(!dom_input("click", std::slice::from_ref(&target)));
             assert!(!dom_input("key", &[json!("ctrl+l"), target]));
         }
         assert!(dom_input("type", &[json!("hi"), json!({"role":"textbox"})]));

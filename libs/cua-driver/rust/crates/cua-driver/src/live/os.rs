@@ -172,3 +172,20 @@ pub fn owned_by(_pid: u32, _window: u64) -> bool {
     #[cfg(not(target_os = "windows"))]
     false
 }
+
+/// Only classify a visible process. Listing windows must never connect to
+/// a debugger, enumerate private tabs or initiate browser approval.
+pub async fn browser(pid: u32) -> Option<cua_driver_core::browser::BrowserClassification> {
+    use cua_driver_core::browser::BrowserPlatform;
+    #[cfg(target_os = "linux")]
+    use platform_linux::browser_platform::LinuxBrowserPlatform as Platform;
+    #[cfg(target_os = "macos")]
+    use platform_macos::browser::MacOsBrowserPlatform as Platform;
+    #[cfg(target_os = "windows")]
+    use platform_windows::browser_platform::WindowsBrowserPlatform as Platform;
+    Platform::default()
+        .classify_browser(i64::from(pid))
+        .await
+        .ok()
+        .filter(|c| c.is_browser)
+}

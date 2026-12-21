@@ -48,6 +48,13 @@ impl Options {
                     .flat_map(|ty| Self::from_type(ty, aliases).0)
                     .collect(),
             ),
+            TSType::TSIntersectionType(parts) => Self(
+                parts
+                    .types
+                    .iter()
+                    .flat_map(|ty| Self::from_type(ty, aliases).0)
+                    .collect(),
+            ),
             TSType::TSTypeReference(r) => aliases
                 .get(r.type_name.span().source_text(DECLARATIONS))
                 .cloned()
@@ -569,7 +576,7 @@ mod tests {
             let args = vec![Value::Null; method.required];
             assert!(validate(name, method.owner != "Win", &args).is_err());
         }
-        assert!(validate("snapshot", true, &[json!({"screenshot_format":"png"})]).is_ok());
+        assert!(validate("snapshot", true, &[json!({"format":"png"})]).is_ok());
         assert!(validate(
             "attach",
             true,
@@ -668,7 +675,7 @@ w.click(f<Point>(p!)); return obj.label;"#;
             assert!(err.contains(message), "{source}: {err}");
         }
         prepare("const x={click:()=>1}; return x.click()").unwrap();
-        prepare("const w = cua.window(); return [w.title,w.pid,w.windowId,cua.clipboard.read()]")
+        prepare("const w = cua.window(); return [w.title,w.pid,w.window_id,cua.clipboard.read()]")
             .unwrap();
         prepare("const win = {reset:()=>1}; win.reset(); const f=(x: Win)=>x.focus()").unwrap();
         prepare("const w=cua.window(); const x=w.query({role:'button'}); return x.map(r=>r.name)")
@@ -693,7 +700,7 @@ w.click(f<Point>(p!)); return obj.label;"#;
             win.waitFor(username, {timeoutMs:1500});
             win.type("example", username, {replace:true});
             win.click({role:"button",name:"Sign in"});
-            return win.snapshot({screenshot_format:"jpeg",screenshot_quality:85});"#;
+            return win.snapshot({format:"jpeg",quality:85});"#;
         prepare(source).unwrap();
         let mut ns = Vec::new();
         for _ in 0..2000 {

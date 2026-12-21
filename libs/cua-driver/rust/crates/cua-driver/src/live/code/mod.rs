@@ -32,16 +32,21 @@ pub(super) struct Request {
     view: Option<u64>,
 }
 
-pub(super) fn tool() -> Value {
+pub(super) fn tool(foreground: bool) -> Value {
+    let delivery = if foreground {
+        "Foreground input can move the pointer and change focus."
+    } else {
+        "Background input. Use set for fields and native combo boxes without focusing them."
+    };
     // Warm the immutable method table before accepting a script.
     preflight::factory();
     json!({
         "name":"computer",
-        "description":preflight::contract(),
+        "description":format!("// {delivery}\n{}", preflight::contract()),
         "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true},
         "inputSchema":{"type":"object","additionalProperties":false,"properties":{
             "script":{"type":"string","minLength":1,"maxLength":16384,
-                "description":"JS or typed JS. Omit to list apps. The last window returns a fresh image. After attach(), use DOM refs or locators. Use native:true for chrome and native snapshots for pixels."},
+                "description":"Omit for apps. After attach(), use DOM refs or {name,role} for page actions, native:true for browser UI. Request snapshot({image:true}) for pixels."},
             "view":{"type":"integer","minimum":1,"description":"Last native view ID, required for row or pixel input from the previous reply."}
         }}
     })
@@ -58,7 +63,7 @@ pub(super) struct Window {
 
 impl Window {
     fn info(&self, handle: usize) -> Value {
-        json!({"handle":handle,"pid":self.target.pid,"windowId":self.id,"title":self.title})
+        json!({"handle":handle,"pid":self.target.pid,"window_id":self.id,"title":self.title})
     }
 
     fn same(&self, other: &Window) -> bool {
@@ -75,10 +80,15 @@ struct Host<'a> {
     // Reuse the last explicit observation only while no later call can
     // change the window. Read-only app and clipboard queries can follow it.
     observation: Option<Observation>,
-    options: Options,
+    capture: super::camera::Capture,
     extra: Option<Value>,
     native: bool,
-    downloads_listed: bool,
+    // Script-local delivery state. An observed transition ends the old
+    // handle's authority, even when the script catches a later exception.
+    transitioned: bool,
+    visual: bool,
+    edit_deadline: Option<tokio::time::Instant>,
+    desktop: &'a super::transport::Desktop,
     download: Option<Download>,
 }
 
@@ -86,7 +96,7 @@ pub(super) async fn run(
     live: &mut Live,
     request: Request,
     log: &mut Journal,
-    downloads_listed: bool,
+    desktop: &super::transport::Desktop,
 ) {
     live.pending_download = None;
     if let Some(epoch) = request.view {
@@ -107,10 +117,13 @@ pub(super) async fn run(
         active: None,
         view: request.view,
         observation: None,
-        options: Options::default(),
+        capture: super::camera::Capture::default(),
         extra: None,
         native: false,
-        downloads_listed,
+        transitioned: false,
+        visual: true,
+        edit_deadline: None,
+        desktop,
         download: None,
     };
     let api = ScriptApi {
@@ -125,9 +138,18 @@ pub(super) async fn run(
     .await;
     match result {
         Ok(Ok(reply)) => host.report(&reply),
-        Err(error) | Ok(Err(error)) => host.log.fail(error.to_string()),
+        Ok(Err(error)) => host.log.fail(error.to_string()),
+        Err(error) => {
+            // Focus cleanup is part of delivery. It may fail after input
+            // was sent. Publish no new view and never replay the action.
+            host.live.stop().await;
+            return host
+                .log
+                .fail(format!("{error}. Inspect earlier effects before retrying."));
+        }
     }
     if let Err(error) = host.finish().await {
+        host.live.stop().await;
         host.log.fail(format!(
             "Final observation unavailable: {error}. Check earlier effects before retrying."
         ));
@@ -214,40 +236,50 @@ impl Host<'_> {
         if let Some(extra) = self.extra.take() {
             self.log.content.push(extra);
         }
-        let Some(mut index) = self.active else {
+        let Some(index) = self.active else {
             return Ok(());
         };
+        if self.download.is_some() {
+            // A new DOM snapshot would invalidate the pending ref.
+            self.live.selected = Some(self.handles[index].clone());
+            return Ok(());
+        }
+        if !self.native {
+            if let Some(choices) = self.handles[index]
+                .browser
+                .as_ref()
+                .and_then(browser::Binding::choices)
+            {
+                self.live.selected = Some(self.handles[index].clone());
+                self.log.push(format!(
+                    "Choose tab(id) from {}",
+                    clip(&choices.to_string())
+                ));
+                return Ok(());
+            }
+        }
+        if self.native && self.observation.is_some() {
+            let now = self.live.windows(self.log).await?;
+            if !super::stable(&self.live.windows, &now, self.handles[index].id)
+                || self
+                    .live
+                    .ready()
+                    .is_none_or(|(_, c)| c.ended() || c.fault().is_some())
+            {
+                self.observation = None;
+            }
+        }
         if self.observation.is_none() {
             let options = Options {
                 native: self.native,
-                ..self.options.clone()
+                capture: self.capture,
+                ..Options::default()
             };
-            // Only after the script ends can a new dialog become the
-            // selected window. Never retarget a handle during user code.
-            if self.native && !self.live.windows.is_empty() {
-                let now = self.live.windows(self.log).await?;
-                let current = &self.handles[index];
-                if let Some(id) = super::select(&self.live.windows, &now, Some(current.id))
-                    .filter(|&id| id != current.id)
-                {
-                    let window = Window {
-                        target: current.target.clone(),
-                        id,
-                        title: now[&id]["title"].as_str().unwrap_or_default().to_owned(),
-                        epoch: None,
-                        browser: None,
-                    };
-                    index = self.handles.len();
-                    self.handles.push(window);
-                    self.use_window(index).await?;
-                    self.log
-                        .push(format!("Window changed. Showing window {id}."));
-                }
-            }
-            self.live.selected = Some(self.handles[index].clone());
             self.observe(index, options).await?;
         }
-        self.live.selected = Some(self.handles[index].clone());
+        if let Some(active) = self.active {
+            self.live.selected = Some(self.handles[active].clone());
+        }
         if let Some(observation) = self.observation.take() {
             observation.publish(self.log).await?;
         }
@@ -275,6 +307,7 @@ impl Host<'_> {
             .or(self.live.selected.as_ref())
             .is_none_or(|old| !window.same(old) || old.target.verify().is_err());
         if changed {
+            self.edit_deadline = None;
             self.live.stop().await;
             self.live.state = State::Idle;
             self.live.driver.target = window.target.clone();
@@ -282,7 +315,7 @@ impl Host<'_> {
         }
         if self.active != Some(index) {
             self.observation = None;
-            self.options = Options::default();
+            self.capture = super::camera::Capture::default();
             self.native = false;
         }
         self.active = Some(index);
@@ -313,6 +346,10 @@ impl Host<'_> {
 
     async fn dispatch(&mut self, op: &str, handle: Option<usize>, args: &[Value]) -> Result<Value> {
         let first = arg(args, 0);
+        ensure!(
+            !self.transitioned || matches!(op, "apps" | "read"),
+            "window changed. Inspect the new view and use cua.window() in the next script"
+        );
         let Some(index) = handle else {
             return match op {
                 "apps" => self.apps().await,
@@ -370,13 +407,12 @@ impl Host<'_> {
                     )?;
                     Ok(Value::Null)
                 }
-                "desktop" => self.desktop().await,
+                "desktop" => self.desktop(first).await,
                 _ => bail!("unknown cua method"),
             };
         };
         self.use_window(index).await?;
         self.observation = None;
-        self.options.tree = true;
         let browser = self.handles[index].browser.is_some();
         match op {
             "snapshot" => {

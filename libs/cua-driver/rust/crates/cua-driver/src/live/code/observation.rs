@@ -3,8 +3,7 @@
 
 use super::*;
 use crate::live::{camera::Capture, check_surface, context, program, stable, window_image, Camera};
-use base64::{engine::general_purpose::STANDARD, Engine};
-use cua_driver_core::{batch_tools::locate::query_rows, image_utils::ScreenshotEncoding};
+use cua_driver_core::batch_tools::locate::query_rows;
 use tokio::time::Instant;
 
 #[derive(Clone)]
@@ -12,7 +11,7 @@ pub(super) struct Options {
     pub capture: Capture,
     pub native: bool,
     pub tree: bool,
-    pub image: bool,
+    pub image: Option<bool>,
     pub query: Option<String>,
     pub since: Option<String>,
 }
@@ -20,13 +19,10 @@ pub(super) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            capture: Capture {
-                max_dim: 1024,
-                encoding: ScreenshotEncoding::Jpeg { quality: 80 },
-            },
+            capture: Capture::default(),
             native: false,
             tree: true,
-            image: true,
+            image: None,
             query: None,
             since: None,
         }
@@ -46,7 +42,19 @@ impl Options {
         };
         options.native = boolean("native", false)?;
         options.tree = boolean("tree", true)?;
-        options.image = boolean("image", true)?;
+        options.capture = Capture::parse(args)?;
+        let encoding = ["format", "quality", "max_width"]
+            .iter()
+            .any(|k| args.get(k).is_some());
+        options.image = if args.get("image").is_some() || !options.tree || encoding {
+            Some(boolean("image", true)?)
+        } else {
+            None
+        };
+        ensure!(
+            !encoding || options.image != Some(false),
+            "image options require an image"
+        );
         options.query = args
             .get("query")
             .map(string)
@@ -58,30 +66,13 @@ impl Options {
             .transpose()?
             .map(str::to_owned);
         ensure!(
-            options.image || options.tree,
+            options.image == Some(true) || options.tree,
             "snapshot needs image or tree"
         );
         ensure!(
             options.tree || (options.query.is_none() && options.since.is_none()),
             "query and since require a tree"
         );
-        if let Some(dim) = args.get("maxDim") {
-            options.capture.max_dim = dim
-                .as_u64()
-                .filter(|&n| n > 0)
-                .and_then(|n| n.try_into().ok())
-                .context("invalid maxDim")?;
-        }
-        if args.get("screenshot_format").is_some() || args.get("screenshot_quality").is_some() {
-            let default_format = json!("jpeg");
-            options.capture.encoding = ScreenshotEncoding::from_args(
-                "screenshot_format",
-                args.get("screenshot_format").or(Some(&default_format)),
-                "screenshot_quality",
-                args.get("screenshot_quality"),
-            )
-            .map_err(anyhow::Error::msg)?;
-        }
         Ok(options)
     }
 }
@@ -89,7 +80,7 @@ impl Options {
 pub(super) struct Observation {
     pub snapshot: Value,
     pub frame: Option<Value>,
-    pub encoding: ScreenshotEncoding,
+    pub capture: Capture,
     pub header: String,
 }
 
@@ -97,25 +88,8 @@ impl Observation {
     pub async fn publish(self, log: &mut Journal) -> Result<()> {
         let tree = self.snapshot["tree"].as_str().unwrap_or("");
         log.push(format!("{}\n{}", self.header, clip(tree)));
-        if let Some(mut frame) = self.frame {
-            // Linux and Windows return PNG only. Encode the result at the
-            // transport edge, keeping the exact source bytes for the camera.
-            if let ScreenshotEncoding::Jpeg { quality } = self.encoding {
-                if frame["mimeType"] == "image/png" {
-                    let data = frame["data"].take();
-                    let jpeg = tokio::task::spawn_blocking(move || -> Result<String> {
-                        let png = STANDARD.decode(string(&data)?)?;
-                        Ok(
-                            STANDARD.encode(cua_driver_core::image_utils::png_bytes_to_jpeg(
-                                &png, quality,
-                            )?),
-                        )
-                    })
-                    .await??;
-                    frame = json!({"type":"image","mimeType":"image/jpeg","data":jpeg});
-                }
-            }
-            log.content.push(frame);
+        if let Some(frame) = self.frame {
+            log.content.push(self.capture.encode(frame).await?);
         }
         Ok(())
     }
@@ -132,6 +106,7 @@ pub(super) fn rows(elements: &[Value]) -> Vec<Value> {
                 ("ref", "ref"),
                 ("value", "value"),
                 ("text", "text"),
+                ("selected", "selected"),
             ] {
                 if !el[key].is_null() {
                     row[name] = el[key].clone();
@@ -142,13 +117,27 @@ pub(super) fn rows(elements: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+fn observation_target(
+    previous: &crate::live::Windows,
+    now: &crate::live::Windows,
+    current: u64,
+) -> Result<u64> {
+    if previous.is_empty() {
+        ensure!(now.contains_key(&current), "window closed, use cua.apps()");
+        return Ok(current);
+    }
+    crate::live::select(previous, now, Some(current))
+        .context("no unambiguous window, choose a window_id from cua.apps()")
+}
+
 impl Host<'_> {
-    pub(super) async fn desktop(&mut self) -> Result<Value> {
+    pub(super) async fn desktop(&mut self, opts: &Value) -> Result<Value> {
+        let capture = Capture::parse(opts)?;
         let reply = checked(
             invoke(
                 self.driver(),
                 "get_desktop_state",
-                json!({"max_image_dimension":1024}),
+                json!({"max_image_dimension":capture.max_dim}),
             )
             .await?,
         )?;
@@ -160,8 +149,11 @@ impl Host<'_> {
             image.data_base64.len() <= crate::live::MAX_FRAME_BYTES,
             "oversized frame"
         );
-        self.extra =
-            Some(json!({"type":"image","mimeType":image.mime_type,"data":image.data_base64}));
+        self.extra = Some(
+            capture
+                .encode(json!({"type":"image","mimeType":image.mime_type,"data":image.data_base64}))
+                .await?,
+        );
         Ok(json!({"width":data["screenshot_width"],"height":data["screenshot_height"]}))
     }
 
@@ -170,25 +162,67 @@ impl Host<'_> {
         let observation = if page {
             self.page_snapshot(i, &opts).await?
         } else {
-            self.window_snapshot(i, &opts, None).await?
+            self.window_snapshot(i, &opts).await?
         };
         self.native = !page;
-        self.options.capture = opts.capture;
-        self.options.tree = true;
+        self.capture = opts.capture;
         let snapshot = observation.snapshot.clone();
         self.observation = Some(observation);
         Ok(snapshot)
     }
 
-    async fn window_snapshot(
+    /// Only reads may follow a window change. The old handle and its row
+    /// numbers must never acquire the identity of a replacement dialog.
+    async fn window_snapshot(&mut self, mut i: usize, opts: &Options) -> Result<Observation> {
+        self.settle_edit().await?;
+        let mut before = self.live.windows(self.log).await?;
+        let mut baseline = self.live.windows.clone();
+        for attempt in 0..=1 {
+            let window = self.handles[i].id;
+            let id = observation_target(&baseline, &before, window)?;
+            if id != window {
+                let next = Window {
+                    target: self.handles[i].target.clone(),
+                    id,
+                    title: before[&id]["title"].as_str().unwrap_or_default().to_owned(),
+                    epoch: None,
+                    browser: None,
+                };
+                i = self.handles.len();
+                self.handles.push(next);
+                self.use_window(i).await?;
+                self.transitioned = true;
+                self.log.push(format!(
+                    "Window {window} → {id}. Use cua.window() in the next script."
+                ));
+            }
+            // The snapshot may race a dialog appearing or disappearing.
+            // Repeat only the read, once, and only on a proven transition.
+            match self.capture_window(i, opts, None, before.clone()).await {
+                Ok(obs) => return Ok(obs),
+                Err(error) if attempt == 0 => {
+                    let now = self.live.windows(self.log).await?;
+                    if stable(&before, &now, id) {
+                        return Err(error);
+                    }
+                    baseline = before;
+                    before = now;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn capture_window(
         &mut self,
         i: usize,
         opts: &Options,
         find: Option<&Value>,
+        mut before: crate::live::Windows,
     ) -> Result<Observation> {
         let window = self.handles[i].id;
         let pid = self.driver().target.pid;
-        let mut before = self.live.windows(self.log).await?;
         ensure!(
             before.contains_key(&window),
             "window closed, use cua.apps()"
@@ -206,7 +240,7 @@ impl Host<'_> {
         let mut camera = match watch {
             Some(camera) => camera,
             None => {
-                let camera = Camera::open_with(
+                let camera = Camera::open(
                     self.driver(),
                     window,
                     self.live.preview.clone(),
@@ -233,8 +267,11 @@ impl Host<'_> {
         if let Some(since) = &opts.since {
             args["since"] = json!(since);
         }
-        args["include_screenshot"] = json!(opts.image);
-        if opts.image {
+        let mut image = opts
+            .image
+            .unwrap_or(self.visual && opts.query.is_none() && opts.since.is_none());
+        args["include_screenshot"] = json!(image);
+        if image {
             opts.capture.apply(&mut args, false)
         } else {
             args.as_object_mut().unwrap().remove("max_image_dimension");
@@ -242,8 +279,21 @@ impl Host<'_> {
         let mut reply = checked(call(self.driver(), "get_window_state", args.clone()).await?)?;
         let mut data = structured(&reply)?;
         check_surface(window, &data, self.driver().foreground)?;
-        if opts.image && crate::live::transient_gap(&reply.images, &data) {
-            if reply.images.is_empty() {
+        // A tree can replace a redundant frame only when it actually
+        // describes the window. Explicit tree-only requests stay tree-only.
+        let fallback = !image
+            && opts.image.is_none()
+            && opts.query.is_none()
+            && opts.since.is_none()
+            && (data["degraded"] == true
+                || data["truncated"] == true
+                || data["elements"].as_array().is_none_or(Vec::is_empty));
+        if fallback || image && crate::live::transient_gap(&reply.images, &data) {
+            if fallback {
+                image = true;
+                args["include_screenshot"] = json!(true);
+                opts.capture.apply(&mut args, false);
+            } else if reply.images.is_empty() {
                 camera.first_frame().await;
             }
             if let Some(ms) = crate::live::retry_walk_timeout(
@@ -265,14 +315,15 @@ impl Host<'_> {
                 && !camera.ended(),
             "window changed during capture, observe again"
         );
-        let frame = if opts.image {
+        let frame = if image {
             let frame = window_image(window, &reply.images, &data, self.driver().foreground)?;
             camera.renew(&frame);
             Some(frame)
         } else {
+            camera.renew_tree();
             None
         };
-        let view = self.live.action_view(window, &data, opts.tree, opts.image);
+        let view = self.live.action_view(window, &data, opts.tree, image);
         let epoch = view.id;
         let tree = if opts.tree {
             data["tree_diff"]
@@ -292,19 +343,28 @@ impl Host<'_> {
             elements
         };
         let (tree, partial) = context::compact(tree, &data["elements"]);
-        let mut snapshot = json!({"view":epoch,"rows":rows(elements)});
+        let mut snapshot = json!({"view":epoch,"window_id":window,"rows":rows(elements)});
         if opts.tree {
             snapshot["tree"] = json!(tree);
             snapshot["id"] = json!(view.snapshot);
         }
         let mut header = format!(
-            "View {epoch} · pid {pid} · window {window} · {}",
+            "View {epoch} · window {window} · {}",
             after[&window]["title"]
         );
-        if let Some(snapshot_id) = &view.snapshot {
-            header.push_str(&format!(" · {snapshot_id}"))
+        // Also identify the browser for callers selecting a window
+        // directly by PID or title, without an earlier apps() read.
+        if self.live.windows.is_empty()
+            && self.handles[i].browser.is_none()
+            && self.desktop.lists("get_browser_state")
+        {
+            if let Some(class) = crate::live::os::browser(pid).await {
+                if browser::hint(&class, None, false)["cdp"] == "attach" {
+                    header.push_str(" · native browser UI (attach() for CDP page controls)");
+                }
+            }
         }
-        if opts.image && view.pixels.is_none() {
+        if image && view.pixels.is_none() {
             header.push_str(" (image is observation only)");
         }
         if partial || data["truncated"] == true || data["degraded"] == true {
@@ -317,7 +377,7 @@ impl Host<'_> {
         Ok(Observation {
             snapshot,
             frame,
-            encoding: opts.capture.encoding,
+            capture: opts.capture,
             header,
         })
     }
@@ -339,7 +399,9 @@ impl Host<'_> {
         let gone = wait.is_some_and(|v| v["gone"] == true);
         let page = self.handles[i].browser.is_some() && find["native"] != true;
         self.native = !page;
-        let mut with_frame = wait.is_none();
+        if !page {
+            self.settle_edit().await?;
+        }
         loop {
             if page {
                 let found = rows(&self.page_query(i, find).await?);
@@ -347,32 +409,29 @@ impl Host<'_> {
                     return Ok(Value::Array(found));
                 }
             } else {
+                // Queries stay pinned to the requested window. They never
+                // return rows from a replacement under the old handle.
+                let before = self.live.windows(self.log).await?;
                 let obs = self
-                    .window_snapshot(
+                    .capture_window(
                         i,
                         &Options {
-                            image: with_frame,
-                            capture: self.options.capture,
+                            image: Some(false),
+                            capture: self.capture,
                             ..Options::default()
                         },
                         Some(find),
+                        before,
                     )
                     .await?;
                 let found = obs.snapshot["rows"]
                     .as_array()
                     .context("missing native query rows")?;
                 if wait.is_none() || found.is_empty() == gone {
-                    // Poll without images. Confirm a hit on the same frame
-                    // that supplies the reply's actionable row numbers.
-                    if !with_frame {
-                        with_frame = true;
-                        continue;
-                    }
                     let result = Value::Array(found.clone());
                     self.observation = Some(obs);
                     return Ok(result);
                 }
-                with_frame = false;
             }
             ensure!(
                 Instant::now() < until,
@@ -386,13 +445,28 @@ impl Host<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_core::image_utils::ScreenshotEncoding;
+
+    #[test]
+    fn only_observations_follow_one_unambiguous_same_app_transition() {
+        let parent = [(1, json!({}))].into();
+        let modal = [(1, json!({})), (2, json!({}))].into();
+        let others = [(1, json!({})), (2, json!({})), (3, json!({}))].into();
+        assert_eq!(observation_target(&parent, &modal, 1).unwrap(), 2);
+        assert_eq!(observation_target(&modal, &parent, 2).unwrap(), 1);
+        assert!(observation_target(&parent, &others, 1).is_err());
+        assert!(observation_target(&others, &modal, 3).is_err());
+        assert!(observation_target(&Default::default(), &parent, 2).is_err());
+        assert_eq!(
+            observation_target(&Default::default(), &modal, 1).unwrap(),
+            1
+        );
+    }
 
     #[test]
     fn snapshot_options_preserve_dimensions_encoding_and_image_policy() {
-        let options = Options::parse(
-            &json!({"maxDim":720,"screenshot_format":"jpeg","screenshot_quality":64}),
-        )
-        .unwrap();
+        let options =
+            Options::parse(&json!({"max_width":720,"format":"jpeg","quality":64})).unwrap();
         let mut page = json!({});
         options.capture.apply(&mut page, true);
         assert_eq!(
@@ -403,8 +477,7 @@ mod tests {
             options.capture.encoding,
             ScreenshotEncoding::Jpeg { quality: 64 }
         );
-        let lossless =
-            Options::parse(&json!({"screenshot_format":"png","native":true,"tree":false})).unwrap();
+        let lossless = Options::parse(&json!({"format":"png","native":true,"tree":false})).unwrap();
         assert_eq!(lossless.capture.encoding, ScreenshotEncoding::Png);
         let mut page = json!({});
         lossless.capture.apply(&mut page, true);
@@ -412,20 +485,33 @@ mod tests {
             page,
             json!({"max_image_dimension":1024,"screenshot_format":"png"})
         );
-        assert!(lossless.native && lossless.image && !lossless.tree);
+        assert!(lossless.native && lossless.image == Some(true) && !lossless.tree);
         let tree = Options::parse(&json!({"since":"latest","query":"Next","image":false})).unwrap();
-        assert!(tree.tree && !tree.image && tree.query.as_deref() == Some("Next"));
+        assert!(tree.tree && tree.image == Some(false) && tree.query.as_deref() == Some("Next"));
         for invalid in [
-            json!({"screenshot_format":"png","screenshot_quality":80}),
-            json!({"screenshot_format":"jpeg","screenshot_quality":96}),
-            json!({"maxDim":-1}),
-            json!({"maxDim":0}),
+            json!({"format":"png","quality":80}),
+            json!({"format":"jpeg","quality":96}),
+            json!({"max_width":-1}),
+            json!({"max_width":0}),
             json!({"tree":false,"since":"latest"}),
             json!({"tree":false,"image":false}),
             json!({"image":1}),
+            json!({"image":false,"format":"jpeg"}),
         ] {
             assert!(Options::parse(&invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn row_selection_distinguishes_unchecked_from_unknown() {
+        let selected = rows(&[
+            json!({"role":"check box","selected":false}),
+            json!({"role":"check box","selected":true}),
+            json!({"role":"check box"}),
+        ]);
+        assert_eq!(selected[0]["selected"], false);
+        assert_eq!(selected[1]["selected"], true);
+        assert!(selected[2].get("selected").is_none());
     }
 
     #[test]

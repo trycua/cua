@@ -4,7 +4,7 @@
 //! The model describes a short program. Only the host supplies identity,
 //! session, delivery and capture policy. Never forward an arbitrary args map.
 
-use super::os;
+use super::{camera::Capture, os};
 use anyhow::{ensure, Context, Result};
 use cua_driver_contract::{ScreenSizeOutput, WindowBounds};
 use serde::Deserialize;
@@ -45,6 +45,9 @@ pub struct Turn {
     pub actions: Vec<Action>,
     pub query: Option<String>,
     pub image_only: bool,
+    pub format: Option<String>,
+    pub quality: Option<u8>,
+    pub max_width: Option<u32>,
     pub replay: bool,
     pub stop: bool,
     pub wait_ms: u64,
@@ -52,6 +55,12 @@ pub struct Turn {
 }
 
 impl Turn {
+    pub fn capture(&self) -> Result<Capture> {
+        Capture::parse(
+            &json!({"format":self.format,"quality":self.quality,"max_width":self.max_width}),
+        )
+    }
+
     // Validate the observation *before* the first input. A bad request
     // for the next view must never strand a caller after a successful edit.
     pub fn validate_observation(&self) -> Result<()> {
@@ -647,6 +656,9 @@ pub fn inventory(delivery: &str, menus: bool, foreground: bool, desktop: bool) -
             "view":{"type":"integer","description":"Required with actions. Single use."},
             "window":{"type":"integer","description":"A single new dialog or sole remaining parent is auto-selected. To switch manually, pass a listed ID without actions."},
             "query":{"type":"string","maxLength":256,"description":"Filter returned rows by substring (case-insensitive, a|b for either)."},
+            "format":{"enum":["png","jpeg"],"description":"Screenshot encoding. Default PNG."},
+            "quality":{"type":"integer","minimum":1,"maximum":95,"description":"JPEG only. Default 85."},
+            "max_width":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Cap screenshot dimensions in pixels. Use returned image coordinates."},
             "image_only":{"type":"boolean","description":"Return a screenshot without accessibility rows."},
             "actions":{"type":"array","maxItems":12,
                 "description":"Up to 12 in order. Failed checks, explicitly unconfirmed replacements and window changes stop the batch.",
@@ -674,6 +686,28 @@ mod tests {
             pixels: Some((100, 60)),
             bounds: None,
         }
+    }
+
+    #[test]
+    fn screenshot_parameters_require_an_explicit_jpeg_format_for_quality() {
+        let capture = |value: Value| serde_json::from_value::<Turn>(value).unwrap().capture();
+        assert_eq!(capture(json!({})).unwrap(), Capture::default());
+        for bad in [
+            json!({"format":"raw"}),
+            json!({"quality":61}),
+            json!({"format":"png","quality":44}),
+            json!({"format":"jpeg","quality":96}),
+            json!({"max_width":0}),
+        ] {
+            assert!(capture(bad).is_err());
+        }
+        let jpeg = capture(json!({"format":"jpeg","quality":42,"max_width":681})).unwrap();
+        let mut request = json!({});
+        jpeg.apply(&mut request, false);
+        assert_eq!(request, json!({"max_image_dimension":681}));
+        jpeg.apply(&mut request, true);
+        assert_eq!(request["screenshot_format"], "jpeg");
+        assert_eq!(request["screenshot_quality"], 42);
     }
 
     #[test]

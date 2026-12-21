@@ -6,7 +6,7 @@
 //! session's own delivery and policy, and discards the old app's view,
 //! watch and preview (`models/live_select.tla`, `Select`).
 
-use super::{invoke, structured, Live};
+use super::{call, invoke, os, structured, Live};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,20 +18,25 @@ use std::time::Duration;
 pub struct Request {
     select: Option<u32>,
     launch: Option<String>,
+    pub(super) focus: bool,
 }
 
-pub fn tool(launch: bool) -> Value {
+pub fn tool(launch: bool, focus: bool) -> Value {
     let mut properties = json!({
         "select":{"type":"integer","minimum":1,
             "description":"Process ID from the list. computer then acts on this app."}
     });
     let mut description = String::from(
-        "List the apps with visible windows ({}), or select one for computer ({\"select\":PID}).",
+        "List visible apps and their front window_id ({}), or select one for computer ({\"select\":PID}).",
     );
     if launch {
         properties["launch"] = json!({"type":"string","minLength":1,
             "description":"App name to launch and select."});
         description.push_str(" Launch and select one with {\"launch\":\"name\"}.");
+    }
+    if focus {
+        properties["focus"] = json!({"type":"boolean",
+            "description":"Also bring the selected or launched app's front window to the foreground."});
     }
     description.push_str(" Selecting an app ends the current view.");
     json!({
@@ -41,11 +46,30 @@ pub fn tool(launch: bool) -> Value {
     })
 }
 
+pub(super) type Entry = (Option<i64>, u64, String);
+
 pub(super) struct App {
     pub name: String,
-    pub windows: Vec<(Option<i64>, u64, String)>,
+    pub windows: Vec<Entry>,
     // The frontmost window's stacking rank and title.
     pub front: (i64, String),
+}
+
+impl App {
+    // Do not turn enumeration order into input authority. A lone window
+    // needs no ranking. For multiple windows require a complete stack.
+    pub(super) fn front_window(&self) -> Option<&Entry> {
+        if let [only] = self.windows.as_slice() {
+            return Some(only);
+        }
+        let mut stack = BTreeMap::new();
+        for window in &self.windows {
+            if stack.insert(window.0?, window).is_some() {
+                return None;
+            }
+        }
+        stack.last_key_value().map(|(_, w)| *w)
+    }
 }
 
 /// Apps with at least one visible ordinary window, by process.
@@ -101,7 +125,14 @@ impl Live {
         let rows: Vec<_> = rows
             .into_iter()
             .take(50)
-            .map(|(pid, app)| json!({"pid":pid,"app":app.name,"windows":app.windows.len(),"title":app.front.1}))
+            .map(|(pid, app)| {
+                let mut row = json!({"pid":pid,"app":app.name,"windows":app.windows.len(),
+                    "window_id":app.front_window().map(|w| w.1),"title":app.front.1});
+                if app.windows.len() > 1 {
+                    row["window_ids"] = json!(app.windows.iter().map(|w| w.1).collect::<Vec<_>>());
+                }
+                row
+            })
             .collect();
         Ok(format!(
             "Apps with visible windows, frontmost first: {}. Selected: {}. Select one with {{\"select\":PID}}.",
@@ -110,20 +141,51 @@ impl Live {
         ))
     }
 
-    async fn select(&mut self, pid: u32) -> Result<String> {
+    // Both surfaces ask the same registry tool for this exact window.
+    // Foreground is a host grant, never inferred from a focus request.
+    pub(super) async fn focus_window(&self, id: u64) -> Result<()> {
+        ensure!(self.driver.foreground, "focus requires --foreground");
+        let pid = self.driver.target.pid;
+        let result = call(
+            &self.driver,
+            "bring_to_front",
+            json!({"pid":pid,"window_id":id}),
+        )
+        .await?;
+        ensure!(!result.is_error, "focus refused: {}", result.text);
+        ensure!(
+            os::activation_verified(&structured(&result)?, pid, id).await,
+            "could not verify activation of this window"
+        );
+        Ok(())
+    }
+
+    async fn select(&mut self, pid: u32, focus: bool) -> Result<String> {
         ensure!(pid != std::process::id(), "cannot select the driver itself");
         let apps = self.visible().await?;
         let app = apps
             .get(&pid)
             .context("no visible window for that process. Call apps to list apps")?;
         let name = app.name.clone();
+        let window = if focus {
+            Some(
+                app.front_window()
+                    .context("ambiguous window order, cannot focus")?
+                    .1,
+            )
+        } else {
+            None
+        };
         self.bind(pid).await?;
+        if let Some(id) = window {
+            self.focus_window(id).await?;
+        }
         Ok(format!(
             "Selected {name} (pid {pid}). Observe it with computer({{}})."
         ))
     }
 
-    async fn launch(&mut self, name: &str) -> Result<String> {
+    async fn launch(&mut self, name: &str, focus: bool) -> Result<String> {
         ensure!(!name.trim().is_empty(), "empty app name");
         let reply = invoke(&self.driver, "launch_app", json!({"name":name})).await?;
         let receipt: String = reply.text.chars().take(300).collect();
@@ -144,14 +206,20 @@ impl Live {
                 break;
             }
         }
-        self.select(pid).await
+        self.select(pid, focus).await
     }
 
     pub async fn apps(&mut self, request: Request) -> Result<String> {
+        let focus = request.focus;
+        ensure!(
+            !focus || self.driver.foreground,
+            "focus requires --foreground"
+        );
         match (request.select, request.launch) {
+            (None, None) if focus => anyhow::bail!("focus requires select or launch"),
             (None, None) => self.list().await,
-            (Some(pid), None) => self.select(pid).await,
-            (None, Some(name)) => self.launch(&name).await,
+            (Some(pid), None) => self.select(pid, focus).await,
+            (None, Some(name)) => self.launch(&name, focus).await,
             (Some(_), Some(_)) => anyhow::bail!("use either select or launch"),
         }
     }
@@ -178,6 +246,20 @@ mod tests {
         assert_eq!(apps.keys().copied().collect::<Vec<_>>(), [7]);
         assert_eq!(apps[&7].windows.len(), 2);
         assert_eq!(apps[&7].front, (5, "Front".to_owned()));
+        assert_eq!(apps[&7].front_window().unwrap().1, 2);
+    }
+
+    #[test]
+    fn incomplete_or_tied_stacks_do_not_pick_a_focus_target() {
+        let mut data = json!({"windows":[{"pid":7,"window_id":11}]});
+        assert_eq!(visible(&data).unwrap()[&7].front_window().unwrap().1, 11);
+        data["windows"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"pid":7,"window_id":12,"z_index":5}));
+        assert!(visible(&data).unwrap()[&7].front_window().is_none());
+        data["windows"][0]["z_index"] = json!(5);
+        assert!(visible(&data).unwrap()[&7].front_window().is_none());
     }
 
     #[test]
@@ -185,6 +267,8 @@ mod tests {
         let parse = |args: Value| serde_json::from_value::<Request>(args);
         assert!(parse(json!({})).is_ok());
         assert!(parse(json!({"select":7})).is_ok());
+        assert!(parse(json!({"select":7, "focus":true})).unwrap().focus);
+        assert!(tool(false, true)["inputSchema"]["properties"]["focus"].is_object());
         assert!(parse(json!({"launch":"Notes"})).is_ok());
         for bad in [
             json!({"pid":7}),
@@ -195,13 +279,13 @@ mod tests {
             assert!(parse(bad.clone()).is_err(), "{bad}");
         }
         assert_eq!(
-            tool(false)["inputSchema"]["properties"]
+            tool(false, false)["inputSchema"]["properties"]
                 .as_object()
                 .unwrap()
                 .keys()
                 .collect::<Vec<_>>(),
             ["select"]
         );
-        assert!(tool(true)["inputSchema"]["properties"]["launch"].is_object());
+        assert!(tool(true, false)["inputSchema"]["properties"]["launch"].is_object());
     }
 }

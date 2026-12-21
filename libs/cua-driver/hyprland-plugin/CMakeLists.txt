@@ -91,6 +91,12 @@ if(BUILD_TESTING)
     set_tests_properties(cua_hyprland_agent_key_repeat_test PROPERTIES
         ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
 
+    add_executable(cua_hyprland_agent_seat_global_test tests/agent_seat_global_test.cpp)
+    target_compile_features(cua_hyprland_agent_seat_global_test PRIVATE cxx_std_26)
+    target_include_directories(cua_hyprland_agent_seat_global_test PRIVATE src)
+    target_compile_options(cua_hyprland_agent_seat_global_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME cua_hyprland_agent_seat_global_test COMMAND cua_hyprland_agent_seat_global_test)
+
     add_executable(cua_hyprland_passive_pointer_target_test tests/passive_pointer_target_test.cpp)
     target_compile_features(cua_hyprland_passive_pointer_target_test PRIVATE cxx_std_26)
     target_include_directories(cua_hyprland_passive_pointer_target_test PRIVATE src)

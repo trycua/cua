@@ -37,7 +37,12 @@ after an explicit `lane_busy` reply, before target selection or dispatch.
 Connection failures and unknown delivery results do not permit retries.
 
 The v3 seats are `Cua-Agent` and `Cua-Agent-2`. Driver excludes these from its
-foreground virtual-input routes. Seat ownership does not come from public
+foreground virtual-input routes. A lane's `wl_seat` global is advertised only
+while the lane is in use: a successful `CLAIM` creates it, and it is removed
+two seconds after the lane has no reservation, lease, or drag, so clients
+outside agent sessions see only the user's seat. A removed global stays
+bindable for five seconds before it is destroyed. Resources a client already
+bound keep working until the client releases them. Seat ownership does not come from public
 session labels. The signed experiment uses separate sockets, protocol 0, and
 its original seat names.
 
@@ -51,7 +56,9 @@ The request sequence for every Driver-admitted action is:
    Driver must require each explicit capability before using it: the
    foreground route needs `foreground_target`, and `HOVER` needs `hover`.
    Plugins older than `HOVER` omit the field.
-2. Send `CLAIM`. The response is `{"ok":true,"lane":0}` or lane `1`.
+2. Send `CLAIM`. The response is `{"ok":true,"lane":0}` or lane `1`. If the
+   compositor cannot create the lane's seat global, `CLAIM` refuses
+   `seat_unavailable` and reserves nothing.
 3. For background input, send `TARGET <pid> <hex-address> <capability>`.
    For foreground input, send
    `FOREGROUND_TARGET <pid> <hex-address> <capability>`. The capability is exactly
@@ -59,6 +66,12 @@ The request sequence for every Driver-admitted action is:
    foreground selection also permits `16` (activate) and refuses `32`, and
    background selection refuses `16`. Combined masks refuse.
    The response includes `ok`, `target`, `revision`, `width`, and `height`.
+   A background response also carries `bound`: whether the target's client
+   holds a live keyboard (capability 2) or pointer (otherwise) of this lane's
+   seat. A target can bind a newly advertised seat only after it reads the
+   global, so Driver selects again while `bound` is `false`, for at most one
+   second, and then sends the operation. Plugins without seat lifetime omit
+   `bound`, and Driver does not wait for them.
 4. Send the one matching bounded operation using that token and revision.
    A subsequent action requires fresh route-specific target selection, even on
    a cached connection. The binding fixes the route; an operation cannot turn
@@ -258,8 +271,8 @@ active-keyboard keymap notifications. For background bindings, changing primary
 focus to a target client cancels that lane synchronously. Dispatch and timer checks supplement
 these listeners. None of these paths wake the display or unlock the session.
 
-Config disable closes input transports but preserves client-owned seats and
-resources. Re-enable opens fresh transports with new epochs. Each later
+Config disable closes input transports, so the lanes go idle and their seat
+globals are withdrawn as above; client-owned seat resources are preserved. Re-enable opens fresh transports with new epochs. Each later
 action must pass fresh Driver admission and target checks. Plugin replacement
 requires a desktop restart. The shared seat-lifetime marker rejects loading
 replacement modules in the same compositor instance. Unload retires globals

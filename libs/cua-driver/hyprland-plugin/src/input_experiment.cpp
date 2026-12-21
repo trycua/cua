@@ -8,6 +8,7 @@
 #include "passive_pointer_target.hpp"
 #include "primary_trace.hpp"
 #include "seat_lifetime.hpp"
+#include "agent_seat_global.hpp"
 #include "owned_socket_path.hpp"
 #include "foreground_route.hpp"
 #include "keymap_equivalence.hpp"
@@ -245,7 +246,15 @@ struct InputExperiment::Impl {
     int listener = -1;
     wl_event_source* listen_source = nullptr;
     wl_event_source* timer = nullptr;
-    wl_global* global = nullptr;
+    // Advertised only while this lane is in use; see agent_seat_global.hpp.
+    AgentSeatGlobal seat_global{{
+        .create = [this] { return wl_global_create(g_pCompositor->m_wlDisplay, &wl_seat_interface, 9, this, bind_seat); },
+        // Nothing holds the lane. Retire passive hover and keyboard focus
+        // before the seat that carries them disappears.
+        .withdrawing = [this] { leave_pointer(); leave_keyboard(); },
+        .remove = [](wl_global* global) { wl_global_remove(global); },
+        .destroy = [](wl_global* global) { wl_global_destroy(global); },
+    }};
     OwnedSocketPath socket_path;
     std::string_view socket_cleanup = "not_bound";
     std::string path, epoch = nonce(), keymap_text, physical_keymap_text;
@@ -436,8 +445,8 @@ struct InputExperiment::Impl {
         sync_keymap();
         timer = wl_event_loop_add_timer(g_pCompositor->m_wlEventLoop, tick, this);
         if (!timer) throw std::runtime_error("input timer registration failed");
-        global = wl_global_create(g_pCompositor->m_wlDisplay, &wl_seat_interface, 9, this, bind_seat);
-        if (!global) throw std::runtime_error("synthetic seat unavailable");
+        // The seat global is created by CLAIM, not here: an idle lane is
+        // invisible to every client.
         wl_event_source_timer_update(timer, 16);
     }
     void resume() {
@@ -484,8 +493,8 @@ struct InputExperiment::Impl {
         if (listener >= 0) close(listener);
         listener = -1;
         cleanup_socket();
-        // Keep the globals, capabilities, and client resources stable. Removing
-        // and recreating them makes existing apps lose their agent input path.
+        // Keep capabilities and client resources stable. The seat global
+        // follows lane use: with no connection left, step() withdraws it.
     }
     void retire() {
         // wl_global removal does not revoke existing protocol objects. Destroying
@@ -498,11 +507,10 @@ struct InputExperiment::Impl {
         for (auto& seat : seats)
             if (!seat->dead && seat->wl->resource())
                 seat->wl->sendCapabilities(static_cast<wl_seat_capability>(0));
-        if (global) wl_global_remove(global);
+        seat_global.retire();
     }
     ~Impl() {
         revoke("plugin_shutdown");
-        if (global) wl_global_destroy(global);
         if (listen_source) wl_event_source_remove(listen_source);
         if (timer) wl_event_source_remove(timer);
         clients.clear();
@@ -1131,6 +1139,19 @@ struct InputExperiment::Impl {
         }
         held_button = pressed ? value : 0;
     }
+    // Whether the target's client holds a live resource of this lane's seat
+    // for the operation: a keyboard for KEY, a pointer otherwise. The seat
+    // appears at CLAIM, so a target may bind it only after a short delay.
+    bool client_bound(const Client& c, bool keyboard) const {
+        const auto root = c.surface.lock();
+        if (!root) return false;
+        const auto bound = [&](const auto& resources) {
+            return std::ranges::any_of(resources, [&](const auto& r) {
+                return !r->dead && r->wl->resource() && r->wl->client() == root->client();
+            });
+        };
+        return keyboard ? keyboard_state && bound(keyboards) : bound(pointers);
+    }
     bool keyboard_enter(Client& c) {
         const auto root = c.surface.lock();
         if (!root || !keyboard_state) return false;
@@ -1177,6 +1198,9 @@ struct InputExperiment::Impl {
         if (!c.hello) { send(c, refusal("invalid_request")); return; }
         if (command == "CLAIM" && f.size() == 1) {
             if (reservation && reservation != &c) { send(c, refusal("lane_busy")); return; }
+            // The lane's seat appears now. Its target may bind it a moment
+            // later; TARGET reports whether it has.
+            if (!seat_global.advertise(Clock::now())) { send(c, refusal("seat_unavailable")); return; }
             reservation = &c;
             send(c, std::format(R"({{"ok":true,"lane":{}}})", lane)); return;
         }
@@ -1269,6 +1293,10 @@ struct InputExperiment::Impl {
             if (route == InputRoute::primary_foreground) {
                 send(c, std::format(R"({{"ok":true,"target":"{}","revision":{},"width":{},"height":{},"route":"primary_foreground"}})",
                     c.token, c.revision, c.geometry[2], c.geometry[3])); return;
+            }
+            if (kProduction) {
+                send(c, std::format(R"({{"ok":true,"target":"{}","revision":{},"width":{},"height":{},"bound":{}}})",
+                    c.token, c.revision, c.geometry[2], c.geometry[3], client_bound(c, requested_cap == 2))); return;
             }
             send(c, std::format(R"({{"ok":true,"target":"{}","revision":{},"width":{},"height":{}}})", c.token, c.revision, c.geometry[2], c.geometry[3])); return;
         }
@@ -1493,6 +1521,7 @@ struct InputExperiment::Impl {
         std::erase_if(keyboards, [](auto& k) { return k->dead; });
         std::erase_if(touches, [](auto& t) { return t->dead; });
         std::erase_if(seats, [](auto& s) { return s->dead; });
+        seat_global.update(reservation || lease || drag, Clock::now());
     }
 };
 
@@ -1616,8 +1645,8 @@ std::string InputExperiment::status_json() const {
         if (!states.empty()) states += ',';
         const bool pointer_focus = std::ranges::any_of(lane->pointers, [](const auto& p) { return !p->dead && bool(p->focus); });
         const bool keyboard_focus = std::ranges::any_of(lane->keyboards, [](const auto& k) { return !k->dead && bool(k->focus); });
-        states += std::format(R"({{"lane":{},"epoch":"{}","desktop_generation":{},"reserved":{},"socket_cleanup":"{}","lease_active":{},"seat_resources":{},"pointer_resources":{},"keyboard_resources":{},"dispatches":{},"held_button":{},"held_keys":{},"drag_active":{},"pointer_focus":{},"keyboard_focus":{},"availability":{}}})",
-            lane->lane, lane->epoch, lane->desktop_generation, lane->reservation != nullptr, lane->socket_cleanup, lane->lease != nullptr, lane->seats.size(), lane->pointers.size(), lane->keyboards.size(), lane->dispatches,
+        states += std::format(R"({{"lane":{},"epoch":"{}","desktop_generation":{},"reserved":{},"seat_advertised":{},"socket_cleanup":"{}","lease_active":{},"seat_resources":{},"pointer_resources":{},"keyboard_resources":{},"dispatches":{},"held_button":{},"held_keys":{},"drag_active":{},"pointer_focus":{},"keyboard_focus":{},"availability":{}}})",
+            lane->lane, lane->epoch, lane->desktop_generation, lane->reservation != nullptr, lane->seat_global.advertised(), lane->socket_cleanup, lane->lease != nullptr, lane->seats.size(), lane->pointers.size(), lane->keyboards.size(), lane->dispatches,
             lane->held_button, lane->held_keys.size(), lane->drag.has_value(), pointer_focus, keyboard_focus, lane->availability().json());
     }
     // Aggregate legacy fields remain available to existing test probes.

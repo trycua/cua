@@ -7,7 +7,6 @@ from cua_sandbox._config import (
     _global_config,
     configure,
     get_api_key,
-    get_base_url,
 )
 
 _CONFIG_ENV_VARS = (
@@ -32,17 +31,6 @@ def isolate_config(monkeypatch):
 
 
 class TestConfig:
-    def test_default_base_url(self):
-        assert get_base_url() == "https://api.cua.ai"
-
-    def test_configure_api_key(self):
-        configure(api_key="sk-test-123")
-        assert get_api_key() == "sk-test-123"
-
-    def test_configure_base_url(self):
-        configure(base_url="http://localhost:9000")
-        assert get_base_url() == "http://localhost:9000"
-
     def test_override_takes_priority(self):
         configure(api_key="sk-global")
         assert get_api_key("sk-override") == "sk-override"

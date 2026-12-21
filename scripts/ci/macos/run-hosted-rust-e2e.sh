@@ -14,7 +14,9 @@ TCC_SEEDER="${DRIVER_ROOT}/tests/runners/macos-lume/seed-tcc-guest.sh"
 LANE="${CUA_E2E_INTERNAL_LANE:-}"
 BOOTSTRAP_DIR="${REPO_ROOT}/artifacts/cua-driver/macos-hosted-bootstrap"
 BROWSER_ARTIFACT_DIR="${REPO_ROOT}/artifacts/cua-driver/macos-standalone-browser"
-# The browser lane certifies every installed product the Lume seed carries.
+# The browser lane certifies every installed product the Lume seed carries,
+# or an explicit shard. Chrome and Edge are both installed on the hosted image.
+BROWSER_PRODUCT="${CUA_E2E_BROWSER_PRODUCT:-}"
 STANDALONE_BROWSER_PRODUCTS="chrome,edge"
 # app path|code-signing identifier|vendor team, matching the driver's pid-free
 # isolated-launch attestation in platform-macos/src/browser/platform.rs.
@@ -111,7 +113,7 @@ capture_diagnostics() {
   if [[ -x "${INSTALLED_BIN}" ]]; then
     "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" status \
       > "${BOOTSTRAP_DIR}/daemon-status.txt" 2>&1
-    "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" permissions status --json \
+    "${INSTALLED_BIN}" permissions status --json \
       > "${BOOTSTRAP_DIR}/permissions-final.json" 2> "${BOOTSTRAP_DIR}/permissions-final.err"
     codesign -dvvv -r- "${LOCAL_APP}" \
       > "${BOOTSTRAP_DIR}/codesign-final.txt" 2>&1
@@ -194,8 +196,32 @@ fi
   || fail "SSH sessions cannot seed or certify hosted TCC state"
 case "${LANE}" in
   shared|native|capture|browser) ;;
-  *) fail "CUA_E2E_INTERNAL_LANE must be shared, native, capture, or browser" ;;
+  live)
+    [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]] \
+      || fail "live smoke requires a manual dispatch"
+    ;;
+  *) fail "CUA_E2E_INTERNAL_LANE must be shared, native, capture, browser, or live" ;;
 esac
+if [[ -n "${BROWSER_PRODUCT}" ]]; then
+  [[ "${LANE}" == browser ]] \
+    || fail "CUA_E2E_BROWSER_PRODUCT is valid only for the browser lane"
+  case "${BROWSER_PRODUCT}" in
+    chrome|edge)
+      # Verify both vendor installations before alternating products. Each
+      # product has a different first case on the two independent desktops.
+      export CUA_E2E_BROWSER_SHARD="${BROWSER_PRODUCT}"
+      ;;
+    helium)
+      [[ "${CUA_E2E_INCLUDE_HELIUM:-0}" == 1 ]] \
+        || fail "CUA_E2E_BROWSER_PRODUCT=helium requires CUA_E2E_INCLUDE_HELIUM=1"
+      STANDALONE_BROWSER_PRODUCTS="helium"
+      STANDALONE_BROWSER_APPS=("/Applications/Helium.app|net.imput.helium|S4Q33XPHB4")
+      ;;
+    *)
+      fail "CUA_E2E_BROWSER_PRODUCT must be chrome, edge, or helium"
+      ;;
+  esac
+fi
 
 CURRENT_USER="$(id -un)"
 CONSOLE_USER="$(stat -f '%Su' /dev/console)"
@@ -325,6 +351,9 @@ mark_phase "gui-probe"
 bash "${SCRIPT_DIR}/probe-hosted-runner.sh"
 
 mkdir -p "${CARGO_TARGET_DIR}"
+if [[ -n "${CUA_E2E_DESKTOP:-}" ]]; then
+  python3 "${REPO_ROOT}/scripts/ci/lib/desktop_e2e.py" restore tests
+fi
 KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
 mark_phase "signing-bootstrap"
 run_bounded 30 security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN}"
@@ -413,6 +442,18 @@ bash "${TCC_SEEDER}" \
   --expected-client com.trycua.driver.local \
   2>&1 | tee "${BOOTSTRAP_DIR}/seed-tcc.log"
 
+# Supporting smoke only. Keep the ordinary matrix on the default build and
+# never issue a certification artifact for the experimental command.
+if [[ "${LANE}" == live ]]; then
+  mark_phase "live-smoke"
+  bash "${DRIVER_ROOT}/tests/fixtures/build/macos.sh" --only appkit
+  python3 "${SCRIPT_DIR}/../cua-driver-live-smoke/macos.py" \
+    "${LOCAL_APP}" \
+    "${DRIVER_ROOT}/rust/test-apps/harness-appkit/CuaTestHarness.AppKit.app/Contents/MacOS/CuaTestHarness.AppKit" \
+    2>&1 | tee "${BOOTSTRAP_DIR}/live-smoke.log"
+  exit 0
+fi
+
 echo "[DAEMON] Launching the installed app in unrestricted disposable-worker mode"
 mark_phase "daemon-start"
 # `open` drops the daemon's stdout and stderr unless told where to put them.
@@ -427,7 +468,7 @@ DAEMON_STARTED=1
 
 PERMISSIONS_READY=0
 for _ in {1..60}; do
-  if "${INSTALLED_BIN}" --socket "${DAEMON_SOCKET}" permissions status --json \
+  if "${INSTALLED_BIN}" permissions status --json \
       > "${BOOTSTRAP_DIR}/permissions.json" 2> "${BOOTSTRAP_DIR}/permissions.err" \
       && jq -e '
         .accessibility == true
@@ -510,6 +551,9 @@ WATCHDOG_PID=$!
 
 export CUA_E2E_INSTALLED_DRIVER_BIN="${INSTALLED_BIN}"
 export CUA_E2E_MACOS_DAEMON_SOCKET="${DAEMON_SOCKET}"
+# install-local already staged this exact SHA in the job's fresh target dir.
+# The signed daemon is running and its source SHA was checked above.
+export CUA_E2E_SKIP_BUILD=1
 export CUA_E2E_FRESH_FIXTURE_STATE=1
 mark_phase "matrix-${LANE}"
 echo "[E2E] Running hosted macOS ${LANE} lane"
@@ -521,6 +565,7 @@ if [[ "${LANE}" == browser ]]; then
   CUA_TEST_DRIVER_BIN="${CARGO_TARGET_DIR}/release/cua-driver" \
     CUA_E2E_BROWSER_PRODUCTS="${STANDALONE_BROWSER_PRODUCTS}" \
     CUA_E2E_BROWSER_STDERR=1 \
+    CUA_E2E_LOG_TO_FILE=1 \
     CUA_E2E_ARTIFACT_DIR="${BROWSER_ARTIFACT_DIR}" \
     bash "${REPO_ROOT}/scripts/ci/run-rust-standalone-browser-e2e.sh" \
     || MATRIX_STATUS=$?

@@ -4,7 +4,7 @@
   {
    "abstract": "Run the stdio MCP server.",
    "arguments": [],
-   "discussion": "On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint.",
+   "discussion": "On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. It serves the packed surface: apps selects an app, computer observes and acts on it, and browser and recording appear when policy lists their tools. Unlisted legacy tool names stay callable. --pid PID serves only computer, locked to that process. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity, and serves the legacy tool surface. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint. --legacy-mcp, --socket, --text-only and embedded hosts always get the legacy tool surface.",
    "examples": [
     {
      "command": "cua-driver mcp",
@@ -32,6 +32,18 @@
      "default_value": false,
      "help": "Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.",
      "name": "text-only",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Let computer change focus, move the real pointer and capture screen crops. Default delivery is background.",
+     "name": "foreground",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Serve the full legacy tool surface instead of the packed apps and computer surface.",
+     "name": "legacy-mcp",
      "short_name": null
     }
    ],
@@ -77,6 +89,14 @@
      "name": "grant",
      "short_name": null,
      "type": "String"
+    },
+    {
+     "default_value": null,
+     "help": "Serve only the live computer tool, locked to this process. Owns its runtime on every platform.",
+     "is_optional": true,
+     "name": "pid",
+     "short_name": null,
+     "type": "Number"
     }
    ],
    "subcommands": []
@@ -243,12 +263,6 @@
      "default_value": false,
      "help": "Disable the agent cursor overlay for this daemon.",
      "name": "no-overlay",
-     "short_name": null
-    },
-    {
-     "default_value": false,
-     "help": "Admit the encrypted local Computer History early preview for this daemon launch.",
-     "name": "experimental-history",
      "short_name": null
     }
    ],
@@ -496,216 +510,6 @@
      ],
      "flags": [],
      "name": "list",
-     "options": [],
-     "subcommands": []
-    }
-   ]
-  },
-  {
-   "abstract": "Encrypted, metadata-only Computer History early preview: lifecycle and local inspection.",
-   "arguments": [],
-   "default_subcommand": "status",
-   "discussion": "The daemon must be admitted for the preview (`cua-driver serve --experimental-history`); `enable` restarts a local daemon with it when needed.",
-   "examples": [
-    {
-     "command": "cua-driver history",
-     "description": "Print the Computer History state"
-    }
-   ],
-   "flags": [
-    {
-     "default_value": false,
-     "help": "Emit machine-readable output.",
-     "name": "json",
-     "short_name": null
-    }
-   ],
-   "name": "history",
-   "options": [
-    {
-     "default_value": null,
-     "help": "Override the daemon socket or named-pipe path.",
-     "is_optional": true,
-     "name": "socket",
-     "short_name": null,
-     "type": "String"
-    }
-   ],
-   "subcommands": [
-    {
-     "abstract": "Turn on the Computer History preview (admits it on a local daemon if needed).",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history enable",
-       "description": "Turn on the Computer History preview"
-      }
-     ],
-     "flags": [],
-     "name": "enable",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Turn Computer History off; recorded chunks stay until deleted.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history disable",
-       "description": "Turn Computer History off"
-      }
-     ],
-     "flags": [],
-     "name": "disable",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Pause recording without turning the preview off.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history pause",
-       "description": "Pause recording"
-      }
-     ],
-     "flags": [],
-     "name": "pause",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Resume recording after pause.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history resume",
-       "description": "Resume recording"
-      }
-     ],
-     "flags": [],
-     "name": "resume",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Print the Computer History state. The default subcommand.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history status --json",
-       "description": "Print the state as JSON"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable output.",
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "name": "status",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Seal the current chunk to disk now.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history flush",
-       "description": "Seal the current chunk now"
-      }
-     ],
-     "flags": [],
-     "name": "flush",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "List recent metadata-only events.",
-     "arguments": [
-      {
-       "help": "Most events to print.",
-       "is_optional": true,
-       "name": "limit",
-       "type": "Number"
-      }
-     ],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history list 20",
-       "description": "List the 20 most recent events"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable output.",
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "name": "list",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Print one event by its sequence number.",
-     "arguments": [
-      {
-       "help": "Event sequence number.",
-       "is_optional": false,
-       "name": "sequence",
-       "type": "Number"
-      }
-     ],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history show 42 --json",
-       "description": "Print event 42 as JSON"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Emit machine-readable output.",
-       "name": "json",
-       "short_name": null
-      }
-     ],
-     "name": "show",
-     "options": [],
-     "subcommands": []
-    },
-    {
-     "abstract": "Delete the encrypted chunks and their native credential-store key. Needs --yes.",
-     "arguments": [],
-     "discussion": "",
-     "examples": [
-      {
-       "command": "cua-driver history delete --yes",
-       "description": "Delete every recorded chunk and its key"
-      }
-     ],
-     "flags": [
-      {
-       "default_value": false,
-       "help": "Confirm irreversible deletion of encrypted chunks and their native credential-store key.",
-       "name": "yes",
-       "short_name": null
-      }
-     ],
-     "name": "delete",
      "options": [],
      "subcommands": []
     }

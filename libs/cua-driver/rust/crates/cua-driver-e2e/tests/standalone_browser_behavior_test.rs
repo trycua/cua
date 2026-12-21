@@ -1237,41 +1237,6 @@ fn browser_stderr() -> Stdio {
     }
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn macos_browser_commands_disable_unrelated_media_router_prompt() {
-    let spec = BrowserSpec {
-        name: "chrome".to_owned(),
-        executable: PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-    };
-    let profile = Path::new("/tmp/cua-browser-command-test");
-    let prepared = command_for_browser(
-        &spec,
-        profile,
-        9222,
-        "about:blank",
-        TEST_BROWSER_INITIAL_POSITION,
-        false,
-    );
-    let unprepared = command_for_unprepared_browser(
-        &spec,
-        profile,
-        "about:blank",
-        TEST_BROWSER_INITIAL_POSITION,
-    );
-    for command in [&prepared, &unprepared] {
-        let args = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy())
-            .collect::<Vec<_>>();
-        assert!(
-            args.iter()
-                .any(|arg| arg == "--disable-features=MediaRouter"),
-            "{args:?}"
-        );
-    }
-}
-
 fn window_ids(driver: &mut McpDriver) -> HashSet<u64> {
     driver
         .call("list_windows", serde_json::json!({}))
@@ -2515,7 +2480,7 @@ fn wait_for_native_omnibox_value(fixture: &mut BrowserFixture, expected: &str) {
             serde_json::json!({
                 "pid": fixture.pid as i64,
                 "window_id": fixture.window_id,
-                "capture_mode": "ax",
+
             }),
         );
         let (_, _, _, value) = native_omnibox(&snapshot);
@@ -2552,7 +2517,7 @@ fn run_native_omnibox_select_all(spec: &BrowserSpec) {
             serde_json::json!({
                 "pid": fixture.pid as i64,
                 "window_id": fixture.window_id,
-                "capture_mode": "ax",
+
             }),
         );
         let (index, x, y, _) = native_omnibox(&snapshot);
@@ -2629,7 +2594,7 @@ fn generic_editor_coordinates(fixture: &mut BrowserFixture) -> (f64, f64) {
         serde_json::json!({
             "pid": fixture.pid as i64,
             "window_id": fixture.window_id,
-            "capture_mode": "vision",
+
         }),
     );
     assert!(!state.is_error(), "native browser snapshot: {}", state.raw);

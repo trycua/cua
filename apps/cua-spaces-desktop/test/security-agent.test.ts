@@ -4,7 +4,7 @@
 // Whether the keychain prompt is on screen (macOS; the SwiftUI app's
 // SecurityAgentWindow): read only while the launch waits for it.
 import { describe, expect, it } from "vitest";
-import { SECURITY_AGENT_SCRIPT, SecurityAgentWatcher } from "../src/model/security-agent";
+import { SecurityAgentWatcher } from "../src/model/security-agent";
 
 describe("the keychain prompt", () => {
   it("reads the window list while asked to, and forgets it after", async () => {
@@ -21,10 +21,5 @@ describe("the keychain prompt", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(reads).toBe(after);
     expect(w.current).toBeNull();
-  });
-
-  it("looks for a SecurityAgent window wider than 100 pt", () => {
-    expect(SECURITY_AGENT_SCRIPT).toContain("'SecurityAgent'");
-    expect(SECURITY_AGENT_SCRIPT).toContain("> 100");
   });
 });

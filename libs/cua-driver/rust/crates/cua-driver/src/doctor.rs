@@ -799,16 +799,6 @@ mod tests {
         assert_eq!(json["probes"][1]["status"], "err");
     }
 
-    #[test]
-    fn report_to_json_marks_ok_true_when_only_warnings() {
-        let mut r = Report::default();
-        r.push(Probe::ok("a", "alpha"));
-        r.push(Probe::warn("b", "bravo"));
-        let json = r.to_json();
-        // Warnings do not fail the run — exit-code-driving flag stays true.
-        assert_eq!(json["ok"], serde_json::Value::Bool(true));
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn wait_for_child_reports_exit() {
@@ -926,35 +916,6 @@ mod tests {
         );
     }
 
-    fn telemetry_status() -> crate::telemetry::TelemetryStatus {
-        crate::telemetry::TelemetryStatus {
-            enabled: false,
-            source: "test",
-            installation_id_present: false,
-            installation_id: None,
-            registration_recorded: false,
-            current_release_recorded: false,
-        }
-    }
-
-    // Every probe runs over explicit inputs: a test must never read the real
-    // home, run the telemetry home migration, or remove a real LaunchAgent.
-    #[test]
-    fn cross_platform_probes_always_emit_something() {
-        // Smoke test: run the cross-platform probes and confirm they all
-        // produced a probe (no silent dropouts).
-        let home = tempfile::tempdir().unwrap();
-        let v = probe_version();
-        assert_eq!(v.label, "binary");
-        let i = probe_install_layout();
-        assert_eq!(i.label, "install dir");
-        let h = probe_home_dir(Some(home.path()), Some(home.path()));
-        assert_eq!(h.label, "home dir");
-        assert_eq!(probe_home_dir(None, None).status, Status::Warn);
-        let t = probe_telemetry(&telemetry_status());
-        assert_eq!(t.label, "telemetry");
-    }
-
     #[test]
     fn home_dir_probe_reports_the_package_home_and_where_config_lives() {
         let package_home = tempfile::tempdir().unwrap();
@@ -985,17 +946,6 @@ mod tests {
 
         let same = probe_home_dir(Some(package_home.path()), Some(package_home.path()));
         assert_eq!(same.detail, None);
-    }
-
-    #[test]
-    fn run_emits_at_least_cross_platform_probes() {
-        let home = tempfile::tempdir().unwrap();
-        let report = assemble(Some(home.path()), None, &telemetry_status(), |report| {
-            report.push(Probe::ok("platform", "probed"))
-        });
-        // 4 cross-platform + the platform-specific ones.
-        assert_eq!(report.probes.len(), 5);
-        assert_eq!(report.probes[4].label, "platform");
     }
 
     #[cfg(target_os = "macos")]

@@ -12,8 +12,7 @@
 //! action.
 //!
 //! This module owns no platform objects and performs no I/O, so the complete
-//! state-policy matrix is testable in ordinary CI. See
-//! `docs/macos-background-input-v1-plan.md` for the design contract.
+//! state-policy matrix is testable in ordinary CI.
 
 use serde_json::{json, Value};
 

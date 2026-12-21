@@ -61,11 +61,6 @@ describe.skipIf(!wasmBuilt)("Notifications delete", () => {
     const button = del("n0");
     expect(button.tagName).toBe("BUTTON");
     expect(button.tabIndex).toBe(0);
-    // Quiet until the line is hovered or something in it has focus.
-    expect(button.className).toContain("opacity-0");
-    expect(button.className).toContain("group-hover/row:opacity-100");
-    expect(button.className).toContain("group-focus-within/row:opacity-100");
-    expect(button.className).toContain("focus-visible:opacity-100");
     // It is not inside the line's own button, so opening a line never deletes it.
     expect(button.closest("[data-notification-toggle]")).toBeNull();
     button.focus();

@@ -38,7 +38,8 @@ use super::tools::{
 use super::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeOwnershipMethod,
-    NativeOwnershipProof, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
+    Rect,
 };
 
 // ── Scripted Chromium fixture ────────────────────────────────────────────────
@@ -1300,6 +1301,7 @@ impl BrowserPlatform for FixturePlatform {
                 owner_pid: pid,
                 detail: None,
             },
+            title_shape: NativeTitleShape::Full,
         })
     }
 
@@ -5843,24 +5845,6 @@ async fn dom_event_click_returns_when_its_handler_opens_a_dialog() {
 }
 
 #[tokio::test]
-async fn dom_event_click_without_a_dialog_reports_none() {
-    let f = fixture().await;
-    let (target, tab) = bind(&f).await;
-    let snap = snapshot(&f, &target, &tab).await;
-    let button = ref_of(&snap, "main", "main-btn");
-
-    let clicked = BrowserClickTool::new(f.engine.clone())
-        .invoke(json!({
-            "target_id": target, "tab_id": tab, "ref": button,
-            "input_route": "dom_event", "session": SESSION
-        }))
-        .await;
-    assert_ne!(clicked.is_error, Some(true));
-    assert!(clicked.action_record.is_some());
-    assert!(recorded_calls(&f, "Page.handleJavaScriptDialog").is_empty());
-}
-
-#[tokio::test]
 async fn dom_event_click_refuses_while_a_dialog_is_already_open() {
     let f = fixture_with(|state| state.click_opens_dialog = true).await;
     let (target, tab) = bind(&f).await;
@@ -6119,6 +6103,7 @@ fn same_bounds_peer_fixture(st: &mut FixtureState, peer_title: &str) {
             owner_pid: 1,
             detail: None,
         },
+        title_shape: NativeTitleShape::Full,
     };
     st.native_peers = Some(vec![native(7, "Fixture - Chrome"), native(8, peer_title)]);
 }

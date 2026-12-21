@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.33.0](https://github.com/trycua/cua/compare/cua-sdk-v0.32.0...cua-sdk-v0.33.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903))
+
+### Features
+
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903)) ([cac33bb](https://github.com/trycua/cua/commit/cac33bb5539dcc09d25b077e517ff92372b89ab2))
+
+## [0.32.0](https://github.com/trycua/cua/compare/cua-sdk-v0.31.28...cua-sdk-v0.32.0) (2026-12-20)
+
+
+### Features
+
+* **spaces:** prepare installers for cua-spaces CLI and cua-spaces-app GUI ([#9831](https://github.com/trycua/cua/issues/9831)) ([618b5ee](https://github.com/trycua/cua/commit/618b5ee7e4fbf28a22a90fc645048a247b545dc8))
+
+## [0.31.28](https://github.com/trycua/cua/compare/cua-sdk-v0.31.27...cua-sdk-v0.31.28) (2026-12-19)
+
+
+### Bug Fixes
+
+* **deps:** remediate open High/Critical Dependabot alerts (litellm, dhcp) and clear Medium Python lockfile alerts [CUA-5212] ([#9759](https://github.com/trycua/cua/issues/9759)) ([cbc91d3](https://github.com/trycua/cua/commit/cbc91d3ab2a93b615a37df27f266eb955e5ba1df))
+
 ## [0.31.27](https://github.com/trycua/cua/compare/cua-sdk-v0.31.26...cua-sdk-v0.31.27) (2026-12-14)
 
 

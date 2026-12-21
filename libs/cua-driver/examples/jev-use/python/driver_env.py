@@ -26,6 +26,9 @@ DESKTOP_SESSION_VARS = (
     "XDG_CURRENT_DESKTOP",
 )
 DRIVER_VAR_PREFIX = "CUA_DRIVER_"
+# These examples call the Driver's tools by name, so they select the legacy
+# tool surface instead of the packed apps and computer tools.
+DRIVER_ARGS = ["mcp", "--legacy-mcp"]
 
 
 def driver_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:

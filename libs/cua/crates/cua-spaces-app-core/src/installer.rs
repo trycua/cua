@@ -8,9 +8,10 @@
 //! the same.
 //!
 //! What the CLI is installed as depends on the build's [`CuaChannel`]:
-//! Stable installs `~/.local/bin/cua`; Local ("Cua Spaces Local", CUA-1776)
-//! installs `~/.local/bin/cua-local` and never touches `cua`, so the two
-//! apps keep their own commands. The bundled file is `cua` in both. Local
+//! Stable installs `~/.local/bin/cua-spaces` (leaving `~/.local/bin/cua`
+//! untouched); Local ("Cua Spaces Local") installs `~/.local/bin/cua-local`
+//! and never touches `cua-spaces` or `cua`, so the apps keep their own
+//! commands. The bundled file is `cua` in both. Local
 //! adds `~/.local/bin` to PATH the way Stable does, only when it is not on
 //! PATH already and its line is not in the profile yet.
 //!
@@ -43,7 +44,7 @@ pub fn cli_file_name() -> &'static str {
     if cfg!(windows) { "cua.exe" } else { "cua" }
 }
 
-/// File name the CLI is installed under on this OS: `cua` for Stable,
+/// File name the CLI is installed under on this OS: `cua-spaces` for Stable,
 /// `cua-local` for Local (`.exe` on Windows).
 pub fn installed_cli_file_name(channel: CuaChannel) -> String {
     format!(
@@ -165,7 +166,7 @@ pub struct CliInstallRequest {
 #[derive(Clone, Debug)]
 #[cfg(feature = "installer")]
 pub struct CliInstaller {
-    /// The build channel: names the installed CLI (`cua` or `cua-local`).
+    /// The build channel: names the installed CLI (`cua-spaces` or `cua-local`).
     pub channel: CuaChannel,
     pub bundled: Option<PathBuf>,
     pub bin_dir: PathBuf,
@@ -209,10 +210,11 @@ impl CliInstaller {
     /// A working `cua` CLI already here: `target` when it runs as one (its
     /// `--version` is `installed_version`), else the first in
     /// [`Self::search_dirs`] or on PATH.
-    async fn find_installed(
+    async fn find_installed_on(
         &self,
         target: &Path,
         installed_version: Option<&str>,
+        is_linux: bool,
     ) -> Option<String> {
         if installed_version.is_some_and(is_cua_cli) {
             return Some(target.display().to_string());
@@ -225,7 +227,8 @@ impl CliInstaller {
             .chain(std::env::split_paths(&self.path_env));
         for dir in dirs {
             let cli = dir.join(self.installed_name());
-            if seen.contains(&cli) || !cli.is_file() {
+            if seen.contains(&cli) || !cli.is_file() || self.is_linux_gui_binary_on(&cli, is_linux)
+            {
                 continue;
             }
             seen.push(cli.clone());
@@ -236,7 +239,15 @@ impl CliInstaller {
         None
     }
 
-    /// The file name the CLI is installed under: `cua` or `cua-local`.
+    fn is_legacy_appimage_on(&self, path: &Path, is_linux: bool) -> bool {
+        is_linux && self.channel == CuaChannel::Stable && is_appimage(path)
+    }
+
+    fn is_linux_gui_binary_on(&self, path: &Path, is_linux: bool) -> bool {
+        is_linux && self.channel == CuaChannel::Stable && is_linux_gui_binary(path)
+    }
+
+    /// The file name the CLI is installed under: `cua-spaces` or `cua-local`.
     pub fn installed_name(&self) -> String {
         installed_cli_file_name(self.channel)
     }
@@ -255,9 +266,14 @@ impl CliInstaller {
     }
 
     pub async fn plan(&self) -> CliInstallPlan {
+        self.plan_with_os(cfg!(target_os = "linux")).await
+    }
+
+    async fn plan_with_os(&self, is_linux: bool) -> CliInstallPlan {
         let target = self.target();
         let installed = target.symlink_metadata().is_ok();
-        let installed_version = if installed {
+        let installed_gui = installed && self.is_linux_gui_binary_on(&target, is_linux);
+        let installed_version = if installed && !installed_gui {
             cli_version(&target).await
         } else {
             None
@@ -301,7 +317,7 @@ impl CliInstaller {
             )
         };
         let found = self
-            .find_installed(&target, installed_version.as_deref())
+            .find_installed_on(&target, installed_version.as_deref(), is_linux)
             .await;
         CliInstallPlan {
             found,
@@ -323,15 +339,54 @@ impl CliInstaller {
     /// Writes the CLI to [`Self::target`] (atomically replacing what is
     /// there) and, when asked, adds the bin dir to PATH.
     pub async fn install(&self, request: &CliInstallRequest) -> Result<CliInstallPlan, String> {
+        self.install_with_os(request, cfg!(target_os = "linux"), None)
+            .await
+    }
+
+    async fn install_with_os(
+        &self,
+        request: &CliInstallRequest,
+        is_linux: bool,
+        desktop_entries: Option<&[PathBuf]>,
+    ) -> Result<CliInstallPlan, String> {
         let source = self
             .bundled
             .as_ref()
             .ok_or("this build of Cua Spaces does not bundle the cua CLI")?;
         let target = self.target();
+        let installed_appimage =
+            target.symlink_metadata().is_ok() && self.is_legacy_appimage_on(&target, is_linux);
         // Never a downgrade: a working `cua` there that the bundled one is
         // not newer than stays as it is.
-        if self.keeps_newer_installed(source, &target).await {
-            return Ok(self.plan().await);
+        if !installed_appimage
+            && self
+                .keeps_newer_installed_on(source, &target, is_linux)
+                .await
+        {
+            return Ok(self.plan_with_os(is_linux).await);
+        }
+        if installed_appimage {
+            let app_dest = target.with_file_name("cua-spaces-app");
+            if app_dest.symlink_metadata().is_err() {
+                std::fs::rename(&target, &app_dest).map_err(|e| {
+                    format!(
+                        "cannot move existing AppImage {} to {}: {e}",
+                        target.display(),
+                        app_dest.display()
+                    )
+                })?;
+            }
+            let owned_entries;
+            let entries = match desktop_entries {
+                Some(entries) => entries,
+                None => {
+                    owned_entries = linux_desktop_entries_from_env();
+                    &owned_entries
+                }
+            };
+            for entry in entries {
+                let _ = rewrite_desktop_entry(entry, &target, &app_dest);
+            }
         }
         std::fs::create_dir_all(&self.bin_dir)
             .map_err(|e| format!("cannot create {}: {e}", self.bin_dir.display()))?;
@@ -377,7 +432,7 @@ impl CliInstaller {
         if request.modify_path && !path_contains(&self.path_env, &self.bin_dir) {
             self.add_to_path()?;
         }
-        let mut plan = self.plan().await;
+        let mut plan = self.plan_with_os(is_linux).await;
         if request.modify_path {
             // The running app's PATH is unchanged; new shells pick it up.
             plan.on_path = true;
@@ -389,8 +444,11 @@ impl CliInstaller {
 
     /// The `cua` at `target` runs as the cua CLI and `source` would not
     /// upgrade it ([`keeps_installed`]).
-    async fn keeps_newer_installed(&self, source: &Path, target: &Path) -> bool {
-        if target.symlink_metadata().is_err() || same_file(source, target) {
+    async fn keeps_newer_installed_on(&self, source: &Path, target: &Path, is_linux: bool) -> bool {
+        if target.symlink_metadata().is_err()
+            || self.is_linux_gui_binary_on(target, is_linux)
+            || same_file(source, target)
+        {
             return false;
         }
         let installed = cli_version(target).await;
@@ -471,6 +529,163 @@ pub fn stable_app_location(cli: &Path) -> bool {
 /// distribution's `/usr`): root-owned and replaced in place by upgrades.
 pub fn linux_package_location(cli: &Path) -> bool {
     cli.is_absolute() && (cli.starts_with("/opt") || cli.starts_with("/usr"))
+}
+
+/// Whether `path` carries the type-2 AppImage magic bytes (`AI\x02`) at offset 8.
+/// Checks that `path` resolves to a regular file first so it never blocks on
+/// FIFOs or other special files.
+#[cfg(feature = "installer")]
+fn is_appimage(path: &Path) -> bool {
+    use std::io::Read;
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 11];
+    file.read_exact(&mut header).is_ok() && &header[8..11] == b"AI\x02"
+}
+
+#[cfg(feature = "installer")]
+fn points_to_linux_gui_executable(path: &Path) -> bool {
+    let mut components = path.components().rev();
+    let Some(file) = components.next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    let Some(parent) = components.next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    parent == "Cua Spaces" && matches!(file, "cua-spaces" | "cua-spaces-app")
+}
+
+#[cfg(feature = "installer")]
+fn is_linux_gui_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    if std::fs::read_link(path).is_ok_and(|t| points_to_linux_gui_executable(&t)) {
+        return true;
+    }
+    std::fs::canonicalize(path).is_ok_and(|t| points_to_linux_gui_executable(&t))
+}
+
+/// Whether `path` is a Cua Spaces Linux GUI binary (a type-2 AppImage or a
+/// symlink resolving into `.../Cua Spaces/cua-spaces` or
+/// `.../Cua Spaces/cua-spaces-app`), not the CLI.
+#[cfg(feature = "installer")]
+fn is_linux_gui_binary(path: &Path) -> bool {
+    is_linux_gui_symlink(path) || is_appimage(path)
+}
+
+#[cfg(feature = "installer")]
+fn linux_desktop_entries(
+    home: Option<&Path>,
+    xdg_data: Option<&Path>,
+    xdg_config: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(data) = xdg_data
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".local").join("share")))
+    {
+        out.push(data.join("applications").join("cua-spaces.desktop"));
+    }
+    if let Some(config) = xdg_config
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".config")))
+    {
+        let autostart = config.join("autostart").join("cua-spaces.desktop");
+        if !out.contains(&autostart) {
+            out.push(autostart);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "installer")]
+fn linux_desktop_entries_from_env() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_data = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    linux_desktop_entries(home.as_deref(), xdg_data.as_deref(), xdg_config.as_deref())
+}
+
+#[cfg(feature = "installer")]
+fn rewrite_desktop_key_line(line: &str, key: &str, old: &str, new: &str) -> Option<String> {
+    let rest = line.strip_prefix(key)?;
+    let quoted_old = format!("\"{old}\"");
+    if let Some(after) = rest
+        .strip_prefix(&quoted_old)
+        .filter(|a| a.is_empty() || a.starts_with([' ', '\t']))
+    {
+        return Some(format!("{key}\"{new}\"{after}"));
+    }
+    if let Some(after) = rest
+        .strip_prefix(old)
+        .filter(|a| a.is_empty() || a.starts_with([' ', '\t']))
+    {
+        return Some(format!("{key}{new}{after}"));
+    }
+    None
+}
+
+#[cfg(feature = "installer")]
+fn rewrite_desktop_entry_content(content: &str, old: &str, new: &str) -> Option<String> {
+    let mut out = String::with_capacity(content.len());
+    let mut changed = false;
+    for raw_line in content.split_inclusive('\n') {
+        let (body, eol) = if let Some(b) = raw_line.strip_suffix("\r\n") {
+            (b, "\r\n")
+        } else if let Some(b) = raw_line.strip_suffix('\n') {
+            (b, "\n")
+        } else {
+            (raw_line, "")
+        };
+        if let Some(rewritten) = rewrite_desktop_key_line(body, "Exec=", old, new)
+            .or_else(|| rewrite_desktop_key_line(body, "TryExec=", old, new))
+        {
+            out.push_str(&rewritten);
+            changed = true;
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(eol);
+    }
+    changed.then_some(out)
+}
+
+#[cfg(feature = "installer")]
+fn rewrite_desktop_entry(entry: &Path, old_app: &Path, new_app: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(entry).is_ok_and(|m| m.is_file()) {
+        return Ok(());
+    }
+    let old = old_app.to_str().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 old path")
+    })?;
+    let new = new_app.to_str().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 new path")
+    })?;
+    let content = std::fs::read_to_string(entry)?;
+    let Some(updated) = rewrite_desktop_entry_content(&content, old, new) else {
+        return Ok(());
+    };
+    let tmp = entry.with_file_name(format!(".cua-spaces.desktop.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, updated)?;
+    if let Err(err) = std::fs::rename(&tmp, entry) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(feature = "installer")]
@@ -678,7 +893,7 @@ mod tests {
         let plan = cli.plan().await;
         assert_eq!(
             plan.target,
-            home.join(".local/bin/cua").display().to_string()
+            home.join(".local/bin/cua-spaces").display().to_string()
         );
         assert_eq!(plan.bundled_version.as_deref(), Some("cua 1.2.3"));
         assert!(!plan.installed && !plan.on_path);
@@ -693,16 +908,16 @@ mod tests {
             rc.contains(PATH_MARKER) && rc.contains(".local/bin"),
             "{rc}"
         );
-        // A foreign `cua` at the target (an old Python cua-cli) is not up
+        // A foreign CLI at the target (an old Python cua-cli) is not up
         // to date: the next install replaces it.
-        std::fs::remove_file(home.join(".local/bin/cua")).unwrap();
+        std::fs::remove_file(home.join(".local/bin/cua-spaces")).unwrap();
         std::fs::write(
-            home.join(".local/bin/cua"),
+            home.join(".local/bin/cua-spaces"),
             "#!/bin/sh\necho 'cua, version 0.1.9'\n",
         )
         .unwrap();
         std::fs::set_permissions(
-            home.join(".local/bin/cua"),
+            home.join(".local/bin/cua-spaces"),
             std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();
@@ -713,9 +928,13 @@ mod tests {
         // app says it is installed even though it would still offer its own.
         let elsewhere = tmp.path().join("brew/bin");
         std::fs::create_dir_all(&elsewhere).unwrap();
-        std::fs::write(elsewhere.join("cua"), "#!/bin/sh\necho 'cua 0.4.4'\n").unwrap();
+        std::fs::write(
+            elsewhere.join("cua-spaces"),
+            "#!/bin/sh\necho 'cua 0.4.4'\n",
+        )
+        .unwrap();
         std::fs::set_permissions(
-            elsewhere.join("cua"),
+            elsewhere.join("cua-spaces"),
             std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();
@@ -726,7 +945,7 @@ mod tests {
         let plan = searching.plan().await;
         assert_eq!(
             plan.found,
-            Some(elsewhere.join("cua").display().to_string()),
+            Some(elsewhere.join("cua-spaces").display().to_string()),
             "{plan:?}"
         );
         assert!(!plan.up_to_date);
@@ -742,7 +961,7 @@ mod tests {
                 .unwrap()
                 .up_to_date
         );
-        std::fs::remove_file(home.join(".local/bin/cua")).unwrap();
+        std::fs::remove_file(home.join(".local/bin/cua-spaces")).unwrap();
         assert!(cli.install(&CliInstallRequest::default()).await.is_err());
         // Without a bundled CLI there is nothing to install.
         let none = CliInstaller {
@@ -840,25 +1059,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_installed_name_follows_the_channel() {
-        let ext = if cfg!(windows) { ".exe" } else { "" };
-        assert_eq!(
-            installed_cli_file_name(CuaChannel::Stable),
-            format!("cua{ext}")
-        );
-        assert_eq!(
-            installed_cli_file_name(CuaChannel::Local),
-            format!("cua-local{ext}")
-        );
-        // Stable installs the sidecar's own name.
-        assert_eq!(installed_cli_file_name(CuaChannel::Stable), cli_file_name());
-        assert_ne!(
-            installed_cli_file_name(CuaChannel::Stable),
-            installed_cli_file_name(CuaChannel::Local)
-        );
-    }
-
     /// The Local app (a `Cua Spaces Local.app` bundling `cua`) beside a
     /// Stable `cua` in the same `~/.local/bin`.
     #[cfg(unix)]
@@ -883,7 +1083,7 @@ mod tests {
         script(&app.join(cli_file_name()), "cua 1.2.3");
         let bin = default_bin_dir(&home, None);
         std::fs::create_dir_all(&bin).unwrap();
-        let stable_cua = bin.join("cua");
+        let stable_cua = bin.join("cua-spaces");
         script(&stable_cua, "cua 0.4.4");
         let stable_before = std::fs::read(&stable_cua).unwrap();
         let local = CliInstaller {
@@ -1039,7 +1239,7 @@ mod tests {
         let r = local_rig();
         let other = r._tmp.path().join("brew/bin");
         std::fs::create_dir_all(&other).unwrap();
-        script(&other.join("cua"), "cua 0.3.0");
+        script(&other.join("cua-spaces"), "cua 0.3.0");
         let path_env = format!("{}:{}", other.display(), r.bin.display());
         let local = CliInstaller {
             path_env: path_env.clone(),
@@ -1053,7 +1253,7 @@ mod tests {
         assert_eq!(local.plan().await.shadowed_by, None);
         assert_eq!(
             stable.plan().await.shadowed_by.as_deref(),
-            Some(other.join("cua").to_str().unwrap())
+            Some(other.join("cua-spaces").to_str().unwrap())
         );
         script(&other.join("cua-local"), "cua 0.3.0");
         assert_eq!(
@@ -1065,6 +1265,10 @@ mod tests {
     #[test]
     fn keeps_installed_decides_by_version() {
         assert!(keeps_installed(Some("cua 0.7.99"), Some("cua 0.6.0")));
+        assert!(keeps_installed(
+            Some("cua 1.0.0-preview.1"),
+            Some("cua 0.31.28")
+        ));
         assert!(keeps_installed(Some("cua 0.7.0"), Some("cua 0.7.0")));
         assert!(!keeps_installed(Some("cua 0.6.0"), Some("cua 0.7.0")));
         assert!(!keeps_installed(None, Some("cua 0.7.0")));
@@ -1073,5 +1277,255 @@ mod tests {
             Some("cua 0.7.0")
         ));
         assert!(keeps_installed(Some("cua 0.7.0"), None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stable_installs_cua_spaces_and_leaves_cua_1_0_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Cua Spaces.app/Contents/MacOS");
+        std::fs::create_dir_all(&app).unwrap();
+        let exe = app.join("CuaSpacesMac");
+        std::fs::write(&exe, "").unwrap();
+        script(&app.join(cli_file_name()), "cua 0.31.28");
+        let home = tmp.path().join("home");
+        let bin = default_bin_dir(&home, None);
+        std::fs::create_dir_all(&bin).unwrap();
+        let cua_v1 = bin.join("cua");
+        script(&cua_v1, "cua 1.0.0-preview.1");
+        let v1_before = std::fs::read(&cua_v1).unwrap();
+        let stable = CliInstaller {
+            channel: CuaChannel::Stable,
+            bundled: bundled_cli(&exe),
+            bin_dir: bin.clone(),
+            path_env: "/usr/bin:/bin".into(),
+            profile: profile_for_shell(&home, Some("/bin/zsh"), None),
+            prefer_symlink: false,
+            search_dirs: vec![bin.clone()],
+        };
+        let done = stable.install(&CliInstallRequest::default()).await.unwrap();
+        assert_eq!(done.target, bin.join("cua-spaces").display().to_string());
+        assert_eq!(done.installed_version.as_deref(), Some("cua 0.31.28"));
+        assert_eq!(
+            std::fs::read(&cua_v1).unwrap(),
+            v1_before,
+            "existing cua >= 1.0 is never overwritten"
+        );
+        // If cua >= 1.0 sits at `cua-spaces` itself, the older bundled 0.31.28 leaves it alone.
+        script(&bin.join("cua-spaces"), "cua 1.0.0-preview.1");
+        let kept = stable.install(&CliInstallRequest::default()).await.unwrap();
+        assert!(kept.up_to_date);
+        assert_eq!(
+            kept.installed_version.as_deref(),
+            Some("cua 1.0.0-preview.1")
+        );
+    }
+
+    #[test]
+    fn is_appimage_checks_type_2_magic_at_offset_8() {
+        let tmp = tempfile::tempdir().unwrap();
+        let appimage = tmp.path().join("cua-spaces");
+        std::fs::write(&appimage, b"\x7fELF\x02\x01\x01\x00AI\x02payload").unwrap();
+        assert!(is_appimage(&appimage));
+        let script_file = tmp.path().join("cli");
+        std::fs::write(&script_file, b"#!/bin/sh\necho cua\n").unwrap();
+        assert!(!is_appimage(&script_file));
+        let short = tmp.path().join("short");
+        std::fs::write(&short, b"AI\x02").unwrap();
+        assert!(!is_appimage(&short));
+        assert!(!is_appimage(tmp.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_appimage_skips_fifo_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("cua-spaces.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!is_appimage(&fifo));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_find_installed_and_plan_skip_deb_gui_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("gui-executed");
+        let deb_dir = tmp.path().join("opt/Cua Spaces");
+        std::fs::create_dir_all(&deb_dir).unwrap();
+        let gui_body = format!(
+            "#!/bin/sh\n: >\"{}\"\necho \"cua 9.9.9\"\n",
+            marker.display()
+        );
+        for name in ["cua-spaces", "cua-spaces-app"] {
+            let bin = deb_dir.join(name);
+            std::fs::write(&bin, &gui_body).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let dir_old = tmp.path().join("usr-local-old");
+        let dir_new = tmp.path().join("usr-local-new");
+        let dir_chain = tmp.path().join("usr-local-chain");
+        let dir_real = tmp.path().join("real-cli");
+        for d in [&dir_old, &dir_new, &dir_chain, &dir_real] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        symlink(deb_dir.join("cua-spaces"), dir_old.join("cua-spaces")).unwrap();
+        symlink(deb_dir.join("cua-spaces-app"), dir_new.join("cua-spaces")).unwrap();
+        let hop = tmp.path().join("hop-link");
+        symlink(deb_dir.join("cua-spaces"), &hop).unwrap();
+        symlink(&hop, dir_chain.join("cua-spaces")).unwrap();
+        let real_cli = dir_real.join("cua-spaces");
+        script(&real_cli, "cua 0.31.28");
+
+        let home = tmp.path().join("home");
+        let target_bin = default_bin_dir(&home, None);
+        std::fs::create_dir_all(&target_bin).unwrap();
+        symlink(deb_dir.join("cua-spaces"), target_bin.join("cua-spaces")).unwrap();
+
+        let bundled = tmp.path().join("bundled/cua");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        script(&bundled, "cua 0.31.28");
+
+        let installer = CliInstaller {
+            channel: CuaChannel::Stable,
+            bundled: Some(bundled),
+            bin_dir: target_bin.clone(),
+            path_env: format!("{}:{}", dir_chain.display(), dir_real.display()),
+            profile: profile_for_shell(&home, Some("/bin/bash"), None),
+            prefer_symlink: false,
+            search_dirs: vec![dir_old, dir_new],
+        };
+        let plan = installer.plan_with_os(true).await;
+        assert!(plan.installed && !plan.up_to_date, "{plan:?}");
+        assert_eq!(plan.installed_version, None);
+        assert_eq!(plan.found.as_deref(), Some(real_cli.to_str().unwrap()));
+        assert!(
+            !marker.exists(),
+            "GUI symlink target must never be executed"
+        );
+
+        // Installing over a GUI symlink replaces it without renaming it to cua-spaces-app.
+        let done = installer
+            .install_with_os(&CliInstallRequest::default(), true, Some(&[]))
+            .await
+            .unwrap();
+        assert!(done.up_to_date);
+        assert!(
+            !marker.exists(),
+            "GUI symlink target must never be executed"
+        );
+        assert!(!target_bin.join("cua-spaces-app").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linux_plan_and_install_migrate_legacy_appimage_and_desktop_entries() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin = default_bin_dir(&home, None);
+        std::fs::create_dir_all(&bin).unwrap();
+        let target = bin.join("cua-spaces");
+        let appimage_bytes = b"\x7fELF\x02\x01\x01\x00AI\x02legacy-appimage-bytes";
+        std::fs::write(&target, appimage_bytes).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let app_desktop = home.join(".local/share/applications/cua-spaces.desktop");
+        let autostart_desktop = home.join(".config/autostart/cua-spaces.desktop");
+        std::fs::create_dir_all(app_desktop.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(autostart_desktop.parent().unwrap()).unwrap();
+        let old_str = target.display().to_string();
+        let new_str = bin.join("cua-spaces-app").display().to_string();
+        std::fs::write(
+            &app_desktop,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Cua Spaces\nTryExec={old_str}\nExec=\"{old_str}\" %U\nIcon=cua-spaces\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &autostart_desktop,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Cua Spaces\nTryExec={old_str}\nExec={old_str} --hidden\nIcon=cua-spaces\n"
+            ),
+        )
+        .unwrap();
+
+        let bundled = tmp.path().join("bundled/cua");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        script(&bundled, "cua 0.31.28");
+        let installer = CliInstaller {
+            channel: CuaChannel::Stable,
+            bundled: Some(bundled),
+            bin_dir: bin.clone(),
+            path_env: "/usr/bin:/bin".into(),
+            profile: profile_for_shell(&home, Some("/bin/bash"), None),
+            prefer_symlink: false,
+            search_dirs: vec![bin.clone()],
+        };
+
+        let plan = installer.plan_with_os(true).await;
+        assert!(plan.installed && !plan.up_to_date, "{plan:?}");
+        assert_eq!(plan.installed_version, None);
+        assert_eq!(plan.found, None);
+
+        let entries = vec![app_desktop.clone(), autostart_desktop.clone()];
+        let done = installer
+            .install_with_os(&CliInstallRequest::default(), true, Some(&entries))
+            .await
+            .unwrap();
+        assert!(done.installed && done.up_to_date, "{done:?}");
+        assert_eq!(done.installed_version.as_deref(), Some("cua 0.31.28"));
+        assert_eq!(
+            std::fs::read(bin.join("cua-spaces-app")).unwrap(),
+            appimage_bytes
+        );
+
+        let app_text = std::fs::read_to_string(&app_desktop).unwrap();
+        assert_eq!(
+            app_text,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Cua Spaces\nTryExec={new_str}\nExec=\"{new_str}\" %U\nIcon=cua-spaces\n"
+            )
+        );
+        let auto_text = std::fs::read_to_string(&autostart_desktop).unwrap();
+        assert_eq!(
+            auto_text,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Cua Spaces\nTryExec={new_str}\nExec={new_str} --hidden\nIcon=cua-spaces\n"
+            )
+        );
+        // Rewriting already-migrated content is a no-op (never produces -app-app).
+        assert_eq!(
+            rewrite_desktop_entry_content(&app_text, &old_str, &new_str),
+            None
+        );
+        assert_eq!(
+            rewrite_desktop_entry_content(&auto_text, &old_str, &new_str),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_desktop_entries_respect_xdg_and_home_defaults() {
+        let home = Path::new("/h");
+        assert_eq!(
+            linux_desktop_entries(Some(home), None, None),
+            vec![
+                PathBuf::from("/h/.local/share/applications/cua-spaces.desktop"),
+                PathBuf::from("/h/.config/autostart/cua-spaces.desktop"),
+            ]
+        );
+        assert_eq!(
+            linux_desktop_entries(Some(home), Some(Path::new("/d")), Some(Path::new("/c"))),
+            vec![
+                PathBuf::from("/d/applications/cua-spaces.desktop"),
+                PathBuf::from("/c/autostart/cua-spaces.desktop"),
+            ]
+        );
     }
 }

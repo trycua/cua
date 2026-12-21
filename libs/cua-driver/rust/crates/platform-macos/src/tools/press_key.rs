@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use core_foundation::base::CFRelease;
 use cua_driver_contract::PressKeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     action_record::{
         ActionEffect, ActionEscalation, ActionEvidence, ActionExecutionRecord, ActionTransport,
@@ -324,13 +325,15 @@ fn delivery_failed(error: anyhow::Error) -> ToolResult {
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "press_key".into(),
-        description: "Press and release one key. `delivery_mode` as in click/type_text.\n\
-            - `background` (default): posts to the pid without raising the window; with `element_token` it focuses that element first. A menu key equivalent (cmd+a, cmd+s) in a native background app runs that menu item or is refused, as in `hotkey`.\n\
-            - `foreground`: fronts the exact window (needs `window_id`), sends a real HID key transition (Chromium content, inline editors, menu equivalents), then restores the prior app.\n\
+        description: "Press and release one key (return, tab, escape, arrows, space, delete, home, end, pageup, \
+            pagedown, f1–f12, letter or digit). Background posts to the pid or uses hotkey menu \
+            handling. Foreground requires window_id and sends HID events.\n\
             \n\
-            An element target whose focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key dispatched.\n\
-            In the background, up, down, space or return on a closed popup button (the element_token, or the window's focused element) whose window another app's window covers is refused with `background_unavailable`, reason `popup_menu_would_raise_window`: it would open the menu and raise the window. Choose the item with `set_value`.\n\
-            Confirmed only when a native AX value/selection read-back changes; otherwise `effect:\"unverifiable\"` (not a delivery failure). Keys: return, tab, escape, up/down/left/right, space, delete, home, end, pageup, pagedown, f1-f12, any letter or digit.".into(),
+            An element_token focuses that element first. target_focus_unconfirmed means no key was \
+            sent. On covered popup buttons, background up, down, space or return can fail with \
+            background_unavailable (popup_menu_would_raise_window). Use set_value for the option. A \
+            native AX value or selection change confirms the key. Otherwise the effect is \
+            unverifiable.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "required": ["key"],
@@ -381,7 +384,7 @@ impl Tool for PressKeyTool {
             let key_for_input = key.clone();
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::keyboard::press_key_global(prompt, &key_for_input, &modifier_refs)
             })
@@ -463,7 +466,7 @@ impl Tool for PressKeyTool {
             if key_may_open_background_popup(fg, px.is_some(), &key, &modifier_refs) {
                 let target = pre_focus_guard.clone();
                 let doing = format!("pressing \"{display_key}\"");
-                let refusal = tokio::task::spawn_blocking(move || {
+                let refusal = spawn_blocking(move || {
                     popup_key_refusal(
                         pid,
                         wid,
@@ -613,7 +616,7 @@ impl Tool for PressKeyTool {
         // or the window centre, so a keyboard-first session stays visible.
         if !px_focus {
             let element_center = match pre_focus_guard.clone() {
-                Some(guard) => tokio::task::spawn_blocking(move || unsafe {
+                Some(guard) => spawn_blocking(move || unsafe {
                     crate::ax::bindings::element_screen_center(
                         guard.as_ptr() as crate::ax::bindings::AXUIElementRef
                     )
@@ -645,11 +648,11 @@ impl Tool for PressKeyTool {
         let prompt = PromptInput::from_args(&args);
 
         let result = focus_guard::with_focus_suppressed(
-            Some(pid),
+            (!fg).then_some(pid),
             prior_front,
             "press_key.CGEvent",
             || async move {
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     let pre_focus_ptr = pre_focus_guard.as_ref().map(|guard| guard.as_ptr());
                     let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                     // Foreground rung: keep the exact target frontmost through a genuine
@@ -659,6 +662,7 @@ impl Tool for PressKeyTool {
                     // is accepted by both. Skipped when px-focus already handled the
                     // target-specific foreground transition.
                     if fg && !px_focus {
+                        crate::focus_arbiter::note_intentional();
                         let wid = window_id.ok_or_else(|| {
                             anyhow::anyhow!(
                                 "delivery_mode=foreground requires window_id for press_key"
@@ -762,11 +766,9 @@ impl Tool for PressKeyTool {
                 let chromium_embedder = !fg
                     && !confirmed
                     && !under_lock
-                    && tokio::task::spawn_blocking(move || {
-                        super::type_text::is_chromium_embedder(pid)
-                    })
-                    .await
-                    .unwrap_or(false);
+                    && spawn_blocking(move || super::type_text::is_chromium_embedder(pid))
+                        .await
+                        .unwrap_or(false);
                 let mut structured = delivered_structured(confirmed, fg, chromium_embedder);
                 changes.add_window_identity(&mut structured);
                 let note = if under_lock {
@@ -816,14 +818,6 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(!poll_until(AX_ORACLE_WAIT, AX_ORACLE_POLL, || false));
         assert!(started.elapsed() >= AX_ORACLE_WAIT);
-    }
-
-    #[test]
-    fn locked_input_is_an_advertised_boolean() {
-        assert_eq!(
-            def().input_schema["properties"]["locked_input"]["type"],
-            "boolean"
-        );
     }
 
     #[test]

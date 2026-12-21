@@ -22,7 +22,6 @@ describe("NoticesDialog (About, Acknowledgements)", () => {
     render(<NoticesDialog open onOpenChange={() => {}} />);
     await waitFor(() => expect(screen.getByText(/DynamicNotchKit by Kai Azim/)).toBeTruthy());
     expect(fetch).toHaveBeenCalledWith(MAC_APP_NOTICES_PATH);
-    expect(MAC_APP_NOTICES_PATH.startsWith("/")).toBe(true);
     expect(screen.getByText("Cua Spaces for Mac")).toBeTruthy();
   });
 

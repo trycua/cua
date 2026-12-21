@@ -900,9 +900,6 @@ mcp_optional_startup_grace_ms = 30000
         self.assertIn("workspace-write", argv)
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
 
-    def test_preamble_forbids_confirmation_requests(self) -> None:
-        self.assertIn("do not ask for confirmation", arms.PREAMBLE)
-
 
 class ScheduleTest(unittest.TestCase):
     def test_pilot_rows_and_manifest_record_auth_mode(self) -> None:

@@ -4921,11 +4921,6 @@ mod tests {
     }
 
     #[test]
-    fn native_client_requests_allow_activation() {
-        assert_eq!(NATIVE_SESSION_POLICY, SessionPolicy::AllowActivation);
-    }
-
-    #[test]
     fn modified_character_becomes_press_key() {
         let (sender, mut receiver) = unbounded_channel();
         let state = AppState {

@@ -219,7 +219,6 @@ describe("DrivePage sync", () => {
     });
     render(<DrivePage bridge={bridge} now={() => NOW} />);
     const open = await screen.findByRole("button", { name: "Open in Finder" });
-    expect(open.className).toContain("dw-btn-primary");
     expect(screen.getByText("In Finder at /Volumes/Cua Volume")).toBeTruthy();
     fireEvent.click(open);
     await waitFor(() => expect(revealed).toEqual(["/Volumes/Cua Volume"]));

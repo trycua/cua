@@ -38,6 +38,15 @@ on:
       skip:
         description: "'true' when the area map says the calling workflow is not needed for this change."
         value: ${{ jobs.scope.outputs.skip }}
+      driver_proof:
+        description: "Whether the queue should include the Linux verification proof."
+        value: ${{ jobs.scope.outputs.driver_proof }}
+      driver_gated:
+        description: "Whether the trusted diff touches a Cua Driver E2E path."
+        value: ${{ jobs.scope.outputs.driver_gated }}
+      driver_platform:
+        description: "Single Cua Driver platform touched by this diff, or all."
+        value: ${{ jobs.scope.outputs.driver_platform }}
 
 permissions:
   contents: read
@@ -63,6 +72,9 @@ jobs:
     timeout-minutes: 10
     outputs:
       skip: ${{ steps.decide.outputs.skip }}
+      driver_platform: ${{ steps.decide.outputs.driver_platform }}
+      driver_gated: ${{ steps.decide.outputs.driver_gated }}
+      driver_proof: ${{ steps.decide.outputs.driver_proof }}
     steps:
       # The selector, the map and the base manifests come from the base commit, as in ci-gate.yml, so a
       # pull request cannot narrow its own checks by editing them (and any .github/** change runs all).
@@ -77,6 +89,7 @@ jobs:
             /.github/ci-areas.json
             /.github/scripts/ci_gate_scope.py
             /.github/scripts/ci_graph.py
+            /.github/scripts/cua_driver_e2e_gate_paths.py
             Cargo.toml
             package.json
             pnpm-workspace.yaml
@@ -135,7 +148,7 @@ jobs:
     steps:
       - name: Skip when this commit already passed
         id: marker
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/ci-quick-pass
           key: ci-quick-pass-${{ github.sha }}
@@ -181,7 +194,7 @@ jobs:
         run: echo "${{ github.sha }}" > "${{ runner.temp }}/ci-quick-pass"
       - name: Remember that this commit passed
         if: steps.marker.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/ci-quick-pass
           key: ci-quick-pass-${{ github.sha }}

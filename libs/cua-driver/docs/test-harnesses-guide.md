@@ -237,8 +237,7 @@ The fuzz smoke test drives the target bodies in
 `cua_driver_testkit::boundary_fuzz` (JSON-RPC parsing, reserved-argument
 stripping, argument normalisation, authorization, typed contract inputs, and
 `ToolRegistry` dispatch against stubs). The same bodies run under libFuzzer
-from `rust/fuzz/`; see `rust/fuzz/README.md` and
-`docs/2026-09-04-tool-call-boundary-fuzzing-design.md`.
+from `rust/fuzz/`; see `rust/fuzz/README.md`.
 
 ### Harness E2E Tests
 

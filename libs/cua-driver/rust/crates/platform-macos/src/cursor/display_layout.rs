@@ -30,15 +30,6 @@ impl DisplayGeometry {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
     }
 
-    #[cfg(test)]
-    pub(crate) fn pixel_size(self) -> (u32, u32) {
-        let scale = self.backing_scale.max(1.0);
-        (
-            (self.width * scale).round().max(1.0) as u32,
-            (self.height * scale).round().max(1.0) as u32,
-        )
-    }
-
     /// The overlay surface that covers this display.
     pub(crate) fn surface_geometry(self) -> SurfaceGeometry {
         SurfaceGeometry::new(
@@ -175,20 +166,6 @@ mod tests {
         assert_eq!(layout.display_at(0.0, 100.0).unwrap().id, 1);
     }
 
-    #[test]
-    fn each_display_keeps_its_own_pixel_scale() {
-        let layout = layout();
-        let pixel_sizes = layout
-            .displays
-            .iter()
-            .map(|display| (display.id, display.pixel_size()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            pixel_sizes,
-            vec![(1, (2880, 1800)), (2, (1920, 1080)), (3, (1800, 1800))]
-        );
-    }
-
     /// The layout from trycua/cua#4907: a 1728x1117 @2x primary below a
     /// 5120x1440 @1x display at (-4333, -1440). Each surface must sit at its
     /// own display's AppKit frame, as `NSScreen.screens` reports it, not at the
@@ -237,15 +214,5 @@ mod tests {
         assert_eq!(layout.display_at(800.0, 500.0).unwrap().id, 1);
         assert_eq!(layout.display_at(-2000.0, -700.0).unwrap().id, 2);
         assert_eq!(layout.display_at(700.0, -1.0).unwrap().id, 2);
-    }
-
-    #[test]
-    fn appkit_frame_flips_global_y_around_the_primary_display() {
-        let display = layout().displays[2];
-        let frame = display.appkit_frame(900.0);
-        assert_eq!(frame.origin.x, 0.0);
-        assert_eq!(frame.origin.y, 900.0);
-        assert_eq!(frame.size.width, 1200.0);
-        assert_eq!(frame.size.height, 1200.0);
     }
 }

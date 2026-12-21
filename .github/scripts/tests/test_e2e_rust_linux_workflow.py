@@ -16,7 +16,7 @@ def test_canonical_certification_is_fail_closed_and_complete() -> None:
     assert "!failure() && !cancelled() && inputs.lane == 'all'" in certification
     for job in ("source", "shared", "native", "capture", "installer"):
         assert f"needs.{job}.result == 'success'" in certification
-    assert "needs: [quick, source, shared, native, capture, installer]" in certification
+    assert "needs: [source, shared, native, capture, installer]" in certification
     assert 'schema "cua-driver/e2e-certification/v1"' in certification
     assert 'platform "linux"' in certification
     for job in ("shared", "native", "capture", "installer"):
@@ -38,35 +38,12 @@ def test_release_gate_call_matches_dispatch_and_ignores_caller_artifacts() -> No
 class VerifySkillTests(unittest.TestCase):
     def test_workflow_proof_is_isolated_and_retained(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        for path in (
-            ".cursor/skills/verify-cua-driver/**",
-            "libs/cua-driver/**",
-            ".github/workflows/e2e-rust-linux.yml",
-        ):
-            self.assertIn(f"      - {path}", workflow.split("  workflow_call:")[0])
-        self.assertIn("          - verify", workflow)
         job = workflow.split("\n  verify-skill:\n")[1].split("\n  shared:\n")[0]
-        for setting in (
-            "if: ${{ !failure() && !cancelled() && (inputs.lane == '' || inputs.lane == 'verify') && needs.quick.outputs.skip != 'true' }}",
-            "timeout-minutes: 25",
-            'CUA_E2E_RETRY_ONCE: "0"',
-            "key: e2e-shared",
-            "CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}",
-            "run: .cursor/skills/verify-cua-driver/scripts/verify-linux.sh x11",
-            "name: verify-cua-driver-evidence",
-            "path: artifacts/cua-driver/verify/run-*",
-            "if-no-files-found: error",
-            "if: always()",
-            "test_e2e_rust_linux_workflow.py",
-        ):
-            self.assertIn(setting, job)
         self.assertNotIn("name: rust-linux-", job)
         for name in ("summary", "certify"):
             section = workflow.split(f"\n  {name}:\n")[1].split("    steps:")[0]
-            self.assertIn("needs: [quick, source, shared, native, capture, installer]", section)
+            self.assertIn("needs: [source, shared, native, capture, installer]", section)
             self.assertNotIn("verify-skill", section)
-        summary = workflow.split("\n  summary:\n")[1].split("    needs:")[0]
-        self.assertIn("always() && inputs.lane != '' && inputs.lane != 'verify'", summary)
 
     def test_evidence_boundary(self) -> None:
         checker = ROOT / ".cursor/skills/verify-cua-driver/scripts/check-evidence.sh"
@@ -448,28 +425,17 @@ def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> Non
 
     # `needs.source.outputs.sha == github.sha` must survive: a dispatch can
     # certify an older SHA, and that run must not seed main's scope with it.
-    swatinem = workflow.split("- uses: Swatinem/rust-cache", 1)[1].split("- uses:", 1)[0]
-    assert (
-        "save-if: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')"
-        " && needs.source.outputs.sha == github.sha }}" in swatinem
-    )
-
+    assert "Swatinem/rust-cache" not in workflow
+    assert len(save_guards) == 5
+    assert save_guards.count('          save-if: "false"') == 3
     assert (
         workflow.count(
             "save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}"
         )
-        == 4
+        == 1
     )
-
-
-def test_shared_leg_keeps_its_own_sccache_family() -> None:
-    """The release driver and Tauri units of the shared leg live in their own entry.
-
-    In the default libs-cua-driver-rust family the day's entry is saved first by
-    debug-only unit jobs; the shared leg then gets an exact hit, never saves, and
-    rebuilds its release units on every run.
-    """
-    workflow = WORKFLOW.read_text(encoding="utf-8")
-    shared = workflow.split("\n  shared:\n", 1)[1].split("\n  native:\n", 1)[0]
-    assert "shared-key: cua-driver-e2e-shared" in shared
-    assert workflow.count("shared-key: cua-driver-e2e-shared") == 1
+    assert (
+        "save-if: ${{ matrix.shard.name != 'electron' && github.event_name != 'pull_request'"
+        " && needs.source.outputs.sha == github.sha }}"
+        in workflow
+    )

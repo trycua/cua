@@ -9,7 +9,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(BASE / "python"))
 
-from browser_provider import BACKENDS, browser_decision_request
+from browser_provider import browser_decision_request
 from tasks import FixtureFormTask, fixture_sources
 
 TOKEN = "secret-proof-token"
@@ -53,9 +53,6 @@ class BrowserDecisionRequestTest(unittest.TestCase):
         del sources.require_page().snapshot["capture_id"]
         request = browser_decision_request(task, sources, candidates, [])
         self.assertEqual(request["capture_id"], "browser:target:tab")
-
-    def test_each_provider_names_its_backend(self):
-        self.assertEqual(BACKENDS, {"mock": "mock", "live": "typesafe", "s1": "s1"})
 
 
 class S1ArgumentTest(unittest.TestCase):

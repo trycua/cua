@@ -511,13 +511,6 @@
             },
             "type": "array"
           },
-          "scope": {
-            "description": "Deprecated flat desktop target retained for wire compatibility.",
-            "enum": [
-              "desktop"
-            ],
-            "type": "string"
-          },
           "session": {
             "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
@@ -529,7 +522,7 @@
           },
           "target": {
             "additionalProperties": true,
-            "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
             "properties": {
               "display_id": {
                 "type": "string"
@@ -1486,10 +1479,6 @@
             "minimum": 1,
             "type": "integer"
           },
-          "max_dimension": {
-            "minimum": 1,
-            "type": "integer"
-          },
           "max_elements": {
             "minimum": 1,
             "type": "integer"
@@ -2020,20 +2009,13 @@
             "minItems": 2,
             "type": "array"
           },
-          "scope": {
-            "description": "Deprecated flat desktop target retained for wire compatibility.",
-            "enum": [
-              "desktop"
-            ],
-            "type": "string"
-          },
           "session": {
             "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "target": {
             "additionalProperties": true,
-            "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
             "properties": {
               "display_id": {
                 "type": "string"
@@ -2935,20 +2917,13 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
-          "scope": {
-            "description": "Deprecated flat desktop target retained for wire compatibility.",
-            "enum": [
-              "desktop"
-            ],
-            "type": "string"
-          },
           "session": {
             "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "target": {
             "additionalProperties": true,
-            "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
             "properties": {
               "display_id": {
                 "type": "string"
@@ -3709,20 +3684,13 @@
             },
             "type": "array"
           },
-          "scope": {
-            "description": "Deprecated flat desktop target retained for wire compatibility.",
-            "enum": [
-              "desktop"
-            ],
-            "type": "string"
-          },
           "session": {
             "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "target": {
             "additionalProperties": true,
-            "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
             "properties": {
               "display_id": {
                 "type": "string"
@@ -4007,20 +3975,13 @@
             ],
             "type": "string"
           },
-          "scope": {
-            "description": "Deprecated flat desktop target retained for wire compatibility.",
-            "enum": [
-              "desktop"
-            ],
-            "type": "string"
-          },
           "session": {
             "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "target": {
             "additionalProperties": true,
-            "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
             "properties": {
               "display_id": {
                 "type": "string"
@@ -4995,15 +4956,14 @@
     },
     {
       "name": "start_session",
-      "description": "Optionally create or return a lifecycle session before acting. For multi-call work, prefer a short public `session` label and repeat it on every call that accepts it; an omitted value uses the authenticated transport lease's implicit session instead. This tool is optional because an ordinary action can create or reuse a named run directly. Use it to set the initial cursor theme before acting or to revive a public name after it has ended; ordinary actions never revive ended names. `capture_scope` is deprecated compatibility input; new callers select window or desktop modality per action. Idempotent.",
+      "description": "Optionally create or return a lifecycle session before acting. For multi-call work, prefer a short public `session` label and repeat it on every call that accepts it; an omitted value uses the authenticated transport lease's implicit session instead. This tool is optional because an ordinary action can create or reuse a named run directly. Use it to set the initial cursor theme before acting or to revive a public name after it has ended; ordinary actions never revive ended names. Select window or desktop modality per action. Idempotent.",
       "platforms": [
         "macos",
         "windows",
         "linux"
       ],
       "capabilities": [
-        "session.lifecycle.start",
-        "session.capture_scope"
+        "session.lifecycle.start"
       ],
       "annotations": {
         "read_only": false,
@@ -5016,17 +4976,8 @@
         "action": "system"
       },
       "input_schema": {
-        "additionalProperties": true,
+        "additionalProperties": false,
         "properties": {
-          "capture_scope": {
-            "description": "Deprecated compatibility policy. New callers select window or desktop\nmodality on each action instead of storing it on the session.",
-            "enum": [
-              "auto",
-              "window",
-              "desktop"
-            ],
-            "type": "string"
-          },
           "cursor_badge": {
             "additionalProperties": false,
             "description": "Optional initial cursor badge settings. The host applies them before the cursor is\nfirst made visible. Omitted fields keep the session's current value; a new session\nshows its label. A later `set_agent_cursor_badge` call wins.",
@@ -5197,14 +5148,6 @@
           "active": {
             "type": "boolean"
           },
-          "capture_scope": {
-            "enum": [
-              "auto",
-              "window",
-              "desktop"
-            ],
-            "type": "string"
-          },
           "cursor_badge": {
             "additionalProperties": false,
             "properties": {
@@ -5355,19 +5298,6 @@
               "null"
             ]
           },
-          "desktop_capture_authorized": {
-            "type": "boolean"
-          },
-          "desktop_unlocked": {
-            "type": "boolean"
-          },
-          "effective_scope": {
-            "enum": [
-              "window",
-              "desktop"
-            ],
-            "type": "string"
-          },
           "revived": {
             "type": "boolean"
           },
@@ -5377,10 +5307,6 @@
         },
         "required": [
           "session",
-          "capture_scope",
-          "effective_scope",
-          "desktop_capture_authorized",
-          "desktop_unlocked",
           "active",
           "revived"
         ],
@@ -5413,20 +5339,13 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
-          "scope": {
-            "description": "Deprecated flat desktop target retained for wire compatibility.",
-            "enum": [
-              "desktop"
-            ],
-            "type": "string"
-          },
           "session": {
             "description": "For multi-call work, prefer a short public session label and repeat it on every call that\naccepts it.",
             "type": "string"
           },
           "target": {
             "additionalProperties": true,
-            "description": "Preferred per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+            "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
             "properties": {
               "display_id": {
                 "type": "string"

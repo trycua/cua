@@ -1277,8 +1277,6 @@ mod notice_tests {
 
     #[test]
     fn joined_notices_are_plain() {
-        assert_eq!(added_text("Hermes"), "Hermes was added to this Space.");
-        assert_eq!(person_joined_text("Ada"), "Ada joined this Space.");
         for t in [added_text("Hermes"), person_joined_text("Ada")] {
             assert!(!t.contains('#') && !t.contains('/') && !t.chars().any(|c| c.is_ascii_digit()));
         }

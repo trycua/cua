@@ -176,25 +176,12 @@ fn embedded_mcp_without_private_endpoint_fails_closed() {
 }
 
 #[test]
-fn cli_call_succeeds_through_test_owned_daemon() {
-    let mut driver = CliDriver::new();
-    assert!(driver.available(), "test daemon failed to start");
-
-    let response = driver.call("get_config", serde_json::json!({}));
-    assert!(!response.is_error(), "CLI call failed: {}", response.text());
-    assert!(response.structured().is_object());
-}
-
-#[test]
 fn named_session_survives_across_one_shot_cli_calls() {
     let mut driver = CliDriver::new();
     assert!(driver.available(), "test daemon failed to start");
     let session = format!("synthetic-cli-lifecycle-{}", std::process::id());
 
-    let started = driver.call(
-        "start_session",
-        serde_json::json!({"session": session, "capture_scope": "window"}),
-    );
+    let started = driver.call("start_session", serde_json::json!({"session": session}));
     assert!(!started.is_error(), "start failed: {}", started.text());
 
     let state = driver.call("get_session", serde_json::json!({"session": session}));
@@ -267,7 +254,7 @@ fn cli_call_strips_a_utf8_bom_from_piped_stdin_arguments() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn cua-driver call");
-    let payload = serde_json::json!({"session": session, "capture_scope": "window"});
+    let payload = serde_json::json!({"session": session});
     {
         let mut stdin = child.stdin.take().expect("piped stdin");
         write!(stdin, "\u{feff}{payload}").expect("write BOM-prefixed arguments");
@@ -324,10 +311,7 @@ fn named_cli_session_cleanup_is_isolated() {
     let second = format!("synthetic-cli-isolation-b-{}", std::process::id());
 
     for session in [&first, &second] {
-        let started = driver.call(
-            "start_session",
-            serde_json::json!({"session": session, "capture_scope": "window"}),
-        );
+        let started = driver.call("start_session", serde_json::json!({"session": session}));
         assert!(!started.is_error(), "start failed: {}", started.text());
     }
 
@@ -358,10 +342,7 @@ fn revoke_cli_ends_the_exact_live_session() {
     let mut driver = CliDriver::new();
     assert!(driver.available(), "test daemon failed to start");
     let session = format!("revoke-cli-{}", std::process::id());
-    let started = driver.call(
-        "start_session",
-        serde_json::json!({"session": session, "capture_scope": "window"}),
-    );
+    let started = driver.call("start_session", serde_json::json!({"session": session}));
     assert!(!started.is_error(), "start failed: {}", started.text());
 
     let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
@@ -468,8 +449,8 @@ deny:
     let policy = policy_path.display().to_string();
     let mut driver = CliDriver::with_daemon_env(&[
         ("CUA_DRIVER_PERMISSION_MODE", "bounded"),
-        ("CUA_DRIVER_SESSION_POLICY_FILE", &policy),
-        ("CUA_DRIVER_SESSION_POLICY_APPROVED", "1"),
+        ("CUA_DRIVER_CAPABILITY_MANIFEST_FILE", &policy),
+        ("CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED", "1"),
     ]);
     assert!(driver.available(), "bounded test daemon failed to start");
 

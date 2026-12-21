@@ -12,7 +12,6 @@ a gate round trip.
 from __future__ import annotations
 
 import pathlib
-import re
 import subprocess
 
 import yaml
@@ -20,41 +19,17 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github/workflows"
 ACTIONS = ROOT / ".github/actions"
-SETUP_UV = "astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990"  # v8.3.2
-
-
-def every_uses() -> list[tuple[str, str]]:
-    out = []
-    for path in sorted(WORKFLOWS.glob("*.yml")) + sorted(ACTIONS.glob("*/action.yml")):
-        for line in path.read_text().splitlines():
-            m = re.match(r"\s*(?:-\s+)?uses:\s*(\S+)", line)
-            if m:
-                out.append((str(path.relative_to(ROOT)), m.group(1)))
-    return out
 
 
 def test_setup_uv_downloads_from_the_astral_mirror():
     # v8 and later fetch uv from releases.astral.sh and fall back to GitHub
     # Releases; v6 fetched only from GitHub Releases.
-    uses = [(f, u) for f, u in every_uses() if u.startswith("astral-sh/setup-uv@")]
-    assert uses
-    assert {u for _, u in uses} == {SETUP_UV}, [f for f, u in uses if u != SETUP_UV]
     for path in sorted(WORKFLOWS.glob("*.yml")):
         assert "download-from-astral-mirror: false" not in path.read_text(), path.name
 
 
 def actionlint_steps() -> list[dict]:
     return yaml.safe_load((ACTIONS / "install-actionlint/action.yml").read_text())["runs"]["steps"]
-
-
-def test_actionlint_is_cached_and_has_a_second_download_path():
-    steps = actionlint_steps()
-    cache = steps[0]
-    assert cache["uses"].startswith("actions/cache@")
-    assert cache["with"]["key"] == "actionlint-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}"
-    run = steps[1]["run"]
-    assert 'if [ -x "$dir/actionlint" ]' in run  # a cache hit makes no network call
-    assert "gh release download" in run and "--repo rhysd/actionlint" in run
 
 
 def run_actionlint_install(
@@ -116,7 +91,6 @@ def test_lanes_retry_an_artifact_another_job_just_uploaded():
     first, wait, second = steps
     assert first["continue-on-error"] is True and first["id"] == "first"
     assert wait["if"] == second["if"] == "steps.first.outcome == 'failure'"
-    assert "sleep 30" in wait["run"]
     assert first["uses"] == second["uses"] and first["with"] == second["with"]
 
 

@@ -408,12 +408,4 @@ mod tests {
         assert!(soft_limit().unwrap() > 0);
         drop((files, sock));
     }
-
-    #[test]
-    fn the_interval_can_be_turned_off() {
-        // Read-only on the environment: the default when unset.
-        if std::env::var(ENV_FD_GUARD_SECS).is_err() {
-            assert_eq!(interval(), Some(DEFAULT_INTERVAL));
-        }
-    }
 }

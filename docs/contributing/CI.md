@@ -75,7 +75,8 @@ installers), the end-to-end and image lanes, and flakes. CI still runs those.
 ### Pre-push hook
 
 ```bash
-bin/ci --install-hook    # runs bin/ci before every git push from this clone and its worktrees
+bin/ci --install-hook          # run affected checks before each push from this clone and its worktrees
+bin/ci --install-hook --quick  # use build-free checks by default on shared machines
 bin/ci --uninstall-hook
 CUA_SKIP_LOCAL_CI=1 git push   # skip it once
 ```
@@ -95,8 +96,8 @@ sign off a run that failed, or that skipped a check because this machine could n
 to GitHub CI on purpose, so those checks do not block it; the status description says how many were left to CI.
 `--full` has no such allowance: every check must run. Sign off again after every new commit.
 
-`ci-gate` requires a sign-off on the head commit of **every pull request**, whoever opens it. The author,
-labels and commit trailers are not read.
+`ci-gate` requires a sign-off on the head commit of **every pull request**, whoever opens it. For pull
+requests that people and agents open, the author, labels and commit trailers are not read.
 
 - **A branch of this repository** (members and agents): a successful `local-ci` status. Our Mac runner sets
   it after `bin/ci --quick` (`ci-remote-sweep` starts that run for each such PR), or you set it with
@@ -105,6 +106,26 @@ labels and commit trailers are not read.
 - **A fork** (community): fork code never runs on our Macs. The sign-off is a successful `CI: Quick` run
   (`ci-quick.yml`, which runs `bin/ci --quick`) on the head commit in GitHub Actions: a `pull_request` job
   with a read-only token and no secrets. A first-time contributor's run needs a maintainer to approve it.
+- **The automated cua-sandbox driver-bound pull request**: when a Cua Driver release moves to a new minor,
+  `release-please.yml` opens a pull request from `automation/cua-sandbox-driver-bound` that raises
+  cua-sandbox's `cua-driver` bound (`.github/scripts/sync_cua_sandbox_driver_bound.py`). No one runs it on a
+  Mac, so its sign-off is the same successful `CI: Quick` run a fork needs. The gate accepts that only when
+  `.github/scripts/ci_gate_driver_bound.py`, read from the base commit, confirms every point: the release
+  App (`cua-release-bot[bot]`) opened it from that branch of this repository into `main`; it is open and not
+  a draft; its head is the commit being gated (in the merge queue, the queue ref names this pull request);
+  and it only modifies files the sync script owns, including the pyproject, with the full file list read.
+  If any check fails or errors, it needs the `local-ci` status like any other branch.
+- **The automated post-publish Cua Driver installer promotion pull request**: after a signed Cua Driver
+  release and its published installers verify, `cd-rust-cua-driver.yml` (`advance-installer-version`) opens a
+  pull request from `post-publish-installer-<run id>-<attempt>` that advances the baked stable installer
+  version. Its sign-off is likewise a successful `CI: Quick` run only when
+  `.github/scripts/ci_gate_post_publish_installer.py`, read from the base commit, confirms every point: the
+  release App (`cua-release-bot[bot]`) opened it from a matching `post-publish-installer-<run id>-<attempt>`
+  branch of this repository into `main`; it is open and not a draft; its head is the commit being gated (or
+  the queue ref names this pull request); and it modifies exactly the three installer bookkeeping files
+  (`.github/release-state/cua-driver-rs-published-version`, `libs/cua-driver/scripts/_install-rust.sh`, and
+  `libs/cua-driver/scripts/install.ps1`), with the full file list read. If any check fails or errors, it needs
+  the `local-ci` status like any other branch. Release Please pull requests themselves need no sign-off.
 
 The `agent` label is only for filtering; it does not change the gate.
 
@@ -196,22 +217,31 @@ and `.github/` changes need a code owner's review.
 
 If the scope step fails for any reason, the gate fails. It never skips on error.
 
+### Cua Driver pull requests
+
+The desktop gate reports `E2E gate / result` immediately by default. Add
+`e2e-gate` to any pull request, including a draft, to run the quick desktop
+lanes before entering the queue. See the [desktop test matrix](../../scripts/ci/README.md#cua-driver-desktop-e2e).
+
+A [verified driver release](../../.github/scripts/cua_driver_release_pr_skip.py)
+can skip the reference builds, OCI images, OIDC, Linux portability and focused
+driver build on its pull request. Script CI retains the release wiring, version,
+workflow sync and Release Please checks. Each workflow uses the base commit's
+check for release bot identity, exact branch, labels, head SHA and complete
+release file list. Mixed changes or unreadable metadata keep the usual checks.
+See [daily driver releases and overrides](../release-hold.md).
+
 ### Merge queue
 
-Every workflow with the `quick` stage also starts on `merge_group`. In the queue the scope is the diff between
-the queue's base and the queue commit, so the lanes that the queued pull requests touch run on the merged
-result. That is cheaper than running everything, and it is the same rule as a pull request, applied to what
-will land on `main`. In a `merge_group` run, `github.event_name` is not `pull_request`, so those lanes run their
-`main` jobs too.
-
-Only the workflows listed under `queue` in `.github/ci-areas.json` (read from the queue's base commit) run in
-the queue, and each runs there only its push-only jobs that fit the queue's 60-minute timeout. The pull
-request already ran the rest. Every other `merge_group` run skips, and the gate reads that workflow's pull
-request run.
+Every workflow with the `quick` stage also starts on `merge_group`. The selector
+compares the queue's base with its merged commit. Only the workflows listed
+under `queue` in the base commit's `.github/ci-areas.json` run their selected
+jobs within the queue's 60-minute timeout. The gate reads the pull request
+results for the other workflows.
 
 | Workflow | Runs in the queue | Waits for the run after merge |
 | --- | --- | --- |
-| `E2E: Cua Driver release gate` (gated paths) | every Linux lane; Windows native, capture and installer | Windows shared Electron + Tauri (the PR's quick lane ran its Electron cells), hosted macOS, standalone browsers |
+| `E2E: Cua Driver release gate` (gated paths) | Linux lanes and Windows native, capture and installer checks on the affected platforms, plus the applicable Linux verification proof | Windows shared Electron and Tauri, hosted macOS, standalone browsers |
 
 `CI: cua SDK` is not in the list: its Windows rust leg takes longer than the queue's timeout (its long test step
 compiles for 26 to 31 minutes and runs for about 17), so it runs after merge.
@@ -249,8 +279,8 @@ Any file outside every area below also counts as shared.
 |---|---|---|---|
 | `relay` | `libs/cua-spacesd/crates/cua-relay/**` | 5 (narrowed by hand) | `ci-cua-relay-image`, `ci-cua-spacesd` |
 | `spacesd` | `libs/cua-spacesd/**` | 19 | `cd-image-linux`, `ci-cua-oci-spacesd`, `ci-cua-relay-image`, `ci-cua-sandbox-doctor`, `ci-cua-sdk`, `ci-cua-spacesd`, `ci-openkoalabot-example-tauri`, `ci-test-python`, `e2e-cua-sdk` |
-| `driver-rust` | `libs/cua-driver/rust/**` | 30 | `ci-check-docs`, `ci-cua-sandbox-doctor`, `ci-cua-spacesd`, `ci-rust-linux`, `ci-rust-macos`, `ci-rust-windows`, `e2e-cua-sdk`, `e2e-rust-linux` |
-| `driver` | `libs/cua-driver/**`, `libs/cua-driver-bench/**` | 35 | `ci-check-docs`, `ci-cua-sandbox-doctor`, `ci-cua-spacesd`, `ci-rust-linux`, `ci-rust-macos`, `ci-rust-windows`, `e2e-cua-sdk`, `e2e-rust-linux` |
+| `driver-rust` | `libs/cua-driver/rust/**` | 26 | `ci-check-docs`, `ci-cua-sandbox-doctor`, `ci-cua-spacesd`, `ci-rust-linux`, `ci-rust-macos`, `ci-rust-windows`, `e2e-cua-sdk` |
+| `driver` | `libs/cua-driver/**`, `libs/cua-driver-bench/**` | 33 | `ci-check-docs`, `ci-cua-sandbox-doctor`, `ci-cua-spacesd`, `ci-rust-linux`, `ci-rust-macos`, `ci-rust-windows`, `e2e-cua-sdk` |
 | `cua` | `libs/cua/**`, `tests/e2e/**` | 44 | `cd-image-linux`, `ci-check-docs`, `ci-cua-oci-spacesd`, `ci-cua-relay-image`, `ci-cua-sandbox-doctor`, `ci-cua-sdk`, `ci-cua-spaces-macos`, `ci-cua-spaces-web`, `ci-cua-spaces`, `ci-cua-spacesd`, `ci-openkoalabot-example-tauri`, `ci-test-python`, `e2b-bindings`, `e2e-cua-sdk` |
 | `images` | `libs/images/**`, `scripts/images/**` | 19 | `cd-image-linux`, `ci-check-docs`, `ci-cua-spaces-macos`, `ci-cua-spacesd`, `e2e-cua-sdk` |
 | `spaces-web` | `apps/cua-spaces-web/**`, `apps/cua-spaces-desktop/**` | 7 | `ci-cua-spaces-macos`, `ci-cua-spaces-web` |

@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use core_foundation::base::{CFRelease, CFTypeRef};
 use cua_driver_contract::{ScrollBy, ScrollDirection, ScrollInput};
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -171,7 +172,7 @@ impl Tool for ScrollTool {
                 return refusal;
             }
             let prompt = cua_driver_core::security_prompt::PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 crate::input::mouse::scroll_wheel_desktop(prompt, x, y, delta_y, delta_x, amount)
             })
             .await;
@@ -271,42 +272,41 @@ impl Tool for ScrollTool {
                 let direction_for_ax = direction.clone();
                 let by_for_ax = by.clone();
                 let foreground = delivery_mode.is_foreground();
-                let ax_result =
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
-                        if foreground {
-                            let mut delivered = false;
-                            let fronted = crate::input::skylight::with_foreground_assist(
-                                pid as libc::pid_t,
-                                wid,
-                                || {
-                                    delivered = unsafe {
-                                        scroll_native_text_area(
-                                            element_guard.as_ptr() as AXUIElementRef,
-                                            &direction_for_ax,
-                                            &by_for_ax,
-                                            amount,
-                                        )
-                                    };
-                                    std::thread::sleep(std::time::Duration::from_millis(100));
-                                    Ok(())
-                                },
-                            )?;
-                            Ok((delivered, fronted))
-                        } else {
-                            Ok((
-                                unsafe {
+                let ax_result = spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
+                    if foreground {
+                        let mut delivered = false;
+                        let fronted = crate::input::skylight::with_foreground_assist(
+                            pid as libc::pid_t,
+                            wid,
+                            || {
+                                delivered = unsafe {
                                     scroll_native_text_area(
                                         element_guard.as_ptr() as AXUIElementRef,
                                         &direction_for_ax,
                                         &by_for_ax,
                                         amount,
                                     )
-                                },
-                                false,
-                            ))
-                        }
-                    })
-                    .await;
+                                };
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                                Ok(())
+                            },
+                        )?;
+                        Ok((delivered, fronted))
+                    } else {
+                        Ok((
+                            unsafe {
+                                scroll_native_text_area(
+                                    element_guard.as_ptr() as AXUIElementRef,
+                                    &direction_for_ax,
+                                    &by_for_ax,
+                                    amount,
+                                )
+                            },
+                            false,
+                        ))
+                    }
+                })
+                .await;
                 match ax_result {
                     Ok(Ok((true, fronted))) => {
                         return ToolResult::text(format!(
@@ -402,7 +402,7 @@ impl Tool for ScrollTool {
             // points, so no Retina scaling is needed here.
             let wid = window_id;
             let target_guard = pre_focus_guard.clone();
-            let target_task = tokio::task::spawn_blocking(move || {
+            let target_task = spawn_blocking(move || {
                 let _target_guard = target_guard;
                 // Web content can be present in AX while its frame is below
                 // the outer page viewport. Ask the accessibility hierarchy to
@@ -601,7 +601,7 @@ impl Tool for ScrollTool {
                 prior_front,
                 "scroll.CGScrollWheel",
                 || async move {
-                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    spawn_blocking(move || -> anyhow::Result<()> {
                         let do_it = move || -> anyhow::Result<()> {
                             crate::input::mouse::scroll_wheel_at_xy(
                                 pid,
@@ -735,14 +735,14 @@ impl Tool for ScrollTool {
                 // Pre-focus the element under suppression so its
                 // side-effects are captured by the snapshot + lease.
                 if let Some(guard) = pre_focus_guard {
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let _ = spawn_blocking(move || {
                         crate::input::ax_actions::focus_element(guard.as_ptr())
                     })
                     .await;
                     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                 }
 
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     for _ in 0..amount {
                         crate::input::keyboard::press_key(pid, &key, &[])?;
                         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -842,7 +842,7 @@ async fn background_reveal_scroll(
     }
     let window_rect = window.map(|b| [b.x, b.y, b.width, b.height]);
     let direction_owned = direction.to_owned();
-    let outcome = tokio::task::spawn_blocking(move || unsafe {
+    let outcome = spawn_blocking(move || unsafe {
         crate::ax::reveal_scroll::reveal_scroll(
             pid,
             window_id,

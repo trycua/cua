@@ -8,7 +8,7 @@
 # claims (and its doctor) cover the full tool set. Only the user and session
 # layers are cleared here; an administrator's managed policy still applies.
 $ErrorActionPreference = "Stop"
-foreach ($name in @("CUA_DRIVER_POLICY_FILE", "CUA_DRIVER_SESSION_POLICY_FILE")) {
+foreach ($name in @("CUA_DRIVER_POLICY_FILE", "CUA_DRIVER_CAPABILITY_MANIFEST_FILE", "CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED")) {
   Remove-Item "Env:$name" -ErrorAction SilentlyContinue
 }
 $exe = Join-Path $PSScriptRoot "cua-spacesd.exe"

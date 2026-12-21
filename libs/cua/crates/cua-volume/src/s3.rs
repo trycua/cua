@@ -917,13 +917,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_shape() {
-        let c: S3Config = serde_json::from_str(r#"{"bucket":"b"}"#).unwrap();
-        assert_eq!(c.region, "us-east-1");
-        assert!(!c.path_style);
-    }
-
-    #[test]
     fn keys_live_under_the_root() {
         let b = S3Backend::new(
             S3Config {

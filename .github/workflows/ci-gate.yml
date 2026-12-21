@@ -46,10 +46,16 @@ jobs:
           filter: blob:none
           sparse-checkout: |
             /.github/ci-areas.json
+            /.github/scripts/ci_gate_driver_bound.py
+            /.github/scripts/ci_gate_post_publish_installer.py
             /.github/scripts/ci_gate_scope.py
             /.github/scripts/ci_graph.py
+            /.github/scripts/cua_driver_certification.py
+            /.github/scripts/cua_driver_e2e_gate_paths.py
+            /.github/scripts/cua_driver_release_pr_skip.py
             /.github/scripts/release_attribution.py
             /.github/scripts/release_queue_preflight.py
+            /.github/scripts/sync_cua_sandbox_driver_bound.py
             /.github/release-attribution-config.json
             /.github/releases/changelog-addenda.json
             /.github/flaky/quarantine.json
@@ -116,6 +122,19 @@ jobs:
           if [[ "$head" == "$GITHUB_REPOSITORY release-please--branches--"* ]]; then
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
+          if [[ "$head" == "$GITHUB_REPOSITORY release-please--branches--main--components--cua-driver-rs" ]]; then
+            echo "driver=true" >> "$GITHUB_OUTPUT"
+          fi
+      # main can advance between enabling auto-merge and entering the queue.
+      # Check the exact queue delta and base again in the required job.
+      - name: Require full desktop certification for the queued driver release
+        if: steps.release_queue.outputs.driver == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+        run: python3 base/.github/scripts/cua_driver_certification.py queue
       - name: Check out the queue commit with its history
         if: ${{ steps.release_queue.outputs.release == 'true' }}
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -147,7 +166,22 @@ jobs:
       #  - A fork (community): untrusted code, which never runs on our Macs. Its sign-off is a successful
       #    `CI: Quick` run (ci-quick.yml, `bin/ci --quick`) on the head commit in GitHub Actions: a
       #    pull_request job with a read-only token and no secrets.
-      # Neither the author, the labels nor the commit trailers decide anything here.
+      # Three pull requests are opened by release workflows, not people, so nobody signs them off on a Mac:
+      #  - Release Please pull requests need no sign-off (below).
+      #  - The cua-sandbox driver-bound pull request (release-please.yml, sync_cua_sandbox_driver_bound.py)
+      #    is signed off by the same `CI: Quick` run as a fork, and only when ci_gate_driver_bound.py,
+      #    read from the base commit like the selector, confirms all of it: the release App opened it from
+      #    automation/cua-sandbox-driver-bound in this repository into main, it is open and not a draft,
+      #    its head is the gated commit (or the queue ref names it), and it changes only the files that
+      #    script owns. Anything else, or any error, means the `local-ci` status.
+      #  - The post-publish Cua Driver installer promotion pull request (cd-rust-cua-driver.yml,
+      #    advance-installer-version) is likewise signed off by `CI: Quick` only when
+      #    ci_gate_post_publish_installer.py, read from the base commit, confirms the release App opened it
+      #    from post-publish-installer-<run id>-<attempt> in this repository into main, it is open and not
+      #    a draft, its head is the gated commit (or the queue ref names it), and it modifies only the
+      #    three installer bookkeeping files. Anything else, or any error, means the `local-ci` status.
+      # For every other pull request, members' and agents' alike, no opener, label, title or commit
+      # trailer changes the sign-off.
       # The requirement is report-only (a warning) until the repository variable REQUIRE_LOCAL_CI is
       # set to "true"; that variable is the one switch that makes a missing sign-off block the merge.
       # A sign-off can take 20-40 minutes (a queued run on the Mac runner), so it is checked twice:
@@ -159,6 +193,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REQUIRE_LOCAL_CI: ${{ vars.REQUIRE_LOCAL_CI }}
         run: |
           set -euo pipefail
@@ -168,8 +203,14 @@ jobs:
             [[ "$QUEUE_REF" =~ /pr-([0-9]+) ]] || { echo "::error::cannot read the pull request from $QUEUE_REF"; exit 1; }
             pr=${BASH_REMATCH[1]}
           fi
-          info=$(api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq '[.head.sha, (.head.repo.full_name // ""), .head.ref, ([.labels[].name] | join(","))] | @tsv')
-          IFS=$'\t' read -r sha head_repo head_ref pr_labels <<<"$info"
+          pr_json="$RUNNER_TEMP/signoff-pr.json"
+          api "repos/$GITHUB_REPOSITORY/pulls/$pr" > "$pr_json"
+          # One jq call per field: a tab-separated line shifts every later field when one is empty
+          # (a deleted fork has no head repository).
+          sha=$(jq -r '.head.sha' "$pr_json")
+          head_repo=$(jq -r '.head.repo.full_name // ""' "$pr_json")
+          head_ref=$(jq -r '.head.ref // ""' "$pr_json")
+          pr_labels=$(jq -r '[.labels[].name] | join(",")' "$pr_json")
           # Release Please PRs are opened by the bot and have no local-ci sign-off: nobody runs bin/ci on
           # them. They are exempt only when all three hold: a branch of this repository (so a fork cannot
           # claim it), the release-please branch prefix and the `autorelease: pending` label. Every other
@@ -180,6 +221,26 @@ jobs:
           elif [[ "$head_repo" == "$GITHUB_REPOSITORY" ]]; then
             kind=local
             what="a successful local-ci status (bin/ci --quick, then bin/ci --signoff)"
+            # The driver-bound pull request: the base commit's script checks every condition (see
+            # above) and prints driver-bound only when all hold. A missing script or any error
+            # keeps the local-ci status.
+            if [[ "$head_ref" == automation/cua-sandbox-driver-bound ]]; then
+              verdict=$(python3 -I base/.github/scripts/ci_gate_driver_bound.py \
+                --repository "$GITHUB_REPOSITORY" --pr "$pr" --pr-json "$pr_json" \
+                --head-sha "${PR_HEAD_SHA:-}" --queue-ref "${QUEUE_REF:-}") || verdict=local
+              if [[ "$verdict" == driver-bound ]]; then
+                kind=driver-bound
+                what="a successful CI: Quick run (automated cua-sandbox driver-bound pull request)"
+              fi
+            elif [[ "$head_ref" == post-publish-installer-* ]]; then
+              verdict=$(python3 -I base/.github/scripts/ci_gate_post_publish_installer.py \
+                --repository "$GITHUB_REPOSITORY" --pr "$pr" --pr-json "$pr_json" \
+                --head-sha "${PR_HEAD_SHA:-}" --queue-ref "${QUEUE_REF:-}") || verdict=local
+              if [[ "$verdict" == post-publish-installer ]]; then
+                kind=post-publish-installer
+                what="a successful CI: Quick run (automated post-publish installer promotion pull request)"
+              fi
+            fi
           else
             kind=fork
             what="a successful CI: Quick run (bin/ci --quick in GitHub Actions)"
@@ -417,6 +478,10 @@ jobs:
           done
           if [[ "$KIND" == local ]]; then
             msg="Run bin/ci --quick and bin/ci --signoff on this head commit. (local-ci on ${sha:0:10}: ${state:-not set})"
+          elif [[ "$KIND" == driver-bound ]]; then
+            msg="The CI: Quick workflow has no successful run on this head commit of the automated driver-bound pull request. (${sha:0:10}: ${state:-not run yet})"
+          elif [[ "$KIND" == post-publish-installer ]]; then
+            msg="The CI: Quick workflow has no successful run on this head commit of the automated post-publish installer pull request. (${sha:0:10}: ${state:-not run yet})"
           else
             msg="The CI: Quick workflow has no successful run on this head commit. (${sha:0:10}: ${state:-not run yet}; a first-time contributor's run needs a maintainer to approve it)"
           fi

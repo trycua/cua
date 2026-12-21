@@ -60,7 +60,7 @@ impl Tool for PressKeyTool {
     fn def(&self) -> &ToolDef {
         PRESS_DEF.get_or_init(|| ToolDef {
             name: "press_key".into(),
-            description: "Press a key via XSendEvent to a window. No focus steal.".into(),
+            description: "Press and release a key in the target window.".into(),
             input_schema: json!({
                 "type":"object","required":["key"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -477,12 +477,6 @@ impl Tool for PressKeyTool {
 #[cfg(test)]
 mod press_key_tests {
     use super::is_enter_key;
-    use super::press_key_chord;
-
-    #[test]
-    fn unmodified_press_stays_on_the_single_key_route() {
-        assert_eq!(press_key_chord(&[], "return"), None);
-    }
 
     #[test]
     fn enter_key_gate_accepts_the_documented_enter_spelling() {
@@ -508,17 +502,5 @@ mod press_key_tests {
         assert!(!is_enter_key("escape"));
         assert!(!is_enter_key("space"));
         assert!(!is_enter_key(""));
-    }
-
-    #[test]
-    fn modifiers_are_promoted_to_a_chord_in_order() {
-        assert_eq!(
-            press_key_chord(&["ctrl".to_owned()], "s"),
-            Some(vec!["ctrl".to_owned(), "s".to_owned()])
-        );
-        assert_eq!(
-            press_key_chord(&["ctrl".to_owned(), "shift".to_owned()], "t"),
-            Some(vec!["ctrl".to_owned(), "shift".to_owned(), "t".to_owned()])
-        );
     }
 }

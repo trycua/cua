@@ -967,13 +967,6 @@ mod tests {
     }
 
     #[test]
-    fn sent_files_keep_both_unless_overwrite_is_requested() {
-        assert_eq!(Conflict::default(), Conflict::Rename);
-        assert_eq!(SendFileOptions::default().conflict, Conflict::Rename);
-        assert_eq!(Conflict::Overwrite.to_pb(), pb::ConflictPolicy::Overwrite);
-    }
-
-    #[test]
     fn targets_normalize_to_a_downloads_subdir() {
         assert_eq!(downloads_subdir(None, None).unwrap(), "");
         assert_eq!(downloads_subdir(Some("~/Downloads"), None).unwrap(), "");

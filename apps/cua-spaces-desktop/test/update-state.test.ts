@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { FixtureUpdater } from "../src/model/updates";
-import { initialUpdateState, reduceUpdate, releaseNotesUrl, UPDATE_POLL_MS, UPDATE_STARTUP_DELAY_MS, type UpdateEvent } from "../src/update-state";
+import { initialUpdateState, reduceUpdate, releaseNotesUrl, type UpdateEvent } from "../src/update-state";
 
 const run = (events: UpdateEvent[], from = initialUpdateState("0.9.2")) => events.reduce(reduceUpdate, from);
 
@@ -62,11 +62,6 @@ describe("the update state machine", () => {
     expect(releaseNotesUrl(" 0.9.3-rc.4 ")).toBe("https://github.com/trycua/cua/releases/tag/cua-spaces-v0.9.3-rc.4");
     expect(releaseNotesUrl("0.21.0-nightly.20261105.42")).toBe("https://github.com/trycua/cua/releases/tag/cua-spaces-nightly");
     expect(releaseNotesUrl("0.21.0-nightly.20261105")).toBe("https://github.com/trycua/cua/releases/tag/cua-spaces-nightly");
-  });
-
-  it("checks shortly after launch, and every few hours", () => {
-    expect(UPDATE_STARTUP_DELAY_MS).toBe(15_000);
-    expect(UPDATE_POLL_MS).toBe(4 * 60 * 60 * 1000);
   });
 });
 

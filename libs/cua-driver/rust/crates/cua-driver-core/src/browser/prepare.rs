@@ -1314,7 +1314,16 @@ impl BrowserEngine {
             let (reaped, kept) = std::mem::take(&mut *browsers)
                 .into_iter()
                 .partition::<Vec<_>, _>(|browser| {
-                    browser.owner_sessions.iter().any(|owner| owner == session)
+                    let Some((public_session, rest)) = browser.owner_sessions.split_first() else {
+                        return false;
+                    };
+                    public_session == session
+                        || (rest.iter().any(|owner| owner == session)
+                            && !matches!(
+                                crate::session::episode_status(public_session),
+                                crate::session::EpisodeStatus::Live(_)
+                                    | crate::session::EpisodeStatus::Ending(_)
+                            ))
                 });
             *browsers = kept;
             reaped
@@ -3093,8 +3102,6 @@ mod tests {
         ] {
             let refusal = security_prompt_refusal(already_open);
             assert_eq!(refusal.detail.unwrap()["reason"], reason);
-            assert!(refusal.message.contains("Keychain"));
-            assert!(refusal.message.contains("never answers"));
         }
     }
 

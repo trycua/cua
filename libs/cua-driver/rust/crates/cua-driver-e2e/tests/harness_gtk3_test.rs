@@ -25,6 +25,9 @@ use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
 use cua_driver_testkit::{ax, harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
 
+#[path = "harness_gtk3_test/x11_background.rs"]
+mod x11_background;
+
 fn harness_exe() -> std::path::PathBuf {
     if let Ok(path) = std::env::var("HARNESS_GTK3_EXE") {
         let path = std::path::PathBuf::from(path);
@@ -50,6 +53,10 @@ fn launch_with_env(driver: &mut McpDriver, env: &[(&str, &str)]) -> (u32, u64) {
         .spawn(&mut command)
         .unwrap_or_else(|error| panic!("launch GTK3 harness {exe:?}: {error}"));
 
+    wait_for_harness(driver, None)
+}
+
+fn wait_for_harness(driver: &mut McpDriver, expected_pid: Option<u32>) -> (u32, u64) {
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         let response = driver.call("list_windows", serde_json::json!({}));
@@ -62,8 +69,10 @@ fn launch_with_env(driver: &mut McpDriver, env: &[(&str, &str)]) -> (u32, u64) {
                 {
                     let pid = window["pid"].as_u64().unwrap_or(0) as u32;
                     let window_id = window["window_id"].as_u64().unwrap_or(0);
-                    if pid != 0 && window_id != 0 {
-                        driver.reaper().track_pid(pid);
+                    if pid != 0 && window_id != 0 && expected_pid.is_none_or(|p| p == pid) {
+                        if expected_pid.is_none() {
+                            driver.reaper().track_pid(pid);
+                        }
                         std::thread::sleep(Duration::from_millis(500));
                         return (pid, window_id);
                     }
@@ -258,7 +267,21 @@ fn harness_gtk3_rejects_exited_target_and_recovers_with_fresh_app() {
     execute_case(case, |evidence| {
         let mut driver = McpDriver::spawn_named(&cell_id).expect("start source-built Linux driver");
         *evidence = recording_evidence(driver.recording_dir());
-        let (stale_pid, stale_window_id) = launch(&mut driver);
+        // Standard mode only allows kill_app on a process this runtime
+        // launched. A child of the test runner has no such provenance.
+        let launched = driver.call("launch_app", serde_json::json!({ "name": harness_exe() }));
+        assert!(
+            !launched.is_error(),
+            "launch_app failed: {}",
+            launched.text()
+        );
+        let pid = launched.structured()["pid"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|pid| *pid > 1)
+            .expect("GTK3 launcher PID");
+        driver.reaper().track_pid(pid);
+        let (stale_pid, stale_window_id) = wait_for_harness(&mut driver, Some(pid));
         assert!(
             !snapshot(&mut driver, stale_pid, stale_window_id).is_error(),
             "initial GTK3 snapshot failed"
@@ -655,8 +678,11 @@ fn harness_gtk3_foreground_click_respects_overlay_stacking() {
                     refused.text()
                 );
                 assert!(
-                    refused.text().contains("btn-overlay-banner"),
-                    "the refusal names the wrong owner: {}",
+                    refused.text().contains("btn-overlay-banner")
+                        && refused.text().contains("No click was sent")
+                        && !refused.text().contains("click by pixel")
+                        && !refused.text().contains("Use pixel x,y"),
+                    "the refusal must identify the obstruction without suggesting a bypass: {}",
                     refused.text()
                 );
                 std::thread::sleep(Duration::from_millis(250));
@@ -780,10 +806,16 @@ fn assert_waits_for_desktop_lane(
                 }),
             )
         });
-        // A read-only snapshot never waits for the lane, so the slider moving
-        // proves the drag holds it now.
+        // The slider marker and text token are both in the accessibility tree.
+        // Waiting for compositor pixels here can outlast the drag (#7897).
         let (state, slider) = loop {
-            let state = snapshot(driver, pid, window_id);
+            let state = driver.call(
+                "get_window_state",
+                serde_json::json!({
+                    "pid": pid, "window_id": window_id, "include_screenshot": false
+                }),
+            );
+            assert!(!state.is_error(), "slider read failed: {}", state.text());
             if let Some(slider) =
                 state_number(state.tree_text(), "slider_value=").filter(|value| *value > 0)
             {
@@ -854,11 +886,11 @@ fn harness_gtk3_invoke_menu_waits_for_desktop_lane() {
 
 #[test]
 #[ignore]
-fn harness_gtk3_type_text_chars_waits_for_desktop_lane() {
+fn harness_gtk3_type_text_waits_for_desktop_lane() {
     run_case(
         native_foreground_case(
             "gtk3",
-            "type_text_chars_desktop_lane",
+            "type_text_desktop_lane",
             Targeting::Ax,
             DriverRoute::LinuxAtSpiValue,
         ),
@@ -867,7 +899,7 @@ fn harness_gtk3_type_text_chars_waits_for_desktop_lane() {
                 pid,
                 window_id,
                 driver,
-                "type_text_chars",
+                "type_text",
                 |state| {
                     serde_json::json!({
                         "pid": pid, "window_id": window_id,
@@ -941,18 +973,18 @@ struct CatalogRow {
 
 fn assert_refusal_without_mutation(
     response: &ToolResponse,
+    expected: RefusalCode,
     before: &str,
     pid: u32,
     window_id: u64,
     driver: &mut McpDriver,
 ) {
-    assert!(
-        response.is_error(),
-        "expected background_unavailable refusal"
-    );
+    assert!(response.is_error(), "expected {expected:?} refusal");
     assert_eq!(
-        response.structured()["code"].as_str(),
-        Some("background_unavailable"),
+        response.structured()["code"]
+            .as_str()
+            .and_then(RefusalCode::from_driver_code),
+        Some(expected),
         "unexpected refusal: {}",
         response.text()
     );
@@ -969,8 +1001,9 @@ fn invoke_operation(
     pid: u32,
     window_id: u64,
     driver: &mut McpDriver,
-    expect_refusal: bool,
+    refusal: Option<RefusalCode>,
 ) -> bool {
+    let expect_refusal = refusal.is_some();
     let mode = match row.delivery {
         Delivery::Background => "background",
         Delivery::Foreground => "foreground",
@@ -1258,8 +1291,15 @@ fn invoke_operation(
                     serde_json::json!(pre.element_token(element_index(&pre, target)));
             }
             let response = driver.call("scroll", args);
-            if expect_refusal {
-                assert_refusal_without_mutation(&response, pre.tree_text(), pid, window_id, driver);
+            if let Some(code) = refusal {
+                assert_refusal_without_mutation(
+                    &response,
+                    code,
+                    pre.tree_text(),
+                    pid,
+                    window_id,
+                    driver,
+                );
                 return true;
             }
             assert!(
@@ -1283,7 +1323,7 @@ fn invoke_operation(
             return false;
         }
         Operation::Drag { target, state_key } => {
-            let (x, y, width, height) = if expect_refusal {
+            let (x, y, width, height) = if refusal == Some(RefusalCode::BackgroundUnavailable) {
                 (0.0, 0.0, 1.0, 1.0)
             } else {
                 element_rect(driver, pid, window_id, &pre, target)
@@ -1297,8 +1337,15 @@ fn invoke_operation(
                     "duration_ms": 500, "steps": 30, "delivery_mode": mode
                 }),
             );
-            if expect_refusal {
-                assert_refusal_without_mutation(&response, pre.tree_text(), pid, window_id, driver);
+            if let Some(code) = refusal {
+                assert_refusal_without_mutation(
+                    &response,
+                    code,
+                    pre.tree_text(),
+                    pid,
+                    window_id,
+                    driver,
+                );
                 return true;
             }
             assert!(
@@ -1342,8 +1389,8 @@ fn invoke_operation(
         }
     };
 
-    if expect_refusal {
-        assert_refusal_without_mutation(&response, pre.tree_text(), pid, window_id, driver);
+    if let Some(code) = refusal {
+        assert_refusal_without_mutation(&response, code, pre.tree_text(), pid, window_id, driver);
         return true;
     }
 
@@ -1428,13 +1475,25 @@ fn row_expects_refusal(row: CatalogRow) -> bool {
 }
 
 fn run_catalog_row(row: CatalogRow) {
-    let expect_refusal = row_expects_refusal(row);
-    let route = if DisplayServer::current() == DisplayServer::Wayland
+    // The sentinel covers the entire slider. With a private drag device
+    // the actual press point, rather than missing input support, vetoes it.
+    let xi_drag = row.delivery == Delivery::Background
+        && matches!(row.operation, Operation::Drag { .. })
+        && platform_linux::input::gtk3_drag_available();
+    let refusal = if xi_drag {
+        Some(RefusalCode::TargetOccluded)
+    } else {
+        row_expects_refusal(row).then_some(RefusalCode::BackgroundUnavailable)
+    };
+    let route = if xi_drag {
+        DriverRoute::LinuxXTest
+    } else if DisplayServer::current() == DisplayServer::Wayland
         && (row.targeting == Targeting::Px
             || matches!(
                 row.operation,
                 Operation::PressKey { .. } | Operation::Hotkey { .. }
-            )) {
+            ))
+    {
         if matches!(
             row.operation,
             Operation::PxClick {
@@ -1460,8 +1519,8 @@ fn run_catalog_row(row: CatalogRow) {
         Delivery::Foreground => native_foreground_case("gtk3", row.action, row.targeting, route),
         Delivery::NotApplicable => unreachable!("catalog operations require delivery"),
     };
-    let case = if expect_refusal {
-        case.expecting_refusal(vec![RefusalCode::BackgroundUnavailable])
+    let case = if let Some(code) = refusal {
+        case.expecting_refusal(vec![code])
     } else {
         case
     };
@@ -1475,7 +1534,7 @@ fn run_catalog_row(row: CatalogRow) {
                     native_id: window_id,
                 },
                 |driver| {
-                    refused = invoke_operation(row, pid, window_id, driver, expect_refusal);
+                    refused = invoke_operation(row, pid, window_id, driver, refusal);
                 },
             )
             .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
@@ -1483,9 +1542,9 @@ fn run_catalog_row(row: CatalogRow) {
                 let mut passed = passed;
                 passed.push(OracleKind::FixtureState);
                 Observation::refused(
-                    RefusalCode::BackgroundUnavailable,
+                    refusal.expect("exact refusal was checked"),
                     passed,
-                    "GTK3 focus-bound background input was refused",
+                    "GTK3 background input was refused without mutation",
                     Evidence::default(),
                 )
             } else {
@@ -1493,7 +1552,7 @@ fn run_catalog_row(row: CatalogRow) {
             }
         }
         Delivery::Foreground => {
-            assert!(!invoke_operation(row, pid, window_id, driver, false));
+            assert!(!invoke_operation(row, pid, window_id, driver, None));
             Observation::delivered_with_fixture_state(Vec::new())
         }
         Delivery::NotApplicable => unreachable!(),

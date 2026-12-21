@@ -854,7 +854,7 @@ mod e2e {
             }
         }
 
-        fn capture_scope(self) -> &'static str {
+        fn input_scope(self) -> &'static str {
             match self {
                 Self::Window => "window",
                 Self::PrimaryDesktop => "desktop",
@@ -1093,31 +1093,6 @@ mod e2e {
             command.args(["--send-label-font-pixels", "48"]);
         }
         command
-    }
-
-    #[test]
-    fn fixture_command_enlarges_only_the_primary_desktop_send_label() {
-        let window_args =
-            fixture_command("http://127.0.0.1:1234/state", "fixture", DemoScope::Window)
-                .get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-        let desktop_args = fixture_command(
-            "http://127.0.0.1:1234/state",
-            "fixture",
-            DemoScope::PrimaryDesktop,
-        )
-        .get_args()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-
-        assert!(!window_args
-            .iter()
-            .any(|arg| arg == "--send-label-font-pixels"));
-        assert_eq!(
-            &desktop_args[desktop_args.len() - 2..],
-            ["--send-label-font-pixels", "48"]
-        );
     }
 
     fn wait_until(mut predicate: impl FnMut() -> bool, message: &str) {
@@ -1443,17 +1418,11 @@ mod e2e {
 
         let window_session = format!("{}-window-target", gate.session_label);
         let action_session = format!("{}-{}", gate.session_label, scope.slug());
-        for (session, capture_scope) in [
-            (window_session.as_str(), "window"),
-            (action_session.as_str(), scope.capture_scope()),
-        ] {
-            let started = driver.call(
-                "start_session",
-                json!({"session": session, "capture_scope": capture_scope}),
-            );
+        for session in [&window_session, &action_session] {
+            let started = driver.call("start_session", json!({"session": session}));
             assert!(
                 !started.is_error(),
-                "start_session capture_scope={capture_scope} failed: {}",
+                "start_session {session} failed: {}",
                 started.text()
             );
         }
@@ -1486,7 +1455,7 @@ mod e2e {
                 "get_window_state",
                 json!({
                     "session": window_session, "pid": pid, "window_id": window_id,
-                    "capture_mode": "ax"
+
                 }),
             );
             assert!(
@@ -1498,7 +1467,7 @@ mod e2e {
         }
         let observation_args = match scope {
             DemoScope::Window => {
-                json!({"session": action_session, "pid": pid, "window_id": window_id, "capture_mode": "ax"})
+                json!({"session": action_session, "pid": pid, "window_id": window_id})
             }
             DemoScope::PrimaryDesktop => json!({"session": action_session}),
         };
@@ -1706,7 +1675,7 @@ mod e2e {
             "platform": platform,
             "capture_ids": {"acted": capture_id, "fresh": second_capture_id},
             "observation": {
-                "input_scope": scope.capture_scope(), "capture_kind": scope.capture_kind(),
+                "input_scope": scope.input_scope(), "capture_kind": scope.capture_kind(),
                 "capture_source": "driver-screenshot", "width": capture_width,
                 "height": capture_height, "desktop_session": gate.desktop_session,
                 "runner_identity_class": gate.runner_identity_class,
@@ -1790,7 +1759,7 @@ mod e2e {
             },
             "observation": {
                 "session_label": action_session,
-                "input_scope": scope.capture_scope(), "capture_kind": scope.capture_kind(),
+                "input_scope": scope.input_scope(), "capture_kind": scope.capture_kind(),
                 "capture_source": "driver-screenshot",
                 "dimensions": {"width": capture_width, "height": capture_height},
                 "acted_capture_id_sha256": hash_bytes(capture_id.as_bytes()),

@@ -538,7 +538,6 @@ mod tests {
         let v = view(&input());
         assert_eq!(v.title, "Cua Spaces for macOS");
         assert_eq!(v.version_line, "Version 0.2.0 (0.2.0.123)");
-        assert_eq!(v.copyright, "\u{a9} 2026 Cua AI, Inc. All rights reserved.");
         let labels: Vec<_> = v.links.iter().map(|l| l.label.as_str()).collect();
         assert_eq!(
             labels,

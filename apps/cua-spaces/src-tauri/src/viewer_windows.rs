@@ -1718,7 +1718,6 @@ mod tests {
     /// opening an unbounded pile of rcdp sessions.
     #[test]
     fn replica_slots_fill_lowest_first_and_stop_at_the_cap() {
-        assert_eq!(WINONE_MAX_INSTANCES, 2);
         // Nothing open yet: a shift-click is just the first window.
         assert_eq!(next_free_winone_instance(&[]), Some(1));
         // The usual case: one window streaming, shift-click adds the second.

@@ -1,6 +1,6 @@
 [project]
 name = "cua-bench"
-version = "0.4.37"
+version = "0.4.45"
 description = "Run computer-use benchmark datasets on sandboxes"
 readme = "README.md"
 license = "MIT"
@@ -108,7 +108,6 @@ osworld = [
     "python-docx>=1.1",
     "python-pptx>=1.0",
     "pypdf>=6.21.4",
-    "PyPDF2>=3.0",
     "pdfplumber>=0.11",
     "pymupdf>=1.24",
     "rapidfuzz>=3.0",

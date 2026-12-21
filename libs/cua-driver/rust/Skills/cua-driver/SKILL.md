@@ -2,7 +2,7 @@
 name: cua-driver
 description: Drive a native GUI app (macOS, Windows, Linux) via the cua-driver CLI (default) or MCP server; snapshot its accessibility tree, act through snapshot-bound element tokens, native menu paths, exact window geometry, or pixel coordinates, and verify from fresh state. Use when the user asks you to operate, drive, automate, or perform a GUI task in a real application on the host.
 metadata:
-  version: 0.76.3 # x-release-please-version
+  version: 0.82.1 # x-release-please-version
   openclaw:
     requires:
       bins:
@@ -32,6 +32,18 @@ metadata:
 # cua-driver
 
 Operate one exact target, observe it narrowly, act by element, and verify the user's postcondition at checkpoints.
+
+## Packed MCP tools
+
+When an MCP tool list starts with `apps` and `computer`, the server packs its tools:
+
+| Tool                   | Use                                                                                                                                                                                                      |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps`                 | `{}` lists apps with visible windows, frontmost first. `{"select":PID}` chooses the app `computer` acts on, and `{"launch":"Name"}` launches and selects one when offered. Selecting ends the current view. |
+| `computer`             | `{}` returns a screenshot, numbered controls and a single-use `view`. Send every known action in one `{"view":N,"actions":[...]}` (up to 12); a failed check stops the batch before the next input. `{"stop":true}` stops and clears the selection. |
+| `browser`, `recording` | `{"action":"<tool>","arguments":{...}}` runs the tool of that name with its usual input; see [Browser](BROWSER.md) and [Recording](RECORDING.md).                                                         |
+
+The other tools in this pack stay callable by name on that connection, unlisted. A recording started there without a `session` label also keeps `computer`'s actions. `cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `--legacy-mcp`, `--socket`, `--text-only`, and embedded hosts serve the full tool list that the rest of this file uses.
 
 ## Efficient loop
 
@@ -103,6 +115,6 @@ Load on demand; do not reabsorb these into this file:
 - [RUNTIME.md](RUNTIME.md): installation checks, CLI/MCP ownership, sessions, authorization, cursor controls, cleanup.
 - Current host only: [MACOS.md](MACOS.md), [WINDOWS.md](WINDOWS.md), or [LINUX.md](LINUX.md). Other platform files may be absent from a host-filtered installation.
 - [BROWSER.md](BROWSER.md): exact page binding and typed browser actions; only when the requested method permits them.
-- [RECORDING.md](RECORDING.md): capture lifecycle, artifact checks, replay limits.
+- [RECORDING.md](RECORDING.md): capture lifecycle, artifact checks, repeating a sequence.
 - [EMBEDDING.md](EMBEDDING.md): trusted application-host integration, not routine GUI operation.
 - `get_guide({topic})`: an MCP tool that returns the drag, browser, permissions, batching and menus sections of these files on demand, with no skill install or resource read. `overview` returns this file.

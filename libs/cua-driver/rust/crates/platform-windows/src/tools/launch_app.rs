@@ -147,8 +147,8 @@ impl Tool for LaunchAppTool {
                 (full path to an executable). If both `name` and `path` are given, `path` wins. \
                 `urls` opens each URL in the default browser without activating it.\n\n\
                 Routing order: explicit `aumid` (or a `bundle_id` containing `!`) activates the \
-                packaged app via `IApplicationActivationManager::ActivateApplication`, returning \
-                the real packaged-process pid — required on Win11 for built-in apps like \
+                packaged app via `IApplicationActivationManager::ActivateApplication`, which \
+                captures the real packaged-process pid — required on Win11 for built-in apps like \
                 Notepad, Calculator, and Paint, which now ship as Microsoft Store packages \
                 where the legacy .exe in System32 is a ~7 KB stub that exits immediately. A \
                 plain `name` first attempts a `shell:AppsFolder` lookup; packaged matches use \
@@ -159,7 +159,9 @@ impl Tool for LaunchAppTool {
                 window has materialized yet (transient; rare), `windows` comes back empty — \
                 call `list_windows(pid)` explicitly a moment later. `bundle_id` in the \
                 response is set to the AUMID actually used for packaged-app launches and \
-                `null` for ShellExecuteEx launches.\n\n\
+                `null` for ShellExecuteEx launches. When `ApplicationFrameHost.exe` owns a \
+                packaged app's frame, `pid` is that shared host (pass it with the window_id) \
+                and `app_pid` is the launched app's own process.\n\n\
                 Windows-only field: `path` (Swift uses `bundle_id` since macOS apps resolve via \
                 LaunchServices; Windows has no LaunchServices, so `path` is the canonical form). \
                 The macOS-specific `webkit_inspector_port`, \
@@ -281,11 +283,6 @@ impl Tool for LaunchAppTool {
                     .collect()
             })
             .unwrap_or_default();
-        if args.get("cdp_debugging_port").is_some() {
-            return ToolResult::error(
-                cua_driver_core::launch_guard::CDP_DEBUGGING_PORT_LAUNCH_REFUSAL,
-            );
-        }
         if launch_path_opt
             .as_deref()
             .into_iter()
@@ -767,6 +764,7 @@ impl Tool for LaunchAppTool {
         // so callers can target it with subsequent calls. See #1615.
         let mut windows_json: Vec<serde_json::Value> = Vec::new();
         let mut resolved_pid: u32 = pid;
+        let mut app_pid: Option<u32> = None;
 
         // UWP / packaged-app host-window resolution. `launch_uwp` returns the
         // real packaged-app pid (e.g. CalculatorApp.exe), but a UWP app's
@@ -797,6 +795,9 @@ impl Tool for LaunchAppTool {
                     // Report the AFH pid: that's the pid that owns the frame
                     // HWND, so `get_window_state(resolved_pid, window_id)`
                     // validates and `list_windows(Some(resolved_pid))` lists it.
+                    // One AFH pid hosts every framed app, so also report the
+                    // launched app's own pid as `app_pid`.
+                    app_pid = (w.pid != pid).then_some(pid);
                     resolved_pid = w.pid;
                     break;
                 }
@@ -1089,7 +1090,7 @@ impl Tool for LaunchAppTool {
             Some(a) => serde_json::Value::String(a.clone()),
             None => serde_json::Value::Null,
         };
-        let structured = json!({
+        let mut structured = json!({
             "pid":       pid,
             "bundle_id": bundle_id_response,
             "name":      display,
@@ -1097,15 +1098,17 @@ impl Tool for LaunchAppTool {
             "active":    false,  // SW_SHOWNOACTIVATE — Swift's background-launch invariant
             "windows":   windows_json,
         });
+        if let Some(app_pid) = app_pid {
+            structured["app_pid"] = json!(app_pid);
+            summary.push_str(&format!("\nApp process: pid {app_pid}."));
+        }
         ToolResult::text(summary).with_structured(structured)
     }
 }
 
 #[cfg(test)]
 mod launch_focus_restore_decision_tests {
-    use super::{
-        first_unopened_shell_url_index, should_restore_foreground_after_launch, LaunchTargetShape,
-    };
+    use super::{should_restore_foreground_after_launch, LaunchTargetShape};
 
     #[test]
     fn only_app_identifying_launches_restore_foreground() {
@@ -1142,16 +1145,6 @@ mod launch_focus_restore_decision_tests {
                 "{fields:?}"
             );
         }
-    }
-
-    #[test]
-    fn named_app_launch_forwards_every_url() {
-        assert_eq!(first_unopened_shell_url_index(true), 0);
-    }
-
-    #[test]
-    fn urls_only_launch_does_not_reopen_primary_url() {
-        assert_eq!(first_unopened_shell_url_index(false), 1);
     }
 }
 
@@ -1211,16 +1204,6 @@ mod chromium_flag_injection_tests {
         }
         // Empty target.
         assert!(!is_chromium_browser_target(""));
-    }
-
-    #[test]
-    fn injects_three_flags_into_empty_args() {
-        let mut args: Vec<String> = vec![];
-        inject_chromium_anti_throttling_flags(&mut args);
-        assert!(args.contains(&"--disable-features=CalculateNativeWinOcclusion".to_string()));
-        assert!(args.contains(&"--disable-backgrounding-occluded-windows".to_string()));
-        assert!(args.contains(&"--disable-renderer-backgrounding".to_string()));
-        assert_eq!(args.len(), 3);
     }
 
     #[test]

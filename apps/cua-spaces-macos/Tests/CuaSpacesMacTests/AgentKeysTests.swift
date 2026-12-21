@@ -124,12 +124,6 @@ struct AgentKeysTests {
         #expect(m.view.rows.first?.status == "\u{2022}\u{2022}\u{2022}\u{2022} a91c")
     }
 
-    @Test func theWebBridgeRoutesAgentKeysToTheDaemon() {
-        for m in ["agentKeys.list", "agentKeys.check", "agentKeys.set", "agentKeys.remove", "agentKeys.use", "agentKeys.rename", "agentKeys.shell", "agentKeys.fromShell", "agentKeys.copySignIn"] {
-            #expect(WebUIBridge.methods.contains(m))
-        }
-    }
-
     @Test func aKeyBesideTheFirstIsNotARowOfItsOwn() async throws {
         let tools = FakeAgentKeysTools()
         tools.keys.append(["provider": "openai", "env": "OPENAI_API_KEY", "slot": "k1", "label": "Work key", "last4": "7777", "added_ms": 1_790_000_300_000])

@@ -215,12 +215,6 @@ describe("the live backend against a fake relay and a fake host daemon", () => {
     await backend.listSpaces();
     await expect(backend.takeControl("relay:space-aaaa1111", true)).resolves.toBeUndefined();
   });
-
-  it("does not offer what the daemon cannot do from a phone", () => {
-    const { backend } = setup();
-    expect(backend.capabilities.sleep).toBe(false);
-    expect(backend.capabilities.why.sleep).toMatch(/not available yet/);
-  });
 });
 
 describe("what the phone needs beyond the thread, against a fake relay and a fake host daemon", () => {

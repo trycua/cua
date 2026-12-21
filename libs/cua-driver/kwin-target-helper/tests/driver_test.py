@@ -45,7 +45,7 @@ def active_title():
 class Mcp:
     def __init__(self):
         self.p = subprocess.Popen(
-            [BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+            [BIN, "mcp", "--legacy-mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
         )
         self.n = 0
         self.rpc(
@@ -164,7 +164,7 @@ def thief():
 t = threading.Thread(target=thief)
 t.start()
 err, text = d.call(
-    "type_text_chars",
+    "type_text",
     {
         "pid": A["pid"],
         "window_id": A["window_id"],

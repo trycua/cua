@@ -235,7 +235,6 @@ fn same_pid_same_title_windows_capture_exact_surfaces_without_a_helper() {
     for (tool, mut request) in [
         ("press_key", json!({"key": "a"})),
         ("type_text", json!({"text": "a"})),
-        ("type_text_chars", json!({"text": "a"})),
         ("hotkey", json!({"keys": ["ctrl", "a"]})),
         ("click", point.clone()),
         ("right_click", point.clone()),

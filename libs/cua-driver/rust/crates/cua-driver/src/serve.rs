@@ -3,8 +3,8 @@
 
 //! Local daemon server and client for `cua-driver serve`/`stop`/`status`.
 //!
-//! Protocol: line-delimited JSON over a Unix domain socket or Windows named
-//! pipe.
+//! The peer-authenticated socket or named pipe speaks ipc::lanes. Released
+//! CLI and SDK clients may send the following JSON lines without negotiation.
 //!
 //! Request shapes:
 //!   {"method":"call","name":"<tool>","args":{...}}
@@ -33,6 +33,7 @@ pub use cua_driver_core::daemon::{
     is_daemon_listening, send_request, DaemonRequest, DaemonResponse, ToolObservationOrigin,
 };
 use cua_driver_core::daemon::{probe_presence, DaemonPresence, ToolGate};
+use cua_driver_core::ipc::lanes;
 use cua_driver_core::paths::AppPaths;
 
 static ACTIVE_PROXY_SESSIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -157,6 +158,24 @@ fn active_proxy_sessions() -> &'static Mutex<HashSet<String>> {
     ACTIVE_PROXY_SESSIONS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// A browser approval belongs to the authenticated transport and expires
+/// on return, error, task cancellation or daemon shutdown.
+pub(crate) struct ProxyLease(String);
+
+pub(crate) fn bind_proxy(session: &str) -> ProxyLease {
+    active_proxy_sessions()
+        .lock()
+        .unwrap()
+        .insert(session.to_owned());
+    ProxyLease(session.to_owned())
+}
+
+impl Drop for ProxyLease {
+    fn drop(&mut self) {
+        active_proxy_sessions().lock().unwrap().remove(&self.0);
+    }
+}
+
 #[cfg(any(unix, target_os = "windows"))]
 fn release_active_proxy_sessions() {
     if let Some(sessions) = ACTIVE_PROXY_SESSIONS.get() {
@@ -185,159 +204,8 @@ fn inject_browser_approvals(tool_name: &str, args: &mut serde_json::Value, sessi
 /// resurrection guard. `start_session` revives an ended id (the explicit,
 /// caller-intended way to reuse one) and `end_session` is idempotent — both
 /// would be wrongly rejected if the guard gated them on an already-ended id.
-fn is_session_lifecycle_tool(tool_name: &str) -> bool {
+pub(crate) fn is_session_lifecycle_tool(tool_name: &str) -> bool {
     matches!(tool_name, "start_session" | "end_session")
-}
-
-fn history_control_response(
-    registry: &crate::sdk_adapter::SdkAdapter,
-    request: &DaemonRequest,
-    trusted_cli_request: bool,
-) -> DaemonResponse {
-    if !trusted_cli_request
-        || request.client_kind != Some(cua_driver_core::daemon::DaemonClientKind::Cli)
-        || request.observation_origin != Some(ToolObservationOrigin::Direct)
-    {
-        return DaemonResponse::err("history_control_requires_local_cli", 77);
-    }
-    let operation = request
-        .args
-        .as_ref()
-        .and_then(|value| value.get("operation"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("status");
-    let Some(history) = registry.history() else {
-        return if operation == "status" {
-            DaemonResponse::ok(serde_json::json!({
-                "supported": cfg!(any(
-                    target_os = "macos",
-                    target_os = "windows",
-                    target_os = "linux"
-                )),
-                "admitted": false,
-                "enabled": false,
-                "paused": false,
-                "encrypted": true,
-                "health": "not_admitted"
-            }))
-        } else {
-            DaemonResponse::err("history_preview_not_admitted", 77)
-        };
-    };
-    let result: Result<serde_json::Value, cua_driver_core::history::HistoryError> = match operation
-    {
-        "status" => serde_json::to_value(history.status()).map_err(|_| {
-            cua_driver_core::history::HistoryError::new(
-                cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-            )
-        }),
-        "enable" => history.enable().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "disable" => history.disable().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "pause" => history.pause().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "resume" => history.resume().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "flush" => history.flush().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "delete" => history.delete_all().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "list" | "show" => {
-            let args = request.args.as_ref().unwrap_or(&serde_json::Value::Null);
-            let sequence = (operation == "show")
-                .then(|| args.get("sequence").and_then(serde_json::Value::as_u64))
-                .flatten();
-            let limit = if operation == "show" {
-                Some(1)
-            } else {
-                args.get("limit")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|value| value as usize)
-            };
-            history
-                .query(
-                    cua_driver_core::history::HistoryQuery {
-                        limit,
-                        session_id: None,
-                        since_sequence: sequence,
-                        until_sequence: sequence,
-                    },
-                    cua_driver_core::history::HistoryAccessOperation::LocalCli,
-                )
-                .map(|events| serde_json::json!({"events": events, "metadata_only": true}))
-        }
-        _ => return DaemonResponse::err("unknown_history_operation", 64),
-    };
-    match result {
-        Ok(value) => DaemonResponse::ok(value),
-        Err(error) => DaemonResponse::err(error.code(), 1),
-    }
-}
-
-async fn history_control_response_async(
-    registry: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
-    request: DaemonRequest,
-    trusted_cli_request: bool,
-) -> DaemonResponse {
-    // Native credential stores are synchronous at this boundary. Linux's
-    // Secret Service adapter may drive its own async runtime internally, which
-    // must not be entered from a Tokio request worker. Keep key creation,
-    // deletion, and encrypted-store I/O off the daemon's async executor on all
-    // platforms so one control request cannot stall unrelated clients.
-    tokio::task::spawn_blocking(move || {
-        history_control_response(&registry, &request, trusted_cli_request)
-    })
-    .await
-    .unwrap_or_else(|error| {
-        DaemonResponse::err(format!("history_control_worker_failed: {error}"), 1)
-    })
-}
-
-fn history_relaunch_state_response(
-    request: &DaemonRequest,
-    trusted_cli_request: bool,
-) -> DaemonResponse {
-    if !trusted_cli_request
-        || request.client_kind != Some(cua_driver_core::daemon::DaemonClientKind::Cli)
-        || request.observation_origin != Some(ToolObservationOrigin::Direct)
-    {
-        return DaemonResponse::err("history_relaunch_state_requires_local_cli", 77);
-    }
-    DaemonResponse::ok(
-        serde_json::to_value(crate::history_runtime::daemon_launch_state())
-            .expect("daemon launch state is serializable"),
-    )
 }
 
 // ── Paths ─────────────────────────────────────────────────────────────────────
@@ -434,7 +302,7 @@ fn observe_daemon_error(
     crate::telemetry::capture_tool_completed(timer.finish(&response), transport);
 }
 
-async fn invoke_daemon_tool(
+pub(crate) async fn invoke_daemon_tool(
     sdk: &std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
     req: DaemonRequest,
 ) -> DaemonResponse {
@@ -443,15 +311,7 @@ async fn invoke_daemon_tool(
     }
     let observation_transport = daemon_observation_transport(&req);
     let direct_client_kind = req.client_kind;
-    let raw_name = req.name.as_deref().unwrap_or("").to_owned();
-    let tool_name = if raw_name == "type_text_chars" {
-        eprintln!(
-            "[cua-driver-rs] deprecated tool name 'type_text_chars' — use 'type_text' instead."
-        );
-        "type_text".to_owned()
-    } else {
-        raw_name
-    };
+    let tool_name = req.name.unwrap_or_default();
     let known_tool = sdk.is_known_tool(&tool_name);
     let mut args = req
         .args
@@ -904,70 +764,6 @@ fn authenticate_embedded_host_connection(stream: &tokio::net::UnixStream) -> any
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn history_cli_executable_path(
-    stream: &tokio::net::UnixStream,
-) -> anyhow::Result<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStringExt as _;
-
-    let peer_pid = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read history control peer credentials: {error}"))?
-        .pid()
-        .ok_or_else(|| anyhow::anyhow!("history control peer PID is unavailable"))?;
-    let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let length =
-        unsafe { libc::proc_pidpath(peer_pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    if length <= 0 {
-        anyhow::bail!("history control peer executable path is unavailable");
-    }
-    let path_length = buffer[..length as usize]
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(length as usize);
-    buffer.truncate(path_length);
-    Ok(std::path::PathBuf::from(std::ffi::OsString::from_vec(
-        buffer,
-    )))
-}
-
-#[cfg(target_os = "linux")]
-fn history_cli_executable_path(
-    stream: &tokio::net::UnixStream,
-) -> anyhow::Result<std::path::PathBuf> {
-    let peer_pid = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read history control peer credentials: {error}"))?
-        .pid()
-        .ok_or_else(|| anyhow::anyhow!("history control peer PID is unavailable"))?;
-    std::fs::read_link(format!("/proc/{peer_pid}/exe"))
-        .map_err(|error| anyhow::anyhow!("history control peer executable is unavailable: {error}"))
-}
-
-fn history_cli_authentication_path(
-    method: &str,
-    executable_path: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    if !matches!(method, "history_control" | "history_relaunch_state") {
-        return None;
-    }
-    executable_path.map(std::path::Path::to_path_buf)
-}
-
-async fn authenticate_history_cli_request(
-    method: &str,
-    executable_path: Option<&std::path::Path>,
-) -> bool {
-    let Some(executable_path) = history_cli_authentication_path(method, executable_path) else {
-        return false;
-    };
-    tokio::task::spawn_blocking(move || {
-        crate::history_runtime::verify_history_cli_executable_path(&executable_path).is_ok()
-    })
-    .await
-    .unwrap_or(false)
-}
-
 fn service_authorization_status(trusted_host_connection: bool) -> serde_json::Value {
     let mut status = cua_driver_core::authorization::status_json_with_provider(None);
     if trusted_host_connection {
@@ -996,10 +792,7 @@ fn service_authorization_status(trusted_host_connection: bool) -> serde_json::Va
 
 #[cfg(all(test, unix))]
 mod peer_authentication_tests {
-    use super::{
-        authenticate_unix_peer, authenticate_unix_uid, history_cli_authentication_path,
-        history_relaunch_state_response, shutdown_response, DaemonRequest, ToolObservationOrigin,
-    };
+    use super::{authenticate_unix_peer, authenticate_unix_uid, shutdown_response, DaemonRequest};
 
     #[tokio::test]
     async fn same_user_unix_peer_is_accepted() {
@@ -1012,46 +805,6 @@ mod peer_authentication_tests {
     fn foreign_unix_uid_is_rejected_before_request_parsing() {
         let error = authenticate_unix_uid(501, 502).unwrap_err();
         assert!(error.to_string().contains("reject Unix peer uid 502"));
-    }
-
-    #[test]
-    fn only_history_methods_select_the_peer_for_authentication() {
-        let path = std::path::Path::new("/installed/cua-driver");
-        for method in [
-            "list",
-            "metadata",
-            "authorization_status",
-            "call",
-            "shutdown",
-        ] {
-            assert_eq!(history_cli_authentication_path(method, Some(path)), None);
-        }
-        for method in ["history_control", "history_relaunch_state"] {
-            assert_eq!(
-                history_cli_authentication_path(method, Some(path)).as_deref(),
-                Some(path)
-            );
-            assert_eq!(history_cli_authentication_path(method, None), None);
-        }
-    }
-
-    #[test]
-    fn forged_cli_metadata_does_not_authenticate_history_control() {
-        let request = DaemonRequest {
-            method: "history_relaunch_state".to_owned(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: Some(ToolObservationOrigin::Direct),
-            client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
-        };
-        let response = history_relaunch_state_response(&request, false);
-        assert!(!response.ok);
-        assert_eq!(
-            response.error.as_deref(),
-            Some("history_relaunch_state_requires_local_cli")
-        );
-        assert!(history_relaunch_state_response(&request, true).ok);
     }
 
     fn shutdown_request(expected_pid: serde_json::Value) -> DaemonRequest {
@@ -1089,6 +842,264 @@ mod peer_authentication_tests {
     }
 }
 
+type Shutdown = std::sync::Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>;
+
+/// Both listeners verify OS credentials before spawning this task.
+async fn authenticated_connection(
+    reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    mut writer: lanes::ServerWriter,
+    reg: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
+    trusted_host_connection: bool,
+    shutdown: Shutdown,
+    trusted_resume_registry: TrustedResumeRegistry,
+) {
+    use tokio::io::{AsyncWriteExt, BufReader};
+    async fn reply(
+        writer: &mut lanes::ServerWriter,
+        response: DaemonResponse,
+    ) -> anyhow::Result<()> {
+        let mut line = serde_json::to_vec(&response)?;
+        line.push(b'\n');
+        writer.write_all(&line).await?;
+        Ok(())
+    }
+
+    let mut lines = lanes::Lines::new(BufReader::new(reader), lanes::MAX_REPLY);
+
+    // Legacy session_begin binds cleanup to the control connection.
+    let mut control_session_id: Option<ProxyLease> = None;
+    let mut trusted_session: Option<TrustedConnectionSession> = None;
+
+    while let Ok(Some(line)) = lines.next().await {
+        let req: DaemonRequest = match serde_json::from_slice(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let response = DaemonResponse::err(format!("JSON parse error: {e}"), 65);
+                if reply(&mut writer, response).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let fresh = control_session_id.is_none() && trusted_session.is_none();
+        let response = match req.method.as_str() {
+            "mcp_envelope_stream" if fresh => {
+                let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
+                return;
+            }
+            "session_begin" if req.args.is_some() => {
+                if !fresh || req.session_id.is_some() {
+                    DaemonResponse::err("session already bound or caller-supplied identity", 65)
+                } else {
+                    match serde_json::from_value::<lanes::Hello>(req.args.unwrap()) {
+                        Ok(hello) if hello.version == lanes::VERSION => {
+                            let _ = crate::live::accept(
+                                reg,
+                                hello.surface,
+                                lines.into_inner(),
+                                writer,
+                                true,
+                            )
+                            .await;
+                            return;
+                        }
+                        _ => DaemonResponse::err("invalid daemon protocol or grant", 65),
+                    }
+                }
+            }
+            // Released clients use the same actor without the v1 frame handoff.
+            "packed_mcp_stream" if fresh => {
+                match serde_json::from_value::<crate::live::Grant>(
+                    req.args.unwrap_or_else(|| serde_json::json!({})),
+                ) {
+                    Ok(grant) => {
+                        let surface = lanes::Surface::Live {
+                            pid: grant.pid,
+                            foreground: grant.foreground,
+                        };
+                        let _ =
+                            crate::live::accept(reg, surface, lines.into_inner(), writer, false)
+                                .await;
+                        return;
+                    }
+                    Err(_) => DaemonResponse::err("invalid packed MCP grant", 65),
+                }
+            }
+            "metadata" => daemon_metadata_response(&reg),
+            "shutdown" | "shutdown_if_pid" => {
+                let (resp, should_shutdown) = shutdown_response(&req);
+                if should_shutdown {
+                    let _ = reply(&mut writer, resp).await;
+                    if let Some(tx) = shutdown.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    break;
+                }
+                resp
+            }
+            "list" => DaemonResponse::ok(reg.daemon_tools_list()),
+            "describe" => {
+                let name = req.name.as_deref().unwrap_or("");
+                reg.describe(name)
+                    .map(DaemonResponse::ok)
+                    .unwrap_or_else(|| DaemonResponse::err(format!("Unknown tool: {name}"), 64))
+            }
+            "authorization_status" => {
+                DaemonResponse::ok(service_authorization_status(trusted_host_connection))
+            }
+            "revoke_authorization" => {
+                let args = req.args.as_ref().unwrap_or(&serde_json::Value::Null);
+                let all = args
+                    .get("all")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let session = args
+                    .get("session")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty());
+                let result: Result<serde_json::Value, String> = if all && session.is_none() {
+                    let count = reg.revoke_all_sessions().await;
+                    Ok(serde_json::json!({"revoked": count, "scope": "all"}))
+                } else if !all {
+                    match session {
+                        Some(session) => reg
+                            .end_session(session)
+                            .await
+                            .map(|()| serde_json::json!({"revoked": 1, "scope": "session"})),
+                        None => Err("revoke_authorization requires session or all=true".to_owned()),
+                    }
+                } else {
+                    Err(
+                        "revoke_authorization accepts exactly one of session or all=true"
+                            .to_owned(),
+                    )
+                };
+                match result {
+                    Ok(value) => DaemonResponse::ok(value),
+                    Err(error) => DaemonResponse::err(error, 64),
+                }
+            }
+            "call" => invoke_daemon_tool(&reg, req).await,
+            "trusted_session_begin" | "trusted_session_resume" if !trusted_host_connection => {
+                DaemonResponse::err(
+                    "trusted service sessions require the original authenticated embedded host connection",
+                    77,
+                )
+            }
+            "trusted_session_begin" | "trusted_session_resume" if !fresh => {
+                DaemonResponse::err("this accepted connection already owns a trusted session", 65)
+            }
+            "trusted_session_begin" | "trusted_session_resume" => {
+                let connection = if req.method == "trusted_session_begin" {
+                    req.args
+                        .ok_or_else(|| "trusted_session_begin omitted options".to_owned())
+                        .and_then(|value| {
+                            serde_json::from_value(value).map_err(|error| {
+                                format!("invalid trusted session options: {error}")
+                            })
+                        })
+                        .and_then(|options| {
+                            bind_trusted_connection(
+                                &reg, options, format!("trusted-{}", uuid::Uuid::new_v4()),
+                            )
+                        }).map_err(|error| DaemonResponse::err(error, 77))
+                } else {
+                    match req.args.as_ref()
+                        .and_then(|value| value.get("resume_credential"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|value| !value.is_empty()) {
+                        Some(credential) => resume_trusted_connection(
+                            &reg, &trusted_resume_registry, credential,
+                        ).await.map_err(|error| DaemonResponse::err(error, 77)),
+                        None => Err(DaemonResponse::err("trusted_session_resume omitted resume credential", 65)),
+                    }
+                };
+                match connection {
+                    Ok(connection) => {
+                        let reply = DaemonResponse::ok(serde_json::json!({
+                            "bound": true,
+                            "connection_bound": true,
+                            "resume_credential": connection.resume_credential,
+                        }));
+                        trusted_session = Some(connection);
+                        reply
+                    }
+                    Err(error) => error,
+                }
+            }
+            "trusted_session_call" => match trusted_session.as_ref() {
+                Some(connection) => {
+                    let name = req.name.unwrap_or_default();
+                    let arguments = req
+                        .args
+                        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+                    match connection
+                        .session
+                        .call_tool(name, arguments.to_string())
+                        .await
+                    {
+                        Ok(result) => match serde_json::from_str(&result.raw_json) {
+                            Ok(value) => DaemonResponse::ok(value),
+                            Err(error) => DaemonResponse::err(
+                                format!("trusted session returned invalid result: {error}"),
+                                70,
+                            ),
+                        },
+                        Err(error) => DaemonResponse::err(error.to_string(), 77),
+                    }
+                }
+                None => DaemonResponse::err(
+                    "this accepted connection has no trusted session binding",
+                    77,
+                ),
+            },
+            "trusted_session_end" => match trusted_session.as_ref() {
+                Some(connection) => match end_trusted_connection(connection).await {
+                    Ok(()) => {
+                        if let Some(connection) = trusted_session.take() {
+                            connection.session.close();
+                        }
+                        DaemonResponse::ok(serde_json::json!({"closed": true}))
+                    }
+                    Err(error) => DaemonResponse::err(error, 77),
+                },
+                None => DaemonResponse::ok(serde_json::json!({"closed": true})),
+            },
+            "sessions_list" => DaemonResponse::ok(reg.operator_sessions_json()),
+            "session_begin" if fresh => {
+                if let Some(sid) = req.session_id {
+                    control_session_id = Some(bind_proxy(&sid));
+                }
+                DaemonResponse::ok(serde_json::json!({"session_begin":true}))
+            }
+            "session_end" => {
+                // Released proxies may explicitly end a session on another connection.
+                if let Some(sid) = req.session_id.as_deref() {
+                    if reg.end_transport_sessions(sid) == 0 {
+                        if let Err(error) = reg.end_session(sid).await {
+                            tracing::warn!("legacy session_end failed: {error}");
+                        }
+                    }
+                }
+                DaemonResponse::ok(serde_json::json!({"session_end": true}))
+            }
+            other => DaemonResponse::err(format!("Unknown method: {other}"), 65),
+        };
+        if reply(&mut writer, response).await.is_err() {
+            break;
+        }
+    }
+
+    // EOF, pipe break and write failure all release the same owner.
+    if let Some(sid) = control_session_id {
+        reg.end_transport_sessions(&sid.0);
+    }
+    if let Some(connection) = trusted_session {
+        detach_trusted_connection(&trusted_resume_registry, connection).await;
+    }
+}
+
 /// Serve on a socket path [`claim_socket`] reserved. Binds `socket_path`,
 /// writes `pid_file`, accepts connections, and serves requests until
 /// `{"method":"shutdown"}`.
@@ -1102,7 +1113,6 @@ async fn serve_claimed_socket(
     // Held until return so a racing launch cannot unlink this daemon's socket.
     socket_lock: Option<std::fs::File>,
 ) -> anyhow::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
     cua_driver_core::authorization::validate_startup_authorization()?;
@@ -1224,378 +1234,11 @@ async fn serve_claimed_socket(
                 }
                 let trusted_host_connection =
                     authenticate_embedded_host_connection(&stream).is_ok();
-                let history_cli_executable_path = history_cli_executable_path(&stream).ok();
-                let reg = sdk.clone();
-                let shutdown_tx2 = shutdown_tx.clone();
-                let trusted_resume_registry = trusted_resume_registry.clone();
-
-                connection_tasks.spawn(async move {
-                    let (reader, mut writer) = stream.into_split();
-                    let mut lines = BufReader::new(reader).lines();
-
-                    // Set ONLY by a `session_begin` on this connection — i.e.
-                    // the proxy's persistent control connection. Per-call
-                    // connections (call/list/describe) leave this None, so
-                    // their immediate EOF triggers NO teardown. When a control
-                    // connection EOFs (graceful proxy exit OR kill -9, both
-                    // kernel-guaranteed), the post-loop block reaps the session.
-                    let mut control_session_id: Option<String> = None;
-                    let mut trusted_session: Option<TrustedConnectionSession> = None;
-
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let req: DaemonRequest = match serde_json::from_str(&line) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                let resp = DaemonResponse::err(
-                                    format!("JSON parse error: {e}"), 65
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                continue;
-                            }
-                        };
-
-                        let trusted_history_cli_request = authenticate_history_cli_request(
-                            &req.method,
-                            history_cli_executable_path.as_deref(),
-                        ).await;
-
-                        match req.method.as_str() {
-                            "mcp_envelope_stream" if control_session_id.is_none() && trusted_session.is_none() => {
-                                // Existing local-peer authentication already passed.
-                                // Registry and session lifetime belong to this stream.
-                                let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
-                                return;
-                            }
-                            "metadata" => {
-                                let resp = daemon_metadata_response(&reg);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "history_relaunch_state" => {
-                                let resp = history_relaunch_state_response(
-                                    &req,
-                                    trusted_history_cli_request,
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "shutdown" | "shutdown_if_pid" => {
-                                let (resp, should_shutdown) = shutdown_response(&req);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                if !should_shutdown {
-                                    continue;
-                                }
-                                let mut guard = shutdown_tx2.lock().await;
-                                if let Some(tx) = guard.take() {
-                                    let _ = tx.send(());
-                                }
-                                return;
-                            }
-                            "list" => {
-                                // Include full ToolDef (input_schema + annotation
-                                // hints + capabilities) so MCP proxy callers can
-                                // build a complete `tools/list` response from
-                                // one daemon round-trip. Older clients that only
-                                // read name/description still work — the extra
-                                // fields are ignored.
-                                //
-                                // `capabilities` is sourced from the centralised
-                                // name + concrete-schema resolver so daemon
-                                // responses match the core MCP capability contract.
-                                let resp = DaemonResponse::ok(reg.daemon_tools_list());
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "describe" => {
-                                let name = req.name.as_deref().unwrap_or("");
-                                match reg.describe(name) {
-                                    Some(description) => {
-                                        let resp = DaemonResponse::ok(description);
-                                        let _ = writer.write_all(
-                                            (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                        ).await;
-                                    }
-                                    None => {
-                                        let resp = DaemonResponse::err(
-                                            format!("Unknown tool: {name}"), 64
-                                        );
-                                        let _ = writer.write_all(
-                                            (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                        ).await;
-                                    }
-                                }
-                            }
-                            "authorization_status" => {
-                                let resp =
-                                    DaemonResponse::ok(service_authorization_status(
-                                        trusted_host_connection,
-                                    ));
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "history_control" => {
-                                let resp = history_control_response_async(
-                                    reg.clone(),
-                                    req,
-                                    trusted_history_cli_request,
-                                ).await;
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "revoke_authorization" => {
-                                let args = req.args.as_ref().unwrap_or(&serde_json::Value::Null);
-                                let all = args.get("all").and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false);
-                                let session = args.get("session")
-                                    .and_then(serde_json::Value::as_str)
-                                    .filter(|value| !value.is_empty());
-                                let result: Result<serde_json::Value, String> = if all && session.is_none() {
-                                    let count = reg.revoke_all_sessions().await;
-                                    Ok(serde_json::json!({"revoked": count, "scope": "all"}))
-                                } else if !all {
-                                    match session {
-                                        Some(session) => reg.end_session(session).await.map(|()| {
-                                            serde_json::json!({"revoked": 1, "scope": "session"})
-                                        }),
-                                        None => Err(
-                                            "revoke_authorization requires session or all=true"
-                                                .to_owned(),
-                                        ),
-                                    }
-                                } else {
-                                    Err("revoke_authorization accepts exactly one of session or all=true".to_owned())
-                                };
-                                let resp = match result {
-                                    Ok(value) => DaemonResponse::ok(value),
-                                    Err(error) => DaemonResponse::err(error, 64),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "call" => {
-                                let resp = invoke_daemon_tool(&reg, req).await;
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_begin" => {
-                                let resp = if !trusted_host_connection {
-                                    DaemonResponse::err(
-                                        "trusted service sessions require the original authenticated embedded host connection",
-                                        77,
-                                    )
-                                } else if trusted_session.is_some() {
-                                    DaemonResponse::err(
-                                        "this accepted connection already owns a trusted session",
-                                        65,
-                                    )
-                                } else {
-                                    let options = req.args
-                                        .ok_or_else(|| "trusted_session_begin omitted options".to_owned())
-                                        .and_then(|value| {
-                                            serde_json::from_value(value)
-                                                .map_err(|error| format!("invalid trusted session options: {error}"))
-                                        });
-                                    match options.and_then(|options| {
-                                        bind_trusted_connection(
-                                            &reg,
-                                            options,
-                                            format!("trusted-{}", uuid::Uuid::new_v4()),
-                                        )
-                                    }) {
-                                        Ok(connection) => {
-                                            let resume_credential =
-                                                connection.resume_credential.clone();
-                                            trusted_session = Some(connection);
-                                            DaemonResponse::ok(serde_json::json!({
-                                                "bound": true,
-                                                "connection_bound": true,
-                                                "resume_credential": resume_credential,
-                                            }))
-                                        }
-                                        Err(error) => DaemonResponse::err(error, 77),
-                                    }
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_resume" => {
-                                let resp = if !trusted_host_connection {
-                                    DaemonResponse::err(
-                                        "trusted service sessions require the original authenticated embedded host connection",
-                                        77,
-                                    )
-                                } else if trusted_session.is_some() {
-                                    DaemonResponse::err(
-                                        "this accepted connection already owns a trusted session",
-                                        65,
-                                    )
-                                } else {
-                                    let credential = req.args
-                                        .as_ref()
-                                        .and_then(|value| value.get("resume_credential"))
-                                        .and_then(serde_json::Value::as_str)
-                                        .filter(|value| !value.is_empty());
-                                    match credential {
-                                        Some(credential) => match resume_trusted_connection(
-                                            &reg,
-                                            &trusted_resume_registry,
-                                            credential,
-                                        ).await {
-                                            Ok(connection) => {
-                                                let rotated = connection.resume_credential.clone();
-                                                trusted_session = Some(connection);
-                                                DaemonResponse::ok(serde_json::json!({
-                                                    "bound": true,
-                                                    "connection_bound": true,
-                                                    "resume_credential": rotated,
-                                                }))
-                                            }
-                                            Err(error) => DaemonResponse::err(error, 77),
-                                        },
-                                        None => DaemonResponse::err(
-                                            "trusted_session_resume omitted resume credential",
-                                            65,
-                                        ),
-                                    }
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_call" => {
-                                let resp = match trusted_session.as_ref() {
-                                    Some(connection) => {
-                                        let name = req.name.unwrap_or_default();
-                                        let arguments = req.args.unwrap_or_else(|| {
-                                            serde_json::Value::Object(serde_json::Map::new())
-                                        });
-                                        match connection.session.call_tool(name, arguments.to_string()).await {
-                                            Ok(result) => match serde_json::from_str(&result.raw_json) {
-                                                Ok(value) => DaemonResponse::ok(value),
-                                                Err(error) => DaemonResponse::err(
-                                                    format!("trusted session returned invalid result: {error}"),
-                                                    70,
-                                                ),
-                                            },
-                                            Err(error) => DaemonResponse::err(error.to_string(), 77),
-                                        }
-                                    }
-                                    None => DaemonResponse::err(
-                                        "this accepted connection has no trusted session binding",
-                                        77,
-                                    ),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_end" => {
-                                let resp = match trusted_session.as_ref() {
-                                    Some(connection) => match end_trusted_connection(connection).await {
-                                        Ok(()) => {
-                                            if let Some(connection) = trusted_session.take() {
-                                                connection.session.close();
-                                            }
-                                            DaemonResponse::ok(serde_json::json!({"closed": true}))
-                                        }
-                                        Err(error) => DaemonResponse::err(error, 77),
-                                    },
-                                    None => DaemonResponse::ok(serde_json::json!({"closed": true})),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "sessions_list" => {
-                                let resp = DaemonResponse::ok(reg.operator_sessions_json());
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_begin" => {
-                                // The proxy's persistent control connection.
-                                // Record the session_id so this connection's EOF
-                                // (graceful proxy exit OR kill -9) reaps the
-                                // session in the post-loop block below. This is
-                                // the ONLY place a connection is marked control;
-                                // per-call connections never send this. ACK ok.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    control_session_id = Some(sid.to_owned());
-                                    active_proxy_sessions()
-                                        .lock()
-                                        .unwrap()
-                                        .insert(sid.to_owned());
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_begin": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_end" => {
-                                // Legacy back-compat: a new-daemon/old-proxy
-                                // pairing still sends this explicitly on graceful
-                                // stdin EOF. It arrives on a per-call connection
-                                // (control_session_id stays None) so it does NOT
-                                // double-fire against the EOF reaper, and
-                                // fire_session_end is idempotent regardless. New
-                                // proxies never send it — the control-connection
-                                // EOF is the single teardown path. Always ACK ok.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    if reg.end_transport_sessions(sid) == 0 {
-                                        if let Err(error) = reg.end_session(sid).await {
-                                            tracing::warn!("legacy session_end failed: {error}");
-                                        }
-                                    }
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_end": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            other => {
-                                let resp = DaemonResponse::err(
-                                    format!("Unknown method: {other}"), 65
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                        }
-                    }
-
-                    // Reader EOF (`while let` exited): the kernel closes the
-                    // socket on graceful proxy exit AND on kill -9. If this was
-                    // the proxy's persistent control connection, reap the
-                    // session now — the reliable ungraceful-death teardown that
-                    // the old graceful-only proxy-exit hook could not provide.
-                    // Per-call connections leave control_session_id None, so
-                    // their (immediate) EOF is a no-op here. fire_session_end is
-                    // idempotent, so racing a legacy explicit session_end is
-                    // benign.
-                    if let Some(sid) = control_session_id {
-                        active_proxy_sessions().lock().unwrap().remove(&sid);
-                        reg.end_transport_sessions(&sid);
-                    }
-                    if let Some(connection) = trusted_session {
-                        detach_trusted_connection(&trusted_resume_registry, connection).await;
-                    }
-                });
+                let (reader, writer) = stream.into_split();
+                connection_tasks.spawn(authenticated_connection(
+                    reader, writer, sdk.clone(), trusted_host_connection,
+                    shutdown_tx.clone(), trusted_resume_registry.clone(),
+                ));
             }
             _ = &mut shutdown_rx => {
                 eprintln!("Cua Driver daemon shutting down.");
@@ -1665,89 +1308,6 @@ unsafe fn security_attrs_from_sddl(
     Some((attrs, sd_ptr))
 }
 
-/// Return the current process token's user SID as an SDDL string. Embedded
-/// named pipes use this identity instead of the standalone daemon's historical
-/// Everyone DACL.
-#[cfg(target_os = "windows")]
-unsafe fn current_user_sid_string() -> Option<String> {
-    #[repr(C)]
-    struct SidAndAttributes {
-        sid: *mut std::ffi::c_void,
-        attributes: u32,
-    }
-    #[repr(C)]
-    struct TokenUserRaw {
-        user: SidAndAttributes,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-        fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    }
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(
-            process: *mut std::ffi::c_void,
-            desired_access: u32,
-            token: *mut *mut std::ffi::c_void,
-        ) -> i32;
-        fn GetTokenInformation(
-            token: *mut std::ffi::c_void,
-            information_class: u32,
-            information: *mut std::ffi::c_void,
-            information_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, string_sid: *mut *mut u16) -> i32;
-    }
-
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER_CLASS: u32 = 1;
-    let mut token = std::ptr::null_mut();
-    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
-        return None;
-    }
-    let mut required = 0_u32;
-    let _ = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        std::ptr::null_mut(),
-        0,
-        &mut required,
-    );
-    if required == 0 {
-        let _ = CloseHandle(token);
-        return None;
-    }
-    let mut buffer = vec![0_u8; required as usize];
-    let ok = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        buffer.as_mut_ptr().cast(),
-        required,
-        &mut required,
-    );
-    let _ = CloseHandle(token);
-    if ok == 0 {
-        return None;
-    }
-    // GetTokenInformation writes into a byte buffer whose alignment is not
-    // guaranteed to match TOKEN_USER. Copy the small header out rather than
-    // creating a potentially unaligned reference into the buffer.
-    let token_user = std::ptr::read_unaligned(buffer.as_ptr().cast::<TokenUserRaw>());
-    let mut string_sid = std::ptr::null_mut();
-    if ConvertSidToStringSidW(token_user.user.sid, &mut string_sid) == 0 || string_sid.is_null() {
-        return None;
-    }
-    let length = (0..)
-        .find(|&index| *string_sid.add(index) == 0)
-        .unwrap_or(0);
-    let sid = String::from_utf16_lossy(std::slice::from_raw_parts(string_sid, length));
-    let _ = LocalFree(string_sid.cast());
-    (!sid.is_empty()).then_some(sid)
-}
-
 #[cfg(target_os = "windows")]
 unsafe fn named_pipe_client_process_id(pipe: *mut std::ffi::c_void) -> Option<u32> {
     #[link(name = "kernel32")]
@@ -1760,95 +1320,6 @@ unsafe fn named_pipe_client_process_id(pipe: *mut std::ffi::c_void) -> Option<u3
     let mut client_process_id = 0_u32;
     (GetNamedPipeClientProcessId(pipe, &mut client_process_id) != 0 && client_process_id != 0)
         .then_some(client_process_id)
-}
-
-#[cfg(target_os = "windows")]
-unsafe fn named_pipe_client_sid(pipe: *mut std::ffi::c_void) -> Option<String> {
-    #[repr(C)]
-    struct SidAndAttributes {
-        sid: *mut std::ffi::c_void,
-        attributes: u32,
-    }
-    #[repr(C)]
-    struct TokenUserRaw {
-        user: SidAndAttributes,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(
-            desired_access: u32,
-            inherit_handle: i32,
-            process_id: u32,
-        ) -> *mut std::ffi::c_void;
-        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-        fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    }
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(
-            process: *mut std::ffi::c_void,
-            desired_access: u32,
-            token: *mut *mut std::ffi::c_void,
-        ) -> i32;
-        fn GetTokenInformation(
-            token: *mut std::ffi::c_void,
-            information_class: u32,
-            information: *mut std::ffi::c_void,
-            information_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, string_sid: *mut *mut u16) -> i32;
-    }
-
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER_CLASS: u32 = 1;
-    let client_process_id = named_pipe_client_process_id(pipe)?;
-    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_process_id);
-    if process.is_null() {
-        return None;
-    }
-    let mut token = std::ptr::null_mut();
-    let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
-    let _ = CloseHandle(process);
-    if opened == 0 || token.is_null() {
-        return None;
-    }
-    let mut required = 0_u32;
-    let _ = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        std::ptr::null_mut(),
-        0,
-        &mut required,
-    );
-    if required == 0 {
-        let _ = CloseHandle(token);
-        return None;
-    }
-    let mut buffer = vec![0_u8; required as usize];
-    let ok = GetTokenInformation(
-        token,
-        TOKEN_USER_CLASS,
-        buffer.as_mut_ptr().cast(),
-        required,
-        &mut required,
-    );
-    let _ = CloseHandle(token);
-    if ok == 0 {
-        return None;
-    }
-    let token_user = std::ptr::read_unaligned(buffer.as_ptr().cast::<TokenUserRaw>());
-    let mut string_sid = std::ptr::null_mut();
-    if ConvertSidToStringSidW(token_user.user.sid, &mut string_sid) == 0 || string_sid.is_null() {
-        return None;
-    }
-    let length = (0..)
-        .find(|&index| *string_sid.add(index) == 0)
-        .unwrap_or(0);
-    let sid = String::from_utf16_lossy(std::slice::from_raw_parts(string_sid, length));
-    let _ = LocalFree(string_sid.cast());
-    (!sid.is_empty()).then_some(sid)
 }
 
 #[cfg(target_os = "windows")]
@@ -1871,7 +1342,7 @@ fn named_pipe_host_pid_is_authorized(expected: Option<u32>, actual: Option<u32>)
 unsafe fn build_pipe_security_attrs(
     _embedded: bool,
 ) -> Option<(SecurityAttributesRaw, *mut std::ffi::c_void)> {
-    let sid = current_user_sid_string()?;
+    let sid = lanes::process_user_sid(None).ok()?;
     security_attrs_from_sddl(&format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;LW)"))
 }
 
@@ -1891,7 +1362,6 @@ async fn serve_claimed_socket(
     socket_lock: Option<std::fs::File>,
 ) -> anyhow::Result<()> {
     use std::os::windows::io::AsRawHandle as _;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::windows::named_pipe::ServerOptions;
 
     cua_driver_core::authorization::validate_startup_authorization()?;
@@ -2032,12 +1502,10 @@ async fn serve_claimed_socket(
                 }
                 consecutive_failures = 0;
                 reap_finished_connections(&mut connection_tasks);
-                let expected_sid = unsafe { current_user_sid_string() };
+                let expected_sid = lanes::process_user_sid(None).ok();
                 let client_process_id =
                     unsafe { named_pipe_client_process_id(server.as_raw_handle().cast()) };
-                let client_sid = unsafe {
-                    named_pipe_client_sid(server.as_raw_handle().cast())
-                };
+                let client_sid = client_process_id.and_then(|pid| lanes::process_user_sid(Some(pid)).ok());
                 if !named_pipe_sid_is_authorized(
                     expected_sid.as_deref(),
                     client_sid.as_deref(),
@@ -2056,345 +1524,11 @@ async fn serve_claimed_socket(
                         expected_host_process_id,
                         client_process_id,
                     );
-                let history_cli_executable_path =
-                    client_process_id.and_then(platform_windows::history::process_executable_path);
-
-                let reg = sdk.clone();
-                let shutdown_tx2 = shutdown_tx.clone();
-                let trusted_resume_registry = trusted_resume_registry.clone();
-
-                connection_tasks.spawn(async move {
-                    let (reader, mut writer) = tokio::io::split(server);
-                    let mut lines = BufReader::new(reader).lines();
-
-                    // See the unix branch: set only by `session_begin` on the
-                    // proxy's persistent control connection; drives the post-loop
-                    // EOF reaper. Named-pipe peer death surfaces as
-                    // ERROR_BROKEN_PIPE on the next read, ending the while-let
-                    // loop equally reliably.
-                    let mut control_session_id: Option<String> = None;
-                    let mut trusted_session: Option<TrustedConnectionSession> = None;
-
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let req: DaemonRequest = match serde_json::from_str(&line) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                let resp = DaemonResponse::err(format!("JSON parse error: {e}"), 65);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                continue;
-                            }
-                        };
-
-                        let trusted_history_cli_request = authenticate_history_cli_request(
-                            &req.method,
-                            history_cli_executable_path.as_deref(),
-                        ).await;
-
-                        match req.method.as_str() {
-                            "mcp_envelope_stream" if control_session_id.is_none() && trusted_session.is_none() => {
-                                // Same transport-owned receiver as the Unix branch.
-                                let _ = crate::mcp_envelope::accept(reg.clone(), lines.into_inner(), writer).await;
-                                return;
-                            }
-                            "metadata" => {
-                                let resp = daemon_metadata_response(&reg);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "history_relaunch_state" => {
-                                let resp = history_relaunch_state_response(
-                                    &req,
-                                    trusted_history_cli_request,
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "shutdown" | "shutdown_if_pid" => {
-                                let (resp, should_shutdown) = shutdown_response(&req);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                                if !should_shutdown {
-                                    continue;
-                                }
-                                let mut guard = shutdown_tx2.lock().await;
-                                if let Some(tx) = guard.take() { let _ = tx.send(()); }
-                                return;
-                            }
-                            "list" => {
-                                // Include full ToolDef so MCP proxy callers can
-                                // build a complete `tools/list` response from
-                                // one daemon round-trip. See the unix branch
-                                // above for rationale (capabilities map, etc.).
-                                let resp = DaemonResponse::ok(reg.daemon_tools_list());
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "describe" => {
-                                let name = req.name.as_deref().unwrap_or("");
-                                let resp = match reg.describe(name) {
-                                    Some(description) => DaemonResponse::ok(description),
-                                    None => DaemonResponse::err(format!("Unknown tool: {name}"), 64),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "authorization_status" => {
-                                let resp =
-                                    DaemonResponse::ok(service_authorization_status(
-                                        trusted_host_connection,
-                                    ));
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "history_control" => {
-                                let resp = history_control_response_async(
-                                    reg.clone(),
-                                    req,
-                                    trusted_history_cli_request,
-                                ).await;
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "revoke_authorization" => {
-                                let args = req.args.as_ref().unwrap_or(&serde_json::Value::Null);
-                                let all = args.get("all").and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false);
-                                let session = args.get("session")
-                                    .and_then(serde_json::Value::as_str)
-                                    .filter(|value| !value.is_empty());
-                                let result: Result<serde_json::Value, String> = if all && session.is_none() {
-                                    let count = reg.revoke_all_sessions().await;
-                                    Ok(serde_json::json!({"revoked": count, "scope": "all"}))
-                                } else if !all {
-                                    match session {
-                                        Some(session) => reg.end_session(session).await.map(|()| {
-                                            serde_json::json!({"revoked": 1, "scope": "session"})
-                                        }),
-                                        None => Err(
-                                            "revoke_authorization requires session or all=true"
-                                                .to_owned(),
-                                        ),
-                                    }
-                                } else {
-                                    Err("revoke_authorization accepts exactly one of session or all=true".to_owned())
-                                };
-                                let resp = match result {
-                                    Ok(value) => DaemonResponse::ok(value),
-                                    Err(error) => DaemonResponse::err(error, 64),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "call" => {
-                                let resp = invoke_daemon_tool(&reg, req).await;
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_begin" => {
-                                let resp = if !trusted_host_connection {
-                                    DaemonResponse::err(
-                                        "trusted service sessions require the original authenticated embedded host connection",
-                                        77,
-                                    )
-                                } else if trusted_session.is_some() {
-                                    DaemonResponse::err(
-                                        "this accepted connection already owns a trusted session",
-                                        65,
-                                    )
-                                } else {
-                                    let options = req.args
-                                        .ok_or_else(|| "trusted_session_begin omitted options".to_owned())
-                                        .and_then(|value| {
-                                            serde_json::from_value(value)
-                                                .map_err(|error| format!("invalid trusted session options: {error}"))
-                                        });
-                                    match options.and_then(|options| {
-                                        bind_trusted_connection(
-                                            &reg,
-                                            options,
-                                            format!("trusted-{}", uuid::Uuid::new_v4()),
-                                        )
-                                    }) {
-                                        Ok(connection) => {
-                                            let resume_credential = connection.resume_credential.clone();
-                                            trusted_session = Some(connection);
-                                            DaemonResponse::ok(serde_json::json!({
-                                                "bound": true,
-                                                "connection_bound": true,
-                                                "resume_credential": resume_credential,
-                                            }))
-                                        }
-                                        Err(error) => DaemonResponse::err(error, 77),
-                                    }
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_resume" => {
-                                let resp = if !trusted_host_connection {
-                                    DaemonResponse::err(
-                                        "trusted service sessions require the original authenticated embedded host connection",
-                                        77,
-                                    )
-                                } else if trusted_session.is_some() {
-                                    DaemonResponse::err(
-                                        "this accepted connection already owns a trusted session",
-                                        65,
-                                    )
-                                } else {
-                                    let credential = req.args
-                                        .as_ref()
-                                        .and_then(|value| value.get("resume_credential"))
-                                        .and_then(serde_json::Value::as_str)
-                                        .filter(|value| !value.is_empty());
-                                    match credential {
-                                        Some(credential) => match resume_trusted_connection(
-                                            &reg,
-                                            &trusted_resume_registry,
-                                            credential,
-                                        ).await {
-                                            Ok(connection) => {
-                                                let rotated = connection.resume_credential.clone();
-                                                trusted_session = Some(connection);
-                                                DaemonResponse::ok(serde_json::json!({
-                                                    "bound": true,
-                                                    "connection_bound": true,
-                                                    "resume_credential": rotated,
-                                                }))
-                                            }
-                                            Err(error) => DaemonResponse::err(error, 77),
-                                        },
-                                        None => DaemonResponse::err(
-                                            "trusted_session_resume omitted resume credential",
-                                            65,
-                                        ),
-                                    }
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_call" => {
-                                let resp = match trusted_session.as_ref() {
-                                    Some(connection) => {
-                                        let name = req.name.unwrap_or_default();
-                                        let arguments = req.args.unwrap_or_else(|| {
-                                            serde_json::Value::Object(serde_json::Map::new())
-                                        });
-                                        match connection.session.call_tool(name, arguments.to_string()).await {
-                                            Ok(result) => match serde_json::from_str(&result.raw_json) {
-                                                Ok(value) => DaemonResponse::ok(value),
-                                                Err(error) => DaemonResponse::err(
-                                                    format!("trusted session returned invalid result: {error}"),
-                                                    70,
-                                                ),
-                                            },
-                                            Err(error) => DaemonResponse::err(error.to_string(), 77),
-                                        }
-                                    }
-                                    None => DaemonResponse::err(
-                                        "this accepted connection has no trusted session binding",
-                                        77,
-                                    ),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "trusted_session_end" => {
-                                let resp = match trusted_session.as_ref() {
-                                    Some(connection) => match end_trusted_connection(connection).await {
-                                        Ok(()) => {
-                                            if let Some(connection) = trusted_session.take() {
-                                                connection.session.close();
-                                            }
-                                            DaemonResponse::ok(serde_json::json!({"closed": true}))
-                                        }
-                                        Err(error) => DaemonResponse::err(error, 77),
-                                    },
-                                    None => DaemonResponse::ok(serde_json::json!({"closed": true})),
-                                };
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "sessions_list" => {
-                                let resp = DaemonResponse::ok(reg.operator_sessions_json());
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_begin" => {
-                                // The proxy's persistent control connection (see
-                                // the unix branch). Record the session_id so this
-                                // pipe instance's EOF / broken-pipe reaps the
-                                // session in the post-loop block below. ACK ok.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    control_session_id = Some(sid.to_owned());
-                                    active_proxy_sessions()
-                                        .lock()
-                                        .unwrap()
-                                        .insert(sid.to_owned());
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_begin": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            "session_end" => {
-                                // Legacy back-compat (see the unix branch). Per-call
-                                // connection; control_session_id stays None so no
-                                // EOF double-fire. fire_session_end is idempotent.
-                                if let Some(sid) = req.session_id.as_deref() {
-                                    if reg.end_transport_sessions(sid) == 0 {
-                                        if let Err(error) = reg.end_session(sid).await {
-                                            tracing::warn!("legacy session_end failed: {error}");
-                                        }
-                                    }
-                                }
-                                let resp = DaemonResponse::ok(
-                                    serde_json::json!({"session_end": true})
-                                );
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                            other => {
-                                let resp = DaemonResponse::err(format!("Unknown method: {other}"), 65);
-                                let _ = writer.write_all(
-                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
-                                ).await;
-                            }
-                        }
-                    }
-
-                    // Reader EOF / ERROR_BROKEN_PIPE: named-pipe peer death on
-                    // graceful proxy exit AND kill -9. Reap the session if this
-                    // was the proxy's control connection (see the unix branch for
-                    // the full rationale). Per-call connections leave
-                    // control_session_id None.
-                    if let Some(sid) = control_session_id {
-                        active_proxy_sessions().lock().unwrap().remove(&sid);
-                        reg.end_transport_sessions(&sid);
-                    }
-                    if let Some(connection) = trusted_session {
-                        detach_trusted_connection(&trusted_resume_registry, connection).await;
-                    }
-                });
+                let (reader, writer) = tokio::io::split(server);
+                connection_tasks.spawn(authenticated_connection(
+                    reader, writer, sdk.clone(), trusted_host_connection,
+                    shutdown_tx.clone(), trusted_resume_registry.clone(),
+                ));
             }
             _ = &mut shutdown_rx => {
                 eprintln!("Cua Driver daemon shutting down.");
@@ -3769,7 +2903,6 @@ mod gate_tests {
                 },
                 host_owns_permission_ux: false,
                 host_bundle_id: None,
-                claude_code_compatibility: false,
                 prepare_desktop_environment: false,
                 register_host_tools: Some(register_probe),
                 authorization_host: None,
@@ -4017,7 +3150,6 @@ mod gate_tests {
                 },
                 host_owns_permission_ux: false,
                 host_bundle_id: None,
-                claude_code_compatibility: false,
                 prepare_desktop_environment: false,
                 register_host_tools: Some(register_probe),
                 authorization_host: None,
@@ -4147,7 +3279,6 @@ mod gate_tests {
                 },
                 host_owns_permission_ux: false,
                 host_bundle_id: None,
-                claude_code_compatibility: false,
                 prepare_desktop_environment: false,
                 register_host_tools: Some(register_probe),
                 authorization_host: None,
@@ -4487,7 +3618,6 @@ mod permission_gate_tests {
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
             capability_manifest_path: None,
-            bounded_manifest_path: None,
         };
         // The `trusted_session_call` arm calls this bound session directly.
         let connection = bind_trusted_connection(&sdk, options, "trusted-pending".into())
@@ -4628,7 +3758,6 @@ mod permission_gate_tests {
                     ttl_seconds: 60,
                     idle_ttl_seconds: 30,
                     capability_manifest_path: None,
-                    bounded_manifest_path: None,
                 })
                 .unwrap(),
             ),
@@ -4706,19 +3835,6 @@ mod telemetry_routing_tests {
     }
 
     #[test]
-    fn observation_origin_selects_exactly_one_transport() {
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::McpProxy))),
-            Some(crate::telemetry::Transport::McpStdio)
-        );
-        assert_eq!(
-            daemon_observation_transport(&request(Some(ToolObservationOrigin::Direct))),
-            Some(crate::telemetry::Transport::Daemon)
-        );
-        assert_eq!(daemon_observation_transport(&request(None)), None);
-    }
-
-    #[test]
     fn observation_origin_is_additive_and_backward_compatible() {
         let legacy: DaemonRequest = serde_json::from_value(serde_json::json!({
             "method": "call",
@@ -4751,7 +3867,6 @@ mod trusted_resume_tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             },
             transport_session: transport_session.into(),
             expires_at,

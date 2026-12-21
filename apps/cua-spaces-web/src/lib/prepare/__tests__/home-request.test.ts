@@ -33,8 +33,6 @@ describe("the new setup's first Space create", () => {
       args: { image: "ghcr.io/trycua/linux:24.04-slim", on: "local", kind: "container", runtime: "auto", spacesd: true },
     } as FirstSpaceOffer;
     expect(() => homeCreateRequest([blocked], "home-claude-code")).toThrow("Not enough free disk space.");
-    // The plain words, never the host's argument check.
-    expect(NO_LINUX_OFFER).not.toMatch(/config|image:|string/);
   });
 
   it("is labelled hidden and off the relay: out of the top bar and off the phone's list until a person writes into it", () => {
@@ -57,7 +55,6 @@ describe("the new setup's first Space create", () => {
     const linux = offers.find((o) => o.id === "linux")!;
     expect(linux.blocked).toBeNull();
     const req = homeCreateRequest(offers, "home-claude-code");
-    expect(typeof req.image).toBe("string");
     expect(req.image).toBe(linux.args.image);
     expect(req.image).toMatch(/^ghcr\.io\/trycua\/linux:/);
     expect(req).toMatchObject({ name: "home-claude-code", os: "linux", kind: linux.args.kind, runtime: linux.args.runtime, on: "local" });

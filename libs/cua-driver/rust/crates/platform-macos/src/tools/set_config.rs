@@ -39,10 +39,7 @@ fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "set_config".into(),
         description: "Update cua-driver-rs configuration. Changes to \
-            max_image_dimension take effect immediately.\n\nNote: capture_mode is a per-call \
-            param (on get_window_state / click), not a stored setting. Capture \
-            modality is selected by each action's target; the old \
-            capture_scope config key is retired.\n\nCursor motion defaults: \
+            max_image_dimension take effect immediately.\n\nCursor motion defaults: \
             cursor.motion.style, cursor.motion.timing and \
             cursor.motion.effects.<trail|glow|magnet|ripple|squish> are saved to \
             ~/.cua-driver/config.json and seed sessions started afterwards. \
@@ -52,8 +49,7 @@ fn def() -> &'static ToolDef {
             and applied to every cursor at once.\n\nAgent cursor extras: \
             cursor.float (float at rest and while moving) and cursor.halo (soft \
             glow) are on (default), off or default; cursor.rotate is heading \
-            (default), lean, off or default. The cursor never draws action marks \
-            (cursor.marks is retired and ignored). All are saved to \
+            (default), lean, off or default. All are saved to \
             ~/.cua-driver/config.json and applied to every cursor at once.\n\n\
             get_window_state walk defaults: get_window_state.max_elements (1 to \
             2000) and get_window_state.max_depth (1 to 25) replace the built-in \
@@ -87,16 +83,6 @@ impl Tool for SetConfigTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
-        if args.get("capture_scope").is_some() {
-            return ToolResult::error(
-                "config key 'capture_scope' is retired; select a window or desktop target on each action",
-            )
-            .with_structured(serde_json::json!({
-                "code": "config_key_retired",
-                "key": "capture_scope",
-                "replacement": "action.target",
-            }));
-        }
         // The daemon injects `_session_id` for non-anonymous MCP sessions.
         // Absent => anonymous/global session (CLI one-shot, legacy proxy) =>
         // today's behavior: write the shared global DriverConfig + persist to

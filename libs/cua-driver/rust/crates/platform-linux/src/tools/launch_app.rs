@@ -283,11 +283,6 @@ impl Tool for LaunchAppTool {
         let name_opt = args.opt_str("name");
         let urls: Vec<String> = args.str_array("urls");
         let additional_arguments: Vec<String> = args.str_array("additional_arguments");
-        if args.get("cdp_debugging_port").is_some() {
-            return ToolResult::error(
-                cua_driver_core::launch_guard::CDP_DEBUGGING_PORT_LAUNCH_REFUSAL,
-            );
-        }
         if launch_path_opt
             .as_deref()
             .into_iter()
@@ -606,8 +601,15 @@ fn resolve_launched_windows(
     before: &std::collections::HashSet<u64>,
 ) -> LaunchedWindows {
     let started = std::time::Instant::now();
+    let watch = (!crate::wayland::is_wayland())
+        .then(crate::x11::ClientListWatch::open)
+        .flatten();
     loop {
-        let all = crate::wayland::list_windows_dispatch(None);
+        // A popup of a running app is new and carries the app's class, but
+        // no launch opened it.
+        let all = crate::wayland::kwin_capture::without_popups(
+            crate::wayland::list_windows_dispatch(None),
+        );
         if let Some(launched) = settle_launch(
             &all,
             launcher_pid,
@@ -631,7 +633,12 @@ fn resolve_launched_windows(
                 handed_off: launcher_exited,
             };
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // the timeout catches a change that sends no X event, such as a launcher exit
+        let tick = std::time::Duration::from_millis(100);
+        match &watch {
+            Some(watch) => watch.wait(tick),
+            None => std::thread::sleep(tick),
+        }
     }
 }
 

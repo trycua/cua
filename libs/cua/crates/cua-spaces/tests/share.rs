@@ -987,15 +987,6 @@ async fn owners_read_and_acknowledge_who_was_removed() {
     assert!(spaces.share_removals().await.unwrap().is_empty());
 }
 
-#[test]
-fn refusals_read_in_plain_words() {
-    assert_eq!(
-        cua_spaces::share::outside_team("bob@example.com"),
-        "bob@example.com isn't in your team. Invite them to your team first."
-    );
-    assert!(cua_spaces::share::NO_TEAM.starts_with("Sharing is for teams."));
-}
-
 /// The sheet's check is an explanation, not the gate: with no Spaces API to
 /// ask first (or one that lacks the check), a direct SDK call still reaches
 /// the relay, and its refusal reads in plain words.

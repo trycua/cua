@@ -487,11 +487,6 @@ impl Tool for ScrollTool {
             }
         }
 
-        if !isolated_background {
-            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
-                return refusal;
-            }
-        }
         if let Some(element) = token.clone() {
             let idx = element.index;
             // WebKitGTK acknowledges the AT-SPI scroll action without moving
@@ -527,6 +522,13 @@ impl Tool for ScrollTool {
                     }
                     Ok(Err(_)) => {}
                 }
+            }
+        }
+        // The AT-SPI element route above is focus-free, as click's is; the
+        // Chromium refusal guards only the raw pointer and wheel input below.
+        if !isolated_background {
+            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
+                return refusal;
             }
         }
         if hyprland_foreground(delivery) {
@@ -830,7 +832,7 @@ impl Tool for ScrollTool {
                     )
                     .map(|(value, _report)| value)
                 } else {
-                    x11_scroll()
+                    crate::input::focus_guard::guarded(Some(pid), x11_scroll).map(|((), _)| ())
                 }
             },
         )

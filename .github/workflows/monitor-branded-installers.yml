@@ -178,7 +178,7 @@ jobs:
           export CUA_DRIVER_RS_HOME="$CANARY/home/.cua-driver"
           export CUA_DRIVER_RS_INSTALL_DIR="$CANARY/bin"
           export CUA_DRIVER_RS_NO_MODIFY_PATH=1
-          unset CUA_DRIVER_RS_VERSION CUA_DRIVER_VERSION GH_TOKEN GITHUB_TOKEN
+          unset CUA_DRIVER_RS_VERSION GH_TOKEN GITHUB_TOKEN
           if [[ -n "${CANARY_PIN:-}" ]]; then
             echo "::notice::Diagnostics run pinned to ${CANARY_PIN}; this is not default resolution."
             export CUA_DRIVER_RS_VERSION="$CANARY_PIN"

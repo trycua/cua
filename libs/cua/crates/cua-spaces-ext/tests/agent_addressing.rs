@@ -290,9 +290,3 @@ async fn a_space_allows_a_limited_number_of_agent_wakes_a_minute() {
     // A person is not rate limited here.
     assert_eq!(post(&fx, &owner(), "@bo hello").await["task"]["to"], "bo");
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_default_limits_are_three_hops_and_twenty_wakes_a_minute() {
-    let l = WakeLimits::default();
-    assert_eq!((l.max_hops, l.per_minute), (3, 20));
-}

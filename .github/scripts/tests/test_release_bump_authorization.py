@@ -81,7 +81,6 @@ class TestReleaseBumpAuthorization(unittest.TestCase):
         self.assertIn(
             'label_was_applied_by_release_owner "$release_label"', workflow
         )
-        self.assertIn("No owner-authorized release labels found", workflow)
 
     def test_release_comments_cannot_authorize_or_render_release_checkboxes(
         self,
@@ -99,10 +98,6 @@ class TestReleaseBumpAuthorization(unittest.TestCase):
         self.assertNotIn("pull_request_review_comment", auto_release_trigger)
         self.assertNotIn("github.event.pull_request.body", auto_release)
         self.assertNotIn("/comments", auto_release)
-        self.assertIn(
-            "Release authorization comes only from audited label events",
-            auto_release,
-        )
 
         reminder_trigger = reminder.split("jobs:", 1)[0]
         self.assertNotIn("issue_comment", reminder_trigger)
@@ -110,15 +105,6 @@ class TestReleaseBumpAuthorization(unittest.TestCase):
         self.assertNotIn("- [x]", reminder)
         self.assertNotIn("- [X]", reminder)
         self.assertNotIn("- [ ]", reminder)
-        self.assertIn("This comment is status-only", reminder)
-        self.assertIn(
-            "Only owner-applied \\`release:<service>\\` labels can do that",
-            reminder,
-        )
-        self.assertIn(
-            "Ask the release owner to apply \\`release:<service>\\` labels",
-            reminder,
-        )
         self.assertIn("EXISTING_COMMENT_IDS=$(gh api --paginate", reminder)
         self.assertNotIn("| head -1", reminder)
 

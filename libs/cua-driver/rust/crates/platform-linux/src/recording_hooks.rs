@@ -68,7 +68,19 @@ fn app_state_json_for_blocking(
             None => resolve_window_for_recording(pid, None)?.xid,
         }
     } else {
-        resolve_window_for_recording(pid, window_id)?.xid
+        let resolved = resolve_window_for_recording(pid, window_id);
+        match (resolved, window_id) {
+            (Some(window), _) if window.is_on_screen || crate::wayland::is_wayland() => window.xid,
+            (resolved, Some(requested)) if !crate::wayland::is_wayland() => {
+                // An action can dismiss the dialog it targeted; when that window
+                // is gone or unmapped, capture the surviving window of the pid.
+                let windows = crate::wayland::list_windows_dispatch(Some(pid));
+                fallback_window_if_closed(&windows, requested)
+                    .or_else(|| resolved.map(|window| window.xid))?
+            }
+            (Some(window), _) => window.xid,
+            (None, _) => return None,
+        }
     };
     let timeout = std::time::Duration::from_millis(budget.timeout_ms);
     let result = if crate::wayland::is_inject_mode() {
@@ -130,7 +142,18 @@ pub fn screenshot_for_recording(
         return capture(crate::capture::screenshot_display_bytes().ok());
     }
     if let Some(window_id) = window_id {
-        capture(crate::routes::routes().capture_window(window_id, None).ok())
+        // An action can dismiss the dialog it targeted; when that window is
+        // gone or unmapped, capture the surviving window owned by the same pid.
+        let png = crate::routes::routes()
+            .capture_window(window_id, None)
+            .ok()
+            .or_else(|| {
+                let pid = target_pid?;
+                let windows = crate::wayland::list_windows_dispatch(Some(pid));
+                let fallback = fallback_window_if_closed(&windows, window_id)?;
+                crate::routes::routes().capture_window(fallback, None).ok()
+            });
+        capture(png)
     } else if target_pid.is_some() {
         let windows = crate::wayland::list_windows_dispatch(target_pid);
         capture(windows.first().and_then(|window| {
@@ -255,6 +278,27 @@ pub fn hyprland_pixel_recording_point(
 }
 
 #[cfg(target_os = "linux")]
+fn fallback_window_if_closed(windows: &[crate::x11::WindowInfo], requested: u64) -> Option<u64> {
+    let entries: Vec<(u64, bool)> = windows.iter().map(|w| (w.xid, w.is_on_screen)).collect();
+    fallback_xid_if_closed(&entries, requested)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn fallback_xid_if_closed(windows: &[(u64, bool)], requested: u64) -> Option<u64> {
+    if windows
+        .iter()
+        .any(|&(xid, is_on_screen)| xid == requested && is_on_screen)
+    {
+        return None;
+    }
+    windows
+        .iter()
+        .find(|&&(xid, is_on_screen)| xid != requested && is_on_screen)
+        .or_else(|| windows.iter().find(|&&(xid, _)| xid != requested))
+        .map(|&(xid, _)| xid)
+}
+
+#[cfg(target_os = "linux")]
 fn resolve_window_for_recording(
     pid: u32,
     window_id: Option<u64>,
@@ -271,6 +315,9 @@ fn resolve_window_for_recording(
         };
     }
     if crate::wayland::is_wayland() {
+        if let Some(window) = window_id.and_then(|id| kwin_window_for_recording(&windows, id)) {
+            return Some(window.clone());
+        }
         // Foreign-toplevel protocol object ids are scoped to one Wayland
         // connection. Recording hooks open a fresh connection, so re-resolve
         // the target by pid instead of comparing an id from the action call.
@@ -280,6 +327,25 @@ fn resolve_window_for_recording(
     } else {
         windows.into_iter().next()
     }
+}
+
+/// The window a KWin handle names: KWin handles outlive one connection, and a
+/// KWin tree covers only its own window. A popup has no tree, so its owner
+/// stands in for it.
+#[cfg(target_os = "linux")]
+fn kwin_window_for_recording(
+    windows: &[crate::x11::WindowInfo],
+    window_id: u64,
+) -> Option<&crate::x11::WindowInfo> {
+    use crate::wayland::kwin_capture;
+    if !kwin_capture::listed(window_id) {
+        return None;
+    }
+    let target = match kwin_capture::popup_owner(window_id) {
+        Some(owner) => kwin_capture::known_id_for(&owner)?,
+        None => window_id,
+    };
+    windows.iter().find(|window| window.xid == target)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -310,7 +376,53 @@ pub fn element_window_local_xy(
 
 #[cfg(test)]
 mod tests {
-    use super::{hyprland_output_point, hyprland_recording_point};
+    use super::{fallback_xid_if_closed, hyprland_output_point, hyprland_recording_point};
+
+    #[test]
+    fn closed_or_unmapped_dialog_falls_back_to_surviving_window() {
+        // Still viewable: never mask a capture failure on the live target.
+        assert_eq!(fallback_xid_if_closed(&[(10, true), (20, true)], 20), None);
+        // Destroyed dialog: fall back to the surviving viewable window.
+        assert_eq!(fallback_xid_if_closed(&[(10, true)], 20), Some(10));
+        // Unmapped dialog still listed briefly: prefer a viewable peer.
+        assert_eq!(
+            fallback_xid_if_closed(&[(10, true), (20, false)], 20),
+            Some(10)
+        );
+        // No surviving peer window.
+        assert_eq!(fallback_xid_if_closed(&[(20, false)], 20), None);
+        assert_eq!(fallback_xid_if_closed(&[], 20), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kwin_recording_reads_the_window_acted_on() {
+        use crate::wayland::kwin_capture;
+        let window = |xid| crate::x11::WindowInfo {
+            xid,
+            pid: Some(7),
+            app_name: "app".into(),
+            title: "t".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let first = kwin_capture::register_window("recorded-first");
+        let second = kwin_capture::register_window("recorded-second");
+        let popup = kwin_capture::register_popup("recorded-popup", "recorded-second");
+        let windows = [window(first), window(second), window(popup)];
+        let recorded = |id| super::kwin_window_for_recording(&windows, id).map(|w| w.xid);
+        assert_eq!(recorded(first), Some(first));
+        assert_eq!(recorded(second), Some(second));
+        assert_eq!(recorded(popup), Some(second));
+        // Another adapter's id, or a window that has closed.
+        assert_eq!(recorded(1), None);
+        let closed = kwin_capture::register_window("recorded-closed");
+        assert_eq!(recorded(closed), None);
+    }
 
     #[test]
     fn hyprland_marker_uses_retained_output_coordinates() {

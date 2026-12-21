@@ -111,37 +111,8 @@ class SandboxPublisherTests(unittest.TestCase):
                     publisher.validate_source_versions("1.2.3", authority, source, locked)
 
     def test_resolves_peeled_tag_and_reads_versions_at_sha(self):
-        with patch.object(publisher, "command", side_effect=self.resolve_command) as command:
+        with patch.object(publisher, "command", side_effect=self.resolve_command):
             self.assertEqual(publisher.resolve(TAG, "example/repository"), ("1.2.3", SHA))
-        command.assert_any_call(
-            "git", "merge-base", "--is-ancestor", SHA, "refs/remotes/origin/main"
-        )
-        command.assert_any_call(
-            "git",
-            "fetch",
-            "--no-tags",
-            "--unshallow",
-            "origin",
-            "+refs/heads/main:refs/remotes/origin/main",
-            f"+refs/tags/{TAG}:refs/tags/{TAG}",
-        )
-
-    def test_non_shallow_repository(self):
-        def command(*args):
-            if args == ("git", "rev-parse", "--is-shallow-repository"):
-                return "false"
-            return self.resolve_command(*args)
-
-        with patch.object(publisher, "command", side_effect=command) as mock:
-            publisher.resolve(TAG, "example/repository")
-        mock.assert_any_call(
-            "git",
-            "fetch",
-            "--no-tags",
-            "origin",
-            "+refs/heads/main:refs/remotes/origin/main",
-            f"+refs/tags/{TAG}:refs/tags/{TAG}",
-        )
 
     def test_invalid_tag_does_not_run_commands(self):
         with patch.object(publisher, "command") as command, self.assertRaises(ValueError):

@@ -1,5 +1,11 @@
 {
   "serverName": "cua-driver",
+  "packedTools": [
+    "apps",
+    "browser",
+    "computer",
+    "recording"
+  ],
   "outputSchemaCountByPlatform": {
     "darwin": 34,
     "linux": 38,
@@ -25,7 +31,6 @@
     "double_click",
     "drag",
     "end_session",
-    "get_accessibility_tree",
     "get_agent_cursor_state",
     "get_browser_state",
     "get_config",
@@ -39,7 +44,6 @@
     "health_report",
     "hotkey",
     "install_extension",
-    "install_ffmpeg",
     "invoke_menu",
     "kill_app",
     "launch_app",
@@ -50,7 +54,6 @@
     "page",
     "parse_visual_regions",
     "press_key",
-    "replay_trajectory",
     "right_click",
     "run_script",
     "run_steps",

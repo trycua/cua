@@ -243,6 +243,11 @@ The Cua Driver inside Cua Spaces for Mac updates with the app. Its update and
 channel commands refuse and point to **Cua Spaces > Check for Updates…**, so a
 second standalone driver is never installed beside it.
 
+The Cua Driver inside the `cua-driver` Python package updates with pip:
+`python -m pip install --upgrade cua-driver`. Its update and channel commands
+refuse and print that command. If you also use the standalone installer, the copy
+that comes first on your `PATH` is the one that runs.
+
 ### Before updating to 0.35
 
 0.35 changes three things that scripts and wrappers may depend on. The typed
@@ -415,8 +420,7 @@ agent does (click, type, press keys, scroll, drag), and no ripple or bounce. Eac
 - `cursor.motion.effects.glow`, `.ripple` and `.squish`: a glow while it moves,
   a ring on each click, and a small press on each click.
 
-For example, `cua-driver config set cursor.halo off`. The old `cursor.marks`
-setting is retired: it is still accepted, but it does nothing.
+For example, run `cua-driver config set cursor.halo off` to disable the glow.
 
 The cursor shows its session name when you hover over it, or while two or more
 agent cursors are on screen, and never while it moves. The `cursor.badges`
@@ -437,8 +441,10 @@ cua-driver get_agent_cursor_state '{"session":"research"}'
 `set_agent_cursor_enabled` hides or shows it; `set_agent_cursor_motion` tunes
 movement: `style` picks the trajectory (`signature_arc` by default, or
 `spring_settle`, `magnetic`, `comet_swoop`, `adaptive`, `classic`), `timing`
-picks `native`, `fitts`, or `fixed`, and `effects` turns the trail, glow,
-magnet, ripple, and squish on or off. The shell shortcut is
+picks `steady` (default), `relaxed`, `calm`, `native`, `fitts`, `deliberate`, or
+`fixed`, and `effects` turns the trail, glow, magnet, ripple, and squish on or
+off. Cursor motion runs asynchronously and retargets smoothly without stalling
+input dispatch. The shell shortcut is
 `cua-driver cursor motion --session research --style comet_swoop`. Labels longer than 28 characters are shortened.
 
 A custom theme is a dotLottie archive with a `cua/theme.json` manifest
@@ -548,96 +554,6 @@ labels need an ffmpeg built with the `drawtext` filter. All options:
 [`cua-driver recording`](/cua-driver/reference/cli) and the
 [recording tools](/cua-driver/reference/mcp-tools).
 
-## Computer History
-
-<Callout type="warn">
-  Computer History is deprecated. It is off by default, agents are no longer told to call `history_status` or `history_query`, and both tools will be removed in the release after 26 Nov 2026. To remove stored data, run `cua-driver history delete --yes`.
-</Callout>
-
-Computer History keeps an encrypted local record of actions performed through
-Cua Driver, so an agent can pick up where a previous run stopped. It is an
-opt-in preview in nightly builds (see [Channels](#channels)) on macOS, Windows, and Linux, and
-records nothing outside Cua-mediated actions.
-
-```bash test="cli-shape" id="cua-driver-history-enable"
-cua-driver channel set nightly
-cua-driver update --apply
-cua-driver history enable
-cua-driver history status
-```
-
-`enable` creates a key in the macOS Keychain, Windows Credential Manager, or
-Linux Secret Service (which must be unlocked; there is no plaintext fallback)
-and starts capture. Defaults: 7-day retention, 100 MiB quota, no network I/O.
-
-| Command | Effect |
-| --- | --- |
-| `cua-driver history list 50` | Newest 50 events. Add `--json` for scripts. |
-| `cua-driver history show 42` | One event by sequence number. |
-| `cua-driver history pause` / `resume` / `disable` | Stop or restart capture; existing history is kept. |
-| `cua-driver history delete --yes` | Destroy the key and the encrypted store. |
-
-```bash test="cli-shape" id="cua-driver-history-list"
-cua-driver history list 50
-cua-driver history show 42
-cua-driver history pause
-cua-driver history resume
-cua-driver history delete --yes
-```
-
-History stores timestamps, opaque IDs, capability names, app identity, and
-fixed outcome categories. It never stores screenshots, typed text,
-keystrokes, clipboard, tool arguments or results, accessibility trees, file
-paths, window titles, or URLs. Deleting destroys the key; it cannot erase
-backups or snapshots of the ciphertext.
-
-### Let an agent read history
-
-A runtime that admits the preview exposes two read-only tools:
-`history_status` (capability `history.status`) and `history_query`
-(`history.query`, at most 200 events, filters `limit`, `session_id`,
-`since_sequence`, `until_sequence`). Every call passes the normal
-[permission stack](/cua-driver/guides/permissions); a bounded manifest must
-name both:
-
-```yaml test="config" id="yaml-config"
-version: 3
-expires_after: 1h
-idle_timeout: 10m
-resources:
-  computer_history:
-    operations:
-      - status
-      - query
-allow:
-  tools:
-    - history_status
-    - history_query
-```
-
-Having the tools does not make a model use them. For "continue" or "what did I
-do" requests, give the agent a trusted instruction (or run the
-status-then-query preflight in your host) to check history first, treat events
-as metadata, and verify current state before acting. A query that returns
-events appends an encrypted access record. Agents cannot enable, pause,
-delete, or export history.
-
-| Error | Fix |
-| --- | --- |
-| `history_preview_not_admitted` | Restart a development daemon with `cua-driver serve --experimental-history`. |
-| `history_key_locked`, `history_key_unavailable` | Unlock the login keychain or start a Secret Service. |
-| `history_quota_reached` | Delete history; the action that hit the limit still ran. |
-| `history_storage_corrupt` | `cua-driver history delete --yes`, then enable again. |
-
-The event schema (CloudEvents 1.0, `urn:cua-driver:schema:history-event:v0`)
-and storage profile are specified in the
-[agent integration RFC](https://github.com/trycua/cua/blob/main/libs/cua-driver/docs/computer-history-agent-integration-rfc.md).
-
-<Callout type="info">
-  To return to stable: `cua-driver history disable`, `cua-driver channel set stable`,
-  `cua-driver update --apply`. History is kept unless you delete it.
-</Callout>
-
 ## Telemetry
 
 Cua Driver sends content-free, pseudonymous usage events to PostHog's EU
@@ -654,7 +570,10 @@ cua-driver telemetry reset-id
 process. The switches every Cua program shares also turn it off:
 `DO_NOT_TRACK=1`, `CUA_TELEMETRY=0` and `cua telemetry off` (see
 [Telemetry and privacy](/cua-sdk/concepts/telemetry)). `inspect` builds an event locally without sending it; `reset-id`
-creates a new installation ID (`uninstall --purge` removes local state).
+creates a new installation ID. The uninstaller keeps your ID and preferences
+by default. To delete them and any local history files saved by older releases,
+pass `--purge` on Linux or macOS. On Windows, set
+`$env:CUA_DRIVER_RS_UNINSTALL_PURGE = '1'` before running the uninstaller.
 
 Events carry the product version, OS family and major version, architecture,
 transport, built-in tool names (any other tool is `other`), and bucketed

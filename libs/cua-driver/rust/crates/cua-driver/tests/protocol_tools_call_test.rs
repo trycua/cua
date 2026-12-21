@@ -4,9 +4,8 @@
 //! Per-tool `tools/call` integration tests.
 //!
 //! Drives the real tools end-to-end over JSON-RPC: list_apps, get_config /
-//! check_permissions, the accessibility tree, list_windows, screen size /
-//! cursor position, window-state AX mode, and the hidden `type_text_chars`
-//! alias. Split out of the old monolithic `mcp_protocol_test.rs`; mac/windows
+//! check_permissions, list_windows, screen size / cursor position, and
+//! window-state AX mode. Split out of the old monolithic `mcp_protocol_test.rs`; mac/windows
 //! pairs merge into one fn and branch only where the platforms differ
 //! (list_apps `apps` vs `processes`, get_config platform string,
 //! check_permissions keys, etc.).
@@ -218,9 +217,6 @@ fn get_config_and_check_permissions() {
     }
 
     // set_config — change max_image_dimension and verify get_config reflects it.
-    // capture_mode / capture_scope are no longer persistent settings on macOS
-    // (capture_scope is per-session); max_image_dimension is the
-    // cross-platform persisted field this exercises.
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"set_config","arguments":{"max_image_dimension": 1920}}
@@ -373,57 +369,6 @@ fn get_window_state_walk_defaults_persist_across_daemons() {
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-#[ignore = "host desktop: walks the real running apps and windows; see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
-fn get_accessibility_tree() {
-    //! get_accessibility_tree returns a lightweight process+window snapshot.
-    let Some(mut d) = spawn_unrestricted() else {
-        return;
-    };
-
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"get_accessibility_tree","arguments":{}}
-    }));
-    let resp = d.recv();
-    assert!(resp["error"].is_null(), "Protocol error: {resp:?}");
-    assert!(
-        !resp["result"]["isError"].as_bool().unwrap_or(false),
-        "get_accessibility_tree returned error: {resp:?}"
-    );
-
-    let sc = &resp["result"]["structuredContent"];
-    if cfg!(target_os = "windows") {
-        // Windows backend returns both "processes" and "windows" keys.
-        assert!(
-            sc["processes"].is_array(),
-            "Expected processes array: {sc:?}"
-        );
-        assert!(sc["windows"].is_array(), "Expected windows array: {sc:?}");
-    } else {
-        // macOS backend returns "apps"; Linux returns "processes". Either key is valid.
-        let has_apps = sc["apps"].is_array() || sc["processes"].is_array();
-        assert!(
-            has_apps,
-            "Expected apps or processes array in structured content, got: {sc:?}"
-        );
-    }
-
-    let content = resp["result"]["content"].as_array().expect("content array");
-    assert!(!content.is_empty(), "Expected non-empty content");
-    let notice = content
-        .iter()
-        .filter_map(|item| item["text"].as_str())
-        .find(|text| text.starts_with("Deprecated: "))
-        .expect("a deprecated tool must say so in its response");
-    assert!(notice.contains("26 Nov 2026"), "{notice}");
-    assert!(notice.contains("list_windows"), "{notice}");
-}
-
-#[test]
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[ignore = "host desktop: lists every real window; see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
 fn list_windows_structured_content() {
     //! Verify list_windows returns structuredContent.windows array with expected fields.
@@ -520,7 +465,7 @@ fn get_screen_size_and_cursor_position() {
 #[ignore = "host desktop: walks and captures a real window (Accessibility / Screen Recording); see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
 fn get_window_state_returns_both_with_opt_out() {
     //! Perception is mode-agnostic: get_window_state returns BOTH the tree AND a
-    //! screenshot by default (the deprecated `capture_mode` arg is ignored), and
+    //! screenshot by default, and
     //! `include_screenshot:false` is the opt-out that returns the tree only.
     let Some(mut d) = spawn_unrestricted() else {
         return;
@@ -547,7 +492,7 @@ fn get_window_state_returns_both_with_opt_out() {
     let pid = win["pid"].as_i64().unwrap();
     let wid = win["window_id"].as_u64().unwrap();
 
-    // DEFAULT (no capture_mode): both tree AND a screenshot come back.
+    // The default response includes both the tree and a screenshot.
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"get_window_state","arguments":{
@@ -614,104 +559,5 @@ fn get_window_state_returns_both_with_opt_out() {
     assert!(
         tree_only["result"]["structuredContent"]["screenshot_width"].is_null(),
         "include_screenshot:false must not report screenshot_width: {tree_only:?}"
-    );
-
-    // DEPRECATED `capture_mode:"vision"` must be IGNORED — still returns the tree.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":5,"method":"tools/call",
-        "params":{"name":"get_window_state","arguments":{
-            "pid": pid, "window_id": wid, "capture_mode": "vision"
-        }}
-    }));
-    let dep = d.recv();
-    assert!(
-        dep["error"].is_null(),
-        "Protocol error: deprecated capture_mode must be accepted, not rejected: {dep:?}"
-    );
-    assert!(
-        dep["result"]["structuredContent"]["element_count"].is_number(),
-        "capture_mode=vision is ignored — the tree must still be present: {dep:?}"
-    );
-}
-
-#[test]
-#[cfg(target_os = "macos")]
-#[ignore = "sends real input to a live desktop window; run with --ignored only on a disposable desktop"]
-fn type_text_chars_tool() {
-    //! Verify type_text_chars with delay_ms is accepted without error (dry-run via TextEdit or
-    //! a pid that accepts WM_CHAR). We just verify the tool responds with a non-error.
-    //! Skips gracefully if no visible TextEdit window.
-    let Some(mut d) = spawn_unrestricted() else {
-        return;
-    };
-
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    // list_apps to find a target (e.g. TextEdit).
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"list_apps","arguments":{}}
-    }));
-    let resp = d.recv();
-    let apps = resp["result"]["structuredContent"]["apps"].as_array();
-    let textedit_pid = apps.and_then(|arr| {
-        arr.iter()
-            .find(|a| a["name"].as_str().unwrap_or("").contains("TextEdit"))
-            .and_then(|a| a["pid"].as_i64())
-    });
-
-    let Some(pid) = textedit_pid else {
-        eprintln!("TextEdit not running — skipping type_text_chars test");
-        return;
-    };
-
-    // Resolve an exact on-screen window. PID-only targeting is deliberately
-    // refused when an app owns multiple eligible windows.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"list_windows","arguments":{"pid":pid,"on_screen_only":true}}
-    }));
-    let resp = d.recv();
-    let windows = resp["result"]["structuredContent"]["windows"].as_array();
-    let Some(window_id) = windows
-        .and_then(|windows| windows.first())
-        .and_then(|window| window["window_id"].as_u64())
-    else {
-        eprintln!("TextEdit has no on-screen windows — skipping type_text_chars test");
-        return;
-    };
-
-    // type_text_chars with delay_ms=5 — just verify the tool invocation is accepted.
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":4,"method":"tools/call",
-        "params":{"name":"type_text_chars","arguments":{
-            "pid": pid, "window_id": window_id, "text": "hi", "delay_ms": 5
-        }}
-    }));
-    let resp = d.recv();
-    if resp["result"]["isError"].as_bool().unwrap_or(false)
-        && matches!(
-            resp["result"]["structuredContent"]["code"].as_str(),
-            Some("off_space_or_ax_unresolved" | "window_target_not_found")
-        )
-    {
-        eprintln!(
-            "TextEdit has no safe AX-resolved input target in this desktop session — skipping type_text_chars test"
-        );
-        return;
-    }
-    assert!(
-        !resp["result"]["isError"].as_bool().unwrap_or(false),
-        "type_text_chars returned error: {resp:?}"
-    );
-    let msg = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
-    // type_text reports "Inserted" when an AX read-back verified the text, and
-    // "Sent (unverified)" when it dispatched but couldn't confirm (e.g. the field
-    // wasn't focused/frontmost) — both are accepted invocations. "Typed" covers
-    // the standalone type_text_chars wording.
-    assert!(
-        msg.contains("Typed") || msg.contains("Inserted") || msg.contains("Sent"),
-        "Unexpected message: {msg}"
     );
 }

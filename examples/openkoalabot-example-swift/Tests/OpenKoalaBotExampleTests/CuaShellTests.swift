@@ -68,7 +68,6 @@ import Testing
         let paneControls = pane.paneControls()
         XCTAssertEqual(paneControls.map(\.kind), [.collapse])
         XCTAssertEqual(paneControls.first?.tooltip, "Close details")
-        XCTAssertEqual(paneControls[0].kind.self, DetailsPane.Control.Kind.collapse)
 
         XCTAssertEqual(pane.tapping(.collapse), .closed)
     }
@@ -137,15 +136,8 @@ import Testing
         XCTAssertFalse(header.contains { $0.kind == .gear })
     }
 
-    /// The design values in `Metrics`, pinned.
-    @Test func testPaneAndSidebarGeometryIsPinned() {
-        XCTAssertEqual(Metrics.sidebarW, 280)
-        XCTAssertEqual(Metrics.sidebarMinW, 240)
-        XCTAssertEqual(Metrics.sidebarMaxW, 400)
-        XCTAssertEqual(Metrics.sidebarRailW, 88)
-        XCTAssertEqual(Metrics.detailsW, 320)
-        XCTAssertEqual(Metrics.detailsMinW, 280)
-        XCTAssertEqual(Metrics.transcriptReservedW, 424)
+    /// The details pane's width is derived from the window width.
+    @Test func testTheDetailsPaneWidthFollowsTheWindow() {
         // windowWidth - 424 - sidebar, clamped.
         XCTAssertEqual(Metrics.detailsWidth(windowWidth: 1280), 320)
         XCTAssertEqual(Metrics.detailsWidth(windowWidth: 1000), 296)
@@ -154,12 +146,6 @@ import Testing
     }
 
     // MARK: Design geometry
-
-    @Test func testTheRadiusScaleIsTheDesignScale() {
-        // 8/10/14/16/18, not the older 6/8/12/14/16 scale.
-        XCTAssertEqual([Corner.base, Corner.lg, Corner.xl, Corner.xxl, Corner.xxxl], [8, 10, 14, 16, 18])
-        XCTAssertEqual(Corner.bubble, 18)
-    }
 
     @Test func testABubbleIsNotFullWidth() {
         let column = Metrics.transcriptW               // 690
@@ -219,9 +205,7 @@ import Testing
 
     // MARK: The motion catalogue
 
-    @Test func testThereAreThirtyNineMotionStates() {
-        XCTAssertEqual(AvatarMotionState.allCases.count, 39)
-        XCTAssertEqual(AvatarMotionState.poweringDown.rawValue, "powering-down")
+    @Test func testEveryMotionStateResolvesToADrawableFamily() {
         // Every one resolves to a behaviour the avatar can actually draw.
         let families = Set(AvatarMotionState.allCases.map(\.family))
         XCTAssertEqual(families, Set(BotMotionState.allCases))
@@ -253,8 +237,6 @@ import Testing
     /// are model output. Shipping them as literals would make every Bot ask the
     /// same four questions forever.
     @Test func testNoCannedChoiceCardIsShipped() {
-        let card = ChoiceCard(heading: "h", options: ["a", "b"])
-        XCTAssertEqual(card.freeTextPlaceholder, "Type your own answer")
         XCTAssertEqual(ChoiceCard.letter(0), "A")
         XCTAssertEqual(ChoiceCard.letter(3), "D")
         XCTAssertEqual(ChoiceCard.letter(25), "Z")
@@ -308,38 +290,6 @@ import Testing
         XCTAssertEqual(filtered.bots.map(\.id), ["alpha"])
     }
 
-    @Test func testTheComposeHeaderStringsArePinned() {
-        XCTAssertEqual(ComposeState.toLabel, "To:")
-        XCTAssertEqual(ComposeState.placeholder, "Search or create Bots")
-        XCTAssertEqual(ComposeState.composerPlaceholder, "Message Bot")
-    }
-
-    @Test func testTheDetailsAndSettingsStringsArePinned() {
-        XCTAssertEqual(DetailsStrings.screenCaption("Chief of Staff"), "Chief of Staff\u{2019}s screen")
-        XCTAssertEqual(DetailsStrings.routines,
-                       "Routines are recurring tasks this Bot runs on a schedule. "
-                       + "Ask it in chat to set one up.")
-        XCTAssertEqual([SettingsStrings.name, SettingsStrings.description,
-                        SettingsStrings.voice, SettingsStrings.speed,
-                        SettingsStrings.language, SettingsStrings.notifications],
-                       ["Name", "Description", "Voice", "Speed", "Language",
-                        "Notifications"])
-        XCTAssertEqual(SettingsStrings.voiceDefault, "Not set")
-        XCTAssertEqual(SettingsStrings.speedDefault, "1x")
-        XCTAssertEqual(SettingsStrings.languageDefault, "Auto-detect")
-    }
-
-    /// The account row is an identity, not a menu.
-    ///
-    /// It used to open a menu of six rows, none of which had an action behind
-    /// them. They are gone, and this holds them gone: `Account`
-    /// carries only what the sidebar actually draws.
-    @Test func testTheAccountRowCarriesAnIdentityAndNoDeadMenu() {
-        XCTAssertEqual(Account.initials, "AR")
-        XCTAssertEqual(Account.firstName, "Alex")
-        XCTAssertEqual(Account.displayName, "Alex Rivera")
-    }
-
     // MARK: Creation
 
     /// The agent is started **before** a row exists, and a failure leaves no
@@ -386,11 +336,6 @@ import Testing
             XCTAssertTrue(store.bots.isEmpty,
                           "a row survived a failed create: \(store.bots.map(\.id))")
         }
-    }
-
-    @Test func testTheDefaultNewBotNameIsNewBot() {
-        // `New Bot`, not `New chat`: the roster is of Bots.
-        XCTAssertEqual(BotStore.newBotName, "New Bot")
     }
 
     // MARK: Choice resolution survives a poll
@@ -463,23 +408,11 @@ import Testing
                       + "\(third.bots.map(\.id))")
     }
 
-    @Test func testHiddenBotsAreFilteredOutOfTheMainList() {
-        var shared = Persona.bot(id: "team", name: "Team Bot")
-        shared.isHiddenFromSidebar = true
-        let bots = [Persona.bot(id: "mine", name: "Mine"), shared]
-        XCTAssertEqual(bots.filter { !$0.isHiddenFromSidebar }.map(\.id), ["mine"])
-        XCTAssertEqual(bots.filter(\.isHiddenFromSidebar).map(\.id), ["team"])
-        // Default is visible: a Bot the user makes is not hidden.
-        XCTAssertFalse(Persona.bot(id: "x", name: "X").isHiddenFromSidebar)
-    }
-
     // MARK: Typing indicator
 
     @Test func testTheTypingIndicatorIsAPureFunctionOfTime() {
         // Deterministic, so a render path without a run loop gets one frame
         // rather than nothing (`FRICTION.md` §46).
-        XCTAssertEqual(ShellTypingIndicator.offset(index: 0, time: 10),
-                       ShellTypingIndicator.offset(index: 0, time: 10))
         let offsets = (0..<3).map { ShellTypingIndicator.offset(index: $0, time: 1.0) }
         XCTAssertGreaterThan(Set(offsets.map { Int($0 * 1000) }).count, 1,
                              "all three dots move together")

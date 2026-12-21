@@ -122,14 +122,9 @@ fn window_timeout_schema(default: u64) -> Value {
         "maximum": TIMEOUT_MS_MAX,
         "default": default,
         "description": format!(
-            "Wall-clock budget in milliseconds for the accessibility-tree walk \
-             (default {default}, min {TIMEOUT_MS_MIN}, max {TIMEOUT_MS_MAX}). \
-             Set get_window_state.timeout_ms to change the default for all reads. \
-             Only when unset does Linux give the first read 2000 ms. \
-             Bounds the WHOLE walk. When the budget runs out the tool returns the PARTIAL tree \
-             it has, flagged with `truncated: true`, `truncation_reason`, `nodes_visited`, \
-             `nodes_pending` and `elements_complete: false`; retry with a larger value \
-             (e.g. 5000) or narrow with `query` / `max_depth`."
+            "Tree walk budget in ms (default {default}, configurable via get_window_state.timeout_ms). \
+             Linux allows 2000 ms on the first read if unset. On timeout the tree is partial \
+             (truncated:true, elements_complete:false). Raise the budget or narrow the read."
         )
     })
 }
@@ -181,7 +176,6 @@ fn shared_param_canonical(name: &str) -> Option<Value> {
         "button" => button_schema(),
         "scope" => scope_schema(),
         "element_token" => element_token_schema(),
-        "capture_mode" => crate::capture_mode::capture_mode_schema(),
         "timeout_ms" => timeout_ms_schema(),
         _ => return None,
     };
@@ -373,15 +367,14 @@ mod tests {
 
     #[test]
     fn wrong_enum_is_flagged() {
-        // The exact capture_mode regression we just fixed: a stale 3-mode enum.
         let tool = json!({
             "type": "object",
             "properties": {
-                "capture_mode": { "type": "string", "enum": ["som", "vision", "ax"] }
+                "button": { "type": "string", "enum": ["left", "right"] }
             }
         });
-        let v = shared_schema_violations("get_window_state", &tool);
-        assert_eq!(v.len(), 1, "stale capture_mode enum must be flagged: {v:?}");
+        let v = shared_schema_violations("click", &tool);
+        assert_eq!(v.len(), 1, "stale button enum must be flagged: {v:?}");
     }
 
     #[test]
@@ -424,7 +417,6 @@ mod tests {
     #[test]
     fn element_token_pattern_matches_the_minted_wire_shape() {
         let schema = element_token_schema();
-        assert_eq!(schema["pattern"], "^s[0-9a-f]{8}:[0-9]+$");
         let validator = jsonschema::validator_for(&schema).expect("element token schema compiles");
         for (snapshot_id, element_index) in
             [(0_u32, 0_usize), (1_u32, 42_usize), (u32::MAX, usize::MAX)]

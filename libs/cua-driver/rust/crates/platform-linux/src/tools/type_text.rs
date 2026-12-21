@@ -12,8 +12,9 @@ use serde_json::{json, Value};
 use std::{fs, sync::Arc};
 
 use super::impl_::{
-    announce_keyboard_target, atspi_text_outcome_unknown, atspi_up, background_keyboard_refusal,
-    background_virtual_text, coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
+    announce_keyboard_target, atspi_text_outcome_unknown, atspi_up, atspi_write,
+    attach_focus_guard, background_keyboard_refusal, background_virtual_text,
+    coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
     focus_hyprland_foreground, focus_nested_inject_target, foreground_hyprland_refusal,
     foreground_structured, hyprland_foreground, hyprland_input_result, inject_terminal_input,
     input_error_result, invalid_pointer_arguments, is_chromium_embedder, is_popup_keyboard_grab,
@@ -781,35 +782,39 @@ impl Tool for TypeTextTool {
         if let Some(element) = token.clone() {
             let text_at = text.clone();
             let target = element.clone();
-            let targeted = tokio::task::spawn_blocking(move || {
-                crate::atspi::type_into_token(pid, &target, &text_at)
-            })
-            .await;
-            if let Ok(Err(error)) = &targeted {
+            let (targeted, guard) = match atspi_write(
+                "type_text",
+                text_typing_budget(&text),
+                delivery,
+                pid,
+                xid,
+                move || crate::atspi::type_into_token(pid, &target, &text_at),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => return error,
+            };
+            if let Err(error) = &targeted {
                 // The observed object is gone: nothing was written to it.
                 if let Some(stale) = stale_observed_element("type_text", element.index, error) {
                     return stale;
                 }
             }
             match targeted {
-                Ok(Ok(())) => {
-                    return type_text_ax_result_verified(
-                        pid,
-                        element,
-                        &text,
-                        "via targeted AT-SPI",
-                    )
-                    .await;
+                Ok(()) => {
+                    let result =
+                        type_text_ax_result_verified(pid, element, &text, "via targeted AT-SPI")
+                            .await;
+                    return attach_focus_guard(result, guard.as_ref());
                 }
                 // Sent and failed: the text may be in the field. Report that
                 // instead of a refusal whose foreground retry, or a later key
                 // route, would type it twice.
-                Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
+                Err(error) if crate::atspi::input_may_have_landed(&error) => {
                     return atspi_text_outcome_unknown(delivery, &error);
                 }
-                Ok(Err(_)) | Err(_)
-                    if !delivery.is_foreground() && crate::wayland::is_wayland() =>
-                {
+                Err(_) if !delivery.is_foreground() && crate::wayland::is_wayland() => {
                     return crate::input::delivery::background_unavailable_error(
                         crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                     );
@@ -1093,18 +1098,30 @@ impl Tool for TypeTextTool {
 
         // Try AT-SPI EditableText first (focus-free, works for Qt6/GTK4).
         let text_clone = text.clone();
-        let atspi_result =
-            tokio::task::spawn_blocking(move || crate::atspi::type_into_editable(pid, &text_clone))
-                .await;
-
+        let (atspi_result, guard) = match atspi_write(
+            "type_text",
+            text_typing_budget(&text),
+            delivery,
+            pid,
+            xid,
+            move || crate::atspi::type_into_editable(pid, &text_clone),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => return error,
+        };
         match atspi_result {
-            Ok(Ok(())) => {
+            Ok(()) => {
                 // AT-SPI succeeded — focus-free typing worked (Qt6, GTK4, etc.)!
                 // Electron/Chromium can echo this write without the renderer
                 // observing it, so the confirm is suppressed there (mirrors macOS).
-                return type_text_ax_result(pid, text_len, "via AT-SPI");
+                return attach_focus_guard(
+                    type_text_ax_result(pid, text_len, "via AT-SPI"),
+                    guard.as_ref(),
+                );
             }
-            Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
+            Err(error) if crate::atspi::input_may_have_landed(&error) => {
                 return atspi_text_outcome_unknown(delivery, &error);
             }
             _ => {

@@ -121,11 +121,7 @@ fn ensure_hover_master(key: &str) -> Result<MasterPointerIds> {
             bail!("XInput 2.3 is not available (XIQueryVersion status {rc})");
         }
         let base = master_pointer_name(key);
-        let pair = if MasterMode::current().takes_from_pool() {
-            claim_master_pair(display, &base)?
-        } else {
-            add_master_pair(display, &base)?
-        };
+        let pair = MasterEvents::Core.take(display, &base)?;
         let ids = MasterPointerIds {
             pointer_id: pair.pointer_id,
             keyboard_id: pair.keyboard_id,

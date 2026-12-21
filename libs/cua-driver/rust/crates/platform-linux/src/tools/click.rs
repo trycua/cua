@@ -1297,9 +1297,11 @@ impl Tool for ClickTool {
                         // grab the keyboard and activate the toplevel) or map a
                         // dialog mutter then focuses. Snapshot, act, restore.
                         match guard_pid {
-                            Some(pid) => crate::input::focus_guard::guarded(Some(pid), || {
-                                crate::atspi::perform_action_observed(&observed_for_ax)
-                            }),
+                            Some(pid) => crate::input::focus_guard::accessibility(
+                                pid,
+                                window_id_resolved.unwrap_or_default(),
+                                || crate::atspi::perform_action_observed(&observed_for_ax),
+                            ),
                             None => crate::atspi::perform_action_observed(&observed_for_ax)
                                 .map(|value| (value, None)),
                         }

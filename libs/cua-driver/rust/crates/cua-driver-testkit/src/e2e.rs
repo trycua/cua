@@ -306,6 +306,7 @@ pub enum RefusalCode {
     BringToFrontExactWindowUnverified,
     BackgroundUnavailable,
     BackgroundOccluded,
+    TargetOccluded,
     BackgroundUipiBlocked,
     BrowserRouteUnavailable,
     BrowserRequiresSetup,
@@ -334,6 +335,7 @@ impl RefusalCode {
             }
             "background_unavailable" => Some(Self::BackgroundUnavailable),
             "background_occluded" => Some(Self::BackgroundOccluded),
+            "target_occluded" => Some(Self::TargetOccluded),
             "background_uipi_blocked" => Some(Self::BackgroundUipiBlocked),
             "browser_route_unavailable" => Some(Self::BrowserRouteUnavailable),
             "browser_requires_setup" => Some(Self::BrowserRequiresSetup),

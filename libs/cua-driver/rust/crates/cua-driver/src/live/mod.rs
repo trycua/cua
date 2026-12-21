@@ -316,6 +316,10 @@ fn dispatched(direct: bool, data: &Value) -> bool {
 fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
     if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
         Some("background_unavailable. Only the host can grant foreground input.")
+    } else if step["tool"] == "drag"
+        && (code == Some("target_occluded") || step["code"] == "target_occluded")
+    {
+        Some("target_occluded. Choose an exposed path between the same controls. For a vertical drag, try another x within both rows.")
     } else if step["phase"] == "find" && step["code"] == "ambiguous" {
         Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
     } else {
@@ -1573,6 +1577,20 @@ mod tests {
             .contains("Document"));
         assert!(log.content[1]["text"].as_str().unwrap().contains("Saved"));
         assert_eq!(log.content[1], log.content[2]);
+    }
+
+    #[test]
+    fn a_covered_drag_suggests_only_an_exposed_path_in_the_live_app() {
+        let mut step = json!({"tool":"drag","code":"target_occluded","message":"private window"});
+        let hint = failure_receipt(None, &step, "private window");
+        assert!(hint.contains("exposed path"));
+        assert!(!hint.contains("private window"));
+        step["tool"] = json!("click");
+        assert_eq!(failure_hint(None, &step), None);
+        assert_eq!(
+            failure_hint(None, &json!({"tool":"drag","message":"target_occluded"})),
+            None
+        );
     }
 
     #[test]

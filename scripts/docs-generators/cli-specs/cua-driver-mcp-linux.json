@@ -753,7 +753,7 @@
    "read_only": false
   },
   {
-   "description": "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds the button through the path. Another app covering the point causes target_occluded. A covering dialog in this app can receive the gesture. Headless X11 may use XSendEvent or refuse with background_unavailable if the app drops synthetic input. Limits and fallbacks: `get_guide({topic:\"drag\"})`.",
+   "description": "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds the button through the path. A covering app causes target_occluded. A dialog in this app can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. Unsupported background input returns background_unavailable. Limits and fallbacks: `get_guide({topic:\"drag\"})`.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {

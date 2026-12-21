@@ -25,6 +25,10 @@ mod hover;
 pub mod interactive;
 mod mpx_keyboard;
 mod mpx_owner;
+mod xtest_drag;
+
+pub use xtest_drag::gtk3_drag_available;
+pub(crate) use xtest_drag::send_gtk3_drag;
 /// One-shot targeted pointer/keyboard delivery with explicit
 /// auto/background/foreground semantics (embedders).
 pub mod targeted;
@@ -710,11 +714,7 @@ fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result
         Duration::from_secs(5),
     )?;
     let mode = MasterMode::current();
-    let pair = if mode.takes_from_pool() {
-        claim_master_pair(display, &base)?
-    } else {
-        add_master_pair(display, &base)?
-    };
+    let pair = MasterEvents::Core.take(display, &base)?;
     if let Err(error) = attach_slave_to_master(display, slave_pointer_id, pair.pointer_id) {
         mode.retire(display, pair.pointer_id, &pair.pointer_name);
         return Err(error);
@@ -1039,9 +1039,40 @@ fn with_server_grabbed<T>(
     }
 }
 
+/// XIAddMaster's send_core is fixed for the lifetime of a master. A core
+/// button event would trip click-to-focus grabs even on a later pool reuse.
+/// Keep XI-only pairs out of the core pool (including older driver processes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MasterEvents {
+    Core,
+    XiOnly,
+}
+
+impl MasterEvents {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Core => "CUA ",
+            Self::XiOnly => "CUA-XI2 ",
+        }
+    }
+
+    fn take(self, display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
+        let base = base.replacen(Self::Core.prefix(), self.prefix(), 1);
+        if MasterMode::current().takes_from_pool() {
+            claim_master_pair(display, &base, self)
+        } else {
+            add_master_pair(display, &base, self)
+        }
+    }
+}
+
 /// Take a free master pair (or one whose holder is provably gone) and mark it
 /// as ours; add a new pair named `base` only when none can be taken.
-fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
+fn claim_master_pair(
+    display: *mut x11::xlib::Display,
+    base: &str,
+    events: MasterEvents,
+) -> Result<ClaimedPair> {
     let current = mpx_owner::Owner::current().ok();
     let mark = own_holder_mark(current.as_ref());
     let atom = holder_atom(display);
@@ -1050,7 +1081,7 @@ fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<Cla
     }
     with_server_grabbed(display, || {
         for (pointer_id, keyboard_id, name) in xi2_master_pointers(display)? {
-            if !name.starts_with("CUA ") {
+            if !name.starts_with(events.prefix()) {
                 continue;
             }
             let holder = pair_holder(
@@ -1073,24 +1104,25 @@ fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<Cla
             }
         }
 
-        let pair = add_master_pair(display, base)?;
+        let pair = add_master_pair(display, base, events)?;
         write_holder_mark(display, pair.pointer_id, atom, &mark);
         Ok(pair)
     })
 }
 
-fn add_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
+fn add_master_pair(
+    display: *mut x11::xlib::Display,
+    base: &str,
+    events: MasterEvents,
+) -> Result<ClaimedPair> {
     let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
     let name = CString::new(base)?;
     unsafe {
         let add = change.add();
         (*add)._type = x11::xinput2::XIAddMaster;
         (*add).name = name.as_ptr() as *mut _;
-        // Core events stay on so core-only apps (xterm, Tk, …) receive the
-        // drags too. Note this is not what makes the WM focus the dragged
-        // window — XI2-aware WMs grab buttons for XIAllMasterDevices — see
-        // the active-window save/restore in send_parallel_virtual_pointer_drags.
-        (*add).send_core = 1;
+        // The uinput and hover paths also serve core-only clients.
+        (*add).send_core = i32::from(events == MasterEvents::Core);
         (*add).enable = 1;
     }
     let rc = unsafe { x11::xinput2::XIChangeHierarchy(display, &mut change, 1) };
@@ -1164,7 +1196,9 @@ pub(crate) fn release_orphaned_master_pairs() {
     // checks inspect local procfs and kill(pid, 0).
     let result = with_server_grabbed(display, || {
         for (pointer_id, _, name) in xi2_master_pointers(display)? {
-            if !name.starts_with("CUA ") {
+            if !name.starts_with(MasterEvents::Core.prefix())
+                && !name.starts_with(MasterEvents::XiOnly.prefix())
+            {
                 continue;
             }
             let holder = pair_holder(

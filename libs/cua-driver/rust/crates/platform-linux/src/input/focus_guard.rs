@@ -28,6 +28,8 @@
 
 pub(crate) mod events;
 pub mod live;
+mod stacking;
+pub(crate) use stacking::accessibility;
 
 use crate::interaction::policy::{guard_restore, GuardRestore};
 use anyhow::{anyhow, Result};
@@ -111,6 +113,19 @@ impl X {
             .ok()?;
         let value = reply.value32()?.next();
         value.filter(|v| *v != 0)
+    }
+
+    /// Verify both halves of the EWMH self-reference before trusting a WM name.
+    pub(super) fn window_manager(&self) -> Option<String> {
+        let atom = self
+            .conn
+            .intern_atom(true, b"_NET_SUPPORTING_WM_CHECK")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        let wm = self.first(self.root, atom, AtomEnum::WINDOW)?;
+        (self.first(wm, atom, AtomEnum::WINDOW) == Some(wm)).then(|| self.window_title(wm))
     }
 
     pub(super) fn active_window(&self) -> Option<Window> {

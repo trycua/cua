@@ -207,8 +207,13 @@ impl DriverRuntime {
     pub(crate) fn create(options: RuntimeOptions) -> Result<Arc<Self>, RuntimeCreateError> {
         #[cfg(target_os = "windows")]
         if let Err(reason) = platform_windows::diagnostics::interactive_desktop_check() {
+            let hint = if reason.contains("Session 0") {
+                ". Start `cua-driver serve` in your signed-in Windows desktop session so `cua-driver mcp` over SSH can proxy to it automatically"
+            } else {
+                ""
+            };
             return Err(RuntimeCreateError::Unavailable(format!(
-                "Cua Driver requires an interactive Windows user session: {reason}"
+                "Cua Driver requires an interactive Windows user session: {reason}{hint}"
             )));
         }
         let authorization_registry = Arc::new(match options.authorization_ceiling.clone() {

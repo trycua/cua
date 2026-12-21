@@ -404,12 +404,25 @@ fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
     runtime.block_on(proxy::run_direct(driver, text_only))
 }
 
+#[cfg(target_os = "windows")]
+fn windows_session_0_has_daemon() -> bool {
+    platform_windows::diagnostics::current_session_id() == Some(0)
+        && serve::is_daemon_listening(&serve::default_socket_path())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_session_0_has_daemon() -> bool {
+    false
+}
+
 fn mcp_uses_direct_runtime(socket: Option<&str>, direct: bool) -> anyhow::Result<bool> {
+    let proxy_session_0_daemon = !direct && socket.is_none() && windows_session_0_has_daemon();
     mcp_uses_direct_runtime_for(
         cua_driver_core::embedded_mode(),
         socket,
         cfg!(target_os = "macos"),
         direct,
+        proxy_session_0_daemon,
     )
 }
 
@@ -418,6 +431,7 @@ fn mcp_uses_direct_runtime_for(
     socket: Option<&str>,
     macos: bool,
     direct: bool,
+    proxy_session_0_daemon: bool,
 ) -> anyhow::Result<bool> {
     if direct && socket.is_some() {
         anyhow::bail!("--direct and --socket are mutually exclusive");
@@ -428,8 +442,10 @@ fn mcp_uses_direct_runtime_for(
     if embedded && socket.is_none() {
         anyhow::bail!("embedded hosts must provide their private service endpoint with --socket");
     }
-    if macos {
-        // Preserve LaunchServices/TCC attribution for normal macOS clients.
+    if macos || proxy_session_0_daemon {
+        // Preserve LaunchServices/TCC attribution on macOS, and let a Windows
+        // Session 0 (SSH) caller proxy to an already-running interactive
+        // Session 1 daemon on the default named pipe.
         Ok(false)
     } else {
         Ok(socket.is_none())
@@ -459,30 +475,39 @@ mod mcp_runtime_selection_tests {
 
     #[test]
     fn embedded_host_without_private_endpoint_fails_closed() {
-        let error = mcp_uses_direct_runtime_for(true, None, false, false).unwrap_err();
+        let error = mcp_uses_direct_runtime_for(true, None, false, false, false).unwrap_err();
         assert!(error.to_string().contains("--socket"));
-        let error = mcp_uses_direct_runtime_for(true, None, true, false).unwrap_err();
+        let error = mcp_uses_direct_runtime_for(true, None, true, false, false).unwrap_err();
+        assert!(error.to_string().contains("--socket"));
+        let error = mcp_uses_direct_runtime_for(true, None, false, false, true).unwrap_err();
         assert!(error.to_string().contains("--socket"));
     }
 
     #[test]
     fn normal_linux_and_windows_stdio_own_the_runtime() {
-        assert!(mcp_uses_direct_runtime_for(false, None, false, false).unwrap());
-        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), false, false).unwrap());
+        assert!(mcp_uses_direct_runtime_for(false, None, false, false, false).unwrap());
+        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), false, false, false).unwrap());
+    }
+
+    #[test]
+    fn windows_session_0_proxies_when_default_daemon_is_listening() {
+        assert!(!mcp_uses_direct_runtime_for(false, None, false, false, true).unwrap());
+        assert!(mcp_uses_direct_runtime_for(false, None, false, true, true).unwrap());
     }
 
     #[test]
     fn normal_macos_stdio_preserves_the_service_boundary() {
-        assert!(!mcp_uses_direct_runtime_for(false, None, true, false).unwrap());
-        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), true, false).unwrap());
+        assert!(!mcp_uses_direct_runtime_for(false, None, true, false, false).unwrap());
+        assert!(!mcp_uses_direct_runtime_for(false, Some("service"), true, false, false).unwrap());
     }
 
     #[test]
     fn explicit_direct_owns_the_runtime_on_macos_and_in_embedded_hosts() {
-        assert!(mcp_uses_direct_runtime_for(false, None, true, true).unwrap());
-        assert!(mcp_uses_direct_runtime_for(true, None, true, true).unwrap());
-        assert!(mcp_uses_direct_runtime_for(true, None, false, true).unwrap());
-        let error = mcp_uses_direct_runtime_for(false, Some("service"), true, true).unwrap_err();
+        assert!(mcp_uses_direct_runtime_for(false, None, true, true, false).unwrap());
+        assert!(mcp_uses_direct_runtime_for(true, None, true, true, false).unwrap());
+        assert!(mcp_uses_direct_runtime_for(true, None, false, true, false).unwrap());
+        let error =
+            mcp_uses_direct_runtime_for(false, Some("service"), true, true, false).unwrap_err();
         assert!(error.to_string().contains("mutually exclusive"));
     }
 }

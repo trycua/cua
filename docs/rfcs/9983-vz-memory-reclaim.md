@@ -6,7 +6,7 @@ created: 2026-12-21
 last_updated: 2026-12-21
 status: review
 discussion: https://github.com/trycua/cua/issues/9983
-rfc_pr:
+rfc_pr: https://github.com/trycua/cua/pull/9984
 implementation: []
 supersedes:
 superseded_by:

@@ -16,6 +16,12 @@ private struct FixedSpaceProbe: HostVolumeSpaceProbe {
     }
 }
 
+private struct FixedVolumeResourceReader: HostVolumeResourceReader {
+    let values: HostVolumeResources?
+
+    func resources(of url: URL) -> HostVolumeResources? { values }
+}
+
 @MainActor
 private final class RecordingVMFactory: VMFactory {
     private(set) var services: [MockVMVirtualizationService] = []
@@ -110,6 +116,39 @@ func disksArePooledPerVolume() throws {
     #expect(shortfall?.requiredBytes == 200 * mib)
     #expect(shortfall?.availableBytes == 150 * mib)
     #expect(shortfall?.volume.hasSuffix("/a/") == true)
+}
+
+@Test("A zero Important Usage capacity falls back to the standard capacity (#9888)")
+func zeroImportantUsageFallsBack() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let disk = dir.appendingPathComponent("disk.img")
+    try makeSparseDisk(at: disk, logicalBytes: 50 * gib)
+    let volume = URL(filePath: dir.path, directoryHint: .isDirectory)
+
+    let roomy = FoundationHostVolumeSpaceProbe(
+        reader: FixedVolumeResourceReader(
+            values: HostVolumeResources(
+                volume: volume, importantUsage: 0,
+                standardCapacity: Int(HostDiskSpace.reserveBytes))))
+    #expect(HostDiskSpace.shortfall(writableDisks: [Path(disk)], probe: roomy) == nil)
+
+    let tight = FoundationHostVolumeSpaceProbe(
+        reader: FixedVolumeResourceReader(
+            values: HostVolumeResources(
+                volume: volume, importantUsage: 0, standardCapacity: Int(64 * mib))))
+    #expect(
+        HostDiskSpace.shortfall(writableDisks: [Path(disk)], probe: tight)?.availableBytes
+            == 64 * mib)
+
+    #expect(
+        HostDiskSpace.availableCapacity(importantUsage: 300 * Int64(gib), standardCapacity: Int(200 * gib))
+            == 300 * gib)
+    #expect(
+        HostDiskSpace.availableCapacity(importantUsage: nil, standardCapacity: Int(200 * gib))
+            == 200 * gib)
+    #expect(HostDiskSpace.availableCapacity(importantUsage: 0, standardCapacity: nil) == nil)
+    #expect(HostDiskSpace.availableCapacity(importantUsage: nil, standardCapacity: nil) == nil)
 }
 
 @Test("A volume whose free space cannot be read does not block the start")

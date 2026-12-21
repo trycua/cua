@@ -22,7 +22,8 @@ def test_driver_stable_publish_gate_and_workflow_name_are_frozen():
     release = driver.split("\n  release:\n", 1)[1].split("    steps:\n", 1)[0]
     # Only the stable tag push, or a main-dispatched rebuild of an existing stable tag, publishes. Nightly workflow_call runs inherit
     # the caller's schedule/workflow_dispatch event and can never match.
-    assert f"    if: {TAG_PUSH}\n" in release
+    assert f"    if: >-\n      !cancelled() && !failure() &&\n      {TAG_PUSH} &&\n" in release
+    assert "needs.verify-release-artifacts.result == 'success'" in release
     assert "inputs.publish" not in driver
     sdk = source("cd-py-cua-driver.yml")
     assert 'workflows: ["CD: Cua Driver (cross-platform)"]' in sdk
@@ -53,7 +54,8 @@ def test_driver_nightly_publishes_only_after_the_desktop_e2e_gate():
         ("e2e-standalone-browsers", "ref"),
     ):
         block = driver.split(f"\n  {job}:\n", 1)[1].split("\n\n", 1)[0]
-        assert f"    if: {TAG_PUSH} || inputs.channel == 'nightly'\n" in block
+        assert (f"    if: ({TAG_PUSH} && needs.release-attribution-preflight.outputs.certified != 'true') "
+                "|| inputs.channel == 'nightly'\n") in block
         assert f"\n      {sha_input}: {gate_sha}" in block
     # A failed suite fails the reusable build, and publish requires a
     # successful build with no status-function bypass.

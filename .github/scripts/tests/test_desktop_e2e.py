@@ -227,6 +227,53 @@ def test_hosted_recording_and_retry_policy(tmp_path):
     """, "_", ROOT / "scripts/ci/lib/e2e-retry-once.sh", tmp_path], check=True)
 
 
+@pytest.mark.skipif(not shutil.which("jq"), reason="retry bookkeeping needs jq")
+@pytest.mark.parametrize("retry_exit", [0, 101])
+def test_hosted_browser_does_not_wait_for_inherited_stderr(tmp_path, retry_exit):
+    hosted = (ROOT / "scripts/ci/macos/run-hosted-rust-e2e.sh").read_text()
+    assert "CUA_E2E_BROWSER_STDERR=1" in hosted and "CUA_E2E_LOG_TO_FILE=1" in hosted
+    # Model the updater holding the test's stderr open until *after* both
+    # attempts finish. With a tee pipeline the first attempt cannot return.
+    result = subprocess.run(["bash", "-euc", r"""
+        source "$1"
+        cd "$2"
+        export CUA_E2E_RESULTS_FILE="$PWD/results.jsonl" CUA_E2E_LOG_TO_FILE=1
+        export CUA_E2E_VIDEO=retry CUA_E2E_RETRY_ONCE=1
+        touch results.jsonl
+        attempt() {
+            echo "test $CUA_E2E_VIDEO"
+            (
+                for _ in {1..200}; do
+                    if [[ -e finished ]]; then
+                        echo "late $CUA_E2E_VIDEO" >&2
+                        touch "done-$CUA_E2E_VIDEO"
+                        exit
+                    fi
+                    sleep 0.02
+                done
+            ) &
+            echo "$CUA_E2E_VIDEO" >> results.jsonl
+            [[ $CUA_E2E_VIDEO == always ]] || return 42
+            return "$1"
+        }
+        status=0
+        cua_e2e_run_case example example.log "$PWD" attempt "$3" || status=$?
+        touch finished
+        for _ in {1..200}; do
+            [[ -e done-retry && -e done-always ]] && break
+            sleep 0.02
+        done
+        exit "$status"
+    """, "_", ROOT / "scripts/ci/lib/e2e-retry-once.sh", tmp_path, str(retry_exit)],
+        capture_output=True, text=True, timeout=15)
+    assert result.returncode == retry_exit, result.stderr
+    assert "test retry" in result.stdout and "test always" in result.stdout
+    assert (tmp_path / "retried-attempts/example/attempt1.log").read_text() == "test retry\nlate retry\n"
+    assert (tmp_path / "example.log").read_text() == "test always\nlate always\n"
+    assert (tmp_path / "results.jsonl").read_text() == "always\n"
+    assert (tmp_path / "flaky-cases.jsonl").exists() == (retry_exit == 0)
+
+
 def test_browser_shards_keep_each_product_and_case_once(tmp_path):
     jobs = yaml.safe_load((ROOT / ".github/workflows/e2e-rust-standalone-browsers.yml").read_text())["jobs"]
     windows = jobs["browser-windows"]

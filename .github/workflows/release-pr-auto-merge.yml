@@ -22,16 +22,20 @@ on:
     branches: [main]
   schedule:
     # Retain 48 sweeps/day. Every invocation checks the full 16:00–16:59 UTC
-    # window, so the second sweep or a push can recover a delayed first run.
+    # window. Leave time for a missing full gate requested at 16:00 to finish
+    # before the second sweep. No runner waits for the desktop jobs.
     - cron: "17,47 0-15,17-23 * * *"
-    - cron: "0,30 16 * * *"
+    - cron: "0,50 16 * * *"
   workflow_dispatch: {}
 
 permissions:
+  actions: write # read full gate attempts and dispatch the missing main run
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: release-pr-auto-merge-${{ github.event.pull_request.number || 'sweep' }}
+  # A driver label event and a sweep must not both dispatch the same gate.
+  group: release-pr-auto-merge-${{ github.event.pull_request.head.ref != 'release-please--branches--main--components--cua-driver-rs' && github.event.pull_request.number || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
@@ -77,6 +81,7 @@ jobs:
       - name: Enable or disable auto-merge, and alert on stale green release PRs
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GATE_TOKEN: ${{ github.token }}
           ALERTMANAGER_INTAKE_TOKEN: ${{ secrets.ALERTMANAGER_INTAKE_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |

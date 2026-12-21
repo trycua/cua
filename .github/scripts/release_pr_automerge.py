@@ -2,9 +2,10 @@
 """Auto-merge release-please pull requests, and alert when one sits green (CUA-3559).
 
 Enable squash auto-merge behind the required checks. Only cua-driver-rs waits
-for the daily 16:00 UTC window or a release-ready label. Other components are
-eligible immediately. To stop a release, add release-hold (or hold). This
-script disables auto-merge and ci-gate fails while either label is present.
+for the daily 16:00 UTC window or a release-ready label, and for full desktop
+certification on main. Other components are eligible immediately. To stop a
+release, add release-hold (or hold). This script disables auto-merge and
+ci-gate fails while either label is present.
 
     release_pr_automerge.py --repo trycua/cua                # all open release PRs
     release_pr_automerge.py --repo trycua/cua --pr 123       # one PR (pull_request)
@@ -39,6 +40,8 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import workflow_alerts  # noqa: E402
+import cua_driver_certification as certification  # noqa: E402
+import cua_driver_release_pr_skip as release  # noqa: E402
 from cua_driver_release_pr_skip import RELEASE_BRANCH as DRIVER_BRANCH  # noqa: E402
 
 BRANCH_PREFIX = "release-please--branches--"
@@ -138,8 +141,11 @@ def build_alert(pr: dict, repo: str, green_since: dt.datetime, now: dt.datetime,
     }
 
 
-def gh(*args: str) -> str:
-    done = subprocess.run(["gh", *args], capture_output=True, text=True)
+def gh(*args: str, gate: bool = False) -> str:
+    # Only the workflow token needs Actions access. Keep using the release
+    # App for merges so that they trigger Release Please.
+    env = dict(os.environ, GH_TOKEN=os.environ["GATE_TOKEN"]) if gate and os.getenv("GATE_TOKEN") else None
+    done = subprocess.run(["gh", *args], capture_output=True, text=True, env=env, timeout=30 if gate else None)
     if done.returncode != 0:
         raise SystemExit("gh %s failed: %s" % (" ".join(args[:3]), done.stderr.strip()))
     return done.stdout
@@ -169,7 +175,7 @@ def body_guard(pr: dict, repo: str, guard: str) -> str | None:
     return None
 
 
-FIELDS = "number,title,headRefName,headRepositoryOwner,isDraft,labels,autoMergeRequest,headRefOid"
+FIELDS = "number,title,headRefName,headRepositoryOwner,isDraft,labels,autoMergeRequest,headRefOid,baseRefOid"
 
 
 def open_release_prs(repo: str, only: int | None) -> list[dict]:
@@ -188,35 +194,68 @@ def open_release_prs(repo: str, only: int | None) -> list[dict]:
     return [pr for pr in prs if is_release_pr(pr, repo)]
 
 
+def driver_certification(pr: dict, repo: str, now: dt.datetime) -> str | None:
+    pr_path = f"repos/{repo}/pulls/{pr['number']}"
+
+    def api(path: str) -> object:
+        body = json.loads(gh("api", path, gate=True))
+        if path == pr_path:
+            live = dict(pr, labels=body["labels"])
+            if on_hold(live) or waits_for_window(live) != waits_for_window(pr):
+                raise release.Refuse("release labels changed during the sweep")
+        return body
+
+    base = release.commit_sha(pr["baseRefOid"])
+    release.decide(dict(EVENT="pull_request", REPO=repo, PR_NUMBER=str(pr["number"]),
+                        PR_HEAD_SHA=release.commit_sha(pr["headRefOid"]), PR_BASE_SHA=base), api)
+    evidence = certification.find(api, repo, base, now)
+    certification.require_main(api, repo, base)
+    return evidence
+
+
 def reconcile(pr: dict, repo: str, guard: str | None = None, config: dict | None = None,
               *, now: dt.datetime | None = None) -> str:
     n = str(pr["number"])
-    if config is not None and not on_hold(pr):
-        reason = staleness(pr, repo, config)
-        if reason:
-            if pr.get("autoMergeRequest"):
-                gh("pr", "merge", n, "--repo", repo, "--disable-auto")
-            return "#%s: stale (%s); auto-merge off until Release Please refreshes it" % (n, reason)
-    if guard and not on_hold(pr):
-        problem = body_guard(pr, repo, guard)
-        if problem:
-            if pr.get("autoMergeRequest"):
-                gh("pr", "merge", n, "--repo", repo, "--disable-auto")
-            raise BadReleaseBody(problem)
+    driver = pr["headRefName"] == DRIVER_BRANCH
+
+    def disable() -> None:
+        if pr.get("autoMergeRequest"):
+            gh("pr", "merge", n, "--repo", repo, "--disable-auto")
+
     if on_hold(pr):
-        if pr.get("autoMergeRequest"):
-            gh("pr", "merge", n, "--repo", repo, "--disable-auto")
-            return "#%s: hold label, auto-merge disabled" % n
-        return "#%s: hold label, left alone" % n
+        disable()
+        return f"#{n}: hold label, auto-merge off"
     now = now or dt.datetime.now(dt.timezone.utc)
-    if waits_for_window(pr) and now.astimezone(dt.timezone.utc).hour != DRIVER_HOUR_UTC and not eligible_request_time(pr):
-        if pr.get("autoMergeRequest"):
-            gh("pr", "merge", n, "--repo", repo, "--disable-auto")
-        return "#%s: auto-merge off until 16:00 UTC or release-ready" % n
+    try:
+        reason = staleness(pr, repo, config) if config is not None else None
+        if reason:
+            raise release.Refuse(f"stale ({reason}), waiting for Release Please to refresh")
+        problem = body_guard(pr, repo, guard) if guard else None
+        if problem:
+            raise BadReleaseBody(problem)
+        if driver:
+            if (waits_for_window(pr) and now.astimezone(dt.timezone.utc).hour != DRIVER_HOUR_UTC
+                    and not eligible_request_time(pr)):
+                raise release.Refuse("until 16:00 UTC or release-ready")
+            evidence = driver_certification(pr, repo, now)
+    except release.Refuse as exc:
+        disable()
+        return f"#{n}: auto-merge off ({exc})"
+    except (Exception, SystemExit) as exc:
+        # A failed API call must also disarm a previously green request.
+        if driver or isinstance(exc, BadReleaseBody):
+            disable()
+        raise
+    if driver:
+        if not evidence:
+            disable()
+            gh("workflow", "run", certification.WORKFLOW, "--repo", repo, "--ref", "main", gate=True)
+            return f"#{n}: requested full gate on main, auto-merge off until a green sweep"
+        print(f"#{n}: {evidence}")
     if pr.get("autoMergeRequest"):
         return "#%s: auto-merge already on" % n
     # Release Please can refresh a waiting driver PR while the guards run.
-    match = ("--match-head-commit", pr["headRefOid"]) if pr["headRefName"] == DRIVER_BRANCH else ()
+    match = ("--match-head-commit", pr["headRefOid"]) if driver else ()
     gh("pr", "merge", n, "--repo", repo, "--auto", "--squash", *match)
     return "#%s: auto-merge (squash) enabled" % n
 
@@ -254,10 +293,15 @@ def staleness(pr: dict, repo: str, config: dict) -> str | None:
     paths, excluded = relevant_paths(config, pr["headRefName"])
     if not paths:
         return None
-    compare = json.loads(gh("api", "repos/%s/compare/%s...main" % (repo, pr["headRefOid"])))
-    files = [f["filename"] for f in compare.get("files", [])]
-    if compare.get("ahead_by", 0) and len(files) >= 300:
+    base = pr["baseRefOid"] if pr["headRefName"] == DRIVER_BRANCH else "main"
+    compare = json.loads(gh("api", "repos/%s/compare/%s...%s" % (repo, pr["headRefOid"], base)))
+    entries = compare["files"]
+    if compare["ahead_by"] and not entries:
+        return "cannot verify the files changed on main"
+    if len(entries) >= release.MAX_FILES:
         return "main moved by 300+ files since the branch was built"
+    files = [f["filename"] for f in entries]
+    files.extend(f["previous_filename"] for f in entries if f.get("previous_filename"))
     hit = stale_files(files, paths, excluded)
     if hit:
         return "main changed %d relevant file(s) after the branch was built, e.g. %s" % (len(hit), hit[0])

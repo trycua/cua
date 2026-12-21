@@ -50,6 +50,9 @@ jobs:
             /.github/scripts/ci_gate_post_publish_installer.py
             /.github/scripts/ci_gate_scope.py
             /.github/scripts/ci_graph.py
+            /.github/scripts/cua_driver_certification.py
+            /.github/scripts/cua_driver_e2e_gate_paths.py
+            /.github/scripts/cua_driver_release_pr_skip.py
             /.github/scripts/release_attribution.py
             /.github/scripts/release_queue_preflight.py
             /.github/scripts/sync_cua_sandbox_driver_bound.py
@@ -119,6 +122,19 @@ jobs:
           if [[ "$head" == "$GITHUB_REPOSITORY release-please--branches--"* ]]; then
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
+          if [[ "$head" == "$GITHUB_REPOSITORY release-please--branches--main--components--cua-driver-rs" ]]; then
+            echo "driver=true" >> "$GITHUB_OUTPUT"
+          fi
+      # main can advance between enabling auto-merge and entering the queue.
+      # Check the exact queue delta and base again in the required job.
+      - name: Require full desktop certification for the queued driver release
+        if: steps.release_queue.outputs.driver == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+        run: python3 base/.github/scripts/cua_driver_certification.py queue
       - name: Check out the queue commit with its history
         if: ${{ steps.release_queue.outputs.release == 'true' }}
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4

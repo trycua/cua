@@ -9,13 +9,16 @@ gates that make that sequence impossible:
    macOS and Windows signature verification jobs;
 3. the installer bake runs only after the published assets pass signature
    verification and the canonical installers install them on every platform;
-4. no path skips those gates with always() or a similar status override.
+4. an intentional desktop skip can propagate only through explicit success
+   checks on every direct prerequisite, including the installer bake.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
+import subprocess
 
 import pytest
 import yaml
@@ -34,10 +37,8 @@ TAG_PUSH = (
 DO_NOTARIZE = "${{ " + TAG_PUSH + " || inputs.notarize == true }}"
 CAN_PUBLISH = "${{ " + TAG_PUSH + " }}"
 E2E_GATES = {"e2e-linux", "e2e-windows", "e2e-macos", "e2e-standalone-browsers"}
-# The same suites gate the stable tag push and nightly builds.
-E2E_GATE_IF = f"{TAG_PUSH} || inputs.channel == 'nightly'"
+E2E_GATE_IF = f"({TAG_PUSH} && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly'"
 SIGNATURE_GATES = {"verify-macos-release-signatures", "verify-windows-release-signatures"}
-STATUS_OVERRIDES = ("always()", "failure()", "cancelled()", "!cancelled()")
 
 
 def load(path: Path) -> dict:
@@ -52,6 +53,15 @@ def cd() -> dict:
 def needs(job: dict) -> set[str]:
     value = job.get("needs", [])
     return {value} if isinstance(value, str) else set(value)
+
+
+def require_all_success(job: dict, *conditions: str) -> str:
+    """A skipped ancestor suppresses implicit success(). Pin every direct result instead."""
+    required = job["needs"]
+    if isinstance(required, str):
+        required = [required]
+    checks = [f"needs.{dep}.result == 'success'" for dep in required]
+    return " && ".join(["!cancelled()", "!failure()", *conditions, *checks])
 
 
 def step(job: dict, name: str) -> dict:
@@ -161,7 +171,7 @@ def test_macos_arch_builds_feed_only_the_universal_packager(cd: dict) -> None:
 def test_every_publishing_path_is_a_notarized_path(cd: dict) -> None:
     """The release job's trigger must imply CAN_PUBLISH, which implies DO_NOTARIZE via the guard."""
     release = cd["jobs"]["release"]
-    assert release["if"] == TAG_PUSH
+    assert release["if"] == require_all_success(release, TAG_PUSH)
     dispatch = cd[True]["workflow_dispatch"]["inputs"]
     assert "publish" not in dispatch
     assert "inputs.publish" not in CD.read_text(encoding="utf-8")
@@ -194,13 +204,66 @@ def test_signature_jobs_verify_exact_candidate_archives(cd: dict) -> None:
 
 def test_release_job_needs_signature_verification(cd: dict) -> None:
     release = cd["jobs"]["release"]
-    assert {"verify-release-artifacts"} | SIGNATURE_GATES | E2E_GATES <= needs(release)
+    assert {"verify-release-artifacts", "staging-gate"} | SIGNATURE_GATES <= needs(release)
+    assert E2E_GATES <= needs(cd["jobs"]["verify-release-artifacts"])
+    assert E2E_GATES <= ancestors(cd, "release")
     for gate in E2E_GATES:
         assert cd["jobs"][gate]["if"] == E2E_GATE_IF
-    assert not any(override in release["if"] for override in STATUS_OVERRIDES)
+    assert not release.get("continue-on-error")
     publish = step(release, "Publish the verified Release Please draft")
     assert release["steps"].index(step(release, "Refuse to publish unverified or unnotarized artifacts")) < release["steps"].index(publish)
     assert release["outputs"]["version"] == "${{ steps.version.outputs.version }}"
+
+
+def test_required_archive_job_checks_both_paths_before_downloading(cd: dict) -> None:
+    job = cd["jobs"]["verify-release-artifacts"]
+    builds = {"build-linux", "build-windows", "build-macos-universal", "release-attribution-preflight"}
+    assert needs(job) == builds | E2E_GATES | {"build-browser-tests"}
+    assert job["if"].startswith("!cancelled() && !failure() && ")
+    for build in builds:
+        assert f"needs.{build}.result == 'success'" in job["if"]
+    assert "||" not in job["if"] and not job.get("continue-on-error")
+    guard = job["steps"][0]
+    assert guard["name"] == "Require complete desktop evidence"
+    assert not guard.get("if") and not guard.get("continue-on-error")
+    assert guard["env"] == {
+        "CAN_PUBLISH": CAN_PUBLISH,
+        "CERTIFIED": "${{ needs.release-attribution-preflight.outputs.certified }}",
+        "CHANNEL": "${{ inputs.channel }}",
+        "JOBS": "${{ toJSON(needs) }}",
+    }
+    assert "verify_cua_driver_release_archives.py" in job["steps"][-1]["run"]
+
+
+@pytest.mark.parametrize("publish,channel,certified,expected", [
+    ("true", "", "true", "skipped"),
+    ("true", "", "false", "success"),
+    ("true", "", "", "success"),
+    ("true", "", "unknown", "success"),
+    ("false", "nightly", "true", "success"),
+    ("false", "nightly", "", "success"),
+    ("false", "", "", "skipped"),
+    ("true", "nightly", "true", "success"),
+    ("", "", "true", None),
+])
+def test_every_desktop_job_must_match_the_evidence(cd, publish, channel, certified, expected):
+    script = step(cd["jobs"]["verify-release-artifacts"], "Require complete desktop evidence")["run"]
+    results = {name: {"result": expected} for name in E2E_GATES | {"build-browser-tests"}}
+
+    def passes(jobs):
+        return subprocess.run(["bash", "-c", script], env={
+            "CAN_PUBLISH": publish, "CHANNEL": channel, "CERTIFIED": certified, "JOBS": json.dumps(jobs),
+        }, capture_output=True).returncode == 0
+
+    if expected is None:
+        for status in ("skipped", "success"):
+            assert not passes({name: {"result": status} for name in results})
+        return
+    assert passes(results)
+    for name in results:
+        assert not passes({k: v for k, v in results.items() if k != name})
+        for bad in {"success", "failure", "cancelled", "skipped"} - {expected}:
+            assert not passes({**results, name: {"result": bad}}), (name, bad)
 
 
 def test_browser_shards_wait_for_both_shipping_drivers_and_matching_tests(cd: dict) -> None:
@@ -247,10 +310,10 @@ def test_installer_bake_needs_post_publication_verification(cd: dict) -> None:
     assert installers["with"] == {"versions": "${{ needs.release.outputs.version }}"}
     for job in (signatures, installers):
         assert needs(job) == {"release"}
-        assert "if" not in job
+        assert job["if"] == require_all_success(job)
 
     assert needs(bake) == {"release", "verify-published-signatures", "verify-published-installers"}
-    assert "if" not in bake
+    assert bake["if"] == require_all_success(bake)
     advance = step(bake, "Advance public installer version through a pull request")
     assert advance["env"]["VERSION"] == "${{ needs.release.outputs.version }}"
     assert "--withdrawn-path \"$UPDATE_ROOT/.github/release-state/cua-driver-rs-withdrawn-versions\"" in advance["run"]
@@ -272,17 +335,16 @@ def test_only_the_gated_bake_job_moves_the_public_installers(cd: dict) -> None:
     } <= ancestors(cd, "advance-installer-version")
 
 
-def test_no_gate_is_bypassed_by_a_status_override(cd: dict) -> None:
-    for name in (
-        "release",
-        "verify-macos-release-signatures",
-        "verify-windows-release-signatures",
-        "verify-published-signatures",
-        "verify-published-installers",
-        "advance-installer-version",
-    ):
-        condition = str(cd["jobs"][name].get("if", ""))
-        assert not any(override in condition for override in STATUS_OVERRIDES), name
+def test_no_gate_is_bypassed_when_desktop_jobs_are_intentionally_skipped(cd: dict) -> None:
+    jobs = cd["jobs"]
+    for name in SIGNATURE_GATES:
+        assert not re.search(r"(always|failure|cancelled|success)\(\)", jobs[name].get("if", ""))
+    for name in ("release", "verify-published-signatures", "verify-published-installers", "advance-installer-version"):
+        job = jobs[name]
+        assert "verify-release-artifacts" in ancestors(cd, name)
+        assert not job.get("continue-on-error")
+        conditions = [TAG_PUSH] if name == "release" else []
+        assert job["if"] == require_all_success(job, *conditions), name
 
 
 def test_signature_workflow_checks_what_the_operating_systems_check() -> None:

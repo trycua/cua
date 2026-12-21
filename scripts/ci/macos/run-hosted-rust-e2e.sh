@@ -565,6 +565,7 @@ if [[ "${LANE}" == browser ]]; then
   CUA_TEST_DRIVER_BIN="${CARGO_TARGET_DIR}/release/cua-driver" \
     CUA_E2E_BROWSER_PRODUCTS="${STANDALONE_BROWSER_PRODUCTS}" \
     CUA_E2E_BROWSER_STDERR=1 \
+    CUA_E2E_LOG_TO_FILE=1 \
     CUA_E2E_ARTIFACT_DIR="${BROWSER_ARTIFACT_DIR}" \
     bash "${REPO_ROOT}/scripts/ci/run-rust-standalone-browser-e2e.sh" \
     || MATRIX_STATUS=$?

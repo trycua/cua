@@ -1,7 +1,7 @@
 name: "E2E: Cua Driver release gate"
 
-# The desktop E2E lanes the stable tag gate runs (Linux, Windows, macOS hosted
-# native, standalone browsers), WITHOUT publishing anything. Three sizes:
+# Desktop E2E for stable releases (Linux, Windows, hosted macOS and standalone
+# browsers). This workflow never publishes. Three sizes:
 #
 #   full   Linux, Windows and macOS full matrices and the standalone browser
 #          lanes (26 to 47 min per lane). Runs after merge and at release:
@@ -9,8 +9,7 @@ name: "E2E: Cua Driver release gate"
 #            - every push to main that touches the gated paths (runs queue, a
 #              burst of merges is one pending run for the newest commit),
 #            - a manual dispatch,
-#            - and the stable tag run in cd-rust-cua-driver.yml, which reruns
-#              every lane on the exact release commit and blocks publishing.
+#            - and in CD when the tag cannot reuse a full main certification.
 #   quick  Opt in on any PR (including a draft) with e2e-gate. Runs
 #          the shared Windows lane, the shared Linux lane and the hosted macOS
 #          shared lane (click, type, scroll, drag, focus and background input)
@@ -27,12 +26,12 @@ name: "E2E: Cua Driver release gate"
 # By default PRs defer desktop E2E to the merge queue. Gated paths come
 # from the base selector (.github/scripts/cua_driver_e2e_gate_paths.py).
 # Only verified cua-driver-rs release metadata skips the queue and push
-# lanes. The stable tag run covers that exact commit before publication.
+# lanes. The queue requires a full green main run. CD independently verifies
+# that evidence against the tag's parent before reusing it.
 #
 # A full run that fails on main alerts (workflow-failure-alerts.yml, Alertmanager)
 # and opens or updates ONE tracking issue (the nightly-report job). The break is
-# already on main, so it is fixed forward: a Windows break is fixed with a new PR,
-# and the stable tag gate still blocks publishing until main is green.
+# already on main. Fix it forward while the release PR waits for green.
 #
 # macOS    hosted macOS seeds TCC state, so e2e-rust-macos.yml refuses
 #          pull_request events. On labeled PRs (same-repo only) the `macos-pr`
@@ -57,6 +56,7 @@ on:
       - "libs/cua-driver/**"
       - "scripts/ci/**"
       - ".github/scripts/cua_driver_e2e_gate_paths.py"
+      - ".github/scripts/cua_driver_certification.py"
       - ".github/scripts/cua_driver_release_pr_skip.py"
       - ".github/workflows/e2e-rust-*.yml"
       - ".github/workflows/e2e-cua-driver-release-gate.yml"
@@ -140,8 +140,7 @@ jobs:
             (( $(grep -c . <<< "$out") < 300 )) || return 0
             printf '%s\n' "$out"
           }
-          # A cua-driver-rs Release Please change: the stable tag run in cd-rust-cua-driver.yml reruns every
-          # lane on its exact merge commit, so queue and push runs would only repeat it. The helper
+          # The required ci-gate checks the full certification on the release queue base. The helper
           # prints `skip: <reason>` only after checking the PR's author, branch, base, labels and its full
           # changed-file list (see the script); every other answer, a missing script included, runs the lanes.
           release_skip() {
@@ -395,6 +394,15 @@ jobs:
           done
           jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$LANES" >/dev/null
           echo "All release-gate lanes passed." | tee -a "$GITHUB_STEP_SUMMARY"
+      # This step's success on this attempt is the evidence read through
+      # Actions by cua_driver_certification.py. A no-op push has a green
+      # result too, but skips this step. Evaluate lanes must pass first.
+      - name: Certify full desktop matrix on main
+        if: >-
+          success() && github.ref == 'refs/heads/main' &&
+          needs.decide.outputs.run == 'true' && needs.decide.outputs.lanes == 'full' &&
+          needs.decide.outputs.platform == 'all'
+        run: echo "Full main certification for $GITHUB_SHA (attempt $GITHUB_RUN_ATTEMPT)." >> "$GITHUB_STEP_SUMMARY"
 
   # Nightly and post-merge full runs: keep ONE tracking issue up to date (same
   # pattern as release-pipeline-guard.yml). Fails when the gate failed so the run is
@@ -446,7 +454,7 @@ jobs:
           if [[ -n "$failed" ]]; then status="FAILING"; else status="passing, with flaky cases"; fi
           body="Cua Driver release gate (${MODE:-nightly} full run) on main @ \`${SHA:0:12}\` is **${status}** ($(date -u +%FT%TZ), [run]($RUN_URL))."$'\n\n'
           if [[ -n "$failed" ]]; then
-            body+="### Failed lanes"$'\n\n'"$failed"$'\n\n'"A case counts as failed only after a retry also failed. This suite runs after merge, so the break is already on main: fix it forward with a new PR (a Windows break included). The tag gate runs these same lanes on the release commit and blocks publishing until main is green."$'\n\n'
+            body+="### Failed lanes"$'\n\n'"$failed"$'\n\n'"A case counts as failed only after a retry also failed. The driver release PR waits for a green full gate on main before tagging. Rerun a flake or fix the break on main."$'\n\n'
           fi
           [[ -z "$flaky" ]] || body+="$flaky"$'\n\n'
           body+="This issue is updated by \`.github/workflows/e2e-cua-driver-release-gate.yml\` and closes itself on the first fully clean full run."

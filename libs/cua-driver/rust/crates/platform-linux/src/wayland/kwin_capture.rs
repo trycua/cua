@@ -314,7 +314,7 @@ pub(crate) fn popup_owner(window_id: u64) -> Option<String> {
         .map(|record| record.owner.clone())
 }
 
-fn listed(window_id: u64) -> bool {
+pub(crate) fn listed(window_id: u64) -> bool {
     ids()
         .lock()
         .is_ok_and(|ids| ids.uuid_for(window_id).is_some())
@@ -445,8 +445,8 @@ impl Popup {
             && owning_pid(properties, Some(self.pid)).ok() == Some(self.pid)
             && properties
                 .get("hasTransientParent")
-                .and_then(|v| bool::try_from(v).ok())
-                .unwrap_or(false)
+                // KWin 6.3/6.6 omit this field. GetPopups verified the chain.
+                .is_none_or(|v| bool::try_from(v).ok() == Some(true))
     }
 }
 
@@ -468,13 +468,30 @@ async fn popups(connection: &zbus::Connection, owner: &str) -> anyhow::Result<Ve
     Ok(serde_json::from_str(&json)?)
 }
 
-async fn popup_pid_for(connection: &zbus::Connection, owner: &str, uuid: &str) -> Option<u32> {
+async fn capture_pid(
+    connection: &zbus::Connection,
+    owner: &str,
+    uuid: &str,
+    properties: &Properties,
+    announced: Option<u32>,
+    stored: Option<&PopupRecord>,
+) -> anyhow::Result<u32> {
+    let Some(record) = stored else {
+        return owning_pid(properties, announced);
+    };
+    // Enumeration identifies a popup, but only the current helper can prove
+    // that it still belongs to the same active top-level.
     popups(connection, owner)
-        .await
-        .ok()?
+        .await?
         .into_iter()
-        .find(|popup| same_uuid(&popup.uuid, uuid) && popup.pid != 0)
+        .find(|popup| {
+            same_uuid(&popup.uuid, uuid)
+                && same_uuid(&popup.parent, &record.owner)
+                && popup.pid == record.pid
+                && popup.matches(properties)
+        })
         .map(|popup| popup.pid)
+        .context("KWin popup ownership no longer verified")
 }
 
 pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
@@ -677,18 +694,15 @@ fn request_active(mut plasma: Plasma, uuid: String) -> anyhow::Result<()> {
 }
 
 pub fn capture(window_id: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
-    let (uuid, stored_popup_pid) = {
+    let (uuid, stored_popup) = {
         let registry = ids()
             .lock()
             .map_err(|_| anyhow::anyhow!("KWin id registry poisoned"))?;
         let uuid = registry
             .uuid_for(window_id)
             .context("KWin window was not enumerated in this connection")?;
-        let stored_popup_pid = registry
-            .popup_owners
-            .get(&window_id)
-            .map(|record| record.pid);
-        (uuid, stored_popup_pid)
+        let stored_popup = registry.popup_owners.get(&window_id).cloned();
+        (uuid, stored_popup)
     };
     let announced = window_pids(Connection::connect_to_env()?, std::slice::from_ref(&uuid))?
         .get(&uuid)
@@ -707,16 +721,15 @@ pub fn capture(window_id: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
             same_uuid(text(&before, "uuid")?, &uuid),
             "KWin window identity mismatch"
         );
-        let before_announced = if before.contains_key("pid") || announced.is_some() {
-            announced
-        } else if stored_popup_pid.is_some() {
-            popup_pid_for(&connection, &owner, &uuid)
-                .await
-                .or(stored_popup_pid)
-        } else {
-            None
-        };
-        let actual_pid = owning_pid(&before, before_announced)?;
+        let actual_pid = capture_pid(
+            &connection,
+            &owner,
+            &uuid,
+            &before,
+            announced,
+            stored_popup.as_ref(),
+        )
+        .await?;
         ensure!(
             pid.is_none_or(|pid| pid == actual_pid),
             "KWin window PID mismatch"
@@ -740,17 +753,18 @@ pub fn capture(window_id: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
         );
         let png = read_image(&result, &mut reader).await?;
         let after = info(&connection, &owner, &uuid).await?;
-        let after_announced = if after.contains_key("pid") || announced.is_some() {
-            announced
-        } else if stored_popup_pid.is_some() {
-            popup_pid_for(&connection, &owner, &uuid)
-                .await
-                .or(before_announced)
-        } else {
-            None
-        };
         ensure!(
-            !after.is_empty() && owning_pid(&after, after_announced)? == actual_pid,
+            !after.is_empty()
+                && capture_pid(
+                    &connection,
+                    &owner,
+                    &uuid,
+                    &after,
+                    announced,
+                    stored_popup.as_ref()
+                )
+                .await?
+                    == actual_pid,
             "KWin window changed during capture"
         );
         let (width, height) = logical_size(
@@ -978,13 +992,15 @@ mod tests {
         // KWin 6.3/6.6 omit "pid" from getWindowInfo: fall back to GetPopups()'s pid.
         properties.remove("pid");
         assert!(popup.matches(&properties));
+        properties.remove("hasTransientParent");
+        assert!(popup.matches(&properties));
         // When "pid" is present, a mismatch or invalid value must still be rejected.
         properties.insert("pid".into(), OwnedValue::from(8i32));
         assert!(!popup.matches(&properties));
         properties.insert("pid".into(), OwnedValue::from(-1i32));
         assert!(!popup.matches(&properties));
         properties.insert("pid".into(), OwnedValue::from(7i32));
-        properties.remove("hasTransientParent");
+        properties.insert("hasTransientParent".into(), OwnedValue::from(false));
         assert!(!popup.matches(&properties));
         properties.insert("hasTransientParent".into(), OwnedValue::from(true));
         properties.insert(

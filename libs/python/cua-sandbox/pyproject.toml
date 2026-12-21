@@ -44,7 +44,7 @@ dependencies = [
 
 [project.optional-dependencies]
 driver = [
-    "cua-driver>=0.37.0,<0.83",
+    "cua-driver>=0.37.0,<0.84",
 ]
 auth = [
     "webbrowser-open>=0.0.1",

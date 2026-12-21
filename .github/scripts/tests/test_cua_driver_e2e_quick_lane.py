@@ -41,7 +41,7 @@ class QuickLane(unittest.TestCase):
         self.assertEqual(files("seq 300"), [])
         self.assertEqual(len(files("seq 299")), 299)
 
-    def test_release_gate_still_runs_every_lane_on_the_tag_sha(self):
+    def test_release_gate_fallback_still_runs_every_lane_on_the_tag_sha(self):
         for wf in ("e2e-rust-linux.yml", "e2e-rust-windows.yml", "e2e-rust-macos.yml", "e2e-rust-standalone-browsers.yml"):
             self.assertIn(f"uses: ./.github/workflows/{wf}", CD)
         for name in ("e2e-linux", "e2e-windows", "e2e-macos", "e2e-standalone-browsers"):
@@ -102,6 +102,8 @@ def merged_pr(**over):
 
 def compare(files, commits=1, status="ahead"):
     return {"status": status, "ahead_by": commits, "total_commits": commits,
+            "base_commit": {"sha": BEFORE}, "merge_base_commit": {"sha": BEFORE},
+            "commits": [{"sha": AFTER}], "behind_by": 0,
             "files": [{"filename": f} for f in files]}
 
 
@@ -228,7 +230,7 @@ class ReleasePleaseSkip(unittest.TestCase):
         # 300 files or more: the list may be cut off, even when every name repeats a release file.
         big = [RELEASE[i % len(RELEASE)] for i in range(300)]
         for event in EVENTS:
-            for files in ([], no_version, big):
+            for files in ([], no_version, big, RELEASE + [skipper.VERSION_FILE]):
                 pr = base_pr(event)(changed_files=len(files))
                 self.assertEqual(verdict(event, files=files, pr=pr), "run", (event, len(files)))
         # A PR whose file pages disagree with its own count.
@@ -301,6 +303,16 @@ class ReleasePleaseSkip(unittest.TestCase):
         self.assertEqual(verdict("merge_group", commits=2), "run")
         self.assertEqual(verdict("merge_group", pr=release_pr(state="closed")), "run")
 
+    def test_queue_and_push_require_a_complete_comparison_of_the_event_commits(self):
+        for change in ({"behind_by": 1}, {"merge_base_commit": {"sha": PR_HEAD}},
+                       {"base_commit": {"sha": PR_HEAD}}, {"commits": []},
+                       {"commits": [{"sha": PR_HEAD}]}, {"commits": [{"sha": AFTER}] * 2}):
+            with self.subTest(change=change), self.assertRaises(skipper.Refuse):
+                skipper.compare_one_commit(lambda _: {**compare(RELEASE), **change}, REPO, BEFORE, AFTER)
+        for base in (AFTER, BEFORE[:7], BEFORE + "\n"):
+            with self.assertRaises(skipper.Refuse):
+                skipper.compare_one_commit(lambda _: compare(RELEASE), REPO, base, AFTER)
+
     def test_push_identity(self):
         self.assertEqual(verdict("push", env={"PUSH_BEFORE": "0" * 40}), "run")
         self.assertEqual(verdict("push", env={"PUSH_BEFORE": ""}), "run")
@@ -309,6 +321,7 @@ class ReleasePleaseSkip(unittest.TestCase):
         self.assertEqual(verdict("push", pulls=[{"number": PR}, {"number": PR + 1}]), "run")
         self.assertEqual(verdict("push", pulls=[{"number": str(PR)}]), "run")
         self.assertEqual(verdict("push", pr=merged_pr(merged=False)), "run")
+        self.assertEqual(verdict("push", pr=merged_pr(state="open")), "run")
         self.assertEqual(verdict("push", pr=merged_pr(merge_commit_sha="6" * 40)), "run")
         self.assertEqual(verdict("push", pr=merged_pr(base={"ref": "dev"})), "run")
         self.assertEqual(verdict("pull_request", env={"EVENT": "schedule"}), "run")

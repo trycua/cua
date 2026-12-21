@@ -27,6 +27,7 @@ def pr(number=1, ref="release-please--branches--main--components--cua-sdk", owne
         "labels": [{"name": name} for name in labels],
         "autoMergeRequest": auto,
         "headRefOid": "a" * 40,
+        "baseRefOid": "b" * 40,
     }
 
 
@@ -141,6 +142,17 @@ class Wiring(unittest.TestCase):
         self.assertIn("synchronize, edited,", text)
         self.assertIn("--guard .github/scripts/release_please_tag_guard.cjs", text)
 
+    def test_gate_queries_and_dispatch_use_the_workflow_token_only(self):
+        with mock.patch.dict(rp.os.environ, GH_TOKEN="app", GATE_TOKEN="workflow"), mock.patch.object(
+            rp.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=""),
+        ) as execute:
+            for command in (("api", "repos/trycua/cua/actions/runs/42"), ("workflow", "run", rp.certification.WORKFLOW)):
+                rp.gh(*command, gate=True)
+                self.assertEqual(execute.call_args.kwargs["env"]["GH_TOKEN"], "workflow")
+            rp.gh("pr", "merge")
+            self.assertIsNone(execute.call_args.kwargs["env"])
+            self.assertEqual(rp.os.environ["GH_TOKEN"], "app")
+
 
 CONFIG = {
     "packages": {
@@ -161,6 +173,9 @@ def compare(*files):
 
 class StaleReleaseBranch(unittest.TestCase):
     """cua-driver-rs 0.41.5: #6834 merged 13 s after #6766, so its changelog missed #6766."""
+
+    def setUp(self):
+        self.enterContext(mock.patch.object(rp, "driver_certification", return_value="full gate"))
 
     def test_new_component_commit_on_main_holds_auto_merge_off(self):
         with mock.patch.object(rp, "gh", return_value=compare("libs/cua-driver/rust/crates/x.rs")) as gh:
@@ -183,6 +198,14 @@ class StaleReleaseBranch(unittest.TestCase):
 
     def test_release_tooling_change_counts(self):
         self.assertEqual(rp.stale_files([".github/scripts/release_attribution.py"], ["libs/cua-driver"], []), [".github/scripts/release_attribution.py"])
+
+    def test_compare_is_pinned_and_renames_and_missing_diffs_cannot_pass(self):
+        moved = {"filename": "notes.md", "previous_filename": "libs/cua-driver/rust/a.rs"}
+        for entries in ([], [moved]):
+            with mock.patch.object(rp, "gh", return_value=json.dumps({"ahead_by": 1, "files": entries})) as gh:
+                out = rp.reconcile(pr(ref=DRIVER), "trycua/cua", config=CONFIG, now=WINDOW)
+                self.assertIn("stale", out)
+                gh.assert_called_once_with("api", "repos/trycua/cua/compare/" + "a" * 40 + "..." + "b" * 40)
 
     def test_up_to_date_branch_is_enabled(self):
         with mock.patch.object(rp, "gh", side_effect=[compare(), ""]) as gh:
@@ -214,16 +237,22 @@ class ReleaseHoldLabel(unittest.TestCase):
 class DriverCadence(unittest.TestCase):
     armed = {"mergeMethod": "SQUASH", "enabledAt": "2026-11-05T16:02:00Z"}
 
+    def setUp(self):
+        self.certify = self.enterContext(mock.patch.object(rp, "driver_certification", return_value="full gate"))
+
     def test_full_utc_hour_and_only_exact_driver_branch_waits(self):
         for minute in (-1, 0, 17, 30, 47, 59, 60, 480):
             with self.subTest(minute=minute), mock.patch.object(rp, "gh") as gh:
+                self.certify.reset_mock()
                 now = (WINDOW + dt.timedelta(minutes=minute)).astimezone(dt.timezone(dt.timedelta(hours=5)))
                 rp.reconcile(pr(ref=DRIVER), "trycua/cua", now=now)
                 if 0 <= minute < 60:
+                    self.certify.assert_called_once()
                     gh.assert_called_once_with("pr", "merge", "1", "--repo", "trycua/cua", "--auto", "--squash",
                                                "--match-head-commit", "a" * 40)
                 else:
                     gh.assert_not_called()
+                    self.certify.assert_not_called()
         for ref in (DRIVER + "-beta", DRIVER.replace("main", "other"), DRIVER.replace("cua-driver-rs", "cua-sdk")):
             with mock.patch.object(rp, "gh") as gh:
                 rp.reconcile(pr(ref=ref), "trycua/cua", now=NOW)
@@ -301,11 +330,103 @@ class DriverCadence(unittest.TestCase):
 
         workflow = yaml.safe_load((ROOT / ".github/workflows/release-pr-auto-merge.yml").read_text())
         triggers = workflow[True]
-        self.assertEqual([s["cron"] for s in triggers["schedule"]], ["17,47 0-15,17-23 * * *", "0,30 16 * * *"])
+        self.assertEqual([s["cron"] for s in triggers["schedule"]], ["17,47 0-15,17-23 * * *", "0,50 16 * * *"])
         self.assertTrue({"labeled", "unlabeled", "synchronize"} <= set(triggers["pull_request"]["types"]))
         step = workflow["jobs"]["auto-merge"]["steps"][-1]["run"]
         self.assertIn('args+=(--pr "$PR_NUMBER")', step)
         self.assertIn("args+=(--alert)", step)
+
+
+class DriverCertification(unittest.TestCase):
+    repo = "trycua/cua"
+    armed = DriverCadence.armed
+
+    def setUp(self):
+        self.driver = pr(ref=DRIVER, labels=["autorelease: pending", "release-ready"])
+        self.live = {
+            "number": 1, "state": "open", "draft": False, "changed_files": 1,
+            "user": {"login": rp.release.RELEASE_BOT},
+            "base": {"ref": "main", "sha": "b" * 40},
+            "head": {"ref": DRIVER, "sha": "a" * 40, "repo": {"full_name": self.repo}},
+            "labels": self.driver["labels"],
+        }
+        self.files = [{"filename": rp.release.VERSION_FILE}]
+        self.main = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "b" * 40}}
+        self.commands = []
+
+        def gh(*args, gate=False):
+            if args[0] == "api":
+                self.assertTrue(gate)
+                return json.dumps({
+                    "repos/trycua/cua/pulls/1": self.live,
+                    "repos/trycua/cua/pulls/1/files?per_page=100&page=1": self.files,
+                    "repos/trycua/cua/git/ref/heads/main": self.main,
+                }[args[1]])
+            self.commands.append((args, gate))
+
+        self.enterContext(mock.patch.object(rp, "gh", side_effect=gh))
+        self.find = self.enterContext(mock.patch.object(rp.certification, "find", return_value="green"))
+
+    def test_a_missing_run_is_dispatched_once_then_a_later_sweep_arms_the_same_version(self):
+        self.find.side_effect = [None, rp.release.Refuse("queued"), "green"]
+        for _ in range(2):
+            self.assertIn("auto-merge off", rp.reconcile(self.driver, self.repo, now=NOW))
+        self.assertEqual(self.commands, [
+            (("workflow", "run", "e2e-cua-driver-release-gate.yml", "--repo", self.repo, "--ref", "main"), True),
+        ])
+        rp.reconcile(self.driver, self.repo, now=NOW)
+        self.assertEqual(self.commands[-1], (
+            ("pr", "merge", "1", "--repo", self.repo, "--auto", "--squash", "--match-head-commit", "a" * 40), False,
+        ))
+        self.assertEqual(self.find.call_args.args[1:], (self.repo, "b" * 40, NOW))
+
+    def test_red_pending_or_unreadable_certificate_disarms_without_redispatch(self):
+        for error in (rp.release.Refuse("failed"), rp.release.Refuse("in progress"),
+                      SystemExit("API failed"), ValueError("invalid JSON")):
+            with self.subTest(error=error):
+                self.commands.clear()
+                self.find.side_effect = error
+                driver = dict(self.driver, autoMergeRequest=self.armed)
+                if isinstance(error, rp.release.Refuse):
+                    rp.reconcile(driver, self.repo, now=NOW)
+                else:
+                    with self.assertRaises(type(error)):
+                        rp.reconcile(driver, self.repo, now=NOW)
+                self.assertEqual(self.commands, [(("pr", "merge", "1", "--repo", self.repo, "--disable-auto"), False)])
+
+    def test_a_changed_release_or_moving_main_cannot_dispatch_or_enable(self):
+        for field, value in (
+            ("user", {"login": "someone"}),
+            ("head", {**self.live["head"], "sha": "c" * 40}),
+            ("base", {"ref": "main", "sha": "c" * 40}),
+            ("labels", [{"name": "autorelease: pending"}]),
+            ("labels", [*self.live["labels"], {"name": "release-hold"}]),
+            ("changed_files", 2),
+        ):
+            with self.subTest(field=field), mock.patch.dict(self.live, {field: value}):
+                rp.reconcile(self.driver, self.repo, now=NOW)
+        self.files.append({"filename": "libs/cua-driver/rust/crates/driver/src/lib.rs"})
+        with mock.patch.dict(self.live, changed_files=2):
+            rp.reconcile(self.driver, self.repo, now=NOW)
+        self.find.assert_not_called()
+        self.files.pop()
+        self.main["object"]["sha"] = "c" * 40
+        for evidence in (None, "green"):
+            self.find.return_value = evidence
+            rp.reconcile(self.driver, self.repo, now=NOW)
+        self.assertEqual(self.commands, [])
+
+    def test_dispatch_permissions_and_serialization(self):
+        import yaml
+
+        flow = yaml.safe_load((ROOT / ".github/workflows/release-pr-auto-merge.yml").read_text())
+        self.assertEqual(flow["permissions"]["actions"], "write")
+        self.assertIn(DRIVER, flow["concurrency"]["group"])
+        self.assertIn("|| 'sweep'", flow["concurrency"]["group"])
+        self.assertFalse(flow["concurrency"]["cancel-in-progress"])
+        env = flow["jobs"]["auto-merge"]["steps"][-1]["env"]
+        self.assertEqual(env["GATE_TOKEN"], "${{ github.token }}")
+        self.assertEqual(env["GH_TOKEN"], "${{ steps.app-token.outputs.token }}")
 
 
 if __name__ == "__main__":

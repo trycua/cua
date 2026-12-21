@@ -178,14 +178,24 @@ subsequent change in the PR review record.
 
 ### Automatic release gate
 
-Stable Cua Driver releases need no manual E2E or publish dispatch. The
-`cua-driver-rs-v*` tag that Release Please creates starts
-`.github/workflows/cd-rust-cua-driver.yml`, which calls the Linux, Windows,
-hosted macOS, and standalone-browser E2E workflows through `workflow_call`
-against the exact tag SHA. The draft release is published only when those
-suites, the builds, and the release artifact checks pass. Nightly builds run
-the same four suites against the nightly source SHA whenever the nightly plan
-builds. A failed suite fails the nightly run and its prerelease is not
+Stable releases require a full green Linux, Windows, hosted macOS and
+standalone-browser gate on `main` before auto-merge. The required merge
+queue check repeats that decision on the queued tree. The
+[certification check](../../.github/scripts/cua_driver_certification.py)
+accepts the newest applicable full gate from the past 14 days. It checks
+the successful run attempt's full-matrix step. A green no-op push cannot
+certify a release. Unrelated changes on `main` can carry evidence forward
+only across a complete comparison that leaves driver and gate inputs intact.
+
+For a stable tag or `rebuild_tag`, CD verifies the bot's merged release PR,
+the tag, the checked-out commit and the complete first-parent diff. Only the
+[release files](../../.github/scripts/cua_driver_release_pr_skip.py) may
+change. CD records the certified run link, attempt and SHA in the preflight
+summary. On any uncertainty it runs every lane on the tagged commit.
+The release artifact contract checks the desktop results before publication.
+
+Nightly builds run the same four suites against the nightly source SHA
+whenever the nightly plan builds. A failed suite fails the nightly run and its prerelease is not
 published. The logged-in macOS Lume matrix is not part of the automatic gate;
 it remains pre-merge evidence. Manual dispatch of the same workflows stays the
 way to certify a pull request candidate.
@@ -406,8 +416,8 @@ The canonical installers (`https://cua.ai/driver/install.sh` and `install.ps1`) 
 
 A stable release has exactly one path to users, and nobody dispatches anything along it:
 
-1. Merging the Release Please pull request creates the `cua-driver-rs-v*` tag and a draft release.
-2. The tag push runs `.github/workflows/cd-rust-cua-driver.yml`. It builds every artifact, runs the Linux, Windows, hosted macOS, and standalone-browser E2E gates against the tag SHA, and verifies the candidate signatures.
+1. After full desktop certification on `main`, merging the Release Please pull request creates the `cua-driver-rs-v*` tag and a draft release.
+2. The tag push runs `.github/workflows/cd-rust-cua-driver.yml`. It builds every artifact, verifies the [desktop evidence](#automatic-release-gate) or runs all suites on the tag, and verifies the candidate signatures.
 3. `release` publishes the draft only after all of those pass.
 4. The published assets are verified again. Only then does `advance-installer-version` bake the new version into the installers on `main`.
 
@@ -490,12 +500,15 @@ test. The absolute paths matter because Cargo embeds them in test binaries.
 Shared evidence retains results, logs and recordings for 14 days and excludes
 duplicate installer packages and visible binary copies.
 
-For standalone browsers, CD builds the tests, report tool and Electron
+When CD runs standalone browsers, it builds the tests, report tool and Electron
 fixture once per OS alongside the release packages. The shards take the signed
 Windows driver and the Linux driver with `portal-input` from those x86_64
 builds. The one-day artifacts are scoped to the workflow run, OS and checked
 out commit SHA. A missing artifact fails the gate. Standalone runs and the
 full gate on `main` build a self-contained bundle per OS.
+On hosted macOS, each browser attempt writes to its own file and replays the
+log when the test exits. Browser updaters can keep writing diagnostics without
+delaying the next test or mixing output with a retry.
 
 | Trigger | Size | What runs |
 | --- | --- | --- |
@@ -504,15 +517,16 @@ full gate on `main` build a self-contained bundle per OS.
 | Merge queue | queue | The affected desktop lanes or the Linux proof on the merged tree. |
 | Push to `main` | full | Changes to [gated paths](../../.github/scripts/cua_driver_e2e_gate_paths.py). A burst of merges keeps the newest pending run. |
 | Nightly at 06:00 UTC or manual dispatch | full | The scheduled run checks the head of `main`. |
-| Stable tag, rebuild or nightly release | full | CD requires every lane to pass at the exact release SHA before publication. |
+| Stable tag or rebuild | full | CD verifies the full main certification or runs every lane on the tag SHA. |
+| Nightly release | full | CD runs every lane on the nightly source SHA. |
 
 The [release metadata check](../../.github/scripts/cua_driver_release_pr_skip.py)
 can skip the queue and push runs for a verified `cua-driver-rs` Release Please
-change. The tag run still certifies the release commit. An incomplete diff,
+change. The required queue and tag checks still verify certification. An incomplete diff,
 an unexpected file, a different author or branch, an API error or `e2e-gate`
 keeps the normal checks. See [release timing and holds](../../docs/release-hold.md).
 
-A failed full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)" (the title predates the post-merge run). The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. A break the quick lane could not see, a Windows break included, is already on `main` when the full run finds it, so it is **fixed forward** with a new PR; the stable tag gate blocks a release until `main` is green again.
+A failed scheduled or post-merge full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)". The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. Rerun a flake or fix the break on `main` while the release PR waits.
 
 **Retry once.** In lanes with retry enabled a failed case is rerun once (`lib/e2e-retry-once.sh`, and `Invoke-CargoTest` in the Windows runner). A pass on the retry is flaky: it is listed under "Flaky cases" in the job summary and in the tracking issue, and does not fail the gate. Two failures are a real failure. The first attempt's rows, trajectory and log are kept under `retried-attempts/` in the lane artifact. Windows standalone browser failures remain fatal. This lane records video on a GitHub rerun of the job and schedules no extra tests.
 

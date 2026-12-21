@@ -9,6 +9,7 @@
 use super::*;
 use std::os::fd::AsRawFd;
 use x11rb::protocol::{
+    xfixes::ConnectionExt as _,
     xinput::{self, ConnectionExt as _, DeviceType, XIDeviceInfo},
     xtest::ConnectionExt as _,
 };
@@ -182,6 +183,36 @@ impl Drop for Lease {
     }
 }
 
+struct CursorHideGuard<'a> {
+    conn: &'a RustConnection,
+    window: u32,
+}
+
+impl<'a> CursorHideGuard<'a> {
+    /// Xvfb 21.1.22 with a compositor (`picom --backend xrender`) segfaults in
+    /// `miSpriteBlockHandler` when a client exits after an XDnD drag performed
+    /// by a `send_core=0` XI2 master pointer. Hiding the cursor on the target
+    /// window for the duration of the drag prevents `miSprite` from retaining a
+    /// dangling sprite reference while leaving every other window untouched.
+    fn acquire(conn: &'a RustConnection, window: u64) -> Option<Self> {
+        let window = u32::try_from(window).ok()?;
+        let version = conn.xfixes_query_version(4, 0).ok()?.reply().ok()?;
+        if version.major_version < 4 {
+            return None;
+        }
+        conn.xfixes_hide_cursor(window).ok()?.check().ok()?;
+        Some(Self { conn, window })
+    }
+}
+
+impl Drop for CursorHideGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(cookie) = self.conn.xfixes_show_cursor(self.window) {
+            let _ = cookie.check();
+        }
+    }
+}
+
 fn lease(cursor_id: &str) -> Result<Lease> {
     let display = open_display()?;
     let mut major = 2;
@@ -233,6 +264,7 @@ pub(crate) fn send_gtk3_drag(
     let event_base = button_base(&x.conn)?;
     let lease = lease(cursor_id)?;
     let devices = x.conn.xinput_xi_query_device(0u16)?.reply()?.infos;
+    let _cursor_hide = CursorHideGuard::acquire(&x.conn, target);
     let mut pointer = Pointer {
         x: &x,
         master: lease.pair.pointer_id.try_into()?,

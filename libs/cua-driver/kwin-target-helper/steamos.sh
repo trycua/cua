@@ -64,7 +64,8 @@ fetch_headers() {
     return 1
   fi
   [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || return 1
-  curl -fsSL --proto '=https' --retry 2 --max-time 120 "$url" -o "$archive"
+  # pacman prints a file:// URL for a package already in its cache.
+  curl -fsSL --proto '=https,file' --retry 2 --max-time 120 "$url" -o "$archive"
   printf '%s  %s\n' "$sum" "$archive" | sha256sum --check --status
 }
 export work

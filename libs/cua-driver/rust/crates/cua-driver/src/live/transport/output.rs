@@ -255,13 +255,13 @@ impl Output {
         match self {
             Self::Raw(raw) => raw.send(json!({"jsonrpc":"2.0","method":"notifications/cua/frame",
                 "params":{"window":frame.window,"sequence":frame.sequence,
-                "display_only":true,"image":frame.image.as_ref()}})),
+                "display_only":true,"image":frame.payload.as_ref()}})),
             Self::Stream { media, epoch, .. } => {
                 media.preview(Some(Preview {
                     epoch: TargetEpoch(epoch.load(Ordering::Relaxed)),
                     window: frame.window,
                     sample: frame.sequence,
-                    image: frame.image.clone(),
+                    image: frame.payload.clone(),
                 }));
                 Ok(())
             }

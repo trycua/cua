@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.43.0](https://github.com/trycua/cua/compare/cua-spaces-v0.42.0...cua-spaces-v0.43.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903))
+
+### Features
+
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903)) ([cac33bb](https://github.com/trycua/cua/commit/cac33bb5539dcc09d25b077e517ff92372b89ab2))
+
+## [0.42.0](https://github.com/trycua/cua/compare/cua-spaces-v0.41.79...cua-spaces-v0.42.0) (2026-12-19)
+
+
+### Features
+
+* **spaces:** prepare installers for cua-spaces CLI and cua-spaces-app GUI ([#9831](https://github.com/trycua/cua/issues/9831)) ([618b5ee](https://github.com/trycua/cua/commit/618b5ee7e4fbf28a22a90fc645048a247b545dc8))
+
 ## [0.41.79](https://github.com/trycua/cua/compare/cua-spaces-v0.41.78...cua-spaces-v0.41.79) (2026-12-19)
 
 

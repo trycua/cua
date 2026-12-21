@@ -1,14 +1,8 @@
 name: "E2E: Rust Linux interactive"
 
 on:
-  pull_request:
-    paths:
-      - .cursor/skills/verify-cua-driver/**
-      - libs/cua-driver/**
-      - .github/workflows/e2e-rust-linux.yml
-  merge_group:
-  # Stable Cua Driver tag runs call this matrix as a release gate. Keep the
-  # inputs in sync with workflow_dispatch; only `inputs.*` is read below.
+  # The release gate owns PR opt-in and the merge queue, including the
+  # verification proof. A second direct trigger would duplicate desktop work.
   workflow_call:
     inputs:
       ref:
@@ -20,6 +14,10 @@ on:
         required: false
         type: string
         default: all
+      verify_skill:
+        description: "Include the Linux verification proof alongside the requested lanes."
+        type: boolean
+        default: false
       cell_filter:
         description: "Optional shared-cell substring for targeted diagnostics"
         required: false
@@ -68,6 +66,10 @@ env:
   # Failed cases are rerun once inside the gate; a pass on the rerun is
   # reported as flaky, two failures fail. See scripts/ci/lib/e2e-retry-once.sh.
   CUA_E2E_RETRY_ONCE: "1"
+  CUA_E2E_WARM_FIXTURES: "1"
+  # Preserve structured evidence on every attempt. Encode video on retries
+  # and in tests that check frames, or opt into every clip for diagnostics.
+  CUA_E2E_VIDEO: ${{ vars.CUA_E2E_VIDEO || 'retry' }}
   # Cua programs and packages run here never send usage telemetry.
   CUA_TELEMETRY: "0"
   DO_NOT_TRACK: "1"
@@ -79,14 +81,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  quick:
-    name: quick
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
-    uses: ./.github/workflows/ci-quick.yml
-
   source:
-    needs: quick
-    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
     name: "Resolve exact source"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -108,14 +103,16 @@ jobs:
           echo "sha=${sha,,}" >> "$GITHUB_OUTPUT"
 
   verify-skill:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == '' || inputs.lane == 'verify') && needs.quick.outputs.skip != 'true' }}
+    if: inputs.verify_skill || inputs.lane == 'verify'
     name: "Linux / verification skill proof"
-    needs: [quick, source]
+    needs: source
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
       CUA_E2E_RETRY_ONCE: "0"
+      CUA_E2E_VIDEO: always
+      CUA_E2E_WARM_FIXTURES: "0"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -125,6 +122,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-e2e-shared
           save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
@@ -155,9 +153,9 @@ jobs:
           retention-days: 14
 
   shared:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'shared') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'shared') }}
     name: "Linux / shared ${{ matrix.shard.name }}"
-    needs: [quick, source]
+    needs: source
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -180,6 +178,7 @@ jobs:
       # so its release driver and Tauri units missed on every run.
       - uses: ./.github/actions/rust-cache
         with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-e2e-shared
           # Tauri also builds the Electron preflight fixture. Let it warm the full cache.
@@ -197,14 +196,14 @@ jobs:
             libgtk-3-dev clang pkg-config libdbus-1-dev libpipewire-0.3-dev
             libspa-0.2-dev libei-dev libx11-dev libxi-dev libxtst-dev libxext-dev
             libwebkit2gtk-4.1-dev libssl-dev libxdo-dev
-            libayatana-appindicator3-dev librsvg2-dev ffmpeg gnome-keyring
+            libayatana-appindicator3-dev librsvg2-dev ffmpeg
       - name: Run shared Rust behavior matrix
         env:
           CUA_E2E_INTERNAL_LANE: shared
         run: |
           xvfb-run -a --server-args="-screen 0 1920x1080x24" \
             dbus-run-session -- bash -lc \
-            "eval \"\$(printf test-password | gnome-keyring-daemon --unlock --components=secrets)\"; openbox >/tmp/cua-openbox.log 2>&1 & picom --backend xrender --config /dev/null >/tmp/cua-picom.log 2>&1 & sleep 2; scripts/ci/linux/run-rust-e2e.sh"
+            "openbox >/tmp/cua-openbox.log 2>&1 & picom --backend xrender --config /dev/null >/tmp/cua-picom.log 2>&1 & sleep 2; scripts/ci/linux/run-rust-e2e.sh"
       - name: Upload shared results
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
@@ -216,23 +215,34 @@ jobs:
           retention-days: 14
 
   native:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'native') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'native') }}
     name: "Linux / GTK3 + GTK4 native harnesses"
-    needs: [quick, source]
+    needs: [source, installer]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
+      CUA_E2E_PREBUILT_DRIVER: ${{ inputs.lane == 'all' && '1' || '0' }}
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
+      - name: Restore this run's desktop driver
+        if: inputs.lane == 'all'
+        uses: ./.github/actions/download-fresh-artifact
+        with:
+          name: desktop-linux-${{ needs.source.outputs.sha }}
+          path: libs/cua-driver/rust/target/release
+      - name: Restore executable mode
+        if: inputs.lane == 'all'
+        run: chmod +x libs/cua-driver/rust/target/release/cua-driver
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
-          key: e2e-native
-          save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+          shared-key: cua-driver-e2e-shared
+          save-if: "false"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -266,23 +276,34 @@ jobs:
           retention-days: 14
 
   capture:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'capture') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'capture') }}
     name: "Linux / capture and desktop scope"
-    needs: [quick, source]
+    needs: [source, installer]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
+      CUA_E2E_PREBUILT_DRIVER: ${{ inputs.lane == 'all' && '1' || '0' }}
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
+      - name: Restore this run's desktop driver
+        if: inputs.lane == 'all'
+        uses: ./.github/actions/download-fresh-artifact
+        with:
+          name: desktop-linux-${{ needs.source.outputs.sha }}
+          path: libs/cua-driver/rust/target/release
+      - name: Restore executable mode
+        if: inputs.lane == 'all'
+        run: chmod +x libs/cua-driver/rust/target/release/cua-driver
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
-          key: e2e-capture
-          save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+          shared-key: cua-driver-e2e-shared
+          save-if: "false"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -316,9 +337,9 @@ jobs:
           retention-days: 14
 
   installer:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'installer') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'installer') }}
     name: "Linux / install-local.sh smoke"
-    needs: [quick, source]
+    needs: source
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -330,9 +351,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
-          key: e2e-installer
-          save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+          shared-key: cua-driver-e2e-shared
+          save-if: "false"
       - name: Install Rust build dependencies
         uses: ./.github/actions/apt-install
         with:
@@ -367,6 +389,15 @@ jobs:
           "$installed" --socket "$socket" call get_config '{}' \
             | tee "$RUNNER_TEMP/cua-driver-local-config.json"
           grep -Fq "$CUA_DRIVER_SOURCE_SHA" "$RUNNER_TEMP/cua-driver-local-config.json"
+      - name: Share the exact desktop driver for native and capture
+        if: inputs.lane == 'all'
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: desktop-linux-${{ needs.source.outputs.sha }}
+          path: libs/cua-driver/rust/target/release/cua-driver
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Upload installer evidence
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
@@ -380,8 +411,8 @@ jobs:
           retention-days: 14
 
   summary:
-    if: ${{ always() && inputs.lane != '' && inputs.lane != 'verify' && needs.quick.outputs.skip != 'true' }}
-    needs: [quick, source, shared, native, capture, installer]
+    if: ${{ always() && inputs.lane != 'verify' }}
+    needs: [source, shared, native, capture, installer]
     name: "Linux / matrix summary"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -404,7 +435,7 @@ jobs:
           {
             echo "# CUA Rust Linux E2E matrix"
             echo
-            echo "The lane jobs above are independent; a failure in one lane does not hide the others."
+            echo "Native and capture share the installer build in a full run."
             echo
           } > "$summary_path"
           artifacts_json=$(gh api \
@@ -431,7 +462,7 @@ jobs:
             echo
             echo "## Trajectory videos"
             echo
-            echo "Full-desktop MP4s are retained for 14 days inside each lane artifact."
+            echo "Each lane retains trajectories for 14 days. Retries and video checks also include MP4s."
             echo
             echo "| Lane | Videos | Artifact |"
             echo "| --- | ---: | --- |"
@@ -462,7 +493,7 @@ jobs:
           )
           {
             echo
-            echo "Each evidence link opens its owning lane artifact; the row text is the exact \`recordings/<cell-label>-pid<pid>-<sequence>/recording.mp4\` path, with an adjacent \`trajectory.json\`."
+            echo "Each evidence link opens the lane artifact containing the indicated trajectory or video."
             scripts/ci/summarize-flaky-cases.sh artifacts
           } >> "$summary_path"
           cat "$summary_path" >> "$GITHUB_STEP_SUMMARY"
@@ -473,14 +504,27 @@ jobs:
           name: rust-linux-matrix-summary
           path: matrix-summary.md
           if-no-files-found: error
+      - name: Require every requested lane
+        if: always()
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.lane }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          if [[ "$REQUESTED" == all ]]; then REQUESTED=shared,native,capture,installer; fi
+          jq -e --arg requested "$REQUESTED" '
+            . as $jobs | (["source"] + ($requested | split(","))) |
+            all(.[]; $jobs[.].result == "success")
+          ' <<< "$RESULTS"
 
   certify:
     # success() requires every job this one depends on to have succeeded;
     # combined with the lane=='all' check this keeps certification fail-closed
     # against both lane failures and diagnostic-lane dispatches. Manual
     # dispatches and release-gate calls certify the same complete matrix.
-    if: ${{ !failure() && !cancelled() && inputs.lane == 'all' && inputs.harness_filter == '' && inputs.cell_filter == '' && needs.source.result == 'success' && needs.shared.result == 'success' && needs.native.result == 'success' && needs.capture.result == 'success' && needs.installer.result == 'success' && needs.quick.outputs.skip != 'true' }}
-    needs: [quick, source, shared, native, capture, installer]
+    if: ${{ !failure() && !cancelled() && inputs.lane == 'all' && github.event_name != 'merge_group' && github.event_name != 'pull_request' && inputs.harness_filter == '' && inputs.cell_filter == '' && needs.source.result == 'success' && needs.shared.result == 'success' && needs.native.result == 'success' && needs.capture.result == 'success' && needs.installer.result == 'success' }}
+    needs: [source, shared, native, capture, installer]
     name: "Linux / canonical certification"
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -26,10 +26,16 @@
 //! hidden: a toolkit keyboard grab held by an open menu cannot be undone
 //! without closing the menu, so it is surfaced as `grab_held_by`.
 
+pub(crate) mod events;
 pub mod live;
+mod stacking;
+pub(crate) use stacking::accessibility;
 
 use crate::interaction::policy::{guard_restore, GuardRestore};
 use anyhow::{anyhow, Result};
+use cua_driver_core::desktop_state::{
+    desktop, Dispatch, Mode, Release, Window as DesktopWindow, Worker,
+};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
@@ -41,49 +47,57 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::COPY_DEPTH_FROM_PARENT;
 
-/// How long the guard watches for a late focus change after delivery (a
-/// transient dialog is mapped and focused by the WM a beat after the action).
-const SETTLE_WATCH: Duration = Duration::from_millis(220);
-/// Longer watch once a new top-level appeared during the short one while the
-/// focus belonged to *another* application: a dialog (LibreOffice's take
-/// ~1 s to build) is focused by the WM only when mapped, and that steal must
-/// be undone. When the target app already owns the focus the new window is
-/// its own and there is nothing to wait for.
-const SETTLE_WATCH_NEW_WINDOW: Duration = Duration::from_millis(900);
-const SETTLE_POLL: Duration = Duration::from_millis(30);
-const RESTORE_POLL: Duration = Duration::from_millis(50);
-/// Consecutive stable polls before the restore is called done.
-const STABLE_POLLS: u32 = 3;
+/// Even a client that answered _NET_WM_PING can schedule a menu on
+/// a toolkit timer. Only the final handback of a loan needs this check.
+/// This guard is independent of the host's evidence/observation budget.
+const MENU_GUARD: Duration = Duration::from_millis(220);
+const MAPPING_GUARD: Duration = Duration::from_millis(900);
+const RESTORE_LIMIT: Duration = Duration::from_millis(100);
+/// Fallback poll interval while waiting for an async launcher (e.g. `xdg-open`)
+/// to map its window or move focus. The desktop event stream wakes the wait
+/// earlier whenever X11 publishes property/focus/map events.
+const ASYNC_WAIT_POLL: Duration = Duration::from_millis(25);
 /// Bound on the ancestor / transient walk when attributing a window to a pid.
 const OWNER_WALK_LIMIT: usize = 16;
 
-struct Atoms {
-    net_active_window: u32,
+pub(super) struct Atoms {
+    pub(super) net_active_window: u32,
+    net_client_list: u32,
     net_client_list_stacking: u32,
-    net_wm_pid: u32,
+    pub(super) net_wm_pid: u32,
     net_wm_name: u32,
-    utf8_string: u32,
 }
 
-struct X {
-    conn: RustConnection,
-    root: Window,
-    atoms: Atoms,
+pub(crate) struct X {
+    pub(crate) conn: RustConnection,
+    pub(crate) root: Window,
+    pub(super) atoms: Atoms,
 }
 
 impl X {
-    fn open() -> Result<Self> {
+    pub(crate) fn open() -> Result<Self> {
+        Self::connect(false)
+    }
+
+    pub(super) fn connect(fenced: bool) -> Result<Self> {
         let (conn, screen) = RustConnection::connect(None)
             .map_err(|e| anyhow!("focus guard: cannot open DISPLAY: {e}"))?;
+        if fenced {
+            super::action::fence(conn.stream())?;
+        }
         let root = conn.setup().roots[screen].root;
-        let intern =
-            |name: &[u8]| -> Result<u32> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
+        // Resolve independent atoms in one round trip.
+        let active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?;
+        let list = conn.intern_atom(false, b"_NET_CLIENT_LIST")?;
+        let stack = conn.intern_atom(false, b"_NET_CLIENT_LIST_STACKING")?;
+        let pid = conn.intern_atom(false, b"_NET_WM_PID")?;
+        let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
         let atoms = Atoms {
-            net_active_window: intern(b"_NET_ACTIVE_WINDOW")?,
-            net_client_list_stacking: intern(b"_NET_CLIENT_LIST_STACKING")?,
-            net_wm_pid: intern(b"_NET_WM_PID")?,
-            net_wm_name: intern(b"_NET_WM_NAME")?,
-            utf8_string: intern(b"UTF8_STRING")?,
+            net_active_window: active.reply()?.atom,
+            net_client_list: list.reply()?.atom,
+            net_client_list_stacking: stack.reply()?.atom,
+            net_wm_pid: pid.reply()?.atom,
+            net_wm_name: name.reply()?.atom,
         };
         Ok(Self { conn, root, atoms })
     }
@@ -97,22 +111,59 @@ impl X {
             .unwrap_or_default()
     }
 
-    fn active_window(&self) -> Option<Window> {
-        self.window_property(self.root, self.atoms.net_active_window, 1)
-            .first()
-            .copied()
-            .filter(|w| *w != 0)
+    pub(super) fn first(&self, window: Window, atom: u32, kind: AtomEnum) -> Option<u32> {
+        let reply = self
+            .conn
+            .get_property(false, window, atom, kind, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        let value = reply.value32()?.next();
+        value.filter(|v| *v != 0)
+    }
+
+    /// Verify both halves of the EWMH self-reference before trusting a WM name.
+    pub(super) fn window_manager(&self) -> Option<String> {
+        let atom = self
+            .conn
+            .intern_atom(true, b"_NET_SUPPORTING_WM_CHECK")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        let wm = self.first(self.root, atom, AtomEnum::WINDOW)?;
+        (self.first(wm, atom, AtomEnum::WINDOW) == Some(wm)).then(|| self.window_title(wm))
+    }
+
+    pub(super) fn active_window(&self) -> Option<Window> {
+        self.first(self.root, self.atoms.net_active_window, AtomEnum::WINDOW)
     }
 
     fn client_list(&self) -> Vec<Window> {
         self.window_property(self.root, self.atoms.net_client_list_stacking, u32::MAX)
     }
 
-    fn stacking_top(&self) -> Option<Window> {
-        self.client_list().last().copied().filter(|w| *w != 0)
+    /// Read `(stacking_top, managed_clients)` from a single
+    /// `_NET_CLIENT_LIST_STACKING` read, falling back to `_NET_CLIENT_LIST`
+    /// only for the client list when no non-zero entries exist.
+    fn stacking_and_clients(&self) -> (Option<Window>, Vec<Window>) {
+        resolve_managed_clients(self.client_list(), || {
+            self.window_property(self.root, self.atoms.net_client_list, u32::MAX)
+        })
     }
 
-    fn core_focus(&self) -> (Window, InputFocus) {
+    /// Managed toplevels, topmost last when stacking is available. Falls back
+    /// to `_NET_CLIENT_LIST` when `_NET_CLIENT_LIST_STACKING` has no non-zero
+    /// entries (xfwm4 4.18 omits the stacking list while only one client exists).
+    fn managed_clients(&self) -> Vec<Window> {
+        self.stacking_and_clients().1
+    }
+
+    fn stacking_top(&self) -> Option<Window> {
+        self.client_list().into_iter().rev().find(|w| *w != 0)
+    }
+
+    pub(super) fn core_focus(&self) -> (Window, InputFocus) {
         match self
             .conn
             .get_input_focus()
@@ -124,11 +175,18 @@ impl X {
         }
     }
 
-    fn window_pid(&self, window: Window) -> Option<u32> {
-        self.window_property(window, self.atoms.net_wm_pid, 1)
-            .first()
-            .copied()
-            .filter(|p| *p != 0)
+    fn idle_time(&self) -> Option<Duration> {
+        use x11rb::protocol::screensaver::ConnectionExt as _;
+        self.conn
+            .screensaver_query_info(self.root)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|info| Duration::from_millis(info.ms_since_user_input.into()))
+    }
+
+    pub(super) fn window_pid(&self, window: Window) -> Option<u32> {
+        self.first(window, self.atoms.net_wm_pid, AtomEnum::CARDINAL)
     }
 
     fn transient_for(&self, window: Window) -> Option<Window> {
@@ -143,6 +201,26 @@ impl X {
         transient_chain_reaches(window, ancestor, |w| self.transient_for(w))
     }
 
+    /// Core focus can already be inside a new dialog while the WM still
+    /// advertises the blocked parent as active. GTK focuses a child of the
+    /// transient, so checking WM_TRANSIENT_FOR on the focus XID alone misses it.
+    fn focused_transient(&self, prior: Window, active: Option<Window>) -> Option<Window> {
+        if let Some(dialog) = active.filter(|w| *w != prior && self.transient_of(*w, prior)) {
+            return Some(dialog);
+        }
+        let mut w = self.core_focus().0;
+        for _ in 0..OWNER_WALK_LIMIT {
+            if w <= 1 || w == self.root || w == prior {
+                return None;
+            }
+            if self.transient_of(w, prior) {
+                return Some(w);
+            }
+            w = self.parent(w)?;
+        }
+        None
+    }
+
     /// The window still exists and is mapped (a destroyed dialog fails both).
     fn window_viewable(&self, window: Window) -> bool {
         self.conn
@@ -152,7 +230,7 @@ impl X {
             .is_some_and(|a| a.map_state == MapState::VIEWABLE)
     }
 
-    fn parent(&self, window: Window) -> Option<Window> {
+    pub(super) fn parent(&self, window: Window) -> Option<Window> {
         let tree = self.conn.query_tree(window).ok()?.reply().ok()?;
         (tree.parent != 0 && tree.parent != self.root).then_some(tree.parent)
     }
@@ -177,57 +255,87 @@ impl X {
         None
     }
 
-    fn window_title(&self, window: Window) -> String {
-        let read = |atom: u32, ty: u32| -> Option<String> {
-            let reply = self
-                .conn
-                .get_property(false, window, atom, ty, 0, 256)
-                .ok()?
-                .reply()
-                .ok()?;
-            (!reply.value.is_empty()).then(|| String::from_utf8_lossy(&reply.value).into_owned())
-        };
-        read(self.atoms.net_wm_name, self.atoms.utf8_string)
-            .or_else(|| read(AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()))
+    pub(super) fn window_title(&self, window: Window) -> String {
+        // WM_NAME also permits COMPOUND_TEXT. Keep only byte strings.
+        [self.atoms.net_wm_name, AtomEnum::WM_NAME.into()]
+            .into_iter()
+            .find_map(|atom| {
+                let reply = self
+                    .conn
+                    .get_property(false, window, atom, AtomEnum::ANY, 0, 256)
+                    .ok()?
+                    .reply()
+                    .ok()?;
+                let value = String::from_utf8_lossy(&reply.value);
+                (reply.format == 8 && !value.trim().is_empty()).then(|| value.into_owned())
+            })
+            .unwrap_or_default()
+    }
+
+    fn children(&self, w: Window) -> Vec<Window> {
+        self.conn
+            .query_tree(w)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.children)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn child_owner(&self, w: Window) -> Option<(Window, u32)> {
+        self.children(w)
+            .into_iter()
+            .find_map(|child| self.window_pid(child).map(|pid| (child, pid)))
+    }
+
+    pub(super) fn popup_owner(&self, w: Window) -> Option<u32> {
+        self.window_pid(w)
+            .or_else(|| self.child_owner(w).map(|(_, pid)| pid))
+    }
+
+    pub(super) fn title_or_child(&self, w: Window) -> String {
+        let title = self.window_title(w);
+        if !title.is_empty() {
+            return title;
+        }
+        self.children(w)
+            .into_iter()
+            .rev()
+            .map(|child| self.window_title(child))
+            .find(|title| !title.is_empty())
             .unwrap_or_default()
     }
 
     /// `window` says it is a tooltip, notification or drag icon: mapped and
     /// override-redirect, but it holds no grab.
-    fn passive_popup(&self, window: Window) -> bool {
-        let intern = |name: &[u8]| {
-            self.conn
-                .intern_atom(true, name)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| r.atom)
-                .filter(|atom| *atom != 0)
-        };
-        let Some(window_type) = intern(b"_NET_WM_WINDOW_TYPE") else {
-            return false;
-        };
-        let passive: Vec<u32> = [
-            &b"_NET_WM_WINDOW_TYPE_TOOLTIP"[..],
+    pub(super) fn passive_popup(&self, window: Window) -> bool {
+        // Preserve the ATOM type check. A client with an ill-typed list
+        // must not cause us to dismiss a real menu as a tooltip.
+        let names: [&[u8]; 4] = [
+            b"_NET_WM_WINDOW_TYPE",
+            b"_NET_WM_WINDOW_TYPE_TOOLTIP",
             b"_NET_WM_WINDOW_TYPE_NOTIFICATION",
             b"_NET_WM_WINDOW_TYPE_DND",
-        ]
-        .into_iter()
-        .filter_map(intern)
-        .collect();
-        self.window_property(window, window_type, 8)
-            .iter()
-            .any(|atom| passive.contains(atom))
+        ];
+        let queries = names.map(|n| self.conn.intern_atom(true, n));
+        let [kind, tooltip, notice, drag] =
+            queries.map(|c| c.ok()?.reply().ok().map(|r| r.atom).filter(|id| *id != 0));
+        let Some(kind) = kind else { return false };
+        let passive = [tooltip, notice, drag];
+        self.conn
+            .get_property(false, window, kind, AtomEnum::ATOM, 0, 8)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| {
+                r.value32()
+                    .is_some_and(|mut v| v.any(|id| passive.contains(&Some(id))))
+            })
     }
 
     /// Mapped override-redirect children of the root: menus, combo popups,
     /// tooltips. Requests are pipelined so a busy desktop costs one round trip.
-    fn mapped_popups(&self) -> HashSet<Window> {
-        let tree = match self.conn.query_tree(self.root).map(|c| c.reply()) {
-            Ok(Ok(tree)) => tree,
-            _ => return HashSet::new(),
-        };
-        let cookies: Vec<_> = tree
-            .children
+    pub(super) fn mapped_popups(&self) -> Vec<Window> {
+        let children = self.children(self.root);
+        let cookies: Vec<_> = children
             .iter()
             .filter_map(|w| self.conn.get_window_attributes(*w).ok().map(|c| (*w, c)))
             .collect();
@@ -239,58 +347,36 @@ impl X {
             .collect()
     }
 
-    /// Current server time (PropertyNotify round trip), bounded at 300 ms;
-    /// `CurrentTime` (0) would lose to focus-stealing prevention.
-    fn server_time(&self) -> u32 {
-        let Ok(probe) = self.conn.generate_id() else {
-            return 0;
-        };
-        let aux = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
-        if self
-            .conn
-            .create_window(
-                COPY_DEPTH_FROM_PARENT,
-                probe,
-                self.root,
-                -1,
-                -1,
-                1,
-                1,
-                0,
-                WindowClass::INPUT_OUTPUT,
-                0,
-                &aux,
-            )
-            .is_err()
-        {
-            return 0;
+    pub(crate) fn popup_windows(&self) -> Vec<super::PopupWindow> {
+        self.mapped_popups()
+            .into_iter()
+            .filter_map(|w| self.describe_popup(w))
+            .collect()
+    }
+
+    pub(crate) fn popup_info(&self, xid: u64) -> Option<super::PopupWindow> {
+        let w = Window::try_from(xid).ok()?;
+        let a = self.conn.get_window_attributes(w).ok()?.reply().ok()?;
+        if !a.override_redirect || a.map_state != MapState::VIEWABLE {
+            return None;
         }
-        let _ = self.conn.change_property(
-            PropMode::REPLACE,
-            probe,
-            self.atoms.net_wm_pid,
-            AtomEnum::STRING,
-            8,
-            1,
-            &[0u8],
-        );
-        let _ = self.conn.flush();
-        let deadline = Instant::now() + Duration::from_millis(300);
-        let mut time = 0;
-        while Instant::now() < deadline {
-            match self.conn.poll_for_event() {
-                Ok(Some(Event::PropertyNotify(e))) if e.window == probe => {
-                    time = e.time;
-                    break;
-                }
-                Ok(Some(_)) => continue,
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(_) => break,
-            }
+        self.describe_popup(w)
+    }
+
+    fn describe_popup(&self, w: Window) -> Option<super::PopupWindow> {
+        let g = self.conn.get_geometry(w).ok()?.reply().ok()?;
+        if g.width <= 1 || g.height <= 1 {
+            return None;
         }
-        let _ = self.conn.destroy_window(probe);
-        let _ = self.conn.flush();
-        time
+        Some(super::PopupWindow {
+            window: w.into(),
+            x: g.x.into(),
+            y: g.y.into(),
+            width: g.width.into(),
+            height: g.height.into(),
+            title: self.title_or_child(w),
+            pid: self.popup_owner(w),
+        })
     }
 
     fn activate(&self, target: Window, current: Window) {
@@ -298,7 +384,13 @@ impl X {
             32,
             target,
             self.atoms.net_active_window,
-            [2, self.server_time(), current, 0, 0],
+            [
+                2,
+                server_time(&self.conn, self.root, self.atoms.net_wm_pid),
+                current,
+                0,
+                0,
+            ],
         );
         let _ = self.conn.send_event(
             false,
@@ -320,6 +412,52 @@ impl X {
         }
         let _ = self.conn.flush();
     }
+}
+
+/// X timestamps come from PropertyNotify. Checking the request is a
+/// server round trip, so the matching event must already be queued. These
+/// connections are private to activation/restore, never the event feeder.
+pub(super) fn server_time(conn: &RustConnection, root: Window, property: u32) -> u32 {
+    let Ok(probe) = conn.generate_id() else {
+        return 0;
+    };
+    let aux = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+    let time = (|| -> Result<u32> {
+        conn.create_window(
+            COPY_DEPTH_FROM_PARENT,
+            probe,
+            root,
+            -1,
+            -1,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &aux,
+        )?;
+        conn.change_property(
+            PropMode::REPLACE,
+            probe,
+            property,
+            AtomEnum::STRING,
+            8,
+            1,
+            &[0],
+        )?
+        .check()?;
+        while let Some(event) = conn.poll_for_event()? {
+            if let Event::PropertyNotify(e) = event {
+                if e.window == probe {
+                    return Ok(e.time);
+                }
+            }
+        }
+        Ok(0)
+    })();
+    let _ = conn.destroy_window(probe);
+    let _ = conn.flush();
+    time.unwrap_or_default()
 }
 
 /// The X requests the core-focus bounce makes.
@@ -385,6 +523,7 @@ fn transient_chain_reaches(
 /// What a background action must not change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FocusSnapshot {
+    captured: Instant,
     core_focus: Window,
     revert_to: InputFocus,
     active: Option<Window>,
@@ -412,6 +551,8 @@ pub struct FocusGuardReport {
     pub changed: bool,
     /// They were moved back (verified stable) before the tool returned.
     pub restored: bool,
+    /// The user selected the current foreground during delivery.
+    pub user_selection: bool,
     /// Human-readable list of what moved (`focus 0x..->0x..`, ...).
     pub changes: Vec<String>,
     /// A new override-redirect popup (menu, combo list) appeared, so its
@@ -441,7 +582,9 @@ impl FocusGuardReport {
         if !self.changed {
             return None;
         }
-        Some(if self.closed_window.is_some() {
+        Some(if self.user_selection {
+            "user_selection"
+        } else if self.closed_window.is_some() {
             "window_closed"
         } else if self.modal_for.is_some() {
             "modal_dialog"
@@ -529,6 +672,9 @@ impl FocusGuardReport {
     pub fn summary(&self) -> String {
         let mut s = String::new();
         match (&self.same_app_window, self.changed) {
+            _ if self.user_selection => s.push_str(
+                " User input changed focus. The selection was left in place (focus_outcome=user_selection)."
+            ),
             _ if self.closed_window.is_some() => s.push_str(&format!(
                 " The window that held the focus ({}) was closed by this action \
                  (focus_outcome=window_closed); the focus moved to {}.",
@@ -581,25 +727,62 @@ impl FocusGuardReport {
     }
 }
 
+fn user_activity_after_input(background: bool, elapsed: Duration, idle: Option<Duration>) -> bool {
+    match idle {
+        None => background,
+        Some(idle) if background => idle <= elapsed + Duration::from_millis(2),
+        // Server time is quantized to milliseconds and XTest can remain in
+        // flight after admission. Do not attribute our own tap to the user.
+        Some(idle) => idle + Duration::from_millis(10) < elapsed,
+    }
+}
+
 impl FocusSnapshot {
     /// Record the current state. `None` when there is no usable X display
     /// (the guard then degrades to a no-op rather than failing the action).
     pub fn capture() -> Option<Self> {
-        let x = X::open().ok()?;
+        Some(Self::capture_on(&X::open().ok()?))
+    }
+
+    fn capture_on(x: &X) -> Self {
         let (core_focus, revert_to) = x.core_focus();
         let active = x.active_window();
         let previous_owner = active
             .or_else(|| (core_focus > 1).then_some(core_focus))
             .and_then(|w| x.owner_pid(w));
-        Some(Self {
+        let (stacking_top, managed) = x.stacking_and_clients();
+        Self {
+            captured: Instant::now(),
             core_focus,
             revert_to,
             active,
-            stacking_top: x.stacking_top(),
-            popups: x.mapped_popups(),
-            clients: x.client_list().into_iter().collect(),
+            stacking_top,
+            popups: x.mapped_popups().into_iter().collect(),
+            clients: managed.into_iter().collect(),
             previous_owner,
-        })
+        }
+    }
+
+    /// Expected top of `_NET_CLIENT_LIST_STACKING`. Some WMs (notably xfwm4
+    /// 4.18) omit `_NET_CLIENT_LIST_STACKING` while only one managed window
+    /// exists and start publishing it once a second window maps. When no
+    /// stacking top was published at capture time, fall back to the prior
+    /// focus window (`active`, else `core_focus` when `_NET_ACTIVE_WINDOW` was
+    /// transiently cleared) so raising it back to the top verifies as restored
+    /// instead of reporting `stacking_top 0x0->0x<prior>`.
+    fn expected_stacking_top(&self) -> Option<Window> {
+        self.stacking_top
+            .or(self.active)
+            .or_else(|| self.previous_focus_window())
+    }
+
+    /// Whether `top` still matches the expected stacking top. Matches `None`
+    /// (matching [`Self::diff_state`]) so a 2-to-1 window transition where a
+    /// WM such as xfwm4 drops `_NET_CLIENT_LIST_STACKING` does not break
+    /// `wm_only`, and matches [`Self::expected_stacking_top`] once a
+    /// single-window WM begins publishing it.
+    fn stacking_top_matches(&self, top: Option<Window>) -> bool {
+        top.is_none() || top == self.expected_stacking_top()
     }
 
     /// What moved since capture. PointerRoot (1) / None (0) focus and a
@@ -607,13 +790,26 @@ impl FocusSnapshot {
     /// are skipped unless `strict`: the foreground restore owes back exactly
     /// the saved focus.
     fn diff(&self, x: &X, strict: bool) -> Vec<String> {
+        self.diff_state(
+            x.core_focus().0,
+            x.active_window(),
+            x.stacking_top(),
+            strict,
+        )
+    }
+
+    fn diff_state(
+        &self,
+        focus: Window,
+        active: Option<Window>,
+        top: Option<Window>,
+        strict: bool,
+    ) -> Vec<String> {
         let mut changes = Vec::new();
-        let (focus, _) = x.core_focus();
         let known = |now: bool, saved: bool| now || (strict && saved);
         if known(focus > 1, self.core_focus > 1) && focus != self.core_focus {
             changes.push(format!("focus 0x{:x}->0x{:x}", self.core_focus, focus));
         }
-        let active = x.active_window();
         if active != self.active && known(active.is_some(), self.active.is_some()) {
             changes.push(format!(
                 "active 0x{:x}->0x{:x}",
@@ -621,11 +817,10 @@ impl FocusSnapshot {
                 active.unwrap_or(0)
             ));
         }
-        let top = x.stacking_top();
-        if top != self.stacking_top && top.is_some() {
+        if !self.stacking_top_matches(top) {
             changes.push(format!(
                 "stacking_top 0x{:x}->0x{:x}",
-                self.stacking_top.unwrap_or(0),
+                self.expected_stacking_top().unwrap_or(0),
                 top.unwrap_or(0)
             ));
         }
@@ -633,12 +828,22 @@ impl FocusSnapshot {
     }
 
     /// Managed toplevels that were not in the client list at capture time,
-    /// topmost last.
+    /// topmost last when stacking order is published.
     fn new_clients(&self, x: &X) -> Vec<Window> {
-        x.client_list()
+        x.managed_clients()
             .into_iter()
-            .filter(|w| *w != 0 && !self.clients.contains(w))
+            .filter(|w| !self.clients.contains(w))
             .collect()
+    }
+
+    /// Whether focus/stacking moved, a new managed toplevel appeared, or the
+    /// prior focus window is no longer viewable.
+    fn activity_observed(&self, x: &X) -> bool {
+        !self.diff(x, false).is_empty()
+            || !self.new_clients(x).is_empty()
+            || self
+                .previous_focus_window()
+                .is_some_and(|w| !x.window_viewable(w))
     }
 
     /// The window the desktop focus sits on now (the WM's active window when
@@ -659,42 +864,79 @@ impl FocusSnapshot {
             .or_else(|| (self.core_focus > 1).then_some(self.core_focus))
     }
 
-    /// Watch briefly for a change, restore if one happened, and report.
-    /// `target_pid` names the action's application for the grab attribution
-    /// and the same-app rule.
-    pub fn restore_if_changed(&self, target_pid: Option<u32>) -> FocusGuardReport {
-        self.restore_if_changed_opts(target_pid, true)
+    pub(crate) fn previous(&self) -> DesktopWindow {
+        DesktopWindow {
+            id: self.previous_focus_window().unwrap_or_default().into(),
+            pid: self.previous_owner.unwrap_or_default(),
+        }
     }
 
-    /// [`Self::restore_if_changed`] with the settle watch optional: a body that
-    /// already observed the desktop for longer than the watch (the MPX pointer
-    /// route samples the screen ~250 ms after the release and has its own
-    /// fast-path restore) checks once and returns unless a new top-level is
-    /// still being mapped.
-    pub fn restore_if_changed_opts(
+    pub fn restore_if_changed(&self, target_pid: Option<u32>) -> FocusGuardReport {
+        self.restore_if_changed_until(target_pid, None)
+    }
+
+    /// Like [`Self::restore_if_changed`], but when `wait_until` is `Some` and
+    /// a prior window held focus, first waits up to `wait_until` (further
+    /// clamped by the current operation deadline) for focus drift, a newly
+    /// mapped managed client, or closure of the prior window before restoring.
+    /// Used after an async launcher (e.g. `xdg-open` under XFCE/GNOME/KDE) or
+    /// slow direct launch finishes before the handler window maps. Callers
+    /// crossing `spawn_blocking` should resolve `wait_until` via
+    /// `crate::interaction::operation_deadline` on the originating task first.
+    pub(crate) fn restore_if_changed_until(
         &self,
         target_pid: Option<u32>,
-        settle_watch: bool,
+        wait_until: Option<Instant>,
     ) -> FocusGuardReport {
-        self.restore_guarded(target_pid, settle_watch, true, Instant::now())
-            .unwrap_or_default()
+        if self.previous_focus_window().is_none() {
+            return FocusGuardReport::default();
+        }
+        let Ok(x) = X::open() else {
+            return FocusGuardReport::default();
+        };
+        if let Some(deadline) = wait_until {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let budget = crate::interaction::operation_deadline(remaining)
+                .saturating_duration_since(Instant::now());
+            if !budget.is_zero() {
+                let _ = events::start();
+                let seen = std::cell::Cell::new(desktop().snapshot().epoch);
+                wait_for_activity(
+                    budget,
+                    ASYNC_WAIT_POLL,
+                    Instant::now,
+                    || {
+                        seen.set(desktop().snapshot().epoch);
+                        self.activity_observed(&x)
+                    },
+                    |until| {
+                        let epoch = seen.get();
+                        desktop().until(until, |s| (s.epoch > epoch).then_some(()));
+                    },
+                );
+            }
+        }
+        self.restore_guarded(&x, target_pid, true)
     }
 
-    /// The foreground transaction's restore: `target_pid` attributes a new
-    /// popup's grab, but the same-app rule is off, since a foreground action
-    /// gives the focus back even to a prior window of the target's process.
-    /// A menu the input opened may map a beat after `delivered`, so the
-    /// restore waits for one until [`SETTLE_WATCH`] after it: restoring
-    /// first would close it. `None` when the display could not be opened to
-    /// restore.
     pub(crate) fn restore_after_foreground(
         &self,
         target_pid: Option<u32>,
-        delivered: Instant,
     ) -> Option<FocusGuardReport> {
-        let menu_watch =
-            (delivered + SETTLE_WATCH).min(crate::interaction::operation_deadline(SETTLE_WATCH));
-        self.restore_guarded(target_pid, false, false, menu_watch)
+        Some(self.restore_guarded(&X::open().ok()?, target_pid, false))
+    }
+
+    pub(crate) fn menu_after(&self, target: Window, pid: Option<u32>) -> Option<u32> {
+        let x = X::open().ok()?;
+        let mut popup = None;
+        desktop().confirm(desktop().guard_until(MENU_GUARD), || {
+            let popups = self.new_popups(&x, pid);
+            popup = (!popups.is_empty())
+                .then(|| popups.iter().find_map(|w| x.window_pid(*w)).or(pid))
+                .flatten();
+            popup.is_some() || x.active_window().is_some_and(|w| w != target)
+        });
+        popup
     }
 
     /// Override-redirect popups mapped since capture that hold a grab: not
@@ -702,68 +944,113 @@ impl FocusSnapshot {
     /// popup another process says is its own either.
     fn new_popups(&self, x: &X, owner: Option<u32>) -> Vec<Window> {
         let foreign =
-            |w: Window| owner.is_some() && x.window_pid(w).is_some_and(|p| Some(p) != owner);
+            |w: Window| owner.is_some() && x.popup_owner(w).is_some_and(|p| Some(p) != owner);
         x.mapped_popups()
-            .difference(&self.popups)
-            .copied()
+            .into_iter()
+            .filter(|w| !self.popups.contains(w))
             .filter(|w| !crate::overlay::is_x11_overlay_window(*w) && !x.passive_popup(*w))
             .filter(|w| !foreign(*w))
             .collect()
     }
 
-    fn restore_guarded(
-        &self,
-        target_pid: Option<u32>,
-        settle_watch: bool,
-        same_app: bool,
-        menu_watch: Instant,
-    ) -> Option<FocusGuardReport> {
-        let started = Instant::now();
-        let x = X::open().ok()?;
-        let mut report = FocusGuardReport::default();
-
-        // Settle watch: stop at the first observed change. A new top-level
-        // (dialog being mapped) extends the watch when the focus belongs to
-        // another application, since the WM focuses it only once mapped and
-        // that steal must be undone; when the target app already owns the
-        // focus the new window is its own and the watch ends at once.
-        let action_deadline = crate::interaction::operation_deadline(SETTLE_WATCH_NEW_WINDOW);
-        let mut watch_until = if settle_watch {
-            (started + SETTLE_WATCH).min(action_deadline)
+    // XScreenSaver reports elapsed time only. No keycodes, coordinates or
+    // user history are collected. Background guards compare `self.captured`
+    // directly against `X::idle_time()` (they do not depend on `desktop()` or
+    // `events::start()`). In the foreground our own XTest events reset this
+    // clock, so require activity after the last send. A passive guard must also
+    // yield when the user chose the guarded target itself.
+    fn user_switched(&self, x: &X, current: Option<u32>, background: bool) -> bool {
+        if current.is_none() || current == self.previous_owner {
+            return false;
+        }
+        let since = if background {
+            self.captured
         } else {
-            started
+            let Some(last) = desktop().last_foreground_input() else {
+                return false;
+            };
+            last
         };
-        let mut extended = false;
-        let mut changes = self.diff(&x, !same_app);
-        let mut new_clients = self.new_clients(&x);
-        let mut own_window = self.own_new_window(&x, target_pid, &new_clients);
-        if !settle_watch && !new_clients.is_empty() && own_window.is_none() {
-            extended = true;
-            watch_until = (started + SETTLE_WATCH_NEW_WINDOW).min(action_deadline);
-        }
-        while changes.is_empty() && own_window.is_none() && Instant::now() < watch_until {
-            std::thread::sleep(
-                SETTLE_POLL.min(watch_until.saturating_duration_since(Instant::now())),
-            );
-            changes = self.diff(&x, !same_app);
-            new_clients = self.new_clients(&x);
-            own_window = self.own_new_window(&x, target_pid, &new_clients);
-            if !extended && !new_clients.is_empty() && own_window.is_none() {
-                extended = true;
-                watch_until = (started + SETTLE_WATCH_NEW_WINDOW).min(action_deadline);
-            }
-        }
+        user_activity_after_input(background, since.elapsed(), x.idle_time())
+    }
 
-        // Popups opened by the action: an open GTK/VCL menu grabs the keyboard.
-        // A foreground action keeps the focus only for the target's own menu.
-        let popup_owner = target_pid.filter(|_| !same_app);
-        let mut new_popups = self.new_popups(&x, popup_owner);
-        while new_popups.is_empty() && !changes.is_empty() && Instant::now() < menu_watch {
-            std::thread::sleep(
-                SETTLE_POLL.min(menu_watch.saturating_duration_since(Instant::now())),
-            );
-            new_popups = self.new_popups(&x, popup_owner);
+    /// The prior was already returned. Only a newly active, transient
+    /// modal of this target can justify a second correction. Unavailable
+    /// idle information, a menu, a user selection or XID reuse vetoes it.
+    pub(crate) fn restore_late_dialog(
+        &self,
+        target: DesktopWindow,
+        dialog: DesktopWindow,
+    ) -> Result<()> {
+        let x = X::open()?;
+        let Some(sent) = desktop().last_foreground_input() else {
+            return Ok(());
+        };
+        let id = dialog.id as Window;
+        let pid = Some(target.pid);
+        // FocusIn may arrive before the WM has replaced the prior (or
+        // cleared) active-window property. Wait only for this selection.
+        let prior = self.previous_focus_window();
+        let selected = desktop().until(Instant::now() + RESTORE_LIMIT, |_| {
+            if !desktop().late_dialog_selected(dialog)? {
+                return Some(false);
+            }
+            let active = x.active_window()?;
+            (Some(active) != prior).then_some(active == id)
+        });
+        if selected != Some(true)
+            || x.window_pid(id) != pid
+            || x.window_pid(target.id as Window) != pid
+            || prior.and_then(|w| x.owner_pid(w)) != self.previous_owner
+            || !x.transient_of(id, target.id as Window)
+            || !crate::x11::window_is_modal(dialog.id)
+        {
+            return Ok(());
         }
+        let report = self.restore_when(&x, pid, false, || {
+            x.idle_time()
+                .is_some_and(|idle| !user_activity_after_input(false, sent.elapsed(), Some(idle)))
+                && x.active_window() == Some(id)
+                && desktop().late_dialog_selected(dialog) == Some(true)
+        });
+        if let Some(why) = crate::interaction::unrestored_reason(Some(&report)) {
+            anyhow::bail!("{why}");
+        }
+        Ok(())
+    }
+
+    fn restore_guarded(&self, x: &X, target_pid: Option<u32>, same_app: bool) -> FocusGuardReport {
+        self.restore_when(x, target_pid, same_app, || true)
+    }
+
+    fn restore_when(
+        &self,
+        x: &X,
+        target_pid: Option<u32>,
+        same_app: bool,
+        selection_still_safe: impl FnOnce() -> bool,
+    ) -> FocusGuardReport {
+        if self.previous_focus_window().is_none() {
+            return FocusGuardReport::default();
+        }
+        let started = Instant::now();
+        let mut report = FocusGuardReport::default();
+        let mut changes = self.diff(x, !same_app);
+        let mut new_clients = self.new_clients(x);
+        let own_window = self.own_new_window(x, target_pid, &new_clients);
+        // A just-created toplevel may still be waiting for the WM to map
+        // it. Only an actual new window needs this longer guard.
+        if same_app && changes.is_empty() && !new_clients.is_empty() && own_window.is_none() {
+            desktop().confirm(
+                crate::interaction::operation_deadline(MAPPING_GUARD),
+                || {
+                    changes = self.diff(x, false);
+                    new_clients = self.new_clients(x);
+                    !changes.is_empty() || new_clients.is_empty()
+                },
+            );
+        }
+        let new_popups = self.new_popups(x, target_pid.filter(|_| !same_app));
         if !new_popups.is_empty() {
             report.grab_held_by = new_popups
                 .iter()
@@ -774,7 +1061,7 @@ impl FocusSnapshot {
         if changes.is_empty() {
             report.same_app_window = own_window;
             report.elapsed_ms = started.elapsed().as_millis() as u64;
-            return Some(report);
+            return report;
         }
         report.changed = true;
         report.changes = changes;
@@ -783,12 +1070,12 @@ impl FocusSnapshot {
         // focus: the focus may still be restored below, but the new window is
         // the action's effect and is reported as such.
         if report.same_app_window.is_none() {
-            report.same_app_window = self.any_new_window_of(&x, target_pid, &new_clients);
+            report.same_app_window = self.any_new_window_of(x, target_pid, &new_clients);
         }
 
         // The action closed the window that held the focus (Escape / OK on
         // a dialog): nothing to restore to, the WM already moved on.
-        let focus_window = self.current_focus_window(&x);
+        let focus_window = self.current_focus_window(x);
         let closed = self
             .previous_focus_window()
             .filter(|w| !x.window_viewable(*w));
@@ -796,21 +1083,25 @@ impl FocusSnapshot {
         // the dialog took it (a click that opens a modal): restoring would
         // re-activate the blocked parent, which the WM hands back to the
         // dialog, so the restore can never hold.
-        let modal_for = self.previous_focus_window().filter(|prior| {
-            focus_window
-                .is_some_and(|w| self.new_clients(&x).contains(&w) && x.transient_of(w, *prior))
-        });
+        let dialog = self
+            .previous_focus_window()
+            .and_then(|prior| x.focused_transient(prior, focus_window).map(|w| (prior, w)));
         let new_owner = focus_window.and_then(|w| x.owner_pid(w));
         // Only the WM's active-window record moved: the core focus and the
         // stacking top are as saved. The same-app rule does not apply, since
         // the focus never left the saved window.
         let wm_only = self.core_focus > 1
             && x.core_focus().0 == self.core_focus
-            && x.stacking_top() == self.stacking_top
+            && self.stacking_top_matches(x.stacking_top())
             && x.active_window() != self.active;
+        if !wm_only && self.user_switched(x, new_owner, same_app) {
+            report.user_selection = true;
+            report.elapsed_ms = started.elapsed().as_millis() as u64;
+            return report;
+        }
         match guard_restore(
             closed.is_some(),
-            modal_for.is_some(),
+            dialog.is_some(),
             target_pid.filter(|_| same_app),
             self.previous_owner,
             new_owner.filter(|_| !wm_only),
@@ -824,18 +1115,19 @@ impl FocusSnapshot {
                     focused: true,
                 });
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
-                return Some(report);
+                return report;
             }
             GuardRestore::ModalOfPrior => {
-                let window = focus_window.unwrap_or(0);
-                report.modal_for = modal_for.map(u64::from);
+                let (prior, window) =
+                    dialog.expect("modal disposition requires a focused transient");
+                report.modal_for = Some(prior.into());
                 report.same_app_window = Some(SameAppWindow {
                     window: u64::from(window),
                     title: x.window_title(window),
                     focused: true,
                 });
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
-                return Some(report);
+                return report;
             }
             GuardRestore::SameAppDialog => {
                 let window = focus_window.unwrap_or(0);
@@ -845,11 +1137,11 @@ impl FocusSnapshot {
                     focused: true,
                 });
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
-                return Some(report);
+                return report;
             }
             GuardRestore::GrabHeld => {
                 report.elapsed_ms = started.elapsed().as_millis() as u64;
-                return Some(report);
+                return report;
             }
             GuardRestore::Restore => {}
         }
@@ -857,29 +1149,22 @@ impl FocusSnapshot {
         // Restore. EWMH re-activation makes the WM restore stacking and its
         // own focus bookkeeping; the explicit XSetInputFocus covers WMs that
         // treat _NET_ACTIVE_WINDOW as raise-only and the no-WM case.
-        let mut stable = 0;
-        let mut resent = 0;
-        let deadline = Instant::now() + crate::interaction::CLEANUP_CAP;
-        let mut reasserted = self.reassert(&x, wm_only);
-        while reasserted && Instant::now() < deadline {
-            std::thread::sleep(
-                RESTORE_POLL.min(deadline.saturating_duration_since(Instant::now())),
-            );
-            let now = self.diff(&x, !same_app);
-            if now.is_empty() {
-                stable += 1;
-                if stable >= STABLE_POLLS {
-                    // diff() skips a None core focus, which a bounce can leave.
-                    report.restored = !wm_only || x.core_focus().0 == self.core_focus;
-                    break;
-                }
-                continue;
-            }
-            stable = 0;
-            if resent < 2 {
-                resent += 1;
-                reasserted = self.reassert(&x, wm_only);
-            }
+        let before = desktop().snapshot();
+        let expected = self.previous();
+        let focus_changed = x.active_window() != self.active || x.core_focus().0 != self.core_focus;
+        if !selection_still_safe() {
+            report.user_selection = true;
+            report.elapsed_ms = started.elapsed().as_millis() as u64;
+            return report;
+        }
+        if self.reassert(x, wm_only) {
+            let verified = || self.diff(x, true).is_empty();
+            let end = Instant::now() + RESTORE_LIMIT;
+            report.restored = if focus_changed && expected.id != 0 {
+                desktop().confirm_focus(before, expected, end, verified)
+            } else {
+                desktop().confirm(end, verified)
+            };
         }
         if !report.restored {
             tracing::warn!(
@@ -888,7 +1173,7 @@ impl FocusSnapshot {
             );
         }
         report.elapsed_ms = started.elapsed().as_millis() as u64;
-        Some(report)
+        report
     }
 
     /// The topmost freshly mapped toplevel of the target pid, when the target
@@ -960,21 +1245,118 @@ pub fn guarded<T>(
     target_pid: Option<u32>,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<FocusGuardReport>)> {
-    restore_after(FocusSnapshot::capture(), body, |s| {
-        s.restore_if_changed(target_pid)
-    })
+    let x = match X::open() {
+        Ok(x) => x,
+        Err(error) if Dispatch::current().focus_guard().is_some() => return Err(error),
+        Err(_) => return Ok((body()?, None)),
+    };
+    let saved = FocusSnapshot::capture_on(&x);
+    let dispatch = Dispatch::current();
+    let target = DesktopWindow {
+        pid: target_pid.unwrap_or_default(),
+        ..dispatch.target()
+    };
+    let prior = saved.previous();
+    let worker = Worker::begin(target, prior, Mode::Background, {
+        let saved = saved.clone();
+        move |release| {
+            let x = X::open()?;
+            let owner = || saved.current_focus_window(&x).and_then(|w| x.owner_pid(w));
+            // A modal/Stop can arrive while the toolkit is still mapping
+            // a new window. A terminating process cannot leave a passive
+            // watch behind. Await the actual WM change before handing back.
+            let wait = if release == Release::Interrupted {
+                MENU_GUARD
+            } else if x.core_focus().0 != saved.core_focus {
+                RESTORE_LIMIT
+            } else {
+                Duration::ZERO
+            };
+            desktop().confirm(Instant::now() + wait, || owner() != saved.previous_owner);
+            let current = owner();
+            if current != saved.previous_owner
+                && (release != Release::LateReaction
+                    || (current.is_some() && current == target_pid))
+                && !saved.user_switched(&x, current, true)
+            {
+                let report = saved.restore_guarded(&x, target_pid, true);
+                if report.changed
+                    && !report.user_selection
+                    && !report.restored
+                    && report.grab_held_by.is_none()
+                    && report.closed_window.is_none()
+                    && report.modal_for.is_none()
+                {
+                    anyhow::bail!("background target retained the focus");
+                }
+            }
+            Ok(())
+        }
+    })?;
+    worker.validate(|| {
+        anyhow::ensure!(
+            saved.current_focus_window(&x) == saved.previous_focus_window(),
+            "focus changed before background input"
+        );
+        if let (Some(pid), Ok(id)) = (target_pid, Window::try_from(target.id)) {
+            anyhow::ensure!(
+                id == 0 || x.owner_pid(id).is_none_or(|owner| owner == pid),
+                "background window changed owner"
+            );
+        }
+        Ok(())
+    })?;
+
+    restore_after(
+        Some(saved),
+        || worker.run(body),
+        |s| s.restore_guarded(&x, target_pid, true),
+    )
 }
 
-/// [`guarded`] for a body that has already let the desktop settle (the MPX
-/// pointer press train and drag gesture): one post-check, no extra settle
-/// watch, so the pointer branch's fast path keeps its latency.
-pub fn guarded_settled<T>(
-    target_pid: Option<u32>,
-    body: impl FnOnce() -> Result<T>,
-) -> Result<(T, Option<FocusGuardReport>)> {
-    restore_after(FocusSnapshot::capture(), body, |s| {
-        s.restore_if_changed_opts(target_pid, false)
-    })
+/// Filter zero XIDs out of `_NET_CLIENT_LIST_STACKING` before checking
+/// emptiness, falling back to `_NET_CLIENT_LIST` (also filtered) only for the
+/// managed client list. The returned stacking top stays `None` on fallback
+/// because `_NET_CLIENT_LIST` is not guaranteed to be in stacking order.
+fn resolve_managed_clients(
+    stacking: Vec<Window>,
+    fallback: impl FnOnce() -> Vec<Window>,
+) -> (Option<Window>, Vec<Window>) {
+    let stacking: Vec<Window> = stacking.into_iter().filter(|w| *w != 0).collect();
+    if let Some(&top) = stacking.last() {
+        return (Some(top), stacking);
+    }
+    let clients = fallback().into_iter().filter(|w| *w != 0).collect();
+    (None, clients)
+}
+
+/// Poll `ready` until it returns `true` or `wait` elapses according to `now`.
+/// Between probes, `pause` sleeps until the earlier of `deadline` and
+/// `now() + tick` (or wakes early on a desktop event).
+fn wait_for_activity(
+    wait: Duration,
+    tick: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut ready: impl FnMut() -> bool,
+    mut pause: impl FnMut(Instant),
+) -> bool {
+    if ready() {
+        return true;
+    }
+    if wait.is_zero() {
+        return false;
+    }
+    let deadline = now() + wait;
+    loop {
+        let current = now();
+        if current >= deadline {
+            return false;
+        }
+        pause(deadline.min(current + tick));
+        if ready() {
+            return true;
+        }
+    }
 }
 
 /// Run `body`, then `restore` the snapshot on every exit path, and only then
@@ -994,16 +1376,107 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "maps a real popup on a private X11 desktop"]
+    fn popup_observation_and_desktop_agree_when_only_the_child_names_its_owner() -> Result<()> {
+        use x11rb::wrapper::ConnectionExt as _;
+        let _lock = crate::test_env::x11_focus_lock().blocking_lock();
+        events::start()?;
+        let x = X::open()?;
+        let c = &x.conn;
+        let pid = std::process::id();
+        let popup = c.generate_id()?;
+        let child = c.generate_id()?;
+        for (id, parent, pos) in [(popup, x.root, 110), (child, popup, 0)] {
+            c.create_window(
+                COPY_DEPTH_FROM_PARENT,
+                id,
+                parent,
+                pos,
+                pos,
+                48,
+                32,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().override_redirect(1),
+            )?
+            .check()?;
+        }
+        c.change_property32(
+            PropMode::REPLACE,
+            child,
+            x.atoms.net_wm_pid,
+            AtomEnum::CARDINAL,
+            &[pid],
+        )?;
+        c.change_property8(
+            PropMode::REPLACE,
+            child,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"Choices",
+        )?;
+        c.map_window(child)?;
+        c.map_window(popup)?.check()?;
+        let id = popup.into();
+        let observed = super::super::popup_window_info(id).expect("mapped popup");
+        assert_eq!(observed.pid, Some(pid));
+        assert_eq!(observed.title, "Choices");
+        assert_eq!(
+            super::super::popup_under_screen_point(115, 115),
+            Some(observed.clone())
+        );
+        assert_eq!(super::super::popup_of_pid(pid), Some(observed));
+        let hint = Some(DesktopWindow { id, pid });
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        assert!(desktop()
+            .until(deadline(), |s| (s.menu == hint).then_some(()))
+            .is_some());
+        let kind = c.intern_atom(false, b"_NET_WM_WINDOW_TYPE")?.reply()?.atom;
+        let tooltip = c
+            .intern_atom(false, b"_NET_WM_WINDOW_TYPE_TOOLTIP")?
+            .reply()?
+            .atom;
+        for (ty, passive) in [(AtomEnum::CARDINAL, false), (AtomEnum::ATOM, true)] {
+            c.change_property32(PropMode::REPLACE, popup, kind, ty, &[tooltip])?
+                .check()?;
+            assert_eq!(x.passive_popup(popup), passive);
+        }
+        c.destroy_window(popup)?.check()?;
+        assert!(desktop()
+            .until(deadline(), |s| s.menu.is_none().then_some(()))
+            .is_some());
+        assert!(super::super::popup_window_info(id).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn user_input_takes_precedence_over_compensation() {
+        let ms = Duration::from_millis;
+        assert!(user_activity_after_input(true, ms(80), Some(ms(1))));
+        assert!(user_activity_after_input(false, ms(80), Some(ms(1))));
+        assert!(!user_activity_after_input(false, ms(80), Some(ms(78))));
+        assert!(!user_activity_after_input(true, ms(80), Some(ms(190))));
+        assert!(user_activity_after_input(true, ms(80), None));
+        let report = FocusGuardReport {
+            changed: true,
+            user_selection: true,
+            ..Default::default()
+        };
+        assert_eq!(report.outcome(), Some("user_selection"));
+        assert!(report.summary().contains("left in place"));
+        assert_eq!(report.to_json()["focus_restored"], false);
+    }
+
+    #[test]
     fn report_json_and_summary_name_what_moved() {
         let report = FocusGuardReport {
             changed: true,
             restored: true,
             changes: vec!["focus 0x1->0x2".into()],
             grab_held_by: Some(42),
-            same_app_window: None,
-            closed_window: None,
-            modal_for: None,
             elapsed_ms: 7,
+            ..Default::default()
         };
         let json = report.to_json();
         assert_eq!(json["focus_changed"], true);
@@ -1032,17 +1505,14 @@ mod tests {
     fn same_app_dialog_is_reported_not_restored() {
         let report = FocusGuardReport {
             changed: true,
-            restored: false,
             changes: vec!["active 0x1->0x2".into()],
-            grab_held_by: None,
             same_app_window: Some(SameAppWindow {
                 window: 2,
                 title: "Brightness-Contrast".into(),
                 focused: true,
             }),
-            closed_window: None,
-            modal_for: None,
             elapsed_ms: 3,
+            ..Default::default()
         };
         let json = report.to_json();
         assert_eq!(json["focus_outcome"], "same_app_dialog");
@@ -1176,6 +1646,248 @@ mod tests {
         drop(display);
         assert!(snapshot.is_none());
     }
+
+    fn snapshot_with(
+        core_focus: Window,
+        active: Option<Window>,
+        stacking_top: Option<Window>,
+    ) -> FocusSnapshot {
+        FocusSnapshot {
+            captured: Instant::now(),
+            core_focus,
+            revert_to: InputFocus::PARENT,
+            active,
+            stacking_top,
+            popups: HashSet::new(),
+            clients: active.into_iter().collect(),
+            previous_owner: None,
+        }
+    }
+
+    #[test]
+    fn single_window_without_stacking_list_restores_to_active_window() {
+        // xfwm4 4.18 omits `_NET_CLIENT_LIST_STACKING` when only one window is
+        // open, then begins publishing it once a second window maps.
+        let prior = 0x60_000c;
+        let second = 0xa0_0003;
+        let snap = snapshot_with(prior, Some(prior), None);
+        assert_eq!(snap.expected_stacking_top(), Some(prior));
+
+        // Still absent: unchanged in both non-strict and strict checks.
+        assert!(snap.diff_state(prior, Some(prior), None, false).is_empty());
+        assert!(snap.diff_state(prior, Some(prior), None, true).is_empty());
+        assert!(snap.stacking_top_matches(None));
+
+        // Second window maps and steals focus/stacking.
+        assert_eq!(
+            snap.diff_state(second, Some(second), Some(second), false),
+            vec![
+                format!("focus 0x{prior:x}->0x{second:x}"),
+                format!("active 0x{prior:x}->0x{second:x}"),
+                format!("stacking_top 0x{prior:x}->0x{second:x}"),
+            ]
+        );
+        assert!(!snap.stacking_top_matches(Some(second)));
+
+        // Second window rises on top without stealing focus: still detected.
+        assert_eq!(
+            snap.diff_state(prior, Some(prior), Some(second), false),
+            vec![format!("stacking_top 0x{prior:x}->0x{second:x}")]
+        );
+        // Active/focus restored while second remains on top: not yet restored.
+        assert_eq!(
+            snap.diff_state(prior, Some(prior), Some(second), true),
+            vec![format!("stacking_top 0x{prior:x}->0x{second:x}")]
+        );
+
+        // Prior window raised back to the top once the stacking list exists.
+        assert!(snap
+            .diff_state(prior, Some(prior), Some(prior), false)
+            .is_empty());
+        assert!(snap
+            .diff_state(prior, Some(prior), Some(prior), true)
+            .is_empty());
+        assert!(snap.stacking_top_matches(Some(prior)));
+
+        // Recorded stacking top distinct from active (e.g. always-on-top) is preserved,
+        // while `None` matches (consistent with `diff_state`) when a WM omits
+        // `_NET_CLIENT_LIST_STACKING` after dropping from 2 windows back to 1.
+        let layered = snapshot_with(prior, Some(prior), Some(0x11_1111));
+        assert_eq!(layered.expected_stacking_top(), Some(0x11_1111));
+        assert!(layered.stacking_top_matches(Some(0x11_1111)));
+        assert!(!layered.stacking_top_matches(Some(prior)));
+        assert!(layered.stacking_top_matches(None));
+
+        // 2-to-1 window drop on xfwm4: `stacking_top` becomes absent while prior stays focused.
+        let two_windows = snapshot_with(prior, Some(prior), Some(prior));
+        assert!(two_windows.stacking_top_matches(None));
+        assert!(two_windows
+            .diff_state(prior, Some(prior), None, false)
+            .is_empty());
+        assert!(two_windows
+            .diff_state(prior, Some(prior), None, true)
+            .is_empty());
+
+        // Transiently cleared `_NET_ACTIVE_WINDOW` during capture falls back to `core_focus`.
+        let transient_active = snapshot_with(prior, None, None);
+        assert_eq!(transient_active.expected_stacking_top(), Some(prior));
+        assert!(transient_active.stacking_top_matches(None));
+        assert!(transient_active.stacking_top_matches(Some(prior)));
+        assert!(!transient_active.stacking_top_matches(Some(second)));
+        assert!(transient_active
+            .diff_state(prior, None, Some(prior), true)
+            .is_empty());
+        assert_eq!(
+            transient_active.diff_state(prior, None, Some(second), true),
+            vec![format!("stacking_top 0x{prior:x}->0x{second:x}")]
+        );
+
+        // Empty desktop with no active window still treats None as expected in `diff_state`.
+        let empty = snapshot_with(1, None, None);
+        assert_eq!(empty.expected_stacking_top(), None);
+        assert_eq!(
+            empty.diff_state(1, None, Some(second), false),
+            vec![format!("stacking_top 0x0->0x{second:x}")]
+        );
+    }
+
+    #[test]
+    fn resolve_managed_clients_filters_zeroes_before_falling_back() {
+        let fallback_called = std::cell::Cell::new(false);
+        let res = resolve_managed_clients(vec![0, 0x10, 0], || {
+            fallback_called.set(true);
+            vec![0x99]
+        });
+        assert_eq!(res, (Some(0x10), vec![0x10]));
+        assert!(!fallback_called.get());
+
+        // All-zero stacking list must fall back to `_NET_CLIENT_LIST` (also filtered),
+        // keeping `stacking_top` as `None`.
+        assert_eq!(
+            resolve_managed_clients(vec![0], || vec![0, 0x10, 0, 0x20]),
+            (None, vec![0x10, 0x20])
+        );
+        assert_eq!(
+            resolve_managed_clients(vec![], || vec![0x10, 0x20]),
+            (None, vec![0x10, 0x20])
+        );
+        assert_eq!(resolve_managed_clients(vec![0], || vec![0]), (None, vec![]));
+    }
+
+    #[test]
+    fn empty_desktop_snapshot_exits_restore_early() {
+        for focus in [0, 1] {
+            let empty = snapshot_with(focus, None, None);
+            assert!(empty.previous_focus_window().is_none());
+            assert_eq!(empty.restore_if_changed(None), FocusGuardReport::default());
+            let started = Instant::now();
+            let report =
+                empty.restore_if_changed_until(None, Some(Instant::now() + Duration::from_secs(5)));
+            assert_eq!(report, FocusGuardReport::default());
+            assert!(
+                started.elapsed() < Duration::from_millis(200),
+                "empty desktop restore should not wait, took {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn wait_for_activity_exits_early_and_respects_budget() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+
+        // Already ready: zero pauses, single probe.
+        let clock = std::cell::Cell::new(start);
+        let probes = std::cell::Cell::new(0usize);
+        let pauses = std::cell::Cell::new(0usize);
+        let seen = wait_for_activity(
+            ms(1500),
+            ms(25),
+            || clock.get(),
+            || {
+                probes.set(probes.get() + 1);
+                true
+            },
+            |until| {
+                pauses.set(pauses.get() + 1);
+                clock.set(until);
+            },
+        );
+        assert!(seen);
+        assert_eq!(
+            (probes.get(), pauses.get(), clock.get() - start),
+            (1, 0, Duration::ZERO)
+        );
+
+        // Zero budget and not ready: zero pauses, single probe.
+        probes.set(0);
+        pauses.set(0);
+        let seen = wait_for_activity(
+            Duration::ZERO,
+            ms(25),
+            || clock.get(),
+            || {
+                probes.set(probes.get() + 1);
+                false
+            },
+            |_| pauses.set(pauses.get() + 1),
+        );
+        assert!(!seen);
+        assert_eq!((probes.get(), pauses.get()), (1, 0));
+
+        // Ready on the 3rd probe: stops after 2 ticks without burning the 1500ms cap.
+        clock.set(start);
+        probes.set(0);
+        pauses.set(0);
+        let seen = wait_for_activity(
+            ms(1500),
+            ms(25),
+            || clock.get(),
+            || {
+                let n = probes.get() + 1;
+                probes.set(n);
+                n >= 3
+            },
+            |until| {
+                pauses.set(pauses.get() + 1);
+                clock.set(until);
+            },
+        );
+        assert!(seen);
+        assert_eq!(
+            (probes.get(), pauses.get(), clock.get() - start),
+            (3, 2, ms(50))
+        );
+
+        // Never ready with non-multiple budget: stops exactly at deadline without overshoot.
+        clock.set(start);
+        pauses.set(0);
+        let seen = wait_for_activity(
+            ms(60),
+            ms(25),
+            || clock.get(),
+            || false,
+            |until| {
+                pauses.set(pauses.get() + 1);
+                clock.set(until);
+            },
+        );
+        assert!(!seen);
+        assert_eq!((pauses.get(), clock.get() - start), (3, ms(60)));
+
+        // Ready right after the final pause hits deadline: still observed.
+        clock.set(start);
+        let seen = wait_for_activity(
+            ms(50),
+            ms(25),
+            || clock.get(),
+            || clock.get() >= start + ms(50),
+            |until| clock.set(until),
+        );
+        assert!(seen);
+        assert_eq!(clock.get() - start, ms(50));
+    }
 }
 
 #[cfg(test)]
@@ -1186,13 +1898,10 @@ mod grab_tests {
     fn a_popup_grab_is_reported_instead_of_a_failed_restore() {
         let report = FocusGuardReport {
             changed: true,
-            restored: false,
             changes: vec!["active 0x1->0x2".into()],
             grab_held_by: Some(77),
-            same_app_window: None,
-            closed_window: None,
-            modal_for: None,
             elapsed_ms: 40,
+            ..Default::default()
         };
         assert_eq!(report.outcome(), Some("grab_held"));
         assert_eq!(report.to_json()["focus_outcome"], "grab_held");
@@ -1262,9 +1971,6 @@ mod grab_tests {
 
     #[test]
     fn restore_and_settle_budgets_bound_the_guard_under_1500ms() {
-        assert!(
-            SETTLE_WATCH_NEW_WINDOW + crate::interaction::CLEANUP_CAP
-                <= Duration::from_millis(1500)
-        );
+        assert!(MAPPING_GUARD + RESTORE_LIMIT <= Duration::from_millis(1500));
     }
 }

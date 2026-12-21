@@ -12,13 +12,15 @@ use serde_json::{json, Value};
 use std::{fs, sync::Arc};
 
 use super::impl_::{
-    announce_keyboard_target, atspi_text_outcome_unknown, atspi_up, background_keyboard_refusal,
-    background_virtual_text, coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
+    announce_keyboard_target, atspi_text_outcome_unknown, atspi_up, atspi_write,
+    attach_focus_guard, background_keyboard_refusal, background_virtual_text,
+    coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
     focus_hyprland_foreground, focus_nested_inject_target, foreground_hyprland_refusal,
     foreground_structured, hyprland_foreground, hyprland_input_result, inject_terminal_input,
     input_error_result, invalid_pointer_arguments, is_chromium_embedder, is_popup_keyboard_grab,
     is_terminal_process, is_webkitgtk_embedder, isolated_hyprland_background,
     isolated_hyprland_refusal, isolated_hyprland_result, isolated_hyprland_task_error,
+    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
     named_session_cursor_key, position_named_session_keyboard_cursor, prove_token_element,
     refuse_if_disabled, resolve_cursor_key, spawn_blocking_bounded, spawn_isolated_hyprland,
     stale_observed_element, text_typing_budget, unavailable_chromium_background,
@@ -336,7 +338,7 @@ impl Tool for TypeTextTool {
     fn def(&self) -> &ToolDef {
         TYPE_DEF.get_or_init(|| ToolDef {
             name: "type_text".into(),
-            description: "Type text to a window via XSendEvent (KeyPress/KeyRelease). No focus steal.".into(),
+            description: "Type via AT-SPI or key events. Foreground input can change focus.".into(),
             input_schema: json!({
                 "type":"object","required":["text"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -346,7 +348,7 @@ impl Tool for TypeTextTool {
                     "delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"Milliseconds between characters. Default 0 sends batched key events (up to 16 per batch; Return and Tab stay real key presses). A positive value sends one key per character with this pause, for debounced search boxes and autocomplete."},
                     "literal":{"type":"boolean","description":"Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped."},
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                    "x":{"type":"number","description":"Pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the AX path can't reach. Window-local pixels of the target window's own get_window_state screenshot by default (same convention as click); for get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\") — a bare pid+x/y is otherwise misinterpreted as window-local and can focus the wrong widget."},
+                    "x":{"type":"number","description":"With y and no token, click before typing to focus a rendered field. Use window screenshot pixels. For get_desktop_state pixels set scope:\"desktop\" or coordinate_frame:\"desktop\" to avoid clicking the wrong field."},
                     "y":{"type":"number","description":"Pixel Y of the field (see x)."},
                     "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with no pid to type into the focused application. Default \"window\"."},
                     "coordinate_frame": coordinate_frame_schema(),
@@ -370,6 +372,9 @@ impl Tool for TypeTextTool {
             };
             let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
                 .into_owned();
+            if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -408,13 +413,6 @@ impl Tool for TypeTextTool {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let token = match prove_token_element(pid, &resolved, "type_text").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
-        };
-        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "type_text").await {
-            return refusal;
-        }
         let (resolved_elem_idx, resolved_window_id) = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element {
                 element_index,
@@ -474,6 +472,16 @@ impl Tool for TypeTextTool {
                 }
             }
         };
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
+        let token = match prove_token_element(pid, &resolved, "type_text").await {
+            Ok(token) => token,
+            Err(refusal) => return refusal,
+        };
+        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "type_text").await {
+            return refusal;
+        }
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         if isolated_hyprland_background(delivery)
             && resolved_elem_idx.is_none()
@@ -781,35 +789,39 @@ impl Tool for TypeTextTool {
         if let Some(element) = token.clone() {
             let text_at = text.clone();
             let target = element.clone();
-            let targeted = tokio::task::spawn_blocking(move || {
-                crate::atspi::type_into_token(pid, &target, &text_at)
-            })
-            .await;
-            if let Ok(Err(error)) = &targeted {
+            let (targeted, guard) = match atspi_write(
+                "type_text",
+                text_typing_budget(&text),
+                delivery,
+                pid,
+                xid,
+                move || crate::atspi::type_into_token(pid, &target, &text_at),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => return error,
+            };
+            if let Err(error) = &targeted {
                 // The observed object is gone: nothing was written to it.
                 if let Some(stale) = stale_observed_element("type_text", element.index, error) {
                     return stale;
                 }
             }
             match targeted {
-                Ok(Ok(())) => {
-                    return type_text_ax_result_verified(
-                        pid,
-                        element,
-                        &text,
-                        "via targeted AT-SPI",
-                    )
-                    .await;
+                Ok(()) => {
+                    let result =
+                        type_text_ax_result_verified(pid, element, &text, "via targeted AT-SPI")
+                            .await;
+                    return attach_focus_guard(result, guard.as_ref());
                 }
                 // Sent and failed: the text may be in the field. Report that
                 // instead of a refusal whose foreground retry, or a later key
                 // route, would type it twice.
-                Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
+                Err(error) if crate::atspi::input_may_have_landed(&error) => {
                     return atspi_text_outcome_unknown(delivery, &error);
                 }
-                Ok(Err(_)) | Err(_)
-                    if !delivery.is_foreground() && crate::wayland::is_wayland() =>
-                {
+                Err(_) if !delivery.is_foreground() && crate::wayland::is_wayland() => {
                     return crate::input::delivery::background_unavailable_error(
                         crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                     );
@@ -968,8 +980,7 @@ impl Tool for TypeTextTool {
                     extra.insert("characters".into(), json!(text_len));
                     ToolResult::text(format!(
                         "Typed {text_len} character(s) as real key events \
-                         (delivery_mode=foreground, focus_after={}); not verified — \
-                         confirm with a screenshot.{}",
+                         (delivery_mode=foreground, focus_after={}); unconfirmed. Check the image.{}",
                         report.focus_after.as_str(),
                         report.focus_note()
                     ))
@@ -1094,18 +1105,30 @@ impl Tool for TypeTextTool {
 
         // Try AT-SPI EditableText first (focus-free, works for Qt6/GTK4).
         let text_clone = text.clone();
-        let atspi_result =
-            tokio::task::spawn_blocking(move || crate::atspi::type_into_editable(pid, &text_clone))
-                .await;
-
+        let (atspi_result, guard) = match atspi_write(
+            "type_text",
+            text_typing_budget(&text),
+            delivery,
+            pid,
+            xid,
+            move || crate::atspi::type_into_editable(pid, &text_clone),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => return error,
+        };
         match atspi_result {
-            Ok(Ok(())) => {
+            Ok(()) => {
                 // AT-SPI succeeded — focus-free typing worked (Qt6, GTK4, etc.)!
                 // Electron/Chromium can echo this write without the renderer
                 // observing it, so the confirm is suppressed there (mirrors macOS).
-                return type_text_ax_result(pid, text_len, "via AT-SPI");
+                return attach_focus_guard(
+                    type_text_ax_result(pid, text_len, "via AT-SPI"),
+                    guard.as_ref(),
+                );
             }
-            Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
+            Err(error) if crate::atspi::input_may_have_landed(&error) => {
                 return atspi_text_outcome_unknown(delivery, &error);
             }
             _ => {
@@ -1269,7 +1292,7 @@ fn type_text_mpx_result(
     };
     let mut text = format!(
         "{outcome} as real key events {} (delivery_mode=background); \
-         not verified — confirm with a screenshot.",
+         unconfirmed. Check the image.",
         report.route_phrase()
     );
     if !report.skipped_characters.is_empty() {

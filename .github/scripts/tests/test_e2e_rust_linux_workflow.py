@@ -16,7 +16,7 @@ def test_canonical_certification_is_fail_closed_and_complete() -> None:
     assert "!failure() && !cancelled() && inputs.lane == 'all'" in certification
     for job in ("source", "shared", "native", "capture", "installer"):
         assert f"needs.{job}.result == 'success'" in certification
-    assert "needs: [quick, source, shared, native, capture, installer]" in certification
+    assert "needs: [source, shared, native, capture, installer]" in certification
     assert 'schema "cua-driver/e2e-certification/v1"' in certification
     assert 'platform "linux"' in certification
     for job in ("shared", "native", "capture", "installer"):
@@ -42,7 +42,7 @@ class VerifySkillTests(unittest.TestCase):
         self.assertNotIn("name: rust-linux-", job)
         for name in ("summary", "certify"):
             section = workflow.split(f"\n  {name}:\n")[1].split("    steps:")[0]
-            self.assertIn("needs: [quick, source, shared, native, capture, installer]", section)
+            self.assertIn("needs: [source, shared, native, capture, installer]", section)
             self.assertNotIn("verify-skill", section)
 
     def test_evidence_boundary(self) -> None:
@@ -426,11 +426,13 @@ def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> Non
     # `needs.source.outputs.sha == github.sha` must survive: a dispatch can
     # certify an older SHA, and that run must not seed main's scope with it.
     assert "Swatinem/rust-cache" not in workflow
+    assert len(save_guards) == 5
+    assert save_guards.count('          save-if: "false"') == 3
     assert (
         workflow.count(
             "save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}"
         )
-        == 4
+        == 1
     )
     assert (
         "save-if: ${{ matrix.shard.name != 'electron' && github.event_name != 'pull_request'"

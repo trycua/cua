@@ -323,7 +323,6 @@ pub const RESUME_WINDOW: Duration = Duration::from_secs(15 * 60);
 const NOT_REPLAYED_FLAGS: &[&str] = &[
     "--dangerously-bypass-approvals",
     "--approve-capability-manifest",
-    "--approve-session-policy",
 ];
 const NOT_REPLAYED_VALUE_FLAGS: &[&str] = &["--grant"];
 

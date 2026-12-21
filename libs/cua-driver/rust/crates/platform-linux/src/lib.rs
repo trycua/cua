@@ -44,9 +44,6 @@ pub mod tty;
 pub mod proc_fs;
 
 #[cfg(target_os = "linux")]
-pub mod history;
-
-#[cfg(target_os = "linux")]
 pub mod browser_platform;
 
 #[cfg(target_os = "linux")]
@@ -133,6 +130,13 @@ pub(crate) mod test_env {
     use std::sync::{Mutex, MutexGuard};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static X11_FOCUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Serialize live-X11 unit tests that share the process `DISPLAY` and
+    /// mutate input focus, window mapping, or root EWMH properties.
+    pub(crate) fn x11_focus_lock() -> &'static tokio::sync::Mutex<()> {
+        &X11_FOCUS_LOCK
+    }
 
     pub(crate) struct DisplayOverride {
         display: Option<OsString>,
@@ -235,19 +239,16 @@ pub fn no_display_hint() -> String {
 pub fn register_tools() -> ToolRegistry {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
-    tools::build_registry(false)
+    tools::build_registry()
 }
 
-/// `compat` is a legacy Claude Code compatibility flag with no current
-/// tool-surface effect. It remains accepted for launch compatibility.
-pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig, compat: bool) -> ToolRegistry {
-    register_tools_with_cursor_and_provider(None, cfg, compat)
+pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> ToolRegistry {
+    register_tools_with_cursor_and_provider(None, cfg)
 }
 
 pub fn register_tools_with_cursor_and_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
-    compat: bool,
 ) -> ToolRegistry {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
@@ -257,7 +258,7 @@ pub fn register_tools_with_cursor_and_provider(
         overlay::init(cfg.clone());
         overlay::run_on_thread();
     }
-    tools::build_registry_with_provider(compat, provider)
+    tools::build_registry_with_provider(provider)
 }
 
 /// Standalone daemon startup recovery. Keep this out of registry construction:

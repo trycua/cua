@@ -509,13 +509,7 @@ fi
             if path.suffix in {".py", ".ts", ".md"}
         )
 
-        for forbidden in [
-            "CUA_CAPTURE_SCOPE",
-            "StartSessionInput",
-            "CaptureScope",
-            "capture_scope",
-        ]:
-            self.assertNotIn(forbidden, examples)
+        self.assertNotIn("StartSessionInput", examples)
 
     def test_release_installers_gate_channel_hint_on_effective_consent(self) -> None:
         shell = self.read("libs/cua-driver/scripts/_install-rust.sh")
@@ -655,9 +649,8 @@ fi
         self.assertNotIn("inputs.publish", workflow)
         self.assertNotIn("publish recovery", workflow.lower())
 
-        # The Release Please tag push calls every canonical hosted E2E suite
-        # against the exact tag SHA, after the attribution preflight. Nightly
-        # builds call the same suites against their exact source_ref.
+        # Only a verified preflight skips desktop E2E for a stable release.
+        # Otherwise every lane targets the tag SHA or the nightly source_ref.
         gate_sha = (
             "${{ inputs.channel == 'nightly' && inputs.source_ref || inputs.rebuild_sha || github.sha }}"
         )
@@ -672,8 +665,13 @@ fi
         }
         for job, (called, sha_input) in gates.items():
             block = workflow.split(f"\n  {job}:\n", 1)[1].split("\n\n", 1)[0]
-            self.assertIn("    needs: release-attribution-preflight\n", block)
-            self.assertIn(f"    if: {tag_push} || inputs.channel == 'nightly'\n", block)
+            dependencies = (
+                "[release-attribution-preflight, build-linux, build-windows, build-browser-tests]"
+                if job == "e2e-standalone-browsers" else "release-attribution-preflight"
+            )
+            self.assertIn(f"    needs: {dependencies}\n", block)
+            self.assertIn(f"    if: ({tag_push} && needs.release-attribution-preflight.outputs.certified != 'true') "
+                          "|| inputs.channel == 'nightly'\n", block)
             self.assertIn(f"    uses: ./.github/workflows/{called}\n", block)
             self.assertIn(sha_input, block)
             self.assertIn("      actions: read\n", block)
@@ -695,10 +693,9 @@ fi
             "verify-release-artifacts",
             "verify-mcp-client-discovery",
             "build-hyprland-plugin-source",
-            *gates,
         ):
             self.assertIn(f"      - {job}\n", needs)
-        self.assertIn(f"    if: {tag_push}\n", needs)
+        self.assertIn(f"      {tag_push} &&\n", needs)
         self.assertNotIn("always()", needs)
         self.assertIn("ref: ${{ env.RELEASE_REF }}", steps)
         self.assertIn('if [[ "$SHA" != "$CERTIFIED_SHA" ]]; then', steps)
@@ -709,6 +706,8 @@ fi
             "\n  verify-mcp-client-discovery:\n", 1
         )[0]
         self.assertIn("pattern: cua-driver-rs-*", verify)
+        for job in gates:
+            self.assertIn(job, verify.split("    steps:", 1)[0])
 
     def test_full_archive_packaging_requires_repository_license(self) -> None:
         workflow = self.read(".github/workflows/cd-rust-cua-driver.yml")

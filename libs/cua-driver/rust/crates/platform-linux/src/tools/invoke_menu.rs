@@ -10,7 +10,7 @@ use cua_driver_core::{
 };
 use serde_json::{json, Value};
 
-use super::impl_::{atspi_outcome_unknown, attach_focus_guard};
+use super::impl_::{atspi_outcome_unknown, attach_focus_guard, note_action_still_running};
 
 // ── invoke_menu (Linux) ──────────────────────────────────────────────────────
 
@@ -191,7 +191,7 @@ impl Tool for InvokeMenuTool {
         }
 
         if !crate::wayland::is_wayland() && !delivery.is_foreground() {
-            let outcome = tokio::task::spawn_blocking(move || {
+            let outcome = cua_driver_core::desktop_state::spawn_blocking(move || {
                 crate::input::focus_guard::guarded(Some(pid), || {
                     crate::atspi::native::invoke_menu_path_in(
                         pid,
@@ -204,7 +204,7 @@ impl Tool for InvokeMenuTool {
             })
             .await;
             return match outcome {
-                Ok(Ok(((), guard))) => attach_focus_guard(
+                Ok(Ok(((), guard))) => note_action_still_running(attach_focus_guard(
                     ToolResult::text(
                         "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=background, focus untouched); verify the command's semantic effect from fresh state.",
                     )
@@ -226,9 +226,11 @@ impl Tool for InvokeMenuTool {
                         .expect("invoke_menu record is valid"),
                     ),
                     guard.as_ref(),
-                ),
+                ), pid)
+                .await,
                 Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
-                    menu_command_outcome_unknown(delivery, &error)
+                    note_action_still_running(menu_command_outcome_unknown(delivery, &error), pid)
+                        .await
                 }
                 Ok(Err(error)) => background_menu_error(error),
                 Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),
@@ -285,7 +287,7 @@ impl Tool for InvokeMenuTool {
         .await;
 
         match outcome {
-            Ok(Ok(())) => ToolResult::text(
+            Ok(Ok(())) => note_action_still_running(ToolResult::text(
                 "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=foreground); verify the command's semantic effect from fresh state.",
             )
             .with_structured(json!({
@@ -304,9 +306,10 @@ impl Tool for InvokeMenuTool {
                 .evidence(menu_command_evidence())
                 .build()
                 .expect("invoke_menu record is valid"),
-            ),
+            ), pid)
+            .await,
             Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
-                menu_command_outcome_unknown(delivery, &error)
+                note_action_still_running(menu_command_outcome_unknown(delivery, &error), pid).await
             }
             Ok(Err(error)) => menu_refusal(format!("invoke_menu: {error}")),
             Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),

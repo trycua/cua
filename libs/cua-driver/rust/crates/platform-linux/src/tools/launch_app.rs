@@ -8,7 +8,9 @@ use cua_driver_core::{
 };
 use serde_json::{json, Value};
 
-use super::impl_::{chromium_family_program, exec_basename, window_record_json};
+use super::impl_::{
+    attach_focus_guard, chromium_family_program, exec_basename, window_record_json,
+};
 
 // ── launch_app ───────────────────────────────────────────────────────────────
 
@@ -283,11 +285,6 @@ impl Tool for LaunchAppTool {
         let name_opt = args.opt_str("name");
         let urls: Vec<String> = args.str_array("urls");
         let additional_arguments: Vec<String> = args.str_array("additional_arguments");
-        if args.get("cdp_debugging_port").is_some() {
-            return ToolResult::error(
-                cua_driver_core::launch_guard::CDP_DEBUGGING_PORT_LAUNCH_REFUSAL,
-            );
-        }
         if launch_path_opt
             .as_deref()
             .into_iter()
@@ -304,6 +301,17 @@ impl Tool for LaunchAppTool {
             return ToolResult::error("Provide at least one of: launch_path, name, or urls.");
         }
 
+        // X11 window managers activate a newly mapped window, which takes the
+        // user's focus. Record it before spawning so it can be put back, as the
+        // other background tools do.
+        let focus = if crate::wayland::is_wayland() {
+            None
+        } else {
+            tokio::task::spawn_blocking(crate::input::focus_guard::FocusSnapshot::capture)
+                .await
+                .ok()
+                .flatten()
+        };
         // Snapshot the top-levels before spawning so a window created by an
         // already-running service (D-Bus activation) can be told apart.
         let windows_before: std::collections::HashSet<u64> =
@@ -313,16 +321,17 @@ impl Tool for LaunchAppTool {
                 .into_iter()
                 .map(|w| w.xid)
                 .collect();
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawned_flag = std::sync::Arc::clone(&spawned);
         let result = tokio::task::spawn_blocking(
             move || -> anyhow::Result<(String, Option<u32>, String)> {
                 // Open URLs via xdg-open.
                 if !urls.is_empty() {
                     let mut children = Vec::new();
                     for url in &urls {
-                        children.push((
-                            url.clone(),
-                            std::process::Command::new("xdg-open").arg(url).spawn()?,
-                        ));
+                        let child = std::process::Command::new("xdg-open").arg(url).spawn()?;
+                        spawned_flag.store(true, std::sync::atomic::Ordering::Release);
+                        children.push((url.clone(), child));
                     }
                     for (url, child) in children {
                         if let Some(reason) = xdg_open_failure(child) {
@@ -342,6 +351,7 @@ impl Tool for LaunchAppTool {
                 if let Some(cmd) = command {
                     match spawn_launch_command(cmd, &additional_arguments) {
                         Ok(pid) => {
+                            spawned_flag.store(true, std::sync::atomic::Ordering::Release);
                             return Ok((
                                 format!("✅ Launched {cmd} (pid {pid}) in background."),
                                 Some(pid),
@@ -364,6 +374,7 @@ impl Tool for LaunchAppTool {
                                             app.launch_path
                                         )
                                     })?;
+                                spawned_flag.store(true, std::sync::atomic::Ordering::Release);
                                 return Ok((
                                     format!(
                                         "✅ Launched {} (`{}`, pid {pid}) in background — \
@@ -387,6 +398,7 @@ impl Tool for LaunchAppTool {
                                 );
                             }
                             let child = std::process::Command::new("xdg-open").arg(cmd).spawn()?;
+                            spawned_flag.store(true, std::sync::atomic::Ordering::Release);
                             if let Some(reason) = xdg_open_failure(child) {
                                 anyhow::bail!("could not open '{cmd}': {reason}");
                             }
@@ -405,71 +417,155 @@ impl Tool for LaunchAppTool {
         )
         .await;
 
-        match result {
-            Ok(Ok((message, pid_opt, name))) => {
-                if let Some(launcher_pid) = pid_opt {
-                    // `name` may carry NUL-separated match keys (display name,
-                    // query, Exec=) for a desktop-entry launch.
-                    let query = name.clone();
-                    let name = name.split('\u{0}').next().unwrap_or("").to_owned();
-                    let resolved = tokio::task::spawn_blocking(move || {
-                        resolve_launched_windows(launcher_pid, &query, &windows_before)
-                    })
-                    .await
-                    .unwrap_or_else(|_| LaunchedWindows::default());
-                    let windows: Vec<Value> =
-                        resolved.windows.iter().map(window_record_json).collect();
-                    let mut text = message;
-                    let mut structured = json!({
-                        "pid": resolved.pid,
-                        "bundle_id": Value::Null,
-                        "name": name,
-                        "running": resolved.pid.is_some(),
-                        "active": false,
-                        "windows": windows,
-                        "launcher_pid": launcher_pid,
-                    });
-                    if resolved.handed_off {
-                        match resolved.pid {
-                            Some(pid) => {
-                                structured["handoff"] = json!("dbus_activation");
-                                text.push_str(&format!(
-                                    " The launcher handed the request to another process \
-                                     (a wrapper or D-Bus activation); the window belongs to pid {pid}."
-                                ));
-                            }
-                            None => {
-                                // The launcher exited (D-Bus activation or a failed
-                                // start) and the hand-off budget in
-                                // `resolve_launched_windows` passed with no new
-                                // window ever appearing. This is not a success: we
-                                // have no pid, no window, and no way to know the app
-                                // actually started. Report a typed refusal instead
-                                // of a `pid: null` shape that reads as success.
-                                return launch_handoff_timeout_result(
-                                    &name,
-                                    launcher_pid,
-                                    LAUNCH_HANDOFF_BUDGET.as_secs(),
-                                );
-                            }
+        let child_spawned = spawned.load(std::sync::atomic::Ordering::Acquire);
+        let (outcome, focus_wait) = match result {
+            Ok(Ok((message, Some(launcher_pid), name))) => {
+                // `name` may carry NUL-separated match keys (display name,
+                // query, Exec=) for a desktop-entry launch.
+                let query = name.clone();
+                let name = name.split('\u{0}').next().unwrap_or("").to_owned();
+                let resolved = tokio::task::spawn_blocking(move || {
+                    resolve_launched_windows(launcher_pid, &query, &windows_before)
+                })
+                .await
+                .unwrap_or_else(|_| LaunchedWindows::default());
+                let has_windows = !resolved.windows.is_empty();
+                let windows: Vec<Value> = resolved.windows.iter().map(window_record_json).collect();
+                let mut text = message;
+                let mut structured = json!({
+                    "pid": resolved.pid,
+                    "bundle_id": Value::Null,
+                    "name": name,
+                    "running": resolved.pid.is_some(),
+                    "active": false,
+                    "windows": windows,
+                    "launcher_pid": launcher_pid,
+                });
+                let outcome = if resolved.handed_off {
+                    match resolved.pid {
+                        Some(pid) => {
+                            structured["handoff"] = json!("dbus_activation");
+                            text.push_str(&format!(
+                                " The launcher handed the request to another process \
+                                 (a wrapper or D-Bus activation); the window belongs to pid {pid}."
+                            ));
+                            ToolResult::text(text).with_structured(structured)
+                        }
+                        None => {
+                            // The launcher exited (D-Bus activation or a failed
+                            // start) and the hand-off budget in
+                            // `resolve_launched_windows` passed with no new
+                            // window ever appearing. This is not a success: we
+                            // have no pid, no window, and no way to know the app
+                            // actually started. Report a typed refusal instead
+                            // of a `pid: null` shape that reads as success.
+                            launch_handoff_timeout_result(
+                                &name,
+                                launcher_pid,
+                                LAUNCH_HANDOFF_BUDGET.as_secs(),
+                            )
                         }
                     }
-                    ToolResult::text(text).with_structured(structured)
                 } else {
-                    ToolResult::text(message).with_structured(json!({
-                        "pid": Value::Null,
-                        "bundle_id": Value::Null,
-                        "name": name,
-                        "running": Value::Null,
-                        "active": false,
-                        "windows": [],
-                    }))
-                }
+                    ToolResult::text(text).with_structured(structured)
+                };
+                let wait = launch_focus_wait(true, outcome.is_error == Some(true), has_windows);
+                (outcome, wait)
             }
-            Ok(Err(e)) => ToolResult::error(format!("Failed to launch: {e}")),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
-        }
+            Ok(Ok((message, None, name))) => (
+                ToolResult::text(message).with_structured(json!({
+                    "pid": Value::Null,
+                    "bundle_id": Value::Null,
+                    "name": name,
+                    "running": Value::Null,
+                    "active": false,
+                    "windows": [],
+                })),
+                launch_focus_wait(true, false, false),
+            ),
+            Ok(Err(e)) => (
+                ToolResult::error(format!("Failed to launch: {e}")),
+                launch_focus_wait(child_spawned, true, false),
+            ),
+            Err(e) => (
+                ToolResult::error(format!("Task error: {e}")),
+                launch_focus_wait(child_spawned, true, false),
+            ),
+        };
+        let Some(focus_wait) = focus_wait else {
+            return outcome;
+        };
+        let focus_guard = restore_launch_focus(focus, focus_wait).await;
+        attach_launch_focus_guard(outcome, focus_guard.as_ref())
     }
+}
+
+/// How long to wait for a newly mapped window or focus shift after an async
+/// `xdg-open` helper (`exo-open`, `gio open`, `kde-open`) exits 0 without a
+/// trackable pid, or after a slow direct launch whose first window has not
+/// mapped yet. The wait exits early as soon as focus moves, a new managed
+/// client maps, or the prior window closes.
+const XDG_OPEN_FOCUS_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Decide whether to restore focus and how long to wait for late window/focus
+/// activity before restoring. Returns `None` when no child process ever ran so
+/// immediate spawn failures skip opening a second X11 connection and never
+/// mutate their error payload.
+fn launch_focus_wait(
+    spawned: bool,
+    is_error: bool,
+    has_windows: bool,
+) -> Option<std::time::Duration> {
+    if !spawned {
+        return None;
+    }
+    if !is_error && !has_windows {
+        Some(XDG_OPEN_FOCUS_WAIT)
+    } else {
+        Some(std::time::Duration::ZERO)
+    }
+}
+
+async fn restore_launch_focus(
+    focus: Option<crate::input::FocusSnapshot>,
+    wait: std::time::Duration,
+) -> Option<crate::input::FocusGuardReport> {
+    let snapshot = focus?;
+    // `operation_deadline` reads task-local `Dispatch` and thread-local `Action`
+    // state, so resolve the wait deadline and capture both bindings before
+    // crossing into `spawn_blocking` (also keeping `MAPPING_GUARD` bounded).
+    let wait_until = (!wait.is_zero()).then(|| crate::interaction::operation_deadline(wait));
+    let action = crate::input::action::current();
+    // Pass `None` as `target_pid` on every launch: `launch_app` is always a
+    // background operation, so even a second window of an already-focused
+    // single-instance app (same pid) must not be treated as `SameAppDialog`
+    // (which skips the `MAPPING_GUARD` settle wait and leaves focus on the new
+    // window). For a different pid, `Some(pid)` would also populate
+    // `same_app_window` with `focused: true` before `reassert()` runs, causing
+    // `FocusGuardReport::outcome()` to report `same_app_dialog` instead of
+    // `restored`. `user_switched`, `PriorClosed`, and `ModalOfPrior` do not
+    // depend on `target_pid`.
+    cua_driver_core::desktop_state::spawn_blocking(move || {
+        let _bound = action.map(crate::input::action::bind);
+        snapshot.restore_if_changed_until(None, wait_until)
+    })
+    .await
+    .ok()
+}
+
+fn attach_launch_focus_guard(
+    result: ToolResult,
+    report: Option<&crate::input::FocusGuardReport>,
+) -> ToolResult {
+    // On errors and hand-off timeouts, attach the report only when focus moved
+    // or a popup grab appeared so ordinary launch failures keep their existing
+    // payload shape (including `structured_content: None`).
+    let report = if result.is_error == Some(true) {
+        report.filter(|guard| guard.changed || guard.grab_held_by.is_some())
+    } else {
+        report
+    };
+    attach_focus_guard(result, report)
 }
 
 /// The `launch_app` D-Bus-activation hand-off timed out: the launcher exited
@@ -610,7 +706,11 @@ fn resolve_launched_windows(
         .then(crate::x11::ClientListWatch::open)
         .flatten();
     loop {
-        let all = crate::wayland::list_windows_dispatch(None);
+        // A popup of a running app is new and carries the app's class, but
+        // no launch opened it.
+        let all = crate::wayland::kwin_capture::without_popups(
+            crate::wayland::list_windows_dispatch(None),
+        );
         if let Some(launched) = settle_launch(
             &all,
             launcher_pid,
@@ -869,5 +969,816 @@ mod launch_resolution_tests {
         assert_eq!(s["running"], Value::Null);
         assert_eq!(s["launcher_pid"], 4242);
         assert_eq!(s["waited_secs"], 8);
+    }
+}
+
+#[cfg(test)]
+mod launch_focus_tests {
+    use super::*;
+    use crate::input::FocusGuardReport;
+    use cua_driver_core::protocol::Content;
+
+    fn text_blocks(result: &ToolResult) -> Vec<&str> {
+        result
+            .content
+            .iter()
+            .filter_map(|item| match item {
+                Content::Text { text, .. } => Some(text.as_str()),
+                Content::Image { .. } => None,
+            })
+            .collect()
+    }
+
+    fn direct_success() -> ToolResult {
+        ToolResult::text("Launched mousepad (pid 1234) in background.").with_structured(json!({
+            "pid": 1234,
+            "bundle_id": Value::Null,
+            "name": "mousepad",
+            "running": true,
+            "active": false,
+            "windows": [],
+            "launcher_pid": 1234,
+        }))
+    }
+
+    fn xdg_open_success() -> ToolResult {
+        ToolResult::text("Opened 1 URL(s) via xdg-open.").with_structured(json!({
+            "pid": Value::Null,
+            "bundle_id": Value::Null,
+            "name": "xdg-open",
+            "running": Value::Null,
+            "active": false,
+            "windows": [],
+        }))
+    }
+
+    #[tokio::test]
+    async fn restore_launch_focus_without_snapshot_returns_none() {
+        assert!(restore_launch_focus(None, std::time::Duration::ZERO)
+            .await
+            .is_none());
+        let started = std::time::Instant::now();
+        assert!(restore_launch_focus(None, XDG_OPEN_FOCUS_WAIT)
+            .await
+            .is_none());
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn launch_focus_wait_matches_spawn_error_timeout_direct_and_untracked_cases() {
+        // No child process ever ran: skip focus restore completely.
+        assert_eq!(launch_focus_wait(false, true, false), None);
+        assert_eq!(launch_focus_wait(false, false, false), None);
+        assert_eq!(launch_focus_wait(false, true, true), None);
+
+        // Child ran, but launch failed (e.g. hand-off timeout or post-spawn xdg-open error).
+        assert_eq!(
+            launch_focus_wait(true, true, false),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            launch_focus_wait(true, true, true),
+            Some(std::time::Duration::ZERO)
+        );
+
+        // Child ran and succeeded with an observed window (direct or D-Bus hand-off).
+        assert_eq!(
+            launch_focus_wait(true, false, true),
+            Some(std::time::Duration::ZERO)
+        );
+
+        // Child ran and succeeded without an observed window yet (slow direct launch
+        // or untracked xdg-open / urls).
+        assert_eq!(
+            launch_focus_wait(true, false, false),
+            Some(XDG_OPEN_FOCUS_WAIT)
+        );
+    }
+
+    #[tokio::test]
+    async fn immediate_spawn_error_leaves_structured_content_none() {
+        let result = LaunchAppTool
+            .invoke(json!({ "name": "cua-driver-nonexistent-binary-9950" }))
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+    }
+
+    #[test]
+    fn success_results_attach_focus_guard_report_for_direct_and_xdg_open_launches() {
+        type MakeResult = fn() -> ToolResult;
+        let cases: [(MakeResult, &str); 2] = [
+            (
+                direct_success,
+                "Launched mousepad (pid 1234) in background.",
+            ),
+            (xdg_open_success, "Opened 1 URL(s) via xdg-open."),
+        ];
+        for (make, headline) in cases {
+            let untouched = attach_launch_focus_guard(make(), None);
+            let s = untouched.structured_content.as_ref().unwrap();
+            assert!(s.get("focus_changed").is_none());
+            assert!(s.get("focus_restored").is_none());
+            assert_eq!(text_blocks(&untouched), [headline]);
+
+            let quiet_report = FocusGuardReport::default();
+            let quiet = attach_launch_focus_guard(make(), Some(&quiet_report));
+            let s = quiet.structured_content.as_ref().unwrap();
+            assert_eq!(s["focus_changed"], false);
+            assert_eq!(s["focus_restored"], false);
+            assert!(s.get("focus_outcome").is_none());
+            assert!(s.get("focus_changes").is_none());
+            assert_eq!(text_blocks(&quiet), [headline]);
+
+            let restored_report = FocusGuardReport {
+                changed: true,
+                restored: true,
+                changes: vec!["active 0x1->0x2".into()],
+                ..Default::default()
+            };
+            let restored = attach_launch_focus_guard(make(), Some(&restored_report));
+            let s = restored.structured_content.as_ref().unwrap();
+            assert_eq!(s["focus_changed"], true);
+            assert_eq!(s["focus_restored"], true);
+            assert_eq!(s["focus_outcome"], "restored");
+            assert_eq!(s["focus_changes"], json!(["active 0x1->0x2"]));
+            let texts = text_blocks(&restored);
+            assert_eq!(texts.len(), 2);
+            assert_eq!(texts[0], headline);
+            assert!(texts[1].contains("focus_outcome=restored"), "{}", texts[1]);
+
+            let user_report = FocusGuardReport {
+                changed: true,
+                user_selection: true,
+                ..Default::default()
+            };
+            let user = attach_launch_focus_guard(make(), Some(&user_report));
+            let s = user.structured_content.as_ref().unwrap();
+            assert_eq!(s["focus_changed"], true);
+            assert_eq!(s["focus_restored"], false);
+            assert_eq!(s["focus_outcome"], "user_selection");
+            assert!(text_blocks(&user)[1].contains("left in place"));
+
+            let failed_report = FocusGuardReport {
+                changed: true,
+                restored: false,
+                changes: vec!["active 0x1->0x2".into()],
+                ..Default::default()
+            };
+            let failed = attach_launch_focus_guard(make(), Some(&failed_report));
+            let s = failed.structured_content.as_ref().unwrap();
+            assert_eq!(s["focus_restored"], false);
+            assert_eq!(s["focus_outcome"], "not_restored");
+
+            let grab_report = FocusGuardReport {
+                changed: true,
+                grab_held_by: Some(99),
+                changes: vec!["active 0x1->0x2".into()],
+                ..Default::default()
+            };
+            let grab = attach_launch_focus_guard(make(), Some(&grab_report));
+            let s = grab.structured_content.as_ref().unwrap();
+            assert_eq!(s["focus_restored"], false);
+            assert_eq!(s["focus_outcome"], "grab_held");
+            assert_eq!(s["grab_held_by"], 99);
+        }
+    }
+
+    #[test]
+    fn error_and_timeout_results_attach_focus_guard_only_when_focus_was_disturbed() {
+        let quiet = FocusGuardReport::default();
+        let restored = FocusGuardReport {
+            changed: true,
+            restored: true,
+            changes: vec!["focus 0x1->0x2".into()],
+            ..Default::default()
+        };
+        let grab_only = FocusGuardReport {
+            grab_held_by: Some(77),
+            ..Default::default()
+        };
+
+        let plain_none =
+            attach_launch_focus_guard(ToolResult::error("Failed to launch: boom"), None);
+        assert_eq!(plain_none.is_error, Some(true));
+        assert!(plain_none.structured_content.is_none());
+        assert_eq!(text_blocks(&plain_none), ["Failed to launch: boom"]);
+
+        let plain_quiet =
+            attach_launch_focus_guard(ToolResult::error("Failed to launch: boom"), Some(&quiet));
+        assert_eq!(plain_quiet.is_error, Some(true));
+        assert!(plain_quiet.structured_content.is_none());
+        assert_eq!(text_blocks(&plain_quiet), ["Failed to launch: boom"]);
+
+        let plain_restored =
+            attach_launch_focus_guard(ToolResult::error("Failed to launch: boom"), Some(&restored));
+        assert_eq!(plain_restored.is_error, Some(true));
+        let s = plain_restored.structured_content.as_ref().unwrap();
+        assert_eq!(s["focus_changed"], true);
+        assert_eq!(s["focus_restored"], true);
+        assert_eq!(s["focus_outcome"], "restored");
+        let texts = text_blocks(&plain_restored);
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0], "Failed to launch: boom");
+        assert!(texts[1].contains("focus_outcome=restored"), "{}", texts[1]);
+
+        let plain_grab = attach_launch_focus_guard(
+            ToolResult::error("Failed to launch: boom"),
+            Some(&grab_only),
+        );
+        assert_eq!(plain_grab.is_error, Some(true));
+        let s = plain_grab.structured_content.as_ref().unwrap();
+        assert_eq!(s["focus_changed"], false);
+        assert_eq!(s["focus_restored"], false);
+        assert_eq!(s["grab_held_by"], 77);
+        assert_eq!(text_blocks(&plain_grab).len(), 2);
+
+        let timeout_quiet = attach_launch_focus_guard(
+            launch_handoff_timeout_result("Nautilus", 4242, 8),
+            Some(&quiet),
+        );
+        let s = timeout_quiet.structured_content.as_ref().unwrap();
+        assert_eq!(s["code"], "launch_handoff_timeout");
+        assert_eq!(s["effect"], "refused");
+        assert!(s.get("focus_changed").is_none());
+        assert_eq!(text_blocks(&timeout_quiet).len(), 1);
+
+        let timeout_restored = attach_launch_focus_guard(
+            launch_handoff_timeout_result("Nautilus", 4242, 8),
+            Some(&restored),
+        );
+        assert_eq!(timeout_restored.is_error, Some(true));
+        let s = timeout_restored.structured_content.as_ref().unwrap();
+        assert_eq!(s["code"], "launch_handoff_timeout");
+        assert_eq!(s["effect"], "refused");
+        assert_eq!(s["launcher_pid"], 4242);
+        assert_eq!(s["focus_changed"], true);
+        assert_eq!(s["focus_restored"], true);
+        assert_eq!(s["focus_outcome"], "restored");
+        assert_eq!(text_blocks(&timeout_restored).len(), 2);
+    }
+
+    fn wait_for_window_viewable(
+        conn: &x11rb::rust_connection::RustConnection,
+        window: x11rb::protocol::xproto::Window,
+    ) -> anyhow::Result<()> {
+        use x11rb::protocol::xproto::{ConnectionExt as _, MapState};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if conn.get_window_attributes(window)?.reply()?.map_state == MapState::VIEWABLE {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        anyhow::bail!("window 0x{window:x} did not become viewable within 2s");
+    }
+
+    fn create_test_window(
+        conn: &x11rb::rust_connection::RustConnection,
+        root: x11rb::protocol::xproto::Window,
+        pos: i16,
+        pid: Option<u32>,
+    ) -> anyhow::Result<x11rb::protocol::xproto::Window> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{
+            AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass,
+        };
+        use x11rb::wrapper::ConnectionExt as _;
+        let id = conn.generate_id()?;
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            id,
+            root,
+            pos,
+            pos,
+            64,
+            64,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )?
+        .check()?;
+        if let Some(pid) = pid {
+            let pid_atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+            conn.change_property32(PropMode::REPLACE, id, pid_atom, AtomEnum::CARDINAL, &[pid])?
+                .check()?;
+        }
+        Ok(id)
+    }
+
+    fn read_window_prop32(
+        conn: &x11rb::rust_connection::RustConnection,
+        window: x11rb::protocol::xproto::Window,
+        atom: u32,
+    ) -> Option<Vec<u32>> {
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+        let reply = conn
+            .get_property(false, window, atom, AtomEnum::ANY, 0, u32::MAX)
+            .ok()?
+            .reply()
+            .ok()?;
+        (reply.type_ != 0 && reply.format == 32)
+            .then(|| reply.value32().map(Iterator::collect))
+            .flatten()
+    }
+
+    struct RootPropertyGuard {
+        root: x11rb::protocol::xproto::Window,
+        saved: Vec<(u32, Option<Vec<u32>>)>,
+    }
+
+    impl RootPropertyGuard {
+        fn capture(
+            conn: &x11rb::rust_connection::RustConnection,
+            root: x11rb::protocol::xproto::Window,
+            atoms: &[u32],
+        ) -> Self {
+            let saved = atoms
+                .iter()
+                .copied()
+                .map(|atom| (atom, read_window_prop32(conn, root, atom)))
+                .collect();
+            Self { root, saved }
+        }
+    }
+
+    impl Drop for RootPropertyGuard {
+        fn drop(&mut self) {
+            use x11rb::connection::Connection as _;
+            use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
+            use x11rb::wrapper::ConnectionExt as _;
+            if let Ok((conn, _)) = x11rb::rust_connection::RustConnection::connect(None) {
+                for (atom, value) in &self.saved {
+                    match value {
+                        Some(values) => {
+                            let _ = conn.change_property32(
+                                PropMode::REPLACE,
+                                self.root,
+                                *atom,
+                                AtomEnum::WINDOW,
+                                values,
+                            );
+                        }
+                        None => {
+                            let _ = conn.delete_property(self.root, *atom);
+                        }
+                    }
+                }
+                let _ = conn.flush();
+            }
+        }
+    }
+
+    struct FakeEwmhWm {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeEwmhWm {
+        fn start(
+            root: x11rb::protocol::xproto::Window,
+            active_atom: u32,
+            stacking_atom: u32,
+        ) -> anyhow::Result<Self> {
+            use x11rb::connection::Connection as _;
+            use x11rb::protocol::xproto::{
+                AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, PropMode,
+            };
+            use x11rb::protocol::Event;
+            use x11rb::rust_connection::RustConnection;
+            use x11rb::wrapper::ConnectionExt as _;
+
+            let (conn, _) = RustConnection::connect(None)?;
+            conn.change_window_attributes(
+                root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+            )?
+            .check()?;
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_flag = std::sync::Arc::clone(&stop);
+            let handle = std::thread::Builder::new()
+                .name("cua-test-fake-wm".into())
+                .spawn(move || {
+                    while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        loop {
+                            match conn.poll_for_event() {
+                                Ok(Some(Event::ClientMessage(msg)))
+                                    if msg.type_ == active_atom && msg.window != 0 =>
+                                {
+                                    let target = msg.window;
+                                    let _ = conn.change_property32(
+                                        PropMode::REPLACE,
+                                        root,
+                                        active_atom,
+                                        AtomEnum::WINDOW,
+                                        &[target],
+                                    );
+                                    if let Some(mut stack) =
+                                        read_window_prop32(&conn, root, stacking_atom)
+                                    {
+                                        stack.retain(|&w| w != 0 && w != target);
+                                        if !stack.is_empty() {
+                                            stack.push(target);
+                                            let _ = conn.change_property32(
+                                                PropMode::REPLACE,
+                                                root,
+                                                stacking_atom,
+                                                AtomEnum::WINDOW,
+                                                &stack,
+                                            );
+                                        }
+                                    }
+                                    let _ = conn.flush();
+                                }
+                                Ok(Some(_)) => {}
+                                Ok(None) => break,
+                                Err(_) => return,
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                })?;
+            Ok(Self {
+                stop,
+                handle: Some(handle),
+            })
+        }
+    }
+
+    impl Drop for FakeEwmhWm {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live X11 server (run under xvfb-run)"]
+    async fn restore_launch_focus_restores_prior_window_even_for_same_pid() -> anyhow::Result<()> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+        use x11rb::rust_connection::RustConnection;
+
+        let _lock = crate::test_env::x11_focus_lock().lock().await;
+
+        let (conn, screen_num) = RustConnection::connect(None)?;
+        let root = conn.setup().roots[screen_num].root;
+        let pid = std::process::id();
+        let prior = create_test_window(&conn, root, 20, Some(pid))?;
+        let second = create_test_window(&conn, root, 140, Some(pid))?;
+        for id in [prior, second] {
+            conn.map_window(id)?.check()?;
+            wait_for_window_viewable(&conn, id)?;
+        }
+        conn.set_input_focus(InputFocus::PARENT, prior, x11rb::CURRENT_TIME)?
+            .check()?;
+        assert_eq!(conn.get_input_focus()?.reply()?.focus, prior);
+
+        let snapshot = crate::input::FocusSnapshot::capture().expect("focus snapshot on live X11");
+
+        conn.set_input_focus(InputFocus::PARENT, second, x11rb::CURRENT_TIME)?
+            .check()?;
+        assert_eq!(conn.get_input_focus()?.reply()?.focus, second);
+
+        let report = restore_launch_focus(Some(snapshot), std::time::Duration::ZERO)
+            .await
+            .expect("focus guard report");
+        let restored_focus = conn.get_input_focus()?.reply()?.focus;
+        let _ = conn.destroy_window(second);
+        let _ = conn.destroy_window(prior);
+        let _ = conn.flush();
+
+        assert!(report.changed, "expected focus change to be detected");
+        assert!(report.restored, "expected focus to be restored: {report:?}");
+        assert_eq!(report.outcome(), Some("restored"));
+        assert_eq!(restored_focus, prior);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live X11 server (run under xvfb-run)"]
+    async fn restore_launch_focus_waits_for_async_focus_change_on_x11() -> anyhow::Result<()> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+        use x11rb::rust_connection::RustConnection;
+
+        let _lock = crate::test_env::x11_focus_lock().lock().await;
+        let (conn, screen_num) = RustConnection::connect(None)?;
+        let root = conn.setup().roots[screen_num].root;
+        let prior = create_test_window(&conn, root, 20, None)?;
+        let second = create_test_window(&conn, root, 140, None)?;
+        for id in [prior, second] {
+            conn.map_window(id)?.check()?;
+            wait_for_window_viewable(&conn, id)?;
+        }
+        conn.set_input_focus(InputFocus::PARENT, prior, x11rb::CURRENT_TIME)?
+            .check()?;
+        let snapshot = crate::input::FocusSnapshot::capture().expect("focus snapshot on live X11");
+
+        // Simulate an async `xdg-open` handler (e.g. exo-open / gio open) whose
+        // child steals focus after the launcher process has already exited 0.
+        let stealer = std::thread::spawn(move || -> anyhow::Result<()> {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let (conn, _) = RustConnection::connect(None)?;
+            conn.set_input_focus(InputFocus::PARENT, second, x11rb::CURRENT_TIME)?
+                .check()?;
+            Ok(())
+        });
+
+        let started = std::time::Instant::now();
+        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
+            .await
+            .expect("focus guard report");
+        let elapsed = started.elapsed();
+        stealer.join().expect("stealer thread")?;
+
+        let restored_focus = conn.get_input_focus()?.reply()?.focus;
+        let _ = conn.destroy_window(second);
+        let _ = conn.destroy_window(prior);
+        let _ = conn.flush();
+
+        assert!(
+            report.changed,
+            "expected delayed focus steal to be detected"
+        );
+        assert!(report.restored, "expected focus to be restored: {report:?}");
+        assert_eq!(report.outcome(), Some("restored"));
+        assert_eq!(restored_focus, prior);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1200),
+            "expected early exit once focus moved, took {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a bare live X11 server (run under xvfb-run)"]
+    async fn restore_launch_focus_handles_client_list_fallback_to_stacking_publication(
+    ) -> anyhow::Result<()> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, InputFocus, PropMode};
+        use x11rb::rust_connection::RustConnection;
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let _lock = crate::test_env::x11_focus_lock().lock().await;
+        let (conn, screen_num) = RustConnection::connect(None)?;
+        let root = conn.setup().roots[screen_num].root;
+        let active_atom = conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
+            .reply()?
+            .atom;
+        let list_atom = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+        let stacking_atom = conn
+            .intern_atom(false, b"_NET_CLIENT_LIST_STACKING")?
+            .reply()?
+            .atom;
+        let _props =
+            RootPropertyGuard::capture(&conn, root, &[active_atom, list_atom, stacking_atom]);
+
+        let prior = create_test_window(&conn, root, 20, Some(std::process::id()))?;
+        let second = create_test_window(&conn, root, 140, Some(std::process::id()))?;
+        conn.map_window(prior)?.check()?;
+        wait_for_window_viewable(&conn, prior)?;
+
+        // Mimic single-window xfwm4 where `_NET_CLIENT_LIST_STACKING` carries
+        // no non-zero entries (`[0]`) and only `_NET_CLIENT_LIST` names `prior`.
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            list_atom,
+            AtomEnum::WINDOW,
+            &[0, prior],
+        )?
+        .check()?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            stacking_atom,
+            AtomEnum::WINDOW,
+            &[0],
+        )?
+        .check()?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            active_atom,
+            AtomEnum::WINDOW,
+            &[prior],
+        )?
+        .check()?;
+        conn.set_input_focus(InputFocus::PARENT, prior, x11rb::CURRENT_TIME)?
+            .check()?;
+
+        let snapshot = crate::input::FocusSnapshot::capture().expect("focus snapshot on live X11");
+        let _wm = FakeEwmhWm::start(root, active_atom, stacking_atom)?;
+
+        let stealer = std::thread::spawn(move || -> anyhow::Result<()> {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let (conn, _) = RustConnection::connect(None)?;
+            conn.map_window(second)?.check()?;
+            wait_for_window_viewable(&conn, second)?;
+            conn.change_property32(
+                PropMode::REPLACE,
+                root,
+                list_atom,
+                AtomEnum::WINDOW,
+                &[prior, second],
+            )?;
+            conn.change_property32(
+                PropMode::REPLACE,
+                root,
+                stacking_atom,
+                AtomEnum::WINDOW,
+                &[prior, second],
+            )?;
+            conn.change_property32(
+                PropMode::REPLACE,
+                root,
+                active_atom,
+                AtomEnum::WINDOW,
+                &[second],
+            )?;
+            conn.set_input_focus(InputFocus::PARENT, second, x11rb::CURRENT_TIME)?
+                .check()?;
+            Ok(())
+        });
+
+        let started = std::time::Instant::now();
+        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
+            .await
+            .expect("focus guard report");
+        let elapsed = started.elapsed();
+        stealer.join().expect("stealer thread")?;
+
+        let restored_focus = conn.get_input_focus()?.reply()?.focus;
+        let restored_active = read_window_prop32(&conn, root, active_atom);
+        let restored_stack = read_window_prop32(&conn, root, stacking_atom);
+        drop(_wm);
+        drop(_props);
+        let _ = conn.destroy_window(second);
+        let _ = conn.destroy_window(prior);
+        let _ = conn.flush();
+
+        assert!(report.changed, "expected delayed launch change: {report:?}");
+        assert!(report.restored, "expected restore to hold: {report:?}");
+        assert_eq!(report.outcome(), Some("restored"));
+        assert_eq!(restored_focus, prior);
+        assert_eq!(restored_active, Some(vec![prior]));
+        assert_eq!(restored_stack, Some(vec![second, prior]));
+        assert!(
+            elapsed < std::time::Duration::from_millis(1200),
+            "expected early exit once stacking published, took {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a bare live X11 server with MIT-SCREEN-SAVER (run under xvfb-run)"]
+    async fn restore_launch_focus_restores_when_preexisting_other_pid_window_activates(
+    ) -> anyhow::Result<()> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, InputFocus, PropMode};
+        use x11rb::rust_connection::RustConnection;
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let _lock = crate::test_env::x11_focus_lock().lock().await;
+        let (conn, screen_num) = RustConnection::connect(None)?;
+        let root = conn.setup().roots[screen_num].root;
+        let active_atom = conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")?
+            .reply()?
+            .atom;
+        let list_atom = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+        let stacking_atom = conn
+            .intern_atom(false, b"_NET_CLIENT_LIST_STACKING")?
+            .reply()?
+            .atom;
+        let _props =
+            RootPropertyGuard::capture(&conn, root, &[active_atom, list_atom, stacking_atom]);
+
+        let prior_pid = std::process::id();
+        let browser_pid = if prior_pid == 1 { 2 } else { prior_pid - 1 };
+        let prior = create_test_window(&conn, root, 20, Some(prior_pid))?;
+        let browser = create_test_window(&conn, root, 140, Some(browser_pid))?;
+        for id in [prior, browser] {
+            conn.map_window(id)?.check()?;
+            wait_for_window_viewable(&conn, id)?;
+        }
+
+        // Both windows already exist in `_NET_CLIENT_LIST` (warm browser opening a new tab).
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            list_atom,
+            AtomEnum::WINDOW,
+            &[prior, browser],
+        )?
+        .check()?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            stacking_atom,
+            AtomEnum::WINDOW,
+            &[browser, prior],
+        )?
+        .check()?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            active_atom,
+            AtomEnum::WINDOW,
+            &[prior],
+        )?
+        .check()?;
+        conn.set_input_focus(InputFocus::PARENT, prior, x11rb::CURRENT_TIME)?
+            .check()?;
+
+        // Ensure XScreenSaver idle time strictly exceeds `captured.elapsed() + 2ms`
+        // even on a freshly started Xvfb server.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let snapshot = crate::input::FocusSnapshot::capture().expect("focus snapshot on live X11");
+        let _wm = FakeEwmhWm::start(root, active_atom, stacking_atom)?;
+
+        // Activate the already-open browser without any user input.
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            stacking_atom,
+            AtomEnum::WINDOW,
+            &[prior, browser],
+        )?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            active_atom,
+            AtomEnum::WINDOW,
+            &[browser],
+        )?;
+        conn.set_input_focus(InputFocus::PARENT, browser, x11rb::CURRENT_TIME)?
+            .check()?;
+
+        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
+            .await
+            .expect("focus guard report");
+        let restored_focus = conn.get_input_focus()?.reply()?.focus;
+        let restored_active = read_window_prop32(&conn, root, active_atom);
+        drop(_wm);
+        drop(_props);
+        let _ = conn.destroy_window(browser);
+        let _ = conn.destroy_window(prior);
+        let _ = conn.flush();
+
+        assert!(report.changed, "expected focus change: {report:?}");
+        assert!(
+            !report.user_selection,
+            "programmatic activation of an existing window must not be treated as user_selection: {report:?}"
+        );
+        assert!(report.restored, "expected restore to hold: {report:?}");
+        assert_eq!(report.outcome(), Some("restored"));
+        assert_eq!(restored_focus, prior);
+        assert_eq!(restored_active, Some(vec![prior]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live X11 server (run under xvfb-run)"]
+    async fn restore_launch_focus_respects_bound_action_deadline_across_spawn_blocking(
+    ) -> anyhow::Result<()> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+        use x11rb::rust_connection::RustConnection;
+
+        let _lock = crate::test_env::x11_focus_lock().lock().await;
+        let (conn, screen_num) = RustConnection::connect(None)?;
+        let root = conn.setup().roots[screen_num].root;
+        let prior = create_test_window(&conn, root, 20, None)?;
+        conn.map_window(prior)?.check()?;
+        wait_for_window_viewable(&conn, prior)?;
+        conn.set_input_focus(InputFocus::PARENT, prior, x11rb::CURRENT_TIME)?
+            .check()?;
+        let snapshot = crate::input::FocusSnapshot::capture().expect("focus snapshot on live X11");
+
+        let action = crate::input::action::Action::new(std::time::Duration::from_millis(80));
+        let started = std::time::Instant::now();
+        let report = {
+            let _bound = crate::input::action::bind(action);
+            restore_launch_focus(Some(snapshot), std::time::Duration::from_secs(5))
+                .await
+                .expect("focus guard report")
+        };
+        let elapsed = started.elapsed();
+
+        let _ = conn.destroy_window(prior);
+        let _ = conn.flush();
+
+        assert!(!report.changed, "unexpected focus change: {report:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1000),
+            "expected outer 80ms Action deadline to clamp 5s wait across spawn_blocking, took {elapsed:?}"
+        );
+        Ok(())
     }
 }

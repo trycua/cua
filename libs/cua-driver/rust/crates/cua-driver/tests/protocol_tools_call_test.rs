@@ -217,9 +217,6 @@ fn get_config_and_check_permissions() {
     }
 
     // set_config — change max_image_dimension and verify get_config reflects it.
-    // capture_mode / capture_scope are no longer persistent settings on macOS
-    // (capture_scope is per-session); max_image_dimension is the
-    // cross-platform persisted field this exercises.
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"set_config","arguments":{"max_image_dimension": 1920}}
@@ -495,7 +492,7 @@ fn get_window_state_returns_both_with_opt_out() {
     let pid = win["pid"].as_i64().unwrap();
     let wid = win["window_id"].as_u64().unwrap();
 
-    // DEFAULT (no capture_mode): both tree AND a screenshot come back.
+    // The default response includes both the tree and a screenshot.
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"get_window_state","arguments":{

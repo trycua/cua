@@ -1781,18 +1781,313 @@ mod hyprland_frame_tests {
             None
         );
     }
+
+    fn kwin_window(xid: u64, title: &str, app_name: &str) -> crate::x11::WindowInfo {
+        crate::x11::WindowInfo {
+            xid,
+            pid: Some(42),
+            app_name: app_name.into(),
+            title: title.into(),
+            is_on_screen: true,
+            z_index: Some(0),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        }
+    }
+
+    #[test]
+    fn kwin_caption_names_the_frame_past_the_marker_and_suffix() {
+        for (caption, frame) in [
+            ("Alpha", "Alpha"),
+            ("Alpha — DemoApp", "Alpha"),
+            ("Alpha -- DemoApp", "Alpha"),
+            ("Alpha — DemoApp", "Alpha — DemoApp"),
+            // Only the last separator starts the suffix.
+            ("a — b -- c — DemoApp", "a — b -- c"),
+            ("a — b -- DemoApp", "a — b"),
+            // KWin simplifies whitespace; the application's title keeps it.
+            ("Alpha Beta — DemoApp", " Alpha \n Beta "),
+            ("Alpha <2>", "Alpha"),
+            ("Alpha <2>\u{200e}", "Alpha"),
+            ("Alpha — DemoApp <12>\u{200e}", "Alpha"),
+            ("Alpha — DemoApp <2>\u{200e}", "Alpha — DemoApp"),
+            ("Alpha <2>", "Alpha <2>"),
+        ] {
+            assert!(kwin_caption_names(caption, frame), "{caption:?} {frame:?}");
+        }
+        for (caption, frame) in [
+            ("", ""),
+            ("  ", " "),
+            ("Alpha", ""),
+            (" — DemoApp", ""),
+            ("Alpha — ", "Alpha"),
+            ("Alpha - DemoApp", "Alpha"),
+            ("a — b — DemoApp", "a"),
+            ("Alpha <two>", "Alpha"),
+            ("Alpha <>", "Alpha"),
+            ("Alpha<2>", "Alpha"),
+            ("Alpha", "Alpha — DemoApp"),
+        ] {
+            assert!(!kwin_caption_names(caption, frame), "{caption:?} {frame:?}");
+        }
+    }
+
+    #[test]
+    fn kwin_correlates_each_window_by_its_caption() {
+        let first = kwin_window(0xE000_0001, "Alpha", "kate");
+        let second = kwin_window(0xE000_0002, "Beta", "kate");
+        let owned = [&first, &second];
+        let frames = [(0, "frame", "Alpha"), (1, "frame", "Beta")];
+        assert_eq!(correlate_kwin_frame(&frames, &owned, first.xid), Some(0));
+        assert_eq!(correlate_kwin_frame(&frames, &owned, second.xid), Some(1));
+
+        // QtQuick frames omit the suffix KWin shows, in every window.
+        let first = kwin_window(0xE000_0003, "Alpha — DemoApp", "demoapp");
+        let second = kwin_window(0xE000_0004, "Beta — DemoApp", "demoapp");
+        let owned = [&first, &second];
+        assert_eq!(correlate_kwin_frame(&frames, &owned, first.xid), Some(0));
+        assert_eq!(correlate_kwin_frame(&frames, &owned, second.xid), Some(1));
+
+        // The suffix is a display name, which need not resemble the app id,
+        // and a top-level that is not a window does not compete for it.
+        let solo = kwin_window(
+            0xE000_0005,
+            "Solo — System Monitor",
+            "org.kde.plasma-systemmonitor",
+        );
+        assert_eq!(
+            correlate_kwin_frame(
+                &[(0, "tool tip", "Solo"), (1, "frame", "Solo")],
+                &[&solo],
+                solo.xid
+            ),
+            Some(1)
+        );
+        // A frame of any other name is not proven, even when it is alone.
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "frame", "Other")], &[&solo], solo.xid),
+            None
+        );
+    }
+
+    #[test]
+    fn kwin_duplicate_marker_matches_only_across_processes() {
+        let other = crate::x11::WindowInfo {
+            pid: Some(99),
+            ..kwin_window(0xE000_0001, "x", "kate")
+        };
+        let marked = kwin_window(0xE000_0002, "x <2>\u{200e}", "kate");
+        let all = [other, marked.clone()];
+        let owned = kwin_owned_top_levels(&all, 42, |_| false);
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "frame", "x")], &owned, marked.xid),
+            Some(0)
+        );
+
+        // In one process nothing says which "x" is which, even while only one
+        // of the two frames is published.
+        let first = kwin_window(0xE000_0003, "x", "kate");
+        let owned = [&first, &marked];
+        let frames = [(0, "frame", "x"), (1, "frame", "x")];
+        for frames in [&frames[..], &frames[..1]] {
+            for window in owned {
+                assert_eq!(correlate_kwin_frame(frames, &owned, window.xid), None);
+            }
+        }
+    }
+
+    #[test]
+    fn kwin_exact_titles_do_not_outrank_suffixed_ones() {
+        // One frame fits both windows.
+        let plain = kwin_window(0xE000_0001, "Document", "kate");
+        let suffixed = kwin_window(0xE000_0002, "Document — Kate", "kate");
+        let owned = [&plain, &suffixed];
+        for window in owned {
+            assert_eq!(
+                correlate_kwin_frame(&[(0, "frame", "Document")], &owned, window.xid),
+                None
+            );
+        }
+        // One window fits both frames.
+        assert_eq!(
+            correlate_kwin_frame(
+                &[(0, "frame", "Document"), (1, "frame", "Document — Kate")],
+                &[&suffixed],
+                suffixed.xid
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn kwin_popup_filtering_keeps_top_level_single_and_unique() {
+        let top = kwin_window(0xE000_0010, "Document — Kate", "org.kde.kate");
+        let popup = kwin_window(0xE000_0011, "Document — Kate", "org.kde.kate");
+        let other_pid = crate::x11::WindowInfo {
+            pid: Some(99),
+            ..kwin_window(0xE000_0012, "Document — Kate", "org.kde.kate")
+        };
+        let all = [top.clone(), popup.clone(), other_pid];
+        let owned = kwin_owned_top_levels(&all, 42, |id| id == popup.xid);
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].xid, top.xid);
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "frame", "Document")], &owned, top.xid),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn kwin_withholds_ambiguous_untitled_or_non_window_frames() {
+        let dup_a = kwin_window(0xE000_0001, "Same", "kate");
+        let dup_b = kwin_window(0xE000_0002, "Same", "kate");
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "frame", "Same")], &[&dup_a, &dup_b], dup_a.xid),
+            None
+        );
+
+        let untitled = kwin_window(0xE000_0003, "   ", "kate");
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "frame", "")], &[&untitled], untitled.xid),
+            None
+        );
+
+        let single = kwin_window(0xE000_0004, "Unique", "kate");
+        // Two matching AT-SPI frames are ambiguous.
+        assert_eq!(
+            correlate_kwin_frame(
+                &[(0, "frame", "Unique"), (1, "panel", "Unique")],
+                &[&single],
+                single.xid,
+            ),
+            None
+        );
+        // Non-window roles (e.g., menu / tooltip) are ignored.
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "menu", "Unique")], &[&single], single.xid),
+            None
+        );
+        // Qt filler/panel top-levels are accepted.
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "filler", "Unique")], &[&single], single.xid),
+            Some(0)
+        );
+    }
+}
+
+fn is_kwin_window_role(role: &str) -> bool {
+    matches!(
+        role,
+        "frame" | "window" | "dialog" | "alert" | "file chooser" | "filler" | "panel"
+    )
+}
+
+/// Whether KWin's `caption` is the caption of a window the application titles
+/// `frame_name`. KWin simplifies whitespace and marks equal captions " <2>",
+/// and QtQuick leaves the " — <display name>" suffix out of the frame's name.
+fn kwin_caption_names(caption: &str, frame_name: &str) -> bool {
+    let simplified = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (caption, name) = (simplified(caption), simplified(frame_name));
+    if name.is_empty() {
+        return false;
+    }
+    let unmarked = without_kwin_duplicate_marker(&caption);
+    let suffix_at = [" — ", " -- "]
+        .iter()
+        .filter_map(|separator| unmarked.rfind(separator))
+        .max();
+    // Simplified text never ends in a space, so a separator found here always
+    // has a suffix after it.
+    name == caption || name == unmarked || suffix_at.is_some_and(|at| name == unmarked[..at])
+}
+
+/// `caption` without the " <N>" KWin appends, with a left-to-right mark, to
+/// tell windows of equal caption apart.
+fn without_kwin_duplicate_marker(caption: &str) -> &str {
+    caption
+        .strip_suffix('\u{200e}')
+        .unwrap_or(caption)
+        .strip_suffix('>')
+        .and_then(|rest| rest.rsplit_once(" <"))
+        .filter(|(_, number)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(caption, |(title, _)| title)
+}
+
+fn kwin_owned_top_levels(
+    windows: &[crate::x11::WindowInfo],
+    pid: u32,
+    is_popup: impl Fn(u64) -> bool,
+) -> Vec<&crate::x11::WindowInfo> {
+    windows
+        .iter()
+        .filter(|w| w.pid == Some(pid) && !is_popup(w.xid))
+        .collect()
+}
+
+/// Correlate a KWin top-level window against AT-SPI top-level `(ordinal, role, name)`
+/// entries. The caption must name exactly one frame, and that frame's name must
+/// fit no other window of the process.
+fn correlate_kwin_frame(
+    frames: &[(usize, &str, &str)],
+    owned: &[&crate::x11::WindowInfo],
+    xid: u64,
+) -> Option<usize> {
+    let target = owned.iter().find(|w| w.xid == xid)?;
+    let mut matching = frames.iter().filter(|(_, role, name)| {
+        is_kwin_window_role(role) && kwin_caption_names(&target.title, name)
+    });
+    let &(ordinal, _, name) = matching.next()?;
+    let unique = matching.next().is_none()
+        && owned
+            .iter()
+            .filter(|w| kwin_caption_names(&w.title, name))
+            .count()
+            == 1;
+    unique.then_some(ordinal)
 }
 
 /// Resolve native window `xid` to the ordinal of the application top-level that
 /// renders it, or `None` when that cannot be proven. `None` means the walk stays
-/// application-wide: callers that merely want a tree carry on, and callers that
-/// need window identity must refuse.
+/// application-wide except on KWin, which withholds ambiguous trees: callers
+/// that merely want a tree carry on, and callers that need window identity must
+/// refuse.
 async fn resolve_window_frame(
     conn: &AccessibilityConnection,
     pid: u32,
     xid: u64,
     seeds: &[RawObjectRef],
 ) -> Option<usize> {
+    if crate::wayland::kwin_capture::listed(xid) {
+        use crate::wayland::kwin_capture;
+        if !kwin_capture::knows_window(xid) {
+            return None;
+        }
+        // Plasma gives exact window IDs, but Qt may expose client-local frames.
+        // Match a unique caption on both sides instead of guessing by position.
+        if kwin_capture::popup_owner(xid).is_some() {
+            return None;
+        }
+        let windows = bounded_blocking(kwin_capture::list_windows).await?.ok()?;
+        let owned =
+            kwin_owned_top_levels(&windows, pid, |id| kwin_capture::popup_owner(id).is_some());
+        let mut frames = Vec::new();
+        for (ordinal, oref) in seeds.iter().enumerate() {
+            let acc = call(accessible_for(conn, oref)).await?.ok()?;
+            let role = accessible_role_name(&acc).await?.ok()?;
+            if !is_kwin_window_role(&role) {
+                continue;
+            }
+            let name = call(acc.name()).await?.ok()?;
+            frames.push((ordinal, role, name));
+        }
+        let borrowed: Vec<_> = frames
+            .iter()
+            .map(|(ordinal, role, name)| (*ordinal, role.as_str(), name.as_str()))
+            .collect();
+        return correlate_kwin_frame(&borrowed, &owned, xid);
+    }
     let hyprland = crate::wayland::is_wayland() && crate::wayland::hyprland::is_session();
     // Before the single-root shortcut: niri may list a window whose root is
     // not exported yet, and the one root then belongs to another window.
@@ -2082,6 +2377,13 @@ async fn collect_visited_bounded_opts<'a>(
     } else {
         resolve_window_frame(conn, pid, xid, &seeds).await
     };
+    if scoped_frame.is_none() && crate::wayland::kwin_capture::listed(xid) {
+        return Ok(Some(Collected {
+            visited: Vec::new(),
+            scoped_frame: None,
+            truncation: None,
+        }));
+    }
     // Wake the application once, then settle each window once. A concurrent
     // walk of the same pid or window waits for these, within half its own
     // budget, instead of walking a tree that is still empty.
@@ -4510,9 +4812,10 @@ const ACTIVATION_VERBS: &[&str] = &[
     "dodefault",
 ];
 
-/// Chromium exposes these on checkboxes and ARIA toggle buttons. They are not
-/// globally safe activation names: an unrelated widget may advertise a
-/// namespaced action ending in `check`, so the role gate is mandatory.
+/// Chromium exposes these on checkboxes, radio buttons and ARIA toggle
+/// buttons (an unchecked radio offers only `check`). They are not globally
+/// safe activation names: an unrelated widget may advertise a namespaced
+/// action ending in `check`, so the role gate is mandatory.
 const CHECKABLE_ACTIVATION_VERBS: &[&str] = &["check", "uncheck"];
 
 fn normalized_action_verb(name: &str) -> String {
@@ -4536,10 +4839,11 @@ fn is_activation_action(name: &str) -> bool {
     ACTIVATION_VERBS.contains(&verb.as_str())
 }
 
+/// Roles whose Chromium `check` / `uncheck` action is their click.
 fn is_checkable_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
-        "check box" | "checkbox" | "toggle button"
+        "check box" | "checkbox" | "radio button" | "toggle button"
     )
 }
 
@@ -5075,6 +5379,7 @@ pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
             // note, and — unlike a genuine `suspected_noop` — does not by
             // itself imply the toolkit declined anything.
             let mut unacknowledged = false;
+            let before = cua_driver_core::desktop_state::desktop().snapshot();
             let rejected = match do_action(&ap, chosen as i32).await? {
                 Some(accepted) => !accepted,
                 None => {
@@ -5084,11 +5389,9 @@ pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
                 }
             };
             let suspected_noop = suspected_noop || rejected;
-            // AT-SPI's doAction acknowledgement can precede the renderer's
-            // queued DOM mutation. Give WebKit/Chromium one short event-loop
-            // turn before returning success so a caller's immediate external
-            // state read observes the action it was told was delivered.
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !unacknowledged && !rejected {
+                after_action(before).await;
+            }
             Ok((action, suspected_noop, unacknowledged))
         },
         || {
@@ -5159,6 +5462,24 @@ impl std::fmt::Display for InputMayHaveLanded {
 }
 impl std::error::Error for InputMayHaveLanded {}
 
+/// Toolkits can queue work after accepting an accessibility action.
+/// Observe a paint of this window or an owned structural change. Neither
+/// counts as proof of delivery. Unobservable renderer work retains the
+/// previous bounded grace, including on non-X11 desktops.
+async fn after_action(before: cua_driver_core::desktop_state::DesktopSnapshot) {
+    use cua_driver_core::desktop_state::{desktop, Dispatch};
+    let target = Dispatch::current().target();
+    let end = std::time::Instant::now() + Duration::from_millis(50);
+    loop {
+        let current = desktop().snapshot();
+        let now = std::time::Instant::now();
+        if now >= end || desktop().reaction_since(before, target, end) {
+            break;
+        }
+        desktop().changed_since(current, end - now).await;
+    }
+}
+
 /// Send one AT-SPI request that changes the application, bounded by the
 /// operation deadline. Once the request is polled it may have reached the
 /// application, so an error reply or a missing answer is
@@ -5167,6 +5488,7 @@ async fn send_input<T, E: std::fmt::Display>(
     request: &str,
     call: impl std::future::Future<Output = std::result::Result<T, E>>,
 ) -> Result<T> {
+    crate::input::action::admit(|| ())?;
     match tokio::time::timeout(remaining_budget(), call).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(InputMayHaveLanded(format!("{request} failed: {error}")).into()),
@@ -5177,12 +5499,530 @@ async fn send_input<T, E: std::fmt::Display>(
 /// Send `doAction(index)`. `Some(accepted)` is the toolkit's answer and `None`
 /// an unanswered call (dispatched, outcome unknown). An error reply is
 /// [`InputMayHaveLanded`]: the toolkit may have run the action before failing.
+///
+/// The app's pid is looked up before the action is sent (refusing to send
+/// unheld if the daemon cannot identify the owner). For GTK 3 apps using the
+/// ATK bridge, the hold is armed *before* dispatching `doAction`, with a `Drop`
+/// guard that starts the single queued `GetState` probe once the call finishes
+/// or is cancelled mid-await by an outer backstop.
 async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Result<Option<bool>> {
-    match call(ap.do_action(index)).await {
+    crate::input::action::admit(|| ())?;
+    if remaining_budget().is_zero() {
+        return Ok(None);
+    }
+    let Some(pid) = action_app_pid(ap).await else {
+        return Err(anyhow!(
+            "could not resolve pid for AT-SPI target {}; refusing to send doAction unheld",
+            ap.inner().destination()
+        ));
+    };
+    if remaining_budget().is_zero() {
+        return Ok(None);
+    }
+    let hold = is_gtk3_process(pid).then(|| {
+        ActionHoldGuard::arm(
+            pid,
+            HoldProbe::Dbus {
+                conn: ap.inner().connection().clone(),
+                bus: ap.inner().destination().to_string(),
+                path: ap.inner().path().to_string(),
+            },
+        )
+    });
+    let sent = call(ap.do_action(index)).await;
+    drop(hold);
+    match sent {
         Some(Ok(accepted)) => Ok(Some(accepted)),
         Some(Err(error)) => Err(InputMayHaveLanded(format!("doAction failed: {error}")).into()),
         None => Ok(None),
     }
+}
+
+/// GTK 3's ATK bridge answers `doAction` and then runs the action inside its
+/// D-Bus dispatch. An action that runs a modal dialog (`gtk_dialog_run`)
+/// keeps that dispatch open until the dialog closes: the app answers no
+/// accessibility call, and the first key event it receives deadlocks it for
+/// good in the bridge's key snooper (#7931). A pointer click or closing the
+/// dialog's window is still safe and ends the hold.
+const ACTION_HOLD_CAP: Duration = Duration::from_secs(60 * 60);
+
+/// How long the pid lookup before an action may take. It goes to the bus
+/// daemon, not the app, and has its own bound so that an operation budget
+/// the action then uses up cannot leave the action's app unheld.
+const ACTION_PID_LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How often a hold rechecks that its app is alive while its probe waits.
+const ACTION_HOLD_TICK: Duration = Duration::from_secs(1);
+
+/// The pause before the next probe when the bus refused or lost the last one.
+const ACTION_PROBE_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Maximum bytes read from `/proc/<pid>/maps` when checking for GTK 3.
+const ACTION_HOLD_MAX_MAPS: u64 = 8 << 20;
+
+fn exe_is_non_gtk3_browser(pid: u32) -> bool {
+    let Some(name) = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|file| file.to_string_lossy().into_owned())
+        })
+    else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let base = lower.strip_suffix(" (deleted)").unwrap_or(&lower);
+    matches!(
+        base,
+        "chrome"
+            | "chromium"
+            | "chromium-browser"
+            | "electron"
+            | "code"
+            | "code-insiders"
+            | "brave"
+            | "msedge"
+            | "vivaldi-bin"
+            | "firefox"
+            | "firefox-bin"
+            | "firefox-esr"
+            | "librewolf"
+    )
+}
+
+/// True when `/proc/<pid>/maps` indicates a GTK 3 process using the ATK bridge,
+/// excluding GTK 4, Qt (even with the GTK 3 platform theme), Chromium/Electron,
+/// and Firefox so non-GTK3 toolkits pay no post-action hold cost or false key
+/// refusals.
+fn maps_indicate_gtk3_atk(maps: &str) -> bool {
+    maps.contains("libgtk-3.so")
+        && maps.contains("libatk-bridge-2.0.so")
+        && !maps.contains("libgtk-4.so")
+        && !maps.contains("libQt5Gui")
+        && !maps.contains("libQt6Gui")
+        && !maps.contains("libcef.so")
+        && !maps.contains("libelectron")
+        && !maps.contains("libxul.so")
+}
+
+fn is_gtk3_process(pid: u32) -> bool {
+    use std::io::Read;
+    if exe_is_non_gtk3_browser(pid) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(format!("/proc/{pid}/maps")) else {
+        return false;
+    };
+    let mut maps = String::new();
+    if file
+        .take(ACTION_HOLD_MAX_MAPS)
+        .read_to_string(&mut maps)
+        .is_err()
+    {
+        return false;
+    }
+    maps_indicate_gtk3_atk(&maps)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeStatus {
+    /// The app answered the probe, or is gone from the bus.
+    Answered,
+    /// The target process is no longer live (exited or zombie).
+    Exited,
+    /// [`ACTION_HOLD_CAP`] elapsed without an answer.
+    TimedOut,
+    /// A newer action arrived while probing; hand off to probe behind it.
+    Superseded,
+}
+
+#[cfg(test)]
+type ProbeFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ProbeStatus> + Send>>;
+
+enum HoldProbe {
+    Dbus {
+        conn: atspi::zbus::Connection,
+        bus: String,
+        path: String,
+    },
+    #[cfg(test)]
+    Custom(Box<dyn FnOnce() -> ProbeFuture + Send>),
+}
+
+impl HoldProbe {
+    async fn run(self, pid: u32, observed_gen: u64) -> ProbeStatus {
+        match self {
+            Self::Dbus { conn, bus, path } => {
+                hold_until_answered_until(conn, bus, path, pid, move || {
+                    is_superseded(pid, observed_gen)
+                })
+                .await
+            }
+            #[cfg(test)]
+            Self::Custom(probe) => probe().await,
+        }
+    }
+}
+
+struct HeldApp {
+    generation: u64,
+    in_flight: usize,
+    in_flight_tx: tokio::sync::watch::Sender<usize>,
+    probe_running: bool,
+    target: Option<HoldProbe>,
+    done: tokio::sync::watch::Sender<bool>,
+    answered: tokio::sync::watch::Receiver<bool>,
+}
+
+fn held_apps() -> &'static Mutex<HashMap<u32, HeldApp>> {
+    static APPS: OnceLock<Mutex<HashMap<u32, HeldApp>>> = OnceLock::new();
+    APPS.get_or_init(Default::default)
+}
+
+fn is_superseded(pid: u32, observed_gen: u64) -> bool {
+    held_apps()
+        .lock()
+        .unwrap()
+        .get(&pid)
+        .is_some_and(|entry| entry.generation != observed_gen)
+}
+
+/// Arms an action hold before `doAction` is awaited and starts (or updates)
+/// the single per-PID probe worker on drop, including cancellation mid-await.
+struct ActionHoldGuard {
+    armed: Option<(u32, HoldProbe)>,
+}
+
+impl ActionHoldGuard {
+    fn arm(pid: u32, probe: HoldProbe) -> Self {
+        arm_action_hold(pid);
+        Self {
+            armed: Some((pid, probe)),
+        }
+    }
+}
+
+impl Drop for ActionHoldGuard {
+    fn drop(&mut self) {
+        if let Some((pid, probe)) = self.armed.take() {
+            finish_action_dispatch(pid, probe);
+        }
+    }
+}
+
+/// The pid of the process that owns the action's bus name, queried directly
+/// from `org.freedesktop.DBus` without constructing a property-caching proxy.
+async fn action_app_pid(ap: &atspi::proxy::action::ActionProxy<'_>) -> Option<u32> {
+    let conn = ap.inner().connection();
+    let dest = ap.inner().destination().as_str();
+    let lookup = async {
+        let reply = conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetConnectionUnixProcessID",
+                &(dest,),
+            )
+            .await?;
+        reply.body().deserialize::<u32>()
+    };
+    match tokio::time::timeout(ACTION_PID_LOOKUP_TIMEOUT, lookup).await {
+        Ok(Ok(pid)) => Some(pid),
+        Ok(Err(error)) => {
+            dlog!("action app pid lookup failed: {error}");
+            None
+        }
+        Err(_) => {
+            dlog!("action app pid lookup timed out");
+            None
+        }
+    }
+}
+
+/// What one `GetState` probe sent behind an action says about the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeReply {
+    /// The app's dispatch answered, or the app is gone from the bus: the
+    /// action has returned.
+    Answered,
+    /// The bus daemon gave up waiting for the app. The probe is no longer
+    /// pending anywhere, so the next one can be sent.
+    Expired,
+    /// The bus refused the probe or the connection failed: the app's state
+    /// is unknown. Wait before asking again.
+    Unknown,
+}
+
+/// Classify a probe reply: `Ok` is an answer, `Err` carries the D-Bus error
+/// name when the reply was an error message, `None` for a connection error.
+/// Only explicit object-dispatch errors from the app or no-owner bus errors
+/// release the hold; daemon timeouts expire the single probe, and all other
+/// errors (such as `Disconnected`, `AccessDenied`, `Failed`, `IOError`, or
+/// `LimitsExceeded`) stay `Unknown` so the hold is never falsely dropped.
+fn probe_reply(reply: std::result::Result<(), Option<&str>>) -> ProbeReply {
+    match reply {
+        Ok(())
+        | Err(Some(
+            "org.freedesktop.DBus.Error.UnknownObject"
+            | "org.freedesktop.DBus.Error.UnknownMethod"
+            | "org.freedesktop.DBus.Error.UnknownInterface"
+            | "org.freedesktop.DBus.Error.InvalidArgs"
+            | "org.freedesktop.DBus.Error.UnknownProperty"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.DBus.Error.ServiceUnknown",
+        )) => ProbeReply::Answered,
+        Err(Some(
+            "org.freedesktop.DBus.Error.NoReply"
+            | "org.freedesktop.DBus.Error.Timeout"
+            | "org.freedesktop.DBus.Error.TimedOut",
+        )) => ProbeReply::Expired,
+        Err(_) => ProbeReply::Unknown,
+    }
+}
+
+fn probe_error_name(error: &zbus::Error) -> Option<String> {
+    match error {
+        zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
+        zbus::Error::FDO(error) => Some(zbus::DBusError::name(&**error).to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+async fn hold_until_answered(
+    conn: atspi::zbus::Connection,
+    bus: String,
+    path: String,
+    pid: u32,
+) -> ProbeStatus {
+    hold_until_answered_until(conn, bus, path, pid, || false).await
+}
+
+/// Resolve once a `GetState` call queued behind the action is answered, the
+/// app exits, [`ACTION_HOLD_CAP`] passes, or `superseded()` becomes true after
+/// the current in-flight probe completes. One probe is in flight at a time:
+/// a probe dropped on a timeout would still sit in the wedged app's queue,
+/// and hundreds of them would hit the daemon's pending-reply limit.
+async fn hold_until_answered_until(
+    conn: atspi::zbus::Connection,
+    bus: String,
+    path: String,
+    pid: u32,
+    superseded: impl Fn() -> bool,
+) -> ProbeStatus {
+    let started = std::time::Instant::now();
+    let check_alive = || -> Option<ProbeStatus> {
+        if !crate::proc_fs::is_process_live(pid) {
+            return Some(ProbeStatus::Exited);
+        }
+        if started.elapsed() >= ACTION_HOLD_CAP {
+            return Some(ProbeStatus::TimedOut);
+        }
+        None
+    };
+    loop {
+        if let Some(status) = check_alive() {
+            return status;
+        }
+        if superseded() {
+            return ProbeStatus::Superseded;
+        }
+        let probe = conn.call_method(
+            Some(bus.as_str()),
+            path.as_str(),
+            Some("org.a11y.atspi.Accessible"),
+            "GetState",
+            &(),
+        );
+        tokio::pin!(probe);
+        let mut tick = tokio::time::interval(ACTION_HOLD_TICK);
+        tick.tick().await;
+        let reply = loop {
+            tokio::select! {
+                reply = &mut probe => break reply,
+                _ = tick.tick() => {
+                    if let Some(status) = check_alive() {
+                        return status;
+                    }
+                }
+            }
+        };
+        let verdict = match &reply {
+            Ok(_) => probe_reply(Ok(())),
+            Err(error) => probe_reply(Err(probe_error_name(error).as_deref())),
+        };
+        match verdict {
+            ProbeReply::Answered => return ProbeStatus::Answered,
+            ProbeReply::Expired => {
+                if superseded() {
+                    return ProbeStatus::Superseded;
+                }
+            }
+            ProbeReply::Unknown => {
+                dlog!(
+                    "action hold probe for pid {pid} inconclusive: {:?}",
+                    reply.err()
+                );
+                tokio::time::sleep(ACTION_PROBE_BACKOFF).await;
+                if superseded() {
+                    return ProbeStatus::Superseded;
+                }
+            }
+        }
+    }
+}
+
+fn arm_action_hold(pid: u32) {
+    let mut apps = held_apps().lock().unwrap();
+    if let Some(entry) = apps.get_mut(&pid) {
+        entry.generation = entry.generation.wrapping_add(1);
+        entry.in_flight += 1;
+        let _ = entry.in_flight_tx.send_replace(entry.in_flight);
+    } else {
+        let (in_flight_tx, _) = tokio::sync::watch::channel(1usize);
+        let (done, answered) = tokio::sync::watch::channel(false);
+        apps.insert(
+            pid,
+            HeldApp {
+                generation: 1,
+                in_flight: 1,
+                in_flight_tx,
+                probe_running: false,
+                target: None,
+                done,
+                answered,
+            },
+        );
+    }
+}
+
+fn finish_action_dispatch(pid: u32, probe: HoldProbe) {
+    let should_spawn = {
+        let mut apps = held_apps().lock().unwrap();
+        let Some(entry) = apps.get_mut(&pid) else {
+            return;
+        };
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        let _ = entry.in_flight_tx.send_replace(entry.in_flight);
+        entry.target = Some(probe);
+        if entry.in_flight == 0 && !entry.probe_running {
+            entry.probe_running = true;
+            true
+        } else {
+            false
+        }
+    };
+    if should_spawn {
+        runtime().spawn(run_hold_worker(pid));
+    }
+}
+
+/// Strictly one worker task per held `pid`. Runs the latest queued probe once
+/// no `doAction` is in flight, coalescing repeated actions without spawning
+/// concurrent probe loops, and releases the hold only when the generation is
+/// still unchanged (or the process exited) with no action in flight.
+async fn run_hold_worker(pid: u32) {
+    loop {
+        let step = {
+            let mut apps = held_apps().lock().unwrap();
+            let Some(entry) = apps.get_mut(&pid) else {
+                return;
+            };
+            if entry.in_flight > 0 {
+                Err(entry.in_flight_tx.subscribe())
+            } else if let Some(probe) = entry.target.take() {
+                Ok((entry.generation, probe))
+            } else {
+                if let Some(removed) = apps.remove(&pid) {
+                    let _ = removed.done.send(true);
+                }
+                return;
+            }
+        };
+        let (observed_gen, probe) = match step {
+            Ok(pair) => pair,
+            Err(mut in_flight_rx) => {
+                if in_flight_rx.wait_for(|&count| count == 0).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        let status = probe.run(pid, observed_gen).await;
+        let done = {
+            let mut apps = held_apps().lock().unwrap();
+            let Some(entry) = apps.get_mut(&pid) else {
+                return;
+            };
+            if entry.in_flight == 0
+                && (entry.generation == observed_gen || matches!(status, ProbeStatus::Exited))
+            {
+                apps.remove(&pid).map(|removed| removed.done)
+            } else {
+                None
+            }
+        };
+        if let Some(done) = done {
+            let _ = done.send(true);
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+fn hold_app(pid: u32, probe: impl std::future::Future<Output = ()> + Send + 'static) {
+    arm_action_hold(pid);
+    finish_action_dispatch(
+        pid,
+        HoldProbe::Custom(Box::new(move || {
+            Box::pin(async move {
+                probe.await;
+                ProbeStatus::Answered
+            })
+        })),
+    );
+}
+
+/// True when any app currently has an active element-action hold (non-waiting).
+pub fn has_held_apps() -> bool {
+    !held_apps().lock().unwrap().is_empty()
+}
+
+/// True when `pid` currently has an active element-action hold (non-waiting).
+pub fn is_app_held(pid: u32) -> bool {
+    held_apps().lock().unwrap().contains_key(&pid)
+}
+
+/// True when an element action sent to `pid` has not returned after `wait`:
+/// the app is most likely running a dialog inside that action.
+pub async fn action_still_running(pid: u32, wait: Duration) -> bool {
+    let Some(mut answered) = held_apps()
+        .lock()
+        .unwrap()
+        .get(&pid)
+        .map(|entry| entry.answered.clone())
+    else {
+        return false;
+    };
+    let returned = tokio::time::timeout(wait, answered.wait_for(|done| *done))
+        .await
+        .is_ok();
+    !returned
+}
+
+/// The pids whose element action has still not returned after `wait`.
+pub async fn apps_still_running_action(wait: Duration) -> Vec<u32> {
+    let held: Vec<u32> = held_apps().lock().unwrap().keys().copied().collect();
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut running = Vec::new();
+    for pid in held {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if action_still_running(pid, left).await {
+            running.push(pid);
+        }
+    }
+    running
 }
 
 #[cfg(test)]
@@ -5538,6 +6378,111 @@ mod input_dispatch_tests {
         assert_eq!(take(), ["action:0", "action:1", "action:2"]);
     }
 
+    /// A GTK 3 app running a modal dialog inside an action: the bus daemon
+    /// answers each `GetState` for it with the next of `errors`, then the app
+    /// answers once the dialog closes.
+    struct ModalApp {
+        errors: Mutex<Vec<zbus::fdo::Error>>,
+        dialog_closed: Arc<tokio::sync::Notify>,
+        third_call: Arc<tokio::sync::Notify>,
+        calls: Arc<Mutex<usize>>,
+    }
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl ModalApp {
+        async fn get_state(&self) -> zbus::fdo::Result<Vec<u32>> {
+            let call_no = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            let error = self.errors.lock().unwrap().pop();
+            if let Some(error) = error {
+                return Err(error);
+            }
+            if call_no == 3 {
+                self.third_call.notify_one();
+            }
+            self.dialog_closed.notified().await;
+            Ok(vec![0, 0])
+        }
+    }
+
+    #[test]
+    fn a_hold_outlasts_bus_timeouts_and_limits_and_ends_when_the_app_answers() {
+        let Some((_bus, service, client)) = fake_accessible(Arc::default()) else {
+            return;
+        };
+        let dialog_closed = Arc::new(tokio::sync::Notify::new());
+        let third_call = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(Mutex::new(0));
+        let path = format!("{PATH}/modal");
+        runtime()
+            .block_on(service.object_server().at(
+                path.as_str(),
+                ModalApp {
+                    errors: Mutex::new(vec![
+                        zbus::fdo::Error::LimitsExceeded("too many pending replies".into()),
+                        zbus::fdo::Error::NoReply("no reply within the timeout".into()),
+                    ]),
+                    dialog_closed: dialog_closed.clone(),
+                    third_call: third_call.clone(),
+                    calls: calls.clone(),
+                },
+            ))
+            .unwrap();
+        let hold = runtime().spawn(super::hold_until_answered(
+            client.clone(),
+            SERVICE.into(),
+            path,
+            std::process::id(),
+        ));
+        // NoReply sends the next probe at once; LimitsExceeded waits out the
+        // backoff first. Neither ends the hold.
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(
+                    super::ACTION_PROBE_BACKOFF + Duration::from_secs(10),
+                    third_call.notified(),
+                )
+                .await
+            })
+            .expect("third probe arrived after NoReply and LimitsExceeded backoff");
+        assert!(!hold.is_finished(), "a bus error released the hold");
+        assert_eq!(*calls.lock().unwrap(), 3, "one probe at a time");
+
+        dialog_closed.notify_one();
+        let status = runtime()
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), hold).await })
+            .expect("the app's answer released the hold")
+            .unwrap();
+        assert_eq!(status, super::ProbeStatus::Answered);
+        assert_eq!(*calls.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn an_action_that_uses_up_the_budget_still_finds_its_app() {
+        let Some((_bus, _service, client)) = fake_accessible(Arc::default()) else {
+            return;
+        };
+        let button = runtime().block_on(async {
+            atspi::proxy::action::ActionProxy::builder(&client)
+                .destination(SERVICE)
+                .unwrap()
+                .path(PATH)
+                .unwrap()
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .unwrap()
+        });
+        let pid = bounded_for(
+            Duration::ZERO,
+            async { Ok(super::action_app_pid(&button).await) },
+            || Err(anyhow::anyhow!("operation backstop")),
+        );
+        assert_eq!(pid.unwrap(), Some(std::process::id()));
+    }
+
     #[test]
     fn a_menu_command_that_was_sent_is_never_refused() {
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -5705,6 +6650,7 @@ pub fn perform_action_ref(object_ref: &ObjectRef) -> Result<(String, bool, bool)
             // folded into `rejected`/`suspected_noop` (which would claim the
             // toolkit declined it) nor silently reported as a plain success.
             let mut unacknowledged = false;
+            let before = cua_driver_core::desktop_state::desktop().snapshot();
             let rejected = match do_action(&ap, chosen as i32).await? {
                 Some(accepted) => !accepted,
                 // The request was delivered; a GTK item whose action opens a
@@ -5717,7 +6663,9 @@ pub fn perform_action_ref(object_ref: &ObjectRef) -> Result<(String, bool, bool)
                     false
                 }
             };
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !unacknowledged && !rejected {
+                after_action(before).await;
+            }
             Ok((
                 actions.get(chosen).cloned().unwrap_or_default(),
                 suspected_noop || rejected,
@@ -6416,9 +7364,10 @@ async fn actuate_chain(
             name,
             node.oref.path.clone(),
         );
+        let before = cua_driver_core::desktop_state::desktop().snapshot();
         match do_action(&ap, chosen as i32).await? {
             Some(true) => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                after_action(before).await;
                 return Ok(Some(hit));
             }
             // Declined (a closed VCL menu answers false): nothing fired, so
@@ -6618,6 +7567,50 @@ where
     Ok(())
 }
 
+/// The `ActionProxy` and index of the action that scrolls `proxies`' element
+/// in `direction`, if it has one.
+async fn directional_scroll_action<'a>(
+    proxies: &atspi::proxy::proxy_ext::Proxies<'a>,
+    direction: &str,
+) -> Option<(atspi::proxy::action::ActionProxy<'a>, i32)> {
+    let wanted = match direction {
+        "up" => ["scrollup", "scrollbackward"],
+        "left" => ["scrollleft", "scrollbackward"],
+        "right" => ["scrollright", "scrollforward"],
+        _ => ["scrolldown", "scrollforward"],
+    };
+    let action = proxies.action().await.ok()?;
+    let count = call(action.n_actions())
+        .await
+        .and_then(|result| result.ok())
+        .unwrap_or(0);
+    for action_index in 0..count {
+        if let Some(Ok(name)) = call(action.get_name(action_index)).await {
+            let normalized: String = name
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .flat_map(|ch| ch.to_lowercase())
+                .collect();
+            if wanted.iter().any(|candidate| *candidate == normalized) {
+                return Some((action, action_index));
+            }
+        }
+    }
+    None
+}
+
+/// `target`'s ancestors, nearest first, from the walk's [`true_parents`]:
+/// the chain stops at its top-level, never crossing into another frame.
+fn ancestor_chain(parents: &[Option<usize>], target: usize) -> Vec<usize> {
+    let mut ancestors = Vec::new();
+    let mut next = parents.get(target).copied().flatten();
+    while let Some(index) = next {
+        ancestors.push(index);
+        next = parents.get(index).copied().flatten();
+    }
+    ancestors
+}
+
 fn descendant_indices(depths: impl Iterator<Item = usize>, target: usize) -> Vec<usize> {
     let depths: Vec<_> = depths.collect();
     ((target + 1)..depths.len())
@@ -6687,6 +7680,29 @@ impl PageMotion {
 mod page_scroll_tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn ancestors_are_the_true_parent_chain_nearest_first() {
+        let parents = |nodes: &[(usize, usize)]| {
+            let mut chain = ParentChain::default();
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(pos, (depth, frame))| chain.next(pos, *depth, *frame))
+                .collect::<Vec<_>>()
+        };
+        // 0 frame, 1 document, 2 section, 3 sibling button, 4 target button.
+        let page = parents(&[(0, 0), (1, 0), (2, 0), (3, 0), (3, 0)]);
+        assert_eq!(ancestor_chain(&page, 4), vec![2, 1, 0]);
+        // A sibling subtree before the target is not an ancestor.
+        let sibling = parents(&[(0, 0), (1, 0), (2, 0), (3, 0), (1, 0), (2, 0)]);
+        assert_eq!(ancestor_chain(&sibling, 5), vec![4, 0]);
+        // Ancestry never crosses into an earlier top-level frame.
+        let frames = parents(&[(0, 0), (1, 0), (2, 0), (1, 1), (2, 1)]);
+        assert_eq!(ancestor_chain(&frames, 4), vec![3]);
+        assert!(ancestor_chain(&page, 0).is_empty());
+        assert!(ancestor_chain(&page, 9).is_empty());
+    }
 
     #[test]
     fn probes_are_bounded_descendants_in_preorder() {
@@ -6886,10 +7902,12 @@ async fn sample_page_probes(
     Ok(sample)
 }
 
-/// Invoke the original target's semantic actions, pacing multi-page requests
-/// with descendant motion. `Err` means no mutation was attempted; an incomplete
-/// `ScrollProgress` preserves uncertainty after an attempted mutation. An
-/// identity the fresh walk no longer has is [`CachedElementGone`].
+/// Invoke the original target's semantic scroll action, its Value, or else
+/// the nearest ancestor's scroll action, pacing multi-page requests with the
+/// scrolled node's descendant motion. `Err` means no mutation was attempted;
+/// an incomplete `ScrollProgress` preserves uncertainty after an attempted
+/// mutation. An identity the fresh walk no longer has is
+/// [`CachedElementGone`].
 pub fn scroll_element(
     pid: u32,
     element: &WindowElement,
@@ -6915,52 +7933,48 @@ pub fn scroll_element(
                 )
                 .into(),
             })?;
-            let proxies = target
+            let target_proxies = target
                 .acc
                 .proxies()
                 .await
                 .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let wanted = match direction {
-                "up" => ["scrollup", "scrollbackward"],
-                "left" => ["scrollleft", "scrollbackward"],
-                "right" => ["scrollright", "scrollforward"],
-                _ => ["scrolldown", "scrollforward"],
-            };
-            let mut selected = None;
-            let mut action_proxy = None;
-            if let Ok(action) = proxies.action().await {
-                let count = call(action.n_actions())
-                    .await
-                    .and_then(|result| result.ok())
-                    .unwrap_or(0);
-                for action_index in 0..count {
-                    if let Some(Ok(name)) = call(action.get_name(action_index)).await {
-                        let normalized: String = name
-                            .chars()
-                            .filter(|ch| ch.is_ascii_alphanumeric())
-                            .flat_map(|ch| ch.to_lowercase())
-                            .collect();
-                        if wanted.iter().any(|candidate| *candidate == normalized) {
-                            selected = Some(action_index);
-                            break;
-                        }
+            let target_index = visited
+                .iter()
+                .position(|node| std::ptr::eq(node, target))
+                .expect("target found in this walk");
+            // The element's own directional scroll action, else its Value
+            // (a scroll bar or slider), else the nearest ancestor that scrolls
+            // in that direction: what a wheel turned over the element moves.
+            // Chromium gives a page's controls no scroll actions of their own;
+            // only the document and scrollable regions carry them.
+            let mut host = None;
+            if let Some(found) = directional_scroll_action(&target_proxies, direction).await {
+                host = Some((target_index, target_proxies.clone(), found));
+            } else if !target.has_value {
+                for index in ancestor_chain(&true_parents(&visited), target_index) {
+                    let Some(Ok(proxies)) = call(visited[index].acc.proxies()).await else {
+                        continue;
+                    };
+                    if let Some(found) = directional_scroll_action(&proxies, direction).await {
+                        dlog!(
+                            "scroll_element: element has no scroll route; scrolling ancestor {index}"
+                        );
+                        host = Some((index, proxies, found));
+                        break;
                     }
                 }
-                action_proxy = Some(action);
             }
 
-            if let (Some(action), Some(action_index)) = (action_proxy, selected) {
+            if let Some((host_index, proxies, (action, action_index))) = host {
                 let mut observation = None;
                 if by == cua_driver_contract::ScrollBy::Page && amount > 1 {
+                    // Probe the node that actually scrolls: its descendants
+                    // move relative to its own extents.
                     let component = proxies.component().await?;
-                    let target_index = visited
-                        .iter()
-                        .position(|node| std::ptr::eq(node, target))
-                        .unwrap();
                     let mut probes = Vec::new();
                     // Fix probe identities before dispatch; never replace vanished descendants.
                     for index in
-                        descendant_indices(visited.iter().map(|node| node.depth), target_index)
+                        descendant_indices(visited.iter().map(|node| node.depth), host_index)
                     {
                         if !visited[index].has_component {
                             continue;
@@ -7025,7 +8039,7 @@ pub fn scroll_element(
             }
 
             if target.has_value {
-                let value = proxies
+                let value = target_proxies
                     .value()
                     .await
                     .map_err(|e| anyhow!("Value interface unavailable: {e}"))?;
@@ -7063,7 +8077,8 @@ pub fn scroll_element(
             }
 
             Err(anyhow!(
-                "the element exposes neither directional scroll actions nor Value"
+                "neither the element nor any ancestor exposes a directional scroll action, \
+                 and the element has no Value"
             ))
         },
         || Err(anyhow!("scroll_element timed out for pid {pid}")),
@@ -8905,8 +9920,9 @@ pub(crate) fn snapshot_binds_window(
 
 pub fn snapshot_binds_window_for(pid: u32, xid: u64, window_scoped: bool, trusted: bool) -> bool {
     snapshot_binds_window(
-        crate::wayland::is_wayland()
-            && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session()),
+        crate::wayland::kwin_capture::listed(xid)
+            || crate::wayland::is_wayland()
+                && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session()),
         window_scoped,
         trusted,
         || window_scope_proven(pid, xid, None),
@@ -8938,7 +9954,7 @@ pub enum WindowProof {
     /// must act on that element and never re-resolve an index.
     Proven,
     /// The session keeps its own route (X11, Hyprland, compositors without a
-    /// GNOME Shell); no proof was needed.
+    /// GNOME Shell other than KWin); no proof was needed.
     NotRequired,
 }
 
@@ -8955,18 +9971,30 @@ pub(crate) fn window_element_membership(
     window_bound_element(frame, scoped_frame, scope_proven)
 }
 
-/// Fresh-walk proof that `element` still belongs to window `xid`, for an
-/// action on behalf of that window. The walk is scoped to `xid` and judged by
-/// the rule window-bound bounds use. X11, Hyprland and compositors without a
-/// GNOME Shell keep their own routes ([`WindowProof::NotRequired`]).
+pub(super) fn kwin_window_proof(
+    element_frame: Option<usize>,
+    scoped_frame: Option<usize>,
+) -> Result<WindowProof> {
+    window_element_membership(element_frame, scoped_frame, || scoped_frame.is_some())?;
+    Ok(WindowProof::Proven)
+}
+
+/// KWin walks put the requested frame first. A stale identity must never be
+/// resolved by index in a differently ordered application-wide walk.
 pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Result<WindowProof> {
-    if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
-        return Ok(WindowProof::NotRequired);
-    }
-    let shell_windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
-    if shell_windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
-        return Ok(WindowProof::NotRequired);
-    }
+    let kwin = crate::wayland::kwin_capture::listed(xid);
+    let shell_windows = if kwin {
+        None
+    } else {
+        if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
+            return Ok(WindowProof::NotRequired);
+        }
+        let windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
+        if windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
+            return Ok(WindowProof::NotRequired);
+        }
+        windows
+    };
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async move {
@@ -8979,6 +10007,9 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
             let element_frame = element.find(&visited).map(|v| v.frame_ordinal);
+            if kwin {
+                return kwin_window_proof(element_frame, scoped_frame);
+            }
             window_element_membership(element_frame, scoped_frame, || {
                 gnome_window_scope_proven(xid, scoped_frame, false, || true, || shell_windows)
             })
@@ -10488,6 +11519,10 @@ mod coord_tests {
         assert_eq!(activation_index("checkbox", &uncheck), Some(0));
         assert_eq!(activation_index("toggle button", &check), Some(0));
         assert_eq!(activation_index("toggle button", &uncheck), Some(0));
+        // Chromium exposes only `check` on an unchecked radio button.
+        assert_eq!(activation_index("radio button", &check), Some(0));
+        assert_eq!(activation_index("radio button", &uncheck), Some(0));
+        assert_eq!(activation_index("menu item", &check), None);
         assert_eq!(activation_index("push button", &check), None);
         assert_eq!(activation_index("text", &check), None);
         assert_eq!(activation_index("entry", &uncheck), None);
@@ -11352,6 +12387,266 @@ mod editable_insert_length_tests {
         // GTK reads bytes (8) and Qt UTF-16 units (5): either guess breaks one.
         assert_eq!(editable_insert_length(None, "ñ🙂ab"), None);
         assert_eq!(editable_insert_length(None, "abc"), Some(3));
+    }
+}
+
+#[cfg(test)]
+mod action_hold_tests {
+    use super::{
+        action_still_running, hold_app, is_app_held, maps_indicate_gtk3_atk, probe_reply, runtime,
+        ActionHoldGuard, HoldProbe, ProbeReply, ProbeStatus,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn only_the_app_or_a_bus_without_it_releases_a_hold() {
+        for name in [
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.Timeout",
+            "org.freedesktop.DBus.Error.TimedOut",
+        ] {
+            assert_eq!(probe_reply(Err(Some(name))), ProbeReply::Expired, "{name}");
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.LimitsExceeded",
+            "org.freedesktop.DBus.Error.NoMemory",
+            "org.freedesktop.DBus.Error.Disconnected",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.Failed",
+            "org.freedesktop.DBus.Error.IOError",
+            "org.example.UnexpectedError",
+        ] {
+            assert_eq!(probe_reply(Err(Some(name))), ProbeReply::Unknown, "{name}");
+        }
+        assert_eq!(probe_reply(Err(None)), ProbeReply::Unknown);
+
+        assert_eq!(probe_reply(Ok(())), ProbeReply::Answered);
+        for name in [
+            "org.freedesktop.DBus.Error.UnknownObject",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.InvalidArgs",
+            "org.freedesktop.DBus.Error.UnknownProperty",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+        ] {
+            assert_eq!(probe_reply(Err(Some(name))), ProbeReply::Answered, "{name}");
+        }
+    }
+
+    #[test]
+    fn gtk3_detection_excludes_other_toolkits_and_browsers() {
+        let gtk3 = "7f00-7f10 r-xp 0 /usr/lib/libgtk-3.so.0.2409.32\n\
+                    7f10-7f20 r-xp 0 /usr/lib/libatk-bridge-2.0.so.0.0.0\n";
+        assert!(maps_indicate_gtk3_atk(gtk3));
+        assert!(!maps_indicate_gtk3_atk(
+            "7f00-7f10 r-xp 0 /usr/lib/libgtk-3.so.0\n"
+        ));
+        assert!(!maps_indicate_gtk3_atk(
+            "7f10-7f20 r-xp 0 /usr/lib/libatk-bridge-2.0.so.0\n"
+        ));
+        assert!(!maps_indicate_gtk3_atk(
+            "7f00-7f10 r-xp 0 /usr/lib/libgtk-4.so.1\n"
+        ));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/libgtk-4.so.1\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/libQt6Gui.so.6\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/libQt5Gui.so.5\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/libcef.so\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/electron/libelectron.so\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(&format!(
+            "{gtk3}7f20-7f30 r-xp 0 /usr/lib/firefox/libxul.so\n"
+        )));
+        assert!(!maps_indicate_gtk3_atk(""));
+    }
+
+    #[test]
+    fn an_app_is_held_until_its_latest_action_returns() {
+        let pid = u32::MAX - 1;
+        let still_running =
+            || runtime().block_on(action_still_running(pid, Duration::from_millis(20)));
+        assert!(!still_running());
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+
+        let (end_first, first_ended) = tokio::sync::oneshot::channel::<()>();
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let (first_done_tx, mut first_done_rx) = tokio::sync::watch::channel(false);
+        {
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let first_started = first_started.clone();
+            hold_app(pid, async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(now, Ordering::SeqCst);
+                first_started.notify_one();
+                let _ = first_ended.await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                let _ = first_done_tx.send(true);
+            });
+        }
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), first_started.notified()).await
+            })
+            .expect("first probe started");
+        assert!(still_running());
+
+        let (end_second, second_ended) = tokio::sync::oneshot::channel::<()>();
+        let second_started = Arc::new(tokio::sync::Notify::new());
+        {
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let second_started = second_started.clone();
+            hold_app(pid, async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(now, Ordering::SeqCst);
+                second_started.notify_one();
+                let _ = second_ended.await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        // The second hold waits behind the first so only one probe runs at a time.
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
+        end_first.send(()).unwrap();
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    first_done_rx.wait_for(|&done| done).await.unwrap();
+                    second_started.notified().await;
+                })
+                .await
+            })
+            .expect("first probe completed and worker started second probe");
+        assert!(
+            still_running(),
+            "an earlier action's return released a later one"
+        );
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
+        end_second.send(()).unwrap();
+        assert!(!runtime().block_on(action_still_running(pid, Duration::from_secs(5))));
+        assert!(!is_app_held(pid));
+    }
+
+    #[test]
+    fn repeated_holds_coalesce_to_one_probe_at_a_time() {
+        let pid = u32::MAX - 2;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let middle_ran = Arc::new(AtomicBool::new(false));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let last_started = Arc::new(tokio::sync::Notify::new());
+        let (end_first, first_ended) = tokio::sync::oneshot::channel::<()>();
+        let (end_last, last_ended) = tokio::sync::oneshot::channel::<()>();
+
+        {
+            let runs = runs.clone();
+            let first_started = first_started.clone();
+            hold_app(pid, async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                first_started.notify_one();
+                let _ = first_ended.await;
+            });
+        }
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), first_started.notified()).await
+            })
+            .expect("first probe started");
+
+        {
+            let runs = runs.clone();
+            let middle_ran = middle_ran.clone();
+            hold_app(pid, async move {
+                middle_ran.store(true, Ordering::SeqCst);
+                runs.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        {
+            let runs = runs.clone();
+            let last_started = last_started.clone();
+            hold_app(pid, async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                last_started.notify_one();
+                let _ = last_ended.await;
+            });
+        }
+
+        end_first.send(()).unwrap();
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), last_started.notified()).await
+            })
+            .expect("latest queued probe started");
+        assert!(!middle_ran.load(Ordering::SeqCst));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(is_app_held(pid));
+
+        end_last.send(()).unwrap();
+        assert!(!runtime().block_on(action_still_running(pid, Duration::from_secs(5))));
+        assert!(!is_app_held(pid));
+    }
+
+    #[test]
+    fn dropping_armed_hold_guard_on_cancel_starts_probe_and_keeps_holding() {
+        let pid = u32::MAX - 3;
+        let probe_started = Arc::new(tokio::sync::Notify::new());
+        let (end_probe, probe_ended) = tokio::sync::oneshot::channel::<()>();
+        let started_flag = Arc::new(AtomicBool::new(false));
+        let guard = ActionHoldGuard::arm(
+            pid,
+            HoldProbe::Custom(Box::new({
+                let probe_started = probe_started.clone();
+                let started_flag = started_flag.clone();
+                move || {
+                    Box::pin(async move {
+                        started_flag.store(true, Ordering::SeqCst);
+                        probe_started.notify_one();
+                        let _ = probe_ended.await;
+                        ProbeStatus::Answered
+                    })
+                }
+            })),
+        );
+        assert!(is_app_held(pid));
+        assert!(runtime().block_on(action_still_running(pid, Duration::from_millis(20))));
+        assert!(
+            !started_flag.load(Ordering::SeqCst),
+            "probe must not start until doAction completes or is cancelled"
+        );
+
+        let timed_out = runtime().block_on(async move {
+            tokio::time::timeout(Duration::from_millis(10), async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            })
+            .await
+            .is_err()
+        });
+        assert!(timed_out);
+        runtime()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), probe_started.notified()).await
+            })
+            .expect("probe started when cancelled guard dropped");
+        assert!(is_app_held(pid));
+
+        end_probe.send(()).unwrap();
+        assert!(!runtime().block_on(action_still_running(pid, Duration::from_secs(5))));
+        assert!(!is_app_held(pid));
     }
 }
 

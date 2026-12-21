@@ -85,7 +85,7 @@ pub use tools::register_browser_tools;
 pub use types::{
     BindingQuality, BrowserClassification, BrowserEngineFamily, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, NativeOwnershipMethod, NativeOwnershipProof,
-    NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
 };
 
 pub(crate) fn session_schema() -> serde_json::Value {

@@ -12,11 +12,12 @@ use std::sync::Arc;
 use crate::atspi::native::{OptionPick, OptionPickSent};
 
 use super::impl_::{
-    attach_focus_guard, background_virtual_key, background_virtual_text, foreground_budget,
-    input_error_result, non_ax_escalation, position_named_session_keyboard_cursor,
-    prove_token_element, refuse_if_disabled, resolve_cursor_key, resolve_element_local_coords,
-    spawn_blocking_bounded, stale_observed_element, values_agree, window_local_to_screen,
-    with_cleanup_warning, x11_pixel_click_no_focus_steal, ToolState,
+    atspi_write, attach_focus_guard, background_virtual_key, background_virtual_text,
+    foreground_budget, input_error_result, keys_refused_while_action_runs, non_ax_escalation,
+    position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
+    resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
+    stale_observed_element, values_agree, window_local_to_screen, with_cleanup_warning,
+    x11_pixel_click_no_focus_steal, ToolState,
 };
 
 // ── set_value ─────────────────────────────────────────────────────────────────
@@ -64,24 +65,31 @@ impl Tool for SetValueTool {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let token = match prove_token_element(pid, &resolved, "set_value").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
-        };
-        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "set_value").await {
-            return refusal;
-        }
-        let (token, xid) = match (token, &resolved) {
-            (
-                Some(token),
-                cua_driver_core::element_token::ResolvedElement::Element { window_id, .. },
-            ) => (token, *window_id),
+        let xid = match &resolved {
+            cua_driver_core::element_token::ResolvedElement::Element { window_id, .. } => {
+                *window_id
+            }
             _ => {
                 return ToolResult::error(
                     "set_value requires element_token to address the target element.",
                 )
             }
         };
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
+        let token = match prove_token_element(pid, &resolved, "set_value").await {
+            Ok(Some(token)) => token,
+            Ok(None) => {
+                return ToolResult::error(
+                    "set_value requires element_token to address the target element.",
+                )
+            }
+            Err(refusal) => return refusal,
+        };
+        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "set_value").await {
+            return refusal;
+        }
         let idx = token.index;
         let value_for_task = value.clone();
         let xid_opt = Some(xid);
@@ -99,12 +107,21 @@ impl Tool for SetValueTool {
         .await;
         // 1. Focus-free accessibility write on the exact snapshot object.
         let target = token.clone();
-        let ax = spawn_blocking_bounded("set_value", foreground_budget(0), move || {
-            crate::atspi::write_token_value(pid, &target, &value_for_task)
-        })
-        .await;
+        let (ax, guard) = match atspi_write(
+            "set_value",
+            foreground_budget(0),
+            delivery,
+            pid,
+            xid,
+            move || crate::atspi::write_token_value(pid, &target, &value_for_task),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => return error,
+        };
         let ax_error = match ax {
-            Ok(Ok(option)) => {
+            Ok(option) => {
                 let target = token.clone();
                 let readback =
                     tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&target))
@@ -116,22 +133,21 @@ impl Tool for SetValueTool {
                     option.as_deref().unwrap_or(&value),
                     "ax",
                     readback,
-                    None,
+                    guard.as_ref(),
                 );
             }
-            Ok(Err(error)) if crate::atspi::native::is_no_value_route(&error) => error,
-            Ok(Err(error)) if crate::atspi::native::is_no_such_option(&error) => {
+            Err(error) if crate::atspi::native::is_no_value_route(&error) => error,
+            Err(error) if crate::atspi::native::is_no_such_option(&error) => {
                 return no_such_option_result(idx, &error)
             }
-            Ok(Err(error)) if error.is::<OptionPickSent>() => {
+            Err(error) if error.is::<OptionPickSent>() => {
                 let readback = read_back(token).await;
                 return pick_sent_result(idx, &value, "ax", readback, &error);
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 return stale_observed_element("set_value", idx, &error)
                     .unwrap_or_else(|| input_error_result(error))
             }
-            Err(error) => return ToolResult::error(format!("Task error: {error}")),
         };
         // 2. No accessibility write route. A combo box is opened with a click
         //    and the option picked from its popup (whose items only exist and
@@ -467,27 +483,26 @@ fn set_value_result(
         "verified": verified,
         "effect": if verified { "confirmed" } else if readback.is_some() { "suspected_noop" } else { "unverifiable" },
     });
-    let mut text = format!("Set value of element [{idx}] to '{value}' (path={path})");
+    let mut text = format!("Set [{idx}] to '{value}' (path={path})");
     match readback {
         Some(seen) if normalised_path => {
             structured["readback"] = json!(seen);
             text.push_str(&format!(
-                "; the field reads back '{seen}': a file chooser navigated to the path's \
-                 directory and kept the file name (the write committed)."
+                ". File chooser changed directory and kept '{seen}' (committed)."
             ));
         }
-        Some(seen) if verified => text.push_str(&format!("; read back '{seen}'.")),
+        Some(seen) if seen == value => text.push_str(". Readback matched."),
+        Some(seen) if verified => text.push_str(&format!(". Read back '{seen}'.")),
         Some(seen) => {
             structured["readback"] = json!(seen);
             structured["escalation"] = non_ax_escalation();
             text.push_str(&format!(
-                "; but the element reads back '{seen}' — the write may not have committed. \
-                 Confirm with get_window_state or a screenshot."
+                ". Read back '{seen}'. Commit uncertain. Check get_window_state."
             ));
         }
         None => {
             structured["readback"] = Value::Null;
-            text.push_str("; not verified — confirm with get_window_state.");
+            text.push_str(". Unconfirmed. Check get_window_state.");
         }
     }
     attach_focus_guard(ToolResult::text(text).with_structured(structured), guard)

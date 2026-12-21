@@ -41,8 +41,8 @@ pub(super) fn start(live: &mut Live) {
                 sequence: now(),
                 window: 7,
                 repaints: i,
-                at: tokio::time::Instant::now(),
-                image: image.clone(),
+                at: Instant::now(),
+                payload: image.clone(),
             }));
             PUBLISHED.fetch_add(1, Ordering::Relaxed);
             // Never make up missed deadlines by delivering a burst.

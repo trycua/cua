@@ -29,10 +29,6 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Retired: action marks were removed and the cursor is always the plain
-/// arrow. The key is still accepted (and ignored) so old configs and
-/// callers do not error.
-pub const MARKS_KEY: &str = "cursor.marks";
 pub const FLOAT_KEY: &str = "cursor.float";
 pub const ROTATE_KEY: &str = "cursor.rotate";
 pub const HALO_KEY: &str = "cursor.halo";
@@ -250,10 +246,6 @@ pub fn load_from(path: &Path) -> CursorOptions {
 /// is invalid. Returns the new options and the keys written.
 pub fn set_at(path: &Path, args: &Value) -> Result<(CursorOptions, Vec<&'static str>), String> {
     let mut updates = Vec::new();
-    // The retired key is validated like before and then ignored.
-    if let Some(value) = args.get(MARKS_KEY) {
-        parse_value(MARKS_KEY, value)?;
-    }
     for key in CursorOptions::KEYS {
         if let Some(value) = args.get(key) {
             updates.push((key, parse_update(key, value)?));
@@ -344,12 +336,10 @@ pub fn saved_config_json() -> Value {
 
 /// Apply the `cursor.float` / `cursor.rotate` / `cursor.halo` writes in a
 /// `set_config` call: validate, persist, and switch every cursor at once.
-/// The retired `cursor.marks` is validated and ignored. Returns `key=value`
-/// for each key written.
+/// Returns `key=value` for each key written.
 pub fn apply_config_args(args: &Value) -> Result<Vec<String>, String> {
     if !CursorOptions::KEYS
         .iter()
-        .chain(std::iter::once(&MARKS_KEY))
         .any(|key| args.get(*key).is_some())
     {
         return Ok(Vec::new());
@@ -369,11 +359,6 @@ pub fn config_schema_properties() -> Map<String, Value> {
     let mut properties = Map::new();
     let on_off = ["on", "off", "default"];
     for (key, values, description) in [
-        (
-            MARKS_KEY,
-            &on_off[..],
-            "Retired and ignored: the agent cursor never draws action marks, so it is always a plain arrow whatever the agent does. Still accepted so existing configs and callers keep working.",
-        ),
         (
             FLOAT_KEY,
             &on_off[..],
@@ -483,28 +468,6 @@ mod tests {
         assert_eq!(saved["max_image_dimension"], 1024);
         assert_eq!(saved["cursor"]["badges"], "verbose");
         assert_eq!(saved["cursor"]["float"], false);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn the_retired_marks_key_is_read_and_set_but_ignored() {
-        let path = temp_config("marks");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, r#"{"cursor": {"marks": true, "halo": false}}"#).unwrap();
-        // A saved marks-on preference loads without error and changes nothing.
-        assert_eq!(
-            load_from(&path),
-            CursorOptions {
-                halo: false,
-                ..CursorOptions::DEFAULT
-            }
-        );
-        assert!(!CursorOptions::DEFAULT.config_json().contains_key("marks"));
-        // Writing it is accepted, writes nothing, and a bad value still errors.
-        let (options, keys) = set_at(&path, &json!({"cursor.marks": "on"})).unwrap();
-        assert!(keys.is_empty());
-        assert!(!options.halo);
-        assert!(set_at(&path, &json!({"cursor.marks": "sometimes"})).is_err());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -375,13 +375,13 @@ wheels = [
 
 [[package]]
 name = "cua"
-version = "0.31.28"
+version = "0.33.0"
 source = { editable = "../../cua/python" }
 
 [package.metadata]
 requires-dist = [
-    { name = "cua-sandbox", marker = "python_full_version >= '3.11' and extra == 'all'", specifier = ">=0.8.0" },
-    { name = "cua-sandbox", marker = "python_full_version >= '3.11' and extra == 'sandbox'", specifier = ">=0.8.0" },
+    { name = "cua-sandbox", marker = "python_full_version >= '3.11' and extra == 'all'", specifier = ">=0.9.1" },
+    { name = "cua-sandbox", marker = "python_full_version >= '3.11' and extra == 'sandbox'", specifier = ">=0.9.1" },
     { name = "pytest", marker = "extra == 'test'" },
 ]
 provides-extras = ["test", "sandbox", "all"]
@@ -418,7 +418,7 @@ dependencies = [
 requires-dist = [
     { name = "cua", editable = "../../cua/python" },
     { name = "cua-core", specifier = ">=0.1.18,<0.4.0" },
-    { name = "cua-driver", marker = "extra == 'driver'", specifier = ">=0.37.0,<0.80" },
+    { name = "cua-driver", marker = "extra == 'driver'", specifier = ">=0.37.0,<0.84" },
     { name = "grpcio", specifier = "==1.78.0" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.30.0" },

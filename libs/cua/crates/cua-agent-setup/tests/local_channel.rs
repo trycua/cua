@@ -307,11 +307,11 @@ fn local_without_a_cua_local_on_the_path_names_the_bare_command() {
         (server.name.as_str(), server.command.as_str()),
         ("cua-local", "cua-local")
     );
-    // A Stable environment is unchanged: `cua mcp`, named `cua`.
+    // A Stable environment keeps the `cua` server name and launches `cua-spaces`.
     let server = McpServer::default_for(&f.env(CuaChannel::Stable));
     assert_eq!(
         (server.name.as_str(), server.command.as_str()),
-        ("cua", "cua")
+        ("cua", "cua-spaces")
     );
 }
 

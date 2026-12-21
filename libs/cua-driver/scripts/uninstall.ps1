@@ -1,9 +1,6 @@
-# cua-driver-rs uninstaller (Windows) — removes the runtime installed by install.ps1
-# laid down: the Scheduled Task autostart entry, running daemon
-# processes, the directory junctions wiring the visible bin dir back to
-# a per-version release dir, the entire package home tree, and any skill
-# junctions the binary's `skills install` verb dropped under the agent
-# config directories.
+# Uninstall the Windows driver, its scheduled task, visible bin directory
+# junction and skill junctions. The package home retains preferences and
+# telemetry identity unless the user requests a purge.
 #
 # Usage (one-liner — recommended):
 #   irm https://cua.ai/driver/uninstall.ps1 | iex
@@ -60,9 +57,9 @@
 #               working install. Inherited automatically by the elevated
 #               re-exec child (see Elevation below).
 #
-# Env (purge identity, preference, and encrypted Computer History):
+# Env (purge identity, preference, and stored data):
 #   $env:CUA_DRIVER_RS_UNINSTALL_PURGE = '1'
-#               also delete the package home after removing the runtime.
+#               also delete the package home and data left by older releases.
 #
 # Elevation:
 #   `install.ps1 -AutoStart` (and `cua-driver autostart enable`) register
@@ -241,10 +238,7 @@ function Test-IsReparsePoint([string]$path) {
 
 # ---------- Confirmation prompt -------------------------------------------
 #
-# The one-liner runs interactive by default so a stray paste doesn't wipe
-# a working install — Confirm-Remove gates each major delete. -Force
-# (passed at param parse time) skips every prompt, which is what CI / a
-# scripted teardown wants.
+# Confirm each major deletion unless CUA_DRIVER_RS_UNINSTALL_FORCE is set.
 
 function Confirm-Remove([string]$what) {
     if ($Force) { return $true }
@@ -323,31 +317,16 @@ if ($running.Count -gt 0) {
     Write-Step "no running cua-driver.exe processes"
 }
 
-# Computer History purge must run while the exact installed helper still
-# exists. It destroys the namespace-scoped Windows Credential Manager key,
-# verifies its absence, and only then removes encrypted history state. Any
-# failure leaves the runtime and retryable ciphertext in place.
-$HistoryPurgeHelper = Join-Path $CurrentDir "cua-driver.exe"
-if ($Purge) {
-    if (-not (Test-Path -LiteralPath $HistoryPurgeHelper)) {
-        Write-ErrorStep "history_purge_incomplete: installed Cua Driver helper unavailable; preserved history state and runtime for retry"
-        exit 1
+# Explicit purge also removes files left by older releases. Custom driver
+# homes include those files in the package tree removed below.
+if ($Purge -and -not $env:CUA_DRIVER_RS_HOME) {
+    $StateDir = Join-Path $env:LOCALAPPDATA "cua-driver"
+    $LegacyStore = Join-Path $StateDir "computer-history"
+    if ((Test-Path -LiteralPath $LegacyStore -PathType Container) -and
+        -not (Test-IsReparsePoint $StateDir) -and -not (Test-IsReparsePoint $LegacyStore) -and
+        (Confirm-Remove "stored data in $LegacyStore")) {
+        [System.IO.Directory]::Delete($LegacyStore, $true)
     }
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        & $HistoryPurgeHelper history purge-offline --yes
-        $historyPurgeExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    if ($historyPurgeExit -ne 0) {
-        Write-ErrorStep "history_purge_incomplete: exact-namespace Windows Credential Manager key destruction was not verified; preserved history state and runtime for retry"
-        exit 1
-    }
-    Write-Step "cryptographically purged release Computer History key and local history state"
-} else {
-    Write-Step "preserved encrypted Computer History if present; reinstall to reopen it or purge explicitly"
 }
 
 # 3. Visible bin directory junction. Only remove when it's actually a
@@ -523,7 +502,7 @@ Write-Host ""
 Write-Host "cua-driver-rs uninstalled." -ForegroundColor Green
 Write-Host ""
 if (-not $Purge) {
-    Write-Host "Telemetry identity, preference, and encrypted Computer History were preserved for a future reinstall." -ForegroundColor Cyan
+    Write-Host "Telemetry identity and preference were preserved for a future reinstall." -ForegroundColor Cyan
     Write-Host "To delete them too, re-run with:"
     Write-Host ""
     Write-Host "  `$env:CUA_DRIVER_RS_UNINSTALL_PURGE = '1'"

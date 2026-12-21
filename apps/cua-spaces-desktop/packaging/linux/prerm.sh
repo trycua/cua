@@ -103,14 +103,16 @@ clean_home() {
   if [ -f "$autostart" ] && grep -q "cua-spaces" "$autostart" 2>/dev/null; then
     rm -f "$autostart"
   fi
-  shim="$h/.local/bin/cua"
-  if [ -e "$shim" ] || [ -L "$shim" ]; then
-    if [ -L "$shim" ]; then
-      case "$(readlink "$shim")" in "$APP"/*) rm -f "$shim" ;; esac
-    elif [ -f "$CUA" ] && cmp -s "$shim" "$CUA" 2>/dev/null; then
-      rm -f "$shim"
+  for name in cua cua-spaces; do
+    shim="$h/.local/bin/$name"
+    if [ -e "$shim" ] || [ -L "$shim" ]; then
+      if [ -L "$shim" ]; then
+        case "$(readlink "$shim")" in "$APP"/*) rm -f "$shim" ;; esac
+      elif [ -f "$CUA" ] && cmp -s "$shim" "$CUA" 2>/dev/null; then
+        rm -f "$shim"
+      fi
     fi
-  fi
+  done
   # The copy of cua the daemon runs from when it cannot run from the package.
   data="${XDG_DATA_HOME:-$h/.local/share}/cua-spaces/daemon"
   [ -d "$data" ] && rm -rf "$data"

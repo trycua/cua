@@ -41,9 +41,18 @@ def test_promotion_triggers_and_upload_guard():
 
 def test_wheel_sets():
     driver = promote.COMPONENTS["cua-driver"]
-    names = {f"cua_driver-1.2.3-{t}.whl" for t in promote.DRIVER_TAGS}
-    assert promote.wheel_names(driver, "1.2.3", names) is not None
-    assert promote.wheel_names(driver, "1.2.3", names - {next(iter(names))}) is None
+    legacy_names = {f"cua_driver-1.2.3-{t}.whl" for t in promote.DRIVER_TAGS}
+    assert promote.wheel_names(driver, "1.2.3", legacy_names) is not None
+    assert promote.wheel_names(driver, "1.2.3", legacy_names - {next(iter(legacy_names))}) is None
+    split_names = {f"cua_driver-1.2.3-{t}.whl" for t in promote.DRIVER_SPLIT_MACOS_TAGS}
+    assert promote.wheel_names(driver, "1.2.3", split_names) == [
+        f"cua_driver-1.2.3-{t}.whl" for t in promote.DRIVER_SPLIT_MACOS_TAGS
+    ]
+    assert promote.wheel_names(driver, "1.2.3", split_names - {"cua_driver-1.2.3-py3-none-macosx_13_0_x86_64.whl"}) is None
+    # When both sets are present, prefer the single-arch macOS wheels.
+    assert promote.wheel_names(driver, "1.2.3", legacy_names | split_names) == [
+        f"cua_driver-1.2.3-{t}.whl" for t in promote.DRIVER_SPLIT_MACOS_TAGS
+    ]
     sdk = promote.COMPONENTS["cua-sdk"]
     cua = {f"cua-1.2.3-{t}.whl" for t in promote.SDK_TAGS}
     fat = {f"cua_cli-1.2.3-{t}.whl" for t in promote.SDK_TAGS}

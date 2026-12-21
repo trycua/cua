@@ -23,6 +23,9 @@ description: >-
   scratch; those keep their own explicit cache settings.
 
 inputs:
+  fast-link:
+    description: "Use a faster optimized link for non-certifying desktop checks only."
+    default: "false"
   workspaces:
     description: "Cargo workspaces of the job (as for rust-cache). The first one names the cache family."
     default: ""
@@ -83,6 +86,14 @@ outputs:
 runs:
   using: composite
   steps:
+    # Keep this separate from cache availability. Even a cold quick check should
+    # avoid the size-optimized, single-unit fat LTO used for shipping binaries.
+    - name: Use the desktop check link profile
+      if: inputs.fast-link == 'true'
+      shell: bash
+      run: |
+        echo 'CARGO_PROFILE_RELEASE_LTO=off' >> "$GITHUB_ENV"
+        echo 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16' >> "$GITHUB_ENV"
     - name: Plan the cache
       id: plan
       shell: bash
@@ -91,6 +102,7 @@ runs:
         PR_SAVE: ${{ inputs.pr-save }}
         SHARED: ${{ inputs.shared-key }}
         SAVE_IF: ${{ inputs.save-if }}
+        FAST_LINK: ${{ inputs.fast-link }}
         EVENT: ${{ github.event_name }}
         REF: ${{ github.ref }}
       run: |
@@ -111,7 +123,8 @@ runs:
         if [ "$REF" = refs/heads/main ]; then save=true
         elif [ "$EVENT" = workflow_dispatch ]; then save=true
         elif [ "$PR_SAVE" = true ] && [ "$RUNNER_OS" = Linux ]; then save=true; fi
-        [ "$SAVE_IF" = false ] && save=false
+        # A quick build has different codegen flags. Only restore the full profile.
+        if [ "$SAVE_IF" = false ] || [ "$FAST_LINK" = true ]; then save=false; fi
         dir="$RUNNER_TEMP/sccache"
         # The prefix ends in "_", which the family never contains (it is
         # reduced to letters, digits and "-"). With a "-" the family libs-cua

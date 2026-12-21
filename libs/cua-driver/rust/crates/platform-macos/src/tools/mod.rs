@@ -7,11 +7,19 @@ mod agent_display;
 mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
+mod check_permissions;
 mod click;
 mod clipboard;
+mod cursor_tools;
+pub(crate) mod desktop_pointer_guard;
 mod double_click;
 mod drag;
+mod get_config;
+mod get_cursor_position;
+mod get_desktop_state;
+pub(crate) mod get_screen_size;
 mod get_window_state;
+pub(crate) mod health_report;
 mod hotkey;
 mod invoke_menu;
 mod kill_app;
@@ -20,31 +28,17 @@ mod list_apps;
 mod list_windows;
 mod menu_equivalent;
 mod menu_raise;
-mod press_key;
-mod right_click;
-mod scroll;
-mod set_value;
-pub(crate) mod set_window_frame;
-mod type_text;
-// `screenshot` / `screenshot_compat` modules removed in PR #1692 —
-// `get_window_state` capture_mode:"vision" is the canonical screenshot
-// path. The capture functions they wrapped (ScreenCaptureKit, CGWindow,
-// etc.) live elsewhere under CuaDriverCore::Capture and are reached
-// through GetWindowStateTool.
-mod check_permissions;
-mod cursor_tools;
-mod desktop_pointer_guard;
-mod get_accessibility_tree;
-mod get_config;
-mod get_cursor_position;
-mod get_desktop_state;
-pub(crate) mod get_screen_size;
-pub(crate) mod health_report;
 mod move_cursor;
 mod page;
 mod pixel_route;
+mod press_key;
 pub(crate) mod px_frame;
+mod right_click;
+mod scroll;
 mod set_config;
+mod set_value;
+pub(crate) mod set_window_frame;
+mod type_text;
 mod zoom;
 
 use cua_driver_core::{
@@ -958,11 +952,8 @@ pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationL
     }
 }
 
-/// Finish the post-action observation window and release the wildcard
-/// focus-steal lease. The observation bound is a daemon-launch setting
-/// (`CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` / `CUA_DRIVER_WINDOW_CHANGE_POLL_MS`),
-/// never a per-call argument: every ingress strips `_`-prefixed arguments, so
-/// a tool call cannot shorten focus protection for itself.
+/// Finish the synchronous report. The host controls the suppression
+/// deadline through `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`.
 pub(crate) async fn finish_window_observation(
     snapshot: crate::window_change_detector::Snapshot,
 ) -> crate::window_change_detector::Changes {
@@ -1263,7 +1254,7 @@ pub fn config_file_path() -> std::path::PathBuf {
 
 /// Load `DriverConfig` from `~/.cua-driver/config.json`, falling back to
 /// defaults for any missing or unrecognised keys.  Called at MCP startup so
-/// that `cua-driver config set capture_mode vision` (CLI) carries over into
+/// that `cua-driver config set max_image_dimension 1024` carries over into
 /// the next MCP session without requiring a per-call `set_config`.
 pub fn load_driver_config() -> DriverConfig {
     let mut cfg = DriverConfig::default();
@@ -1276,8 +1267,6 @@ pub fn load_driver_config() -> DriverConfig {
         Ok(v) => v,
         Err(_) => return cfg, // malformed file — use defaults
     };
-    // `capture_mode` is per-call now; old on-disk `capture_mode` and
-    // `capture_scope` keys are intentionally inert.
     if let Some(v) = json.get("max_image_dimension").and_then(|v| v.as_u64()) {
         if let Ok(v32) = u32::try_from(v) {
             cfg.max_image_dimension = v32;
@@ -1315,14 +1304,9 @@ pub fn write_driver_config_key(key: &str, value: &serde_json::Value) -> Result<(
 
 /// Per-session config overrides layered over the global persisted `DriverConfig`.
 ///
-/// The cua-driver daemon is one shared process: every `cua-driver mcp` proxy
-/// connects to it and shares its `ToolState`. `DriverConfig` is therefore
-/// multi-tenant AND persisted to disk — so without session scoping, session A's
-/// `set_config capture_mode=vision` clobbers session B's value and flips the
-/// on-disk default under everyone. These overrides fix that: a named MCP session
-/// gets an in-memory, non-persisted override keyed by its `_session_id`; the
-/// anonymous session (CLI / one-shot `call`) still writes the shared global +
-/// disk. `None` fields mean "fall through to the global layer".
+/// Named MCP sessions get in-memory overrides keyed by `_session_id`.
+/// Anonymous CLI calls update the shared on-disk defaults. Missing fields
+/// inherit the global value.
 #[derive(Clone, Default)]
 pub struct ConfigOverrides {
     pub max_image_dimension: Option<u32>,
@@ -1538,11 +1522,9 @@ pub(crate) fn cursor_overlay_unavailable() -> cua_driver_core::protocol::ToolRes
     }))
 }
 
-/// Register all macOS tools into the registry. `compat` is retained for
-/// launch compatibility but currently has no effect on the tool surface.
+/// Register all macOS tools into the registry.
 pub fn register_all(
     registry: &mut ToolRegistry,
-    compat: bool,
     cursor_overlay_available: bool,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
@@ -1551,6 +1533,7 @@ pub fn register_all(
     // from elements no caller sets a timeout on, so one blocked app cannot
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
+    cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
         registry.guard_store(),
@@ -1714,11 +1697,6 @@ pub fn register_all(
         registry,
         Arc::new(clipboard::MacosClipboard::new()),
     );
-    // The standalone `screenshot` tool was removed in #1692. Window capture
-    // now comes from `get_window_state` (tree plus screenshot by default), while
-    // `get_desktop_state` handles explicit full-display capture. `capture_mode`
-    // is deprecated and ignored. `compat` no longer gates a tool swap here.
-    let _ = compat;
     registry.register(Box::new(get_screen_size::GetScreenSizeTool));
     registry.register(Box::new(get_desktop_state::GetDesktopStateTool::new(
         state.clone(),
@@ -1754,9 +1732,6 @@ pub fn register_all(
     ));
     registry.register(Box::new(get_config::GetConfigTool::new(state.clone())));
     registry.register(Box::new(set_config::SetConfigTool::new(state.clone())));
-    registry.register(Box::new(
-        get_accessibility_tree::GetAccessibilityTreeTool::new(state.clone()),
-    ));
     registry.register(Box::new(zoom::ZoomTool {
         state: state.clone(),
     }));
@@ -1773,7 +1748,7 @@ pub fn register_all(
         registry.protected_resource_ownership(),
     );
     cua_driver_core::browser::register_browser_tools(&browser_engine, registry);
-    // Recording / replay + session-lifecycle tools are platform-independent.
+    // Recording and session lifecycle tools are platform-independent.
     registry.register_recording_tools();
     registry.register_session_tools();
 }

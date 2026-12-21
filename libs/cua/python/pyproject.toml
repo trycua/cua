@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cua"
-version = "0.31.28"
+version = "0.33.0"
 description = "The cua SDK: sandboxes (local, direct, your own cloud), cua-spacesd, media streaming and the cua daemon, on a Rust core"
 readme = "README.md"
 license = { text = "MIT" }
@@ -37,9 +37,9 @@ dependencies = []
 test = ["pytest"]
 # The convenience surface of the former `cua` meta-package (0.1.x): with the
 # sandbox extra installed, `from cua import Sandbox, Image` keeps working.
-sandbox = ["cua-sandbox>=0.8.0; python_version >= '3.11'"]
+sandbox = ["cua-sandbox>=0.9.1; python_version >= '3.11'"]
 all = [
-    "cua-sandbox>=0.8.0; python_version >= '3.11'",
+    "cua-sandbox>=0.9.1; python_version >= '3.11'",
 ]
 
 [project.urls]

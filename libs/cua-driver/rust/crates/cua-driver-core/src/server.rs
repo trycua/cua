@@ -450,7 +450,7 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
         args.and_then(|value| value.get(key))
             .and_then(serde_json::Value::as_str)
     };
-    match crate::tool::renamed_tool(tool_name).unwrap_or(tool_name) {
+    match tool_name {
         "page" => match string_arg("action") {
             Some("get_text") => ToolOperation::GetText,
             Some("query_dom") => ToolOperation::QueryDom,

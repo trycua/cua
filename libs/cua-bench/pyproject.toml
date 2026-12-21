@@ -1,6 +1,6 @@
 [project]
 name = "cua-bench"
-version = "0.4.41"
+version = "0.4.45"
 description = "Run computer-use benchmark datasets on sandboxes"
 readme = "README.md"
 license = "MIT"
@@ -46,7 +46,7 @@ dependencies = [
     "datasets>=3.0.0",
     # CUA SDK. No direct cua-core pin: cua-bench's telemetry uses it when
     # present, and harnesses pinned to cua-core 0.1 must co-install.
-    "cua-sandbox>=0.8.0,<0.12.0",
+    "cua-sandbox>=0.9.1,<0.12.0",
 ]
 
 [project.optional-dependencies]

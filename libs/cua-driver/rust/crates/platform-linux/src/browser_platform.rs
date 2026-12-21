@@ -21,7 +21,8 @@ use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeOwnershipMethod,
-    NativeOwnershipProof, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
+    Rect,
 };
 use cua_driver_core::browser::{
     existing_profile_setup_descriptor, fetch_json_version_ws_url, is_electron_app_layout,
@@ -87,6 +88,7 @@ fn select_x11_window(
                         .to_owned(),
                 ),
             },
+            title_shape: NativeTitleShape::Full,
         },
         only,
     ))
@@ -969,6 +971,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                                 .to_owned(),
                         ),
                     },
+                    title_shape: NativeTitleShape::Full,
                 });
             }
             if crate::wayland::niri::is_session() {
@@ -1012,6 +1015,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                                 "authenticated niri IPC pid, window id, and placed rect".to_owned(),
                             ),
                         },
+                        title_shape: NativeTitleShape::Full,
                     });
                 }
             }
@@ -1038,6 +1042,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                         owner_pid: pid,
                         detail: Some("Sway IPC pid and rect".to_owned()),
                     },
+                    title_shape: NativeTitleShape::Full,
                 });
             }
             if let Some(window) = crate::wayland::umbriel_ipc::window_for_id(window_id) {
@@ -1063,6 +1068,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                         owner_pid: pid,
                         detail: Some("Umbriel IPC pid and rect".to_owned()),
                     },
+                    title_shape: NativeTitleShape::Full,
                 });
             }
             if let Some(window) =
@@ -1087,6 +1093,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                                 .to_owned(),
                         ),
                     },
+                    title_shape: NativeTitleShape::Full,
                 });
             }
             let window = tokio::task::spawn_blocking(move || {
@@ -1122,6 +1129,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                             .to_owned(),
                     ),
                 },
+                title_shape: NativeTitleShape::Full,
             });
         }
 

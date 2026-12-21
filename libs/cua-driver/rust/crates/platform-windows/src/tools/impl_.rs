@@ -3,7 +3,6 @@
 
 //! Real Windows tool implementations (compiled only on Windows).
 
-use super::gesture_focus::GestureFocus;
 use async_trait::async_trait;
 
 /// Pin the agent-cursor overlay above `hwnd` in the z-order, normalising to
@@ -484,7 +483,6 @@ use super::{
     debug_window_info::DebugWindowInfoTool,
     double_click::DoubleClickTool,
     drag::DragTool,
-    get_accessibility_tree::GetAccessibilityTreeTool,
     get_config::GetConfigTool,
     get_cursor_position::GetCursorPositionTool,
     get_desktop_state::GetDesktopStateTool,
@@ -690,14 +688,12 @@ pub(crate) fn is_windowless_desktop_action(args: &serde_json::Value) -> bool {
 
 #[derive(Clone)]
 pub struct DriverConfig {
-    pub capture_mode: String,
     pub max_image_dimension: u32,
 }
 
 impl Default for DriverConfig {
     fn default() -> Self {
         Self {
-            capture_mode: "ax".into(),
             max_image_dimension: 1568,
         }
     }
@@ -708,15 +704,8 @@ impl Default for DriverConfig {
 /// construction (i.e. on every fresh `cua-driver call` process) so that a
 /// prior `set_config max_image_dimension=...` survives across stateless
 /// one-shot invocations — matching the macOS daemon's startup load. See #2008.
-/// (`capture_mode` is still loaded/persisted for back-compat but no longer
-/// affects behavior — `get_window_state` always returns tree + screenshot.)
 pub fn load_driver_config() -> DriverConfig {
     let mut cfg = DriverConfig::default();
-    if let Some(v) = cua_driver_core::config_file::read_config_value("capture_mode")
-        .and_then(|v| v.as_str().map(str::to_owned))
-    {
-        cfg.capture_mode = v;
-    }
     if let Some(v) = cua_driver_core::config_file::read_config_value("max_image_dimension")
         .and_then(|v| v.as_u64())
     {
@@ -1178,7 +1167,9 @@ where
     }
 
     let set_focus = set_focus();
-    if set_focus.is_ok() && wait_for_focus(std::time::Duration::from_millis(350)) {
+    // Stay below DesktopState's 250 ms idle handback cap while waiting for UIA
+    // `SetFocus` so a fallback click can still execute under the active loan.
+    if set_focus.is_ok() && wait_for_focus(std::time::Duration::from_millis(180)) {
         return Ok(());
     }
 
@@ -1237,13 +1228,11 @@ pub(crate) async fn chromium_click_short_circuit(
     // Capture the pre-click foreground so the poller can restore it even if
     // Chromium re-activates itself from a renderer-side handler (same pattern
     // and rationale as the ClickTool Chromium branch).
-    let focus = GestureFocus::capture(hwnd, pid);
     let button_owned = button.to_string();
-    let send_result = tokio::task::spawn_blocking(move || {
+    let send_result = cua_driver_core::desktop_state::spawn_blocking(move || {
         crate::input::send_click_synthesized(hwnd, sx, sy, count, &button_owned)
     })
     .await;
-    focus.restore_after_gesture();
     Some(match send_result {
         Ok(Ok(())) => ToolResult::text(format!(
             "✅ Sent {gesture} via SendInput to pid {pid} at screen ({sx},{sy}) (Chromium target)."
@@ -1391,7 +1380,6 @@ pub(crate) fn physical_screen_size() -> (i32, i32) {
 // ── registry builder ──────────────────────────────────────────────────────────
 
 pub fn build_registry_with_provider(
-    compat: bool,
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 ) -> ToolRegistry {
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
@@ -1577,7 +1565,6 @@ pub fn build_registry_with_provider(
     //      `get_window_state` via its tool-anchor config — no need for
     //      a dedicated "screenshot" name.
     // The `capture::*` functions remain the underlying screenshot machinery.
-    let _ = compat; // legacy flag; no current tool-surface effect
     r.register(Box::new(GetScreenSizeTool));
     r.register(Box::new(GetDesktopStateTool {
         state: state.clone(),
@@ -1612,7 +1599,6 @@ pub fn build_registry_with_provider(
     r.register(Box::new(SetConfigTool {
         state: state.clone(),
     }));
-    r.register(Box::new(GetAccessibilityTreeTool));
     r.register(Box::new(ZoomTool {
         state: state.clone(),
     }));

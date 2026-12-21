@@ -6,12 +6,12 @@
 //! The tool owns no input logic. Every step is dispatched through the same
 //! [`ToolRegistry`] entry point a direct call uses, inside the batch's own
 //! authorization scope. Policy, permission mode, capability manifest,
-//! session capture scope, protected-resource consent, desktop coordination
+//! protected-resource consent, desktop coordination
 //! and recording therefore run once per step exactly as for a single call,
 //! and a batch cannot reach any tool or argument that a single call could
 //! not. The batch itself is only a thin ordered loop plus up-front validation.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -19,9 +19,9 @@ use serde_json::{json, Map, Value};
 
 use crate::{
     delivery::DeliveryMode,
+    desktop_state::Dispatch,
     protocol::{Content, ToolResult},
-    recording_tools::ReplayRegistrySlot,
-    tool::{Tool, ToolDef, ToolRegistry},
+    tool::{RegistrySlot, Tool, ToolDef, ToolRegistry},
 };
 
 pub mod locate;
@@ -30,6 +30,19 @@ use locate::{Check, ElementSpec, Locator, Window, WindowSpec};
 
 /// Public name of the batch tool.
 pub const RUN_STEPS_TOOL: &str = "run_steps";
+
+/// A live action dispatches one step through the SDK. Keep its typed outcome
+/// across the SDK executor hop without extending the run_steps wire report or
+/// having the caller infer delivery from the platform's prose.
+pub async fn with_step_result<F: std::future::Future>(
+    future: F,
+) -> (F::Output, Option<cua_driver_contract::ActionResult>) {
+    let mut dispatch = Dispatch::current();
+    let result = Arc::new(OnceLock::new());
+    dispatch.step_result = Some(result.clone());
+    let output = dispatch.scope(future).await;
+    (output, result.get().cloned())
+}
 
 /// Action tools a batch may run. Observation tools are deliberately absent:
 /// the batch has exactly one optional observation, at the end.
@@ -126,7 +139,6 @@ const MESSAGE_LIMIT: usize = 300;
 const OBSERVATION_TOOLS: &[&str] = &[
     OBSERVE_TOOL,
     "get_desktop_state",
-    "get_accessibility_tree",
     "get_browser_state",
     "list_windows",
     "verify_state",
@@ -146,11 +158,11 @@ const BATCH_WINDOW_KEYS: &[&str] = &["pid", "window_id", "app", "window"];
 const REFIND_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 pub struct RunStepsTool {
-    registry: ReplayRegistrySlot,
+    registry: RegistrySlot,
 }
 
 impl RunStepsTool {
-    pub fn new(registry: ReplayRegistrySlot) -> Self {
+    pub fn new(registry: RegistrySlot) -> Self {
         Self { registry }
     }
 }
@@ -162,62 +174,22 @@ impl Tool for RunStepsTool {
     fn def(&self) -> &ToolDef {
         DEF.get_or_init(|| ToolDef {
             name: RUN_STEPS_TOOL.into(),
-            description: "The default way to act: run one or more action tools in ONE call, in \
-                order, stop at the first failure, and (with `observe`) get what changed in the \
-                same response. Use it whenever you know the next action(s) and would otherwise \
-                re-read the window after them: fill three fields, click, and see the result in \
-                one call instead of five. Even a single step plus `observe:{}` replaces an \
-                action call followed by a get_window_state call. \
-                Each step is `{tool, args}` where `tool` is one of click, double_click, \
-                right_click, set_value, type_text, press_key, hotkey, scroll, drag, move_cursor \
-                and `args` are exactly that tool's arguments. `pid` and `window_id` (or `app`/\
-                `window`) on run_steps itself are the default window of every step that names \
-                none. Reads (get_window_state, zoom) do not run between steps: one there is \
-                skipped; a get_window_state last is the `observe`, a zoom last runs after it. \
-                Steps pass the same checks as direct calls. Element tokens and element_index values come from a \
-                get_window_state read before the batch; a step that changes the UI can \
-                invalidate later element targets, so put element-targeted actions before the \
-                actions that reshuffle the window, or target later steps by role/name. A token \
-                that went stale is retried once on the element with the same role and label, if \
-                exactly one matches.\n\n\
-                Returns per-step status (`ok` or the error message) and, when `observe` is \
-                given, ONE bounded get_window_state read after the last executed step (after a \
-                failure caused by a dialog holding focus, that dialog is read, even without \
-                `observe`). A step refused because its app ignores background input says \
-                how to re-send it; `foreground_fallback:true` retries such steps in the \
-                foreground once (the window is activated). That \
-                read is a `since:\"latest\"` diff by default: only the rows that changed \
-                since your last read of the window, plus a new snapshot_id. Without \
-                `observe` nothing is read. `delay_ms` pauses between steps (max \
-                2000). At most 64 steps; `delivery_mode` on run_steps is the default for its steps.\n\n\
-                TARGET BY NAME (no earlier read needed, so one batch can cross screens): \
-                a step can be written `{\"click\": {...args}}` as well as `{tool, args}`, and \
-                its args may name the target instead of carrying a token: `role` (button, \
-                textfield, link, checkbox, menuitem, ...; AX/UIA/AT-SPI names also work), \
-                `name` (the element's label; exact match wins over substring, case-insensitive), \
-                `nth` (0-based, when several match), and `app` (app name or bundle id) and/or \
-                `window` (title substring) instead of pid/window_id. The batch reads the window \
-                fresh, waits up to 3 s (step `timeout_ms`, max 10000) for the element to \
-                appear, and acts on it; with only `app` it uses that app's frontmost window, so \
-                a dialog that opened on top is found. Later steps inherit the window, so name \
-                `app` once. The first lookup in a window also reads it once for `observe`, so \
-                the end diff shows what the batch changed even in a window you never read. Several matches fail with the candidates listed; add `nth` or a \
-                fuller name.\n\n\
-                WAITS AND CHECKS: a step may add `wait_for` (checked before its action) and \
-                `expect` (one check or up to 4, checked after it); a step may also be only a \
-                check. A check is {role?, name?, text?, gone?, value?, value_contains?, \
-                enabled?, selected?, app?, window?, timeout_ms?}: `text` matches any row of the \
-                tree, static text included; `gone:true` waits for it to disappear. Checks poll \
-                until they hold or time out (wait_for 5 s, expect 2 s, max 10 s), and a check \
-                that does not hold fails the step with what was found instead. The report says \
-                which step failed, in which phase (wait_for, find, action, expect) and why. \
-                Whole batch: at most 60 s.\n\n\
-                Example (fill a form, submit, confirm the dialog, check the result):\n\
-                {\"steps\":[\
-                {\"set_value\":{\"app\":\"Safari\",\"role\":\"textfield\",\"name\":\"Email\",\"value\":\"ada@example.com\"}},\
-                {\"click\":{\"role\":\"button\",\"name\":\"Submit\"},\"expect\":[{\"role\":\"button\",\"name\":\"Confirm\"}]},\
-                {\"click\":{\"role\":\"button\",\"name\":\"Confirm\"},\"expect\":[{\"name\":\"Confirm\",\"gone\":true},{\"text\":\"Thanks\"}]}\
-                ],\"observe\":{}}"
+            description: "Batch up to 64 known actions or checks in order (60 s total). Each action uses the same \
+                arguments and safeguards as a direct call. Results list each step and stop at the first \
+                failed lookup, action or check. Add `observe:{}` for a final window diff, even with one \
+                action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final \
+                get_window_state becomes the observation and a final zoom runs after it.\n\
+                \n\
+                Use tokens from the preceding read before the UI changes. A stale token can be retried \
+                once on a unique role and label match. For controls revealed by earlier steps, use `role` \
+                and/or `name` for a fresh lookup. Names match case-insensitively, exact before substring. \
+                Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps \
+                inherit the window. With `app` alone the frontmost window is used.\n\
+                \n\
+                `wait_for` polls before the action and `expect` after it (10 s max per check). `text` \
+                includes static rows. `gone:true` waits for disappearance.\n\
+                For example, \
+                {\"pid\":42,\"window_id\":7,\"steps\":[{\"set_value\":{\"name\":\"City\",\"value\":\"Lima\"}},{\"click\":{\"name\":\"Save\"},\"expect\":[{\"text\":\"Saved\"}]}],\"observe\":{}}"
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -227,7 +199,7 @@ impl Tool for RunStepsTool {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": MAX_STEPS,
-                        "description": "Ordered actions. Execution stops at the first failing step. Each step is {tool, args}, {tool, <argument fields beside tool>} or {<tool>: args}, plus optional wait_for / expect / timeout_ms; a step may also be only a wait_for or expect check.",
+                        "description": "Ordered {tool,args}, {tool,...args} or {<tool>:args} steps. May include wait_for, expect or timeout_ms. Check-only steps are allowed.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -269,11 +241,11 @@ impl Tool for RunStepsTool {
                     },
                     "foreground_fallback": {
                         "type": "boolean",
-                        "description": "When a step is refused because its target ignores background input (Electron, LibreOffice and other toolkits), retry it once with delivery_mode:\"foreground\": the window is activated and the pointer may move. Default false."
+                        "description": "If background input is refused as unsupported, retry once in the foreground. Activates the window and may move the pointer. Default false."
                     },
                     "observe": {
                         "type": "object",
-                        "description": "Optional end-of-batch observation: arguments for ONE get_window_state call. `pid` and `window_id` default to those of the last step that names both. Defaults to since=\"latest\" (only what changed since your last read of that window with the same query/max_elements/max_depth; a full read when there is none), include_screenshot=false and max_elements=250; pass include_screenshot=true to see the window, or since=null for a full read. Omit to read nothing. {} observes the last window."
+                        "description": "Arguments for one final get_window_state. {} reads the last window with since=\"latest\", include_screenshot=false and max_elements=250. Use since=null for a full read or include_screenshot=true for an image. Omit to skip."
                     }
                 },
                 "additionalProperties": false
@@ -1046,6 +1018,12 @@ async fn run_step(
             ));
         }
         let ok = result.is_error != Some(true);
+        if let (Some(slot), Some(record)) = (Dispatch::current().step_result, &result.action_record)
+        {
+            if let Ok(action) = record.public_result() {
+                let _ = slot.set(action);
+            }
+        }
         let mut message = bounded_message(&result);
         if let (false, Some(hint)) = (ok, &foreground_hint) {
             message.push_str(hint);

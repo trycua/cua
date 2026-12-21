@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Decide whether the Cua Driver E2E gate may skip a cua-driver-rs Release Please change.
+"""Identify a metadata-only cua-driver-rs Release Please change for CI and desktop E2E.
 
 A cua-driver-rs Release Please PR only bumps versions, changelogs and lockfiles.
-Release Please tags its merge commit, and the stable tag run in
-cd-rust-cua-driver.yml reruns every E2E lane on that exact commit before
-anything is published, so the same lanes on the pull request, in the merge
-queue and on the push to main only repeat that run.
+The merge queue requires a full green certification on main before tagging.
+CD independently checks the release commit and that certification, falling
+back to every desktop lane on the exact tag when either cannot be verified.
+ci-driver-release-pr.yml uses the same checks on pull requests to avoid
+unrelated builds triggered by workspace manifests and lockfiles.
 
 The skip is granted only when every check below passes; anything else, an API
 error or an answer that cannot be read in full included, runs the lanes:
@@ -72,7 +73,6 @@ RELEASE_FILES = frozenset({
 # The compare API lists at most 300 files; treat that many as a cut-off list.
 MAX_FILES = 300
 PAGE = 100
-SHA = re.compile(r"^[0-9a-f]{7,40}$")
 QUEUE_REF = re.compile(r"^refs/heads/gh-readonly-queue/main/pr-([0-9]+)-[0-9a-f]+$")
 
 Api = Callable[[str], object]
@@ -80,6 +80,12 @@ Api = Callable[[str], object]
 
 class Refuse(Exception):
     """The change does not qualify for the skip; the message says why."""
+
+
+def commit_sha(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value) or value == "0" * 40:
+        raise Refuse("expected a full commit SHA")
+    return value
 
 
 def gh_api(path: str) -> object:
@@ -143,6 +149,8 @@ def check_scope(files: list[str]) -> None:
         raise Refuse("changed-file list is empty")
     if len(files) >= MAX_FILES:
         raise Refuse(f"{len(files)} changed files; the list may be cut off")
+    if len(files) != len(set(files)):
+        raise Refuse("duplicate entries in changed-file list")
     outside = sorted(set(files) - RELEASE_FILES)
     if outside:
         raise Refuse(f"changes a non-release file: {outside[0]}")
@@ -153,6 +161,8 @@ def check_scope(files: list[str]) -> None:
 def _filenames(entries: object, what: str) -> list[str]:
     if not isinstance(entries, list):
         raise Refuse(f"{what} is not a list")
+    if any(_get(e, "previous_filename") or _get(e, "status") == "renamed" for e in entries):
+        raise Refuse(f"{what} contains a rename")
     names = [_get(e, "filename") for e in entries]
     if not all(isinstance(n, str) and n for n in names):
         raise Refuse(f"{what} has an entry without a filename")
@@ -174,16 +184,37 @@ def pr_files(api: Api, repo: str, number: int, expected: object) -> list[str]:
 
 def compare_one_commit(api: Api, repo: str, base: str, head: str) -> list[str]:
     """The files of a comparison that is exactly one commit ahead of its base."""
-    for sha in (base, head):
-        if not SHA.match(sha or "") or set(sha) == {"0"}:
-            raise Refuse(f"commit {sha!r} is not a usable SHA")
+    commit_sha(base)
+    commit_sha(head)
     cmp = _dict(api(f"repos/{repo}/compare/{base}...{head}"), "comparison")
-    if cmp.get("status") != "ahead" or cmp.get("total_commits") != 1 or cmp.get("ahead_by") != 1:
+    commits = cmp.get("commits")
+    if (base == head or cmp.get("status") != "ahead"
+            or _get(cmp, "base_commit", "sha") != base or _get(cmp, "merge_base_commit", "sha") != base
+            or not isinstance(commits, list) or len(commits) != 1 or _get(commits[0], "sha") != head
+            or cmp.get("total_commits") != 1 or cmp.get("ahead_by") != 1 or cmp.get("behind_by") != 0):
         raise Refuse(
             f"{base[:12]}...{head[:12]} is not one commit ahead "
             f"(status={cmp.get('status')!r}, commits={cmp.get('total_commits')!r})"
         )
     return _filenames(cmp.get("files"), "comparison files")
+
+
+def merged_release_pr(api: Api, repo: str, after: str) -> int:
+    """Verify the unique Release Please PR merged at this exact commit."""
+    pulls = api(f"repos/{repo}/commits/{after}/pulls")
+    if not isinstance(pulls, list) or len(pulls) != 1:
+        count = len(pulls) if isinstance(pulls, list) else "unreadable"
+        raise Refuse(f"{after[:12]} is associated with {count} pull requests, not exactly one")
+    number = _get(pulls[0], "number")
+    if not isinstance(number, int) or isinstance(number, bool):
+        raise Refuse("associated pull request has no number")
+    pr = _dict(api(f"repos/{repo}/pulls/{number}"), "pull request")
+    check_provenance(pr, repo, frozenset({PENDING, TAGGED}))
+    if pr.get("number") != number or pr.get("merged") is not True or pr.get("state") != "closed":
+        raise Refuse(f"#{number} is not merged")
+    if pr.get("merge_commit_sha") != after:
+        raise Refuse(f"#{number} merge commit is {pr.get('merge_commit_sha')!r}, not {after}")
+    return number
 
 
 def decide(env: Mapping[str, str], api: Api = gh_api) -> str:
@@ -197,15 +228,28 @@ def decide(env: Mapping[str, str], api: Api = gh_api) -> str:
         number = env.get("PR_NUMBER", "")
         if not number.isdigit():
             raise Refuse(f"PR number {number!r} is unusable")
-        pr = _dict(api(f"repos/{repo}/pulls/{number}"), "pull request")
-        check_provenance(pr, repo, frozenset({PENDING}))
-        if pr.get("number") != int(number) or pr.get("state") != "open":
-            raise Refuse(f"#{number} is not the open pull request")
         head_sha = env.get("PR_HEAD_SHA", "")
-        if not head_sha or _get(pr, "head", "sha") != head_sha:
-            raise Refuse(f"#{number} head moved past the commit being gated")
-        check_scope(pr_files(api, repo, int(number), pr.get("changed_files")))
-        return f"cua-driver-rs release PR #{number} (the tag release gate runs the lanes)"
+
+        def read_head() -> dict:
+            pr = _dict(api(f"repos/{repo}/pulls/{number}"), "pull request")
+            check_provenance(pr, repo, frozenset({PENDING}))
+            if pr.get("number") != int(number) or pr.get("state") != "open":
+                raise Refuse(f"#{number} is not the open pull request")
+            if not head_sha or _get(pr, "head", "sha") != head_sha:
+                raise Refuse(f"#{number} head moved past the commit being gated")
+            if "PR_BASE_SHA" in env and _get(pr, "base", "sha") != env["PR_BASE_SHA"]:
+                raise Refuse(f"#{number} base moved during certification")
+            return pr
+
+        # /files follows the live PR. A Release Please refresh with the same
+        # number of files must not authorize a skip for the previous head.
+        before = read_head()
+        check_scope(pr_files(api, repo, int(number), before.get("changed_files")))
+        after = read_head()
+        if (before.get("changed_files") != after.get("changed_files")
+                or _get(before, "base", "sha") != _get(after, "base", "sha")):
+            raise Refuse(f"#{number} changed while reading files")
+        return f"cua-driver-rs release PR #{number} changes only release metadata"
 
     if event == "merge_group":
         m = QUEUE_REF.match(env.get("QUEUE_REF", ""))
@@ -218,26 +262,14 @@ def decide(env: Mapping[str, str], api: Api = gh_api) -> str:
         if pr.get("number") != number or pr.get("state") != "open":
             raise Refuse(f"#{number} is not the open queued pull request")
         check_scope(files)
-        return f"cua-driver-rs release PR #{number} in the merge queue (the tag release gate runs the lanes)"
+        return f"cua-driver-rs release PR #{number} in the merge queue"
 
     if event == "push":
         after = env.get("PUSH_AFTER", "")
         files = compare_one_commit(api, repo, env.get("PUSH_BEFORE", ""), after)
-        pulls = api(f"repos/{repo}/commits/{after}/pulls")
-        if not isinstance(pulls, list) or len(pulls) != 1:
-            count = len(pulls) if isinstance(pulls, list) else "unreadable"
-            raise Refuse(f"{after[:12]} is associated with {count} pull requests, not exactly one")
-        number = _get(pulls[0], "number")
-        if not isinstance(number, int) or isinstance(number, bool):
-            raise Refuse("associated pull request has no number")
-        pr = _dict(api(f"repos/{repo}/pulls/{number}"), "pull request")
-        check_provenance(pr, repo, frozenset({PENDING, TAGGED}))
-        if pr.get("number") != number or pr.get("merged") is not True:
-            raise Refuse(f"#{number} is not merged")
-        if pr.get("merge_commit_sha") != after:
-            raise Refuse(f"#{number} merge commit is {pr.get('merge_commit_sha')!r}, not {after}")
+        number = merged_release_pr(api, repo, after)
         check_scope(files)
-        return f"cua-driver-rs release commit of #{number} (the tag release gate runs the lanes)"
+        return f"cua-driver-rs release commit of #{number}"
 
     raise Refuse(f"event {event!r} never skips")
 

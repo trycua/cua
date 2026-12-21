@@ -525,11 +525,7 @@ async fn requests(
     let registry = desktop.filter(|d| d.registry.is_some());
     let mut observed =
         desktop.is_none() || registry.is_some_and(|d| matches!(d.registry, Some(Registry::Cli)));
-    let mut guard = {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(80));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval
-    };
+    let mut guard = cua_driver_core::desktop_state::desktop().subscribe();
     let metadata = |req: &Request, id, viewer: &mut preview::Viewer, busy, era| {
         let streaming = viewer.streaming();
         let reply = answer(req, id, viewer, &tools, desktop, busy, era);
@@ -553,11 +549,16 @@ async fn requests(
         let message = tokio::select! {
             biased;
             message = incoming => message?,
-            windows = async {
-                guard.tick().await;
-                live.windows(&mut Journal::new(0)).await
+            _ = async {
+                if let Some((_, camera)) = live.ready() {
+                    tokio::select! {
+                        _ = guard.structure_changed(std::time::Duration::from_millis(80)) => {}
+                        _ = camera.wait_for_end() => {}
+                    }
+                }
             }, if check => {
                 let Some((view, camera)) = live.ready() else { continue };
+                let windows = live.windows(&mut Journal::new(0)).await;
                 let reason = if !windows.is_ok_and(|w| super::stable(&live.windows, &w, view.window)) {
                     "structure"
                 } else if camera.ended() {
@@ -667,6 +668,7 @@ async fn requests(
         // Keep the journal outside the future. On stop, drop the
         // in-flight call first, then revoke the target before writing
         // any response (even to a client that stopped reading).
+        let mut closed = false;
         let outcome = {
             let running = async {
                 #[cfg(feature = "experimental-realtime")]
@@ -698,7 +700,10 @@ async fn requests(
                 tokio::select! {
                     biased;
                     message = rx.recv() => {
-                        let Some(message) = message else {return Ok(())};
+                        let Some(message) = message else {
+                            closed = true;
+                            break Err(None);
+                        };
                         match admit(out, &mut protocol, message, Some(&id))? {
                             Dispatch::Cancel => break Err(None),
                             Dispatch::Stop(stop) => break Err(Some(stop)),
@@ -718,6 +723,15 @@ async fn requests(
             Ok(reply) => reply,
             Err(stop) => {
                 live.stop().await;
+                // Dropping the request revoked further input. A native
+                // worker may still own a button release and a focus loan.
+                let cleanup = cua_driver_core::desktop_state::desktop()
+                    .drain_cancelled()
+                    .await;
+                if let Err(error) = &cleanup {
+                    log.fail(error.to_string());
+                    tracing::warn!(%error, "desktop cleanup after cancellation");
+                }
                 out.epoch(0);
                 // A cancelled call gets no reply.
                 if let Some(stop) = stop {
@@ -745,14 +759,17 @@ async fn requests(
                     } else {
                         json!({"content":[text(message)]})
                     };
-                    let reply = Response::ok(stop.id, payload);
+                    let reply = match cleanup {
+                        Ok(()) => Response::ok(stop.id, payload),
+                        Err(error) => Response::error(stop.id, -32000, error.to_string()),
+                    };
                     out.send(mcp_wire::finish_response(
                         stop.era,
                         &stop.request.method,
                         reply,
                     ))?;
                 }
-                if desktop.is_none() {
+                if closed || live.scoped || desktop.is_none() {
                     return Ok(());
                 }
                 continue;

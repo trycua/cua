@@ -760,6 +760,7 @@ impl<'a> Locator<'a> {
         let deadline = (started + timeout).min(self.deadline);
         let mut misses = 0;
         loop {
+            let before = crate::desktop_state::desktop().snapshot();
             let read_started = Instant::now();
             let attempt = self.find_once(window, element).await;
             match attempt {
@@ -779,7 +780,9 @@ impl<'a> Locator<'a> {
                         return Err(miss);
                     };
                     misses += 1;
-                    tokio::time::sleep(pause).await;
+                    crate::desktop_state::desktop()
+                        .changed_since(before, pause)
+                        .await;
                 }
             }
         }
@@ -895,6 +898,7 @@ impl<'a> Locator<'a> {
         let deadline = (started + check.timeout).min(self.deadline);
         let mut misses = 0;
         loop {
+            let before = crate::desktop_state::desktop().snapshot();
             let read_started = Instant::now();
             let outcome = self.check_once(check, &window_spec, started).await;
             match outcome {
@@ -915,7 +919,9 @@ impl<'a> Locator<'a> {
                         return Err(miss);
                     };
                     misses += 1;
-                    tokio::time::sleep(pause).await;
+                    crate::desktop_state::desktop()
+                        .changed_since(before, pause)
+                        .await;
                 }
             }
         }

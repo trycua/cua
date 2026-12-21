@@ -704,7 +704,7 @@ impl GetBrowserStateTool {
                 opaque continuation. Never performs setup: a browser that is not \
                 attached yet refuses with browser_consent_required or \
                 browser_requires_setup, and detail.next_call names the browser_prepare call \
-                that attaches it. Use this route for any web page in Chrome, Edge or Brave; \
+                that attaches it. Use this route for any web page in Chrome, Edge, Brave or Dia; \
                 desktop pointer tools move the user's pointer."
                 .into(),
             input_schema: json!({
@@ -1122,7 +1122,7 @@ impl BrowserPrepareTool {
         let def = ToolDef {
             name: "browser_prepare".into(),
             description: "Attach the browser tools to a browser. For a page in the user's \
-                running Chrome, Edge or Brave, call it once with pid, window_id, session and \
+                running Chrome, Edge, Brave or Dia (macOS), call it once with pid, window_id, session and \
                 strategy {\"kind\":\"existing_profile\"} when get_browser_state refuses with \
                 browser_consent_required or browser_requires_setup; then call \
                 get_browser_state again and act with browser_click, browser_type or \
@@ -4082,7 +4082,9 @@ mod tests {
                 !matches!(pid, 3 | 4),
                 "unsupported browser engines must refuse before native-window probing"
             );
-            use crate::browser::types::{NativeOwnershipMethod, NativeOwnershipProof, Rect};
+            use crate::browser::types::{
+                NativeOwnershipMethod, NativeOwnershipProof, NativeTitleShape, Rect,
+            };
             Ok(NativeWindowInfo {
                 pid,
                 window_id,
@@ -4094,6 +4096,7 @@ mod tests {
                     owner_pid: pid,
                     detail: None,
                 },
+                title_shape: NativeTitleShape::Full,
             })
         }
 
@@ -5266,6 +5269,39 @@ mod tests {
             prepare_isolated(&engine, &session, &owner, json!({ "mode": "isolated_new" })).await;
         assert_eq!(owned["lifecycle"]["owner"], "session");
         crate::session::end_session(&session);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_idle_implicit_transport_session_keeps_a_live_sessions_browser() {
+        use crate::session::{
+            activate_session, end_sessions_for_owner, evict_idle_with_prefix, SessionClientKind,
+            SessionEndReason, SessionTransport,
+        };
+        let engine = launching_engine();
+        let (session, owner) = start_lifecycle_session(None);
+        // A call without a `session` starts an episode keyed by the transport.
+        activate_session(
+            &owner,
+            None,
+            &owner,
+            true,
+            SessionTransport::McpStdio,
+            SessionClientKind::Mcp,
+        )
+        .unwrap();
+        let prepared =
+            prepare_isolated(&engine, &session, &owner, json!({ "mode": "isolated_new" })).await;
+        let pid = prepared["prepared_pid"].as_i64().expect("prepared pid");
+
+        assert_eq!(
+            evict_idle_with_prefix(Duration::ZERO, &owner),
+            vec![owner.clone()]
+        );
+        assert!(engine.is_driver_owned_pid_for_session(&session, pid).await);
+
+        end_sessions_for_owner(&owner, SessionEndReason::ProcessExit);
+        assert!(!engine.is_driver_owned_pid_for_session(&session, pid).await);
     }
 
     #[cfg(unix)]

@@ -208,157 +208,6 @@ pub(crate) fn is_session_lifecycle_tool(tool_name: &str) -> bool {
     matches!(tool_name, "start_session" | "end_session")
 }
 
-fn history_control_response(
-    registry: &crate::sdk_adapter::SdkAdapter,
-    request: &DaemonRequest,
-    trusted_cli_request: bool,
-) -> DaemonResponse {
-    if !trusted_cli_request
-        || request.client_kind != Some(cua_driver_core::daemon::DaemonClientKind::Cli)
-        || request.observation_origin != Some(ToolObservationOrigin::Direct)
-    {
-        return DaemonResponse::err("history_control_requires_local_cli", 77);
-    }
-    let operation = request
-        .args
-        .as_ref()
-        .and_then(|value| value.get("operation"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("status");
-    let Some(history) = registry.history() else {
-        return if operation == "status" {
-            DaemonResponse::ok(serde_json::json!({
-                "supported": cfg!(any(
-                    target_os = "macos",
-                    target_os = "windows",
-                    target_os = "linux"
-                )),
-                "admitted": false,
-                "enabled": false,
-                "paused": false,
-                "encrypted": true,
-                "health": "not_admitted"
-            }))
-        } else {
-            DaemonResponse::err("history_preview_not_admitted", 77)
-        };
-    };
-    let result: Result<serde_json::Value, cua_driver_core::history::HistoryError> = match operation
-    {
-        "status" => serde_json::to_value(history.status()).map_err(|_| {
-            cua_driver_core::history::HistoryError::new(
-                cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-            )
-        }),
-        "enable" => history.enable().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "disable" => history.disable().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "pause" => history.pause().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "resume" => history.resume().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "flush" => history.flush().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "delete" => history.delete_all().and_then(|status| {
-            serde_json::to_value(status).map_err(|_| {
-                cua_driver_core::history::HistoryError::new(
-                    cua_driver_core::history::HistoryHealthCategory::StorageCorrupt,
-                )
-            })
-        }),
-        "list" | "show" => {
-            let args = request.args.as_ref().unwrap_or(&serde_json::Value::Null);
-            let sequence = (operation == "show")
-                .then(|| args.get("sequence").and_then(serde_json::Value::as_u64))
-                .flatten();
-            let limit = if operation == "show" {
-                Some(1)
-            } else {
-                args.get("limit")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|value| value as usize)
-            };
-            history
-                .query(
-                    cua_driver_core::history::HistoryQuery {
-                        limit,
-                        session_id: None,
-                        since_sequence: sequence,
-                        until_sequence: sequence,
-                    },
-                    cua_driver_core::history::HistoryAccessOperation::LocalCli,
-                )
-                .map(|events| serde_json::json!({"events": events, "metadata_only": true}))
-        }
-        _ => return DaemonResponse::err("unknown_history_operation", 64),
-    };
-    match result {
-        Ok(value) => DaemonResponse::ok(value),
-        Err(error) => DaemonResponse::err(error.code(), 1),
-    }
-}
-
-async fn history_control_response_async(
-    registry: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
-    request: DaemonRequest,
-    trusted_cli_request: bool,
-) -> DaemonResponse {
-    // Native credential stores are synchronous at this boundary. Linux's
-    // Secret Service adapter may drive its own async runtime internally, which
-    // must not be entered from a Tokio request worker. Keep key creation,
-    // deletion, and encrypted-store I/O off the daemon's async executor on all
-    // platforms so one control request cannot stall unrelated clients.
-    tokio::task::spawn_blocking(move || {
-        history_control_response(&registry, &request, trusted_cli_request)
-    })
-    .await
-    .unwrap_or_else(|error| {
-        DaemonResponse::err(format!("history_control_worker_failed: {error}"), 1)
-    })
-}
-
-fn history_relaunch_state_response(
-    request: &DaemonRequest,
-    trusted_cli_request: bool,
-) -> DaemonResponse {
-    if !trusted_cli_request
-        || request.client_kind != Some(cua_driver_core::daemon::DaemonClientKind::Cli)
-        || request.observation_origin != Some(ToolObservationOrigin::Direct)
-    {
-        return DaemonResponse::err("history_relaunch_state_requires_local_cli", 77);
-    }
-    DaemonResponse::ok(
-        serde_json::to_value(crate::history_runtime::daemon_launch_state())
-            .expect("daemon launch state is serializable"),
-    )
-}
-
 // ── Paths ─────────────────────────────────────────────────────────────────────
 
 /// Returns the platform default socket/pipe path.
@@ -462,15 +311,7 @@ pub(crate) async fn invoke_daemon_tool(
     }
     let observation_transport = daemon_observation_transport(&req);
     let direct_client_kind = req.client_kind;
-    let raw_name = req.name.as_deref().unwrap_or("").to_owned();
-    let tool_name = if raw_name == "type_text_chars" {
-        eprintln!(
-            "[cua-driver-rs] deprecated tool name 'type_text_chars' — use 'type_text' instead."
-        );
-        "type_text".to_owned()
-    } else {
-        raw_name
-    };
+    let tool_name = req.name.unwrap_or_default();
     let known_tool = sdk.is_known_tool(&tool_name);
     let mut args = req
         .args
@@ -923,70 +764,6 @@ fn authenticate_embedded_host_connection(stream: &tokio::net::UnixStream) -> any
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn history_cli_executable_path(
-    stream: &tokio::net::UnixStream,
-) -> anyhow::Result<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStringExt as _;
-
-    let peer_pid = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read history control peer credentials: {error}"))?
-        .pid()
-        .ok_or_else(|| anyhow::anyhow!("history control peer PID is unavailable"))?;
-    let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let length =
-        unsafe { libc::proc_pidpath(peer_pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    if length <= 0 {
-        anyhow::bail!("history control peer executable path is unavailable");
-    }
-    let path_length = buffer[..length as usize]
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(length as usize);
-    buffer.truncate(path_length);
-    Ok(std::path::PathBuf::from(std::ffi::OsString::from_vec(
-        buffer,
-    )))
-}
-
-#[cfg(target_os = "linux")]
-fn history_cli_executable_path(
-    stream: &tokio::net::UnixStream,
-) -> anyhow::Result<std::path::PathBuf> {
-    let peer_pid = stream
-        .peer_cred()
-        .map_err(|error| anyhow::anyhow!("read history control peer credentials: {error}"))?
-        .pid()
-        .ok_or_else(|| anyhow::anyhow!("history control peer PID is unavailable"))?;
-    std::fs::read_link(format!("/proc/{peer_pid}/exe"))
-        .map_err(|error| anyhow::anyhow!("history control peer executable is unavailable: {error}"))
-}
-
-fn history_cli_authentication_path(
-    method: &str,
-    executable_path: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    if !matches!(method, "history_control" | "history_relaunch_state") {
-        return None;
-    }
-    executable_path.map(std::path::Path::to_path_buf)
-}
-
-async fn authenticate_history_cli_request(
-    method: &str,
-    executable_path: Option<&std::path::Path>,
-) -> bool {
-    let Some(executable_path) = history_cli_authentication_path(method, executable_path) else {
-        return false;
-    };
-    tokio::task::spawn_blocking(move || {
-        crate::history_runtime::verify_history_cli_executable_path(&executable_path).is_ok()
-    })
-    .await
-    .unwrap_or(false)
-}
-
 fn service_authorization_status(trusted_host_connection: bool) -> serde_json::Value {
     let mut status = cua_driver_core::authorization::status_json_with_provider(None);
     if trusted_host_connection {
@@ -1015,10 +792,7 @@ fn service_authorization_status(trusted_host_connection: bool) -> serde_json::Va
 
 #[cfg(all(test, unix))]
 mod peer_authentication_tests {
-    use super::{
-        authenticate_unix_peer, authenticate_unix_uid, history_cli_authentication_path,
-        history_relaunch_state_response, shutdown_response, DaemonRequest, ToolObservationOrigin,
-    };
+    use super::{authenticate_unix_peer, authenticate_unix_uid, shutdown_response, DaemonRequest};
 
     #[tokio::test]
     async fn same_user_unix_peer_is_accepted() {
@@ -1031,46 +805,6 @@ mod peer_authentication_tests {
     fn foreign_unix_uid_is_rejected_before_request_parsing() {
         let error = authenticate_unix_uid(501, 502).unwrap_err();
         assert!(error.to_string().contains("reject Unix peer uid 502"));
-    }
-
-    #[test]
-    fn only_history_methods_select_the_peer_for_authentication() {
-        let path = std::path::Path::new("/installed/cua-driver");
-        for method in [
-            "list",
-            "metadata",
-            "authorization_status",
-            "call",
-            "shutdown",
-        ] {
-            assert_eq!(history_cli_authentication_path(method, Some(path)), None);
-        }
-        for method in ["history_control", "history_relaunch_state"] {
-            assert_eq!(
-                history_cli_authentication_path(method, Some(path)).as_deref(),
-                Some(path)
-            );
-            assert_eq!(history_cli_authentication_path(method, None), None);
-        }
-    }
-
-    #[test]
-    fn forged_cli_metadata_does_not_authenticate_history_control() {
-        let request = DaemonRequest {
-            method: "history_relaunch_state".to_owned(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: Some(ToolObservationOrigin::Direct),
-            client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
-        };
-        let response = history_relaunch_state_response(&request, false);
-        assert!(!response.ok);
-        assert_eq!(
-            response.error.as_deref(),
-            Some("history_relaunch_state_requires_local_cli")
-        );
-        assert!(history_relaunch_state_response(&request, true).ok);
     }
 
     fn shutdown_request(expected_pid: serde_json::Value) -> DaemonRequest {
@@ -1110,14 +844,12 @@ mod peer_authentication_tests {
 
 type Shutdown = std::sync::Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>;
 
-/// Both listeners verify OS credentials before spawning this task. The
-/// optional host and history credentials confer separate privileges.
+/// Both listeners verify OS credentials before spawning this task.
 async fn authenticated_connection(
     reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
     mut writer: lanes::ServerWriter,
     reg: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
     trusted_host_connection: bool,
-    history_cli_executable_path: Option<std::path::PathBuf>,
     shutdown: Shutdown,
     trusted_resume_registry: TrustedResumeRegistry,
 ) {
@@ -1149,10 +881,6 @@ async fn authenticated_connection(
                 continue;
             }
         };
-
-        let trusted_history_cli_request =
-            authenticate_history_cli_request(&req.method, history_cli_executable_path.as_deref())
-                .await;
 
         let fresh = control_session_id.is_none() && trusted_session.is_none();
         let response = match req.method.as_str() {
@@ -1199,9 +927,6 @@ async fn authenticated_connection(
                 }
             }
             "metadata" => daemon_metadata_response(&reg),
-            "history_relaunch_state" => {
-                history_relaunch_state_response(&req, trusted_history_cli_request)
-            }
             "shutdown" | "shutdown_if_pid" => {
                 let (resp, should_shutdown) = shutdown_response(&req);
                 if should_shutdown {
@@ -1222,9 +947,6 @@ async fn authenticated_connection(
             }
             "authorization_status" => {
                 DaemonResponse::ok(service_authorization_status(trusted_host_connection))
-            }
-            "history_control" => {
-                history_control_response_async(reg.clone(), req, trusted_history_cli_request).await
             }
             "revoke_authorization" => {
                 let args = req.args.as_ref().unwrap_or(&serde_json::Value::Null);
@@ -1512,11 +1234,10 @@ async fn serve_claimed_socket(
                 }
                 let trusted_host_connection =
                     authenticate_embedded_host_connection(&stream).is_ok();
-                let history_cli_executable_path = history_cli_executable_path(&stream).ok();
                 let (reader, writer) = stream.into_split();
                 connection_tasks.spawn(authenticated_connection(
                     reader, writer, sdk.clone(), trusted_host_connection,
-                    history_cli_executable_path, shutdown_tx.clone(), trusted_resume_registry.clone(),
+                    shutdown_tx.clone(), trusted_resume_registry.clone(),
                 ));
             }
             _ = &mut shutdown_rx => {
@@ -1803,13 +1524,10 @@ async fn serve_claimed_socket(
                         expected_host_process_id,
                         client_process_id,
                     );
-                let history_cli_executable_path =
-                    client_process_id.and_then(platform_windows::history::process_executable_path);
-
                 let (reader, writer) = tokio::io::split(server);
                 connection_tasks.spawn(authenticated_connection(
                     reader, writer, sdk.clone(), trusted_host_connection,
-                    history_cli_executable_path, shutdown_tx.clone(), trusted_resume_registry.clone(),
+                    shutdown_tx.clone(), trusted_resume_registry.clone(),
                 ));
             }
             _ = &mut shutdown_rx => {
@@ -3185,7 +2903,6 @@ mod gate_tests {
                 },
                 host_owns_permission_ux: false,
                 host_bundle_id: None,
-                claude_code_compatibility: false,
                 prepare_desktop_environment: false,
                 register_host_tools: Some(register_probe),
                 authorization_host: None,
@@ -3433,7 +3150,6 @@ mod gate_tests {
                 },
                 host_owns_permission_ux: false,
                 host_bundle_id: None,
-                claude_code_compatibility: false,
                 prepare_desktop_environment: false,
                 register_host_tools: Some(register_probe),
                 authorization_host: None,
@@ -3563,7 +3279,6 @@ mod gate_tests {
                 },
                 host_owns_permission_ux: false,
                 host_bundle_id: None,
-                claude_code_compatibility: false,
                 prepare_desktop_environment: false,
                 register_host_tools: Some(register_probe),
                 authorization_host: None,
@@ -3903,7 +3618,6 @@ mod permission_gate_tests {
             ttl_seconds: 60,
             idle_ttl_seconds: 30,
             capability_manifest_path: None,
-            bounded_manifest_path: None,
         };
         // The `trusted_session_call` arm calls this bound session directly.
         let connection = bind_trusted_connection(&sdk, options, "trusted-pending".into())
@@ -4044,7 +3758,6 @@ mod permission_gate_tests {
                     ttl_seconds: 60,
                     idle_ttl_seconds: 30,
                     capability_manifest_path: None,
-                    bounded_manifest_path: None,
                 })
                 .unwrap(),
             ),
@@ -4154,7 +3867,6 @@ mod trusted_resume_tests {
                 ttl_seconds: 60,
                 idle_ttl_seconds: 30,
                 capability_manifest_path: None,
-                bounded_manifest_path: None,
             },
             transport_session: transport_session.into(),
             expires_at,

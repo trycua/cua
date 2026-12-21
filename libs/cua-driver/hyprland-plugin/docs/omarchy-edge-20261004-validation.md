@@ -62,7 +62,7 @@ Disclosed setup and harness issues:
 
 - The first production smoke stopped as `inspection_only` because no separate foreground window was active.
 - The first attempt in a cold session, and the first after the reboot, failed the smoke's 10-second `git status` provenance check before any input. That check is slow on the guest's partial clone. A warm rerun passed.
-- The native runner needed an unlocked Secret Service keyring, as the hosted lanes use, and the sentinel `no_anim` rule from the test-harness guide.
+- The native runner used an unlocked Secret Service keyring and the sentinel `no_anim` rule from the test-harness guide.
 - The background smoke also used the Inkscape `no_initial_focus` fixture rule.
 
 No assertion was changed. Evidence archives are retained privately:

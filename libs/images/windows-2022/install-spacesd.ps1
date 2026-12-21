@@ -77,7 +77,7 @@ foreach ($rule in @(
 # Cua Driver policy variables the base sets (start-spacesd.ps1 clears the
 # user and session layers for cua-spacesd).
 foreach ($scope in "User", "Machine") {
-  foreach ($name in "CUA_DRIVER_POLICY_FILE", "CUA_DRIVER_MANAGED_POLICY_FILE", "CUA_DRIVER_SESSION_POLICY_FILE") {
+  foreach ($name in "CUA_DRIVER_POLICY_FILE", "CUA_DRIVER_MANAGED_POLICY_FILE", "CUA_DRIVER_CAPABILITY_MANIFEST_FILE", "CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED") {
     $value = [Environment]::GetEnvironmentVariable($name, $scope)
     if ($value) { Write-Output "base sets $scope $name=$value" }
   }

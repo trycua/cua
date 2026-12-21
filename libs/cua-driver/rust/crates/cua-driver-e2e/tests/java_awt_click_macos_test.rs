@@ -290,10 +290,7 @@ fn launch(label: &str) -> Option<JavaFixture> {
         .find_window(pid, &title)
         .expect("find Java AWT fixture window");
     let session = format!("{label}-session");
-    let started = driver.call(
-        "start_session",
-        json!({ "session": session, "capture_scope": "window" }),
-    );
+    let started = driver.call("start_session", json!({ "session": session }));
     assert!(!started.is_error(), "start_session: {}", started.text());
 
     Some(JavaFixture {

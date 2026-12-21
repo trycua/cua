@@ -1,4 +1,4 @@
-"""The Cua Driver desktop E2E has a quick PR lane and a full lane after merge and at release.
+"""The Cua Driver desktop E2E has an opt-in quick PR lane and a full lane after merge and at release.
 
 Run: python3 .github/scripts/tests/test_cua_driver_e2e_quick_lane.py
 """
@@ -41,7 +41,7 @@ class QuickLane(unittest.TestCase):
         self.assertEqual(files("seq 300"), [])
         self.assertEqual(len(files("seq 299")), 299)
 
-    def test_release_gate_still_runs_every_lane_on_the_tag_sha(self):
+    def test_release_gate_fallback_still_runs_every_lane_on_the_tag_sha(self):
         for wf in ("e2e-rust-linux.yml", "e2e-rust-windows.yml", "e2e-rust-macos.yml", "e2e-rust-standalone-browsers.yml"):
             self.assertIn(f"uses: ./.github/workflows/{wf}", CD)
         for name in ("e2e-linux", "e2e-windows", "e2e-macos", "e2e-standalone-browsers"):
@@ -102,6 +102,8 @@ def merged_pr(**over):
 
 def compare(files, commits=1, status="ahead"):
     return {"status": status, "ahead_by": commits, "total_commits": commits,
+            "base_commit": {"sha": BEFORE}, "merge_base_commit": {"sha": BEFORE},
+            "commits": [{"sha": AFTER}], "behind_by": 0,
             "files": [{"filename": f} for f in files]}
 
 
@@ -166,6 +168,22 @@ def base_pr(event):
 
 
 class ReleasePleaseSkip(unittest.TestCase):
+    def test_refresh_while_reading_files_cannot_authorize_an_old_head(self):
+        for field in ("head", "base", "labels"):
+            responses = world("pull_request")
+            pr = responses[f"repos/{REPO}/pulls/{PR}"]
+
+            def api(path):
+                if "/files?" in path:
+                    if field == "labels":
+                        pr["labels"].append({"name": "e2e-gate"})
+                    else:
+                        pr[field]["sha"] = "4" * 40
+                return copy.deepcopy(responses[path])
+
+            with self.subTest(field=field), self.assertRaises(skipper.Refuse):
+                skipper.decide(env_for("pull_request"), api)
+
     def test_a_real_cua_driver_rs_release_skips_on_every_event(self):
         for event in EVENTS:
             self.assertEqual(verdict(event), "skip", event)
@@ -212,12 +230,17 @@ class ReleasePleaseSkip(unittest.TestCase):
         # 300 files or more: the list may be cut off, even when every name repeats a release file.
         big = [RELEASE[i % len(RELEASE)] for i in range(300)]
         for event in EVENTS:
-            for files in ([], no_version, big):
+            for files in ([], no_version, big, RELEASE + [skipper.VERSION_FILE]):
                 pr = base_pr(event)(changed_files=len(files))
                 self.assertEqual(verdict(event, files=files, pr=pr), "run", (event, len(files)))
         # A PR whose file pages disagree with its own count.
         self.assertEqual(verdict("pull_request", pr=release_pr(changed_files=len(RELEASE) + 1)), "run")
         self.assertEqual(verdict("pull_request", pr=release_pr(changed_files=None)), "run")
+
+    def test_a_release_filename_cannot_hide_a_moved_source_file(self):
+        with self.assertRaises(skipper.Refuse):
+            skipper._filenames([{"filename": skipper.VERSION_FILE, "previous_filename":
+                                 "libs/cua-driver/rust/crates/platform-windows/src/input.rs"}], "rename")
 
     def test_api_errors_run(self):
         paths = {
@@ -280,6 +303,16 @@ class ReleasePleaseSkip(unittest.TestCase):
         self.assertEqual(verdict("merge_group", commits=2), "run")
         self.assertEqual(verdict("merge_group", pr=release_pr(state="closed")), "run")
 
+    def test_queue_and_push_require_a_complete_comparison_of_the_event_commits(self):
+        for change in ({"behind_by": 1}, {"merge_base_commit": {"sha": PR_HEAD}},
+                       {"base_commit": {"sha": PR_HEAD}}, {"commits": []},
+                       {"commits": [{"sha": PR_HEAD}]}, {"commits": [{"sha": AFTER}] * 2}):
+            with self.subTest(change=change), self.assertRaises(skipper.Refuse):
+                skipper.compare_one_commit(lambda _: {**compare(RELEASE), **change}, REPO, BEFORE, AFTER)
+        for base in (AFTER, BEFORE[:7], BEFORE + "\n"):
+            with self.assertRaises(skipper.Refuse):
+                skipper.compare_one_commit(lambda _: compare(RELEASE), REPO, base, AFTER)
+
     def test_push_identity(self):
         self.assertEqual(verdict("push", env={"PUSH_BEFORE": "0" * 40}), "run")
         self.assertEqual(verdict("push", env={"PUSH_BEFORE": ""}), "run")
@@ -288,6 +321,7 @@ class ReleasePleaseSkip(unittest.TestCase):
         self.assertEqual(verdict("push", pulls=[{"number": PR}, {"number": PR + 1}]), "run")
         self.assertEqual(verdict("push", pulls=[{"number": str(PR)}]), "run")
         self.assertEqual(verdict("push", pr=merged_pr(merged=False)), "run")
+        self.assertEqual(verdict("push", pr=merged_pr(state="open")), "run")
         self.assertEqual(verdict("push", pr=merged_pr(merge_commit_sha="6" * 40)), "run")
         self.assertEqual(verdict("push", pr=merged_pr(base={"ref": "dev"})), "run")
         self.assertEqual(verdict("pull_request", env={"EVENT": "schedule"}), "run")
@@ -326,16 +360,17 @@ if body is None:
     sys.exit(1)
 if jq is None:
     print(json.dumps(body))
-elif jq == ".files[].filename":
-    print("\\n".join(f["filename"] for f in body["files"]))
-elif jq == ".[].filename":
-    print("\\n".join(f["filename"] for f in body))
+elif jq in (".files[] | .filename, (.previous_filename // empty)", ".[] | .filename, (.previous_filename // empty)"):
+    for f in body["files"] if jq.startswith(".files") else body:
+        print(f["filename"])
+        if "previous_filename" in f:
+            print(f["previous_filename"])
 else:
     sys.exit(f"unsupported jq {jq}")
 """
 
 
-def run_decide(event, responses, *, cwd=ROOT):
+def run_decide(event, responses, *, cwd=ROOT, script=None, **extra):
     """Run the workflow's decide step with a `gh` stub that answers from `responses`."""
     with tempfile.TemporaryDirectory() as d:
         fixtures = Path(d) / "responses.json"
@@ -347,23 +382,202 @@ def run_decide(event, responses, *, cwd=ROOT):
         out.touch()
         env = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(out),
                "GITHUB_REF_NAME": "main", "GH_STUB_RESPONSES": str(fixtures), "PR_DRAFT": "false",
-               "PR_LABELS": "[]", **env_for(event)}
-        res = subprocess.run(["bash", "-c", decide_step_script()], cwd=cwd, env=env, capture_output=True, text=True)
+               "PR_LABELS": "[]", **env_for(event), **extra}
+        res = subprocess.run(["bash", "-c", script or decide_step_script()], cwd=cwd, env=env, capture_output=True, text=True)
         assert res.returncode == 0, res.stderr
         return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+class MetadataOnlyPR(unittest.TestCase):
+    def test_only_verified_metadata_can_skip(self):
+        import yaml
+        workflow = yaml.safe_load((WF / "ci-driver-release-pr.yml").read_text())
+        job = workflow["jobs"]["identify"]
+        self.assertIn("github.event_name == 'pull_request'", job["if"])
+        self.assertIn(skipper.RELEASE_BRANCH, job["if"])
+        self.assertIn("head.repo.full_name == github.repository", job["if"])
+        checkout, check = job["steps"]
+        self.assertEqual(checkout["with"]["ref"], "${{ github.event.pull_request.base.sha }}")
+        self.assertEqual(checkout["with"]["sparse-checkout"], "/.github/scripts/cua_driver_release_pr_skip.py")
+        self.assertEqual(check["env"]["PR_HEAD_SHA"], "${{ github.event.pull_request.head.sha }}")
+        self.assertEqual(check["env"]["PR_NUMBER"], "${{ github.event.pull_request.number }}")
+
+        def may_skip(responses, **kwargs):
+            return run_decide("pull_request", responses, script=check["run"], **kwargs).get("metadata_only") == "true"
+
+        valid = world("pull_request")
+        self.assertTrue(may_skip(valid))
+        self.assertFalse(may_skip(valid, PR_HEAD_SHA="4" * 40))
+        self.assertFalse(may_skip({}))
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(may_skip(valid, cwd=d))
+        for pr in (release_pr(user={"login": "other"}), release_pr(draft=True),
+                   release_pr(changed_files=len(RELEASE) + 1), release_pr(labels=[]),
+                   release_pr(labels=[{"name": "autorelease: pending"}, {"name": "e2e-gate"}])):
+            self.assertFalse(may_skip(world("pull_request", pr=pr)))
+        for path in ("docs/content/docs/cua-driver/reference/a.mdx", "scripts/docs-generators/runner.ts",
+                     "libs/cua-spacesd/crates/cua-oidc/Dockerfile", "tests/e2e/local-runtimes/tests/oci_any.rs",
+                     ".github/workflows/ci-driver-release-pr.yml", "libs/cua-driver/rust/crates/cua-driver/src/main.rs"):
+            self.assertFalse(may_skip(world("pull_request", files=RELEASE + [path],
+                                            pr=release_pr(changed_files=len(RELEASE) + 1))), path)
+
+    def test_only_selected_heavy_pr_work_is_gated(self):
+        import yaml
+        expected = {
+            "ci-check-docs.yml": ["scope", "check-docs-sync"],
+            "ci-cua-oci-spacesd.yml": ["static"],
+            "ci-platform-linux-portability.yml": ["platform-linux-off-linux"],
+            "ci-test-scripts.yml": ["macos-uninstall", "windows-uninstall"],
+            "ci-cua-oidc.yml": ["postgres-and-kms", "image"],
+            "ci-cua-driver-quick.yml": ["focused"],
+        }
+        call = "./.github/workflows/ci-driver-release-pr.yml"
+        self.assertEqual({path.name for path in WF.glob("*.yml") if call in path.read_text()}, set(expected))
+        for name, lanes in expected.items():
+            jobs = yaml.safe_load((WF / name).read_text())["jobs"]
+            self.assertEqual(jobs["driver-release"]["uses"], call)
+            for key in lanes:
+                self.assertIn("driver-release", jobs[key]["needs"])
+                self.assertIn("needs.driver-release.outputs.metadata_only != 'true'", jobs[key]["if"])
+                # Ordinary PRs and pushes have a skipped identification job.
+                self.assertRegex(jobs[key]["if"], r"!cancelled\(\)|always\(\)")
+            if name == "ci-check-docs.yml":
+                self.assertIn("needs.scope.result == 'success'", jobs["native-reference"]["if"])
+            if name == "ci-cua-oci-spacesd.yml":
+                self.assertIn("needs.static.result == 'success'", jobs["containers"]["if"])
+            if name == "ci-test-scripts.yml":
+                test = jobs["test"]
+                self.assertIn("driver-release", test["needs"])
+                steps = {step.get("name"): step for step in test["steps"]}
+                self.assertIn("metadata_only != 'true'", steps["Run tests"]["if"])
+                self.assertIn("metadata_only == 'true'", steps["Check driver release wiring"]["if"])
+                self.assertNotIn("if", steps["Preview component release behavior offline"])
+
+
+class PlatformGate(unittest.TestCase):
+    def test_pr_desktop_checks_require_the_label_even_for_gated_or_unknown_paths(self):
+        for platform in ("linux", "windows", "macos", "all", ""):
+            for draft in ("true", "false"):
+                with self.subTest(platform=platform, draft=draft):
+                    params = dict(PLATFORM=platform, PR_DRAFT=draft, DRIVER_GATED="true")
+                    out = run_decide("pull_request", {}, PR_LABELS='["other"]', **params)
+                    self.assertEqual((out["run"], out["mode"]), ("false", "pr"))
+                    self.assertIn("deferred to merge queue", out["reason"])
+                    out = run_decide("pull_request", {}, PR_LABELS='["other","e2e-gate"]', **params)
+                    self.assertEqual((out["run"], out["lanes"], out["platform"]), ("true", "quick", "all"))
+        self.assertEqual(run_decide("pull_request", {})["run"], "false")
+        self.assertEqual(run_decide("pull_request", world("pull_request"))["run"], "false")
+
+    def test_platform_selection_applies_only_in_the_queue(self):
+        for event in ("merge_group", "push"):
+            for platform in ("linux", "windows", "macos"):
+                path = f"libs/cua-driver/rust/crates/platform-{platform}/src/input.rs"
+                out = run_decide(event, world(event, files=[path]), PLATFORM=platform)
+                self.assertEqual(out["run"], "true")
+                self.assertEqual(out["platform"], "all" if event == "push" or platform == "macos" else platform)
+                self.assertEqual(out["lanes"], "full" if event == "push" else "queue")
+
+    def test_full_runs_and_rename_fallbacks(self):
+        for event in ("schedule", "workflow_dispatch"):
+            out = run_decide(event, {})
+            self.assertEqual((out["run"], out["lanes"], out["platform"]), ("true", "full", "all"))
+        responses = world("push", files=["docs/moved.md"])
+        responses[f"repos/{REPO}/compare/{BEFORE}...{AFTER}"]["files"][0]["previous_filename"] = (
+            "libs/cua-driver/rust/crates/cua-driver-core/src/input.rs"
+        )
+        self.assertEqual(run_decide("push", responses)["run"], "true")
+
+    def test_only_an_explicit_trusted_path_decision_skips_unrelated_changes(self):
+        # An API list that omits a source path cannot narrow the Git decision.
+        responses = world("merge_group", files=["docs/readme.md"])
+        for gated in ("", "true", "unknown", "false"):
+            out = run_decide("merge_group", responses, DRIVER_GATED=gated)
+            self.assertEqual(out["run"], "false" if gated == "false" else "true")
+        out = run_decide("merge_group", responses, DRIVER_GATED="false", DRIVER_PROOF="true")
+        self.assertEqual((out["run"], out["lanes"], out["platform"]), ("true", "verify", "linux"))
+
+    def test_broadening_windows_keeps_tauri_and_restores_the_linux_proof(self):
+        import yaml
+        out = run_decide("pull_request", {}, PLATFORM="windows", PR_LABELS='["e2e-gate"]')
+        self.assertEqual((out["platform"], out["lanes"]), ("all", "quick"))
+        jobs = yaml.safe_load(GATE)["jobs"]
+        self.assertIn("needs.quick.outputs.driver_platform == 'windows' && 'electron,tauri'",
+                      jobs["windows"]["with"]["harness_filter"])
+        proof = jobs["linux"]["with"]["verify_skill"]
+        linux = yaml.safe_load((WF / "e2e-rust-linux.yml").read_text())
+        self.assertEqual(set(linux[True]), {"workflow_call", "workflow_dispatch"})
+        self.assertNotIn("quick", linux["jobs"])
+        self.assertIn("inputs.verify_skill", linux["jobs"]["verify-skill"]["if"])
+        self.assertTrue(linux[True]["workflow_call"]["inputs"]["ref"]["required"])
+        self.assertEqual(jobs["linux"]["with"]["ref"], "${{ github.sha }}")
+        self.assertIn("needs.decide.outputs.lanes == 'quick'", proof)
+        self.assertIn("needs.quick.outputs.driver_proof == 'true'", proof)
+        self.assertIn("needs.decide.outputs.lanes == 'verify' && 'verify'", jobs["linux"]["with"]["lane"])
+        for lane in ("macos", "browsers"):
+            self.assertIn("needs.decide.outputs.lanes == 'full'", jobs[lane]["if"])
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", jobs["macos-pr"]["if"])
+
+    def test_mac_dispatch_cannot_reuse_a_live_smoke_for_the_same_head(self):
+        import yaml
+        mac = yaml.safe_load((WF / "e2e-rust-macos.yml").read_text())
+        self.assertIn("inputs.mode == 'hosted' && inputs.quick && format('Hosted quick {0}', inputs.source_sha)",
+                      mac["run-name"])
+        dispatch = yaml.safe_load(GATE)["jobs"]["macos-pr"]["steps"][0]["run"]
+        self.assertIn(r'.headSha==\"$HEAD_SHA\" and .displayTitle==\"Hosted quick $HEAD_SHA\"', dispatch)
+
+    def test_deferred_pr_has_a_successful_result_and_no_desktop_jobs(self):
+        import yaml
+        jobs = yaml.safe_load(GATE)["jobs"]
+        for name in ("linux", "windows", "macos", "macos-pr", "browsers"):
+            self.assertIn("needs.decide.outputs.run == 'true'", jobs[name]["if"])
+        result = jobs["result"]
+        self.assertEqual(result["name"], "E2E gate / result")
+        self.assertIn("always()", result["if"])
+        for decide, expected in (("success", 0), ("failure", 1), ("skipped", 1)):
+            env = dict(os.environ, EVENT="pull_request", DECIDE=decide, RUN="false", GITHUB_STEP_SUMMARY=os.devnull)
+            rc = subprocess.run(["bash", "-c", result["steps"][0]["run"]], env=env, capture_output=True).returncode
+            self.assertEqual(rc, expected)
+
+    def test_result_rejects_missing_required_lanes_and_unexpected_failures(self):
+        import yaml
+        script = yaml.safe_load(GATE)["jobs"]["result"]["steps"][0]["run"]
+        for event, size, platform, required in (
+            ("merge_group", "verify", "linux", ["quick", "linux"]),
+            ("merge_group", "queue", "linux", ["quick", "linux"]),
+            ("pull_request", "quick", "all", ["quick", "linux", "windows", "macos-pr"]),
+            ("merge_group", "queue", "windows", ["quick", "windows"]),
+            ("merge_group", "queue", "all", ["quick", "linux", "windows"]),
+            ("push", "full", "all", ["linux", "windows", "macos", "browsers"]),
+            ("schedule", "full", "all", ["linux", "windows", "macos", "browsers"]),
+        ):
+            lanes = {key: {"result": "success" if key in required else "skipped"}
+                     for key in ("linux", "windows", "quick", "macos", "macos-pr", "browsers")}
+
+            def check():
+                env = dict(os.environ, EVENT=event, LANES_SIZE=size, PLATFORM=platform, SAME_REPO="true",
+                           DECIDE="success", RUN="true", LANES=json.dumps(lanes), GITHUB_STEP_SUMMARY=os.devnull)
+                return subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
+
+            self.assertEqual(check(), 0, (event, platform))
+            for lane in required:
+                lanes[lane]["result"] = "skipped"
+                self.assertNotEqual(check(), 0, (event, platform, lane))
+                lanes[lane]["result"] = "success"
+            lanes["browsers"]["result"] = "failure"
+            self.assertNotEqual(check(), 0)
 
 
 class ReleasePleaseSkipInTheWorkflow(unittest.TestCase):
     def test_the_decide_step_skips_only_a_real_cua_driver_rs_release(self):
         mode = {"pull_request": "pr", "merge_group": "queue", "push": "post-merge"}
-        for event in EVENTS:
+        for event in ("merge_group", "push"):
             out = run_decide(event, world(event))
             self.assertEqual((out["run"], out["mode"]), ("false", mode[event]), (event, out))
             self.assertIn(f"#{PR}", out["reason"])
 
     def test_the_decide_step_runs_the_lanes_for_lookalikes(self):
         rs = RELEASE + ["libs/cua-driver/rust/crates/platform-macos/src/tools/type_text.rs"]
-        for event in EVENTS:
+        for event in ("merge_group", "push"):
             pr = base_pr(event)
 
             def head(ref=skipper.RELEASE_BRANCH, repo={"full_name": REPO}):
@@ -396,7 +610,7 @@ class ReleasePleaseSkipInTheWorkflow(unittest.TestCase):
         self.assertNotIn("release-please--branches--*", decide)
         self.assertNotIn("@tsv", decide)
         self.assertNotIn("IFS=$'\\t'", decide)
-        self.assertEqual(decide.count("if reason=$(release_skip); then"), 3)
+        self.assertEqual(decide.count("if reason=$(release_skip); then"), 2)
 
 
 if __name__ == "__main__":

@@ -113,7 +113,6 @@ pub enum Scope {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverRoute {
-    CaptureScopeGate,
     AxRead,
     WindowState,
     UiaInvoke,
@@ -307,6 +306,7 @@ pub enum RefusalCode {
     BringToFrontExactWindowUnverified,
     BackgroundUnavailable,
     BackgroundOccluded,
+    TargetOccluded,
     BackgroundUipiBlocked,
     BrowserRouteUnavailable,
     BrowserRequiresSetup,
@@ -335,6 +335,7 @@ impl RefusalCode {
             }
             "background_unavailable" => Some(Self::BackgroundUnavailable),
             "background_occluded" => Some(Self::BackgroundOccluded),
+            "target_occluded" => Some(Self::TargetOccluded),
             "background_uipi_blocked" => Some(Self::BackgroundUipiBlocked),
             "browser_route_unavailable" => Some(Self::BrowserRouteUnavailable),
             "browser_requires_setup" => Some(Self::BrowserRequiresSetup),
@@ -1138,8 +1139,11 @@ pub fn recording_evidence(recording_dir: Option<&Path>) -> Evidence {
         });
     let artifact_dir = PathBuf::from("recordings").join(relative_dir);
     let path = |name: &str| artifact_dir.join(name).to_string_lossy().replace('\\', "/");
+    let video = read_json_value(&recording_dir.join("trajectory.json")).map_or(true, |manifest| {
+        manifest["behavior_video"]["requested"] != false
+    });
     Evidence {
-        video: Some(path("recording.mp4")),
+        video: video.then(|| path("recording.mp4")),
         trajectory: Some(path("trajectory.json")),
         screenshot: None,
         log: None,
@@ -1192,6 +1196,32 @@ pub fn validate_catalog(
     declarations: &[CaseSpec],
     results: &[CaseResult],
     artifact_root: Option<&Path>,
+    require_video: bool,
+) -> Result<ValidationSummary, Vec<String>> {
+    validate_catalog_evidence(
+        declarations,
+        results,
+        artifact_root,
+        require_video,
+        require_video,
+    )
+}
+
+/// Validate every trajectory, including state, screenshots and action truth.
+/// Video is additionally required for every row that requested a clip.
+pub fn validate_trajectory_catalog(
+    declarations: &[CaseSpec],
+    results: &[CaseResult],
+    artifact_root: Option<&Path>,
+) -> Result<ValidationSummary, Vec<String>> {
+    validate_catalog_evidence(declarations, results, artifact_root, true, false)
+}
+
+fn validate_catalog_evidence(
+    declarations: &[CaseSpec],
+    results: &[CaseResult],
+    artifact_root: Option<&Path>,
+    require_trajectory: bool,
     require_video: bool,
 ) -> Result<ValidationSummary, Vec<String>> {
     let mut errors = Vec::new();
@@ -1268,7 +1298,10 @@ pub fn validate_catalog(
             }
         }
 
-        if require_video {
+        let check_video = require_video
+            || result.evidence.video.is_some()
+            || cell_id == "window-agent-cursor-first-actions-video";
+        if require_trajectory && check_video {
             let Some(video) = result.evidence.video.as_deref() else {
                 errors.push(format!("missing video evidence: {cell_id}"));
                 continue;
@@ -1286,12 +1319,13 @@ pub fn validate_catalog(
                 }
             }
         }
-        if require_video {
+        if require_trajectory {
             match (artifact_root, recording_directory(&result.evidence)) {
                 (Some(root), Some(relative_dir)) => {
                     validate_turn_evidence(
                         &root.join(relative_dir),
                         cell_id,
+                        check_video,
                         case_requires_action_turn(&result.case),
                         result.observed_behavior,
                         &mut errors,
@@ -1365,7 +1399,7 @@ impl CatalogPolicy {
 fn case_requires_action_turn(case: &CaseSpec) -> bool {
     !matches!(
         case.driver_route,
-        DriverRoute::CaptureScopeGate | DriverRoute::AxRead | DriverRoute::WindowState
+        DriverRoute::AxRead | DriverRoute::WindowState
     ) && case.action != "screenshot"
 }
 
@@ -1380,6 +1414,7 @@ fn recording_directory(evidence: &Evidence) -> Option<&Path> {
 fn validate_turn_evidence(
     recording_dir: &Path,
     cell_id: &str,
+    check_video: bool,
     require_turn: bool,
     observed_behavior: ObservedBehavior,
     errors: &mut Vec<String>,
@@ -1389,6 +1424,11 @@ fn validate_turn_evidence(
     match read_json_value(&trajectory) {
         Ok(manifest) => {
             state_disabled = manifest["accessibility_tree"] == "disabled";
+            if (manifest["behavior_video"]["requested"] != false) != check_video {
+                errors.push(format!(
+                    "trajectory video requirement mismatch for {cell_id}"
+                ));
+            }
             if manifest["behavior_video"]["status"] != "finalized" {
                 errors.push(format!(
                     "behavioral video phase is not finalized for {cell_id}: {}",
@@ -1401,7 +1441,8 @@ fn validate_turn_evidence(
             if !matches!(
                 (started, baseline, finalized),
                 (Some(started), Some(baseline), Some(finalized))
-                    if baseline.saturating_sub(started) >= 250 && finalized >= baseline
+                    if baseline >= started && finalized >= baseline
+                        && (!check_video || baseline - started >= 250)
             ) {
                 errors.push(format!(
                     "behavioral video boundary timestamps are invalid for {cell_id}"
@@ -2809,6 +2850,26 @@ mod tests {
     }
 
     #[test]
+    fn trajectory_only_still_requires_per_turn_evidence_and_explicit_video_policy() {
+        let (root, case, mut result, turn) = complete_turn_fixture();
+        let dir = turn.parent().unwrap();
+        std::fs::remove_file(dir.join("recording.mp4")).unwrap();
+        result.evidence.video = None;
+        let cases = &[case];
+        let rows = &[result];
+        assert!(super::validate_trajectory_catalog(cases, rows, Some(root.path())).is_err());
+        let file = dir.join("trajectory.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        manifest["behavior_video"]["requested"] = false.into();
+        manifest["behavior_video"]["baseline_ready_at_unix_ms"] = 100.into();
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        super::validate_trajectory_catalog(cases, rows, Some(root.path())).unwrap();
+        assert!(validate_catalog(cases, rows, Some(root.path()), true).is_err());
+        std::fs::remove_file(turn.join("action.json")).unwrap();
+        assert!(super::validate_trajectory_catalog(cases, rows, Some(root.path())).is_err());
+    }
+
+    #[test]
     fn validator_rejects_unreached_behavior_video_boundary() {
         let (root, case, result, turn) = complete_turn_fixture();
         let recording = turn.parent().expect("turn has recording parent");
@@ -2931,22 +2992,6 @@ mod tests {
         assert!(errors
             .iter()
             .any(|error| error.contains("missing turn evidence")));
-    }
-
-    #[test]
-    fn strict_capture_scope_gate_does_not_invent_an_action_turn() {
-        let case = CaseSpec::delivered(
-            "window-scope-gate",
-            "desktop",
-            "x11",
-            "window_scope_gate",
-            Targeting::Px,
-            Delivery::NotApplicable,
-            Scope::Window,
-            DriverRoute::CaptureScopeGate,
-            vec![OracleKind::Protocol],
-        );
-        assert!(!case_requires_action_turn(&case));
     }
 
     #[test]

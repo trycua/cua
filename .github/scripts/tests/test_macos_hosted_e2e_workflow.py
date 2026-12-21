@@ -243,23 +243,18 @@ def test_hosted_macos_lanes_use_in_repo_sccache_without_pr_writes() -> None:
     assert "uses: ./.github/actions/rust-cache" in workflow
     assert "uses: ./.github/actions/rust-cache-save" in workflow
     assert "Swatinem/rust-cache" not in workflow
-    # Browser shards build release test binaries and the other shards build
-    # debug ones, so each profile has its own family and one writer.
+    # The two parallel producers own the existing release and debug families.
+    assert "part: [driver, tests]" in workflow
+    assert workflow.count("shared-key: cua-driver-macos-e2e-") == 1
     assert (
         "shared-key: cua-driver-macos-e2e-"
-        "${{ matrix.shard.lane == 'browser' && 'browser' || 'desktop' }}"
+        "${{ matrix.part == 'driver' && 'browser' || 'desktop' }}"
     ) in workflow
     assert (
         "save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha"
-        " && inputs.mode != 'live'"
-        " && (matrix.shard.name == 'shared-electron-wkwebview'"
-        " || matrix.shard.name == 'browser-chrome') }}"
+        " && !inputs.quick }}"
     ) in workflow
-    full = _matrix_shards()["full"]
-    writers = {"shared-electron-wkwebview": "desktop", "browser-chrome": "browser"}
-    for name, family in writers.items():
-        shard = next(shard for shard in full if shard["name"] == name)
-        assert ("browser" if shard["lane"] == "browser" else "desktop") == family
+    assert "inputs.mode != 'live' && inputs.source_sha == github.sha" in workflow
 
 
 def test_hosted_macos_full_matrix_shards_browser_and_shared_lanes_in_parallel() -> None:
@@ -269,8 +264,8 @@ def test_hosted_macos_full_matrix_shards_browser_and_shared_lanes_in_parallel() 
         '"name":"shared-tauri"',
         '"name":"native"',
         '"name":"capture"',
-        '"name":"browser-chrome"',
-        '"name":"browser-edge"',
+        '"name":"browser-chrome-first"',
+        '"name":"browser-edge-first"',
         '"name":"browser-helium"',
     ):
         assert shard in workflow

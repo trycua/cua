@@ -2384,8 +2384,7 @@ pub fn host_cursor_config() -> cursor_overlay::CursorConfig {
 /// available while nothing renders.
 #[cfg(target_os = "macos")]
 fn platform_registry() -> Result<ToolRegistry, ProviderError> {
-    let registry =
-        platform_macos::register_tools_with_cursor(host_cursor_config(), false, false, None);
+    let registry = platform_macos::register_tools_with_cursor(host_cursor_config(), false, None);
     // System cursor shape reporting is independent of the agent-cursor
     // overlay: a remote viewer wants the I-beam even when Cua draws no cursor
     // of its own. It needs only a Window Server session, so it is gated on
@@ -2403,7 +2402,7 @@ fn platform_registry() -> Result<ToolRegistry, ProviderError> {
 /// thread to pump it).
 #[cfg(target_os = "windows")]
 fn platform_registry() -> Result<ToolRegistry, ProviderError> {
-    let registry = platform_windows::register_tools_with_cursor(host_cursor_config(), false);
+    let registry = platform_windows::register_tools_with_cursor(host_cursor_config());
     mark_overlay_ready();
     Ok(registry)
 }
@@ -2421,7 +2420,7 @@ fn platform_registry() -> Result<ToolRegistry, ProviderError> {
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         config.enabled = false;
     }
-    let registry = platform_linux::register_tools_with_cursor(config, false);
+    let registry = platform_linux::register_tools_with_cursor(config);
     mark_overlay_ready();
     Ok(registry)
 }

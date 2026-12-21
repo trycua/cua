@@ -28,9 +28,7 @@ impl PageBackend for LinuxPageBackend {
     async fn get_text(&self, pid: i32, window_id: u64) -> anyhow::Result<PageReadResult> {
         let pid_u = pid as u32;
         let xid = window_id;
-        let result = tokio::task::spawn_blocking(move || crate::atspi::walk_tree(pid_u, xid, None))
-            .await
-            .map_err(|e| anyhow::anyhow!("AT-SPI walk task failed: {e}"))?;
+        let result = window_tree(pid_u, xid).await?;
         Ok(PageReadResult::text(extract_text_from_markdown(
             &result.tree_markdown,
         )))
@@ -46,9 +44,7 @@ impl PageBackend for LinuxPageBackend {
         let pid_u = pid as u32;
         let xid = window_id;
         let selector = css_selector.to_owned();
-        let result = tokio::task::spawn_blocking(move || crate::atspi::walk_tree(pid_u, xid, None))
-            .await
-            .map_err(|e| anyhow::anyhow!("AT-SPI walk task failed: {e}"))?;
+        let result = window_tree(pid_u, xid).await?;
 
         if selector.contains("[data-") {
             anyhow::bail!(
@@ -106,6 +102,18 @@ impl PageBackend for LinuxPageBackend {
     }
 }
 
+/// The window's tree, or an error when it was withheld: that is not an empty
+/// page.
+async fn window_tree(pid: u32, xid: u64) -> anyhow::Result<crate::atspi::AtspiTreeResult> {
+    let tree = tokio::task::spawn_blocking(move || crate::atspi::walk_tree(pid, xid, None))
+        .await
+        .map_err(|e| anyhow::anyhow!("AT-SPI walk task failed: {e}"))?;
+    if let Some(reason) = tree.withheld() {
+        anyhow::bail!("{reason}");
+    }
+    Ok(tree)
+}
+
 /// Map common CSS selectors to AT-SPI role names. Returns `None` for `*` or
 /// unrecognised selectors (caller treats `None` as "no role filter").
 fn role_for_selector(sel: &str) -> Option<String> {
@@ -148,4 +156,25 @@ fn extract_text_from_markdown(md: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_withheld_tree_is_an_error_and_not_an_empty_page() {
+        let popup = crate::wayland::kwin_capture::register_popup("page-popup", "main");
+        let page = LinuxPageBackend::new();
+        let errors = [
+            page.get_text(i32::MAX, popup).await.err(),
+            page.query_dom(i32::MAX, popup, "*", &[]).await.err(),
+        ];
+        for error in errors {
+            assert!(error
+                .unwrap()
+                .to_string()
+                .starts_with("atspi_window_unscoped:"));
+        }
+    }
 }

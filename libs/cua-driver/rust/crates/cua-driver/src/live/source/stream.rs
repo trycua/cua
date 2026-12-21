@@ -38,7 +38,7 @@ async fn acquire_owner(owner: &Semaphore) -> Result<tokio::sync::SemaphorePermit
 
 pub struct WindowWatch {
     stop: mpsc::SyncSender<()>,
-    frames: watch::Receiver<u64>,
+    ended: oneshot::Receiver<()>,
 }
 
 impl Drop for WindowWatch {
@@ -48,18 +48,24 @@ impl Drop for WindowWatch {
 }
 
 impl WindowWatch {
-    pub async fn open(pid: u32, window: u64) -> Result<Self> {
+    pub async fn open(
+        pid: u32,
+        window: u64,
+        paint: cua_driver_core::desktop_state::Repaint,
+        frames: &mut watch::Receiver<u64>,
+    ) -> Result<Self> {
         let owner = acquire_owner(&OWNER).await?;
         let (stop, exit) = mpsc::sync_channel(1);
-        let (paint, frames) = watch::channel(0);
+        let (finish, ended) = oneshot::channel();
         let (ready, start) = oneshot::channel();
-        let mut worker = Self {
+        let worker = Self {
             stop: stop.clone(),
-            frames,
+            ended,
         };
         std::thread::Builder::new()
             .name("cua-live-window".into())
             .spawn(move || {
+                let _finish = finish;
                 let _owner = owner;
                 let mut surface = match platform::subscribe(pid, window, paint, stop, &ready) {
                     Ok(surface) => surface,
@@ -86,24 +92,15 @@ impl WindowWatch {
             .await
             .context("start timed out")?
             .context("worker exited during startup")?;
-        tokio::time::timeout(Duration::from_secs(2), worker.frames.changed())
+        tokio::time::timeout(Duration::from_secs(2), frames.changed())
             .await
             .context("no usable frame arrived")?
             .context("stream ended before the first frame")?;
         Ok(worker)
     }
 
-    pub async fn run(mut self, pulse: watch::Sender<u64>) -> Result<()> {
-        pulse.send_replace(*self.frames.borrow_and_update());
-        loop {
-            tokio::select! {
-                _ = pulse.closed() => return Ok(()),
-                change = self.frames.changed() => {
-                    change?;
-                    pulse.send_replace(*self.frames.borrow_and_update());
-                }
-            }
-        }
+    pub async fn run(mut self) {
+        let _ = (&mut self.ended).await;
     }
 }
 

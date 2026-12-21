@@ -59,9 +59,7 @@ motion effect (the halo stays).
 
 The cursor never draws action marks. Whatever the agent does (click, type,
 press keys, scroll, drag, open a menu), it stays the plain arrow, and custom
-themes paint only their `idle` animation. The old `cursor.marks` setting is
-retired: it is still accepted so existing configs and callers keep working,
-but it does nothing.
+themes paint only their `idle` animation.
 
 The badge below the pointer follows the `cursor.badges` setting, which applies
 to every cursor at once:

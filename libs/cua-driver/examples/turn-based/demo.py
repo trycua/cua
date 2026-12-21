@@ -59,7 +59,7 @@ async def exercise(client, fixture, updates):
     await no_preview()
     assert await command("0 Continue") == "armed"
     initial = await turn()
-    assert "Current view 1" in initial and "Background delivery" in initial
+    assert "Current view 1" in initial and "Windows: " in initial
     parent = latest["window"]
     first = await preview()
     # Simulate inference while the app changes independently of the client.
@@ -99,7 +99,9 @@ async def exercise(client, fixture, updates):
     assert [f["sequence"] for f in frames] == [
         int(n) for n in re.findall(r"Historical preview #(\d+)", report)
     ]
-    print(re.search(r"Live: .*", report).group())
+    history = timeline["history"]
+    assert "Windows: " not in report and "Live: " not in report
+    print(f"{history['samples']} samples, {history['new_frames']} new frames.")
     await turn("stale or missing view", view=3, actions=[{"click": 0}])
     assert latest["view"] == 5 and latest["window"] == parent
     await turn(
@@ -217,9 +219,9 @@ async def interrupt(client, fixture, supervised):
     messages = [c["text"] for c in data["content"]]
     assert messages[-1] == "Stopped. Check earlier actions before retrying."
     # Stop can race the failed expectation's receipt, including during capture.
-    steps = [message for message in messages if message.startswith("Action ")]
+    steps = [message for message in messages if re.match(r"^\d+\. ", message)]
     assert 1 <= len(steps) <= counts["attempted"]
-    assert all(line.startswith(f"Action {i}: ") for i, line in enumerate(steps, 1))
+    assert all(line.startswith(f"{i}. ") for i, line in enumerate(steps, 1))
     assert counts["missing_receipt"] == (len(steps) < counts["attempted"])
     trace = counts["timeline"]["steps"]
     assert len(trace) == counts["attempted"] and trace[0]["ok"]

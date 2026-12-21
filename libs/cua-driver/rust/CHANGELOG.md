@@ -1,5 +1,98 @@
 # Changelog
 
+## [0.82.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.82.0...cua-driver-rs-v0.82.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **cua-driver:** match the macOS Chromium consent sheet in any language ([#9909](https://github.com/trycua/cua/issues/9909)) ([472ceb6](https://github.com/trycua/cua/commit/472ceb69296065600488a8af78abf2636297419a))
+
+## [0.82.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.81.2...cua-driver-rs-v0.82.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903))
+
+### Features
+
+* **cua-driver:** attach to an approved existing Dia profile on macOS ([#8955](https://github.com/trycua/cua/issues/8955)) ([a7847fb](https://github.com/trycua/cua/commit/a7847fb4214f81a7b5645e74106cb0c2abe60579))
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903)) ([cac33bb](https://github.com/trycua/cua/commit/cac33bb5539dcc09d25b077e517ff92372b89ab2))
+
+
+### Bug Fixes
+
+* **cua-driver:** guard GTK dialogs and deliver background drags on Xvfb ([#9902](https://github.com/trycua/cua/issues/9902)) ([5483df2](https://github.com/trycua/cua/commit/5483df23c857b504692ead8a023b436c9495803c))
+
+## [0.81.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.81.1...cua-driver-rs-v0.81.2) (2026-12-20)
+
+
+### Performance Improvements
+
+* **cua-driver:** compact live receipts, trim tool prose, and guard batched X11 clicks ([#9890](https://github.com/trycua/cua/issues/9890)) ([1f091ef](https://github.com/trycua/cua/commit/1f091efd1d77708cdcd5af3f1bd338a4728761e4))
+
+## [0.81.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.81.0...cua-driver-rs-v0.81.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cua-driver:** allow Windows background double-click followup when WS_EX_NOACTIVATE keeps prior foreground ([#9883](https://github.com/trycua/cua/issues/9883)) ([fb41144](https://github.com/trycua/cua/commit/fb411446b189ff3e188f78892c146903069080d5))
+* **cua-driver:** report a hosted Windows Store app's own pid from launch_app ([#9885](https://github.com/trycua/cua/issues/9885)) ([11679d2](https://github.com/trycua/cua/commit/11679d283afe61d12e902556f7594cf56a48b0da)), closes [#9427](https://github.com/trycua/cua/issues/9427)
+
+## [0.81.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.80.1...cua-driver-rs-v0.81.0) (2026-12-20)
+
+
+### Features
+
+* **cua-driver:** ship slim single-arch CLI archives and split macOS SDK packages ([#9876](https://github.com/trycua/cua/issues/9876)) ([2d781c4](https://github.com/trycua/cua/commit/2d781c4b1d0f4d299a85b50c54242ae90517a2e4))
+
+
+### Bug Fixes
+
+* **cua-driver:** finish Windows background double-click after target self-activation ([#9867](https://github.com/trycua/cua/issues/9867)) ([5ff4814](https://github.com/trycua/cua/commit/5ff481475cb422eebbf53fe3c54c6582db478a39))
+
+## [0.80.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.80.0...cua-driver-rs-v0.80.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cua-driver:** a macOS desktop click waits for the warped cursor to read at the target, not a fixed 40 ms ([#9696](https://github.com/trycua/cua/issues/9696)) ([f8795a6](https://github.com/trycua/cua/commit/f8795a65eb39343f0ee6b3daadf0ee10883ae985))
+
+## [0.80.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.3...cua-driver-rs-v0.80.0) (2026-12-20)
+
+
+### Features
+
+* **cua-driver:** unify event-driven DesktopState core and cross-OS focus leases ([#9838](https://github.com/trycua/cua/issues/9838)) ([d69e55f](https://github.com/trycua/cua/commit/d69e55fa5e059785edeaf2d5fbad2c88a0dcd551))
+
+## [0.79.3](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.2...cua-driver-rs-v0.79.3) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cua-driver:** activate Chromium radios and scroll page controls by element on Linux ([#9850](https://github.com/trycua/cua/issues/9850)) ([c099751](https://github.com/trycua/cua/commit/c09975187f107d689d60f28a45f023bca5736edd))
+
+## [0.79.2](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.1...cua-driver-rs-v0.79.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cua-driver:** project degraded Win32 dialog controls and read Edit values ([#9849](https://github.com/trycua/cua/issues/9849)) ([2d6f895](https://github.com/trycua/cua/commit/2d6f8959b9f5500d452c023c265fcbbc4c766a78))
+
+## [0.79.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.79.0...cua-driver-rs-v0.79.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **platform-linux:** corroborate residual overlay pixels against earlier backdrops ([#9839](https://github.com/trycua/cua/issues/9839)) ([62cbf17](https://github.com/trycua/cua/commit/62cbf174d7d79b8fce8c684a7a80cadbe3a3b2fb))
+
+## [0.79.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.78.1...cua-driver-rs-v0.79.0) (2026-12-19)
+
+
+### Features
+
+* **cua-driver:** unify local daemon transport with two-lane control stream and shared-memory frame ring ([#9829](https://github.com/trycua/cua/issues/9829)) ([00a34d0](https://github.com/trycua/cua/commit/00a34d0baf6a56c460b29d846f3fdcb7a6a5f2c5))
+
 ## [0.78.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.78.0...cua-driver-rs-v0.78.1) (2026-12-19)
 
 

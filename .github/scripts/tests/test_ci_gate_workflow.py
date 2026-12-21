@@ -346,7 +346,16 @@ def test_quick_stage_is_wired_into_heavy_workflows():
         assert jobs['quick']['uses'] == './.github/workflows/ci-quick.yml', path.name
         # The stage starts on pull requests and merge queue entries (CUA-3856).
         assert 'merge_group' in workflow[True], path.name
-        assert jobs['quick']['if'] == "(github.event_name == 'pull_request' || github.event_name == 'merge_group')"
+        events = "(github.event_name == 'pull_request' || github.event_name == 'merge_group')"
+        if path.name == 'e2e-cua-driver-release-gate.yml':
+            # The gate always reports a result. Its extra preflight only runs
+            # when the event can select desktop work.
+            events = ("github.event_name == 'merge_group' || (github.event_name == 'pull_request' "
+                      "&& contains(github.event.pull_request.labels.*.name, 'e2e-gate'))")
+            assert 'labeled' in workflow[True]['pull_request']['types']
+            assert 'unlabeled' in workflow[True]['pull_request']['types']
+            assert 'always()' in jobs['result']['if']
+        assert jobs['quick']['if'] == events, path.name
         for name, job in jobs.items():
             if name == 'quick':
                 continue

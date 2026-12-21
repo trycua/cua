@@ -463,3 +463,69 @@ def test_expected_outcome_helper(expect: str, status: str, exit_code: int, text:
     )
     assert result.returncode == exit_code
     assert text in result.stdout
+
+
+def _add_darwin_slim_and_arch_archives(root: Path, version: str = VERSION) -> None:
+    for arch in ("arm64", "x86_64"):
+        cli_stage = f"cua-driver-rs-{version}-darwin-{arch}-cli"
+        with tarfile.open(root / f"{cli_stage}.tar.gz", "w:gz") as tar:
+            _add(tar, f"{cli_stage}/CuaDriver.app/Contents/Info.plist", b"<plist/>")
+            _add(tar, f"{cli_stage}/CuaDriver.app/Contents/MacOS/cua-driver")
+            _add(tar, f"{cli_stage}/CuaDriver.app/Contents/MacOS/cua-cursor-theme")
+            _add(tar, f"{cli_stage}/LICENSE", b"MIT")
+            _add(tar, f"{cli_stage}/THIRD_PARTY_NOTICES.md", b"notices")
+        with tarfile.open(root / f"cua-driver-rs-{version}-darwin-{arch}-binary.tar.gz", "w:gz") as tar:
+            for name in STANDALONE_MACHO:
+                _add(tar, name)
+
+
+def _add_windows_slim_archives(root: Path, version: str = VERSION) -> None:
+    for arch in ("x86_64", "arm64"):
+        arch_dir = root / f"cua-driver-rs-windows-{arch}"
+        arch_dir.mkdir(parents=True, exist_ok=True)
+        cli_stage = f"cua-driver-rs-{version}-windows-{arch}-cli"
+        with zipfile.ZipFile(arch_dir / f"{cli_stage}.zip", "w") as bundle:
+            bundle.writestr(f"{cli_stage}/cua-driver.exe", b"MZ")
+            bundle.writestr(f"{cli_stage}/cua-cursor-theme.exe", b"MZ")
+            bundle.writestr(f"{cli_stage}/cua-driver-uia.exe", b"MZ")
+            bundle.writestr(f"{cli_stage}/LICENSE", b"MIT")
+            bundle.writestr(f"{cli_stage}/THIRD_PARTY_NOTICES.md", b"notices")
+
+
+def test_macos_slim_and_single_arch_archives_are_verified(tmp_path: Path) -> None:
+    root = make_darwin_artifacts(tmp_path / "full")
+    _add_darwin_slim_and_arch_archives(root)
+    report = verify_macos(root, VERSION, run=FakeMacTools())
+    assert not report.failures, report.failures
+    # Partial slim set must fail closed.
+    (root / f"cua-driver-rs-{VERSION}-darwin-x86_64-cli.tar.gz").unlink()
+    partial = verify_macos(root, VERSION, run=FakeMacTools())
+    assert any("missing darwin archive" in f and "darwin-x86_64-cli.tar.gz" in f for f in partial.failures)
+
+
+def test_macos_unsigned_slim_app_or_arch_sdk_fails_closed(tmp_path: Path) -> None:
+    root = make_darwin_artifacts(tmp_path / "unsigned")
+    _add_darwin_slim_and_arch_archives(root)
+    unsigned_sdk = verify_macos(
+        root, VERSION, run=FakeMacTools(unsigned_names=("libcua_driver_sdk.dylib",))
+    )
+    assert any("darwin-arm64-binary.tar.gz:libcua_driver_sdk.dylib" in f for f in unsigned_sdk.failures)
+    unsigned_app = verify_macos(root, VERSION, run=FakeMacTools(notarized=False))
+    assert any("darwin-arm64-cli.tar.gz:CuaDriver.app" in f for f in unsigned_app.failures)
+
+
+def test_windows_slim_cli_archives_are_verified(tmp_path: Path) -> None:
+    root = make_windows_artifacts(tmp_path / "win")
+    _add_windows_slim_archives(root)
+    report = verify_windows(root, VERSION, run=FakeAuthenticode())
+    assert not report.failures, report.failures
+    unsigned = verify_windows(
+        root,
+        VERSION,
+        run=FakeAuthenticode({"cua-driver-uia.exe": {"Status": "NotSigned", "StatusMessage": "unsigned"}}),
+    )
+    assert any("windows-x86_64-cli.zip" in f and "cua-driver-uia.exe" in f for f in unsigned.failures)
+    # Partial slim set must fail closed.
+    (root / "cua-driver-rs-windows-arm64" / f"cua-driver-rs-{VERSION}-windows-arm64-cli.zip").unlink()
+    partial = verify_windows(root, VERSION, run=FakeAuthenticode())
+    assert any("missing Windows archive" in f and "windows-arm64-cli.zip" in f for f in partial.failures)

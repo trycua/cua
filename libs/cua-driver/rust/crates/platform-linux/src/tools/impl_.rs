@@ -5164,7 +5164,11 @@ pub(crate) async fn focus_by_pixel(
     }
     // Brief settle so the renderer registers focus before the keystrokes.
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    Ok(())
+    // The click may itself have run an element action that opened a dialog.
+    match keys_refused_while_action_runs(pid, window_id.unwrap_or(0)).await {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
 }
 
 /// Map a keyboard tool's PX focus point into the window-local frame the

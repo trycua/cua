@@ -18,7 +18,8 @@ use super::impl_::{
     desktop_to_window_local, drag_steps, foreground_budget, foreground_hyprland_refusal,
     hyprland_foreground, hyprland_input_result, input_error_result, invalid_pointer_arguments,
     isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, named_session_cursor_key, overlay_glide_to_for,
+    isolated_hyprland_task_error, keys_refused_for_focused_app_while_action_runs,
+    keys_refused_while_action_runs, named_session_cursor_key, overlay_glide_to_for,
     overlay_snap_to_for, parse_mouse_button, press_x11_drag_start, resolve_cursor_key,
     screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
     synthetic_pointer_is_dropped, unavailable_chromium_background,
@@ -236,6 +237,11 @@ impl Tool for DragTool {
             if wayland && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
             }
+            if !modifiers.is_empty() {
+                if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
+                    return refusal;
+                }
+            }
             let path = if wayland { "wayland_desktop" } else { "xtest" };
             let space = match desktop_input_space().await {
                 Ok(space) => space,
@@ -299,6 +305,12 @@ impl Tool for DragTool {
             None => return ToolResult::error("window_id is required on Linux."),
         };
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+        // A foreground drag presses its modifiers as real keys.
+        if delivery.is_foreground() && !modifiers.is_empty() {
+            if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+                return refusal;
+            }
+        }
         let isolated_background = isolated_hyprland_background(delivery);
         let gtk3_drag = !delivery.is_foreground()
             && modifiers.is_empty()
@@ -941,6 +953,45 @@ impl Tool for DragTool {
             ))
             .with_structured(route.structured("background")),
             Err(e) => input_error_result(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod held_app_tests {
+    use super::{DragTool, Tool};
+    use crate::tools::click::ClickTool;
+    use crate::tools::impl_::ToolState;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn a_foreground_gesture_with_modifiers_is_refused_while_an_action_runs() {
+        let pid = u32::MAX - 40;
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        crate::atspi::native::hold_app(pid, async move {
+            let _ = ended.await;
+        });
+        let state = ToolState::new();
+        let click = ClickTool {
+            state: state.clone(),
+        }
+        .invoke(json!({
+            "pid": pid, "window_id": 1, "x": 1, "y": 1,
+            "modifier": ["shift"], "delivery_mode": "foreground",
+        }))
+        .await;
+        let drag = DragTool { state }
+            .invoke(json!({
+                "pid": pid, "window_id": 1, "from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2,
+                "modifier": ["shift"], "delivery_mode": "foreground",
+            }))
+            .await;
+        drop(end);
+        for refused in [click, drag] {
+            assert_eq!(
+                refused.structured_content.unwrap()["code"],
+                "app_running_element_action"
+            );
         }
     }
 }

@@ -1,0 +1,47 @@
+name: "CI: Identify Cua Driver release metadata"
+
+# Only the exact same-repository branch can spend a runner minute here.
+# The branch is a prefilter. Only the base commit's full Release Please
+# provenance, head and changed-file checks authorize skipping work.
+on:
+  workflow_call:
+    outputs:
+      metadata_only:
+        description: "True only for a verified metadata-only cua-driver-rs PR."
+        value: ${{ jobs.identify.outputs.metadata_only }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  identify:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'release-please--branches--main--components--cua-driver-rs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      metadata_only: ${{ steps.check.outputs.metadata_only }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: /.github/scripts/cua_driver_release_pr_skip.py
+          sparse-checkout-cone-mode: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          verdict=$(python3 .github/scripts/cua_driver_release_pr_skip.py) || verdict=""
+          echo "Release check: ${verdict:-not available}"
+          if [[ "$verdict" == "skip: "* && "$verdict" != *$'\n'* ]]; then
+            echo "metadata_only=true" >> "$GITHUB_OUTPUT"
+          fi

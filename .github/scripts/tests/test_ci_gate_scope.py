@@ -404,20 +404,25 @@ def test_driver_path_and_platform_share_the_complete_base_diff(tmp_path, monkeyp
     monkeypatch.setenv('GITHUB_OUTPUT', str(out))
     windows = 'libs/cua-driver/rust/crates/platform-windows/src/input.rs'
     linux = windows.replace('windows', 'linux')
-    for files, platform, gated in [
-        ([windows], 'windows', 'true'),
-        ([windows, linux], 'all', 'true'),  # both sides of a move
-        (['docs/readme.md'] * 3001 + [windows, linux], 'all', 'true'),
-        ([windows, 'docs/moved.md'], 'windows', 'true'),
-        (['docs/readme.md'], 'all', 'false'),
-        (['"quoted"'], 'all', 'true'),
-        ([], 'all', 'true'),
+    for files, platform, gated, proof in [
+        ([windows], 'windows', 'true', 'false'),
+        ([linux], 'linux', 'true', 'true'),
+        ([windows, linux], 'all', 'true', 'true'),  # both sides of a move
+        (['docs/readme.md'] * 3001 + [windows, linux], 'all', 'true', 'true'),
+        ([windows, 'docs/moved.md'], 'windows', 'true', 'false'),
+        (['docs/readme.md'], 'all', 'false', 'false'),
+        (['.cursor/skills/verify-cua-driver/scripts/check-evidence.sh'], 'all', 'false', 'true'),
+        (['libs/cua-driver/python/example.py'], 'all', 'false', 'true'),
+        (['.github/workflows/e2e-rust-linux.yml'], 'all', 'true', 'true'),
+        (['"quoted"'], 'all', 'true', 'false'),
+        ([], 'all', 'true', 'false'),
     ]:
         out.write_text('')
         scope.decide_workflow('e2e-cua-driver-release-gate.yml', files, CFG, GRAPH)
         result = dict(line.split('=', 1) for line in out.read_text().splitlines())
         assert result['driver_platform'] == platform
         assert result['driver_gated'] == gated
+        assert result['driver_proof'] == proof
 
 
 def test_merge_queue_runs_only_the_queue_workflows(tmp_path):

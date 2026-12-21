@@ -95,6 +95,16 @@ KWin::Window *pointerFocus()
     return input && input->pointer() ? input->pointer()->focus() : nullptr;
 }
 
+// KWin routes title-bar events to a decoration instead of a client surface.
+// Accept only the exact armed window's own decoration, never a sibling's.
+bool onTargetDecoration(const KWin::Window *target)
+{
+    auto *input = KWin::input();
+    auto *pointer = input ? input->pointer() : nullptr;
+    return target && pointer && !pointer->focus() && pointer->decoration()
+        && pointer->decoration() == target->decoratedWindow();
+}
+
 struct Arm
 {
     quint64 id = 0;
@@ -127,7 +137,11 @@ public:
         // KWin has already moved the pointer: the gate decides only whether
         // a window other than the target receives the motion.
         return gate(event->device, [&](const KWin::Window *target) {
-            return belongsTo(pointerFocus(), target);
+            auto *ws = KWin::workspace();
+            if (auto *moving = ws ? ws->moveResizeWindow() : nullptr) {
+                return moving == target && !arm->passedButtons.isEmpty();
+            }
+            return belongsTo(pointerFocus(), target) || onTargetDecoration(target);
         });
     }
 
@@ -140,7 +154,7 @@ public:
             &Arm::passedButtons,
             &Arm::droppedButtons,
             [](const KWin::Window *target) {
-                return belongsTo(pointerFocus(), target);
+                return belongsTo(pointerFocus(), target) || onTargetDecoration(target);
             });
     }
 

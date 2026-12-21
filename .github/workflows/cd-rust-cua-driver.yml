@@ -12,9 +12,9 @@ name: "CD: Cua Driver (cross-platform)"
 #
 # Stable releases follow Release Please with no manual publish step. Merging
 # the release pull request creates the `cua-driver-rs-v*` tag and a draft
-# release. That tag push runs this workflow, which builds every artifact, runs
-# the canonical desktop E2E suites against the exact tag SHA, and publishes the
-# draft only when the builds, release checks, and E2E gates all pass.
+# release. This workflow builds every artifact and verifies the full main
+# certification for a metadata-only Release Please merge. Anything else runs
+# every desktop suite at the tag SHA before the draft can be published.
 # Nightly workflow_call runs build candidates and run the same E2E suites
 # against their exact source; the nightly caller publishes only when this
 # whole workflow succeeds. Manual dispatches build candidates only.
@@ -121,7 +121,13 @@ jobs:
   release-attribution-preflight:
     name: release attribution preflight
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write # the rebuild guard must see unpublished drafts
+      issues: read
+      pull-requests: read
     outputs:
+      certified: ${{ steps.certification.outputs.certified }}
       version: ${{ steps.candidate.outputs.version }}
     steps:
       # Release safety (#4109): a run that can publish must produce notarized
@@ -239,6 +245,17 @@ jobs:
             --changelog-addenda release-control/.github/releases/changelog-addenda.json \
             --output "$RUNNER_TEMP/cua-driver-release-manifest.json"
 
+      - name: Verify full main certification for the tagged release
+        id: certification
+        if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != ''))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! timeout 90s python3 release-control/.github/scripts/cua_driver_certification.py tag; then
+            echo "certified=false" >> "$GITHUB_OUTPUT"
+            echo "No verified main certification. Running all desktop lanes at $CERTIFIED_SHA." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   # ── Linux (x86_64 + arm64) ───────────────────────────────────────────────────
   # One matrixed job per Linux target. x86_64 builds on the standard
   # ubuntu-latest host; arm64 builds NATIVELY on GitHub's hosted ARM runner
@@ -341,6 +358,7 @@ jobs:
             echo "apt mirror used: archive.debian.org (snapshot fallback)"
           fi
       - uses: actions/checkout@v4
+        id: source
         with:
           ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}
       - name: Stage nightly artifact version
@@ -385,6 +403,17 @@ jobs:
           node scripts/build-node-runtime.mjs \
             --target "${{ matrix.target }}" \
             --output "rust/target/${{ matrix.target }}/release/cua_driver_node_runtime.node"
+      # Publish only the x86_64 driver to the browser jobs. Bind the
+      # transfer to the actual checkout (including nightly and rebuild SHAs).
+      - name: Share browser driver
+        if: matrix.arch == 'x86_64' && ((((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly')
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: browser-driver-linux-${{ steps.source.outputs.commit }}
+          path: libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-driver
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Package
         working-directory: libs/cua-driver/rust
         run: |
@@ -437,6 +466,7 @@ jobs:
             target: aarch64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
+        id: source
         with:
           ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}
       - name: Stage nightly artifact version
@@ -569,6 +599,17 @@ jobs:
               throw "Unexpected Authenticode signer for ${file}: $($signature.SignerCertificate.Subject)"
             }
           }
+      # Publish only the x86_64 driver to the browser jobs. Bind the
+      # transfer to the actual checkout (including nightly and rebuild SHAs).
+      - name: Share browser driver
+        if: matrix.arch == 'x86_64' && ((((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly')
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: browser-driver-windows-${{ steps.source.outputs.commit }}
+          path: libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-driver.exe
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Package
         working-directory: libs/cua-driver/rust
         shell: pwsh
@@ -1178,9 +1219,35 @@ jobs:
   # would miss an incomplete upload or archive member list.
   verify-release-artifacts:
     name: release artifact contract
-    needs: [build-linux, build-windows, build-macos-universal]
+    # Join both E2E paths in an existing required job. This is the only
+    # place a skipped desktop job can satisfy a release prerequisite.
+    needs: [release-attribution-preflight, build-linux, build-windows, build-macos-universal,
+            e2e-linux, e2e-windows, e2e-macos, build-browser-tests, e2e-standalone-browsers]
+    if: >-
+      !cancelled() && !failure() && needs.release-attribution-preflight.result == 'success' &&
+      needs.build-linux.result == 'success' && needs.build-windows.result == 'success' &&
+      needs.build-macos-universal.result == 'success'
     runs-on: ubuntu-latest
     steps:
+      - name: Require complete desktop evidence
+        env:
+          CAN_PUBLISH: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) }}
+          CHANNEL: ${{ inputs.channel }}
+          CERTIFIED: ${{ needs.release-attribution-preflight.outputs.certified }}
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          [[ "$CAN_PUBLISH" == true || "$CAN_PUBLISH" == false ]] || exit 1
+          expected=success
+          if [[ "$CHANNEL" != nightly && ( "$CAN_PUBLISH" == false || "$CERTIFIED" == true ) ]]; then
+            expected=skipped
+          fi
+          jq -e --arg expected "$expected" '
+            [."e2e-linux", ."e2e-windows", ."e2e-macos", ."build-browser-tests", ."e2e-standalone-browsers"]
+            | all(.result == $expected)' <<< "$JOBS" >/dev/null || {
+              echo "::error::Expected every desktop job to be $expected (main certification: ${CERTIFIED:-none})"
+              exit 1
+            }
       - uses: actions/checkout@v4
         with:
           # Candidate artifacts come from the exact source; the verifier comes
@@ -1275,20 +1342,13 @@ jobs:
         run: npm run verify
 
   # ── Automatic desktop E2E release gate ─────────────────────────────────────
-  # The stable tag push certifies the exact tag SHA with the canonical hosted
-  # desktop suites before `release` may publish. These jobs call the same
-  # workflows maintainers dispatch for pull request evidence. They start after
-  # the attribution preflight and run in parallel with the artifact builds.
-  # Under a tag push, github.sha is the tagged commit; `release` re-verifies
-  # that the published tag resolves to that same SHA. Nightly workflow_call
-  # runs certify their exact source_ref with the same suites. A failed suite
-  # fails this reusable workflow, so the nightly caller's publish job, which
-  # needs this build to succeed, never runs. Manual build-only dispatches have
-  # no channel input and still skip the gate.
+  # Only a positive preflight verdict reuses full E2E on main. Otherwise
+  # certify the actual release SHA alongside packaging. Nightlies always run
+  # every lane on their own source. Build-only dispatches skip desktop E2E.
   e2e-linux:
     name: release gate / Linux E2E
     needs: release-attribution-preflight
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly'
+    if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly'
     permissions:
       actions: read
       contents: read
@@ -1299,7 +1359,7 @@ jobs:
   e2e-windows:
     name: release gate / Windows E2E
     needs: release-attribution-preflight
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly'
+    if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly'
     permissions:
       actions: read
       contents: read
@@ -1310,7 +1370,7 @@ jobs:
   e2e-macos:
     name: release gate / macOS hosted E2E
     needs: release-attribution-preflight
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly'
+    if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly'
     permissions:
       actions: read
       contents: read
@@ -1320,16 +1380,36 @@ jobs:
       source_sha: ${{ inputs.channel == 'nightly' && inputs.source_ref || inputs.rebuild_sha || github.sha }}
       rebuild_of_released_source: ${{ inputs.channel != 'nightly' && inputs.rebuild_sha != '' }}
 
+  # Compile the test and report binaries in parallel with packaging. Linux
+  # needs the shipping portal-input feature, absent from the installer smoke.
+  build-browser-tests:
+    name: release gate / standalone browser tests
+    needs: release-attribution-preflight
+    if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly'
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, windows]
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/e2e-rust-standalone-browser-build.yml
+    with:
+      ref: ${{ inputs.channel == 'nightly' && inputs.source_ref || inputs.rebuild_sha || github.sha }}
+      platform: ${{ matrix.platform }}
+      driver_from_cd: true
+
   e2e-standalone-browsers:
     name: release gate / standalone browser E2E
-    needs: release-attribution-preflight
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly'
+    needs: [release-attribution-preflight, build-linux, build-windows, build-browser-tests]
+    if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly'
     permissions:
       actions: read
       contents: read
     uses: ./.github/workflows/e2e-rust-standalone-browsers.yml
     with:
       ref: ${{ inputs.channel == 'nightly' && inputs.source_ref || inputs.rebuild_sha || github.sha }}
+      from_cd: true
 
   # ── Release signature gate ──────────────────────────────────────────────────
   # Release safety (#4109): verify the exact uploaded archives the way the
@@ -1360,12 +1440,9 @@ jobs:
       verify_windows: true
 
   # ── Release ──────────────────────────────────────────────────────────────────
-  # The stable tag push that Release Please creates publishes its own draft
-  # release. No manual dispatch is involved: `release` runs only on that tag
-  # push and only after every build, release check, and E2E gate succeeds, so
-  # the GitHub release (and therefore the PyPI/npm SDK packages) never becomes
-  # public before that evidence exists. Nightly and manual build-only runs skip
-  # it.
+  # A stable tag or verified rebuild publishes its draft only after every
+  # build, release check and desktop evidence check succeeds. Nightly and
+  # manual build-only runs skip publication.
   # Start the staging smoke for this tag (CUA-1993): trycua/cloud's
   # spaces-staging-smoke workflow runs it and posts the commit status that
   # `staging-gate` waits for. Needs the release app installed on trycua/cloud
@@ -1430,11 +1507,21 @@ jobs:
       - build-hyprland-plugin-source
       - verify-macos-release-signatures
       - verify-windows-release-signatures
-      - e2e-linux
-      - e2e-windows
-      - e2e-macos
-      - e2e-standalone-browsers
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != ''))
+    # A deliberate desktop skip propagates through the needs chain. Check
+    # every direct prerequisite positively here and through installer promotion.
+    if: >-
+      !cancelled() && !failure() &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) &&
+      needs.staging-gate.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      needs.build-macos-universal.result == 'success' &&
+      needs.verify-windows-node-runtime.result == 'success' &&
+      needs.verify-release-artifacts.result == 'success' &&
+      needs.verify-mcp-client-discovery.result == 'success' &&
+      needs.build-hyprland-plugin-source.result == 'success' &&
+      needs.verify-macos-release-signatures.result == 'success' &&
+      needs.verify-windows-release-signatures.result == 'success'
     runs-on: ubuntu-latest
     # id-token: keyless Sigstore bundles for every release asset. The
     # attribution collector reads pull requests and issues.
@@ -1487,7 +1574,7 @@ jobs:
             echo "Checked-out source $SHA does not match $TAG ($TAG_SHA)" >&2
             exit 1
           fi
-          # The E2E gates certified CERTIFIED_SHA (github.sha or rebuild_sha); publish only that exact commit.
+          # Publish only the exact commit covered by the desktop evidence.
           if [[ "$SHA" != "$CERTIFIED_SHA" ]]; then
             echo "$TAG ($SHA) is not the E2E-certified commit ($CERTIFIED_SHA)" >&2
             exit 1
@@ -1753,6 +1840,8 @@ jobs:
   verify-published-signatures:
     name: published release signatures
     needs: release
+    if: >-
+      !cancelled() && !failure() && needs.release.result == 'success'
     uses: ./.github/workflows/cua-driver-release-signatures.yml
     with:
       version: ${{ needs.release.outputs.version }}
@@ -1761,6 +1850,8 @@ jobs:
   verify-published-installers:
     name: published release installers
     needs: release
+    if: >-
+      !cancelled() && !failure() && needs.release.result == 'success'
     uses: ./.github/workflows/ci-cua-driver-installer-compat.yml
     with:
       versions: ${{ needs.release.outputs.version }}
@@ -1768,6 +1859,10 @@ jobs:
   advance-installer-version:
     name: advance public installer version
     needs: [release, verify-published-signatures, verify-published-installers]
+    if: >-
+      !cancelled() && !failure() && needs.release.result == 'success' &&
+      needs.verify-published-signatures.result == 'success' &&
+      needs.verify-published-installers.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:

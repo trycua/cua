@@ -1,14 +1,8 @@
 name: "E2E: Rust Linux interactive"
 
 on:
-  pull_request:
-    paths:
-      - .cursor/skills/verify-cua-driver/**
-      - libs/cua-driver/**
-      - .github/workflows/e2e-rust-linux.yml
-  merge_group:
-  # Stable Cua Driver tag runs call this matrix as a release gate. Keep the
-  # inputs in sync with workflow_dispatch; only `inputs.*` is read below.
+  # The release gate owns PR opt-in and the merge queue, including the
+  # verification proof. A second direct trigger would duplicate desktop work.
   workflow_call:
     inputs:
       ref:
@@ -21,7 +15,7 @@ on:
         type: string
         default: all
       verify_skill:
-        description: "Include the Linux proof when the gate broadens a platform-only PR."
+        description: "Include the Linux verification proof alongside the requested lanes."
         type: boolean
         default: false
       cell_filter:
@@ -87,15 +81,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  quick:
-    name: quick
-    # The release gate already ran quick before calling this workflow.
-    if: inputs.ref == '' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
-    uses: ./.github/workflows/ci-quick.yml
-
   source:
-    needs: quick
-    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
     name: "Resolve exact source"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -117,9 +103,9 @@ jobs:
           echo "sha=${sha,,}" >> "$GITHUB_OUTPUT"
 
   verify-skill:
-    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' && (inputs.verify_skill || inputs.lane == 'verify' || (inputs.lane == '' && needs.quick.outputs.driver_platform != 'windows' && needs.quick.outputs.driver_platform != 'macos')) }}
+    if: inputs.verify_skill || inputs.lane == 'verify'
     name: "Linux / verification skill proof"
-    needs: [quick, source]
+    needs: source
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -167,9 +153,9 @@ jobs:
           retention-days: 14
 
   shared:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'shared') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'shared') }}
     name: "Linux / shared ${{ matrix.shard.name }}"
-    needs: [quick, source]
+    needs: source
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -229,9 +215,9 @@ jobs:
           retention-days: 14
 
   native:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'native') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'native') }}
     name: "Linux / GTK3 + GTK4 native harnesses"
-    needs: [quick, source, installer]
+    needs: [source, installer]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -290,9 +276,9 @@ jobs:
           retention-days: 14
 
   capture:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'capture') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'capture') }}
     name: "Linux / capture and desktop scope"
-    needs: [quick, source, installer]
+    needs: [source, installer]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -351,9 +337,9 @@ jobs:
           retention-days: 14
 
   installer:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'installer') && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'installer') }}
     name: "Linux / install-local.sh smoke"
-    needs: [quick, source]
+    needs: source
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -425,8 +411,8 @@ jobs:
           retention-days: 14
 
   summary:
-    if: ${{ always() && inputs.lane != '' && inputs.lane != 'verify' && needs.quick.outputs.skip != 'true' }}
-    needs: [quick, source, shared, native, capture, installer]
+    if: ${{ always() && inputs.lane != 'verify' }}
+    needs: [source, shared, native, capture, installer]
     name: "Linux / matrix summary"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -537,8 +523,8 @@ jobs:
     # combined with the lane=='all' check this keeps certification fail-closed
     # against both lane failures and diagnostic-lane dispatches. Manual
     # dispatches and release-gate calls certify the same complete matrix.
-    if: ${{ !failure() && !cancelled() && inputs.lane == 'all' && github.event_name != 'merge_group' && github.event_name != 'pull_request' && inputs.harness_filter == '' && inputs.cell_filter == '' && needs.source.result == 'success' && needs.shared.result == 'success' && needs.native.result == 'success' && needs.capture.result == 'success' && needs.installer.result == 'success' && needs.quick.outputs.skip != 'true' }}
-    needs: [quick, source, shared, native, capture, installer]
+    if: ${{ !failure() && !cancelled() && inputs.lane == 'all' && github.event_name != 'merge_group' && github.event_name != 'pull_request' && inputs.harness_filter == '' && inputs.cell_filter == '' && needs.source.result == 'success' && needs.shared.result == 'success' && needs.native.result == 'success' && needs.capture.result == 'success' && needs.installer.result == 'success' }}
+    needs: [source, shared, native, capture, installer]
     name: "Linux / canonical certification"
     runs-on: ubuntu-latest
     timeout-minutes: 10

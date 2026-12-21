@@ -53,11 +53,16 @@ use x11rb::COPY_DEPTH_FROM_PARENT;
 const MENU_GUARD: Duration = Duration::from_millis(220);
 const MAPPING_GUARD: Duration = Duration::from_millis(900);
 const RESTORE_LIMIT: Duration = Duration::from_millis(100);
+/// Fallback poll interval while waiting for an async launcher (e.g. `xdg-open`)
+/// to map its window or move focus. The desktop event stream wakes the wait
+/// earlier whenever X11 publishes property/focus/map events.
+const ASYNC_WAIT_POLL: Duration = Duration::from_millis(25);
 /// Bound on the ancestor / transient walk when attributing a window to a pid.
 const OWNER_WALK_LIMIT: usize = 16;
 
 pub(super) struct Atoms {
     pub(super) net_active_window: u32,
+    net_client_list: u32,
     net_client_list_stacking: u32,
     pub(super) net_wm_pid: u32,
     net_wm_name: u32,
@@ -83,11 +88,13 @@ impl X {
         let root = conn.setup().roots[screen].root;
         // Resolve independent atoms in one round trip.
         let active = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?;
+        let list = conn.intern_atom(false, b"_NET_CLIENT_LIST")?;
         let stack = conn.intern_atom(false, b"_NET_CLIENT_LIST_STACKING")?;
         let pid = conn.intern_atom(false, b"_NET_WM_PID")?;
         let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
         let atoms = Atoms {
             net_active_window: active.reply()?.atom,
+            net_client_list: list.reply()?.atom,
             net_client_list_stacking: stack.reply()?.atom,
             net_wm_pid: pid.reply()?.atom,
             net_wm_name: name.reply()?.atom,
@@ -134,6 +141,17 @@ impl X {
 
     fn client_list(&self) -> Vec<Window> {
         self.window_property(self.root, self.atoms.net_client_list_stacking, u32::MAX)
+    }
+
+    /// Managed toplevels, topmost last when stacking is available. Falls back
+    /// to `_NET_CLIENT_LIST` when `_NET_CLIENT_LIST_STACKING` is absent or
+    /// empty (xfwm4 4.18 omits the stacking list while only one client exists).
+    fn managed_clients(&self) -> Vec<Window> {
+        let stacking = self.client_list();
+        if !stacking.is_empty() {
+            return stacking;
+        }
+        self.window_property(self.root, self.atoms.net_client_list, u32::MAX)
     }
 
     fn stacking_top(&self) -> Option<Window> {
@@ -727,16 +745,43 @@ impl FocusSnapshot {
         let previous_owner = active
             .or_else(|| (core_focus > 1).then_some(core_focus))
             .and_then(|w| x.owner_pid(w));
+        let stacking = x.client_list();
+        let stacking_top = stacking.last().copied().filter(|w| *w != 0);
+        let clients = if stacking.is_empty() {
+            x.window_property(x.root, x.atoms.net_client_list, u32::MAX)
+        } else {
+            stacking
+        }
+        .into_iter()
+        .filter(|w| *w != 0)
+        .collect();
         Self {
             captured: Instant::now(),
             core_focus,
             revert_to,
             active,
-            stacking_top: x.stacking_top(),
+            stacking_top,
             popups: x.mapped_popups().into_iter().collect(),
-            clients: x.client_list().into_iter().collect(),
+            clients,
             previous_owner,
         }
+    }
+
+    /// Expected top of `_NET_CLIENT_LIST_STACKING`. Some WMs (notably xfwm4
+    /// 4.18) omit `_NET_CLIENT_LIST_STACKING` while only one managed window
+    /// exists and start publishing it once a second window maps. When no
+    /// stacking top was published at capture time, fall back to the active
+    /// window so raising it back to the top verifies as restored instead of
+    /// reporting `stacking_top 0x0->0x<prior>`.
+    fn expected_stacking_top(&self) -> Option<Window> {
+        self.stacking_top.or(self.active)
+    }
+
+    /// Whether `top` still matches the captured stacking top (preserving `None`
+    /// when the WM still omits `_NET_CLIENT_LIST_STACKING`, while accepting
+    /// `self.active` once a single-window WM begins publishing it).
+    fn stacking_top_matches(&self, top: Option<Window>) -> bool {
+        top == self.stacking_top || (self.stacking_top.is_none() && top == self.active)
     }
 
     /// What moved since capture. PointerRoot (1) / None (0) focus and a
@@ -744,13 +789,26 @@ impl FocusSnapshot {
     /// are skipped unless `strict`: the foreground restore owes back exactly
     /// the saved focus.
     fn diff(&self, x: &X, strict: bool) -> Vec<String> {
+        self.diff_state(
+            x.core_focus().0,
+            x.active_window(),
+            x.stacking_top(),
+            strict,
+        )
+    }
+
+    fn diff_state(
+        &self,
+        focus: Window,
+        active: Option<Window>,
+        top: Option<Window>,
+        strict: bool,
+    ) -> Vec<String> {
         let mut changes = Vec::new();
-        let (focus, _) = x.core_focus();
         let known = |now: bool, saved: bool| now || (strict && saved);
         if known(focus > 1, self.core_focus > 1) && focus != self.core_focus {
             changes.push(format!("focus 0x{:x}->0x{:x}", self.core_focus, focus));
         }
-        let active = x.active_window();
         if active != self.active && known(active.is_some(), self.active.is_some()) {
             changes.push(format!(
                 "active 0x{:x}->0x{:x}",
@@ -758,11 +816,11 @@ impl FocusSnapshot {
                 active.unwrap_or(0)
             ));
         }
-        let top = x.stacking_top();
-        if top != self.stacking_top && top.is_some() {
+        let expected_top = self.expected_stacking_top();
+        if top != expected_top && top.is_some() {
             changes.push(format!(
                 "stacking_top 0x{:x}->0x{:x}",
-                self.stacking_top.unwrap_or(0),
+                expected_top.unwrap_or(0),
                 top.unwrap_or(0)
             ));
         }
@@ -770,12 +828,22 @@ impl FocusSnapshot {
     }
 
     /// Managed toplevels that were not in the client list at capture time,
-    /// topmost last.
+    /// topmost last when stacking order is published.
     fn new_clients(&self, x: &X) -> Vec<Window> {
-        x.client_list()
+        x.managed_clients()
             .into_iter()
             .filter(|w| *w != 0 && !self.clients.contains(w))
             .collect()
+    }
+
+    /// Whether focus/stacking moved, a new managed toplevel appeared, or the
+    /// prior focus window is no longer viewable.
+    fn activity_observed(&self, x: &X) -> bool {
+        !self.diff(x, false).is_empty()
+            || !self.new_clients(x).is_empty()
+            || self
+                .previous_focus_window()
+                .is_some_and(|w| !x.window_viewable(w))
     }
 
     /// The window the desktop focus sits on now (the WM's active window when
@@ -804,9 +872,42 @@ impl FocusSnapshot {
     }
 
     pub fn restore_if_changed(&self, target_pid: Option<u32>) -> FocusGuardReport {
-        X::open()
-            .map(|x| self.restore_guarded(&x, target_pid, true))
-            .unwrap_or_default()
+        self.restore_if_changed_after(target_pid, Duration::ZERO)
+    }
+
+    /// Like [`Self::restore_if_changed`], but when `wait` is non-zero and a
+    /// prior window held focus, first waits up to `wait` for focus drift, a
+    /// newly mapped managed client, or closure of the prior window before
+    /// restoring. Used after an async launcher (e.g. `xdg-open` under
+    /// XFCE/GNOME/KDE) exits cleanly before the handler window maps.
+    pub(crate) fn restore_if_changed_after(
+        &self,
+        target_pid: Option<u32>,
+        wait: Duration,
+    ) -> FocusGuardReport {
+        let Ok(x) = X::open() else {
+            return FocusGuardReport::default();
+        };
+        if !wait.is_zero() && self.previous_focus_window().is_some() {
+            let _ = events::start();
+            let budget = crate::interaction::operation_deadline(wait)
+                .saturating_duration_since(Instant::now());
+            let seen = std::cell::Cell::new(desktop().snapshot().epoch);
+            wait_for_activity(
+                budget,
+                ASYNC_WAIT_POLL,
+                Instant::now,
+                || {
+                    seen.set(desktop().snapshot().epoch);
+                    self.activity_observed(&x)
+                },
+                |until| {
+                    let epoch = seen.get();
+                    desktop().until(until, |s| (s.epoch > epoch).then_some(()));
+                },
+            );
+        }
+        self.restore_guarded(&x, target_pid, true)
     }
 
     pub(crate) fn restore_after_foreground(
@@ -977,7 +1078,7 @@ impl FocusSnapshot {
         // the focus never left the saved window.
         let wm_only = self.core_focus > 1
             && x.core_focus().0 == self.core_focus
-            && x.stacking_top() == self.stacking_top
+            && self.stacking_top_matches(x.stacking_top())
             && x.active_window() != self.active;
         if !wm_only && self.user_switched(x, new_owner, same_app) {
             report.user_selection = true;
@@ -1197,6 +1298,35 @@ pub fn guarded<T>(
         || worker.run(body),
         |s| s.restore_guarded(&x, target_pid, true),
     )
+}
+
+/// Poll `ready` until it returns `true` or `wait` elapses according to `now`.
+/// Between probes, `pause` sleeps until the earlier of `deadline` and
+/// `now() + tick` (or wakes early on a desktop event).
+fn wait_for_activity(
+    wait: Duration,
+    tick: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut ready: impl FnMut() -> bool,
+    mut pause: impl FnMut(Instant),
+) -> bool {
+    if ready() {
+        return true;
+    }
+    if wait.is_zero() {
+        return false;
+    }
+    let deadline = now() + wait;
+    loop {
+        let current = now();
+        if current >= deadline {
+            return false;
+        }
+        pause(deadline.min(current + tick));
+        if ready() {
+            return true;
+        }
+    }
 }
 
 /// Run `body`, then `restore` the snapshot on every exit path, and only then
@@ -1484,6 +1614,181 @@ mod tests {
         let snapshot = FocusSnapshot::capture();
         drop(display);
         assert!(snapshot.is_none());
+    }
+
+    fn snapshot_with(
+        core_focus: Window,
+        active: Option<Window>,
+        stacking_top: Option<Window>,
+    ) -> FocusSnapshot {
+        FocusSnapshot {
+            captured: Instant::now(),
+            core_focus,
+            revert_to: InputFocus::PARENT,
+            active,
+            stacking_top,
+            popups: HashSet::new(),
+            clients: active.into_iter().collect(),
+            previous_owner: None,
+        }
+    }
+
+    #[test]
+    fn single_window_without_stacking_list_restores_to_active_window() {
+        // xfwm4 4.18 omits `_NET_CLIENT_LIST_STACKING` when only one window is
+        // open, then begins publishing it once a second window maps.
+        let prior = 0x60_000c;
+        let second = 0xa0_0003;
+        let snap = snapshot_with(prior, Some(prior), None);
+        assert_eq!(snap.expected_stacking_top(), Some(prior));
+
+        // Still absent: unchanged in both non-strict and strict checks.
+        assert!(snap.diff_state(prior, Some(prior), None, false).is_empty());
+        assert!(snap.diff_state(prior, Some(prior), None, true).is_empty());
+        assert!(snap.stacking_top_matches(None));
+
+        // Second window maps and steals focus/stacking.
+        assert_eq!(
+            snap.diff_state(second, Some(second), Some(second), false),
+            vec![
+                format!("focus 0x{prior:x}->0x{second:x}"),
+                format!("active 0x{prior:x}->0x{second:x}"),
+                format!("stacking_top 0x{prior:x}->0x{second:x}"),
+            ]
+        );
+        assert!(!snap.stacking_top_matches(Some(second)));
+
+        // Second window rises on top without stealing focus: still detected.
+        assert_eq!(
+            snap.diff_state(prior, Some(prior), Some(second), false),
+            vec![format!("stacking_top 0x{prior:x}->0x{second:x}")]
+        );
+        // Active/focus restored while second remains on top: not yet restored.
+        assert_eq!(
+            snap.diff_state(prior, Some(prior), Some(second), true),
+            vec![format!("stacking_top 0x{prior:x}->0x{second:x}")]
+        );
+
+        // Prior window raised back to the top once the stacking list exists.
+        assert!(snap
+            .diff_state(prior, Some(prior), Some(prior), false)
+            .is_empty());
+        assert!(snap
+            .diff_state(prior, Some(prior), Some(prior), true)
+            .is_empty());
+        assert!(snap.stacking_top_matches(Some(prior)));
+
+        // Recorded stacking top distinct from active (e.g. always-on-top) is preserved.
+        let layered = snapshot_with(prior, Some(prior), Some(0x11_1111));
+        assert_eq!(layered.expected_stacking_top(), Some(0x11_1111));
+        assert!(layered.stacking_top_matches(Some(0x11_1111)));
+        assert!(!layered.stacking_top_matches(Some(prior)));
+        assert!(!layered.stacking_top_matches(None));
+
+        // Empty desktop with no active window still treats None as expected.
+        let empty = snapshot_with(1, None, None);
+        assert_eq!(empty.expected_stacking_top(), None);
+        assert_eq!(
+            empty.diff_state(1, None, Some(second), false),
+            vec![format!("stacking_top 0x0->0x{second:x}")]
+        );
+    }
+
+    #[test]
+    fn wait_for_activity_exits_early_and_respects_budget() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+
+        // Already ready: zero pauses, single probe.
+        let clock = std::cell::Cell::new(start);
+        let probes = std::cell::Cell::new(0usize);
+        let pauses = std::cell::Cell::new(0usize);
+        let seen = wait_for_activity(
+            ms(1500),
+            ms(25),
+            || clock.get(),
+            || {
+                probes.set(probes.get() + 1);
+                true
+            },
+            |until| {
+                pauses.set(pauses.get() + 1);
+                clock.set(until);
+            },
+        );
+        assert!(seen);
+        assert_eq!(
+            (probes.get(), pauses.get(), clock.get() - start),
+            (1, 0, Duration::ZERO)
+        );
+
+        // Zero budget and not ready: zero pauses, single probe.
+        probes.set(0);
+        pauses.set(0);
+        let seen = wait_for_activity(
+            Duration::ZERO,
+            ms(25),
+            || clock.get(),
+            || {
+                probes.set(probes.get() + 1);
+                false
+            },
+            |_| pauses.set(pauses.get() + 1),
+        );
+        assert!(!seen);
+        assert_eq!((probes.get(), pauses.get()), (1, 0));
+
+        // Ready on the 3rd probe: stops after 2 ticks without burning the 1500ms cap.
+        clock.set(start);
+        probes.set(0);
+        pauses.set(0);
+        let seen = wait_for_activity(
+            ms(1500),
+            ms(25),
+            || clock.get(),
+            || {
+                let n = probes.get() + 1;
+                probes.set(n);
+                n >= 3
+            },
+            |until| {
+                pauses.set(pauses.get() + 1);
+                clock.set(until);
+            },
+        );
+        assert!(seen);
+        assert_eq!(
+            (probes.get(), pauses.get(), clock.get() - start),
+            (3, 2, ms(50))
+        );
+
+        // Never ready with non-multiple budget: stops exactly at deadline without overshoot.
+        clock.set(start);
+        pauses.set(0);
+        let seen = wait_for_activity(
+            ms(60),
+            ms(25),
+            || clock.get(),
+            || false,
+            |until| {
+                pauses.set(pauses.get() + 1);
+                clock.set(until);
+            },
+        );
+        assert!(!seen);
+        assert_eq!((pauses.get(), clock.get() - start), (3, ms(60)));
+
+        // Ready right after the final pause hits deadline: still observed.
+        clock.set(start);
+        let seen = wait_for_activity(
+            ms(50),
+            ms(25),
+            || clock.get(),
+            || clock.get() >= start + ms(50),
+            |until| clock.set(until),
+        );
+        assert!(seen);
+        assert_eq!(clock.get() - start, ms(50));
     }
 }
 

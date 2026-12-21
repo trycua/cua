@@ -413,6 +413,11 @@ impl Tool for LaunchAppTool {
         )
         .await;
 
+        let launched_pid = result
+            .as_ref()
+            .ok()
+            .and_then(|ok| ok.as_ref().ok())
+            .and_then(|(_, pid, _)| *pid);
         let outcome = match result {
             Ok(Ok((message, Some(launcher_pid), name))) => {
                 // `name` may carry NUL-separated match keys (display name,
@@ -475,13 +480,29 @@ impl Tool for LaunchAppTool {
             Ok(Err(e)) => ToolResult::error(format!("Failed to launch: {e}")),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         };
-        let focus_guard = restore_launch_focus(focus).await;
+        let focus_wait = launch_focus_wait(launched_pid, outcome.is_error == Some(true));
+        let focus_guard = restore_launch_focus(focus, focus_wait).await;
         attach_launch_focus_guard(outcome, focus_guard.as_ref())
+    }
+}
+
+/// How long to wait for a newly mapped window or focus shift after an async
+/// `xdg-open` helper (`exo-open`, `gio open`, `kde-open`) exits 0 without a
+/// trackable pid. The wait exits early as soon as focus moves, a new managed
+/// client maps, or the prior window closes.
+const XDG_OPEN_FOCUS_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn launch_focus_wait(pid: Option<u32>, is_error: bool) -> std::time::Duration {
+    if pid.is_none() && !is_error {
+        XDG_OPEN_FOCUS_WAIT
+    } else {
+        std::time::Duration::ZERO
     }
 }
 
 async fn restore_launch_focus(
     focus: Option<crate::input::FocusSnapshot>,
+    wait: std::time::Duration,
 ) -> Option<crate::input::FocusGuardReport> {
     let snapshot = focus?;
     // Pass `None` as `target_pid` on every launch: `launch_app` is always a
@@ -493,7 +514,7 @@ async fn restore_launch_focus(
     // `FocusGuardReport::outcome()` to report `same_app_dialog` instead of
     // `restored`. `user_switched`, `PriorClosed`, and `ModalOfPrior` do not
     // depend on `target_pid`.
-    tokio::task::spawn_blocking(move || snapshot.restore_if_changed(None))
+    tokio::task::spawn_blocking(move || snapshot.restore_if_changed_after(None, wait))
         .await
         .ok()
 }
@@ -959,7 +980,28 @@ mod launch_focus_tests {
 
     #[tokio::test]
     async fn restore_launch_focus_without_snapshot_returns_none() {
-        assert!(restore_launch_focus(None).await.is_none());
+        assert!(restore_launch_focus(None, std::time::Duration::ZERO)
+            .await
+            .is_none());
+        let started = std::time::Instant::now();
+        assert!(restore_launch_focus(None, XDG_OPEN_FOCUS_WAIT)
+            .await
+            .is_none());
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn async_focus_wait_applies_only_to_successful_untracked_launches() {
+        assert_eq!(launch_focus_wait(None, false), XDG_OPEN_FOCUS_WAIT);
+        assert_eq!(
+            launch_focus_wait(Some(1234), false),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(launch_focus_wait(None, true), std::time::Duration::ZERO);
+        assert_eq!(
+            launch_focus_wait(Some(1234), true),
+            std::time::Duration::ZERO
+        );
     }
 
     #[test]
@@ -1116,6 +1158,8 @@ mod launch_focus_tests {
         assert_eq!(text_blocks(&timeout_restored).len(), 2);
     }
 
+    static X11_FOCUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     #[ignore = "requires a live X11 server (run under xvfb-run)"]
     async fn restore_launch_focus_restores_prior_window_even_for_same_pid() -> anyhow::Result<()> {
@@ -1126,6 +1170,8 @@ mod launch_focus_tests {
         use x11rb::rust_connection::RustConnection;
         use x11rb::wrapper::ConnectionExt as _;
         use x11rb::COPY_DEPTH_FROM_PARENT;
+
+        let _lock = X11_FOCUS_LOCK.lock().await;
 
         let (conn, screen_num) = RustConnection::connect(None)?;
         let root = conn.setup().roots[screen_num].root;
@@ -1162,7 +1208,7 @@ mod launch_focus_tests {
             .check()?;
         assert_eq!(conn.get_input_focus()?.reply()?.focus, second);
 
-        let report = restore_launch_focus(Some(snapshot))
+        let report = restore_launch_focus(Some(snapshot), std::time::Duration::ZERO)
             .await
             .expect("focus guard report");
         let restored_focus = conn.get_input_focus()?.reply()?.focus;
@@ -1174,6 +1220,78 @@ mod launch_focus_tests {
         assert!(report.restored, "expected focus to be restored: {report:?}");
         assert_eq!(report.outcome(), Some("restored"));
         assert_eq!(restored_focus, prior);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a live X11 server (run under xvfb-run)"]
+    async fn restore_launch_focus_waits_for_async_focus_change_on_x11() -> anyhow::Result<()> {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{
+            ConnectionExt as _, CreateWindowAux, InputFocus, WindowClass,
+        };
+        use x11rb::rust_connection::RustConnection;
+        use x11rb::COPY_DEPTH_FROM_PARENT;
+
+        let _lock = X11_FOCUS_LOCK.lock().await;
+        let (conn, screen_num) = RustConnection::connect(None)?;
+        let root = conn.setup().roots[screen_num].root;
+        let prior = conn.generate_id()?;
+        let second = conn.generate_id()?;
+        for (id, pos) in [(prior, 20), (second, 140)] {
+            conn.create_window(
+                COPY_DEPTH_FROM_PARENT,
+                id,
+                root,
+                pos,
+                pos,
+                64,
+                64,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )?
+            .check()?;
+            conn.map_window(id)?.check()?;
+        }
+        conn.set_input_focus(InputFocus::PARENT, prior, x11rb::CURRENT_TIME)?
+            .check()?;
+        let snapshot = crate::input::FocusSnapshot::capture().expect("focus snapshot on live X11");
+
+        // Simulate an async `xdg-open` handler (e.g. exo-open / gio open) whose
+        // child steals focus after the launcher process has already exited 0.
+        let stealer = std::thread::spawn(move || -> anyhow::Result<()> {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let (conn, _) = RustConnection::connect(None)?;
+            conn.set_input_focus(InputFocus::PARENT, second, x11rb::CURRENT_TIME)?
+                .check()?;
+            Ok(())
+        });
+
+        let started = std::time::Instant::now();
+        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
+            .await
+            .expect("focus guard report");
+        let elapsed = started.elapsed();
+        stealer.join().expect("stealer thread")?;
+
+        let restored_focus = conn.get_input_focus()?.reply()?.focus;
+        let _ = conn.destroy_window(second);
+        let _ = conn.destroy_window(prior);
+        let _ = conn.flush();
+
+        assert!(
+            report.changed,
+            "expected delayed focus steal to be detected"
+        );
+        assert!(report.restored, "expected focus to be restored: {report:?}");
+        assert_eq!(report.outcome(), Some("restored"));
+        assert_eq!(restored_focus, prior);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1200),
+            "expected early exit once focus moved, took {elapsed:?}"
+        );
         Ok(())
     }
 }

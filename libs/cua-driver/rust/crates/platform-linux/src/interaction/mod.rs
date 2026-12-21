@@ -196,15 +196,19 @@ pub fn with_target_foreground<T>(
     if crate::wayland::is_kwin_window(window_id) {
         use crate::wayland::{kwin_capture, kwin_gate};
         crate::wayland::refuse_kwin_input(window_id)?;
+        let owner_id = kwin_capture::popup_owner(window_id)
+            .and_then(|owner_uuid| kwin_capture::known_id_for(&owner_uuid));
         // Activation runs inside the input gate, so focus confirmed for the
         // target stays bound to it: input that would reach another window if
         // focus moves again is held back and fails the call.
         return transaction(
             &mut (),
             |()| {
-                Ok(Some(
-                    kwin_gate::active_window()?.filter(|prior| *prior != window_id),
-                ))
+                Ok(Some(kwin_restore_target(
+                    window_id,
+                    kwin_gate::active_window()?,
+                    owner_id,
+                )))
             },
             |(), _| Ok(()),
             || {
@@ -242,6 +246,18 @@ pub fn with_target_foreground<T>(
     anyhow::bail!(
         "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact target window {window_id} for pid {pid}; no global keyboard input was sent"
     )
+}
+
+/// Which previously active KWin window to re-activate after an action on
+/// `window_id`. Re-activating `window_id` itself is a no-op, and re-activating
+/// a popup's verified owning top-level can dismiss a submenu or steal focus
+/// from a dialog opened by the action.
+fn kwin_restore_target(
+    window_id: u64,
+    prior: Option<u64>,
+    popup_owner: Option<u64>,
+) -> Option<u64> {
+    prior.filter(|prior| *prior != window_id && Some(*prior) != popup_owner)
 }
 
 /// The X11 foreground transaction (`delivery_mode:"foreground"`): activate
@@ -723,5 +739,14 @@ mod tests {
             || "unsettled",
         );
         assert_eq!(settling, Ok(2));
+    }
+
+    #[test]
+    fn kwin_restore_skips_the_target_and_a_popups_verified_owner() {
+        assert_eq!(kwin_restore_target(10, Some(10), None), None);
+        assert_eq!(kwin_restore_target(10, Some(20), None), Some(20));
+        assert_eq!(kwin_restore_target(10, Some(20), Some(20)), None);
+        assert_eq!(kwin_restore_target(10, Some(30), Some(20)), Some(30));
+        assert_eq!(kwin_restore_target(10, None, Some(20)), None);
     }
 }

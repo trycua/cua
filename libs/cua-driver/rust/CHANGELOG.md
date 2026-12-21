@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.82.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.82.0...cua-driver-rs-v0.82.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **cua-driver:** match the macOS Chromium consent sheet in any language ([#9909](https://github.com/trycua/cua/issues/9909)) ([472ceb6](https://github.com/trycua/cua/commit/472ceb69296065600488a8af78abf2636297419a))
+
 ## [0.82.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.81.2...cua-driver-rs-v0.82.0) (2026-12-21)
 
 

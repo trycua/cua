@@ -353,6 +353,62 @@ pub fn accelerators_free(reserved_mb: u64) -> Vec<String> {
     with_free(&words, &nvidia_free, reserved_mb)
 }
 
+/// [`accelerators_free`] for the host's routine status report. Asking
+/// `nvidia-smi` wakes a GPU that the driver has put to sleep (Linux runtime
+/// power management), so an idle laptop GPU was woken every few seconds just
+/// to be told nothing is using it (#9925). While every NVIDIA GPU sleeps,
+/// nothing holds memory on it: each reports its whole memory free, less
+/// `reserved_mb`, without asking. Admitting a job still asks
+/// [`accelerators_free`] for a live reading.
+pub fn accelerators_status(reserved_mb: u64) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    if nvidia_gpus_asleep(std::path::Path::new("/sys/bus/pci/devices")) {
+        let words = accelerators();
+        return with_free(&words, &total_mb(&words), reserved_mb);
+    }
+    accelerators_free(reserved_mb)
+}
+
+/// The memory of each NVIDIA GPU in `words` (MiB, in order).
+pub fn total_mb(words: &[String]) -> Vec<u64> {
+    words
+        .iter()
+        .filter(|w| w.starts_with("nvidia:"))
+        .map(|w| crate::model::parse_gpu_word(w).total_mb)
+        .collect()
+}
+
+/// Whether there is an NVIDIA GPU under `pci_devices` (`/sys/bus/pci/devices`)
+/// and every one is runtime suspended or suspending, so a query would wake it.
+/// A GPU without runtime power management (no `power/runtime_status`) counts
+/// as awake.
+pub fn nvidia_gpus_asleep(pci_devices: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(pci_devices) else {
+        return false;
+    };
+    let read = |dev: &std::path::Path, file: &str| {
+        std::fs::read_to_string(dev.join(file))
+            .map(|t| t.trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let mut found = false;
+    for e in entries.flatten() {
+        let dev = e.path();
+        // Vendor 0x10de, class 0x03xxxx (a display controller: VGA or 3D).
+        if read(&dev, "vendor") != "0x10de" || !read(&dev, "class").starts_with("0x03") {
+            continue;
+        }
+        found = true;
+        if !matches!(
+            read(&dev, "power/runtime_status").as_str(),
+            "suspended" | "suspending"
+        ) {
+            return false;
+        }
+    }
+    found
+}
+
 /// The words of `accelerators` with `:N GB free` on each NVIDIA one, from
 /// `free_mb` (per GPU, in order), the reservation taken from the first GPU
 /// that still has it.
@@ -412,6 +468,55 @@ fn detect_accelerators() -> Vec<String> {
 #[cfg(test)]
 mod gpu_free_tests {
     use super::*;
+
+    fn pci(root: &std::path::Path, addr: &str, vendor: &str, class: &str, status: Option<&str>) {
+        let dev = root.join(addr);
+        std::fs::create_dir_all(dev.join("power")).unwrap();
+        std::fs::write(dev.join("vendor"), format!("{vendor}\n")).unwrap();
+        std::fs::write(dev.join("class"), format!("{class}\n")).unwrap();
+        if let Some(s) = status {
+            std::fs::write(dev.join("power/runtime_status"), format!("{s}\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_sleeping_nvidia_gpu_is_not_woken_for_a_status_report() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        assert!(!nvidia_gpus_asleep(r), "no NVIDIA GPU at all");
+        assert!(!nvidia_gpus_asleep(&r.join("missing")));
+        // The integrated GPU drives the display and is awake: it does not count.
+        pci(r, "0000:00:02.0", "0x8086", "0x030000", Some("active"));
+        // The NVIDIA GPU's audio function is not a display controller.
+        pci(r, "0000:01:00.1", "0x10de", "0x040300", Some("active"));
+        pci(r, "0000:01:00.0", "0x10de", "0x030200", Some("suspended"));
+        assert!(nvidia_gpus_asleep(r));
+        pci(r, "0000:01:00.0", "0x10de", "0x030200", Some("suspending"));
+        assert!(nvidia_gpus_asleep(r));
+        pci(r, "0000:01:00.0", "0x10de", "0x030200", Some("resuming"));
+        assert!(!nvidia_gpus_asleep(r));
+        pci(r, "0000:01:00.0", "0x10de", "0x030200", Some("active"));
+        assert!(!nvidia_gpus_asleep(r));
+        // Asleep only when every NVIDIA GPU is: a query would wake them all.
+        pci(r, "0000:01:00.0", "0x10de", "0x030200", Some("suspended"));
+        pci(r, "0000:02:00.0", "0x10de", "0x030000", Some("active"));
+        assert!(!nvidia_gpus_asleep(r));
+        // No runtime power management: always awake.
+        pci(r, "0000:02:00.0", "0x10de", "0x030000", None);
+        assert!(!nvidia_gpus_asleep(r));
+    }
+
+    #[test]
+    fn a_sleeping_gpu_reports_its_whole_memory_free_less_what_jobs_hold() {
+        let words = vec![
+            "apple:M2 Max:38-core GPU:96 GB".to_string(),
+            "nvidia:GeForce RTX 4070 Laptop GPU:8 GB".to_string(),
+        ];
+        assert_eq!(total_mb(&words), vec![8 * 1024]);
+        let w = with_free(&words, &total_mb(&words), 2 * 1024);
+        assert_eq!(w[0], words[0]);
+        assert_eq!(w[1], "nvidia:GeForce RTX 4070 Laptop GPU:8 GB:6 GB free");
+    }
 
     #[test]
     fn free_memory_is_reported_per_gpu_less_what_accepted_jobs_hold() {

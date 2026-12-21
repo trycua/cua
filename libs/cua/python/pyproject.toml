@@ -37,11 +37,11 @@ dependencies = []
 test = ["pytest"]
 # The convenience surface of the former `cua` meta-package (0.1.x): with an
 # extra installed, `from cua import Sandbox, Image, ComputerAgent` keeps working.
-sandbox = ["cua-sandbox>=0.8.0; python_version >= '3.11'"]
+sandbox = ["cua-sandbox>=0.9.1; python_version >= '3.11'"]
 agent = ["cua-agent[cloud]>=0.8.0; python_version >= '3.11'"]
 ui = ["cua-agent[ui]>=0.8.0; python_version >= '3.11'"]
 all = [
-    "cua-sandbox>=0.8.0; python_version >= '3.11'",
+    "cua-sandbox>=0.9.1; python_version >= '3.11'",
     "cua-agent[all]>=0.8.0; python_version >= '3.11'",
 ]
 

@@ -1096,6 +1096,16 @@ mod tests {
     }
 
     #[test]
+    fn atspi_kwin_handle_requires_membership_even_without_a_live_application() {
+        use crate::atspi::{require_window_element, WindowElement};
+
+        let xid = ids().lock().unwrap().id_for("atspi-membership").unwrap();
+        // No Linux process can have this PID. A fresh walk must fail closed,
+        // even on a host where ordinary handles would return NotRequired.
+        assert!(require_window_element(u32::MAX, xid, WindowElement::Index(1)).is_err());
+    }
+
+    #[test]
     fn raw_input_at_a_kwin_handle_without_the_input_gate_is_refused() {
         // Global input after activating would reach whatever holds focus when it
         // lands, so without the helper's input gate a KWin handle is refused.

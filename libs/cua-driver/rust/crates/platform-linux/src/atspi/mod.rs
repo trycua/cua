@@ -154,11 +154,13 @@ pub struct AtspiTreeResult {
 pub const DEFAULT_WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 impl AtspiTreeResult {
-    fn kwin_unavailable(elapsed: std::time::Duration) -> Self {
+    pub(crate) fn kwin_unavailable(elapsed: std::time::Duration) -> Self {
         Self {
             degraded_reason: Some(
                 "atspi_window_unscoped: could not match a unique KWin accessibility frame".into(),
             ),
+            // Withholding the tree is not a bounds timeout.
+            bounds_complete: true,
             elapsed_ms: elapsed.as_millis(),
             ..Self::default()
         }

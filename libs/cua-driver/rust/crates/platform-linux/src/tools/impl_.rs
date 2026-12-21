@@ -340,6 +340,16 @@ fn pid_window_guarded<T: Tool + 'static>(
     )
 }
 
+fn input_guarded<T: Tool + Send + Sync + 'static>(
+    tool: T,
+    parts: &PidWindowGuardParts,
+) -> Box<dyn Tool> {
+    pid_window_guarded(
+        crate::security_prompt::SecurityPromptGuardTool::new(tool),
+        parts,
+    )
+}
+
 /// The pid an `element_token` was minted for, so a token-only action (no
 /// `pid`) reaches its tool with the pid the token carries.
 fn token_pid_resolver(state: Arc<ToolState>) -> cua_driver_core::window_target::TokenPidResolver {
@@ -5496,77 +5506,81 @@ pub fn build_registry_with_provider(
     );
     r.register(pid_window_guarded(BringToFrontTool, &pid_window_candidates));
     r.register(Box::new(SetWindowFrameTool));
-    r.register(Box::new(InvokeMenuTool));
-    r.register(pid_window_guarded(
+    r.register(Box::new(
+        crate::security_prompt::SecurityPromptGuardTool::new(InvokeMenuTool),
+    ));
+    r.register(input_guarded(
         ClickTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         DoubleClickTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         RightClickTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         DragTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         MouseButtonDownTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         MouseDragTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         MouseButtonUpTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(Box::new(ParallelMouseDragTool {
-        state: state.clone(),
-    }));
-    r.register(pid_window_guarded(
+    r.register(Box::new(
+        crate::security_prompt::SecurityPromptGuardTool::new(ParallelMouseDragTool {
+            state: state.clone(),
+        }),
+    ));
+    r.register(input_guarded(
         TypeTextTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         PressKeyTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         HotkeyTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         SetValueTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         ScrollTool {
             state: state.clone(),
         },

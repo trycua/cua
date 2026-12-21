@@ -4810,6 +4810,98 @@ fn apply_pid_filter(mut windows: Vec<WindowInfo>, filter_pid: Option<u32>) -> Ve
 }
 
 /// Window-enumeration dispatcher: native Wayland when available, else X11.
+/// Fallible window enumeration for security-critical guards that must fail
+/// closed when an attested compositor IPC socket fails instead of treating
+/// an error as "zero windows on screen".
+pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
+    if is_wayland() {
+        if hyprland::is_session() {
+            let windows = hyprland::list_windows()?;
+            return Ok(listed_windows(apply_pid_filter(
+                windows
+                    .into_iter()
+                    .map(|w| WindowInfo {
+                        xid: w.address,
+                        pid: Some(w.pid),
+                        app_name: w.app_id,
+                        title: w.title,
+                        is_on_screen: w.visible,
+                        z_index: None,
+                        x: w.x,
+                        y: w.y,
+                        width: w.width,
+                        height: w.height,
+                    })
+                    .collect(),
+                filter_pid,
+            )));
+        }
+        if niri::is_session() {
+            let windows = niri::list_windows()?;
+            return Ok(listed_windows(apply_pid_filter(
+                windows.into_iter().map(niri_window_info).collect(),
+                filter_pid,
+            )));
+        }
+        if umbriel_ipc::is_session() {
+            let windows = umbriel_ipc::list_windows_result()?;
+            let mut out = Vec::with_capacity(windows.len());
+            for w in windows {
+                remember_identity(
+                    w.id,
+                    &Toplevel {
+                        title: w.title.clone(),
+                        app_id: w.app_id.clone(),
+                        closed: false,
+                        activated: w.focused,
+                    },
+                );
+                out.push(WindowInfo {
+                    xid: w.id,
+                    pid: Some(w.pid),
+                    app_name: w.app_id,
+                    title: w.title,
+                    is_on_screen: w.visible,
+                    z_index: None,
+                    x: w.x,
+                    y: w.y,
+                    width: w.width,
+                    height: w.height,
+                });
+            }
+            return Ok(listed_windows(apply_pid_filter(out, filter_pid)));
+        }
+    }
+    Ok(list_windows_dispatch(filter_pid))
+}
+
+/// Top-left compositor layout origin `(x, y)` of the desktop action frame, used
+/// to map 0-based desktop-frame points into compositor layout window coordinates.
+pub(crate) fn desktop_frame_origin() -> (i32, i32) {
+    if !is_wayland() {
+        return (0, 0);
+    }
+    if hyprland::is_session() {
+        if let Ok(plan) = hyprland::desktop_capture_plan() {
+            return (plan.frame.x, plan.frame.y);
+        }
+    }
+    if niri::is_session() {
+        if let Ok(snap) = niri::desktop_snapshot() {
+            return (snap.frame.x, snap.frame.y);
+        }
+    }
+    if umbriel_ipc::is_session() {
+        if let Ok(snap) = umbriel_ipc::desktop_snapshot() {
+            return (snap.frame.x, snap.frame.y);
+        }
+    }
+    if let Ok(Some(layout)) = logical_desktop_layout() {
+        return (layout.frame.x, layout.frame.y);
+    }
+    (0, 0)
+}
+
 pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     if is_wayland() {
         if hyprland::is_session() {

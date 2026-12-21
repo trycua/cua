@@ -786,6 +786,10 @@ impl BrowserPlatform for LinuxBrowserPlatform {
             .map(|file| file.display().to_string())
     }
 
+    fn security_prompt_open(&self) -> bool {
+        crate::security_prompt::security_prompt_on_screen()
+    }
+
     fn standalone_trusted_input_background_limitation(&self) -> Option<&'static str> {
         Some("Chromium's trusted CDP Input route activates its standalone browser window on Linux")
     }

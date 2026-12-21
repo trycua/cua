@@ -28,8 +28,9 @@
 //! - Windows: UAC (`consent.exe`) runs on the secure desktop, which no input
 //!   from the user's desktop reaches. Windows Security credential prompts
 //!   (`CredentialUIBroker.exe`) are not checked yet.
-//! - Linux: polkit authentication agents are desktop-specific processes and
-//!   are not checked yet.
+//! - Linux: polkit authentication agents and credential prompters listed in
+//!   [`LINUX_PROMPT_OWNERS`] (matched by executable basename or Wayland/X11
+//!   app_id).
 
 use serde_json::{json, Value};
 
@@ -138,6 +139,72 @@ pub fn macos_prompt_owner(bundle_id: Option<&str>, process_name: Option<&str>) -
     }
 }
 
+/// Linux polkit authentication agents and desktop credential prompters whose
+/// windows grant privilege escalation or unlock secrets on the user's behalf.
+pub const LINUX_PROMPT_OWNERS: &[&str] = &[
+    // Polkit authentication agents across Wayland & X11 desktops.
+    "polkit-gnome-authentication-agent-1",
+    "polkit-kde-authentication-agent-1",
+    "org.kde.polkit-kde-authentication-agent-1",
+    "polkit-mate-authentication-agent-1",
+    "lxpolkit",
+    "lxqt-policykit-agent",
+    "xfce-polkit",
+    "hyprpolkitagent",
+    "pantheon-agent-polkit",
+    "io.elementary.desktop.agent-polkit",
+    "soteria",
+    "ukui-polkit",
+    "polkit-dumb-agent",
+    "cosmic-osd",
+    // Desktop keyring, GPG pinentry, and SSH askpass prompts.
+    "gcr-prompter",
+    "gcr4-prompter",
+    "kwalletd5",
+    "kwalletd6",
+    "ksecretd",
+    "pinentry",
+    "pinentry-gtk",
+    "pinentry-gtk-2",
+    "pinentry-gnome3",
+    "pinentry-qt",
+    "pinentry-qt5",
+    "pinentry-fltk",
+    "pinentry-curses",
+    "pinentry-tty",
+    "ksshaskpass",
+    "ssh-askpass",
+    "gnome-ssh-askpass",
+    "x11-ssh-askpass",
+    "lxqt-openssh-askpass",
+];
+
+/// Kernel `TASK_COMM_LEN - 1` maximum byte length of `/proc/<pid>/comm`.
+const LINUX_COMM_MAX_LEN: usize = 15;
+
+/// How a Linux window owned by a process with this `app_id`/WM_CLASS or
+/// executable basename is treated.
+pub fn linux_prompt_owner(app_id: Option<&str>, process_name: Option<&str>) -> PromptOwner {
+    let matches_owner = |candidate: &str| {
+        let base = candidate.rsplit('/').next().unwrap_or(candidate).trim();
+        !base.is_empty()
+            && LINUX_PROMPT_OWNERS.iter().any(|owner| {
+                owner.eq_ignore_ascii_case(base)
+                    || (base.len() == LINUX_COMM_MAX_LEN
+                        && owner.len() > LINUX_COMM_MAX_LEN
+                        && owner
+                            .as_bytes()
+                            .get(..LINUX_COMM_MAX_LEN)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(base.as_bytes())))
+            })
+    };
+    if app_id.is_some_and(matches_owner) || process_name.is_some_and(matches_owner) {
+        PromptOwner::Always
+    } else {
+        PromptOwner::None
+    }
+}
+
 /// What a UserNotificationCenter alert shows, as far as the decision needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlertContent {
@@ -192,6 +259,53 @@ pub fn refusal(owner: &str) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_prompt_owners_match_truncated_proc_comm() {
+        assert_eq!(
+            linux_prompt_owner(None, Some("polkit-gnome-au")),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(None, Some("polkit-kde-auth")),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(Some("org.kde.polkit-kde-authentication-agent-1"), None),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(None, Some("short-prefix")),
+            PromptOwner::None
+        );
+    }
+
+    #[test]
+    fn linux_prompt_owners_match_polkit_and_credential_agents() {
+        assert_eq!(
+            linux_prompt_owner(None, Some("polkit-gnome-authentication-agent-1")),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(Some("hyprpolkitagent"), None),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(
+                None,
+                Some("/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1")
+            ),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(None, Some("gcr-prompter")),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(Some("kitty"), Some("kitty")),
+            PromptOwner::None
+        );
+    }
 
     #[test]
     fn prompt_owners_match_by_bundle_id_or_process_name() {

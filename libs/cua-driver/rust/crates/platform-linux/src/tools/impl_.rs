@@ -229,7 +229,7 @@ mod pid_window_resolver_tests {
 
     #[test]
     fn a_kwin_popup_is_a_point_target_but_not_a_pid_only_default() {
-        let popup = crate::wayland::kwin_capture::register_popup("pid-default-popup");
+        let popup = crate::wayland::kwin_capture::register_popup("pid-default-popup", "main");
         let windows = vec![
             win(1, Some(1), true, 800, 600),
             win(2, Some(2), true, 400, 300),

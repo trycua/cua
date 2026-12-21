@@ -1156,7 +1156,7 @@ mod budget_tests {
 
     #[test]
     fn a_kwin_popup_is_withheld_without_retrying() {
-        let popup = crate::wayland::kwin_capture::register_popup("unwalked-popup");
+        let popup = crate::wayland::kwin_capture::register_popup("unwalked-popup", "main");
         let tree =
             walk_tree_bounded_within(u32::MAX, popup, None, None, None, DEFAULT_WALK_TIMEOUT);
         // Retrying would sleep through three backoffs.

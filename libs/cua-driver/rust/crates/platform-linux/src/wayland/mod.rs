@@ -5786,7 +5786,7 @@ mod tests {
         let pid = u32::MAX - 18;
         let mut parent = window(1, Some(pid), "Parent");
         (parent.x, parent.y) = (120, 80);
-        let popup = kwin_capture::register_popup("origin-popup");
+        let popup = kwin_capture::register_popup("origin-popup", "main");
         let mut popup = window(popup, Some(pid), "Popup of Parent");
         (popup.x, popup.y) = (300, 200);
         remember_observed_window_origins(&[parent, popup]);

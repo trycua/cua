@@ -322,11 +322,16 @@ pub(crate) fn without_popups(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
 }
 
 #[cfg(test)]
-pub(crate) fn register_popup(uuid: &str) -> u64 {
+pub(crate) fn register_window(uuid: &str) -> u64 {
+    ids().lock().unwrap().id_for(uuid).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn register_popup(uuid: &str, owner: &str) -> u64 {
+    let id = register_window(uuid);
     let mut registry = ids().lock().unwrap();
-    let id = registry.id_for(uuid).unwrap();
     let record = PopupRecord {
-        owner: "main".into(),
+        owner: owner.into(),
         pid: 7,
     };
     registry.popup_owners.insert(id, record);

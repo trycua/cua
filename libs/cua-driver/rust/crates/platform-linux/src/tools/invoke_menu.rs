@@ -10,7 +10,7 @@ use cua_driver_core::{
 };
 use serde_json::{json, Value};
 
-use super::impl_::{atspi_outcome_unknown, attach_focus_guard};
+use super::impl_::{atspi_outcome_unknown, attach_focus_guard, note_action_still_running};
 
 // ── invoke_menu (Linux) ──────────────────────────────────────────────────────
 
@@ -204,7 +204,7 @@ impl Tool for InvokeMenuTool {
             })
             .await;
             return match outcome {
-                Ok(Ok(((), guard))) => attach_focus_guard(
+                Ok(Ok(((), guard))) => note_action_still_running(attach_focus_guard(
                     ToolResult::text(
                         "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=background, focus untouched); verify the command's semantic effect from fresh state.",
                     )
@@ -226,7 +226,8 @@ impl Tool for InvokeMenuTool {
                         .expect("invoke_menu record is valid"),
                     ),
                     guard.as_ref(),
-                ),
+                ), pid)
+                .await,
                 Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
                     menu_command_outcome_unknown(delivery, &error)
                 }

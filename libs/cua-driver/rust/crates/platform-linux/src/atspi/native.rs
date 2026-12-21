@@ -5199,11 +5199,91 @@ async fn send_input<T, E: std::fmt::Display>(
 /// [`InputMayHaveLanded`]: the toolkit may have run the action before failing.
 async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Result<Option<bool>> {
     crate::input::action::admit(|| ())?;
-    match call(ap.do_action(index)).await {
+    let sent = call(ap.do_action(index)).await;
+    hold_until_action_returns(ap).await;
+    match sent {
         Some(Ok(accepted)) => Ok(Some(accepted)),
         Some(Err(error)) => Err(InputMayHaveLanded(format!("doAction failed: {error}")).into()),
         None => Ok(None),
     }
+}
+
+/// GTK 3's ATK bridge answers `doAction` and then runs the action inside its
+/// D-Bus dispatch. An action that runs a modal dialog (`gtk_dialog_run`)
+/// keeps that dispatch open until the dialog closes: the app answers no
+/// accessibility call, and the first key event it receives deadlocks it for
+/// good in the bridge's key snooper (#7931). A pointer click or closing the
+/// dialog's window is still safe and ends the hold.
+const ACTION_HOLD_CAP: Duration = Duration::from_secs(60 * 60);
+
+fn held_apps() -> &'static Mutex<HashMap<u32, tokio::sync::watch::Receiver<bool>>> {
+    static APPS: OnceLock<Mutex<HashMap<u32, tokio::sync::watch::Receiver<bool>>>> =
+        OnceLock::new();
+    APPS.get_or_init(Default::default)
+}
+
+/// Hold the action's app until a call queued behind the action is answered.
+async fn hold_until_action_returns(ap: &atspi::proxy::action::ActionProxy<'_>) {
+    let bus = ap.inner().destination().to_string();
+    let path = ap.inner().path().to_string();
+    let Ok(dbus) = atspi::zbus::fdo::DBusProxy::new(ap.inner().connection()).await else {
+        return;
+    };
+    let Ok(name) = atspi::zbus::names::BusName::try_from(bus.clone()) else {
+        return;
+    };
+    let Some(Ok(pid)) = call(dbus.get_connection_unix_process_id(name)).await else {
+        return;
+    };
+    hold_app(pid, async move {
+        let started = std::time::Instant::now();
+        while started.elapsed() < ACTION_HOLD_CAP
+            && std::path::Path::new(&format!("/proc/{pid}")).exists()
+        {
+            let Ok(conn) = shared_connection().await else {
+                return;
+            };
+            let probe = conn.connection().call_method(
+                Some(bus.as_str()),
+                path.as_str(),
+                Some("org.a11y.atspi.Accessible"),
+                "GetState",
+                &(),
+            );
+            // Any answer, even an error, means the dispatch is free again.
+            if tokio::time::timeout(Duration::from_secs(5), probe)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+    });
+}
+
+fn hold_app(pid: u32, probe: impl std::future::Future<Output = ()> + Send + 'static) {
+    let (done, answered) = tokio::sync::watch::channel(false);
+    held_apps().lock().unwrap().insert(pid, answered.clone());
+    runtime().spawn(async move {
+        probe.await;
+        let mut apps = held_apps().lock().unwrap();
+        if apps.get(&pid).is_some_and(|rx| rx.same_channel(&answered)) {
+            apps.remove(&pid);
+        }
+        let _ = done.send(true);
+    });
+}
+
+/// True when an element action sent to `pid` has not returned after `wait`:
+/// the app is most likely running a dialog inside that action.
+pub async fn action_still_running(pid: u32, wait: Duration) -> bool {
+    let Some(mut answered) = held_apps().lock().unwrap().get(&pid).cloned() else {
+        return false;
+    };
+    let returned = tokio::time::timeout(wait, answered.wait_for(|done| *done))
+        .await
+        .is_ok();
+    !returned
 }
 
 #[cfg(test)]
@@ -11447,6 +11527,39 @@ mod editable_insert_length_tests {
         // GTK reads bytes (8) and Qt UTF-16 units (5): either guess breaks one.
         assert_eq!(editable_insert_length(None, "ñ🙂ab"), None);
         assert_eq!(editable_insert_length(None, "abc"), Some(3));
+    }
+}
+
+#[cfg(test)]
+mod action_hold_tests {
+    use super::{action_still_running, hold_app, runtime};
+    use std::time::Duration;
+
+    #[test]
+    fn an_app_is_held_until_its_latest_action_returns() {
+        let pid = u32::MAX - 1;
+        let still_running =
+            || runtime().block_on(action_still_running(pid, Duration::from_millis(20)));
+        assert!(!still_running());
+
+        let (end_first, first_ended) = tokio::sync::oneshot::channel::<()>();
+        hold_app(pid, async move {
+            let _ = first_ended.await;
+        });
+        assert!(still_running());
+
+        let (end_second, second_ended) = tokio::sync::oneshot::channel::<()>();
+        hold_app(pid, async move {
+            let _ = second_ended.await;
+        });
+        end_first.send(()).unwrap();
+        assert!(
+            still_running(),
+            "an earlier action's return released a later one"
+        );
+
+        end_second.send(()).unwrap();
+        assert!(!runtime().block_on(action_still_running(pid, Duration::from_secs(5))));
     }
 }
 

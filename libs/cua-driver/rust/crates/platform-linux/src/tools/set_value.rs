@@ -13,7 +13,7 @@ use crate::atspi::native::{OptionPick, OptionPickSent};
 
 use super::impl_::{
     atspi_write, attach_focus_guard, background_virtual_key, background_virtual_text,
-    foreground_budget, input_error_result, non_ax_escalation,
+    foreground_budget, input_error_result, keys_refused_while_action_runs, non_ax_escalation,
     position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
     resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
     stale_observed_element, values_agree, window_local_to_screen, with_cleanup_warning,
@@ -142,6 +142,9 @@ impl Tool for SetValueTool {
                     .unwrap_or_else(|| input_error_result(error))
             }
         };
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
         // 2. No accessibility write route. A combo box is opened with a click
         //    and the option picked from its popup (whose items only exist and
         //    act while it is open), then the popup is closed. Anything else is

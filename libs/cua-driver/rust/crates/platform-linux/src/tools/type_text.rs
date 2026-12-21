@@ -20,9 +20,10 @@ use super::impl_::{
     input_error_result, invalid_pointer_arguments, is_chromium_embedder, is_popup_keyboard_grab,
     is_terminal_process, is_webkitgtk_embedder, isolated_hyprland_background,
     isolated_hyprland_refusal, isolated_hyprland_result, isolated_hyprland_task_error,
-    named_session_cursor_key, position_named_session_keyboard_cursor, prove_token_element,
-    refuse_if_disabled, resolve_cursor_key, spawn_blocking_bounded, spawn_isolated_hyprland,
-    stale_observed_element, text_typing_budget, unavailable_chromium_background,
+    keys_refused_while_action_runs, named_session_cursor_key,
+    position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
+    resolve_cursor_key, spawn_blocking_bounded, spawn_isolated_hyprland, stale_observed_element,
+    text_typing_budget, unavailable_chromium_background,
     unavailable_wayland_focused_input_background, unavailable_webkit_keyboard_background,
     values_agree, with_cleanup_warning, KeyRoute, ToolState,
 };
@@ -511,6 +512,9 @@ impl Tool for TypeTextTool {
                 Ok(result) => isolated_hyprland_result(result),
                 Err(error) => isolated_hyprland_task_error(error, false),
             };
+        }
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
         }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;

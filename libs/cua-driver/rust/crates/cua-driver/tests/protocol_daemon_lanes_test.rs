@@ -158,6 +158,21 @@ async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
             assert!(tools.iter().any(|tool| tool["name"] == "get_config"));
             assert!(!tools.iter().any(|tool| tool["name"] == "list_apps"));
         }
+        if matches!(surface, Surface::Live { .. }) {
+            lanes::send(&mut client.writer, &request(2, "tools/list"))
+                .await
+                .unwrap();
+            let list = reply(&mut client, 2).await;
+            assert!(list["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["name"] != "browser" && t["name"] != "browser_download"));
+            let mut command = request(10, "tools/call");
+            command["params"] = json!({"name":"browser","arguments":{"script":"return 42"}});
+            lanes::send(&mut client.writer, &command).await.unwrap();
+            assert_eq!(reply(&mut client, 10).await["error"]["code"], -32602);
+        }
         for (id, name) in [
             (3, "get_config"),
             (4, "list_apps"),
@@ -224,5 +239,68 @@ async fn disconnect_releases_the_daemon_mapping_before_the_next_call() {
         })
         .await
         .expect("stuck frame session");
+    }
+}
+
+#[tokio::test]
+async fn browser_scripts_respect_the_daemons_filtered_inventory() {
+    let directory = tempfile::tempdir().unwrap();
+    let policy = directory.path().join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "allow:\n  tools: [get_browser_state, run_script]\n",
+    )
+    .unwrap();
+    let driver =
+        CliDriver::with_daemon_env(&[("CUA_DRIVER_POLICY_FILE", policy.to_str().unwrap())]);
+    let mut client = Client::connect(
+        driver.daemon_socket().unwrap(),
+        Surface::Live {
+            pid: None,
+            foreground: true,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for (id, method) in [(1, "initialize"), (2, "tools/list")] {
+        lanes::send(&mut client.writer, &request(id, method))
+            .await
+            .unwrap();
+    }
+    assert!(reply(&mut client, 1).await["result"].is_object());
+    let list = reply(&mut client, 2).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["apps", "computer", "browser"]
+    );
+    assert!(tools[0]["inputSchema"]["properties"].get("focus").is_none());
+    assert!(!tools[2]["description"]
+        .as_str()
+        .unwrap()
+        .contains("browser.launch"));
+    assert!(tools[2]["inputSchema"]["properties"]["script"].is_object());
+    let mut command = request(3, "tools/call");
+    command["params"] = json!({"name":"browser","arguments":{"script":"return 6*7"}});
+    lanes::send(&mut client.writer, &command).await.unwrap();
+    assert_eq!(
+        reply(&mut client, 3).await["result"]["content"][0]["text"],
+        "42"
+    );
+
+    for (id, name, args) in [
+        (4, "browser", json!({"script":"browser.launch('Chrome')"})),
+        (5, "apps", json!({"focus":true,"select":1})),
+    ] {
+        let mut command = request(id, "tools/call");
+        command["params"] = json!({"name":name,"arguments":args});
+        lanes::send(&mut client.writer, &command).await.unwrap();
+        let result = reply(&mut client, id).await;
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        assert!(result.to_string().contains("not enabled"), "{result}");
     }
 }

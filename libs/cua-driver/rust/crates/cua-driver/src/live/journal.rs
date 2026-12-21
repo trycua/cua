@@ -13,7 +13,9 @@ use tokio::{sync::mpsc, time::Instant};
 
 #[derive(Serialize)]
 struct Step {
-    action: &'static str,
+    action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<&'static str>,
     start_ms: u64,
     end_ms: Option<u64>,
     ok: Option<bool>,
@@ -76,12 +78,36 @@ impl Journal {
     }
 
     pub fn begin(&mut self, action: &Action) {
+        self.begin_step(action.name());
+    }
+
+    // Scripts discover their steps as they run. A caught exception belongs
+    // in the timeline, but the script itself may still recover successfully.
+    pub fn begin_script(&mut self, op: &str) {
+        self.requested += 1;
+        self.begin_step(op);
+    }
+
+    fn begin_step(&mut self, op: &str) {
         self.steps.push(Step {
-            action: action.name(),
+            action: op.into(),
+            tool: None,
             start_ms: self.elapsed(),
             end_ms: None,
             ok: None,
         });
+    }
+
+    // Distinguish browser methods from the canonical tools they dispatch.
+    // Record the registry route without copying targets, text or URLs.
+    pub fn browser_step(&mut self, tool: &'static str) {
+        self.steps.last_mut().expect("script operation").tool = Some(tool);
+    }
+
+    pub fn end_script(&mut self, ok: bool) {
+        let failed = self.failed;
+        self.receipt(ok);
+        self.failed = failed;
     }
 
     pub fn receipt(&mut self, ok: bool) {
@@ -197,6 +223,21 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_routed_actions_name_a_browser_tool() {
+        let mut log = Journal::new(0);
+        log.begin_script("click");
+        log.end_script(true);
+        log.begin_script("click");
+        log.browser_step("browser_click");
+        log.end_script(false);
+        let reply = log.finish(None);
+        let steps = &reply["_meta"]["ai.cua/live"]["timeline"]["steps"];
+        assert!(steps[0].get("tool").is_none());
+        assert_eq!(steps[1]["tool"], "browser_click");
+        assert_eq!(steps[1]["ok"], false);
+    }
 
     #[test]
     fn receipts_use_typed_evidence_and_never_echo_platform_success_messages() {

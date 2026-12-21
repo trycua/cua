@@ -795,10 +795,11 @@ pub fn parse_command() -> Command {
         println!("                                      Revocation is deny-only and never needs a token.");
         println!();
         println!("mcp options:");
-        println!("  On Windows and Linux, mcp serves the packed surface: apps, computer, and");
-        println!("  browser and recording when policy lists their tools.");
+        println!("  Use apps and computer for desktop apps. When allowed, browser runs");
+        println!("  JavaScript for web pages. Downloads need separate browser_download approval.");
+        println!("  Use recording to record the session when available.");
         println!("  --pid <pid>             Serve only computer, locked to this process.");
-        println!("  --foreground            Let computer change focus and move the real pointer.");
+        println!("  --foreground            Allow focus changes and real pointer movement.");
         println!("  --legacy-mcp            Serve the full legacy tool surface.");
         println!("  --direct                Own the runtime in this MCP process. On macOS this");
         println!("                          deliberately attributes TCC to the invoking host.");
@@ -2264,8 +2265,8 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--host-bundle-id", "type": "string", "description": "Advisory host bundle id label echoed in check_permissions output." },
                   { "name": "--grant", "type": "repeatable-string", "description": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Supported value: existing-profile." },
                   { "name": "--pid", "type": "string", "description": "Serve only the live computer tool, locked to this process." },
-                  { "name": "--foreground", "type": "flag", "description": "Let computer change focus, move the real pointer and capture screen crops." },
-                  { "name": "--legacy-mcp", "type": "flag", "description": "Serve the full legacy tool surface instead of the packed apps and computer surface." }
+                  { "name": "--foreground", "type": "flag", "description": "Allow explicit app focus, foreground input and screen crops." },
+                  { "name": "--legacy-mcp", "type": "flag", "description": "List the full registry, including the individual browser tools." }
               ] },
             { "name": "serve",
               "description": "Run the long-lived daemon — backs the proxy/auto-relaunch path on macOS and the autostart Session 1+ daemon on Windows.",
@@ -4803,7 +4804,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {
                 "name": "mcp",
                 "abstract": "Run the stdio MCP server.",
-                "discussion": "On Windows and Linux, bare cua-driver mcp owns its runtime directly and shuts it down on stdin EOF. It serves the packed surface: apps selects an app, computer observes and acts on it, and browser and recording appear when policy lists their tools. Unlisted legacy tool names stay callable. --pid PID serves only computer, locked to that process. On macOS it proxies to CuaDriver.app so desktop permissions retain the app identity, and serves the legacy tool surface. Pass --direct to make the macOS MCP process own the runtime and TCC attribution, or --socket to select an explicit daemon endpoint. --legacy-mcp, --socket, --text-only and embedded hosts always get the legacy tool surface.",
+                "discussion": "Use apps to select a desktop app and computer to observe and act on it. When policy permits, browser lists open browser windows or runs a JavaScript program against a consented tab. Page snapshots are text by default. Downloads require separate browser_download approval. The recording tool records the session. --pid PID serves only computer, locked to that process. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution. --legacy-mcp, --socket, --text-only and embedded hosts serve the full registry.",
                 "arguments": no_args,
                 "options": [
                     {"name":"socket","short_name":null,"help":"Select an explicit daemon socket or named-pipe endpoint.","type":"String","default_value":null,"is_optional":true},
@@ -4817,8 +4818,8 @@ fn cli_docs_literal() -> serde_json::Value {
                     {"name":"direct","short_name":null,"help":"Own the runtime in this MCP process; mutually exclusive with --socket.","default_value":false},
                     {"name":"embedded","short_name":null,"help":"Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.","default_value":false},
                     {"name":"text-only","short_name":null,"help":"Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.","default_value":false},
-                    {"name":"foreground","short_name":null,"help":"Let computer change focus, move the real pointer and capture screen crops. Default delivery is background.","default_value":false},
-                    {"name":"legacy-mcp","short_name":null,"help":"Serve the full legacy tool surface instead of the packed apps and computer surface.","default_value":false}
+                    {"name":"foreground","short_name":null,"help":"Allow explicit app focus, foreground input and screen crops. Default delivery is background.","default_value":false},
+                    {"name":"legacy-mcp","short_name":null,"help":"List the full registry, including the individual browser tools.","default_value":false}
                 ],
                 "subcommands": no_subcommands
             },

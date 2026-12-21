@@ -9,6 +9,24 @@ date-based protocol revisions: `2026-07-28` is the modern revision implemented
 here. The JSON-RPC `2.0` envelope and MCP SDK 2.x package versions are separate
 version numbers, so “MCP 2.0” is not a precise protocol revision name.
 
+## Default tools
+
+Use `apps` and `computer` for desktop apps. The policy-filtered inventory can
+also offer `browser`, `browser_download` and `recording`. A host that starts
+`mcp --pid PID` exposes only `computer` for that process.
+
+The default `browser` accepts `{}` to list visible browser windows or
+`{"script":"browser.attach()"}` to attach with host consent. It replaces the
+previous `action` and `arguments` input. The sandbox exposes only the browser
+API to scripts and shares the registry's permission checks, bound tab,
+cursor and recording behavior. The limit is 64 KiB of JavaScript, 30 seconds,
+100 operations and a 32 MiB heap. The host can disable scripts by disabling
+`run_script`. See [Browser](../rust/Skills/cua-driver/BROWSER.md) for examples.
+
+For the individual `get_browser_state`, `browser_prepare` and `browser_*`
+schemas, start `cua-driver mcp --legacy-mcp`. The `recording` tool still
+accepts `action` and `arguments` on the default surface.
+
 ## Connect
 
 Keep the existing MCP server command:

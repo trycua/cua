@@ -4,7 +4,7 @@
 //! The model describes a short program. Only the host supplies identity,
 //! session, delivery and capture policy. Never forward an arbitrary args map.
 
-use super::os;
+use super::{camera::Capture, os};
 use anyhow::{ensure, Context, Result};
 use cua_driver_contract::{ScreenSizeOutput, WindowBounds};
 use serde::Deserialize;
@@ -45,6 +45,9 @@ pub struct Turn {
     pub actions: Vec<Action>,
     pub query: Option<String>,
     pub image_only: bool,
+    pub format: Option<String>,
+    pub quality: Option<u8>,
+    pub max_width: Option<u32>,
     pub replay: bool,
     pub stop: bool,
     pub wait_ms: u64,
@@ -52,6 +55,12 @@ pub struct Turn {
 }
 
 impl Turn {
+    pub fn capture(&self) -> Result<Capture> {
+        Capture::parse(
+            &json!({"format":self.format,"quality":self.quality,"max_width":self.max_width}),
+        )
+    }
+
     // Validate the observation *before* the first input. A bad request
     // for the next view must never strand a caller after a successful edit.
     pub fn validate_observation(&self) -> Result<()> {
@@ -69,7 +78,7 @@ impl Turn {
     pub fn observation(&self, pid: u32, id: u64) -> Value {
         let mut args = json!({
             "pid":pid, "window_id":id, "session":"live-actor", "include_screenshot":true,
-            "max_image_dimension":1024, "max_elements":cua_driver_core::window_state_view::DEFAULT_MAX_ELEMENTS
+            "max_elements":cua_driver_core::window_state_view::DEFAULT_MAX_ELEMENTS
         });
         if !self.image_only {
             // Build the navigation summary from trusted row identities.
@@ -630,6 +639,9 @@ pub fn inventory(delivery: &str, menus: bool, foreground: bool, desktop: bool) -
             "view":{"type":"integer","description":"Required with actions. Single use."},
             "window":{"type":"integer","description":"A single new dialog or sole remaining parent is auto-selected. To switch manually, pass a listed ID without actions."},
             "query":{"type":"string","maxLength":256,"description":"Filter returned rows by substring (case-insensitive, a|b for either)."},
+            "format":{"type":"string","enum":["png","jpeg"],"description":"Screenshot encoding. Default PNG."},
+            "quality":{"type":"integer","minimum":1,"maximum":95,"description":"JPEG only. Default 85."},
+            "max_width":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Cap screenshot dimensions in pixels. Use returned image coordinates."},
             "image_only":{"type":"boolean","description":"Return a screenshot without accessibility rows."},
             "actions":{"type":"array","maxItems":12,
                 "description":"Up to 12 in order. Failed checks, explicitly unconfirmed replacements and window changes stop the batch.",
@@ -657,6 +669,28 @@ mod tests {
             pixels: Some((100, 60)),
             bounds: None,
         }
+    }
+
+    #[test]
+    fn screenshot_parameters_require_an_explicit_jpeg_format_for_quality() {
+        let capture = |value: Value| serde_json::from_value::<Turn>(value).unwrap().capture();
+        assert_eq!(capture(json!({})).unwrap(), Capture::default());
+        for bad in [
+            json!({"format":"raw"}),
+            json!({"quality":61}),
+            json!({"format":"png","quality":44}),
+            json!({"format":"jpeg","quality":96}),
+            json!({"max_width":0}),
+        ] {
+            assert!(capture(bad).is_err());
+        }
+        let jpeg = capture(json!({"format":"jpeg","quality":42,"max_width":681})).unwrap();
+        let mut request = json!({});
+        jpeg.apply(&mut request, false);
+        assert_eq!(request, json!({"max_image_dimension":681}));
+        jpeg.apply(&mut request, true);
+        assert_eq!(request["screenshot_format"], "jpeg");
+        assert_eq!(request["screenshot_quality"], 42);
     }
 
     #[test]
@@ -1150,6 +1184,8 @@ mod tests {
             let validator = jsonschema::validator_for(schema).unwrap();
             for valid in [
                 json!({}),
+                json!({"format":"png"}),
+                json!({"format":"jpeg","quality":85,"max_width":720}),
                 json!({"view":1,"actions":[{"set":{"row":0,"value":"Blue"}},{"click":{"row":2}}]}),
                 json!({"view":1,"actions":[{"click":{"name":"Save"}},{"double_click":{"point":[3,4]}},
                     {"type":{"point":[1,2],"value":"Hi"}},{"type":{"name":"Title","value":"Draft"}},
@@ -1158,7 +1194,10 @@ mod tests {
                     "wait_for":"change","wait_ms":500}),
             ] {
                 assert!(validator.is_valid(&valid), "{valid}");
-                serde_json::from_value::<Turn>(valid).unwrap();
+                serde_json::from_value::<Turn>(valid)
+                    .unwrap()
+                    .capture()
+                    .unwrap();
             }
             // Counting properties needs keywords strict clients reject, so the
             // parser alone enforces one action per item.
@@ -1166,6 +1205,10 @@ mod tests {
             assert!(validator.is_valid(&two));
             assert!(serde_json::from_value::<Turn>(two).is_err());
             for invalid in [
+                json!({"format":0}),
+                json!({"format":"raw"}),
+                json!({"format":"jpeg","quality":96}),
+                json!({"max_width":0}),
                 json!({"actions":[{"click":{"pid":1}}]}),
                 json!({"actions":[{"scroll":{"x":1,"y":2,"direction":"north","amount":3}}]}),
                 json!({"actions":[{"set":{"row":0}}]}),

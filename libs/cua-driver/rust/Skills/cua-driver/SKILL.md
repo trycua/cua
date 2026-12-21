@@ -37,13 +37,15 @@ Operate one exact target, observe it narrowly, act by element, and verify the us
 
 When an MCP tool list starts with `apps` and `computer`, the server packs its tools:
 
-| Tool                   | Use                                                                                                                                                                                                      |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apps`                 | `{}` lists apps with visible windows, frontmost first. `{"select":PID}` chooses the app `computer` acts on, and `{"launch":"Name"}` launches and selects one when offered. Selecting ends the current view. |
-| `computer`             | `{}` returns a screenshot, numbered controls and a single-use `view`. Send every known action in one `{"view":N,"actions":[...]}` (up to 12); a failed check stops the batch before the next input. `{"stop":true}` stops and clears the selection. |
-| `browser`, `recording` | `{"action":"<tool>","arguments":{...}}` runs the tool of that name with its usual input; see [Browser](BROWSER.md) and [Recording](RECORDING.md).                                                         |
+| Tool | Use |
+| --- | --- |
+| `apps` | `{}` lists visible apps and window IDs. Choose with `{"select":PID}` or launch with `{"launch":"Name"}`. Add `"focus":true` only when offered and needed. Selection ends the current view. |
+| `computer` | `{}` returns a screenshot, numbered controls and a single-use `view`. Batch up to 12 actions with `{"view":N,"actions":[...]}`. Use `{"format":"jpeg","quality":80,"max_width":800}` for a smaller image. `{"stop":true}` clears the selection and browser attachment. |
+| `browser` | For page content, `{}` lists browser windows without connecting. Use `{"script":"browser.attach()"}`, then `{"script":"browser.page().click({name:'Next'})"}`. See [Browser](BROWSER.md). |
+| `browser_download` | Ask the host to approve the exact request from `page.download` in a separate call. |
+| `recording` | `{"action":"get_recording_state","arguments":{}}` runs a [recording](RECORDING.md) tool. |
 
-The other tools in this pack stay callable by name on that connection, unlisted. A recording started there without a `session` label also keeps `computer`'s actions. `cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `--legacy-mcp`, `--socket`, `--text-only`, and embedded hosts serve the full tool list that the rest of this file uses.
+A recording started without a `session` label also keeps the actions of `computer` and `browser`. `cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `--legacy-mcp`, `--socket`, `--text-only`, and embedded hosts serve the full tool list that the rest of this file uses.
 
 ## Efficient loop
 

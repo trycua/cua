@@ -9,6 +9,7 @@
 //! `models/live_select.tla` the app switch, stop and cancellation.
 
 mod apps;
+mod browser;
 mod camera;
 mod context;
 mod journal;
@@ -186,6 +187,7 @@ struct Live {
     // Never reset, so no view outlives a switch of app.
     views: u64,
     state: State,
+    browser: browser::Session,
     // The host locked the target with --pid. Otherwise apps selects it.
     scoped: bool,
     #[cfg(feature = "experimental-realtime")]
@@ -315,11 +317,17 @@ fn dispatched(direct: bool, data: &Value) -> bool {
 // Translate only typed failures, never provider text or app content.
 fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
     if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
-        Some("background_unavailable. Only the host can grant foreground input.")
+        if step["tool"] == "click" {
+            Some("background_unavailable. Use set directly on a field or combo box. Only the host can grant foreground input.")
+        } else {
+            Some("background_unavailable. Only the host can grant foreground input.")
+        }
     } else if step["tool"] == "drag"
         && (code == Some("target_occluded") || step["code"] == "target_occluded")
     {
         Some("target_occluded. Choose an exposed path between the same controls. For a vertical drag, try another x within both rows.")
+    } else if code == Some("set_value_unavailable") || step["code"] == "set_value_unavailable" {
+        Some("No accessibility write route. Inspect the field first. For Chromium/Electron, type into the field or use an approved browser attachment.")
     } else if step["phase"] == "find" && step["code"] == "ambiguous" {
         Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
     } else {
@@ -349,14 +357,15 @@ fn failure_receipt(code: Option<&str>, step: &Value, fallback: &str) -> String {
     error.chars().take(1100).collect()
 }
 
-fn needs_edit_review(data: &Value) -> bool {
+fn needs_edit_review(data: &Value, effect: Option<ActionEffect>) -> bool {
     use cua_driver_contract::ActionCommit;
     let step = &data["steps"][0];
     step["tool"] == "set_value"
-        && matches!(
-            step["committed"].as_str().and_then(ActionCommit::from_wire),
-            Some(ActionCommit::Unproven | ActionCommit::NotCommitted)
-        )
+        && (effect == Some(ActionEffect::SuspectedNoop)
+            || matches!(
+                step["committed"].as_str().and_then(ActionCommit::from_wire),
+                Some(ActionCommit::Unproven | ActionCommit::NotCommitted)
+            ))
 }
 
 fn click_after_edit(action: &program::Action, next: Option<&program::Action>) -> bool {
@@ -558,6 +567,11 @@ impl Live {
     }
 
     async fn stop(&mut self) {
+        self.browser = browser::Session::default();
+        self.clear_native().await;
+    }
+
+    async fn clear_native(&mut self) {
         if let State::Ready(ready) = std::mem::replace(&mut self.state, State::Stopped) {
             ready.1.close().await;
         }
@@ -572,7 +586,7 @@ impl Live {
     async fn bind(&mut self, pid: u32) -> Result<()> {
         ensure!(!self.scoped, "this session is locked to its --pid process");
         let target = Arc::new(target::Target::select(pid)?);
-        self.stop().await;
+        self.clear_native().await;
         self.driver.target = target;
         self.state = State::Idle;
         Ok(())
@@ -631,6 +645,7 @@ impl Live {
         log: &mut Journal,
     ) -> Result<Option<(View, Camera)>> {
         turn.validate_observation()?;
+        let capture = turn.capture()?;
         let (mut now, front) = match self.discover(log).await {
             Ok(windows) => windows,
             Err(err) => {
@@ -759,9 +774,9 @@ impl Live {
             .as_ref()
             .filter(|c| c.media.retry_ready())
             .map(|c| c.window);
-        if let Some(old) =
-            camera.take_if(|c| Some(c.window) != next || c.ended() || retry.is_some())
-        {
+        if let Some(old) = camera.take_if(|c| {
+            Some(c.window) != next || c.ended() || retry.is_some() || c.settings != capture
+        }) {
             old.close().await;
         }
         // AX and capture can straddle a dialog appearing. Reconcile once
@@ -774,8 +789,14 @@ impl Live {
         for attempt in 0..2 {
             let Some(id) = next else { break };
             if camera.is_none() {
-                let opened =
-                    Camera::open(&self.driver, id, self.preview.clone(), retry == Some(id)).await?;
+                let opened = Camera::open(
+                    &self.driver,
+                    id,
+                    self.preview.clone(),
+                    retry == Some(id),
+                    capture,
+                )
+                .await?;
                 started = opened.media == source::Media::Running;
                 *camera = Some(opened);
                 if started {
@@ -792,6 +813,7 @@ impl Live {
                 }
             }
             let mut args = turn.observation(self.driver.target.pid, id);
+            capture.apply(&mut args, false);
             if let Some(ms) = walk_timeout {
                 args["timeout_ms"] = json!(ms);
             }
@@ -813,6 +835,11 @@ impl Live {
                     // Only repeat the read. The next attempt still verifies the
                     // process, window set, target bounds and stream lifetime.
                     check_surface(id, &data, self.driver.foreground)?;
+                    if result.images.is_empty() {
+                        if let Some(camera) = camera.as_mut() {
+                            camera.first_frame().await;
+                        }
+                    }
                     walk_timeout = retry_walk_timeout(
                         &data,
                         cua_driver_core::walk_defaults::active().timeout_ms,
@@ -844,7 +871,10 @@ impl Live {
             return Ok(None);
         };
         let mut camera = camera.take().context("window watch closed")?;
-        match self.observe(id, result, data, &mut camera, turn.image_only, log) {
+        match self
+            .observe(id, result, data, &mut camera, turn.image_only, log)
+            .await
+        {
             Ok(view) => Ok(Some((view, camera))),
             Err(error) => {
                 camera.close().await;
@@ -1005,8 +1035,8 @@ impl Live {
                     tokio::time::sleep_until((Instant::now() + dwell).min(deadline)).await;
                 }
             }
-            if n < actions.len() && needs_edit_review(&data) {
-                log.fail(format!("Stopped after action {n}. Check the edited value."));
+            if n < actions.len() && needs_edit_review(&data, effect) {
+                log.fail(format!("Stopped after action {n}. Check the edited value. For Chromium/Electron, use type or an approved browser attachment."));
                 break;
             }
             if action.is_text_block() {
@@ -1091,7 +1121,7 @@ impl Live {
         Ok(true)
     }
 
-    fn observe(
+    async fn observe(
         &mut self,
         id: u64,
         r: ToolResult,
@@ -1150,7 +1180,7 @@ impl Live {
             log.push("Image for observation only. Coordinate input unavailable.");
         }
         camera.renew(&frame);
-        log.content.push(frame);
+        log.content.push(camera.settings.encode(frame).await?);
         Ok(view)
     }
 }
@@ -1217,6 +1247,7 @@ fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
         driver,
         windows: Windows::new(),
         views: 0,
+        browser: browser::Session::default(),
         state: if scoped { State::Idle } else { State::Stopped },
         scoped,
         #[cfg(feature = "experimental-realtime")]
@@ -1455,15 +1486,19 @@ mod tests {
     #[test]
     fn only_uncertain_replacements_interrupt_a_live_plan() {
         let review = |tool: &str, commit: &str| {
-            needs_edit_review(&json!({"ok":true,"steps":[{"tool":tool,"committed":commit}]}))
+            needs_edit_review(
+                &json!({"ok":true,"steps":[{"tool":tool,"committed":commit}]}),
+                None,
+            )
         };
         assert!(review("set_value", "unproven"));
         assert!(review("set_value", "not_committed"));
         assert!(!review("set_value", "committed"));
         assert!(!review("type_text", "unproven"));
-        assert!(!needs_edit_review(
-            &json!({"ok":true,"steps":[{"tool":"set_value"}]})
-        ));
+        let set = json!({"ok":true,"steps":[{"tool":"set_value"}]});
+        assert!(!needs_edit_review(&set, None));
+        assert!(!needs_edit_review(&set, Some(ActionEffect::Unverifiable)));
+        assert!(needs_edit_review(&set, Some(ActionEffect::SuspectedNoop)));
     }
 
     #[test]
@@ -1595,6 +1630,11 @@ mod tests {
 
     #[test]
     fn only_a_refused_lookup_can_suggest_a_new_row() {
+        let set = json!({"tool":"set_value","code":"set_value_unavailable"});
+        assert!(failure_hint(None, &set).unwrap().contains("Chromium"));
+        assert!(failure_hint(Some("background_unavailable"), &set)
+            .unwrap()
+            .contains("host"));
         let mut step = json!({"phase":"find","code":"ambiguous"});
         assert_eq!(
             failure_hint(None, &step),
@@ -1603,6 +1643,16 @@ mod tests {
         assert_eq!(
             failure_hint(Some("background_unavailable"), &step),
             Some("background_unavailable. Only the host can grant foreground input.")
+        );
+        assert!(failure_hint(
+            None,
+            &json!({"tool":"click","code":"background_unavailable"})
+        )
+        .unwrap()
+        .contains("set directly"));
+        assert_eq!(
+            failure_hint(Some("set_value_unavailable"), &Value::Null),
+            failure_hint(None, &set)
         );
         step["phase"] = json!("action");
         assert_eq!(failure_hint(None, &step), None);

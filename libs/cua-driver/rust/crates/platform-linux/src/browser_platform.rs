@@ -867,20 +867,16 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 format!("pid {pid} is outside the Linux process-id range"),
             )
         })?;
-        let (process, executable, electron_app) = tokio::task::spawn_blocking(move || {
-            let process = crate::proc_fs::list_processes()
-                .into_iter()
-                .find(|process| process.pid == pid_u32);
+        let (name, executable, electron_app) = tokio::task::spawn_blocking(move || {
+            let name = crate::proc_fs::live_process_name(pid_u32)?;
             let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
             let electron_app = executable.as_deref().is_some_and(is_electron_app_layout);
             let executable = executable.map(|path| path.to_string_lossy().into_owned());
-            (process, executable, electron_app)
+            Some((name, executable, electron_app))
         })
         .await
         .ok()
-        .and_then(|(process, executable, electron_app)| {
-            process.map(|process| (process, executable, electron_app))
-        })
+        .flatten()
         .ok_or_else(|| {
             BrowserRefusal::new(
                 BrowserRefusalCode::BrowserBindingStale,
@@ -889,7 +885,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         })?;
         let identity = executable
             .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| process.name.clone());
+            .unwrap_or_else(|| name.clone());
         let chromium = electron_app || is_chromium(&identity);
         let gecko = is_firefox(&identity);
         let product_kind = if electron_app {
@@ -907,7 +903,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 BrowserEngineFamily::Unknown
             },
             product_kind,
-            product: Some(process.name),
+            product: Some(name),
             channel: None,
             process_role: process_role_for_pid(pid, product_kind),
             supports_cdp: chromium,

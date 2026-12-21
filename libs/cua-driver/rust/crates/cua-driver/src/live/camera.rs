@@ -12,6 +12,8 @@ use super::{
     structured, window_image, Driver, Journal,
 };
 use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use cua_driver_core::image_utils::{png_bytes_to_jpeg, ScreenshotEncoding};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -23,6 +25,80 @@ use tokio::{
 
 const FALLBACK: Duration = Duration::from_millis(160);
 const MIN_PERIOD: Duration = Duration::from_millis(80);
+pub(super) const FIRST_FRAME: Duration = Duration::from_millis(450);
+
+/// Keep native anchors lossless. Only transcode the image sent to the caller,
+/// never the source used for changed-pixel checks. Size is applied once by
+/// the SDK, which also maps the actor's input coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Capture {
+    pub max_dim: u32,
+    pub encoding: ScreenshotEncoding,
+}
+
+impl Default for Capture {
+    fn default() -> Self {
+        Self {
+            max_dim: 1024,
+            encoding: ScreenshotEncoding::Png,
+        }
+    }
+}
+
+impl Capture {
+    pub fn parse(args: &Value) -> Result<Self> {
+        let max_dim = match args.get("max_width").filter(|n| !n.is_null()) {
+            None => Self::default().max_dim,
+            Some(n) => n
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .context("max_width must be a positive integer")?,
+        };
+        let encoding = ScreenshotEncoding::from_args(
+            "format",
+            args.get("format"),
+            "quality",
+            args.get("quality"),
+        )
+        .map_err(anyhow::Error::msg)?;
+        Ok(Self { max_dim, encoding })
+    }
+
+    pub fn apply(self, args: &mut Value, browser: bool) {
+        args["max_image_dimension"] = json!(self.max_dim);
+        // CDP viewport images are read-only. All native surfaces use the
+        // same lossless source regardless of the requested wire encoding.
+        if browser {
+            args["screenshot_format"] = json!(match self.encoding {
+                ScreenshotEncoding::Png => "png",
+                ScreenshotEncoding::Jpeg { quality } => {
+                    args["screenshot_quality"] = json!(quality);
+                    "jpeg"
+                }
+            });
+        }
+    }
+
+    pub async fn encode(self, mut frame: Value) -> Result<Value> {
+        let ScreenshotEncoding::Jpeg { quality } = self.encoding else {
+            return Ok(frame);
+        };
+        if frame["mimeType"] == "image/jpeg" {
+            return Ok(frame);
+        }
+        ensure!(frame["mimeType"] == "image/png", "expected a PNG frame");
+        let data = frame["data"].take();
+        let jpeg = tokio::task::spawn_blocking(move || -> Result<String> {
+            let png = STANDARD.decode(data.as_str().context("missing image data")?)?;
+            Ok(STANDARD.encode(png_bytes_to_jpeg(&png, quality)?))
+        })
+        .await??;
+        ensure!(jpeg.len() <= super::MAX_FRAME_BYTES, "oversized JPEG frame");
+        Ok(json!({"type":"image","mimeType":"image/jpeg","data":jpeg}))
+    }
+}
+
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(300);
 const HISTORY: usize = 4;
@@ -119,6 +195,7 @@ impl FrameCheck {
 
 pub struct Camera {
     pub window: u64,
+    pub settings: Capture,
     pub backend: &'static str,
     pub media: Media,
     film: watch::Receiver<Film>,
@@ -197,6 +274,7 @@ impl Camera {
         window: u64,
         publisher: preview::Publisher,
         retry: bool,
+        settings: Capture,
     ) -> Result<Self> {
         let source = Source::prepare(driver, window, retry).await?;
         let driver = driver.clone();
@@ -228,8 +306,10 @@ impl Camera {
                     let repaints = *changes.borrow_and_update();
                     let at = Instant::now();
                     last = Some(at);
-                    let frame = match capture_frame(|| read_preview(&driver, window, Some(&feed.0)))
-                        .await
+                    let frame = match capture_frame(|| {
+                        read_preview(&driver, window, Some(&feed.0), settings)
+                    })
+                    .await
                     {
                         Ok(frame) => frame,
                         // A lost process ends the watch. Anything else is
@@ -266,6 +346,7 @@ impl Camera {
         });
         Ok(Self {
             window,
+            settings,
             backend,
             media,
             film,
@@ -276,6 +357,21 @@ impl Camera {
             view_sequence: 0,
             worker,
         })
+    }
+
+    /// A cold capture can race the first paint. Wait only after a missing
+    /// first image, never on the successful path or after a policy refusal.
+    /// A preview is just a wakeup: the actor still needs its own fresh read.
+    pub async fn first_frame(&mut self) {
+        if self.anchor.is_none() && self.film.borrow().samples == 0 {
+            let _reading = Reading::start(&self.request);
+            let _ = tokio::time::timeout(
+                FIRST_FRAME,
+                self.film
+                    .wait_for(|f| f.samples > 0 || f.ended || f.fault.is_some()),
+            )
+            .await;
+        }
     }
 
     pub fn ended(&self) -> bool {
@@ -438,23 +534,21 @@ where
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub async fn preview(driver: &Driver, window: u64) -> Result<Value> {
-    capture_frame(|| read_preview(driver, window, None)).await
+    capture_frame(|| read_preview(driver, window, None, Capture::default())).await
 }
 
 async fn read_preview(
     driver: &Driver,
     window: u64,
     watch: Option<&preview::Publisher>,
+    settings: Capture,
 ) -> Result<Option<Value>> {
-    let result = call(
-        driver,
-        "get_window_state",
-        json!({
-            "pid":driver.target.pid, "window_id":window, "session":"live-preview", "display_only":true,
-            "include_screenshot":true,"include_accessibility_tree":false,"max_image_dimension":1024
-        }),
-    )
-    .await?;
+    let mut args = json!({
+        "pid":driver.target.pid, "window_id":window, "session":"live-preview", "display_only":true,
+        "include_screenshot":true,"include_accessibility_tree":false
+    });
+    settings.apply(&mut args, false);
+    let result = call(driver, "get_window_state", args).await?;
     let data = structured(&result)?;
     ensure!(data["display_only"] == true, "preview unavailable");
     if let Some(watch) = watch.filter(|_| !result.is_error) {
@@ -494,6 +588,7 @@ mod tests {
         let (sender, receiver) = watch::channel(film);
         let camera = Camera {
             window: 1,
+            settings: Capture::default(),
             backend: "sampled",
             media: Media::Off,
             lease: watch::channel(Instant::now()).0,
@@ -505,6 +600,30 @@ mod tests {
             worker: tokio::spawn(std::future::pending()),
         };
         (sender, camera)
+    }
+
+    #[tokio::test]
+    async fn first_frame_wait_is_bounded_and_never_becomes_an_input_anchor() {
+        let (sender, mut camera) = camera(&json!({"data":"old"}));
+        camera.anchor = None;
+        sender.send_replace(Film::default());
+        let start = Instant::now();
+        camera.first_frame().await;
+        assert!(start.elapsed() >= FIRST_FRAME);
+        assert_eq!(FIRST_FRAME, Duration::from_millis(450));
+        let paint = async {
+            tokio::task::yield_now().await;
+            sender.send_modify(|f| {
+                f.push(Instant::now(), json!({"data":"paint"}));
+            });
+        };
+        tokio::time::timeout(Duration::from_millis(200), async {
+            tokio::join!(camera.first_frame(), paint);
+            camera.first_frame().await;
+        })
+        .await
+        .expect("cold camera must wake on paint");
+        assert!(camera.anchor.is_none());
     }
 
     #[tokio::test]

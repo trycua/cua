@@ -5,6 +5,8 @@
 // prelude captures and then deletes from the global object.
 (() => {
   "use strict";
+  const makeApi = globalThis.__api;
+  delete globalThis.__api;
   const host = globalThis.__host;
   const finish = globalThis.__done;
   const emit = globalThis.__log;
@@ -206,11 +208,12 @@
     },
   };
   Object.freeze(cua.computer);
-  Object.freeze(cua);
-  Object.defineProperty(globalThis, "cua", { value: cua, writable: false, configurable: false });
+  const custom = makeApi?.(call);
+  const api = Object.freeze(custom ? custom.browser : cua);
+  Object.defineProperty(globalThis, makeApi ? "browser" : "cua", { value: api, writable: false, configurable: false });
 
   globalThis.__settle = (promise) =>
-    promise.then(
+    (custom ? promise.then(custom.finish) : promise).then(
       (value) => {
         let encoded;
         try {

@@ -41,6 +41,7 @@ use crate::{
     tool::{RegistrySlot, Tool, ToolDef, ToolRegistry, DISABLE_CONFIG_KEY, LEGACY_CONFIG_KEY},
 };
 
+pub mod adapter;
 mod engine;
 
 use engine::{FailureKind, HostCall, HostError, Limits};
@@ -322,6 +323,7 @@ async fn run(registry: &ToolRegistry, request: Request) -> ToolResult {
         max_calls: request.max_calls,
         memory_bytes: MEMORY_BYTES,
         stack_bytes: STACK_BYTES,
+        api: adapter::api(),
     };
     let script = request.script.clone();
     let engine_cancel = cancel.clone();
@@ -399,6 +401,9 @@ impl<'a> Api<'a> {
     }
 
     async fn dispatch(&mut self, op: &str, args: Value) -> Result<Value, HostError> {
+        if adapter::api().is_some() {
+            return adapter::dispatch(op, args).await;
+        }
         let Value::Object(mut args) = args else {
             return Err(HostError::new(
                 "arguments must be an object",

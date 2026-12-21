@@ -238,45 +238,122 @@ pub(crate) fn same_app_surface_over(
     x: f64,
     y: f64,
 ) -> Option<WindowDescription> {
-    use core_graphics::display::CGDisplay;
-    use objc2_app_kit::NSWindow;
-    use objc2_foundation::{MainThreadMarker, NSPoint};
-
     let windows = on_screen_descriptions();
-    let fallback = surface_over_in(&windows, pid, target, x, y)?;
+    let probe = PopupProbe {
+        pid,
+        target,
+        x,
+        y,
+        has_graphic_access: crate::session::has_graphic_access(),
+    };
+    resolve_surface_over(
+        &windows,
+        probe,
+        || appkit_mouse_hit(&windows, pid, target, x, y),
+        |below| crate::input::skylight::window_at_point_below(x, y, below),
+    )
+}
 
+#[derive(Clone, Copy)]
+struct PopupProbe {
+    pid: i32,
+    target: u32,
+    x: f64,
+    y: f64,
+    has_graphic_access: bool,
+}
+
+/// Resolve [`same_app_surface_over`] against a snapshot, preferring AppKit's
+/// public mouse hit-test when available, falling back to SkyLight's
+/// thread-safe hit-test when AppKit cannot run (e.g. no `NSApp` or no pumped
+/// main queue), and failing closed to the geometric popup candidate whenever
+/// hit-testing cannot confirm pass-through.
+fn resolve_surface_over(
+    windows: &[WindowDescription],
+    probe: PopupProbe,
+    run_appkit: impl FnOnce() -> Option<Option<WindowDescription>>,
+    mut skylight_hit_below: impl FnMut(u32) -> Option<u32>,
+) -> Option<WindowDescription> {
+    let fallback = surface_over_in(windows, probe.pid, probe.target, probe.x, probe.y)?;
+    if !probe.has_graphic_access {
+        return Some(fallback);
+    }
+    let hit = match run_appkit() {
+        Some(result) => result,
+        None => mouse_hit_in(
+            windows,
+            probe.pid,
+            probe.target,
+            probe.x,
+            probe.y,
+            &mut skylight_hit_below,
+        )
+        .cloned(),
+    }
+    .unwrap_or(fallback);
+    (hit.window_id != probe.target).then_some(hit)
+}
+
+/// Run AppKit's `windowNumberAtPoint:belowWindowWithWindowNumber:` only when
+/// `NSApp` is initialized (it returns 0 otherwise) and the main thread can
+/// execute it without stalling on an unpumped queue.
+///
+/// Returns `None` when AppKit was skipped or timed out, and `Some(result)`
+/// when AppKit actually executed.
+fn appkit_mouse_hit(
+    windows: &[WindowDescription],
+    pid: i32,
+    target: u32,
+    x: f64,
+    y: f64,
+) -> Option<Option<WindowDescription>> {
+    if !crate::ax::main_thread::can_run_appkit_on_main_thread() {
+        return None;
+    }
+    if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+        return Some(appkit_mouse_hit_on_main(windows, pid, target, x, y, mtm));
+    }
+    let snapshot = windows.to_vec();
     // The selector runs in the driver process, regardless of the hit window's owner.
-    let hit = crate::ax::main_thread::run_ax_mutation(
+    crate::ax::main_thread::run_ax_mutation(
         std::process::id() as i32,
         std::time::Duration::from_millis(100),
         move || {
-            let mtm = MainThreadMarker::new()?;
-            let height = CGDisplay::main().bounds().size.height;
-            if !height.is_finite() || height <= 0.0 {
-                return None;
-            }
-            // Both coordinate spaces use global points, with opposite y axes.
-            let point = NSPoint::new(x, height - y);
-            mouse_hit_in(&windows, pid, target, x, y, |below| {
-                // SAFETY: the marker proves this runs on the AppKit main thread.
-                let number = unsafe {
-                    NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
-                        point,
-                        below as isize,
-                        mtm,
-                    )
-                };
-                u32::try_from(number)
-                    .ok()
-                    .filter(|&id| id != kCGNullWindowID)
-            })
-            .cloned()
+            let mtm = objc2_foundation::MainThreadMarker::new()?;
+            appkit_mouse_hit_on_main(&snapshot, pid, target, x, y, mtm)
         },
     )
     .ok()
-    .flatten()
-    .unwrap_or(fallback);
-    (hit.window_id != target).then_some(hit)
+}
+
+fn appkit_mouse_hit_on_main(
+    windows: &[WindowDescription],
+    pid: i32,
+    target: u32,
+    x: f64,
+    y: f64,
+    mtm: objc2_foundation::MainThreadMarker,
+) -> Option<WindowDescription> {
+    use core_graphics::display::CGDisplay;
+    use objc2_app_kit::NSWindow;
+    use objc2_foundation::NSPoint;
+
+    let height = CGDisplay::main().bounds().size.height;
+    if !height.is_finite() || height <= 0.0 {
+        return None;
+    }
+    // Both coordinate spaces use global points, with opposite y axes.
+    let point = NSPoint::new(x, height - y);
+    mouse_hit_in(windows, pid, target, x, y, |below| {
+        // SAFETY: the marker proves this runs on the AppKit main thread.
+        let number = unsafe {
+            NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, below as isize, mtm)
+        };
+        u32::try_from(number)
+            .ok()
+            .filter(|&id| id != kCGNullWindowID)
+    })
+    .cloned()
 }
 
 /// Every on-screen window, front to back, as WindowServer describes it.
@@ -1461,6 +1538,103 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn resolve_surface_over_guards_graphic_access_and_prefers_appkit_then_skylight() {
+        let overlay = surface(11, 42, "", MENU_WINDOW_LAYER, 100., 50.);
+        let menu = surface(12, 42, "", 0, 100., 50.);
+        let target = chrome_main();
+        let windows = [overlay.clone(), menu.clone(), target.clone()];
+        let gui = PopupProbe {
+            pid: 42,
+            target: 10,
+            x: 150.,
+            y: 80.,
+            has_graphic_access: true,
+        };
+        let headless = PopupProbe {
+            has_graphic_access: false,
+            ..gui
+        };
+
+        // Without graphic access, neither AppKit nor SkyLight runs; fail closed.
+        let res = resolve_surface_over(
+            &windows,
+            headless,
+            || panic!("AppKit must not run without graphic access"),
+            |_| panic!("SkyLight must not run without graphic access"),
+        );
+        assert_eq!(res, Some(overlay.clone()));
+
+        // No geometric popup candidate: neither backend runs.
+        let outside = PopupProbe { y: 400., ..gui };
+        let res = resolve_surface_over(
+            &windows,
+            outside,
+            || panic!("AppKit must not run without a popup candidate"),
+            |_| panic!("SkyLight must not run without a popup candidate"),
+        );
+        assert_eq!(res, None);
+
+        // AppKit ran and hit target: allow click without calling SkyLight.
+        let res = resolve_surface_over(
+            &windows,
+            gui,
+            || Some(Some(target)),
+            |_| panic!("SkyLight must not run after AppKit returned a result"),
+        );
+        assert_eq!(res, None);
+
+        // AppKit ran and hit a real popup below the overlay: refuse with that popup.
+        let res = resolve_surface_over(
+            &windows,
+            gui,
+            || Some(Some(menu.clone())),
+            |_| panic!("SkyLight must not run after AppKit returned a result"),
+        );
+        assert_eq!(res, Some(menu.clone()));
+
+        // AppKit ran and could not confirm a consistent hit: fail closed without SkyLight.
+        let res = resolve_surface_over(
+            &windows,
+            gui,
+            || Some(None),
+            |_| panic!("SkyLight must not run after AppKit ran and returned None"),
+        );
+        assert_eq!(res, Some(overlay.clone()));
+
+        // AppKit unavailable (no NSApp / unpumped main queue / timed out):
+        // SkyLight skips click-through overlays, reports real popups, or fails closed.
+        assert_eq!(
+            resolve_surface_over(&windows, gui, || None, |_| Some(10)),
+            None
+        );
+        assert_eq!(
+            resolve_surface_over(&windows, gui, || None, |_| Some(12)),
+            Some(menu)
+        );
+        assert_eq!(
+            resolve_surface_over(&windows, gui, || None, |_| None),
+            Some(overlay)
+        );
+    }
+
+    #[test]
+    fn appkit_mouse_hit_skips_immediately_without_main_queue() {
+        let overlay = surface(11, 42, "", MENU_WINDOW_LAYER, 100., 50.);
+        let windows = vec![overlay, chrome_main()];
+        let started = std::time::Instant::now();
+        let hit = std::thread::spawn(move || appkit_mouse_hit(&windows, 42, 10, 150., 80.))
+            .join()
+            .unwrap();
+        assert_eq!(hit, None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "must skip AppKit dispatch instead of stalling 100ms: {:?}",
+            started.elapsed()
+        );
+        assert!(!crate::ax::main_thread::main_queue_stalled());
     }
 
     #[test]

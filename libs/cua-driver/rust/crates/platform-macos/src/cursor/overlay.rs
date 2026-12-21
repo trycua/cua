@@ -1100,6 +1100,7 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
     // AppKit uses Text Input Sources on this thread from here on.
     crate::input::input_source::main_thread_runs_event_loop();
+    crate::ax::main_thread::claim_driver_nsapp();
     let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
     // NSApplicationActivationPolicyProhibited = 2 (no Dock icon, no menu bar, never active)
     // setActivationPolicy: returns BOOL (success), not void.
@@ -1120,7 +1121,9 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     install_activation_repin_observer();
 
     // ---- NSApplication run loop (blocks until process exits) ----
+    let _main_loop = crate::ax::main_thread::enter_main_loop();
     let _: () = msg_send![app, run];
+    drop(_main_loop);
     OVERLAY_WINDOW_IDS.lock().unwrap().clear();
 }
 

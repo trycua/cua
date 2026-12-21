@@ -459,8 +459,8 @@ requires-dist = [
     { name = "cua-agent", extras = ["all"], marker = "python_full_version >= '3.11' and extra == 'all'", specifier = ">=0.8.0" },
     { name = "cua-agent", extras = ["cloud"], marker = "python_full_version >= '3.11' and extra == 'agent'", specifier = ">=0.8.0" },
     { name = "cua-agent", extras = ["ui"], marker = "python_full_version >= '3.11' and extra == 'ui'", specifier = ">=0.8.0" },
-    { name = "cua-sandbox", marker = "python_full_version >= '3.11' and extra == 'all'", specifier = ">=0.8.0" },
-    { name = "cua-sandbox", marker = "python_full_version >= '3.11' and extra == 'sandbox'", specifier = ">=0.8.0" },
+    { name = "cua-sandbox", marker = "python_full_version >= '3.11' and extra == 'all'", specifier = ">=0.9.1" },
+    { name = "cua-sandbox", marker = "python_full_version >= '3.11' and extra == 'sandbox'", specifier = ">=0.9.1" },
     { name = "pytest", marker = "extra == 'test'" },
 ]
 provides-extras = ["test", "sandbox", "agent", "ui", "all"]
@@ -551,7 +551,7 @@ provides-extras = ["computer", "openai", "anthropic", "qwen", "uitars", "uitars-
 
 [[package]]
 name = "cua-bench"
-version = "0.4.44"
+version = "0.4.45"
 source = { editable = "../cua-bench" }
 dependencies = [
     { name = "aiohttp" },

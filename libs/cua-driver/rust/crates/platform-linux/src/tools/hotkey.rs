@@ -17,6 +17,7 @@ use super::impl_::{
     foreground_hyprland_refusal, hyprland_foreground, input_error_result,
     invalid_pointer_arguments, is_chromium_embedder, is_modifier, isolated_hyprland_action,
     isolated_hyprland_background, isolated_hyprland_refusal, key_route_result,
+    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
     position_named_session_keyboard_cursor, prove_token_element, resolve_cursor_key,
     resolve_element_local_coords, spawn_blocking_bounded, stale_observed_element,
     unavailable_chromium_background, unavailable_gtk_keyboard_background,
@@ -79,6 +80,9 @@ impl Tool for HotkeyTool {
                 return ToolResult::error("keys must include at least one non-modifier key.");
             };
             let display = keys.join("+");
+            if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -107,10 +111,6 @@ impl Tool for HotkeyTool {
         let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
             Ok(resolved) => resolved,
             Err(error) => return error,
-        };
-        let token = match prove_token_element(pid, &resolved, "hotkey").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
         };
         let resolved_element_index = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element { element_index, .. } => {
@@ -173,6 +173,13 @@ impl Tool for HotkeyTool {
                     }
                 }
             }
+        };
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
+        let token = match prove_token_element(pid, &resolved, "hotkey").await {
+            Ok(token) => token,
+            Err(refusal) => return refusal,
         };
 
         // Parse keys array (preferred) or fall back to legacy key+modifiers.

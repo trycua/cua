@@ -50,9 +50,13 @@ loops:
   the receipts.
 - **Continuous window watch.** The server watches the target window directly
   (`ScreenCaptureKit` on macOS, `WGC` on Windows, `XDamage` on Linux X11).
-  Before each action in a batch it checks process identity, window geometry,
-  and surface state, stopping before input if a modal appears or the target
-  changes.
+  macOS and Windows can fall back to sampled capture when the native watch
+  cannot start, and report the capture source. Linux X11 does not fall back:
+  `XDamage` there needs an X server with the `Composite`, `DAMAGE` and
+  `XFixes` extensions, so if one is missing the first `computer` observation
+  returns an error. Before each action in a batch it checks process identity,
+  window geometry, and surface state, stopping before input if a modal
+  appears or the target changes.
 - **Non-blocking cursor motion.** The agent cursor glides and retargets
   asynchronously on its render thread and never stalls input dispatch.
 - **Bounded post-action observation.** Under an active live observer,

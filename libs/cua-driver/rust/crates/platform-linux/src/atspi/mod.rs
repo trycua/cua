@@ -105,6 +105,7 @@ pub struct AtspiNode {
     pub object_ref: Option<native::ObjectRef>,
 }
 
+#[derive(Default)]
 pub struct AtspiTreeResult {
     pub tree_markdown: String,
     pub nodes: Vec<AtspiNode>,
@@ -153,6 +154,16 @@ pub struct AtspiTreeResult {
 pub const DEFAULT_WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 impl AtspiTreeResult {
+    fn kwin_unavailable(elapsed: std::time::Duration) -> Self {
+        Self {
+            degraded_reason: Some(
+                "atspi_window_unscoped: could not match a unique KWin accessibility frame".into(),
+            ),
+            elapsed_ms: elapsed.as_millis(),
+            ..Self::default()
+        }
+    }
+
     /// `max_elements` caps a `query` read's matching rows, as the walk
     /// counted them; the filter cuts any the walk could not count in time
     /// (an unlabelled control's "of M" total) and says the tree was cut.
@@ -211,12 +222,16 @@ pub(crate) fn walk_tree_for_recording(
     xid: u64,
     timeout: std::time::Duration,
 ) -> AtspiTreeResult {
+    let started = std::time::Instant::now();
     if let Ok(Some(walked)) =
         native::walk_tree_bounded_with_timeout(pid, xid, None, None, None, timeout)
     {
         if !walked.markdown.is_empty() {
             return AtspiTreeResult::from_walked(walked, None, None);
         }
+    }
+    if crate::wayland::kwin_capture::listed(xid) {
+        return AtspiTreeResult::kwin_unavailable(started.elapsed());
     }
     walk_via_x11_properties(xid, None)
 }
@@ -272,6 +287,7 @@ pub fn walk_tree_bounded_within(
     const MAX_ATTEMPTS: usize = 4;
     const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(150);
     let started = std::time::Instant::now();
+    let kwin = crate::wayland::kwin_capture::listed(xid);
     let mut native_failure = None;
     let mut last_partial: Option<native::WalkedTree> = None;
     for attempt in 0..MAX_ATTEMPTS {
@@ -288,6 +304,9 @@ pub fn walk_tree_bounded_within(
             remaining,
         ) {
             Ok(Some(walked)) => {
+                if kwin && !walked.window_scoped && walked.truncation.is_none() {
+                    return AtspiTreeResult::kwin_unavailable(started.elapsed());
+                }
                 // Only retry a possible cold bridge. Keep partial results
                 // and honor the original budget even for a root-only walk.
                 let is_last = attempt == MAX_ATTEMPTS - 1
@@ -317,6 +336,11 @@ pub fn walk_tree_bounded_within(
         if !walked.markdown.is_empty() || walked.truncation.is_some() {
             let mut result = AtspiTreeResult::from_walked(walked, query, max_elements);
             if result.nodes.is_empty() {
+                if kwin {
+                    result.trusted = false;
+                    result.degraded_reason = result.truncation_reason.clone();
+                    return result;
+                }
                 // Nothing came back in time: the X11 property tree is the
                 // best discovery aid, but say WHY it is all we have.
                 let mut fallback = walk_via_x11_properties(xid, query);
@@ -339,6 +363,9 @@ pub fn walk_tree_bounded_within(
         }
     }
 
+    if kwin {
+        return AtspiTreeResult::kwin_unavailable(started.elapsed());
+    }
     // Fallback: X11 window properties as minimal tree.
     let mut fallback = walk_via_x11_properties(xid, query);
     fallback.elapsed_ms = started.elapsed().as_millis();
@@ -1208,6 +1235,22 @@ mod token_dispatch_tests {
 
     fn gone(_: &native::ObjectRef) -> Result<String> {
         Err(native::CachedElementGone("cached element is gone".into()).into())
+    }
+
+    #[test]
+    fn stale_kwin_token_cannot_cross_into_the_first_application_window() {
+        // A precedes B in the application walk, but B was first in its snapshot.
+        let (a, b) = (0, 1);
+        assert!(native::kwin_window_proof(None, Some(b)).is_err());
+        assert!(native::kwin_window_proof(Some(a), Some(b)).is_err());
+        assert!(native::kwin_window_proof(Some(b), None).is_err());
+        let proof = native::kwin_window_proof(Some(b), Some(b)).unwrap();
+        let error = token(proof)
+            .act(gone, |idx| {
+                panic!("stale window B token targeted window A at index {idx}")
+            })
+            .unwrap_err();
+        assert!(error.is::<native::CachedElementGone>());
     }
 
     #[test]

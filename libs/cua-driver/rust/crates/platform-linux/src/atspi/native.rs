@@ -1809,15 +1809,21 @@ mod hyprland_frame_tests {
             Some(1)
         );
 
-        // Single Qt top-level may omit the desktop application suffix.
+        // Single Qt top-level may omit the desktop application suffix, matching
+        // case-insensitively against app_name or its final reverse-DNS segment.
         for sep in [" — ", " -- "] {
-            let qt = kwin_window(0xE000_0003, &format!("Document{sep}kate"), "kate");
+            let qt = kwin_window(0xE000_0003, &format!("Document{sep}Kate"), "kate");
             assert_eq!(
                 correlate_kwin_frame(&[(0, "frame", "Document")], &[&qt], qt.xid, 1),
                 Some(0)
             );
+            let rdns = kwin_window(0xE000_0005, &format!("Document{sep}Kate"), "org.kde.kate");
+            assert_eq!(
+                correlate_kwin_frame(&[(0, "frame", "Document")], &[&rdns], rdns.xid, 1),
+                Some(0)
+            );
             // Suffix form is rejected if another window or seed exists, or if
-            // the app suffix does not match.
+            // the app suffix is empty / does not match.
             assert_eq!(
                 correlate_kwin_frame(&[(0, "frame", "Document")], &[&qt], qt.xid, 2),
                 None
@@ -1831,7 +1837,51 @@ mod hyprland_frame_tests {
                 correlate_kwin_frame(&[(0, "frame", "Document")], &[&wrong_app], wrong_app.xid, 1),
                 None
             );
+            let middle_segment =
+                kwin_window(0xE000_0006, &format!("Document{sep}kde"), "org.kde.kate");
+            assert_eq!(
+                correlate_kwin_frame(
+                    &[(0, "frame", "Document")],
+                    &[&middle_segment],
+                    middle_segment.xid,
+                    1,
+                ),
+                None
+            );
+            let trailing_dot = kwin_window(0xE000_0007, &format!("Document{sep}"), "org.kde.");
+            assert_eq!(
+                correlate_kwin_frame(
+                    &[(0, "frame", "Document")],
+                    &[&trailing_dot],
+                    trailing_dot.xid,
+                    1,
+                ),
+                None
+            );
+            let empty_app = kwin_window(0xE000_0008, &format!("Document{sep}"), "");
+            assert_eq!(
+                correlate_kwin_frame(&[(0, "frame", "Document")], &[&empty_app], empty_app.xid, 1),
+                None
+            );
         }
+    }
+
+    #[test]
+    fn kwin_popup_filtering_keeps_top_level_single_and_unique() {
+        let top = kwin_window(0xE000_0010, "Document — Kate", "org.kde.kate");
+        let popup = kwin_window(0xE000_0011, "Document — Kate", "org.kde.kate");
+        let other_pid = crate::x11::WindowInfo {
+            pid: Some(99),
+            ..kwin_window(0xE000_0012, "Document — Kate", "org.kde.kate")
+        };
+        let all = [top.clone(), popup.clone(), other_pid];
+        let owned = kwin_owned_top_levels(&all, 42, |id| id == popup.xid);
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].xid, top.xid);
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "frame", "Document")], &owned, top.xid, 1),
+            Some(0)
+        );
     }
 
     #[test]
@@ -1880,6 +1930,32 @@ fn is_kwin_window_role(role: &str) -> bool {
     )
 }
 
+fn kwin_app_suffix_matches(suffix: &str, app_name: &str) -> bool {
+    let suffix = suffix.trim();
+    let app_name = app_name.trim();
+    if suffix.is_empty() || app_name.is_empty() {
+        return false;
+    }
+    if suffix.eq_ignore_ascii_case(app_name) {
+        return true;
+    }
+    app_name
+        .rsplit_once('.')
+        .map(|(_, last)| last)
+        .is_some_and(|last| !last.is_empty() && suffix.eq_ignore_ascii_case(last))
+}
+
+fn kwin_owned_top_levels(
+    windows: &[crate::x11::WindowInfo],
+    pid: u32,
+    is_popup: impl Fn(u64) -> bool,
+) -> Vec<&crate::x11::WindowInfo> {
+    windows
+        .iter()
+        .filter(|w| w.pid == Some(pid) && !is_popup(w.xid))
+        .collect()
+}
+
 /// Correlate a KWin top-level window against AT-SPI top-level `(ordinal, role, name)`
 /// entries by unique title. A single Qt top-level may omit the desktop application
 /// suffix (`" — <app_name>"` or `" -- <app_name>"`).
@@ -1906,9 +1982,10 @@ fn correlate_kwin_frame(
             || (single
                 && !name.is_empty()
                 && title.strip_prefix(name).is_some_and(|tail| {
-                    [" — ", " -- "]
-                        .iter()
-                        .any(|sep| tail.strip_prefix(sep) == Some(target.app_name.as_str()))
+                    [" — ", " -- "].iter().any(|sep| {
+                        tail.strip_prefix(sep)
+                            .is_some_and(|suffix| kwin_app_suffix_matches(suffix, &target.app_name))
+                    })
                 }))
         {
             if found.is_some() {
@@ -1931,15 +2008,19 @@ async fn resolve_window_frame(
     xid: u64,
     seeds: &[RawObjectRef],
 ) -> Option<usize> {
-    if crate::wayland::is_kwin_window(xid) {
+    if crate::wayland::kwin_capture::listed(xid) {
         use crate::wayland::kwin_capture;
+        if !kwin_capture::knows_window(xid) {
+            return None;
+        }
         // Plasma gives exact window IDs, but Qt may expose client-local frames.
         // Match a unique title on both sides instead of guessing by position.
         if kwin_capture::popup_owner(xid).is_some() {
             return None;
         }
         let windows = bounded_blocking(kwin_capture::list_windows).await?.ok()?;
-        let owned: Vec<_> = windows.iter().filter(|w| w.pid == Some(pid)).collect();
+        let owned =
+            kwin_owned_top_levels(&windows, pid, |id| kwin_capture::popup_owner(id).is_some());
         let target = owned.iter().find(|w| w.xid == xid)?;
         let title = target.title.trim();
         if title.is_empty() || owned.iter().filter(|w| w.title.trim() == title).count() != 1 {
@@ -2250,7 +2331,7 @@ async fn collect_visited_bounded_opts<'a>(
     } else {
         resolve_window_frame(conn, pid, xid, &seeds).await
     };
-    if scoped_frame.is_none() && crate::wayland::is_kwin_window(xid) {
+    if scoped_frame.is_none() && crate::wayland::kwin_capture::listed(xid) {
         return Ok(Some(Collected {
             visited: Vec::new(),
             scoped_frame: None,
@@ -9171,8 +9252,9 @@ pub(crate) fn snapshot_binds_window(
 
 pub fn snapshot_binds_window_for(pid: u32, xid: u64, window_scoped: bool, trusted: bool) -> bool {
     snapshot_binds_window(
-        crate::wayland::is_wayland()
-            && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session()),
+        crate::wayland::kwin_capture::listed(xid)
+            || crate::wayland::is_wayland()
+                && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session()),
         window_scoped,
         trusted,
         || window_scope_proven(pid, xid, None),
@@ -9204,7 +9286,7 @@ pub enum WindowProof {
     /// must act on that element and never re-resolve an index.
     Proven,
     /// The session keeps its own route (X11, Hyprland, compositors without a
-    /// GNOME Shell); no proof was needed.
+    /// GNOME Shell other than KWin); no proof was needed.
     NotRequired,
 }
 
@@ -9221,18 +9303,30 @@ pub(crate) fn window_element_membership(
     window_bound_element(frame, scoped_frame, scope_proven)
 }
 
-/// Fresh-walk proof that `element` still belongs to window `xid`, for an
-/// action on behalf of that window. The walk is scoped to `xid` and judged by
-/// the rule window-bound bounds use. X11, Hyprland and compositors without a
-/// GNOME Shell keep their own routes ([`WindowProof::NotRequired`]).
+pub(super) fn kwin_window_proof(
+    element_frame: Option<usize>,
+    scoped_frame: Option<usize>,
+) -> Result<WindowProof> {
+    window_element_membership(element_frame, scoped_frame, || scoped_frame.is_some())?;
+    Ok(WindowProof::Proven)
+}
+
+/// KWin walks put the requested frame first. A stale identity must never be
+/// resolved by index in a differently ordered application-wide walk.
 pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Result<WindowProof> {
-    if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
-        return Ok(WindowProof::NotRequired);
-    }
-    let shell_windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
-    if shell_windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
-        return Ok(WindowProof::NotRequired);
-    }
+    let kwin = crate::wayland::kwin_capture::listed(xid);
+    let shell_windows = if kwin {
+        None
+    } else {
+        if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
+            return Ok(WindowProof::NotRequired);
+        }
+        let windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
+        if windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
+            return Ok(WindowProof::NotRequired);
+        }
+        windows
+    };
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async move {
@@ -9245,6 +9339,9 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
             let element_frame = element.find(&visited).map(|v| v.frame_ordinal);
+            if kwin {
+                return kwin_window_proof(element_frame, scoped_frame);
+            }
             window_element_membership(element_frame, scoped_frame, || {
                 gnome_window_scope_proven(xid, scoped_frame, false, || true, || shell_windows)
             })

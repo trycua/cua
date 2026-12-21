@@ -32,6 +32,13 @@ pub struct RightClickTool {
 }
 static RCLICK_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+impl RightClickTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        args.require_u32("pid")?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Tool for RightClickTool {
     fn def(&self) -> &ToolDef {

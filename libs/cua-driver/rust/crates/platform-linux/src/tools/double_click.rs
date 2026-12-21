@@ -38,6 +38,13 @@ pub struct DoubleClickTool {
 }
 static DCLICK_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+impl DoubleClickTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        args.require_u32("pid")?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Tool for DoubleClickTool {
     fn def(&self) -> &ToolDef {

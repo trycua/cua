@@ -41,6 +41,23 @@ pub struct PressKeyTool {
 }
 static PRESS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+impl PressKeyTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        use cua_driver_core::tool_args::ArgsExt as _;
+        if (args.opt_str("scope").as_deref() == Some("desktop")
+            || coordinate_frame_is_desktop(args))
+            && args.get("pid").is_none()
+        {
+            parse_typed_projection::<PressKeyInput>("press_key", args)?;
+            return Ok(());
+        }
+        let pid = args.u64_or("pid", 0) as u32;
+        args.require_str("key")?;
+        self.state.snapshots.resolve(pid as i32, args)?;
+        Ok(())
+    }
+}
+
 /// Turn a modified `press_key` request into the chord an underlying keyboard
 /// path expects when it takes a single key and no separate modifier list.
 ///

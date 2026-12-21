@@ -241,24 +241,94 @@ pub fn check_input_args(args: &Value) -> Option<ToolResult> {
     if PromptInput::from_args(args) == PromptInput::Allow {
         return None;
     }
-    if let Some(pid) = targeted_pid(args) {
-        if let Some(owner) = prompt_owner_for(Some(pid), None) {
-            return Some(security_prompt::refusal(&owner));
-        }
+    if let Some(owner) = targeted_pid(args).and_then(|pid| prompt_owner_for(Some(pid), None)) {
+        return Some(security_prompt::refusal(&owner));
     }
+    check_windows_for_input(args)
+}
+
+fn check_windows_for_input(args: &Value) -> Option<ToolResult> {
     let windows = crate::wayland::list_windows_checked(None);
     check_input_args_with_windows(args, windows, false)
 }
 
-/// Tool wrapper that enforces [`check_input_args`] before delegating to an
-/// input tool on Linux.
+#[cfg(test)]
+pub(crate) fn check_windows_result(
+    args: &Value,
+    windows: anyhow::Result<Vec<WindowInfo>>,
+) -> Option<ToolResult> {
+    check_input_args_with_windows(args, windows, false)
+}
+
+/// Pure, in-memory argument validator run by [`SecurityPromptGuardTool`] before
+/// enumerating desktop windows.
+///
+/// Returning `Err(result)` rejects calls whose arguments cannot deliver input
+/// without performing display IPC or masking argument errors behind
+/// `security_prompt_protected`.
+pub type ArgValidator<T> = fn(&T, &Value) -> Result<(), ToolResult>;
+
+fn no_arg_validation<T>(_tool: &T, _args: &Value) -> Result<(), ToolResult> {
+    Ok(())
+}
+
+/// Tool wrapper that enforces Linux security-prompt protection before
+/// delegating to an input tool.
+///
+/// In `unrestricted` mode (`PromptInput::Allow`), the guard delegates directly
+/// to the wrapped tool. Otherwise it:
+/// 1. Refuses explicit `pid` targets owned by a polkit or credential prompt via
+///    `/proc` without enumerating windows (matching macOS `refuse_pid`).
+/// 2. Runs any attached pure, in-memory [`ArgValidator`] so malformed or
+///    incomplete calls that can never deliver input return their own argument
+///    error instead of failing closed on display enumeration.
+/// 3. Runs fail-closed window enumeration (`list_windows_checked`) off the
+///    async worker before calling `inner.invoke`.
 pub struct SecurityPromptGuardTool<T: Tool> {
     inner: T,
+    validate_args: ArgValidator<T>,
 }
 
 impl<T: Tool> SecurityPromptGuardTool<T> {
     pub fn new(inner: T) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            validate_args: no_arg_validation,
+        }
+    }
+
+    /// Attach a strictly side-effect-free argument validator that runs after
+    /// the direct `pid` prompt-owner check and before display-wide window
+    /// enumeration.
+    pub fn with_arg_validator(mut self, validate_args: ArgValidator<T>) -> Self {
+        self.validate_args = validate_args;
+        self
+    }
+
+    pub(crate) async fn invoke_with_checks<FPid, FWin, Fut>(
+        &self,
+        args: Value,
+        prompt_owner_for_pid: FPid,
+        check_windows: FWin,
+    ) -> ToolResult
+    where
+        FPid: FnOnce(u32) -> Option<String> + Send,
+        FWin: FnOnce(Value) -> Fut + Send,
+        Fut: std::future::Future<Output = Option<ToolResult>> + Send,
+    {
+        if PromptInput::from_args(&args) == PromptInput::Allow {
+            return self.inner.invoke(args).await;
+        }
+        if let Some(owner) = targeted_pid(&args).and_then(prompt_owner_for_pid) {
+            return security_prompt::refusal(&owner);
+        }
+        if let Err(invalid) = (self.validate_args)(&self.inner, &args) {
+            return invalid;
+        }
+        if let Some(refused) = check_windows(args.clone()).await {
+            return refused;
+        }
+        self.inner.invoke(args).await
     }
 }
 
@@ -302,18 +372,26 @@ impl<T: Tool + Send + Sync> Tool for SecurityPromptGuardTool<T> {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        let check_args = args.clone();
-        match cua_driver_core::desktop_state::spawn_blocking(move || check_input_args(&check_args))
-            .await
-        {
-            Ok(Some(refused)) => return refused,
-            Ok(None) => {}
-            Err(err) => {
-                tracing::error!("linux security prompt guard task failed closed: {err}");
-                return security_prompt::refusal("linux_security_prompt_check_failed");
-            }
-        }
-        self.inner.invoke(args).await
+        self.invoke_with_checks(
+            args,
+            |pid| prompt_owner_for(Some(pid), None),
+            |check_args| async move {
+                match cua_driver_core::desktop_state::spawn_blocking(move || {
+                    check_windows_for_input(&check_args)
+                })
+                .await
+                {
+                    Ok(refused) => refused,
+                    Err(err) => {
+                        tracing::error!("linux security prompt guard task failed closed: {err}");
+                        Some(security_prompt::refusal(
+                            "linux_security_prompt_check_failed",
+                        ))
+                    }
+                }
+            },
+        )
+        .await
     }
 }
 
@@ -661,5 +739,156 @@ mod tests {
                 "custom validation failure"
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn guard_wrapper_orders_pid_check_arg_validation_and_window_check() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct RecordingTool {
+            def: ToolDef,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl Tool for RecordingTool {
+            fn def(&self) -> &ToolDef {
+                &self.def
+            }
+
+            async fn invoke(&self, _args: Value) -> ToolResult {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                ToolResult::text("ok")
+            }
+        }
+
+        fn require_token(_tool: &RecordingTool, args: &Value) -> Result<(), ToolResult> {
+            if args.get("element_token").and_then(Value::as_str).is_none() {
+                return Err(ToolResult::error(
+                    "set_value requires element_token to address the target element.",
+                ));
+            }
+            Ok(())
+        }
+
+        fn text(result: &ToolResult) -> &str {
+            match result.content.first() {
+                Some(cua_driver_core::protocol::Content::Text { text, .. }) => text.as_str(),
+                other => panic!("expected text ToolResult, got {other:?}"),
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let wrapped = SecurityPromptGuardTool::new(RecordingTool {
+            def: ToolDef {
+                name: "set_value".into(),
+                description: "test".into(),
+                input_schema: json!({"type": "object"}),
+                read_only: false,
+                destructive: true,
+                idempotent: false,
+                open_world: true,
+            },
+            calls: calls.clone(),
+        })
+        .with_arg_validator(require_token);
+
+        let window_checks = Arc::new(AtomicUsize::new(0));
+
+        // 1. Invalid arguments for a non-prompt pid fail before window enumeration.
+        let checks = window_checks.clone();
+        let invalid = wrapped
+            .invoke_with_checks(
+                json!({"pid": 1, "window_id": 1, "value": "0"}),
+                |_| None,
+                move |args| {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        check_windows_result(&args, Err(anyhow::anyhow!("no display configured")))
+                    }
+                },
+            )
+            .await;
+        assert_eq!(invalid.is_error, Some(true));
+        assert_eq!(
+            text(&invalid),
+            "set_value requires element_token to address the target element."
+        );
+        assert_eq!(window_checks.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 2. Direct prompt pid targets are still refused before argument validation.
+        let checks = window_checks.clone();
+        let prompt_pid = wrapped
+            .invoke_with_checks(
+                json!({"pid": 4242, "window_id": 1, "value": "0"}),
+                |pid| (pid == 4242).then(|| "polkit-gnome-authentication-agent-1".to_owned()),
+                move |args| {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    async move { check_windows_result(&args, Ok(Vec::new())) }
+                },
+            )
+            .await;
+        assert_refused_with_owner(Some(prompt_pid), "polkit-gnome-authentication-agent-1");
+        assert_eq!(window_checks.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 3. Valid arguments still fail closed when window enumeration errors.
+        let checks = window_checks.clone();
+        let enum_err = wrapped
+            .invoke_with_checks(
+                json!({"pid": 1, "window_id": 1, "element_token": "1:0", "value": "0"}),
+                |_| None,
+                move |args| {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        check_windows_result(&args, Err(anyhow::anyhow!("no display configured")))
+                    }
+                },
+            )
+            .await;
+        assert_refused_with_owner(Some(enum_err), ENUMERATION_UNAVAILABLE_OWNER);
+        assert_eq!(window_checks.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 4. Valid arguments still fail closed while a prompt window is visible.
+        let checks = window_checks.clone();
+        let prompt_win = wrapped
+            .invoke_with_checks(
+                json!({"pid": 1, "window_id": 1, "element_token": "1:0", "value": "0"}),
+                |_| None,
+                move |args| {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        check_windows_result(
+                            &args,
+                            Ok(vec![sample_window(7, "gcr-prompter", 0, 0, true)]),
+                        )
+                    }
+                },
+            )
+            .await;
+        assert_refused_with_owner(Some(prompt_win), "gcr-prompter");
+        assert_eq!(window_checks.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 5. Valid arguments reach the inner tool when no prompt is present.
+        let checks = window_checks.clone();
+        let ok = wrapped
+            .invoke_with_checks(
+                json!({"pid": 1, "window_id": 1, "element_token": "1:0", "value": "0"}),
+                |_| None,
+                move |args| {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        check_windows_result(&args, Ok(vec![sample_window(1, "kitty", 0, 0, true)]))
+                    }
+                },
+            )
+            .await;
+        assert_ne!(ok.is_error, Some(true));
+        assert_eq!(window_checks.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

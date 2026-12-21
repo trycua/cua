@@ -486,7 +486,67 @@ enum ForegroundElementPlacement {
     NoPoint { reason: String },
 }
 
+fn parse_desktop_click_args(
+    args: &Value,
+) -> Result<(cua_driver_contract::LegacyClickInput, usize), ToolResult> {
+    if args.get("scope").and_then(Value::as_str) != Some("desktop") {
+        return Err(ToolResult::error(
+            "click: x,y given with no pid/window_id requires scope=\"desktop\"; \
+             use get_desktop_state to read true screen pixels first."
+                .to_string(),
+        )
+        .with_structured(json!({
+            "code": "desktop_coordinate_scope_required",
+            "suggestion": "pass scope=desktop",
+        })));
+    }
+    let input = parse_legacy_click_input(args)?;
+    let n = input.count.unwrap_or(1);
+    if n == 0 {
+        return Err(ToolResult::error("click.count must be at least 1.")
+            .with_structured(json!({ "code": "invalid_arguments" })));
+    }
+    Ok((input, click_train(u64::from(n))))
+}
+
+fn parse_window_click_button(args: &Value) -> Result<u8, ToolResult> {
+    // Surface 5: reject unknown buttons so a typo can't silently fall through
+    // to a left-click. Empty string keeps back-compat with old clients.
+    let button_str_raw = args.str_or("button", "left").to_lowercase();
+    if !matches!(button_str_raw.as_str(), "" | "left" | "right" | "middle") {
+        return Err(ToolResult::error(format!(
+            "click: unknown button \"{button_str_raw}\" — expected one of left, right, middle."
+        )));
+    }
+    let button_str = if button_str_raw.is_empty() {
+        "left"
+    } else {
+        button_str_raw.as_str()
+    };
+    Ok(parse_mouse_button(button_str))
+}
+
 impl ClickTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        let has_pid = args.get("pid").is_some_and(|v| !v.is_null());
+        let has_window_id = args.get("window_id").is_some_and(|v| !v.is_null());
+        let has_xy = args.get("x").is_some_and(Value::is_number)
+            && args.get("y").is_some_and(Value::is_number);
+        if args.get("capture_id").is_some() && !has_xy {
+            return Err(
+                ToolResult::error("click.capture_id requires both x and y coordinates.")
+                    .with_structured(json!({ "code": "invalid_arguments" })),
+            );
+        }
+        if has_xy && !has_pid && !has_window_id {
+            parse_desktop_click_args(args)?;
+            return Ok(());
+        }
+        let pid = args.require_u32("pid")?;
+        parse_window_click_button(args)?;
+        self.state.snapshots.resolve(pid as i32, args)?;
+        Ok(())
+    }
     /// X11 foreground element click. Behave like a user when the element is
     /// really on screen: activate the window and XTest-click the element's
     /// centre. A degenerate centre — the walk answering (0,0) for a menu item
@@ -967,28 +1027,11 @@ impl Tool for ClickTool {
                 .with_structured(json!({ "code": "invalid_arguments" }));
         }
         if has_xy && !has_pid && !has_window_id {
-            if args.get("scope").and_then(Value::as_str) != Some("desktop") {
-                return ToolResult::error(
-                    "click: x,y given with no pid/window_id requires scope=\"desktop\"; \
-                     use get_desktop_state to read true screen pixels first."
-                        .to_string(),
-                )
-                .with_structured(json!({
-                    "code": "desktop_coordinate_scope_required",
-                    "suggestion": "pass scope=desktop",
-                }));
-            }
-            let input = match parse_legacy_click_input(&args) {
-                Ok(input) => input,
+            let (input, n) = match parse_desktop_click_args(&args) {
+                Ok(parsed) => parsed,
                 Err(result) => return result,
             };
             let button = parse_mouse_button(input.button.unwrap_or(ClickButton::Left).as_str());
-            let n = input.count.unwrap_or(1);
-            if n == 0 {
-                return ToolResult::error("click.count must be at least 1.")
-                    .with_structured(json!({ "code": "invalid_arguments" }));
-            }
-            let n = click_train(u64::from(n));
             let space = match desktop_input_space().await {
                 Ok(space) => space,
                 Err(error) => {
@@ -1101,20 +1144,10 @@ impl Tool for ClickTool {
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         let count = click_train(args.u64_or("count", 1));
         let isolated_background = isolated_hyprland_background(delivery);
-        // Surface 5: reject unknown buttons so a typo can't silently fall through
-        // to a left-click. Empty string keeps back-compat with old clients.
-        let button_str_raw = args.str_or("button", "left").to_lowercase();
-        if !matches!(button_str_raw.as_str(), "" | "left" | "right" | "middle") {
-            return ToolResult::error(format!(
-                "click: unknown button \"{button_str_raw}\" — expected one of left, right, middle."
-            ));
-        }
-        let button_str = if button_str_raw.is_empty() {
-            "left"
-        } else {
-            button_str_raw.as_str()
+        let button = match parse_window_click_button(&args) {
+            Ok(button) => button,
+            Err(error) => return error,
         };
-        let button = parse_mouse_button(button_str);
 
         // Surface 6: element_token / element_index precedence resolution.
         // We resolve before the legacy `opt_u64("element_index")` branch

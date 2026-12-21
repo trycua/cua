@@ -32,6 +32,41 @@ pub struct HotkeyTool {
 }
 static HOTKEY_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+fn parse_desktop_hotkey(args: &Value) -> Result<(Vec<String>, String), ToolResult> {
+    let input = parse_typed_projection::<HotkeyInput>("hotkey", args)?;
+    if input.keys.len() < 2 {
+        return Err(
+            ToolResult::error("hotkey.keys must contain at least two keys.")
+                .with_structured(json!({ "code": "invalid_arguments" })),
+        );
+    }
+    let Some(key) = input
+        .keys
+        .iter()
+        .rev()
+        .find(|key| !is_modifier(key))
+        .cloned()
+    else {
+        return Err(ToolResult::error(
+            "keys must include at least one non-modifier key.",
+        ));
+    };
+    Ok((input.keys, key))
+}
+
+impl HotkeyTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        use cua_driver_core::tool_args::ArgsExt as _;
+        if args.opt_str("scope").as_deref() == Some("desktop") && args.get("pid").is_none() {
+            parse_desktop_hotkey(args)?;
+            return Ok(());
+        }
+        let pid = args.u64_or("pid", 0) as u32;
+        self.state.snapshots.resolve(pid as i32, args)?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Tool for HotkeyTool {
     fn def(&self) -> &ToolDef {
@@ -62,23 +97,15 @@ impl Tool for HotkeyTool {
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         if args.opt_str("scope").as_deref() == Some("desktop") && args.get("pid").is_none() {
-            let input = match parse_typed_projection::<HotkeyInput>("hotkey", &args) {
-                Ok(input) => input,
+            let (keys, key) = match parse_desktop_hotkey(&args) {
+                Ok(parsed) => parsed,
                 Err(result) => return result,
             };
-            let keys = input.keys;
-            if keys.len() < 2 {
-                return ToolResult::error("hotkey.keys must contain at least two keys.")
-                    .with_structured(json!({ "code": "invalid_arguments" }));
-            }
             let modifiers: Vec<String> = keys
                 .iter()
                 .filter(|key| is_modifier(key))
                 .cloned()
                 .collect();
-            let Some(key) = keys.iter().rev().find(|key| !is_modifier(key)).cloned() else {
-                return ToolResult::error("keys must include at least one non-modifier key.");
-            };
             let display = keys.join("+");
             if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
                 return refusal;

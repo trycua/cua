@@ -238,7 +238,45 @@ pub(crate) fn same_app_surface_over(
     x: f64,
     y: f64,
 ) -> Option<WindowDescription> {
-    surface_over_in(on_screen_descriptions(), pid, target, x, y)
+    use core_graphics::display::CGDisplay;
+    use objc2_app_kit::NSWindow;
+    use objc2_foundation::{MainThreadMarker, NSPoint};
+
+    let windows = on_screen_descriptions();
+    let fallback = surface_over_in(&windows, pid, target, x, y)?;
+
+    // The selector runs in the driver process, regardless of the hit window's owner.
+    let hit = crate::ax::main_thread::run_ax_mutation(
+        std::process::id() as i32,
+        std::time::Duration::from_millis(100),
+        move || {
+            let mtm = MainThreadMarker::new()?;
+            let height = CGDisplay::main().bounds().size.height;
+            if !height.is_finite() || height <= 0.0 {
+                return None;
+            }
+            // Both coordinate spaces use global points, with opposite y axes.
+            let point = NSPoint::new(x, height - y);
+            mouse_hit_in(&windows, pid, target, x, y, |below| {
+                // SAFETY: the marker proves this runs on the AppKit main thread.
+                let number = unsafe {
+                    NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+                        point,
+                        below as isize,
+                        mtm,
+                    )
+                };
+                u32::try_from(number)
+                    .ok()
+                    .filter(|&id| id != kCGNullWindowID)
+            })
+            .cloned()
+        },
+    )
+    .ok()
+    .flatten()
+    .unwrap_or(fallback);
+    (hit.window_id != target).then_some(hit)
 }
 
 /// Every on-screen window, front to back, as WindowServer describes it.
@@ -262,9 +300,9 @@ fn descriptions(options: u32) -> Vec<WindowDescription> {
         .collect()
 }
 
-/// [`same_app_surface_over`] over a front-to-back on-screen window list.
+/// The first geometric popup candidate in a front-to-back on-screen window list.
 fn surface_over_in(
-    windows: Vec<WindowDescription>,
+    windows: &[WindowDescription],
     pid: i32,
     target: u32,
     x: f64,
@@ -273,20 +311,49 @@ fn surface_over_in(
     let above = windows
         .iter()
         .position(|window| window.window_id == target)?;
-    windows
-        .into_iter()
-        .take(above)
-        .filter(|window| window.pid == pid && window.is_on_screen && window.alpha > 0.0)
-        .filter(|window| window.layer != 0 || window.title.trim().is_empty())
-        .find(|window| {
-            let b = &window.bounds;
-            b.width >= 2.0
-                && b.height >= 2.0
-                && x >= b.x
-                && x < b.x + b.width
-                && y >= b.y
-                && y < b.y + b.height
-        })
+    windows[..above]
+        .iter()
+        .find(|window| popup_candidate_at(window, pid, x, y))
+        .cloned()
+}
+
+fn popup_candidate_at(window: &WindowDescription, pid: i32, x: f64, y: f64) -> bool {
+    let b = &window.bounds;
+    window.pid == pid
+        && window.is_on_screen
+        && window.alpha > 0.0
+        && (window.layer != 0 || window.title.trim().is_empty())
+        && b.width >= 2.0
+        && b.height >= 2.0
+        && x >= b.x
+        && x < b.x + b.width
+        && y >= b.y
+        && y < b.y + b.height
+}
+
+/// Confirm a popup or the target using mouse hits in the snapshot's z-order.
+fn mouse_hit_in(
+    windows: &[WindowDescription],
+    pid: i32,
+    target: u32,
+    x: f64,
+    y: f64,
+    mut hit_below: impl FnMut(u32) -> Option<u32>,
+) -> Option<&WindowDescription> {
+    let at = windows
+        .iter()
+        .position(|window| window.window_id == target)?;
+    let mut remaining = windows[..=at].iter();
+    let mut below = kCGNullWindowID;
+    loop {
+        let hit = hit_below(below)?;
+        let window = remaining.find(|window| window.window_id == hit)?;
+        if hit == target || popup_candidate_at(window, pid, x, y) {
+            return Some(window);
+        }
+        // A foreign window or ordinary sibling can hide a real popup below it.
+        below = hit;
+    }
 }
 
 /// Bounds of on-screen window `target` when no other visible window in front
@@ -1321,48 +1388,79 @@ mod tests {
     fn an_untitled_same_app_popup_covers_the_point_under_it() {
         // The omnibox dropdown: an untitled layer-0 window of Chrome's pid.
         let popup = surface(11, 42, "", 0, 100., 50.);
-        let windows = vec![popup.clone(), chrome_main()];
-        assert_eq!(
-            surface_over_in(windows.clone(), 42, 10, 150., 80.),
-            Some(popup)
-        );
+        let windows = [popup.clone(), chrome_main()];
+        assert_eq!(surface_over_in(&windows, 42, 10, 150., 80.), Some(popup));
         // Outside the popup the main window is on top.
-        assert_eq!(surface_over_in(windows, 42, 10, 150., 400.), None);
+        assert_eq!(surface_over_in(&windows, 42, 10, 150., 400.), None);
     }
 
     #[test]
     fn a_same_app_menu_window_covers_the_point_under_it() {
         // A context menu sits at kCGPopUpMenuWindowLevel and keeps its title empty.
         let menu = surface(12, 42, "", MENU_WINDOW_LAYER, 300., 60.);
-        let windows = vec![menu.clone(), chrome_main()];
-        assert_eq!(surface_over_in(windows, 42, 10, 310., 70.), Some(menu));
+        let windows = [menu.clone(), chrome_main()];
+        assert_eq!(surface_over_in(&windows, 42, 10, 310., 70.), Some(menu));
     }
 
     #[test]
     fn only_surfaces_in_front_of_the_target_and_of_its_app_count() {
         let behind = surface(11, 42, "", 0, 100., 50.);
         assert_eq!(
-            surface_over_in(vec![chrome_main(), behind], 42, 10, 150., 80.),
+            surface_over_in(&[chrome_main(), behind], 42, 10, 150., 80.),
             None,
             "a popup behind the target does not cover it"
         );
         let other_app = surface(20, 99, "", MENU_WINDOW_LAYER, 100., 50.);
         assert_eq!(
-            surface_over_in(vec![other_app, chrome_main()], 42, 10, 150., 80.),
+            surface_over_in(&[other_app, chrome_main()], 42, 10, 150., 80.),
             None,
             "another app's window is what background input routes past"
         );
         let sibling = surface(13, 42, "Second document", 0, 100., 50.);
         assert_eq!(
-            surface_over_in(vec![sibling, chrome_main()], 42, 10, 150., 80.),
+            surface_over_in(&[sibling, chrome_main()], 42, 10, 150., 80.),
             None,
             "a titled sibling window is a target of its own, not a popup"
         );
         assert_eq!(
-            surface_over_in(vec![chrome_main()], 42, 99, 150., 80.),
+            surface_over_in(&[chrome_main()], 42, 99, 150., 80.),
             None,
             "a target that is not on screen has nothing over it"
         );
+    }
+
+    #[test]
+    fn mouse_hits_reach_the_target_or_a_menu_below_overlays() {
+        let overlay = surface(11, 42, "", MENU_WINDOW_LAYER, 100., 50.);
+        let other_app = surface(20, 99, "Other app", 0, 100., 50.);
+        let menu = surface(12, 42, "", 0, 100., 50.);
+        let windows = [overlay, other_app, menu, chrome_main()];
+        for (first_hit, expected) in [(10, 10), (11, 11), (20, 10), (20, 12)] {
+            let resolved = mouse_hit_in(&windows, 42, 10, 150., 80., |below| match below {
+                0 => Some(first_hit),
+                20 => Some(expected),
+                _ => panic!("unexpected hit-test boundary {below}"),
+            });
+            assert_eq!(resolved.map(|window| window.window_id), Some(expected));
+        }
+    }
+
+    #[test]
+    fn absent_or_inconsistent_mouse_hits_do_not_confirm_pass_through() {
+        let other_app = surface(20, 99, "Other app", 0, 100., 50.);
+        let overlay = surface(11, 42, "", 0, 100., 50.);
+        let behind = surface(21, 99, "Behind", 0, 100., 50.);
+        let windows = [other_app, overlay, chrome_main(), behind];
+        for unresolved in [None, Some(20), Some(21), Some(999)] {
+            assert_eq!(
+                mouse_hit_in(&windows, 42, 10, 150., 80., |below| match below {
+                    0 => Some(20),
+                    20 => unresolved,
+                    _ => panic!("unexpected hit-test boundary {below}"),
+                }),
+                None
+            );
+        }
     }
 
     #[test]
@@ -1422,7 +1520,7 @@ mod tests {
             ..surface(12, 42, "", 0, 0., 0.)
         };
         assert_eq!(
-            surface_over_in(vec![transparent, helper, chrome_main()], 42, 10, 150., 80.),
+            surface_over_in(&[transparent, helper, chrome_main()], 42, 10, 150., 80.),
             None
         );
     }

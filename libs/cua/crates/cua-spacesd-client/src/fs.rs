@@ -672,7 +672,7 @@ impl SpacesdClient {
             #[cfg(unix)]
             if to_lane {
                 let taken = lane.take().expect("the lane was seen");
-                if let Ok(true) = self
+                match self
                     .bulk_pull(
                         &taken,
                         path,
@@ -684,10 +684,10 @@ impl SpacesdClient {
                     )
                     .await
                 {
-                    break;
+                    crate::bulk::BulkPullOutcome::Done => break,
+                    crate::bulk::BulkPullOutcome::Fallback => continue,
+                    crate::bulk::BulkPullOutcome::SinkError(e) => return Err(e),
                 }
-                // Not (all) delivered: the network resumes from `received`.
-                continue;
             }
             match outcome {
                 Ok(_) => break,

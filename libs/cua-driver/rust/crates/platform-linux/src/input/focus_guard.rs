@@ -1265,13 +1265,10 @@ pub fn guarded<T>(
             // A modal/Stop can arrive while the toolkit is still mapping
             // a new window. A terminating process cannot leave a passive
             // watch behind. Await the actual WM change before handing back.
-            let wait = if release == Release::Interrupted {
-                MENU_GUARD
-            } else if x.core_focus().0 != saved.core_focus {
-                RESTORE_LIMIT
-            } else {
-                Duration::ZERO
-            };
+            let prior_closed = saved
+                .previous_focus_window()
+                .is_some_and(|w| !x.window_viewable(w));
+            let wait = handback_wait(release, prior_closed, x.core_focus().0 != saved.core_focus);
             desktop().confirm(Instant::now() + wait, || owner() != saved.previous_owner);
             let current = owner();
             if current != saved.previous_owner
@@ -1369,6 +1366,18 @@ fn restore_after<S, T, R>(
     let outcome = body();
     let report = snapshot.map(restore);
     Ok((outcome?, report))
+}
+
+fn handback_wait(release: Release, prior_closed: bool, core_moved: bool) -> Duration {
+    if prior_closed {
+        Duration::ZERO
+    } else if release == Release::Interrupted {
+        MENU_GUARD
+    } else if core_moved {
+        RESTORE_LIMIT
+    } else {
+        Duration::ZERO
+    }
 }
 
 #[cfg(test)]
@@ -1566,6 +1575,45 @@ mod tests {
         assert!(evidence["detail"].as_str().unwrap().contains("closed"));
         assert!(report.summary().contains("window_closed"));
         assert!(!report.summary().contains("not_restored"));
+    }
+
+    #[test]
+    fn a_closed_prior_hands_back_without_a_wait() {
+        assert_eq!(
+            handback_wait(Release::Interrupted, true, true),
+            Duration::ZERO
+        );
+        assert_eq!(
+            handback_wait(Release::Interrupted, true, false),
+            Duration::ZERO
+        );
+        assert_eq!(handback_wait(Release::Request, true, true), Duration::ZERO);
+        assert_eq!(
+            handback_wait(Release::Interrupted, false, false),
+            MENU_GUARD
+        );
+        assert_eq!(handback_wait(Release::Request, false, true), RESTORE_LIMIT);
+        assert_eq!(
+            handback_wait(Release::LateReaction, false, true),
+            RESTORE_LIMIT
+        );
+        assert_eq!(
+            handback_wait(Release::Request, false, false),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn a_viewable_prior_keeps_the_wait_for_a_third_app_takeover() {
+        assert_eq!(handback_wait(Release::Interrupted, false, true), MENU_GUARD);
+        assert_eq!(
+            guard_restore(false, false, Some(7), Some(7), Some(3), false),
+            GuardRestore::Restore
+        );
+        assert_eq!(
+            guard_restore(true, false, Some(7), Some(7), Some(3), false),
+            GuardRestore::PriorClosed
+        );
     }
 
     #[test]

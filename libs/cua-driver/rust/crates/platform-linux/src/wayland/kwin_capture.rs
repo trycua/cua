@@ -314,6 +314,13 @@ pub(crate) fn popup_owner(window_id: u64) -> Option<String> {
         .map(|record| record.owner.clone())
 }
 
+/// `windows` without KWin popups: a menu or tooltip belongs to a window and is
+/// never the one a caller means by naming only its application.
+pub(crate) fn without_popups(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
+    windows.retain(|window| popup_owner(window.xid).is_none());
+    windows
+}
+
 #[cfg(test)]
 pub(crate) fn register_popup(uuid: &str) -> u64 {
     let mut registry = ids().lock().unwrap();

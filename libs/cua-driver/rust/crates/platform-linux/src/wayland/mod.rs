@@ -310,6 +310,10 @@ fn listed_windows(windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
 pub fn remember_observed_window_origins(windows: &[WindowInfo]) {
     if let Ok(mut registry) = observed_origin_registry().lock() {
         for window in windows {
+            // One origin is kept per process, and it is its window's.
+            if kwin_capture::popup_owner(window.xid).is_some() {
+                continue;
+            }
             if let Some(pid) = window.pid {
                 // Generic foreign-toplevel and AT-SPI fallbacks use (0,0) when
                 // they do not know compositor geometry. Do not let that
@@ -5774,6 +5778,18 @@ mod tests {
         assert_eq!(observed_window_origin(pid), Some((120, 80)));
 
         remember_observed_window_origins(&[window(2, Some(pid), "Unknown")]);
+        assert_eq!(observed_window_origin(pid), Some((120, 80)));
+    }
+
+    #[test]
+    fn a_kwin_popup_does_not_replace_its_window_s_observed_origin() {
+        let pid = u32::MAX - 18;
+        let mut parent = window(1, Some(pid), "Parent");
+        (parent.x, parent.y) = (120, 80);
+        let popup = kwin_capture::register_popup("origin-popup");
+        let mut popup = window(popup, Some(pid), "Popup of Parent");
+        (popup.x, popup.y) = (300, 200);
+        remember_observed_window_origins(&[parent, popup]);
         assert_eq!(observed_window_origin(pid), Some((120, 80)));
     }
 

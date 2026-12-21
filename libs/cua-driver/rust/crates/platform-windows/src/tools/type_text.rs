@@ -613,16 +613,30 @@ impl Tool for TypeTextTool {
         let verify_pid = pid;
         let verify_idx = elem_idx;
         let delay_ms = _delay_ms;
+        let targeted = elem_idx.is_some() || admitted.is_some() || px_focus;
         let result = spawn_blocking({
             let admitted = admitted.clone();
             move || {
                 let _admission = &admitted;
+                // Resolved once, before the first post: the text itself can
+                // move focus or change which controls are usable.
+                let inferred = inferred_background_text_target(
+                    targeted,
+                    || {
+                        crate::input::is_chromium_target_window(hwnd)
+                            || crate::input::has_chromium_descendant(hwnd)
+                    },
+                    || crate::input::keyboard::unfocused_text_control(hwnd, pid),
+                );
                 // Prefer a focus-independent read of the *specific* cached element
                 // when we have its index; only fall back to the (flaky, focus-
                 // dependent) system focused element when typing into "whatever is
-                // focused" with no element_token.
+                // focused" with no element_token. An inferred control does not
+                // have focus, and the focused element is scoped only by pid, so
+                // it may describe another window: leave that text unverified.
                 let read = |idx: Option<usize>| match idx {
                     Some(_) => read_cached_element_value(&admitted),
+                    None if inferred.is_some() => None,
                     None => read_focused_value_uia(verify_pid),
                 };
                 // An element with its own child HWND gets the text directly:
@@ -644,7 +658,7 @@ impl Tool for TypeTextTool {
                         |native| super::press_key::native_target_in_window(native, hwnd, pid),
                     )
                 });
-                let post = |text: &str, delay: u64| match exact {
+                let post = |text: &str, delay: u64| match exact.or(inferred) {
                     Some(target) => crate::input::keyboard::post_type_text_to_hwnd_with_delay(
                         target, text, delay,
                     ),
@@ -773,6 +787,53 @@ fn exact_background_text_target(
     in_window: impl Fn(u64) -> bool,
 ) -> Option<u64> {
     native.filter(|&target| target != owner && !in_webview(target) && in_window(target))
+}
+
+/// The HWND that background text naming no element or point is posted to when
+/// nothing in the window has focus. `None` keeps the frame route: a call that
+/// names its target is never redirected, and in a window hosting Chromium
+/// content a lone native edit beside the page (an address bar) is not
+/// evidence of where the text belongs.
+fn inferred_background_text_target(
+    targeted: bool,
+    hosts_chromium: impl FnOnce() -> bool,
+    infer: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    if targeted || hosts_chromium() {
+        return None;
+    }
+    infer()
+}
+
+#[cfg(test)]
+mod inferred_text_target_tests {
+    use super::inferred_background_text_target;
+
+    const EDIT: u64 = 0x200;
+
+    #[test]
+    fn untargeted_text_uses_the_inferred_control() {
+        assert_eq!(
+            inferred_background_text_target(false, || false, || Some(EDIT)),
+            Some(EDIT)
+        );
+        assert_eq!(
+            inferred_background_text_target(false, || false, || None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_named_target_or_chromium_content_keeps_the_existing_route() {
+        assert_eq!(
+            inferred_background_text_target(true, || false, || Some(EDIT)),
+            None
+        );
+        assert_eq!(
+            inferred_background_text_target(false, || true, || Some(EDIT)),
+            None
+        );
+    }
 }
 
 #[cfg(test)]

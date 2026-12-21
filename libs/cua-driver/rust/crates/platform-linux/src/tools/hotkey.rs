@@ -17,9 +17,9 @@ use super::impl_::{
     foreground_hyprland_refusal, hyprland_foreground, input_error_result,
     invalid_pointer_arguments, is_chromium_embedder, is_modifier, isolated_hyprland_action,
     isolated_hyprland_background, isolated_hyprland_refusal, key_route_result,
-    position_named_session_keyboard_cursor, prove_token_element, resolve_cursor_key,
-    resolve_element_local_coords, spawn_blocking_bounded, stale_observed_element,
-    unavailable_chromium_background, unavailable_gtk_keyboard_background,
+    keys_refused_while_action_runs, position_named_session_keyboard_cursor, prove_token_element,
+    resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
+    stale_observed_element, unavailable_chromium_background, unavailable_gtk_keyboard_background,
     unavailable_qt_shortcut_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_keyboard_background, wm_chord_background, KeyRoute, ToolState,
 };
@@ -238,6 +238,9 @@ impl Tool for HotkeyTool {
                 },
             )
             .await;
+        }
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
         }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;

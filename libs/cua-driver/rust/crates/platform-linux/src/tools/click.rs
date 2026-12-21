@@ -22,13 +22,14 @@ use super::impl_::{
     foreground_hyprland_action, foreground_hyprland_refusal, foreground_structured,
     hyprland_foreground, input_error_result, isolated_hyprland_action,
     isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, named_session_cursor_key, non_ax_escalation, parse_mouse_button,
-    prepare_desktop_click_cursor, prove_token_element, push_evidence, refuse_if_disabled,
-    require_point_args, resolve_cursor_key, resolve_element_local_coords,
-    reveal_pointer_action_for, reveal_pointer_action_target_for, screenshot_scale,
-    spawn_blocking_bounded, spawn_isolated_hyprland, synthetic_pointer_is_dropped,
-    unavailable_chromium_background, unavailable_wayland_focused_input_background,
-    window_local_to_screen, window_scope_unproven_refusal, with_pixel_points, x11_background_click,
+    isolated_hyprland_task_error, named_session_cursor_key, non_ax_escalation,
+    note_action_still_running, parse_mouse_button, prepare_desktop_click_cursor,
+    prove_token_element, push_evidence, refuse_if_disabled, require_point_args, resolve_cursor_key,
+    resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
+    screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
+    synthetic_pointer_is_dropped, unavailable_chromium_background,
+    unavailable_wayland_focused_input_background, window_local_to_screen,
+    window_scope_unproven_refusal, with_pixel_points, x11_background_click,
     x11_pixel_click_no_focus_steal, AimedPoint, CoordinateContext, PointerRoute, ToolState,
 };
 
@@ -1326,11 +1327,15 @@ impl Tool for ClickTool {
                              AT-SPI timeout; its effect is unknown"
                         );
                     }
-                    return attach_focus_guard(
-                        ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
-                            .with_structured(structured),
-                        guard.as_ref(),
-                    );
+                    return note_action_still_running(
+                        attach_focus_guard(
+                            ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
+                                .with_structured(structured),
+                            guard.as_ref(),
+                        ),
+                        pid,
+                    )
+                    .await;
                 }
                 // The observed object is gone: the snapshot is stale. Refuse
                 // rather than retarget whatever now lives at that index.

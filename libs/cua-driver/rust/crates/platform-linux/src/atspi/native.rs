@@ -1798,72 +1798,127 @@ mod hyprland_frame_tests {
     }
 
     #[test]
-    fn kwin_correlates_unique_title_and_single_window_qt_suffix() {
+    fn kwin_caption_names_the_frame_past_the_marker_and_suffix() {
+        for (caption, frame) in [
+            ("Alpha", "Alpha"),
+            ("Alpha — DemoApp", "Alpha"),
+            ("Alpha -- DemoApp", "Alpha"),
+            ("Alpha — DemoApp", "Alpha — DemoApp"),
+            // Only the last separator starts the suffix.
+            ("a — b -- c — DemoApp", "a — b -- c"),
+            ("a — b -- DemoApp", "a — b"),
+            // KWin simplifies whitespace; the application's title keeps it.
+            ("Alpha Beta — DemoApp", " Alpha \n Beta "),
+            ("Alpha <2>", "Alpha"),
+            ("Alpha <2>\u{200e}", "Alpha"),
+            ("Alpha — DemoApp <12>\u{200e}", "Alpha"),
+            ("Alpha — DemoApp <2>\u{200e}", "Alpha — DemoApp"),
+            ("Alpha <2>", "Alpha <2>"),
+        ] {
+            assert!(kwin_caption_names(caption, frame), "{caption:?} {frame:?}");
+        }
+        for (caption, frame) in [
+            ("", ""),
+            ("  ", " "),
+            ("Alpha", ""),
+            (" — DemoApp", ""),
+            ("Alpha — ", "Alpha"),
+            ("Alpha - DemoApp", "Alpha"),
+            ("a — b — DemoApp", "a"),
+            ("Alpha <two>", "Alpha"),
+            ("Alpha <>", "Alpha"),
+            ("Alpha<2>", "Alpha"),
+            ("Alpha", "Alpha — DemoApp"),
+        ] {
+            assert!(!kwin_caption_names(caption, frame), "{caption:?} {frame:?}");
+        }
+    }
+
+    #[test]
+    fn kwin_correlates_each_window_by_its_caption() {
         let first = kwin_window(0xE000_0001, "Alpha", "kate");
         let second = kwin_window(0xE000_0002, "Beta", "kate");
         let owned = [&first, &second];
         let frames = [(0, "frame", "Alpha"), (1, "frame", "Beta")];
-        assert_eq!(correlate_kwin_frame(&frames, &owned, first.xid, 2), Some(0));
+        assert_eq!(correlate_kwin_frame(&frames, &owned, first.xid), Some(0));
+        assert_eq!(correlate_kwin_frame(&frames, &owned, second.xid), Some(1));
+
+        // QtQuick frames omit the suffix KWin shows, in every window.
+        let first = kwin_window(0xE000_0003, "Alpha — DemoApp", "demoapp");
+        let second = kwin_window(0xE000_0004, "Beta — DemoApp", "demoapp");
+        let owned = [&first, &second];
+        assert_eq!(correlate_kwin_frame(&frames, &owned, first.xid), Some(0));
+        assert_eq!(correlate_kwin_frame(&frames, &owned, second.xid), Some(1));
+
+        // The suffix is a display name, which need not resemble the app id,
+        // and a top-level that is not a window does not compete for it.
+        let solo = kwin_window(
+            0xE000_0005,
+            "Solo — System Monitor",
+            "org.kde.plasma-systemmonitor",
+        );
         assert_eq!(
-            correlate_kwin_frame(&frames, &owned, second.xid, 2),
+            correlate_kwin_frame(
+                &[(0, "tool tip", "Solo"), (1, "frame", "Solo")],
+                &[&solo],
+                solo.xid
+            ),
             Some(1)
         );
+        // A frame of any other name is not proven, even when it is alone.
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "frame", "Other")], &[&solo], solo.xid),
+            None
+        );
+    }
 
-        // Single Qt top-level may omit the desktop application suffix, matching
-        // case-insensitively against app_name or its final reverse-DNS segment.
-        for sep in [" — ", " -- "] {
-            let qt = kwin_window(0xE000_0003, &format!("Document{sep}Kate"), "kate");
+    #[test]
+    fn kwin_duplicate_marker_matches_only_across_processes() {
+        let other = crate::x11::WindowInfo {
+            pid: Some(99),
+            ..kwin_window(0xE000_0001, "x", "kate")
+        };
+        let marked = kwin_window(0xE000_0002, "x <2>\u{200e}", "kate");
+        let all = [other, marked.clone()];
+        let owned = kwin_owned_top_levels(&all, 42, |_| false);
+        assert_eq!(
+            correlate_kwin_frame(&[(0, "frame", "x")], &owned, marked.xid),
+            Some(0)
+        );
+
+        // In one process nothing says which "x" is which, even while only one
+        // of the two frames is published.
+        let first = kwin_window(0xE000_0003, "x", "kate");
+        let owned = [&first, &marked];
+        let frames = [(0, "frame", "x"), (1, "frame", "x")];
+        for frames in [&frames[..], &frames[..1]] {
+            for window in owned {
+                assert_eq!(correlate_kwin_frame(frames, &owned, window.xid), None);
+            }
+        }
+    }
+
+    #[test]
+    fn kwin_exact_titles_do_not_outrank_suffixed_ones() {
+        // One frame fits both windows.
+        let plain = kwin_window(0xE000_0001, "Document", "kate");
+        let suffixed = kwin_window(0xE000_0002, "Document — Kate", "kate");
+        let owned = [&plain, &suffixed];
+        for window in owned {
             assert_eq!(
-                correlate_kwin_frame(&[(0, "frame", "Document")], &[&qt], qt.xid, 1),
-                Some(0)
-            );
-            let rdns = kwin_window(0xE000_0005, &format!("Document{sep}Kate"), "org.kde.kate");
-            assert_eq!(
-                correlate_kwin_frame(&[(0, "frame", "Document")], &[&rdns], rdns.xid, 1),
-                Some(0)
-            );
-            // Suffix form is rejected if another window or seed exists, or if
-            // the app suffix is empty / does not match.
-            assert_eq!(
-                correlate_kwin_frame(&[(0, "frame", "Document")], &[&qt], qt.xid, 2),
-                None
-            );
-            assert_eq!(
-                correlate_kwin_frame(&[(0, "frame", "Document")], &[&qt, &second], qt.xid, 1),
-                None
-            );
-            let wrong_app = kwin_window(0xE000_0004, &format!("Document{sep}other"), "kate");
-            assert_eq!(
-                correlate_kwin_frame(&[(0, "frame", "Document")], &[&wrong_app], wrong_app.xid, 1),
-                None
-            );
-            let middle_segment =
-                kwin_window(0xE000_0006, &format!("Document{sep}kde"), "org.kde.kate");
-            assert_eq!(
-                correlate_kwin_frame(
-                    &[(0, "frame", "Document")],
-                    &[&middle_segment],
-                    middle_segment.xid,
-                    1,
-                ),
-                None
-            );
-            let trailing_dot = kwin_window(0xE000_0007, &format!("Document{sep}"), "org.kde.");
-            assert_eq!(
-                correlate_kwin_frame(
-                    &[(0, "frame", "Document")],
-                    &[&trailing_dot],
-                    trailing_dot.xid,
-                    1,
-                ),
-                None
-            );
-            let empty_app = kwin_window(0xE000_0008, &format!("Document{sep}"), "");
-            assert_eq!(
-                correlate_kwin_frame(&[(0, "frame", "Document")], &[&empty_app], empty_app.xid, 1),
+                correlate_kwin_frame(&[(0, "frame", "Document")], &owned, window.xid),
                 None
             );
         }
+        // One window fits both frames.
+        assert_eq!(
+            correlate_kwin_frame(
+                &[(0, "frame", "Document"), (1, "frame", "Document — Kate")],
+                &[&suffixed],
+                suffixed.xid
+            ),
+            None
+        );
     }
 
     #[test]
@@ -1879,7 +1934,7 @@ mod hyprland_frame_tests {
         assert_eq!(owned.len(), 1);
         assert_eq!(owned[0].xid, top.xid);
         assert_eq!(
-            correlate_kwin_frame(&[(0, "frame", "Document")], &owned, top.xid, 1),
+            correlate_kwin_frame(&[(0, "frame", "Document")], &owned, top.xid),
             Some(0)
         );
     }
@@ -1889,13 +1944,13 @@ mod hyprland_frame_tests {
         let dup_a = kwin_window(0xE000_0001, "Same", "kate");
         let dup_b = kwin_window(0xE000_0002, "Same", "kate");
         assert_eq!(
-            correlate_kwin_frame(&[(0, "frame", "Same")], &[&dup_a, &dup_b], dup_a.xid, 1),
+            correlate_kwin_frame(&[(0, "frame", "Same")], &[&dup_a, &dup_b], dup_a.xid),
             None
         );
 
         let untitled = kwin_window(0xE000_0003, "   ", "kate");
         assert_eq!(
-            correlate_kwin_frame(&[(0, "frame", "")], &[&untitled], untitled.xid, 1),
+            correlate_kwin_frame(&[(0, "frame", "")], &[&untitled], untitled.xid),
             None
         );
 
@@ -1906,18 +1961,17 @@ mod hyprland_frame_tests {
                 &[(0, "frame", "Unique"), (1, "panel", "Unique")],
                 &[&single],
                 single.xid,
-                2,
             ),
             None
         );
         // Non-window roles (e.g., menu / tooltip) are ignored.
         assert_eq!(
-            correlate_kwin_frame(&[(0, "menu", "Unique")], &[&single], single.xid, 1),
+            correlate_kwin_frame(&[(0, "menu", "Unique")], &[&single], single.xid),
             None
         );
         // Qt filler/panel top-levels are accepted.
         assert_eq!(
-            correlate_kwin_frame(&[(0, "filler", "Unique")], &[&single], single.xid, 1),
+            correlate_kwin_frame(&[(0, "filler", "Unique")], &[&single], single.xid),
             Some(0)
         );
     }
@@ -1930,19 +1984,35 @@ fn is_kwin_window_role(role: &str) -> bool {
     )
 }
 
-fn kwin_app_suffix_matches(suffix: &str, app_name: &str) -> bool {
-    let suffix = suffix.trim();
-    let app_name = app_name.trim();
-    if suffix.is_empty() || app_name.is_empty() {
+/// Whether KWin's `caption` is the caption of a window the application titles
+/// `frame_name`. KWin simplifies whitespace and marks equal captions " <2>",
+/// and QtQuick leaves the " — <display name>" suffix out of the frame's name.
+fn kwin_caption_names(caption: &str, frame_name: &str) -> bool {
+    let simplified = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (caption, name) = (simplified(caption), simplified(frame_name));
+    if name.is_empty() {
         return false;
     }
-    if suffix.eq_ignore_ascii_case(app_name) {
-        return true;
-    }
-    app_name
-        .rsplit_once('.')
-        .map(|(_, last)| last)
-        .is_some_and(|last| !last.is_empty() && suffix.eq_ignore_ascii_case(last))
+    let unmarked = without_kwin_duplicate_marker(&caption);
+    let suffix_at = [" — ", " -- "]
+        .iter()
+        .filter_map(|separator| unmarked.rfind(separator))
+        .max();
+    // Simplified text never ends in a space, so a separator found here always
+    // has a suffix after it.
+    name == caption || name == unmarked || suffix_at.is_some_and(|at| name == unmarked[..at])
+}
+
+/// `caption` without the " <N>" KWin appends, with a left-to-right mark, to
+/// tell windows of equal caption apart.
+fn without_kwin_duplicate_marker(caption: &str) -> &str {
+    caption
+        .strip_suffix('\u{200e}')
+        .unwrap_or(caption)
+        .strip_suffix('>')
+        .and_then(|rest| rest.rsplit_once(" <"))
+        .filter(|(_, number)| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(caption, |(title, _)| title)
 }
 
 fn kwin_owned_top_levels(
@@ -1957,44 +2027,25 @@ fn kwin_owned_top_levels(
 }
 
 /// Correlate a KWin top-level window against AT-SPI top-level `(ordinal, role, name)`
-/// entries by unique title. A single Qt top-level may omit the desktop application
-/// suffix (`" — <app_name>"` or `" -- <app_name>"`).
+/// entries. The caption must name exactly one frame, and that frame's name must
+/// fit no other window of the process.
 fn correlate_kwin_frame(
     frames: &[(usize, &str, &str)],
     owned: &[&crate::x11::WindowInfo],
     xid: u64,
-    seed_count: usize,
 ) -> Option<usize> {
     let target = owned.iter().find(|w| w.xid == xid)?;
-    let title = target.title.trim();
-    if title.is_empty() || owned.iter().filter(|w| w.title.trim() == title).count() != 1 {
-        return None;
-    }
-    let single = owned.len() == 1 && seed_count == 1;
-    let mut found = None;
-    for &(ordinal, role, name) in frames {
-        if !is_kwin_window_role(role) {
-            continue;
-        }
-        // A single Qt top-level may omit the desktop application suffix.
-        let name = name.trim();
-        if name == title
-            || (single
-                && !name.is_empty()
-                && title.strip_prefix(name).is_some_and(|tail| {
-                    [" — ", " -- "].iter().any(|sep| {
-                        tail.strip_prefix(sep)
-                            .is_some_and(|suffix| kwin_app_suffix_matches(suffix, &target.app_name))
-                    })
-                }))
-        {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(ordinal);
-        }
-    }
-    found
+    let mut matching = frames.iter().filter(|(_, role, name)| {
+        is_kwin_window_role(role) && kwin_caption_names(&target.title, name)
+    });
+    let &(ordinal, _, name) = matching.next()?;
+    let unique = matching.next().is_none()
+        && owned
+            .iter()
+            .filter(|w| kwin_caption_names(&w.title, name))
+            .count()
+            == 1;
+    unique.then_some(ordinal)
 }
 
 /// Resolve native window `xid` to the ordinal of the application top-level that
@@ -2014,18 +2065,13 @@ async fn resolve_window_frame(
             return None;
         }
         // Plasma gives exact window IDs, but Qt may expose client-local frames.
-        // Match a unique title on both sides instead of guessing by position.
+        // Match a unique caption on both sides instead of guessing by position.
         if kwin_capture::popup_owner(xid).is_some() {
             return None;
         }
         let windows = bounded_blocking(kwin_capture::list_windows).await?.ok()?;
         let owned =
             kwin_owned_top_levels(&windows, pid, |id| kwin_capture::popup_owner(id).is_some());
-        let target = owned.iter().find(|w| w.xid == xid)?;
-        let title = target.title.trim();
-        if title.is_empty() || owned.iter().filter(|w| w.title.trim() == title).count() != 1 {
-            return None;
-        }
         let mut frames = Vec::new();
         for (ordinal, oref) in seeds.iter().enumerate() {
             let acc = call(accessible_for(conn, oref)).await?.ok()?;
@@ -2040,7 +2086,7 @@ async fn resolve_window_frame(
             .iter()
             .map(|(ordinal, role, name)| (*ordinal, role.as_str(), name.as_str()))
             .collect();
-        return correlate_kwin_frame(&borrowed, &owned, xid, seeds.len());
+        return correlate_kwin_frame(&borrowed, &owned, xid);
     }
     let hyprland = crate::wayland::is_wayland() && crate::wayland::hyprland::is_session();
     // Before the single-root shortcut: niri may list a window whose root is

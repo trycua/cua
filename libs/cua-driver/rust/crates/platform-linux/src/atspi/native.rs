@@ -5268,7 +5268,12 @@ pub fn invoke_menu_path_in(
                     collect_visited_bounded_opts(conn, pid, xid, None, None, true, None)
                         .await?
                         .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-                if crate::wayland::is_wayland() && xid != 0 && collected.scoped_frame.is_none() {
+                let scoped = collected.scoped_frame;
+                if !menu_scope_proven(
+                    requires_frame_identity(xid),
+                    scoped,
+                    window_scope_proven_async(pid, xid, scoped).await,
+                ) {
                     anyhow::bail!(
                         "window_scope_unproven: cannot associate the menu with window {xid}"
                     );
@@ -9449,6 +9454,17 @@ fn requires_frame_identity(xid: u64) -> bool {
     is_registration_window(xid) || crate::wayland::kwin_capture::listed(xid)
 }
 
+/// Whether a menu walk may act for the requested window. KWin and registration
+/// ids need their own frame; other ids follow the window-scope rule, which
+/// also admits a walk no single frame was correlated in.
+fn menu_scope_proven(
+    exact_frame: bool,
+    scoped_frame: Option<usize>,
+    window_scope_proven: bool,
+) -> bool {
+    scoped_frame.is_some() || (!exact_frame && window_scope_proven)
+}
+
 pub fn snapshot_binds_window_for(pid: u32, xid: u64, window_scoped: bool, trusted: bool) -> bool {
     snapshot_binds_window(
         requires_frame_identity(xid)
@@ -11660,8 +11676,8 @@ mod window_scope_tests {
 mod token_scope_tests {
     use super::{
         gnome_window_scope_proven, is_window_membership_unproven, lone_top_level_renders,
-        snapshot_binds_window, window_element_membership, ELEMENT_OUTSIDE_WINDOW,
-        WINDOW_SCOPE_UNPROVEN,
+        menu_scope_proven, snapshot_binds_window, window_element_membership,
+        ELEMENT_OUTSIDE_WINDOW, WINDOW_SCOPE_UNPROVEN,
     };
 
     // One PID owns Shell windows A and B; `get_window_state` reads B.
@@ -11678,6 +11694,22 @@ mod token_scope_tests {
         snapshot_binds_window(false, window_scoped, true, || {
             gnome_window_scope_proven(REQUESTED_B, None, false, || true, shell)
         })
+    }
+
+    #[test]
+    fn a_menu_walk_without_a_frame_follows_the_window_scope_rule() {
+        let proven = |gnome: bool, shell: Option<Vec<u64>>| {
+            gnome_window_scope_proven(REQUESTED_B, None, false, || gnome, || shell)
+        };
+        let lone = proven(true, Some(vec![REQUESTED_B]));
+        assert!(menu_scope_proven(false, None, lone));
+        assert!(menu_scope_proven(false, None, proven(false, None)));
+        let sibling = proven(true, Some(vec![SIBLING_A, REQUESTED_B]));
+        assert!(!menu_scope_proven(false, None, sibling));
+        assert!(!menu_scope_proven(false, None, proven(true, None)));
+        // A KWin or registration id needs its own frame whatever the session.
+        assert!(!menu_scope_proven(true, None, true));
+        assert!(menu_scope_proven(true, Some(1), true));
     }
 
     #[test]

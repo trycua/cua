@@ -48,78 +48,42 @@ public actor SSHClient {
             connectTimeout: connectTimeout,
             commandTimeout: timeout
         )
-        let channel = try await connect(timeout: effectiveConnectTimeout)
-        let eventLoop = channel.eventLoop
+        let connectFuture = connectChannelFuture(timeout: effectiveConnectTimeout)
+        let eventLoop = connectFuture.eventLoop
 
-        // Create a promise for the result
+        // Create the result promise and schedule the timeout on NIO's event loop
+        // before TCP connect / SSH handshake so cooperative-pool scheduling load
+        // cannot delay timeout enforcement or leave a hung established socket open.
         let resultPromise = eventLoop.makePromise(of: SSHResult.self)
         let resultState = CommandResultState(promise: resultPromise)
+        let channelState = NIOLockedValueBox<(finished: Bool, channel: Channel?)>((false, nil))
 
-        // Schedule the timeout before opening the SSH session channel so a TCP
-        // connection that stalls during SSH banner exchange, handshake, auth,
-        // or channel open cannot block indefinitely.
+        let closeChannelIfAny: @Sendable () -> Void = {
+            let channel = channelState.withLockedValue { state -> Channel? in
+                state.finished = true
+                let current = state.channel
+                state.channel = nil
+                return current
+            }
+            channel?.close(promise: nil)
+        }
+
         var timeoutTask: Scheduled<Void>?
         if let deadline {
             let remaining = deadline - .now()
             if remaining <= .nanoseconds(0) {
                 resultState.fail(SSHError.timeout)
-                channel.close(promise: nil)
+                closeChannelIfAny()
                 throw SSHError.timeout
             }
             timeoutTask = eventLoop.scheduleTask(in: remaining) {
                 resultState.fail(SSHError.timeout)
-                channel.close(promise: nil)
+                closeChannelIfAny()
             }
         }
         defer {
             timeoutTask?.cancel()
-        }
-
-        // Create the child promise only after locating NIOSSHHandler. If the
-        // connection closes first, flatMap is skipped; a promise created outside
-        // this closure would then be released unfulfilled and SwiftNIO traps in
-        // EventLoopFuture.deinit.
-        let childChannelFuture = Self.makeChildChannelFuture(
-            handlerFuture: channel.pipeline.handler(type: NIOSSHHandler.self),
-            eventLoop: eventLoop
-        ) { sshHandler, childChannelPromise in
-            sshHandler.createChannel(childChannelPromise) { childChannel, channelType in
-                guard channelType == .session else {
-                    return eventLoop.makeFailedFuture(
-                        SSHError.connectionFailed("Invalid channel type")
-                    )
-                }
-
-                return childChannel.eventLoop.makeCompletedFuture {
-                    let execHandler = CommandExecHandler(
-                        command: command,
-                        resultState: resultState
-                    )
-                    try childChannel.pipeline.syncOperations.addHandler(execHandler)
-                }
-            }
-        }
-
-        childChannelFuture.whenFailure { error in
-            if let sshError = error as? SSHError {
-                resultState.fail(sshError)
-            } else if error is IOError
-                || error is NIOConnectionError
-                || error is ChannelError
-                || error is ChannelPipelineError
-            {
-                resultState.fail(SSHError.connectionFailed(String(describing: error)))
-            } else if let nioSSHError = error as? NIOSSHError,
-                nioSSHError.type == .tcpShutdown || nioSSHError.type == .creatingChannelAfterClosure
-            {
-                resultState.fail(SSHError.connectionFailed(String(describing: nioSSHError)))
-            } else {
-                resultState.fail(error)
-            }
-        }
-
-        channel.closeFuture.whenComplete { _ in
-            resultState.fail(SSHError.connectionFailed("SSH connection closed unexpectedly"))
+            closeChannelIfAny()
         }
 
         if let scheduledTimeout = timeoutTask {
@@ -128,18 +92,75 @@ public actor SSHClient {
             }
         }
 
-        do {
-            let result = try await withTaskCancellationHandler {
-                try await resultState.futureResult.get()
-            } onCancel: {
-                resultState.fail(CancellationError())
-                channel.close(promise: nil)
+        connectFuture.whenComplete { connectResult in
+            switch connectResult {
+            case .failure(let error):
+                resultState.fail(SSHError.connectionFailed(error.localizedDescription))
+            case .success(let channel):
+                let alreadyFinished = channelState.withLockedValue { state -> Bool in
+                    if state.finished { return true }
+                    state.channel = channel
+                    return false
+                }
+                if alreadyFinished {
+                    channel.close(promise: nil)
+                    return
+                }
+
+                // Create the child promise only after locating NIOSSHHandler. If the
+                // connection closes first, flatMap is skipped; a promise created outside
+                // this closure would then be released unfulfilled and SwiftNIO traps in
+                // EventLoopFuture.deinit.
+                let childChannelFuture = Self.makeChildChannelFuture(
+                    handlerFuture: channel.pipeline.handler(type: NIOSSHHandler.self),
+                    eventLoop: channel.eventLoop
+                ) { sshHandler, childChannelPromise in
+                    sshHandler.createChannel(childChannelPromise) { childChannel, channelType in
+                        guard channelType == .session else {
+                            return channel.eventLoop.makeFailedFuture(
+                                SSHError.connectionFailed("Invalid channel type")
+                            )
+                        }
+
+                        return childChannel.eventLoop.makeCompletedFuture {
+                            let execHandler = CommandExecHandler(
+                                command: command,
+                                resultState: resultState
+                            )
+                            try childChannel.pipeline.syncOperations.addHandler(execHandler)
+                        }
+                    }
+                }
+
+                childChannelFuture.whenFailure { error in
+                    if let sshError = error as? SSHError {
+                        resultState.fail(sshError)
+                    } else if error is IOError
+                        || error is NIOConnectionError
+                        || error is ChannelError
+                        || error is ChannelPipelineError
+                    {
+                        resultState.fail(SSHError.connectionFailed(String(describing: error)))
+                    } else if let nioSSHError = error as? NIOSSHError,
+                        nioSSHError.type == .tcpShutdown || nioSSHError.type == .creatingChannelAfterClosure
+                    {
+                        resultState.fail(SSHError.connectionFailed(String(describing: nioSSHError)))
+                    } else {
+                        resultState.fail(error)
+                    }
+                }
+
+                channel.closeFuture.whenComplete { _ in
+                    resultState.fail(SSHError.connectionFailed("SSH connection closed unexpectedly"))
+                }
             }
-            channel.close(promise: nil)
-            return result
-        } catch {
-            channel.close(promise: nil)
-            throw error
+        }
+
+        return try await withTaskCancellationHandler {
+            try await resultState.futureResult.get()
+        } onCancel: {
+            resultState.fail(CancellationError())
+            closeChannelIfAny()
         }
     }
 
@@ -200,8 +221,8 @@ public actor SSHClient {
         }
     }
 
-    /// Connect to the SSH server and return the channel
-    private func connect(timeout: TimeInterval) async throws -> Channel {
+    /// Start connecting to the SSH server on NIO's event loop.
+    private func connectChannelFuture(timeout: TimeInterval) -> EventLoopFuture<Channel> {
         let user = self.user
         let password = self.password
         let bootstrap = ClientBootstrap(group: Self.sharedEventLoopGroup)
@@ -228,8 +249,13 @@ public actor SSHClient {
             .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
             .connectTimeout(Self.timeAmount(for: Self.effectiveConnectTimeout(connectTimeout: timeout, commandTimeout: 0)))
 
+        return bootstrap.connect(host: host, port: port)
+    }
+
+    /// Connect to the SSH server and return the channel
+    private func connect(timeout: TimeInterval) async throws -> Channel {
         do {
-            return try await bootstrap.connect(host: host, port: port).get()
+            return try await connectChannelFuture(timeout: timeout).get()
         } catch {
             throw SSHError.connectionFailed(error.localizedDescription)
         }

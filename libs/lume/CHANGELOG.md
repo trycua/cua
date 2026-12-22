@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.1](https://github.com/trycua/cua/compare/lume-v0.11.0...lume-v0.11.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **lume:** drain SSH output before waiting for exit ([#10085](https://github.com/trycua/cua/issues/10085)) ([debd4a3](https://github.com/trycua/cua/commit/debd4a3d413849862ce588ae482a13bf866441de))
+
 ## [0.11.0](https://github.com/trycua/cua/compare/lume-v0.10.0...lume-v0.11.0) (2026-12-12)
 
 

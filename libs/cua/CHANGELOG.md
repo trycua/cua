@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.33.4](https://github.com/trycua/cua/compare/cua-sdk-v0.33.3...cua-sdk-v0.33.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** clear npm/pnpm Medium Dependabot alerts ([#10009](https://github.com/trycua/cua/issues/10009)) ([6b0b9b7](https://github.com/trycua/cua/commit/6b0b9b7de168379b3b95150e529f35c3ab7534d0)), closes [#9781](https://github.com/trycua/cua/issues/9781)
+
 ## [0.33.3](https://github.com/trycua/cua/compare/cua-sdk-v0.33.2...cua-sdk-v0.33.3) (2026-12-22)
 
 

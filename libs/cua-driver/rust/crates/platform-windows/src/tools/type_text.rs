@@ -605,20 +605,42 @@ impl Tool for TypeTextTool {
         let verify_idx = elem_idx;
         let delay_ms = _delay_ms;
         let targeted = elem_idx.is_some() || admitted.is_some() || px_focus;
+        enum BackgroundTextOutcome {
+            Refused(crate::unfocused_text::UntargetedTextRefusal, String),
+            Posted {
+                post_res: anyhow::Result<()>,
+                before: Option<String>,
+                after: Option<String>,
+                observed: bool,
+            },
+        }
         let result = spawn_blocking({
             let admitted = admitted.clone();
             move || {
                 let _admission = &admitted;
                 // Resolved once, before the first post: the text itself can
                 // move focus or change which controls are usable.
-                let inferred = inferred_background_text_target(
+                let route = crate::unfocused_text::decide_untargeted_background_text_route(
                     targeted,
+                    hwnd,
                     || {
                         crate::input::is_chromium_target_window(hwnd)
                             || crate::input::has_chromium_descendant(hwnd)
                     },
-                    || crate::input::keyboard::unfocused_text_control(hwnd, pid),
+                    || crate::input::keyboard::probe_unfocused_text_target(hwnd, pid),
                 );
+                let inferred = match route {
+                    crate::unfocused_text::UntargetedTextRoute::Refuse(refusal) => {
+                        return BackgroundTextOutcome::Refused(
+                            refusal,
+                            crate::input::delivery::read_class_name(hwnd),
+                        );
+                    }
+                    crate::unfocused_text::UntargetedTextRoute::DirectUnfocusedControl(target) => {
+                        Some(target)
+                    }
+                    crate::unfocused_text::UntargetedTextRoute::UseFrame => None,
+                };
                 // Prefer a focus-independent read of the *specific* cached element
                 // when we have its index; only fall back to the (flaky, focus-
                 // dependent) system focused element when typing into "whatever is
@@ -690,12 +712,25 @@ impl Tool for TypeTextTool {
                     after.as_deref(),
                     &text_for_post,
                 );
-                (post_res, before, after, observed)
+                BackgroundTextOutcome::Posted {
+                    post_res,
+                    before,
+                    after,
+                    observed,
+                }
             }
         })
         .await;
         match result {
-            Ok((Ok(()), before, after, observed)) => {
+            Ok(BackgroundTextOutcome::Refused(refusal, target_class)) => {
+                crate::unfocused_text::unfocused_text_refusal_result(hwnd, &target_class, refusal)
+            }
+            Ok(BackgroundTextOutcome::Posted {
+                post_res: Ok(()),
+                before,
+                after,
+                observed,
+            }) => {
                 // Three-way verdict. Crucially, "couldn't read the field" is NOT
                 // the same as "the text didn't land": on Windows, UIA's
                 // GetFocusedElement is system-wide (unlike macOS's per-app
@@ -760,7 +795,9 @@ impl Tool for TypeTextTool {
                     })),
                 }
             }
-            Ok((Err(e), _, _, _)) => ToolResult::error(e.to_string()),
+            Ok(BackgroundTextOutcome::Posted {
+                post_res: Err(e), ..
+            }) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
@@ -778,53 +815,6 @@ fn exact_background_text_target(
     in_window: impl Fn(u64) -> bool,
 ) -> Option<u64> {
     native.filter(|&target| target != owner && !in_webview(target) && in_window(target))
-}
-
-/// The HWND that background text naming no element or point is posted to when
-/// nothing in the window has focus. `None` keeps the frame route: a call that
-/// names its target is never redirected, and in a window hosting Chromium
-/// content a lone native edit beside the page (an address bar) is not
-/// evidence of where the text belongs.
-fn inferred_background_text_target(
-    targeted: bool,
-    hosts_chromium: impl FnOnce() -> bool,
-    infer: impl FnOnce() -> Option<u64>,
-) -> Option<u64> {
-    if targeted || hosts_chromium() {
-        return None;
-    }
-    infer()
-}
-
-#[cfg(test)]
-mod inferred_text_target_tests {
-    use super::inferred_background_text_target;
-
-    const EDIT: u64 = 0x200;
-
-    #[test]
-    fn untargeted_text_uses_the_inferred_control() {
-        assert_eq!(
-            inferred_background_text_target(false, || false, || Some(EDIT)),
-            Some(EDIT)
-        );
-        assert_eq!(
-            inferred_background_text_target(false, || false, || None),
-            None
-        );
-    }
-
-    #[test]
-    fn a_named_target_or_chromium_content_keeps_the_existing_route() {
-        assert_eq!(
-            inferred_background_text_target(true, || false, || Some(EDIT)),
-            None
-        );
-        assert_eq!(
-            inferred_background_text_target(false, || true, || Some(EDIT)),
-            None
-        );
-    }
 }
 
 #[cfg(test)]

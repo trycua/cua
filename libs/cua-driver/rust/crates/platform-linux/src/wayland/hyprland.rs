@@ -462,6 +462,15 @@ fn ipc_connection(deadline: Instant, wayland_peer: Option<libc::pid_t>) -> Resul
     scan_instances(&runtime_dir()?, deadline, wayland_peer)?.ok_or(unavailable)
 }
 
+/// Whether a scan finds the Hyprland instance serving `WAYLAND_DISPLAY`. Not
+/// capped by the current action: the caller keeps the answer for the life of
+/// the process, so an action short of time must not decide it.
+pub(crate) fn serves_wayland_display() -> bool {
+    runtime_dir()
+        .and_then(|runtime| scan_instances(&runtime, Instant::now() + QUERY_TIMEOUT, None))
+        .is_ok_and(|found| found.is_some())
+}
+
 /// An IPC connection served by `wayland_peer`, the process behind the caller's
 /// Wayland connection.
 fn attested_ipc_connection(deadline: Instant, wayland_peer: libc::pid_t) -> Result<UnixStream> {
@@ -2795,6 +2804,13 @@ mod tests {
                     );
                     assert!(!is_session());
                 }
+                "named_only" => {
+                    assert_eq!(
+                        crate::desktop::desktop().compositor(),
+                        Some(crate::desktop::Compositor::Other)
+                    );
+                    assert!(!is_session());
+                }
                 "foreign_signature" => {
                     let error = move_cursor(1.0, 2.0).unwrap_err();
                     assert!(error.to_string().contains(&expected), "{error:#}");
@@ -2853,7 +2869,8 @@ mod tests {
         let (dir, _display, sockets) = session();
         drop(UnixListener::bind(&sockets[0]).unwrap());
         serve(&sockets[1], 1);
-        for vars in [stale, dead, unset] {
+        let session_desktop = &[("XDG_SESSION_DESKTOP", "Hyprland")][..];
+        for vars in [stale, dead, unset, session_desktop] {
             run("recovers", dir.path(), "1", vars);
         }
 
@@ -2893,6 +2910,14 @@ mod tests {
             "name different compositor processes",
             &[("HYPRLAND_INSTANCE_SIGNATURE", "b")],
         );
+
+        // A desktop name without this session's IPC keeps the generic routes.
+        let (empty, _display, _) = session();
+        for runtime in [empty.path(), dir.path()] {
+            for name in ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"] {
+                run("named_only", runtime, "", &[(name, "Hyprland")]);
+            }
+        }
     }
 
     #[test]

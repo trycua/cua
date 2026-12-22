@@ -524,9 +524,12 @@ fn popup_z_index(top_level_stacking_len: usize, stacking: i64) -> usize {
     top_level_stacking_len.saturating_add(usize::try_from(stacking).unwrap_or(0))
 }
 
-// Address the compositor's already verified unique owner directly. Older
-// helpers have no GetPopups method and keep normal top-level enumeration.
-async fn popups(connection: &zbus::Connection, owner: &str) -> anyhow::Result<Vec<Popup>> {
+// Address the compositor's already verified unique owner directly.
+async fn ask_helper(
+    connection: &zbus::Connection,
+    owner: &str,
+    method: &str,
+) -> anyhow::Result<String> {
     let proxy = zbus::Proxy::new(
         connection,
         owner,
@@ -534,8 +537,49 @@ async fn popups(connection: &zbus::Connection, owner: &str) -> anyhow::Result<Ve
         "org.cua.KWinTarget",
     )
     .await?;
-    let json: String = proxy.call("GetPopups", &()).await?;
+    Ok(proxy.call(method, &()).await?)
+}
+
+// Older helpers have no GetPopups method and keep normal top-level enumeration.
+async fn popups(connection: &zbus::Connection, owner: &str) -> anyhow::Result<Vec<Popup>> {
+    let json = ask_helper(connection, owner, "GetPopups").await?;
     Ok(serde_json::from_str(&json)?)
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+pub(crate) struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// One window in a helper's `GetWindows` reply: its frame, and the client's own
+/// surface with any shadow it draws. Older helpers report no surface.
+#[derive(serde::Deserialize)]
+pub(crate) struct Placement {
+    uuid: String,
+    #[serde(flatten)]
+    pub frame: Rect,
+    pub surface: Option<Rect>,
+}
+
+fn placement_in(windows: &str, uuid: &str) -> anyhow::Result<Option<Placement>> {
+    Ok(serde_json::from_str::<Vec<Placement>>(windows)?
+        .into_iter()
+        .find(|window| same_uuid(&window.uuid, uuid)))
+}
+
+/// Where the helper says the window is now. `None` without a helper.
+pub(crate) fn placement(window_id: u64) -> Option<Placement> {
+    let uuid = uuid_for(window_id)?;
+    run(async move {
+        let connection = zbus::Connection::session().await?;
+        let owner = owner(&connection).await?;
+        placement_in(&ask_helper(&connection, &owner, "GetWindows").await?, &uuid)
+    })
+    .ok()
+    .flatten()
 }
 
 async fn capture_pid(
@@ -1737,6 +1781,20 @@ mod tests {
             decode(1, 1, 4, 6, &[0; 3]).unwrap_err().to_string(),
             "KWin screenshot data length mismatch"
         );
+    }
+
+    #[test]
+    fn a_placement_has_a_surface_only_from_a_helper_that_reports_it() {
+        let windows = r#"[
+            {"uuid":"a","x":10,"y":20,"w":500,"h":347,"surface":{"x":-16,"y":-3,"w":552,"h":399}},
+            {"uuid":"old","x":10,"y":20,"w":500,"h":347,"title":"no surface"}]"#;
+        let placed = placement_in(windows, "{a}").unwrap().unwrap();
+        assert_eq!((placed.frame.x, placed.frame.h), (10, 347));
+        assert_eq!(placed.surface.map(|s| (s.x, s.w)), Some((-16, 552)));
+        let old = placement_in(windows, "old").unwrap().unwrap();
+        assert!(old.surface.is_none());
+        assert!(placement_in(windows, "missing").unwrap().is_none());
+        assert!(placement_in("not json", "a").is_err());
     }
 
     #[test]

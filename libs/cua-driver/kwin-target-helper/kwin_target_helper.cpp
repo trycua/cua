@@ -319,6 +319,13 @@ public slots:
             record["y"] = qRound(frame.y());
             record["w"] = qRound(frame.width());
             record["h"] = qRound(frame.height());
+            // The client's own surface: inside KWin's decorations, but around
+            // any shadow the client draws itself.
+            const auto surface = window->bufferGeometry();
+            record["surface"] = QJsonObject{{"x", qRound(surface.x())},
+                                            {"y", qRound(surface.y())},
+                                            {"w", qRound(surface.width())},
+                                            {"h", qRound(surface.height())}};
             record["active"] = window->isActive();
             record["minimized"] = window->isMinimized();
             record["stacking"] = window->stackingOrder();

@@ -1607,6 +1607,46 @@ fn kwin_surface_origin(
     Some((x.checked_add(border)?, y.checked_add(title_bar)?))
 }
 
+/// [`kwin_surface_origin`] for a client that draws its own shadow around the
+/// window, from where KWin's helper places its surface. The toolkit's frame is
+/// either that whole surface (GTK 3, Chromium) or the window inside it
+/// (Firefox); any other frame is not explained.
+fn kwin_shadowed_surface_origin(
+    listed: (i32, i32, u32, u32),
+    frame: (i32, i32, i32, i32),
+    placement: &crate::wayland::kwin_capture::Placement,
+) -> Option<(i32, i32)> {
+    // KWin's geometry is fractional under a display scale.
+    let near = |a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)| {
+        a.0.abs_diff(b.0) <= 1
+            && a.1.abs_diff(b.1) <= 1
+            && a.2.abs_diff(b.2) <= 1
+            && a.3.abs_diff(b.3) <= 1
+    };
+    let (window, surface) = (placement.frame, placement.surface?);
+    let listed = (
+        listed.0,
+        listed.1,
+        i32::try_from(listed.2).ok()?,
+        i32::try_from(listed.3).ok()?,
+    );
+    // A window that moved or resized since it was listed proves nothing.
+    if !near(listed, (window.x, window.y, window.w, window.h)) {
+        return None;
+    }
+    let left = window.x.checked_sub(surface.x)?;
+    let top = window.y.checked_sub(surface.y)?;
+    let around = left >= 0
+        && top >= 0
+        && window.w > 0
+        && window.h > 0
+        && surface.w >= window.w
+        && surface.h >= window.h;
+    let whole = (frame.0, frame.1) == (0, 0) && near(frame, (0, 0, surface.w, surface.h));
+    (around && (whole || near(frame, (left, top, window.w, window.h))))
+        .then_some((surface.x, surface.y))
+}
+
 #[derive(Clone, Copy)]
 struct KwinSurfaceGate {
     allowed: bool,
@@ -1618,13 +1658,14 @@ struct KwinSurfaceGate {
 /// listing and explicit gate checks. Fails closed when KWin capture is not
 /// allowed, when `xid` is a popup, when the window is not confirmed native
 /// Wayland (for example XWayland), when `pid` or `xid` is zero, when
-/// `window.pid` does not match `pid`, or when KWin's geometry does not fit
-/// `frame_size`.
+/// `window.pid` does not match `pid`, or when neither KWin's geometry nor the
+/// helper's `placement`, asked for only then, fits `frame`.
 fn resolve_kwin_native_surface(
     windows: &[crate::x11::WindowInfo],
     pid: u32,
     xid: u64,
-    frame_size: (i32, i32),
+    frame: (i32, i32, i32, i32),
+    placement: impl FnOnce() -> Option<crate::wayland::kwin_capture::Placement>,
     gate: KwinSurfaceGate,
 ) -> Option<(i32, i32)> {
     if !gate.allowed || gate.is_popup || !gate.native_wayland || pid == 0 || xid == 0 {
@@ -1633,18 +1674,21 @@ fn resolve_kwin_native_surface(
     let window = windows
         .iter()
         .find(|window| window.xid == xid && window.pid == Some(pid))?;
-    kwin_surface_origin(
-        (window.x, window.y, window.width, window.height),
-        frame_size,
-    )
+    let window = (window.x, window.y, window.width, window.height);
+    let decorated = match frame {
+        (0, 0, width, height) => kwin_surface_origin(window, (width, height)),
+        _ => None,
+    };
+    decorated.or_else(|| kwin_shadowed_surface_origin(window, frame, &placement()?))
 }
 
 #[cfg(test)]
 mod kwin_surface_origin_tests {
     use super::{
-        kwin_surface_origin, resolve_kwin_native_surface, screen_answer_overrides_window,
-        KwinSurfaceGate,
+        kwin_shadowed_surface_origin, kwin_surface_origin, resolve_kwin_native_surface,
+        screen_answer_overrides_window, KwinSurfaceGate,
     };
+    use crate::wayland::kwin_capture::Placement;
     use crate::x11::WindowInfo;
 
     fn sample_window(
@@ -1729,6 +1773,111 @@ mod kwin_surface_origin_tests {
         );
     }
 
+    const WINDOW: (i32, i32, u32, u32) = (417, 249, 500, 347);
+    const SURFACE: (i32, i32, i32, i32) = (391, 226, 552, 399);
+
+    fn placed(
+        (x, y, w, h): (i32, i32, u32, u32),
+        surface: Option<(i32, i32, i32, i32)>,
+    ) -> Placement {
+        let mut window = serde_json::json!({"uuid": "a", "x": x, "y": y, "w": w, "h": h});
+        if let Some((x, y, w, h)) = surface {
+            window["surface"] = serde_json::json!({"x": x, "y": y, "w": w, "h": h});
+        }
+        serde_json::from_value(window).unwrap()
+    }
+
+    #[test]
+    fn a_shadowed_surface_starts_where_the_helper_says() {
+        let origin =
+            |frame| kwin_shadowed_surface_origin(WINDOW, frame, &placed(WINDOW, Some(SURFACE)));
+        // GTK 3 and Chromium report the whole surface, Firefox the window in it.
+        assert_eq!(origin((0, 0, 552, 399)), Some((391, 226)));
+        assert_eq!(origin((26, 23, 500, 347)), Some((391, 226)));
+        // A pixel of rounding under a display scale still fits; more doesn't.
+        assert_eq!(origin((0, 0, 551, 400)), Some((391, 226)));
+        for frame in [
+            (0, 0, 550, 399),
+            (0, 0, 500, 347),
+            (-1, 0, 552, 399),
+            (26, 23, 552, 399),
+            (24, 23, 500, 347),
+            (0, 0, 0, 0),
+        ] {
+            assert_eq!(origin(frame), None, "{frame:?}");
+        }
+    }
+
+    #[test]
+    fn a_surface_that_is_stale_or_not_around_its_window_is_refused() {
+        let origin = |listed, window, surface| {
+            kwin_shadowed_surface_origin(listed, (0, 0, 552, 399), &placed(window, surface))
+        };
+        // Unmaximized between the two reads.
+        assert_eq!(origin((0, 0, 1920, 1080), WINDOW, Some(SURFACE)), None);
+        assert_eq!(origin(WINDOW, WINDOW, None), None);
+        for surface in [
+            (418, 249, 552, 399),
+            (391, 226, 552, 300),
+            (391, 226, 0, 0),
+            (i32::MIN, 226, 552, 399),
+        ] {
+            assert_eq!(origin(WINDOW, WINDOW, Some(surface)), None, "{surface:?}");
+        }
+        assert_eq!(
+            kwin_shadowed_surface_origin(
+                (5, 5, 0, 0),
+                (0, 0, 1, 1),
+                &placed((5, 5, 0, 0), Some((5, 5, 0, 0)))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_helper_is_asked_only_for_an_allowed_window_kwin_does_not_explain() {
+        let allow = KwinSurfaceGate {
+            allowed: true,
+            is_popup: false,
+            native_wayland: true,
+        };
+        let xid = 0xE000_0001;
+        let windows = [sample_window(xid, Some(42), WINDOW)];
+        let shadowed = (0, 0, 552, 399);
+        let ask = |pid, frame, gate| {
+            let mut asked = false;
+            let placement = || {
+                asked = true;
+                Some(placed(WINDOW, Some(SURFACE)))
+            };
+            let origin = resolve_kwin_native_surface(&windows, pid, xid, frame, placement, gate);
+            (origin, asked)
+        };
+        assert_eq!(ask(42, shadowed, allow), (Some((391, 226)), true));
+        // A title bar, and GTK 4, which reports the window from its own corner.
+        assert_eq!(ask(42, (0, 0, 500, 311), allow), (Some((417, 285)), false));
+        assert_eq!(ask(42, (0, 0, 500, 347), allow), (Some((417, 249)), false));
+        // A client that knows its place on screen keeps the general path.
+        assert_eq!(ask(42, (417, 249, 500, 347), allow), (None, true));
+        assert_eq!(ask(43, shadowed, allow), (None, false));
+        for gate in [
+            KwinSurfaceGate {
+                allowed: false,
+                ..allow
+            },
+            KwinSurfaceGate {
+                is_popup: true,
+                ..allow
+            },
+            KwinSurfaceGate {
+                native_wayland: false,
+                ..allow
+            },
+        ] {
+            assert_eq!(ask(42, shadowed, gate), (None, false));
+        }
+    }
+
     #[test]
     fn native_surface_enforces_consent_popup_pid_and_xwayland_gates() {
         let allow_native = KwinSurfaceGate {
@@ -1739,7 +1888,7 @@ mod kwin_surface_origin_tests {
         let xid = 0xE000_0001;
         let windows = [sample_window(xid, Some(42), (140, 32, 1000, 736))];
         assert_eq!(
-            resolve_kwin_native_surface(&windows, 42, xid, (992, 696), allow_native),
+            resolve_kwin_native_surface(&windows, 42, xid, (0, 0, 992, 696), || None, allow_native),
             Some((144, 68))
         );
         // Consent denied / portal screenshot deny.
@@ -1748,7 +1897,8 @@ mod kwin_surface_origin_tests {
                 &windows,
                 42,
                 xid,
-                (992, 696),
+                (0, 0, 992, 696),
+                || None,
                 KwinSurfaceGate {
                     allowed: false,
                     ..allow_native
@@ -1762,7 +1912,8 @@ mod kwin_surface_origin_tests {
                 &windows,
                 42,
                 xid,
-                (992, 696),
+                (0, 0, 992, 696),
+                || None,
                 KwinSurfaceGate {
                     is_popup: true,
                     ..allow_native
@@ -1772,12 +1923,12 @@ mod kwin_surface_origin_tests {
         );
         // PID mismatch, missing PID, zero PID, and zero/unknown XID are rejected.
         assert_eq!(
-            resolve_kwin_native_surface(&windows, 43, xid, (992, 696), allow_native),
+            resolve_kwin_native_surface(&windows, 43, xid, (0, 0, 992, 696), || None, allow_native),
             None
         );
         let no_pid = [sample_window(xid, None, (140, 32, 1000, 736))];
         assert_eq!(
-            resolve_kwin_native_surface(&no_pid, 42, xid, (992, 696), allow_native),
+            resolve_kwin_native_surface(&no_pid, 42, xid, (0, 0, 992, 696), || None, allow_native),
             None
         );
         let zero_ids = [
@@ -1785,15 +1936,22 @@ mod kwin_surface_origin_tests {
             sample_window(0, Some(42), (140, 32, 1000, 736)),
         ];
         assert_eq!(
-            resolve_kwin_native_surface(&zero_ids, 0, xid, (992, 696), allow_native),
+            resolve_kwin_native_surface(&zero_ids, 0, xid, (0, 0, 992, 696), || None, allow_native),
             None
         );
         assert_eq!(
-            resolve_kwin_native_surface(&zero_ids, 42, 0, (992, 696), allow_native),
+            resolve_kwin_native_surface(&zero_ids, 42, 0, (0, 0, 992, 696), || None, allow_native),
             None
         );
         assert_eq!(
-            resolve_kwin_native_surface(&windows, 42, xid + 1, (992, 696), allow_native),
+            resolve_kwin_native_surface(
+                &windows,
+                42,
+                xid + 1,
+                (0, 0, 992, 696),
+                || None,
+                allow_native
+            ),
             None
         );
         // XWayland windows fail closed, including a CSD window placed at (0, 0),
@@ -1803,12 +1961,25 @@ mod kwin_surface_origin_tests {
             ..allow_native
         };
         assert_eq!(
-            resolve_kwin_native_surface(&windows, 42, xid, (992, 696), xwayland_gate),
+            resolve_kwin_native_surface(
+                &windows,
+                42,
+                xid,
+                (0, 0, 992, 696),
+                || None,
+                xwayland_gate
+            ),
             None
         );
         let at_origin = [sample_window(xid, Some(42), (0, 0, 1000, 736))];
-        let xwayland_at_origin =
-            resolve_kwin_native_surface(&at_origin, 42, xid, (1000, 736), xwayland_gate);
+        let xwayland_at_origin = resolve_kwin_native_surface(
+            &at_origin,
+            42,
+            xid,
+            (0, 0, 1000, 736),
+            || None,
+            xwayland_gate,
+        );
         assert_eq!(xwayland_at_origin, None);
         assert!(screen_answer_overrides_window(
             (70, 110, 200, 40),
@@ -1817,7 +1988,14 @@ mod kwin_surface_origin_tests {
         ));
         // Native Wayland CSD window at (0, 0) still resolves.
         assert_eq!(
-            resolve_kwin_native_surface(&at_origin, 42, xid, (1000, 736), allow_native),
+            resolve_kwin_native_surface(
+                &at_origin,
+                42,
+                xid,
+                (0, 0, 1000, 736),
+                || None,
+                allow_native
+            ),
             Some((0, 0))
         );
     }
@@ -10474,9 +10652,8 @@ type DisplayBounds = Vec<(usize, i32, i32, u32, u32)>;
 
 /// Where a native Wayland window's surface starts on a KWin screen. `None` when
 /// KWin capture is disabled or denied by the portal, for popups, for PID
-/// mismatches, for XWayland or unattested windows, for a frame with a real
-/// screen origin, or for one KWin's geometry does not explain; those keep the
-/// general path.
+/// mismatches, for XWayland or unattested windows, or for a frame KWin's
+/// geometry does not explain; those keep the general path.
 async fn kwin_native_surface(
     visited: &[Visited<'_>],
     pid: u32,
@@ -10488,7 +10665,10 @@ async fn kwin_native_surface(
         return None;
     }
     let scope = scoped_frame?;
-    if !kwin_capture::listed(xid) || kwin_capture::popup_owner(xid).is_some() {
+    if !kwin_capture::listed(xid)
+        || kwin_capture::popup_owner(xid).is_some()
+        || !kwin_capture::is_native_wayland(xid)
+    {
         return None;
     }
     // `knows_window` checks `kwin_access::allowed()`, which may query the
@@ -10504,10 +10684,8 @@ async fn kwin_native_surface(
         .find(|node| node.frame_ordinal == scope && node.depth == 0 && node.has_component)?;
     let proxies = call(root.acc.proxies()).await?.ok()?;
     let component = call(proxies.component()).await?.ok()?;
-    let (0, 0, width, height) = call(component.get_extents(CoordType::Screen)).await?.ok()? else {
-        return None;
-    };
-    let (windows, gate) = bounded_blocking(move || {
+    let frame = call(component.get_extents(CoordType::Screen)).await?.ok()?;
+    bounded_blocking(move || {
         if !kwin_capture::knows_window(xid) || kwin_capture::popup_owner(xid).is_some() {
             return None;
         }
@@ -10517,11 +10695,11 @@ async fn kwin_native_surface(
             is_popup: kwin_capture::popup_owner(xid).is_some(),
             native_wayland: kwin_capture::is_native_wayland(xid),
         };
-        Some((windows, gate))
+        let placement = || kwin_capture::placement(xid);
+        resolve_kwin_native_surface(&windows, pid, xid, frame, placement, gate)
     })
     .await
-    .flatten()?;
-    resolve_kwin_native_surface(&windows, pid, xid, (width, height), gate)
+    .flatten()
 }
 
 async fn element_and_display_bounds(

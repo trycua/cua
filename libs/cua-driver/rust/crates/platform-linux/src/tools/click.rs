@@ -24,11 +24,14 @@ use super::impl_::{
     keys_refused_while_action_runs, non_ax_escalation, note_action_still_running,
     parse_mouse_button, prove_token_element, push_evidence, refuse_if_disabled, require_point_args,
     resolve_cursor_key, reveal_pointer_action_for, reveal_pointer_action_target_for,
-    screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
-    unavailable_chromium_background, window_local_to_screen, window_scope_unproven_refusal,
-    with_pixel_points, x11_background_click, x11_pixel_click_no_focus_steal, CoordinateContext,
-    PointerRoute, ToolState,
+    screenshot_scale, spawn_blocking_bounded, window_local_to_screen,
+    window_scope_unproven_refusal, CoordinateContext, ToolState,
 };
+use crate::input::action::{x11_background_click, x11_pixel_click};
+use crate::input::delivery::{with_pixel_points, ClientTarget, PointerRoute};
+use crate::interaction::facts::Toolkit;
+use crate::layout::space::Point;
+
 use crate::interaction::{recorded, sent, Admitted, Gesture, Planned};
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 use cua_driver_core::element_token::ResolvedElement;
@@ -1347,7 +1350,7 @@ impl ClickTool {
             && needs_real_click
             && !crate::input::real_pointer_input_available()
         {
-            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
+            if let Some(refusal) = plan.client_refusal(pid, ClientTarget::Window) {
                 return refusal;
             }
             return crate::input::delivery::background_unavailable_error(
@@ -1446,10 +1449,8 @@ impl ClickTool {
                 }
             }
         }
-        if !plan.isolated() {
-            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
-                return refusal;
-            }
+        if let Some(refusal) = plan.client_refusal(pid, ClientTarget::Window) {
+            return refusal;
         }
         if plan.is_native() {
             if let Some(refusal) = plan.physical_refusal() {
@@ -1492,17 +1493,14 @@ impl ClickTool {
             move || -> anyhow::Result<PointerRoute> {
                 let (id, lx, ly) = checked_element_local_coords(pid, &token, xid_hint)?;
                 x11_background_click(pid, || {
-                    if modifiers.is_empty() {
-                        x11_pixel_click_no_focus_steal(
-                            &cursor_id, id, lx as i32, ly as i32, button, count,
-                        )
-                    } else {
-                        let modifiers: Vec<_> = modifiers.iter().map(String::as_str).collect();
-                        crate::input::send_click_with_modifiers(
-                            id, lx as i32, ly as i32, count, button, &modifiers,
-                        )?;
-                        Ok(PointerRoute::Synthetic)
-                    }
+                    x11_pixel_click(
+                        &cursor_id,
+                        id,
+                        Point::new(lx as i32, ly as i32),
+                        button,
+                        count,
+                        &modifiers,
+                    )
                 })
             },
         )
@@ -1550,10 +1548,7 @@ impl ClickTool {
         // action of the control under a plain left click still lands: that
         // route tries it first and refuses only on a miss.
         let plain_left = plain_click(button, count, &modifiers);
-        let chromium_atspi_only = match (!plan.isolated())
-            .then(|| unavailable_chromium_background(pid, delivery))
-            .flatten()
-        {
+        let chromium_atspi_only = match plan.client_refusal(pid, ClientTarget::Window) {
             Some(refusal) if plan.is_native() || !plain_left => return refusal,
             refusal => refusal.is_some(),
         };
@@ -1781,7 +1776,7 @@ impl ClickTool {
                     }
                     if !fg
                         && !crate::input::real_pointer_input_available()
-                        && synthetic_pointer_is_dropped(pid)
+                        && Toolkit::observe(pid).drops_synthetic_pointer()
                     {
                         // No accessible actuator covers the point and the only
                         // route left is a synthetic XSendEvent that this toolkit
@@ -1811,16 +1806,15 @@ impl ClickTool {
                             menu_open: None,
                         })));
                     }
-                    if modifiers.is_empty() {
-                        let route =
-                            x11_pixel_click_no_focus_steal(&cursor_id, xid, xi, yi, button, count)?;
-                        return Ok(PixelClick::X11(Box::new(route)));
-                    }
-                    let modifiers: Vec<_> = modifiers.iter().map(String::as_str).collect();
-                    crate::input::send_click_with_modifiers(
-                        xid, xi, yi, count, button, &modifiers,
+                    let route = x11_pixel_click(
+                        &cursor_id,
+                        xid,
+                        Point::new(xi, yi),
+                        button,
+                        count,
+                        &modifiers,
                     )?;
-                    Ok(PixelClick::X11(Box::new(PointerRoute::Synthetic)))
+                    Ok(PixelClick::X11(Box::new(route)))
                 };
                 if delivery.is_foreground() {
                     plan.x11(xid, crate::input::ForegroundOptions::pointer(), || {

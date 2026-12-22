@@ -495,7 +495,7 @@ mod tests {
                     "wayland/ext_toplevel.rs" => &["PendingRecord", "ToplevelRecord", "String"],
                     "wayland/mod.rs" => &["Toplevel", "ZwlrForeignToplevelHandleV1"],
                     "input/focus_guard/events.rs" => &["(Window,Option<u32>)"],
-                    "tools/impl_.rs" => &["Vec<u32>", "Vec<u32>", "Vec<u32>"],
+                    "proc_fs.rs" => &["Vec<u32>"],
                     _ => &[],
                 };
                 let mut allowed = allowed.to_vec();
@@ -509,8 +509,8 @@ mod tests {
                     allowed.swap_remove(index);
                 }
                 let ceiling = match name.as_str() {
-                    "tools/impl_.rs" => 4500,
-                    "tools/click.rs" => 2000,
+                    "tools/impl_.rs" => 3500,
+                    "tools/click.rs" => 1950,
                     "tools/get_window_state.rs" => 1400,
                     "wayland/mod.rs" => 4100,
                     _ => usize::MAX,

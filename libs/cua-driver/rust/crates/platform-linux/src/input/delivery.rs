@@ -1,40 +1,236 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Shared delivery-mode logic for cua-driver Linux input tools.
-//!
-//! Mirrors macOS `tools::DeliveryMode` and Windows `input::delivery`: each
-//! input tool accepts an optional `delivery_mode` field with exactly two modes
-//! — the agent-selected rung of the best-effort-background ladder, passed per
-//! call (never a stored setting):
-//!
-//! - `background` (DEFAULT) — inject without activating/raising the target.
-//!   - **X11**: XTEST / XSendEvent / XInput2 MPX master-pointer no-focus-steal
-//!     path (see `input::mod`). Lands on a backgrounded window without stealing
-//!     focus — the direct analogue of macOS CGEvent / Windows PostMessage.
-//!   - **Wayland**: libei via xdg-desktop-portal (`wayland::libei`). Wayland's
-//!     security model has NO arbitrary per-window background targeting — libei
-//!     injects to the compositor's input focus, so "background" cannot aim at a
-//!     specific non-focused window the way X11/macOS/Windows can (this is a
-//!     platform constraint, reported honestly, like macOS pixel input being
-//!     driver-unverifiable). When no libei backend is available
-//!     (`PORTAL_INPUT_ENABLED == false`) the tool returns a structured
-//!     `background_unavailable` error so the caller can escalate to foreground.
-//!
-//! - `foreground` — activate the target first, inject, then restore the prior
-//!   active window.
-//!   - **X11**: EWMH `_NET_ACTIVE_WINDOW` client message (the `wmctrl -a`
-//!     equivalent) raise + activate.
-//!   - **Wayland**: compositor-specific activate where supported; else the
-//!     libei-to-focus path with an honest note.
-//!   The agent's explicit last resort; a brief focus swap unless the target was
-//!   already active. Matches the macOS / Windows `foreground` rung.
+//! Delivery evidence and refusal policy for Linux input. The shared
+//! planner admits a named background route or loans foreground focus.
+//! Compositor-focused input, including libei, needs a foreground permit
+//! for a window-targeted request. No refusal escalates the caller's mode.
 
+use crate::interaction::facts::{Embedder, Toolkit};
+use crate::interaction::{Admitted, Gesture, WindowInputRoute};
 use cua_driver_core::protocol::ToolResult;
 use serde_json::{json, Value};
 
 /// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
 pub use cua_driver_core::delivery::DeliveryMode;
+
+pub(crate) fn is_modifier(k: &str) -> bool {
+    matches!(
+        k.to_lowercase().as_str(),
+        "ctrl"
+            | "control"
+            | "shift"
+            | "alt"
+            | "super"
+            | "meta"
+            | "cmd"
+            | "command"
+            | "win"
+            | "windows"
+    )
+}
+
+pub(crate) fn background_keyboard_refusal(atspi_ok: bool) -> ToolResult {
+    let mut refusal = background_unavailable_error(BackgroundUnavailable::FocusedInputOnly);
+    let bus = crate::health_report::START_ATSPI_BUS_HINT;
+    let hint = format!("AT-SPI is unavailable. {bus} Or use delivery_mode \"foreground\".");
+    refusal
+        .content
+        .extend((!atspi_ok).then(|| cua_driver_core::protocol::Content::text(hint)));
+    if !crate::session::is_wayland() && !crate::input::uinput_accessible() {
+        with_uinput_hint(refusal)
+    } else {
+        refusal
+    }
+}
+
+pub(crate) fn atspi_up() -> bool {
+    std::thread::spawn(crate::health_report::probe_a11y_bus)
+        .join()
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn background_keyboard_refusal_names_missing_atspi_bus() {
+    let plain = background_unavailable_error(BackgroundUnavailable::FocusedInputOnly);
+    let text = |refusal: &ToolResult| -> String {
+        refusal
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                cua_driver_core::protocol::Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (missing, reachable) = (
+        background_keyboard_refusal(false),
+        background_keyboard_refusal(true),
+    );
+    assert!(
+        text(&missing).contains("AT-SPI is unavailable"),
+        "{}",
+        text(&missing)
+    );
+    assert!(!text(&reachable).contains("AT-SPI is unavailable"));
+    for refusal in [missing, reachable] {
+        let structured = refusal.structured_content.unwrap();
+        let expected = plain.structured_content.as_ref().unwrap();
+        assert_eq!(structured["code"], expected["code"]);
+        assert_eq!(structured["escalation"], expected["escalation"]);
+    }
+}
+
+/// The same gesture can be addressed to the toplevel or a control. A
+/// verified GTK3 drag uses a device-specific XTEST slave, never XSendEvent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientTarget {
+    Window,
+    Child,
+    Gtk3Drag,
+}
+
+impl Admitted {
+    /// Refuse known silent drops before sending anything. Foreground and
+    /// targeted compositor routes do not depend on X11 synthetic events.
+    pub(crate) fn client_refusal(self, pid: u32, target: ClientTarget) -> Option<ToolResult> {
+        let gesture = self.background_gesture()?;
+        if self.injected() || (self.isolated() && target != ClientTarget::Child) {
+            return None;
+        }
+        let mpx = !self.is_native() && super::real_pointer_input_available();
+        let embedder = Embedder::observe(pid);
+        let toolkit = if !mpx && matches!(gesture, Gesture::Drag | Gesture::Scroll | Gesture::Key) {
+            Toolkit::observe(pid)
+        } else {
+            Toolkit::default()
+        };
+        let reason = client_refusal(gesture, target, mpx, embedder, toolkit)?;
+        if matches!(reason, BackgroundUnavailable::FocusedInputOnly) && toolkit.gtk {
+            return Some(background_keyboard_refusal(atspi_up()));
+        }
+        Some(background_unavailable_error(reason))
+    }
+
+    /// An inactive Qt window drops synthetic QShortcut / QAction chords.
+    /// Shift alone changes the character, so plain typing is unaffected.
+    pub(crate) fn shortcut_refusal(
+        self,
+        pid: u32,
+        xid: u64,
+        modifiers: &[String],
+    ) -> Option<ToolResult> {
+        (self.route == WindowInputRoute::X11Background
+            && !super::real_keyboard_input_available()
+            && Toolkit::observe(pid).qt
+            && shortcut_needs_focus(
+                modifiers,
+                crate::x11::active_window().map(|active| active == xid),
+            ))
+        .then(|| background_unavailable_error(BackgroundUnavailable::QtInactiveWindowShortcut))
+    }
+}
+
+fn client_refusal(
+    gesture: Gesture,
+    target: ClientTarget,
+    mpx: bool,
+    embedder: Embedder,
+    toolkit: Toolkit,
+) -> Option<BackgroundUnavailable> {
+    use BackgroundUnavailable::*;
+    let webkit = embedder == Embedder::WebKit;
+    if !mpx && embedder == Embedder::Chromium {
+        return Some(ChromiumInput);
+    }
+    match gesture {
+        Gesture::Key if webkit || (!mpx && toolkit.gtk) => Some(FocusedInputOnly),
+        Gesture::Text if webkit && target == ClientTarget::Child => Some(FocusedInputOnly),
+        Gesture::Scroll | Gesture::Drag if !mpx && webkit => Some(WebKitSyntheticInput),
+        Gesture::Drag if target == ClientTarget::Gtk3Drag => None,
+        Gesture::Scroll | Gesture::Drag if !mpx && toolkit.drops_synthetic_pointer() => {
+            Some(SyntheticPointerDropped)
+        }
+        _ => None,
+    }
+}
+
+fn shortcut_needs_focus(modifiers: &[String], active: Option<bool>) -> bool {
+    active != Some(true)
+        && modifiers
+            .iter()
+            .any(|key| is_modifier(key) && !key.eq_ignore_ascii_case("shift"))
+}
+
+#[cfg(test)]
+#[test]
+fn synthetic_delivery_rejects_silent_drops_before_dispatch() {
+    use BackgroundUnavailable::*;
+    use ClientTarget::*;
+    use Embedder::*;
+    let qt = Toolkit::from_maps("libQt6Gui.so.6");
+    let gtk = Toolkit::from_maps("libgtk-3.so.0");
+    for marker in [
+        "libQt5Gui.so.5",
+        "libQt6Gui.so.6",
+        "libgtk-3.so.0",
+        "libgtk-4.so",
+        "libmergedlo.so",
+        "libvcl.so",
+    ] {
+        let toolkit = Toolkit::from_maps(marker);
+        for gesture in [Gesture::Drag, Gesture::Scroll] {
+            assert!(
+                matches!(
+                    client_refusal(gesture, Window, false, Other, toolkit),
+                    Some(SyntheticPointerDropped)
+                ),
+                "{marker}"
+            );
+            assert!(client_refusal(gesture, Window, true, Other, toolkit).is_none());
+        }
+    }
+    assert!(client_refusal(Gesture::Drag, Gtk3Drag, false, Other, gtk).is_none());
+    assert!(matches!(
+        client_refusal(Gesture::Scroll, Window, false, WebKit, gtk),
+        Some(WebKitSyntheticInput)
+    ));
+    assert!(matches!(
+        client_refusal(Gesture::Text, Child, false, WebKit, gtk),
+        Some(FocusedInputOnly)
+    ));
+    assert!(client_refusal(Gesture::Text, Window, false, WebKit, gtk).is_none());
+    assert!(matches!(
+        client_refusal(Gesture::Key, Window, false, Other, gtk),
+        Some(FocusedInputOnly)
+    ));
+    assert!(client_refusal(Gesture::Key, Window, false, Other, qt).is_none());
+    for gesture in [
+        Gesture::Click {
+            button: 1,
+            count: 2,
+        },
+        Gesture::Drag,
+        Gesture::Key,
+        Gesture::Text,
+        Gesture::Scroll,
+    ] {
+        assert!(matches!(
+            client_refusal(gesture, Window, false, Chromium, gtk),
+            Some(ChromiumInput)
+        ));
+        assert!(client_refusal(gesture, Window, true, Chromium, gtk).is_none());
+    }
+    for modifier in ["ctrl", "alt", "super", "Control", "meta"] {
+        let keys = [modifier.to_string()];
+        assert!(shortcut_needs_focus(&keys, None));
+        assert!(shortcut_needs_focus(&keys, Some(false)));
+        assert!(!shortcut_needs_focus(&keys, Some(true)));
+    }
+    assert!(!shortcut_needs_focus(&["shift".into()], Some(false)));
+    assert!(!shortcut_needs_focus(&[], Some(false)));
+}
 
 /// JSON-schema fragment for the `delivery_mode` field. Include this in every
 /// input tool's `input_schema.properties.delivery_mode`. Two modes, matching
@@ -45,21 +241,326 @@ pub fn delivery_mode_schema() -> Value {
     // (the gate compares shape only — descriptions may vary per platform). The
     // `default` advertisement is additive on top of the canon shape.
     let mut v = cua_driver_core::tool_schema::delivery_mode_schema_with(
-        "Background (default) avoids raising the window. X11 uses XTEST or a separate \
-         XInput2 pointer. Wayland portal input goes to compositor focus and cannot target \
-         an unfocused window. Missing libei returns background_unavailable. Explicit \
-         foreground activates the target, sends input and attempts to restore prior focus.",
+        "Background (default) avoids raising the window. Shared Wayland input \
+         requires foreground. Background calls need an accessible action or an \
+         exact window-targeted sender. Explicit foreground can activate the \
+         target and attempts to restore prior focus.",
     );
     v["default"] = serde_json::json!("background");
     v
 }
 
-/// Reason a `background` delivery cannot be performed on Wayland.
+/// How a background pointer action was delivered on X11, with the cheap
+/// post-checks the real-pointer route can make.
+#[derive(Debug)]
+pub(crate) enum PointerRoute {
+    /// Real button events from the session's MPX virtual master pointer.
+    Mpx(crate::input::PointerEffect),
+    /// A background pixel click resolved to an accessible under the point and
+    /// fired its action (or selected it through its container).
+    Atspi(crate::atspi::AtPointHit),
+    /// Target-addressed synthetic `XSendEvent` (core-only toolkits).
+    Synthetic,
+    /// Activated the window first and used XTest (delivery_mode=foreground);
+    /// the pid whose open menu kept the target focused.
+    Foreground { menu_open: Option<u32> },
+}
+
+impl PointerRoute {
+    pub(crate) fn transport(&self) -> cua_driver_core::action_record::ActionTransport {
+        use cua_driver_core::action_record::ActionTransport::*;
+        match self {
+            Self::Mpx(_) => LinuxX11MpxUinput,
+            Self::Atspi(_) => LinuxAtSpiAction,
+            Self::Synthetic => LinuxXSendEvent,
+            Self::Foreground { .. } => LinuxXTest,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &'static str {
+        match self {
+            Self::Mpx(_) => crate::input::MPX_POINTER_PATH,
+            Self::Atspi(_) => "x11_atspi",
+            Self::Synthetic => "x11_xsendevent",
+            Self::Foreground { .. } => "x11_xtest_fg",
+        }
+    }
+
+    /// Structured fields shared by click / double_click / right_click / drag:
+    /// `path`, `verified`, `effect`, and for the MPX route the post-checks
+    /// (`focus_unchanged`, `region_diff_pct`). `verified:true` + `effect:
+    /// "landed"` only when the screen around the point visibly reacted.
+    pub(crate) fn structured(&self, mode_label: &str) -> Value {
+        let mut v = json!({
+            "verified": false,
+            "effect": "unverifiable",
+            "delivery_mode": mode_label,
+        });
+        v["path"] = json!(self.path());
+        if let Self::Atspi(hit) = self {
+            v["hit"] = json!({
+                "role": hit.role,
+                "name": hit.name,
+                "action": hit.action,
+                "path": hit.path,
+            });
+            if let Some(selected) = &hit.selected {
+                v["selected"] = json!(selected);
+            }
+            // The read-back of the container's selection state is real
+            // accessibility evidence; a fired action is only a native call
+            // whose effect the caller still confirms.
+            let evidence = if hit.selection_verified {
+                v["verified"] = json!(true);
+                v["effect"] = json!("confirmed");
+                json!({
+                    "kind": "accessibility_readback",
+                    "detail": hit.describe(),
+                })
+            } else {
+                json!({
+                    "kind": "native_api_result",
+                    "detail": hit.describe(),
+                })
+            };
+            v["evidence"] = json!([evidence]);
+        }
+        if let Self::Mpx(effect) = self {
+            v["focus_unchanged"] = json!(effect.focus_unchanged);
+            v["screen_point"] = json!([effect.x, effect.y]);
+            if let Some((wx, wy)) = effect.window_point {
+                v["window_point"] = json!([wx, wy]);
+            }
+            if let Some(pct) = effect.region_diff_pct {
+                v["region_diff_pct"] = json!((pct * 100.0).round() / 100.0);
+            }
+            v["popups_appeared"] = json!(effect.popups_appeared);
+            if let Some(popup) = effect.popups.last() {
+                v["popup"] = popup.to_json();
+            }
+            if !effect.popups.is_empty() {
+                v["popups"] = json!(effect
+                    .popups
+                    .iter()
+                    .map(|p| p.to_json())
+                    .collect::<Vec<_>>());
+            }
+            // Evidence the action record can publish. A popup (menu, popover,
+            // combo list) appearing is a window change the public contract
+            // accepts for `effect: confirmed`; a screen-region change is
+            // recorded but, per the contract, cannot promote the effect on
+            // its own — the text still reports it.
+            let mut evidence = Vec::new();
+            if effect.popups_appeared > 0 {
+                evidence.push(json!({
+                    "kind": "window_change",
+                    "detail": format!(
+                        "{} appeared after the {} at ({}, {}); get_window_state(pid, window_id=<popup window_id>) lists its items",
+                        popup_list(&effect.popups),
+                        self.path(),
+                        effect.x,
+                        effect.y
+                    ),
+                }));
+            }
+            if let Some(pct) = effect
+                .region_diff_pct
+                .filter(|pct| *pct >= crate::input::PointerEffect::LANDED_THRESHOLD_PCT)
+            {
+                evidence.push(json!({
+                    "kind": "screenshot_comparison",
+                    "detail": format!("{pct:.2}% of the screen region around ({}, {}) changed", effect.x, effect.y),
+                }));
+            }
+            // The background focus guard ran around the press train: report
+            // what the application moved and whether it was restored. An own
+            // window it opened is a window change the contract publishes.
+            if let Some(guard) = &effect.focus_guard {
+                for (key, value) in guard.to_json().as_object().into_iter().flatten() {
+                    v[key] = value.clone();
+                }
+                evidence.extend(guard.evidence_item());
+            }
+            if let Some(foreign) = &effect.foreign_window {
+                v["foreign_window"] = foreign.to_json();
+                if foreign.changed() {
+                    evidence.push(json!({
+                        "kind": "window_change",
+                        "detail": foreign.describe(),
+                    }));
+                }
+            }
+            if let Some(cover) = &effect.retargeted_to {
+                v["retargeted_to"] = json!({
+                    "window_id": cover.window,
+                    "title": cover.title,
+                });
+                evidence.push(json!({
+                    "kind": "window_change",
+                    "detail": format!(
+                        "the point was under the application's own window {} \"{}\"; the press went to it",
+                        cover.window, cover.title
+                    ),
+                }));
+            }
+            if !evidence.is_empty() {
+                v["evidence"] = json!(evidence);
+            }
+            if effect.landed() || effect.foreign_window.as_ref().is_some_and(|f| f.changed()) {
+                v["verified"] = json!(true);
+                v["effect"] = json!("confirmed");
+            }
+        }
+        v
+    }
+
+    /// Human-readable tail for the result text.
+    pub(crate) fn text_suffix(&self, mode_label: &str) -> String {
+        let mut text = self.text_suffix_inner(mode_label);
+        if let Self::Foreground { menu_open } = self {
+            text.push_str(&crate::input::foreground::menu_open_note(*menu_open));
+        }
+        if let Self::Mpx(effect) = self {
+            if let Some(popup) = effect.popups.last() {
+                text.push_str(&format!(
+                    " {} opened (popup: window_id={}, bounds x={} y={} {}x{}); call \
+                     get_window_state(pid={}, window_id={}) to index its items and click them \
+                     by element_token, or click(window_id={}, x, y) with popup-local pixels.",
+                    popup.describe(),
+                    popup.window,
+                    popup.x,
+                    popup.y,
+                    popup.width,
+                    popup.height,
+                    popup
+                        .pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "<pid>".to_owned()),
+                    popup.window,
+                    popup.window
+                ));
+            }
+            if let Some(cover) = &effect.retargeted_to {
+                text.push_str(&format!(
+                    " The point was under this application's own window {} \"{}\" \
+                     (retargeted_to), so the press went to that window.",
+                    cover.window, cover.title
+                ));
+            }
+            if let Some(foreign) = &effect.foreign_window {
+                text.push(' ');
+                text.push_str(&foreign.describe());
+            }
+            if let Some(guard) = &effect.focus_guard {
+                text.push_str(&guard.summary());
+            }
+        }
+        text
+    }
+
+    fn text_suffix_inner(&self, mode_label: &str) -> String {
+        match self {
+            Self::Atspi(hit) if hit.selected.is_some() => format!(
+                "(delivery_mode={mode_label}, path=x11_atspi); {}{}",
+                hit.describe(),
+                if hit.selection_verified {
+                    " — the item is selected."
+                } else {
+                    "; confirm with a screenshot."
+                }
+            ),
+            Self::Atspi(hit) => format!(
+                "(delivery_mode={mode_label}, path=x11_atspi); {}; dispatched, unconfirmed. Check the image.",
+                hit.describe()
+            ),
+            Self::Mpx(effect) if effect.landed() => format!(
+                "(delivery_mode={mode_label}, path={}, focus {}); {}the screen around the \
+                 point changed ({:.1}% of the region) — the action landed.",
+                crate::input::MPX_POINTER_PATH,
+                if effect.focus_unchanged {
+                    "untouched"
+                } else {
+                    "restored"
+                },
+                if effect.popups_appeared > 0 {
+                    format!("{} popup window(s) appeared and ", effect.popups_appeared)
+                } else {
+                    String::new()
+                },
+                effect.region_diff_pct.unwrap_or(0.0)
+            ),
+            Self::Mpx(effect) => format!(
+                "(delivery_mode={mode_label}, path={}, focus {}); real button events were \
+                 delivered but the screen around the point did not visibly change \
+                 ({}) — confirm with a screenshot.",
+                crate::input::MPX_POINTER_PATH,
+                if effect.focus_unchanged {
+                    "untouched"
+                } else {
+                    "restored"
+                },
+                effect
+                    .region_diff_pct
+                    .map(|pct| format!("{pct:.2}% of the region"))
+                    .unwrap_or_else(|| "region capture unavailable".to_owned())
+            ),
+            _ => format!(
+                "(delivery_mode={mode_label}, path={}); unconfirmed. Check the image.",
+                self.path()
+            ),
+        }
+    }
+}
+
+/// `popup window A "x" (..), popup window B (..)` for evidence text.
+fn popup_list(popups: &[crate::input::PopupWindow]) -> String {
+    if popups.is_empty() {
+        return "a popup window".to_owned();
+    }
+    popups
+        .iter()
+        .map(crate::input::PopupWindow::describe)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Every pixel action reports the point it resolved, success or refusal, so
+/// a coordinate-frame mistake is visible: `window_point` is what the caller
+/// passed (window-local pixels after zoom / resize translation),
+/// `screen_point` is where that lands on the screen.
+pub(crate) fn with_pixel_points(
+    mut result: ToolResult,
+    screen: Option<(i32, i32)>,
+    window: (i32, i32),
+) -> ToolResult {
+    let mut structured = result
+        .structured_content
+        .take()
+        .unwrap_or_else(|| json!({}));
+    structured["window_point"] = json!([window.0, window.1]);
+    let mut note = format!(" [window_point=({}, {})", window.0, window.1);
+    if let Some((sx, sy)) = screen {
+        structured["screen_point"] = json!([sx, sy]);
+        note.push_str(&format!(" screen_point=({sx}, {sy})"));
+    }
+    note.push(']');
+    result.structured_content = Some(structured);
+    if let Some(cua_driver_core::protocol::Content::Text { text, .. }) = result.content.first_mut()
+    {
+        text.push_str(&note);
+    } else {
+        result
+            .content
+            .push(cua_driver_core::protocol::Content::text(
+                note.trim().to_owned(),
+            ));
+    }
+    result
+}
+
+/// Why an admitted background route cannot reach the requested client.
 #[derive(Copy, Clone, Debug)]
 pub enum BackgroundUnavailable {
-    /// No libei backend (built without `portal-input`, or the portal session
-    /// was denied / unavailable). Input has no actuator at all.
-    NoLibeiBackend,
     /// The menu's items only exist once the menu is open, and opening a
     /// toolkit menu grabs the user's keyboard and pointer for as long as it
     /// stays open: the user's keystrokes would land in the menu instead of in
@@ -92,11 +593,6 @@ impl BackgroundUnavailable {
     }
     fn detail(self) -> &'static str {
         match self {
-            Self::NoLibeiBackend => {
-                "no libei input backend on this Wayland compositor (built without \
-                 portal-input, or the xdg-desktop-portal RemoteDesktop session was \
-                 unavailable/denied): synthetic input has no actuator"
-            }
             Self::MenuOpenGrabsKeyboard => {
                 "this menu only publishes its items once it is open, and an open menu takes the \
                  keyboard and pointer from the user until it closes, so their typing would be lost"

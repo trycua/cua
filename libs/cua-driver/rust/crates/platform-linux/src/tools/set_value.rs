@@ -19,8 +19,10 @@ use super::impl_::{
     keys_refused_while_action_runs, non_ax_escalation, position_named_session_keyboard_cursor,
     prove_token_element, refuse_if_disabled, resolve_cursor_key, resolve_element_local_coords,
     spawn_blocking_bounded, stale_observed_element, values_agree, window_local_to_screen,
-    with_cleanup_warning, x11_pixel_click_no_focus_steal, ToolState,
+    with_cleanup_warning, ToolState,
 };
+use crate::input::action::x11_pixel_click;
+use crate::layout::space::Point;
 
 // ── set_value ─────────────────────────────────────────────────────────────────
 
@@ -281,7 +283,7 @@ impl Tool for SetValueTool {
                     return Ok((None, None));
                 }
                 let (_, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-                    x11_pixel_click_no_focus_steal(&cursor_id, win, lx as i32, ly as i32, 1, 1)?;
+                    x11_pixel_click(&cursor_id, win, Point::new(lx as i32, ly as i32), 1, 1, &[])?;
                     std::thread::sleep(std::time::Duration::from_millis(80));
                     background_virtual_key(&cursor_id, pid, win, "a", &["ctrl"])?;
                     background_virtual_text(
@@ -402,7 +404,7 @@ fn pick_from_popup(
         return Ok((None, warning));
     }
     let (warning, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-        x11_pixel_click_no_focus_steal(cursor_id, win, lx as i32, ly as i32, 1, 1)?;
+        x11_pixel_click(cursor_id, win, Point::new(lx as i32, ly as i32), 1, 1, &[])?;
         open_and_pick()
     })?;
     Ok((guard, warning))

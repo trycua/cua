@@ -13,21 +13,20 @@ use cua_driver_core::{
     tool_args::parse_typed_projection,
 };
 use serde_json::{json, Value};
-use std::{fs, sync::Arc};
+use std::sync::Arc;
 
 use super::impl_::{
-    announce_keyboard_target, atspi_text_outcome_unknown, atspi_up, atspi_write,
-    attach_focus_guard, background_keyboard_refusal, background_virtual_text,
-    coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
+    announce_keyboard_target, atspi_text_outcome_unknown, atspi_write, attach_focus_guard,
+    background_virtual_text, coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
     focus_hyprland_foreground, focus_nested_inject_target, foreground_structured,
-    inject_terminal_input, invalid_pointer_arguments, is_chromium_embedder, is_terminal_process,
-    is_webkitgtk_embedder, keys_refused_for_focused_app_while_action_runs,
+    invalid_pointer_arguments, keys_refused_for_focused_app_while_action_runs,
     keys_refused_while_action_runs, named_session_cursor_key,
     position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
-    resolve_cursor_key, spawn_blocking_bounded, stale_observed_element,
-    unavailable_chromium_background, unavailable_webkit_keyboard_background, values_agree,
+    resolve_cursor_key, spawn_blocking_bounded, stale_observed_element, values_agree,
     with_cleanup_warning, KeyRoute, ToolState,
 };
+use crate::input::delivery::{atspi_up, background_keyboard_refusal, ClientTarget};
+use crate::interaction::facts::Embedder;
 
 /// What the Qt5 synthetic-focus workaround did: the AT-SPI write's own
 /// outcome, and the error of the FocusOut sent after it, if any.
@@ -179,7 +178,7 @@ async fn type_text_ax_result_verified(
     route: &str,
 ) -> ToolResult {
     let text_len = text.chars().count();
-    if is_chromium_embedder(pid) {
+    if Embedder::observe(pid) == Embedder::Chromium {
         return type_text_ax_result(pid, text_len, route);
     }
     let idx = token.index;
@@ -268,7 +267,7 @@ mod type_text_readback_tests {
 /// recommend the pixel rung because their accessibility bridge can acknowledge
 /// a write the renderer never observes.
 fn type_text_ax_result(pid: u32, text_len: usize, route: &str) -> ToolResult {
-    if is_chromium_embedder(pid) {
+    if Embedder::observe(pid) == Embedder::Chromium {
         return ToolResult::text(format!(
             "📨 Sent (unverified) {text_len} character(s) ({route}). — Electron/web \
              surface: the AX layer accepts and echoes the write but the renderer may \
@@ -280,14 +279,6 @@ fn type_text_ax_result(pid: u32, text_len: usize, route: &str) -> ToolResult {
     }
     ToolResult::text(format!("Typed {text_len} character(s) ({route})."))
         .with_structured(type_text_structured("ax", text_len, false))
-}
-
-/// Qt5 maps its own GUI library; only then is the synthetic-FocusIn bridge
-/// workaround in `type_text` worth two extra AT-SPI walks.
-fn is_qt5_process(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/maps"))
-        .map(|maps| maps.contains("libQt5Gui") || maps.contains("libQt5Widgets"))
-        .unwrap_or(false)
 }
 
 // ── type_text ─────────────────────────────────────────────────────────────────
@@ -445,15 +436,13 @@ impl Tool for TypeTextTool {
             )
         };
         let isolated_top = plan.isolated() && point.is_none() && token.is_none();
-        if !isolated_top {
-            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
-                return refusal;
-            }
-            if (token.is_some() || point.is_some()) && !plan.injected() {
-                if let Some(refusal) = unavailable_webkit_keyboard_background(pid, delivery) {
-                    return refusal;
-                }
-            }
+        let target = if token.is_some() || point.is_some() {
+            ClientTarget::Child
+        } else {
+            ClientTarget::Window
+        };
+        if let Some(refusal) = plan.client_refusal(pid, target) {
+            return refusal;
         }
         if plan.plugin() && xid_opt.is_none() {
             return plugin_refusal(plan, "an exact window_id is required");
@@ -481,7 +470,7 @@ impl Tool for TypeTextTool {
         // without observing the keystrokes, so use its explicit key route.
         let renderer_keys = plan.is_native()
             && (delivery.is_foreground() || plan.injected())
-            && (is_chromium_embedder(pid) || is_webkitgtk_embedder(pid));
+            && Embedder::observe(pid) != Embedder::Other;
         if let Some(element) = token.clone().filter(|_| !renderer_keys) {
             let text_at = text.clone();
             let target = element.clone();
@@ -571,7 +560,7 @@ impl Tool for TypeTextTool {
         // Window-scoped keyboard delivery runs only after the native target
         // has been confirmed. All backends share one completion path.
         let terminal = !plan.is_native()
-            && (is_terminal_process(pid)
+            && (crate::terminal::is_terminal_process(pid)
                 || tokio::task::spawn_blocking(move || crate::terminal::is_terminal_window(xid))
                     .await
                     .unwrap_or(false));
@@ -600,7 +589,12 @@ impl Tool for TypeTextTool {
                             .send_window(pid, xid, WindowCommand::Text { text, pacing }, focus)
                             .map(|sender| Some(KeyRoute::Native(sender)));
                     }
-                    if terminal && inject_terminal_input(pid, xid, &text)? {
+                    if terminal
+                        && token.is_none()
+                        && point.is_none()
+                        && pacing.is_batched()
+                        && plan.terminal_input(pid, xid, &text)?
+                    {
                         return Ok(Some(KeyRoute::Terminal));
                     }
                     if delivery.is_foreground() {
@@ -711,7 +705,7 @@ impl Tool for TypeTextTool {
 
         // Qt5 may expose no editable until the window receives synthetic
         // FocusIn. This is only reachable before a write was attempted.
-        if is_qt5_process(pid) {
+        if crate::interaction::facts::Toolkit::observe(pid).qt5 {
             let result = spawn_blocking_bounded("Qt5 type_text", budget, move || {
                 write_with_synthetic_focus(
                     || crate::input::send_focus_in(xid),

@@ -6,9 +6,82 @@
 //! Each /proc/<pid>/status file contains Name:, Pid:, PPid: etc.
 //! /proc/<pid>/cmdline is the full command line (NUL-separated).
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+fn family(root: u32, relationships: impl IntoIterator<Item = (u32, u32)>) -> HashSet<u32> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, parent) in relationships {
+        children.entry(parent).or_default().push(pid);
+    }
+    let mut family = HashSet::from([root]);
+    let mut pending = VecDeque::from([root]);
+    while let Some(parent) = pending.pop_front() {
+        for child in children.get(&parent).into_iter().flatten() {
+            if family.insert(*child) {
+                pending.push_back(*child);
+            }
+        }
+    }
+    family
+}
+
+/// A fresh process-tree snapshot, including the root. Never cache by
+/// PID across observations. Unreadable entries cannot establish ancestry.
+pub(crate) fn process_family(root: u32) -> HashSet<u32> {
+    let relationships = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_string_lossy().parse::<u32>().ok()?;
+            let status = std::fs::read_to_string(entry.path().join("status")).ok()?;
+            let parent = status
+                .lines()
+                .find_map(|line| line.strip_prefix("PPid:"))?
+                .trim()
+                .parse::<u32>()
+                .ok()?;
+            Some((pid, parent))
+        });
+    family(root, relationships)
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_requested_process_and_its_transitive_children_once() {
+    // The walk must terminate even if /proc changed during enumeration.
+    assert_eq!(
+        family(
+            10,
+            [
+                (11, 10),
+                (12, 11),
+                (13, 10),
+                (20, 1),
+                (21, 20),
+                (10, 12),
+                (11, 10)
+            ]
+        ),
+        HashSet::from([10, 11, 12, 13])
+    );
+}
+
+/// Bound process maps even for large browser or JVM processes.
+pub(crate) fn libraries(pid: u32) -> Option<String> {
+    use std::io::Read;
+    const MAX_MAPS: u64 = 8 << 20;
+    let mut maps = String::new();
+    fs::File::open(format!("/proc/{pid}/maps"))
+        .ok()?
+        .take(MAX_MAPS)
+        .read_to_string(&mut maps)
+        .ok()?;
+    Some(maps)
+}
 
 /// Process id of a same-user socket peer.
 pub(crate) fn peer_pid(fd: std::os::fd::RawFd) -> anyhow::Result<libc::pid_t> {

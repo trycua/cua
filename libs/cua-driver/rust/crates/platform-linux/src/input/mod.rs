@@ -635,6 +635,9 @@ pub(crate) fn uinput_accessible() -> bool {
 }
 
 pub fn real_pointer_input_available() -> bool {
+    if crate::session::is_wayland() {
+        return false;
+    }
     // KDE Plasma 6 / Qt 6.11 applications on X11 can crash session-wide when
     // an ephemeral uinput pointer is hotplugged into Xorg. Foreground input
     // does not need that device: XTEST after activation still works. Do not

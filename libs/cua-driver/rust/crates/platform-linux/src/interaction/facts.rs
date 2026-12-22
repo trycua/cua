@@ -9,6 +9,66 @@ use std::time::Duration;
 use anyhow::{ensure, Result};
 use zbus::zvariant::OwnedObjectPath;
 
+/// Browser renderers may discard a synthetic input event even when
+/// their accessibility bridge reports success. Inspect this process family
+/// once per decision, including single-process embedders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Embedder {
+    Chromium,
+    WebKit,
+    Other,
+}
+
+impl Embedder {
+    pub(crate) fn observe(pid: u32) -> Self {
+        let mut observed = Self::Other;
+        for member in crate::proc_fs::process_family(pid) {
+            let Ok(raw) = std::fs::read(format!("/proc/{member}/cmdline")) else {
+                continue;
+            };
+            if crate::at_point_policy::cmdline_is_chromium_helper(&raw) {
+                return Self::Chromium;
+            }
+            let command = String::from_utf8_lossy(&raw);
+            if command.contains("WebKitWebProcess") || command.contains("WebKitNetworkProcess") {
+                observed = Self::WebKit;
+            }
+        }
+        observed
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Toolkit {
+    pub gtk: bool,
+    pub qt: bool,
+    pub qt5: bool,
+    vcl: bool,
+}
+
+impl Toolkit {
+    pub(crate) fn observe(pid: u32) -> Self {
+        crate::proc_fs::libraries(pid)
+            .as_deref()
+            .map(Self::from_maps)
+            .unwrap_or_default()
+    }
+    pub(crate) fn from_maps(maps: &str) -> Self {
+        Self {
+            gtk: maps.contains("libgtk-3.so") || maps.contains("libgtk-4.so"),
+            qt: maps.contains("libQt5Gui") || maps.contains("libQt6Gui"),
+            qt5: maps.contains("libQt5Gui") || maps.contains("libQt5Widgets"),
+            vcl: maps.contains("libvcl") || maps.contains("libmergedlo"),
+        }
+    }
+
+    /// These toolkits discard synthetic XSendEvent pointer events.
+    /// Qt still accepts plain keys, but shortcuts require an active window.
+    pub(crate) fn drops_synthetic_pointer(self) -> bool {
+        self.gtk || self.qt || self.vcl
+    }
+}
+
 /// A fact an adapter observed, or why it could not.
 pub enum Fact<T> {
     Known(T),

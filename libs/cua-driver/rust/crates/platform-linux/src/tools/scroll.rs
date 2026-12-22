@@ -18,12 +18,14 @@ use crate::routes::LinuxPointer as _;
 use super::impl_::{
     coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
     desktop_to_window_local, explicit_keyboard_cursor_target, invalid_pointer_arguments,
-    is_webkitgtk_embedder, keyboard_window_center, named_session_cursor_key, prove_token_element,
-    resolve_cursor_key, resolve_element_local_coords, reveal_pointer_action_for, screenshot_scale,
-    spawn_blocking_bounded, stale_observed_element, unavailable_chromium_background,
-    unavailable_synthetic_pointer_background, unavailable_webkit_background,
-    window_local_to_screen, window_screen_center, ToolState,
+    keyboard_window_center, named_session_cursor_key, prove_token_element, resolve_cursor_key,
+    resolve_element_local_coords, reveal_pointer_action_for, screenshot_scale,
+    spawn_blocking_bounded, stale_observed_element, window_local_to_screen, window_screen_center,
+    ToolState,
 };
+use crate::input::delivery::ClientTarget;
+use crate::interaction::facts::Embedder;
+
 use crate::interaction::sent;
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 
@@ -274,7 +276,6 @@ impl Tool for ScrollTool {
             Err(refusal) => return refusal,
         };
         let delivery = plan.delivery();
-        let isolated_background = plan.isolated();
         let pixel_target = match (
             args.get("x").and_then(|value| value.as_f64()),
             args.get("y").and_then(|value| value.as_f64()),
@@ -346,7 +347,7 @@ impl Tool for ScrollTool {
             // event at the resolved element instead of reporting a silent
             // success. Other AX targets keep their semantic route before any
             // coordinate-based compositor fallback.
-            if !(plan.is_native() && is_webkitgtk_embedder(pid)) {
+            if !(plan.is_native() && Embedder::observe(pid) == Embedder::WebKit) {
                 let direction_for_ax = direction.clone();
                 let ax_result = tokio::task::spawn_blocking(move || {
                     crate::atspi::scroll_token(pid, &element, &direction_for_ax, amount, by)
@@ -378,10 +379,8 @@ impl Tool for ScrollTool {
         }
         // The AT-SPI element route above is focus-free, as click's is; the
         // Chromium refusal guards only the raw pointer and wheel input below.
-        if !isolated_background {
-            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
-                return refusal;
-            }
+        if let Some(refusal) = plan.client_refusal(pid, ClientTarget::Window) {
+            return refusal;
         }
         if plan.is_native() {
             if let Some(refusal) = plan.physical_refusal() {
@@ -424,13 +423,6 @@ impl Tool for ScrollTool {
                 )
                 .await;
         }
-        if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
-            return refusal;
-        }
-        if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
-            return refusal;
-        }
-
         // An element-addressed scroll must land over the element. The old
         // fallback used (0, 0) in the window, which can report success while
         // Chromium/GTK routes the wheel to the toplevel instead of the

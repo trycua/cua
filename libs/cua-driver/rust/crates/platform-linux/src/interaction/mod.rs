@@ -124,7 +124,7 @@ impl ForegroundPermit {
 
 #[derive(Clone, Copy, Debug)]
 enum Admission {
-    Background,
+    Background(Gesture),
     Foreground(ForegroundPermit),
 }
 
@@ -195,7 +195,7 @@ impl Planned {
                 gesture,
             })
         } else {
-            Admission::Background
+            Admission::Background(gesture)
         };
         Admitted {
             native,
@@ -209,8 +209,15 @@ impl Planned {
 impl Admitted {
     pub(crate) fn delivery(self) -> DeliveryMode {
         match self.admission {
-            Admission::Background => self.requested,
+            Admission::Background(_) => self.requested,
             Admission::Foreground(_) => DeliveryMode::Foreground,
+        }
+    }
+
+    pub(crate) fn background_gesture(self) -> Option<Gesture> {
+        match self.admission {
+            Admission::Background(gesture) if !self.requested.is_foreground() => Some(gesture),
+            _ => None,
         }
     }
 
@@ -1442,7 +1449,7 @@ mod tests {
                     Hold,
                 ] {
                     let strict = Planned::new(gesture, DeliveryMode::BackgroundStrict).plan(facts);
-                    assert!(matches!(strict.admission, Admission::Background));
+                    assert!(matches!(strict.admission, Admission::Background(_)));
                     assert!(strict.permit().is_err());
                 }
                 let menu = Planned::new(InvokeMenu, DeliveryMode::BackgroundPreferred).plan(facts);

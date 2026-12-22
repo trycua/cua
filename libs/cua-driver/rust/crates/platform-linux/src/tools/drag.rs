@@ -21,10 +21,11 @@ use super::impl_::{
     desktop_to_window_local, drag_steps, invalid_pointer_arguments,
     keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
     parse_mouse_button, press_x11_drag_start, resolve_cursor_key, screenshot_scale,
-    spawn_blocking_bounded, synthetic_pointer_is_dropped, unavailable_chromium_background,
-    unavailable_synthetic_pointer_background, unavailable_webkit_background,
-    window_local_to_screen, CoordinateContext, PointerRoute, ToolState,
+    spawn_blocking_bounded, window_local_to_screen, CoordinateContext, ToolState,
 };
+use crate::input::delivery::{ClientTarget, PointerRoute};
+use crate::interaction::facts::Toolkit;
+
 use crate::interaction::{recorded, sent};
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 
@@ -296,27 +297,21 @@ impl Tool for DragTool {
                 return refusal;
             }
         }
-        let isolated_background = plan.isolated();
         let gtk3_drag = !delivery.is_foreground()
             && modifiers.is_empty()
             && args.str_or("button", "left") == "left"
             && crate::input::gtk3_drag_available()
             && crate::input::targeted::synthetic_input_ignored_by(pid) == Some("GTK3");
-        if !isolated_background {
-            if plan.is_native() && !modifiers.is_empty() {
-                return wayland_modified_drag_refusal();
-            }
-            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
-                return refusal;
-            }
-            if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
-                return refusal;
-            }
-            if !gtk3_drag {
-                if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
-                    return refusal;
-                }
-            }
+        if !plan.isolated() && plan.is_native() && !modifiers.is_empty() {
+            return wayland_modified_drag_refusal();
+        }
+        let target = if gtk3_drag {
+            ClientTarget::Gtk3Drag
+        } else {
+            ClientTarget::Window
+        };
+        if let Some(refusal) = plan.client_refusal(pid, target) {
+            return refusal;
         }
 
         let from_zoom = args.bool_or("from_zoom", false);
@@ -677,7 +672,7 @@ impl Tool for DragTool {
 
         // Legacy target-addressed XSendEvent gesture (headless servers / no
         // uinput): only core-protocol toolkits accept it.
-        if synthetic_pointer_is_dropped(pid) {
+        if Toolkit::observe(pid).drops_synthetic_pointer() {
             return crate::input::delivery::background_unavailable_error(
                 crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
             );

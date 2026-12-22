@@ -18,15 +18,14 @@ use std::sync::Arc;
 
 use super::impl_::{
     background_key_route, coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
-    focus_hyprland_foreground, focus_nested_inject_target, inject_terminal_input,
-    invalid_pointer_arguments, is_chromium_embedder, is_modifier, key_route_result,
-    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
-    position_named_session_keyboard_cursor, prove_token_element, resolve_cursor_key,
-    resolve_element_local_coords, spawn_blocking_bounded, split_key_combo, stale_observed_element,
-    unavailable_chromium_background, unavailable_gtk_keyboard_background,
-    unavailable_qt_shortcut_background, unavailable_webkit_keyboard_background,
-    wm_chord_background, KeyRoute, ToolState,
+    focus_hyprland_foreground, focus_nested_inject_target, invalid_pointer_arguments,
+    key_route_result, keys_refused_for_focused_app_while_action_runs,
+    keys_refused_while_action_runs, position_named_session_keyboard_cursor, prove_token_element,
+    resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded, split_key_combo,
+    stale_observed_element, wm_chord_background, KeyRoute, ToolState,
 };
+use crate::input::delivery::{is_modifier, ClientTarget};
+use crate::interaction::facts::Embedder;
 
 /// True when `key` names the Enter key in the shared X keysym vocabulary
 /// (`key_name_to_keysym`). The terminal pty short-circuit below applies to
@@ -280,14 +279,7 @@ impl Tool for KeyTool {
             )
             .await;
         }
-        if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
-            return refusal;
-        }
-
-        if let Some(refusal) = unavailable_webkit_keyboard_background(pid, delivery) {
-            return refusal;
-        }
-        if let Some(refusal) = unavailable_gtk_keyboard_background(pid, delivery) {
+        if let Some(refusal) = plan.client_refusal(pid, ClientTarget::Window) {
             return refusal;
         }
         if let Some(refusal) = plan.physical_refusal() {
@@ -308,7 +300,7 @@ impl Tool for KeyTool {
                 };
             }
         }
-        if let Some(refusal) = unavailable_qt_shortcut_background(pid, xid, &mods, delivery) {
+        if let Some(refusal) = plan.shortcut_refusal(pid, xid, &mods) {
             return refusal;
         }
 
@@ -399,7 +391,7 @@ impl Tool for KeyTool {
             && !plan.injected()
             && delivery.is_foreground()
             && !mods.is_empty()
-            && is_chromium_embedder(pid)
+            && Embedder::observe(pid) == Embedder::Chromium
         {
             if let Some(element) = token.clone() {
                 let coords = tokio::task::spawn_blocking(move || {
@@ -473,7 +465,8 @@ impl Tool for KeyTool {
                 if resolved_element_index.is_none()
                     && mods.is_empty()
                     && is_enter_key(&key)
-                    && inject_terminal_input(pid, xid, "\n")?
+                    && px_target.is_none()
+                    && plan.terminal_input(pid, xid, "\n")?
                 {
                     return Ok(KeyRoute::Terminal);
                 }

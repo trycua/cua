@@ -25,13 +25,95 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use cua_driver_core::desktop_state::Dispatch;
 
-use super::delivery::{hyprland_input_result, isolated_hyprland_refusal, plugin_refusal};
+use super::delivery::{
+    hyprland_input_result, isolated_hyprland_refusal, plugin_refusal, BackgroundPointerFailed,
+    PointerRoute,
+};
+use crate::interaction::facts::Toolkit;
 use crate::interaction::{recorded, Admitted, WindowInputRoute};
 use crate::layout::space::{Aimed, Point, WindowLocal};
 use crate::wayland::{self, cua_compositor as inject, hyprland_input as plugin};
 use cua_driver_core::action_record::ActualDelivery;
 use cua_driver_core::{action_record::ActionTransport, protocol::ToolResult};
 use serde_json::Value;
+
+/// Keep the background guard through the complete X11 dispatch.
+pub(crate) fn x11_background_click(
+    pid: u32,
+    body: impl FnOnce() -> anyhow::Result<PointerRoute>,
+) -> anyhow::Result<PointerRoute> {
+    let (mut route, guard) = crate::input::focus_guard::guarded(Some(pid), body)?;
+    if let PointerRoute::Mpx(effect) = &mut route {
+        effect.focus_guard = guard;
+    }
+    Ok(route)
+}
+
+/// Select a sender before any input. A failed MPX attempt cannot be
+/// replayed as XSendEvent, even on clients that accept synthetic events.
+pub(crate) fn x11_pixel_click(
+    cursor_id: &str,
+    xid: u64,
+    local: Point<WindowLocal>,
+    button: u8,
+    count: usize,
+    modifiers: &[String],
+) -> Result<PointerRoute> {
+    let (lx, ly) = local.xy();
+    if modifiers.is_empty() && super::real_pointer_input_available() {
+        let (sx, sy) = crate::layout::space::local_to_screen(xid, f64::from(lx), f64::from(ly))?;
+        match crate::input::send_virtual_pointer_click(
+            cursor_id,
+            &crate::input::VirtualPointerClick {
+                target_window: xid,
+                x: sx.round() as i32,
+                y: sy.round() as i32,
+                button,
+                count,
+            },
+        ) {
+            Ok(mut effect) => {
+                effect.window_point = Some((lx, ly));
+                return Ok(PointerRoute::Mpx(effect));
+            }
+            Err(error) if crate::input::is_uinput_unavailable(&error) => return Err(error),
+            Err(error)
+                if error
+                    .downcast_ref::<crate::input::TargetOccluded>()
+                    .is_some()
+                    || error
+                        .downcast_ref::<crate::input::PointOutsideWindow>()
+                        .is_some() =>
+            {
+                return Err(error)
+            }
+            Err(error)
+                if crate::x11::window_pid(xid)
+                    .is_some_and(|pid| Toolkit::observe(pid).drops_synthetic_pointer()) =>
+            {
+                tracing::warn!(
+                    "MPX click failed on a toolkit that drops synthetic pointer events: {error:#}"
+                );
+                return Err(BackgroundPointerFailed {
+                    reason: format!("{error:#}"),
+                }
+                .into());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if crate::x11::window_pid(xid)
+        .is_some_and(|pid| Toolkit::observe(pid).drops_synthetic_pointer())
+    {
+        return Err(BackgroundPointerFailed {
+            reason: "the target toolkit discards synthetic pointer events".to_owned(),
+        }
+        .into());
+    }
+    let modifiers = modifiers.iter().map(String::as_str).collect::<Vec<_>>();
+    super::send_click_with_modifiers(xid, lx, ly, count, button, &modifiers)?;
+    Ok(PointerRoute::Synthetic)
+}
 
 /// Keep the original window-local subpixel position for exact-target routes.
 /// Shared pointer devices use its attested, rounded desktop position.

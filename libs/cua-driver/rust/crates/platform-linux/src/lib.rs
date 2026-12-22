@@ -135,6 +135,11 @@ pub mod terminal;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod at_point_policy;
 
+// Pure post-write AT-SPI type_text read-back classification, settling, and
+// result formatting; un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod type_text_readback;
+
 // Pure screen-lock probe ordering, session matching, admission decisions, and
 // guard wrapper; un-gated so their unit tests run on every host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

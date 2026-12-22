@@ -26,6 +26,9 @@
 #include <src/pointer/PointerManager.hpp>
 #include <src/protocols/core/Seat.hpp>
 #include <src/protocols/core/DataDevice.hpp>
+#ifndef NO_XWAYLAND
+#include <src/xwayland/XWayland.hpp>
+#endif
 #include <linux/input-event-codes.h>
 #include <wayland.hpp>
 #include <wayland-server-core.h>
@@ -55,6 +58,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <type_traits>
 #include <unistd.h>
 
 #if defined(CUA_HYPRLAND_INPUT) == defined(CUA_HYPRLAND_TEST_INPUT)
@@ -105,6 +109,30 @@ const std::vector<PHLLSREF>& exclusive_layer_surfaces() {
     return input_manager()->m_exclusiveKeyboardLSes;
 #else
     return input_manager()->m_exclusiveLSes;
+#endif
+}
+#ifndef NO_XWAYLAND
+#ifndef CUA_HYPRLAND_XWAYLAND_NAMESPACE_API
+#error CUA_HYPRLAND_XWAYLAND_NAMESPACE_API must name the detected Hyprland XWayland API
+#endif
+#endif
+// Xwayland 26.1 creates an extra X11 master pointer/keyboard pair for every
+// named non-default wl_seat, causing Chromium before 160 (and Electron) on X11
+// to ignore the user's keyboard. Because this plugin refuses XWayland windows,
+// match Xwayland's live wl_client so its agent-seat bindings stay inert without
+// replacing Hyprland's own wl_display global filter.
+bool is_xwayland_client(const wl_client* client) {
+#ifndef NO_XWAYLAND
+    if (!client) return false;
+#if CUA_HYPRLAND_XWAYLAND_NAMESPACE_API
+    const auto& xwayland = ::XWayland::xwayland();
+#else
+    const auto& xwayland = g_pXWayland;
+#endif
+    return xwayland && xwayland->m_server && xwayland->m_server->m_xwaylandClient == client;
+#else
+    (void)client;
+    return false;
 #endif
 }
 
@@ -232,10 +260,12 @@ constexpr auto kForegroundDelivered = R"({"ok":true,"effect":"unverifiable","rou
 } // namespace
 
 struct InputExperiment::Impl {
-    struct Seat { SP<CWlSeat> wl; bool dead = false; };
+    struct Seat { SP<CWlSeat> wl; bool dead = false; bool inert = false; };
     struct Pointer { SP<CWlPointer> wl; bool dead = false; WP<CWLSurfaceResource> focus; };
     struct Keyboard { SP<CWlKeyboard> wl; bool dead = false; WP<CWLSurfaceResource> focus; };
     struct Touch { SP<CWlTouch> wl; bool dead = false; };
+    struct InertResource { bool dead = false; virtual ~InertResource() = default; };
+    template <class T> struct InertHolder : InertResource { SP<T> wl; };
     struct Client {
         Impl* owner = nullptr;
         int fd = -1;
@@ -281,6 +311,7 @@ struct InputExperiment::Impl {
     std::vector<std::unique_ptr<Pointer>> pointers;
     std::vector<std::unique_ptr<Keyboard>> keyboards;
     std::vector<std::unique_ptr<Touch>> touches;
+    std::vector<std::unique_ptr<InertResource>> inert_resources;
     Client* lease = nullptr;
     // Pointer presence is not input authority. Keep the same live surface
     // entered between actions, as a real pointer is, without retaining a grant.
@@ -522,7 +553,7 @@ struct InputExperiment::Impl {
         keymap_listener.reset();
         retired = true;
         for (auto& seat : seats)
-            if (!seat->dead && seat->wl->resource())
+            if (!seat->dead && !seat->inert && seat->wl->resource())
                 seat->wl->sendCapabilities(static_cast<wl_seat_capability>(0));
         if (global) wl_global_remove(global);
     }
@@ -533,7 +564,7 @@ struct InputExperiment::Impl {
         if (timer) wl_event_source_remove(timer);
         clients.clear();
         // Destroy all plugin-owned resources before unloading code callbacks.
-        pointers.clear(); keyboards.clear(); touches.clear(); seats.clear();
+        pointers.clear(); keyboards.clear(); touches.clear(); inert_resources.clear(); seats.clear();
         if (listener >= 0) close(listener);
         cleanup_socket();
         if (keyboard_state) xkb_state_unref(keyboard_state);
@@ -569,15 +600,40 @@ struct InputExperiment::Impl {
         seat->wl->setData(nullptr);
         seat->wl->setRelease([entry](CWlSeat*) { entry->dead = true; });
         seat->wl->setOnDestroy([entry](CWlSeat*) { entry->dead = true; });
-        seat->wl->setGetPointer([&self](CWlSeat* r, std::uint32_t child) { self.add_pointer(r, child); });
-        seat->wl->setGetKeyboard([&self](CWlSeat* r, std::uint32_t child) { self.add_keyboard(r, child); });
-        seat->wl->setGetTouch([&self](CWlSeat* r, std::uint32_t child) { self.add_touch(r, child); });
-        if (version >= 2) seat->wl->sendName(kProduction ?
+        seat->inert = is_xwayland_client(client);
+        if (seat->inert) {
+            seat->wl->setGetPointer([&self](CWlSeat* r, std::uint32_t child) { self.add_inert_resource<CWlPointer>(r, child); });
+            seat->wl->setGetKeyboard([&self](CWlSeat* r, std::uint32_t child) { self.add_inert_resource<CWlKeyboard>(r, child); });
+            seat->wl->setGetTouch([&self](CWlSeat* r, std::uint32_t child) { self.add_inert_resource<CWlTouch>(r, child); });
+        } else {
+            seat->wl->setGetPointer([&self](CWlSeat* r, std::uint32_t child) { self.add_pointer(r, child); });
+            seat->wl->setGetKeyboard([&self](CWlSeat* r, std::uint32_t child) { self.add_keyboard(r, child); });
+            seat->wl->setGetTouch([&self](CWlSeat* r, std::uint32_t child) { self.add_touch(r, child); });
+        }
+        // Withhold wl_seat.name from XWayland (Xwayland 26.1 creates an extra
+        // X11 master pair on name even with zero capabilities), while still
+        // sending capabilities(0) once so its initial seat roundtrip completes.
+        if (version >= 2 && !seat->inert) seat->wl->sendName(kProduction ?
             (self.lane == 0 ? "Cua-Agent" : "Cua-Agent-2") :
             (self.lane == 0 ? "Cua-Test-Agent" : "Cua-Test-Agent-2"));
-        seat->wl->sendCapabilities(static_cast<wl_seat_capability>(self.retired ? 0 :
+        seat->wl->sendCapabilities(static_cast<wl_seat_capability>(self.retired || seat->inert ? 0 :
             WL_SEAT_CAPABILITY_POINTER | (self.keyboard_state ? WL_SEAT_CAPABILITY_KEYBOARD : 0)));
         self.seats.push_back(std::move(seat));
+    }
+    template <class T> void add_inert_resource(CWlSeat* seat, std::uint32_t id) {
+        // Bind a valid inert object outside the active delivery lists so a
+        // client that calls get_* on an inert seat gets neither a dangling id
+        // nor any future events (keymap, repeat_info, enter, or motion).
+        if (inert_resources.size() >= kMaxResources) { seat->noMemory(); return; }
+        auto r = std::make_unique<InertHolder<T>>(); auto* entry = r.get();
+        r->wl = makeShared<T>(seat->client(), seat->version(), id);
+        if (!r->wl->resource()) { seat->noMemory(); return; }
+        r->wl->setData(nullptr);
+        r->wl->setRelease([entry](T*) { entry->dead = true; });
+        r->wl->setOnDestroy([entry](T*) { entry->dead = true; });
+        if constexpr (std::is_same_v<T, CWlPointer>)
+            r->wl->setSetCursor([](CWlPointer*, std::uint32_t, wl_resource*, std::int32_t, std::int32_t) {});
+        inert_resources.push_back(std::move(r));
     }
     void add_pointer(CWlSeat* seat, std::uint32_t id) {
         if (pointers.size() >= kMaxResources) { seat->noMemory(); return; }
@@ -1529,6 +1585,7 @@ struct InputExperiment::Impl {
         std::erase_if(pointers, [](auto& p) { return p->dead; });
         std::erase_if(keyboards, [](auto& k) { return k->dead; });
         std::erase_if(touches, [](auto& t) { return t->dead; });
+        std::erase_if(inert_resources, [](auto& r) { return r->dead; });
         std::erase_if(seats, [](auto& s) { return s->dead; });
     }
 };

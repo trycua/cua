@@ -56,8 +56,7 @@ impl Tool for ZoomTool {
                     "y2":{"type":"number","description":"Bottom edge of the region (resized-image pixels)."}
                 },"additionalProperties":false
             }),
-            // Swift annotation: idempotent: false.
-            read_only: true, destructive: false, idempotent: false, open_world: false,
+            read_only: true, destructive: false, idempotent: true, open_world: false,
         })
     }
 
@@ -115,13 +114,15 @@ impl Tool for ZoomTool {
 
         let state = self.state.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let png = crate::capture::screenshot_window_bytes(hwnd)?;
-            cursor_overlay::capture_utils::crop_png_to_jpeg(&png, nx1, ny1, nx2, ny2, 500)
+            let (png, source, _) = crate::capture::screenshot_window_bytes_with_source(hwnd)?;
+            let crop =
+                cursor_overlay::capture_utils::crop_png_to_jpeg(&png, nx1, ny1, nx2, ny2, 500)?;
+            Ok::<_, anyhow::Error>((crop, source))
         })
         .await;
 
         match result {
-            Ok(Ok(crop)) => {
+            Ok(Ok((crop, source))) => {
                 if let Err(refusal) = state.snapshots.set_zoom(
                     pid,
                     session_id.as_deref(),
@@ -145,15 +146,19 @@ impl Tool for ZoomTool {
                     coordinates in THIS zoomed image — the driver maps them \
                     back automatically."
                     .to_owned();
+                let mut metadata =
+                    json!({"width":w,"height":h,"format":"jpeg","mime_type":"image/jpeg"});
+                if !source.composited() {
+                    metadata["capture_provenance"] = json!(
+                        cua_driver_contract::CaptureEvidence::exact_window("win32_window")
+                    );
+                }
                 ToolResult {
                     content: vec![Content::image_jpeg(b64), Content::text(summary)],
                     is_error: None,
                     // Surface 7: `mime_type` mirrors the MCP image part's `mimeType`
                     // onto the structured payload (additive — `format` stays).
-                    structured_content: Some(json!({
-                        "width": w, "height": h, "format": "jpeg",
-                        "mime_type": "image/jpeg"
-                    })),
+                    structured_content: Some(metadata),
                     action_record: None,
                 }
             }

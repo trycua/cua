@@ -1233,8 +1233,68 @@
               "null"
             ]
           },
+          "capture_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "capture_provenance": {
+            "properties": {
+              "agent_overlay": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "layout_revision": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "provider": {
+                "type": "string"
+              },
+              "scope": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "provider"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "display": {
             "type": "string"
+          },
+          "inventory": {
+            "properties": {
+              "completeness": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "provider",
+              "completeness"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "platform": {
             "enum": [
@@ -1314,8 +1374,79 @@
       "success_output_schema": {
         "additionalProperties": true,
         "properties": {
+          "frame_origin": {
+            "properties": {
+              "x": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "y": {
+                "format": "int32",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x",
+              "y"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "height": {
             "type": "number"
+          },
+          "monitors": {
+            "items": {
+              "properties": {
+                "frame_x": {
+                  "default": null,
+                  "format": "int32",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "frame_y": {
+                  "default": null,
+                  "format": "int32",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "height": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "powered": {
+                  "type": "boolean"
+                },
+                "scale": {
+                  "type": "number"
+                },
+                "width": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "name",
+                "width",
+                "height",
+                "scale",
+                "powered"
+              ],
+              "type": "object"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "scale_factor": {
             "type": "number"
@@ -1545,6 +1676,42 @@
               "null"
             ]
           },
+          "capture_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "capture_provenance": {
+            "properties": {
+              "agent_overlay": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "layout_revision": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "provider": {
+                "type": "string"
+              },
+              "scope": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "provider"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "degraded": {
             "type": [
               "boolean",
@@ -1689,6 +1856,32 @@
                 "role": {
                   "type": "string"
                 },
+                "screenshot_frame": {
+                  "properties": {
+                    "h": {
+                      "type": "number"
+                    },
+                    "w": {
+                      "type": "number"
+                    },
+                    "x": {
+                      "type": "number"
+                    },
+                    "y": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "x",
+                    "y",
+                    "w",
+                    "h"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
                 "selected": {
                   "type": [
                     "boolean",
@@ -1736,6 +1929,18 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "frame_suppressed_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "geometry_status": {
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -1833,6 +2038,28 @@
             "type": [
               "integer",
               "null"
+            ]
+          },
+          "screenshot_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "additionalProperties": true,
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "screenshot_file_path": {
@@ -2775,6 +3002,30 @@
               "null"
             ]
           },
+          "inventory": {
+            "properties": {
+              "completeness": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "provider",
+              "completeness"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "windows": {
             "items": {
               "properties": {
@@ -2808,6 +3059,12 @@
                   "minimum": 0,
                   "type": [
                     "integer",
+                    "null"
+                  ]
+                },
+                "geometry_status": {
+                  "type": [
+                    "string",
                     "null"
                   ]
                 },
@@ -5814,6 +6071,121 @@
           "elapsed_ms",
           "samples",
           "predicates"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "zoom",
+      "description": "Inspect a region of the current window screenshot in window-local pixels.",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "capabilities": [
+        "screen.capture",
+        "screen.capture.window"
+      ],
+      "annotations": {
+        "read_only": true,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": false
+      },
+      "schema_mode": "portable_subset",
+      "cursor_semantics": {
+        "action": "observe"
+      },
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "pid": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "window_id": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "x1": {
+            "type": "number"
+          },
+          "x2": {
+            "type": "number"
+          },
+          "y1": {
+            "type": "number"
+          },
+          "y2": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "window_id",
+          "x1",
+          "y1",
+          "x2",
+          "y2"
+        ],
+        "type": "object"
+      },
+      "success_output_schema": {
+        "additionalProperties": true,
+        "properties": {
+          "capture_provenance": {
+            "properties": {
+              "agent_overlay": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "layout_revision": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "provider": {
+                "type": "string"
+              },
+              "scope": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "scope",
+              "provider"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "format": {
+            "type": "string"
+          },
+          "height": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mime_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "width": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "width",
+          "height",
+          "format"
         ],
         "type": "object"
       }

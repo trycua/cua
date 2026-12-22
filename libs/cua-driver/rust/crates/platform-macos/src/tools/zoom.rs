@@ -155,6 +155,7 @@ impl Tool for ZoomTool {
                         // don't have to translate "jpeg" → "image/jpeg" or
                         // sniff base64 magic bytes.
                         "width": w, "height": h, "format": "jpeg",
+                        "capture_provenance":cua_driver_contract::CaptureEvidence::exact_window("macos_windowserver"),
                         "mime_type": "image/jpeg"
                     })),
                     action_record: None,

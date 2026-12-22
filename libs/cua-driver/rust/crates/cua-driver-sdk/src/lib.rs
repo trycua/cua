@@ -17,7 +17,7 @@ use cua_driver_contract::{
     SessionOutput, SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
     SetAgentCursorThemeInput, SetWindowFrameInput, SnapshotImage, StartSessionInput,
     StartSessionOutput, ToolInput, ToolOutput, TypeTextInput, VerifyStateInput, VerifyStateOutput,
-    WindowStateOutput,
+    WindowStateOutput, ZoomInput,
 };
 use cua_driver_core::daemon::{
     is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
@@ -668,6 +668,7 @@ macro_rules! desktop_tool_methods {
         $callback! {
             get_desktop_state: GetDesktopStateInput,
             get_screen_size: GetScreenSizeInput,
+            zoom: ZoomInput,
             get_cursor_position: GetCursorPositionInput,
             verify_state: VerifyStateInput,
             parse_visual_regions: ParseVisualRegionsInput,

@@ -951,6 +951,9 @@ impl Tool for GetWindowStateTool {
             }
         }
         if let Some((sw, sh)) = screenshot_dims {
+            structured["capture_provenance"] = serde_json::json!(
+                cua_driver_contract::CaptureEvidence::exact_window("macos_windowserver")
+            );
             structured["screenshot_width"] = serde_json::json!(sw);
             structured["screenshot_height"] = serde_json::json!(sh);
             // Surface 7: emit an explicit `screenshot_mime_type` on the
@@ -968,6 +971,7 @@ impl Tool for GetWindowStateTool {
                 "width": bounds.width,
                 "height": bounds.height
             });
+            structured["geometry_status"] = serde_json::json!("exact");
             structured["screenshot_scale"] = serde_json::json!(scale);
             structured["screenshot_frame_valid"] = serde_json::json!(true);
         }

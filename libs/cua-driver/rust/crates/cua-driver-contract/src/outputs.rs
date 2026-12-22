@@ -415,6 +415,12 @@ pub struct DesktopStateOutput {
     /// report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_overlay_capture: Option<AgentOverlayCapture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_provenance: Option<crate::CaptureEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<crate::InventoryStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_id: Option<String>,
     #[serde(flatten)]
     pub extensions: BTreeMap<String, Value>,
 }
@@ -504,6 +510,29 @@ fn png_mime_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({ "const": "image/png" })
 }
 
+/// Top left of the delivered desktop frame in logical layout units.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+pub struct FrameOrigin {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+pub struct ScreenMonitor {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub powered: bool,
+    /// Origin in the desktop frame. Off outputs have no frame coordinates.
+    #[serde(default)]
+    #[uniffi(default=None)]
+    pub frame_x: Option<i32>,
+    #[serde(default)]
+    #[uniffi(default=None)]
+    pub frame_y: Option<i32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct ScreenSizeOutput {
     #[schemars(schema_with = "number_schema")]
@@ -512,6 +541,10 @@ pub struct ScreenSizeOutput {
     pub height: f64,
     #[schemars(schema_with = "number_schema")]
     pub scale_factor: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitors: Option<Vec<ScreenMonitor>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_origin: Option<FrameOrigin>,
     #[serde(flatten)]
     pub extensions: BTreeMap<String, Value>,
 }

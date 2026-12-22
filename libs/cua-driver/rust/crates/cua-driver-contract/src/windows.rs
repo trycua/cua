@@ -206,6 +206,61 @@ pub struct WindowBounds {
     pub height: f64,
 }
 
+/// The pixels returned by this observation. All names are open strings so
+/// a newer capture provider can be read by an older client.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+pub struct CaptureEvidence {
+    /// `exact_window`, `verified_crop` or `display`.
+    pub scope: String,
+    pub provider: String,
+    /// Opaque layout identity. Compare for equality only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub layout_revision: Option<String>,
+    /// `excluded`, `may_be_included` or `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub agent_overlay: Option<String>,
+}
+
+impl CaptureEvidence {
+    pub fn display(
+        provider: &str,
+        layout_revision: Option<String>,
+        overlay: &crate::AgentOverlayCapture,
+    ) -> Self {
+        use crate::AgentOverlayCaptureStatus::*;
+        let visibility = match overlay.status {
+            Excluded | NotPresent => "excluded",
+            NotExcluded => "may_be_included",
+        };
+        Self {
+            scope: "display".into(),
+            provider: provider.into(),
+            layout_revision,
+            agent_overlay: Some(visibility.into()),
+        }
+    }
+    pub fn exact_window(provider: &str) -> Self {
+        Self {
+            scope: "exact_window".into(),
+            provider: provider.into(),
+            layout_revision: None,
+            agent_overlay: Some("excluded".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+pub struct InventoryStatus {
+    pub provider: String,
+    /// `complete` or `partial`. A failed provider returns a tool error.
+    pub completeness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 pub struct WindowInfo {
     pub window_id: u64,
@@ -238,6 +293,10 @@ pub struct WindowInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[uniffi(default = None)]
     pub kind: Option<String>,
+    /// `exact` or `unavailable`. Only exact bounds are usable for targeting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub geometry_status: Option<String>,
 }
 
 /// [`WindowInfo::kind`] of the window-sharing indicator macOS attaches to a
@@ -249,6 +308,9 @@ pub struct ListWindowsOutput {
     pub windows: Vec<WindowInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_space_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub inventory: Option<InventoryStatus>,
 }
 
 impl ToolOutput for ListWindowsOutput {
@@ -314,6 +376,10 @@ pub struct WindowElement {
     /// area's document URL. Windows and Linux omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Window-local pixels of the delivered image, after any downscaling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub screenshot_frame: Option<ElementFrame>,
 }
 
 /// A readable native row with no action handle: static text, a label, a
@@ -427,7 +493,98 @@ pub struct WindowStateOutput {
     #[serde(skip)]
     #[schemars(skip)]
     pub images: Vec<SnapshotImage>,
+    /// Opaque action binding for the delivered image. Absent for preview reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub capture_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub capture_provenance: Option<CaptureEvidence>,
+    /// Stable refusal code on platforms with structured errors. Older
+    /// producers may return a free-form explanation in its place.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "screenshot_error"
+    )]
+    #[schemars(schema_with = "screenshot_error_schema")]
+    #[uniffi(default=None)]
+    pub screenshot_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub frame_suppressed_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub geometry_status: Option<String>,
 }
+
+// Windows sends text, Linux and macOS send an object with a code and
+// recovery metadata. Keep both wire forms. Only the typed projection
+// extracts the code, leaving the original MCP envelope untouched.
+fn screenshot_error<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WireError {
+        Text(String),
+        Detail { code: String },
+    }
+    Ok(
+        Option::<WireError>::deserialize(d)?.map(|error| match error {
+            WireError::Text(text) => text,
+            WireError::Detail { code } => code,
+        }),
+    )
+}
+
+fn screenshot_error_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"anyOf":[{"type":"string"},{"type":"object","required":["code"],"properties":{"code":{"type":"string"}},"additionalProperties":true},{"type":"null"}]})
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct ZoomInput {
+    #[schemars(schema_with = "positive_integer_schema")]
+    pub window_id: u64,
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "pid_schema")]
+    #[uniffi(default=None)]
+    pub pid: Option<u32>,
+}
+
+impl ToolInput for ZoomInput {
+    const TOOL_NAME: &'static str = "zoom";
+    fn validate(&self) -> Result<(), String> {
+        if self.window_id == 0
+            || self.pid == Some(0)
+            || ![self.x1, self.y1, self.x2, self.y2]
+                .iter()
+                .all(|v| v.is_finite())
+            || self.x1 >= self.x2
+            || self.y1 >= self.y2
+        {
+            return Err("zoom requires a positive window id and non-empty finite rectangle".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+pub struct ZoomOutput {
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default=None)]
+    pub capture_provenance: Option<CaptureEvidence>,
+}
+impl ToolOutput for ZoomOutput {}
 
 impl ToolOutput for WindowStateOutput {
     fn validate(&self) -> Result<(), String> {
@@ -572,5 +729,65 @@ mod tests {
             let output: WindowStateOutput = serde_json::from_value(value).unwrap();
             assert!(output.validate().is_err());
         }
+    }
+
+    #[test]
+    fn capture_evidence_is_optional_and_both_existing_error_forms_decode() {
+        let old: WindowStateOutput =
+            serde_json::from_value(json!({"pid":7,"window_id":9})).unwrap();
+        assert!(old.capture_provenance.is_none() && old.screenshot_error.is_none());
+        assert_eq!(
+            serde_json::to_value(old).unwrap(),
+            json!({"pid":7,"window_id":9})
+        );
+        for (error, code) in [
+            (json!("offline"), "offline"),
+            (
+                json!({"code":"window_occluded","suggestion":"refresh"}),
+                "window_occluded",
+            ),
+        ] {
+            let partial: WindowStateOutput = serde_json::from_value(json!({"pid":7,"window_id":9,
+                "screenshot_error":error,"frame_suppressed_reason":"ambiguous_accessible_root"}))
+            .unwrap();
+            assert_eq!(partial.screenshot_error.as_deref(), Some(code));
+            assert_eq!(
+                partial.frame_suppressed_reason.as_deref(),
+                Some("ambiguous_accessible_root")
+            );
+        }
+        let observed:WindowStateOutput=serde_json::from_value(json!({"pid":7,"window_id":9,
+            "geometry_status":"unavailable","capture_id":"binding-1","capture_provenance":{"scope":"exact_window","provider":"future_provider"},
+            "elements":[{"element_index":0,"role":"button","depth":0,"screenshot_frame":{"x":0,"y":3,"w":10,"h":20}}]})).unwrap();
+        assert_eq!(observed.capture_id.as_deref(), Some("binding-1"));
+        assert_eq!(
+            observed.capture_provenance.unwrap().provider,
+            "future_provider"
+        );
+        assert_eq!(
+            observed.elements.unwrap()[0]
+                .screenshot_frame
+                .as_ref()
+                .unwrap()
+                .h,
+            20.0
+        );
+    }
+
+    #[test]
+    fn inventory_and_layout_keep_wire_keys_and_preserve_extensions() {
+        let inventory: ListWindowsOutput = serde_json::from_value(json!({"windows":[],
+          "inventory":{"provider":"x11","completeness":"partial","reason":"xwayland_only"}}))
+        .unwrap();
+        assert_eq!(
+            inventory.inventory.unwrap().reason.as_deref(),
+            Some("xwayland_only")
+        );
+        let size:crate::ScreenSizeOutput=serde_json::from_value(json!({"width":900,"height":600,"scale_factor":1.0,
+        "frame_origin":{"x":-200,"y":0},"monitors":[{"name":"DP","frame_x":null,"frame_y":null,"width":100,"height":100,"scale":1.0,"powered":false}],
+        "future_property":42})).unwrap();
+        assert_eq!(size.frame_origin.unwrap().x, -200);
+        assert_eq!(size.monitors.unwrap()[0].frame_x, None);
+        assert_eq!(size.extensions["future_property"], 42);
     }
 }

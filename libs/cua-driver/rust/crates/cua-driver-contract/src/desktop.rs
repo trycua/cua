@@ -24,6 +24,18 @@ pub fn contracts() -> Vec<ToolContract> {
         list_apps(),
         list_windows(),
         get_window_state(),
+        contract::<crate::ZoomInput, crate::ZoomOutput>(
+            "zoom",
+            "Inspect a region of the current window screenshot in window-local pixels.",
+            &["screen.capture", "screen.capture.window"],
+            ToolAnnotations {
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            CursorAction::Observe,
+        ),
         get_desktop_state(),
         get_screen_size(),
         get_cursor_position(),

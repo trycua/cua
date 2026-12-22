@@ -137,6 +137,7 @@ impl Tool for GetDesktopStateTool {
             },
             "screenshot_mime_type": "image/png",
             "agent_overlay_capture": overlay_capture,
+            "capture_provenance": cua_driver_contract::CaptureEvidence::display("windows_desktop",None,&overlay_capture),
         });
         if full_size != (screenshot_width, screenshot_height) {
             structured["screenshot_original_width"] = json!(full_size.0);

@@ -186,6 +186,7 @@ impl Tool for GetDesktopStateTool {
             "screenshot_mime_type": "image/png",
             "capture_id": capture_id,
             "agent_overlay_capture": overlay_capture,
+            "capture_provenance": cua_driver_contract::CaptureEvidence::display("macos_display",None,&overlay_capture),
         });
         if full_size != (screenshot_width, screenshot_height) {
             structured["screenshot_original_width"] = serde_json::json!(full_size.0);

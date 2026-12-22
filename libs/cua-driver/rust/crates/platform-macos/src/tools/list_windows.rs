@@ -129,6 +129,7 @@ fn format_window_list(
 pub(super) fn window_record_json(w: &crate::windows::WindowInfo) -> Value {
     serde_json::json!({
         "window_id": w.window_id,
+        "geometry_status": if w.bounds.width>0.0&&w.bounds.height>0.0 {"exact"}else{"unavailable"},
         "pid": w.pid,
         "app_name": w.app_name,
         "title": w.title,

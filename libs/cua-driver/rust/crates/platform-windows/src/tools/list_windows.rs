@@ -113,6 +113,7 @@ impl Tool for ListWindowsTool {
                 let z_index = z_index_from_front_to_back(n, i) as i64;
                 json!({
                     "window_id":  w.hwnd,
+                    "geometry_status":if w.width>0&&w.height>0{"exact"}else{"unavailable"},
                     "pid":        w.pid,
                     "app_name":   app_name,
                     "title":      w.title,

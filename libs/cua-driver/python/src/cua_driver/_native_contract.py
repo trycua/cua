@@ -1898,6 +1898,392 @@ class _UniffiFfiConverterTypeBoundsExpectation(_UniffiConverterRustBuffer):
         _UniffiFfiConverterFloat64.write(value.height, buf)
         _UniffiFfiConverterOptionalFloat64.write(value.tolerance_px, buf)
 
+@dataclass
+class SessionSummary:
+    """
+    Describes a desktop without exposing process IDs, paths or window titles.
+"""
+    def __init__(self, *, backend:str, attestation:str, compositor:typing.Optional[str] = _DEFAULT, reason:typing.Optional[str] = _DEFAULT):
+        self.backend = backend
+        self.attestation = attestation
+        if compositor is _DEFAULT:
+            self.compositor = None
+        else:
+            self.compositor = compositor
+        if reason is _DEFAULT:
+            self.reason = None
+        else:
+            self.reason = reason
+
+
+
+
+    def __str__(self):
+        return "SessionSummary(backend={}, attestation={}, compositor={}, reason={})".format(self.backend, self.attestation, self.compositor, self.reason)
+    def __eq__(self, other):
+        if self.backend != other.backend:
+            return False
+        if self.attestation != other.attestation:
+            return False
+        if self.compositor != other.compositor:
+            return False
+        if self.reason != other.reason:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeSessionSummary(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return SessionSummary(
+            backend=_UniffiFfiConverterString.read(buf),
+            attestation=_UniffiFfiConverterString.read(buf),
+            compositor=_UniffiFfiConverterOptionalString.read(buf),
+            reason=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.backend)
+        _UniffiFfiConverterString.check_lower(value.attestation)
+        _UniffiFfiConverterOptionalString.check_lower(value.compositor)
+        _UniffiFfiConverterOptionalString.check_lower(value.reason)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.backend, buf)
+        _UniffiFfiConverterString.write(value.attestation, buf)
+        _UniffiFfiConverterOptionalString.write(value.compositor, buf)
+        _UniffiFfiConverterOptionalString.write(value.reason, buf)
+
+@dataclass
+class OperationStatus:
+    def __init__(self, *, operation:str, state:str, provider:typing.Optional[str] = _DEFAULT, reason:typing.Optional[str] = _DEFAULT, remedy:typing.Optional[str] = _DEFAULT):
+        self.operation = operation
+        self.state = state
+        if provider is _DEFAULT:
+            self.provider = None
+        else:
+            self.provider = provider
+        if reason is _DEFAULT:
+            self.reason = None
+        else:
+            self.reason = reason
+        if remedy is _DEFAULT:
+            self.remedy = None
+        else:
+            self.remedy = remedy
+
+
+
+
+    def __str__(self):
+        return "OperationStatus(operation={}, state={}, provider={}, reason={}, remedy={})".format(self.operation, self.state, self.provider, self.reason, self.remedy)
+    def __eq__(self, other):
+        if self.operation != other.operation:
+            return False
+        if self.state != other.state:
+            return False
+        if self.provider != other.provider:
+            return False
+        if self.reason != other.reason:
+            return False
+        if self.remedy != other.remedy:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeOperationStatus(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return OperationStatus(
+            operation=_UniffiFfiConverterString.read(buf),
+            state=_UniffiFfiConverterString.read(buf),
+            provider=_UniffiFfiConverterOptionalString.read(buf),
+            reason=_UniffiFfiConverterOptionalString.read(buf),
+            remedy=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.operation)
+        _UniffiFfiConverterString.check_lower(value.state)
+        _UniffiFfiConverterOptionalString.check_lower(value.provider)
+        _UniffiFfiConverterOptionalString.check_lower(value.reason)
+        _UniffiFfiConverterOptionalString.check_lower(value.remedy)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.operation, buf)
+        _UniffiFfiConverterString.write(value.state, buf)
+        _UniffiFfiConverterOptionalString.write(value.provider, buf)
+        _UniffiFfiConverterOptionalString.write(value.reason, buf)
+        _UniffiFfiConverterOptionalString.write(value.remedy, buf)
+
+class _UniffiFfiConverterSequenceTypeOperationStatus(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterTypeOperationStatus.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterTypeOperationStatus.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterTypeOperationStatus.read(buf) for i in range(count)
+        ]
+
+class _UniffiFfiConverterSequenceString(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterString.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterString.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterString.read(buf) for i in range(count)
+        ]
+
+class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterBoolean.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterBoolean.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterBoolean.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class HelperStatus:
+    def __init__(self, *, name:str, installed:typing.Optional[bool] = _DEFAULT, running:typing.Optional[bool] = _DEFAULT, protocol:typing.Optional[str] = _DEFAULT, required:typing.Optional[str] = _DEFAULT):
+        self.name = name
+        if installed is _DEFAULT:
+            self.installed = None
+        else:
+            self.installed = installed
+        if running is _DEFAULT:
+            self.running = None
+        else:
+            self.running = running
+        if protocol is _DEFAULT:
+            self.protocol = None
+        else:
+            self.protocol = protocol
+        if required is _DEFAULT:
+            self.required = None
+        else:
+            self.required = required
+
+
+
+
+    def __str__(self):
+        return "HelperStatus(name={}, installed={}, running={}, protocol={}, required={})".format(self.name, self.installed, self.running, self.protocol, self.required)
+    def __eq__(self, other):
+        if self.name != other.name:
+            return False
+        if self.installed != other.installed:
+            return False
+        if self.running != other.running:
+            return False
+        if self.protocol != other.protocol:
+            return False
+        if self.required != other.required:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeHelperStatus(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return HelperStatus(
+            name=_UniffiFfiConverterString.read(buf),
+            installed=_UniffiFfiConverterOptionalBoolean.read(buf),
+            running=_UniffiFfiConverterOptionalBoolean.read(buf),
+            protocol=_UniffiFfiConverterOptionalString.read(buf),
+            required=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.name)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.installed)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.running)
+        _UniffiFfiConverterOptionalString.check_lower(value.protocol)
+        _UniffiFfiConverterOptionalString.check_lower(value.required)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.name, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.installed, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.running, buf)
+        _UniffiFfiConverterOptionalString.write(value.protocol, buf)
+        _UniffiFfiConverterOptionalString.write(value.required, buf)
+
+class _UniffiFfiConverterSequenceTypeHelperStatus(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterTypeHelperStatus.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterTypeHelperStatus.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterTypeHelperStatus.read(buf) for i in range(count)
+        ]
+
+@dataclass
+class CapabilityReport:
+    def __init__(self, *, session:SessionSummary, operations:typing.List[OperationStatus], build_features:typing.List[str], helpers:typing.List[HelperStatus]):
+        self.session = session
+        self.operations = operations
+        self.build_features = build_features
+        self.helpers = helpers
+
+
+
+
+    def __str__(self):
+        return "CapabilityReport(session={}, operations={}, build_features={}, helpers={})".format(self.session, self.operations, self.build_features, self.helpers)
+    def __eq__(self, other):
+        if self.session != other.session:
+            return False
+        if self.operations != other.operations:
+            return False
+        if self.build_features != other.build_features:
+            return False
+        if self.helpers != other.helpers:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeCapabilityReport(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return CapabilityReport(
+            session=_UniffiFfiConverterTypeSessionSummary.read(buf),
+            operations=_UniffiFfiConverterSequenceTypeOperationStatus.read(buf),
+            build_features=_UniffiFfiConverterSequenceString.read(buf),
+            helpers=_UniffiFfiConverterSequenceTypeHelperStatus.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterTypeSessionSummary.check_lower(value.session)
+        _UniffiFfiConverterSequenceTypeOperationStatus.check_lower(value.operations)
+        _UniffiFfiConverterSequenceString.check_lower(value.build_features)
+        _UniffiFfiConverterSequenceTypeHelperStatus.check_lower(value.helpers)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterTypeSessionSummary.write(value.session, buf)
+        _UniffiFfiConverterSequenceTypeOperationStatus.write(value.operations, buf)
+        _UniffiFfiConverterSequenceString.write(value.build_features, buf)
+        _UniffiFfiConverterSequenceTypeHelperStatus.write(value.helpers, buf)
+
+@dataclass
+class CaptureEvidence:
+    """
+    The pixels returned by this observation. All names are open strings so
+    a newer capture provider can be read by an older client.
+"""
+    def __init__(self, *, scope:str, provider:str, layout_revision:typing.Optional[str] = _DEFAULT, agent_overlay:typing.Optional[str] = _DEFAULT):
+        self.scope = scope
+        self.provider = provider
+        if layout_revision is _DEFAULT:
+            self.layout_revision = None
+        else:
+            self.layout_revision = layout_revision
+        if agent_overlay is _DEFAULT:
+            self.agent_overlay = None
+        else:
+            self.agent_overlay = agent_overlay
+
+
+
+
+    def __str__(self):
+        return "CaptureEvidence(scope={}, provider={}, layout_revision={}, agent_overlay={})".format(self.scope, self.provider, self.layout_revision, self.agent_overlay)
+    def __eq__(self, other):
+        if self.scope != other.scope:
+            return False
+        if self.provider != other.provider:
+            return False
+        if self.layout_revision != other.layout_revision:
+            return False
+        if self.agent_overlay != other.agent_overlay:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeCaptureEvidence(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return CaptureEvidence(
+            scope=_UniffiFfiConverterString.read(buf),
+            provider=_UniffiFfiConverterString.read(buf),
+            layout_revision=_UniffiFfiConverterOptionalString.read(buf),
+            agent_overlay=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.scope)
+        _UniffiFfiConverterString.check_lower(value.provider)
+        _UniffiFfiConverterOptionalString.check_lower(value.layout_revision)
+        _UniffiFfiConverterOptionalString.check_lower(value.agent_overlay)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.scope, buf)
+        _UniffiFfiConverterString.write(value.provider, buf)
+        _UniffiFfiConverterOptionalString.write(value.layout_revision, buf)
+        _UniffiFfiConverterOptionalString.write(value.agent_overlay, buf)
+
 class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
     CLASS_NAME = "u64"
     VALUE_MIN = 0
@@ -2430,29 +2816,6 @@ class _UniffiFfiConverterTypeClipboardReadInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterBoolean.write(value.include_text, buf)
         _UniffiFfiConverterOptionalString.write(value.session, buf)
 
-class _UniffiFfiConverterSequenceString(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        for item in value:
-            _UniffiFfiConverterString.check_lower(item)
-
-    @classmethod
-    def write(cls, value, buf):
-        items = len(value)
-        buf.write_i32(items)
-        for item in value:
-            _UniffiFfiConverterString.write(item, buf)
-
-    @classmethod
-    def read(cls, buf):
-        count = buf.read_i32()
-        if count < 0:
-            raise InternalError("Unexpected negative sequence length")
-
-        return [
-            _UniffiFfiConverterString.read(buf) for i in range(count)
-        ]
-
 @dataclass
 class ClipboardReadOutput:
     def __init__(self, *, supported:bool, types:typing.List[str], text:typing.Optional[str], privacy_sensitive:bool, content_redacted_from_telemetry:bool):
@@ -2638,31 +3001,6 @@ class _UniffiFfiConverterTypeCursorBadgeOutput(_UniffiConverterRustBuffer):
     @staticmethod
     def write(value, buf):
         _UniffiFfiConverterBoolean.write(value.show_session_label, buf)
-
-class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterBoolean.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterBoolean.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterBoolean.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
 
 @dataclass
 class CursorBadgeSelection:
@@ -4098,6 +4436,58 @@ class _UniffiFfiConverterTypeEndSessionOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterString.write(value.session, buf)
         _UniffiFfiConverterBoolean.write(value.active, buf)
 
+class _UniffiFfiConverterInt32(_UniffiConverterPrimitiveInt):
+    CLASS_NAME = "i32"
+    VALUE_MIN = -2**31
+    VALUE_MAX = 2**31
+
+    @staticmethod
+    def read(buf):
+        return buf.read_i32()
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_i32(value)
+
+@dataclass
+class FrameOrigin:
+    """
+    Top left of the delivered desktop frame in logical layout units.
+"""
+    def __init__(self, *, x:int, y:int):
+        self.x = x
+        self.y = y
+
+
+
+
+    def __str__(self):
+        return "FrameOrigin(x={}, y={})".format(self.x, self.y)
+    def __eq__(self, other):
+        if self.x != other.x:
+            return False
+        if self.y != other.y:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeFrameOrigin(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return FrameOrigin(
+            x=_UniffiFfiConverterInt32.read(buf),
+            y=_UniffiFfiConverterInt32.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterInt32.check_lower(value.x)
+        _UniffiFfiConverterInt32.check_lower(value.y)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterInt32.write(value.x, buf)
+        _UniffiFfiConverterInt32.write(value.y, buf)
+
 @dataclass
 class GetAgentCursorStateInput:
     def __init__(self, *, session:str):
@@ -4549,6 +4939,51 @@ class _UniffiFfiConverterTypeHotkeyInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterSequenceString.write(value.keys, buf)
         _UniffiFfiConverterOptionalTypeActionTarget.write(value.target, buf)
         _UniffiFfiConverterOptionalString.write(value.session, buf)
+
+@dataclass
+class InventoryStatus:
+    def __init__(self, *, provider:str, completeness:str, reason:typing.Optional[str] = _DEFAULT):
+        self.provider = provider
+        self.completeness = completeness
+        if reason is _DEFAULT:
+            self.reason = None
+        else:
+            self.reason = reason
+
+
+
+
+    def __str__(self):
+        return "InventoryStatus(provider={}, completeness={}, reason={})".format(self.provider, self.completeness, self.reason)
+    def __eq__(self, other):
+        if self.provider != other.provider:
+            return False
+        if self.completeness != other.completeness:
+            return False
+        if self.reason != other.reason:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeInventoryStatus(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return InventoryStatus(
+            provider=_UniffiFfiConverterString.read(buf),
+            completeness=_UniffiFfiConverterString.read(buf),
+            reason=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.provider)
+        _UniffiFfiConverterString.check_lower(value.completeness)
+        _UniffiFfiConverterOptionalString.check_lower(value.reason)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.provider, buf)
+        _UniffiFfiConverterString.write(value.completeness, buf)
+        _UniffiFfiConverterOptionalString.write(value.reason, buf)
 
 class _UniffiFfiConverterOptionalTypeInputDeliveryMode(_UniffiConverterRustBuffer):
     @classmethod
@@ -5173,19 +5608,6 @@ class _UniffiFfiConverterOptionalInt64(_UniffiConverterRustBuffer):
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
-class _UniffiFfiConverterInt32(_UniffiConverterPrimitiveInt):
-    CLASS_NAME = "i32"
-    VALUE_MIN = -2**31
-    VALUE_MAX = 2**31
-
-    @staticmethod
-    def read(buf):
-        return buf.read_i32()
-
-    @staticmethod
-    def write(value, buf):
-        buf.write_i32(value)
-
 class _UniffiFfiConverterOptionalInt32(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -5261,7 +5683,7 @@ class _UniffiFfiConverterOptionalSequenceUInt64(_UniffiConverterRustBuffer):
 
 @dataclass
 class WindowInfo:
-    def __init__(self, *, window_id:int, pid:typing.Optional[int], app_name:str, title:str, bounds:WindowBounds, is_on_screen:bool, z_index:typing.Optional[int], layer:typing.Optional[int], minimized:typing.Optional[bool], current_space_id:typing.Optional[int], on_current_space:typing.Optional[bool], space_ids:typing.Optional[typing.List[int]], kind:typing.Optional[str] = _DEFAULT):
+    def __init__(self, *, window_id:int, pid:typing.Optional[int], app_name:str, title:str, bounds:WindowBounds, is_on_screen:bool, z_index:typing.Optional[int], layer:typing.Optional[int], minimized:typing.Optional[bool], current_space_id:typing.Optional[int], on_current_space:typing.Optional[bool], space_ids:typing.Optional[typing.List[int]], kind:typing.Optional[str] = _DEFAULT, geometry_status:typing.Optional[str] = _DEFAULT):
         self.window_id = window_id
         self.pid = pid
         self.app_name = app_name
@@ -5278,12 +5700,16 @@ class WindowInfo:
             self.kind = None
         else:
             self.kind = kind
+        if geometry_status is _DEFAULT:
+            self.geometry_status = None
+        else:
+            self.geometry_status = geometry_status
 
 
 
 
     def __str__(self):
-        return "WindowInfo(window_id={}, pid={}, app_name={}, title={}, bounds={}, is_on_screen={}, z_index={}, layer={}, minimized={}, current_space_id={}, on_current_space={}, space_ids={}, kind={})".format(self.window_id, self.pid, self.app_name, self.title, self.bounds, self.is_on_screen, self.z_index, self.layer, self.minimized, self.current_space_id, self.on_current_space, self.space_ids, self.kind)
+        return "WindowInfo(window_id={}, pid={}, app_name={}, title={}, bounds={}, is_on_screen={}, z_index={}, layer={}, minimized={}, current_space_id={}, on_current_space={}, space_ids={}, kind={}, geometry_status={})".format(self.window_id, self.pid, self.app_name, self.title, self.bounds, self.is_on_screen, self.z_index, self.layer, self.minimized, self.current_space_id, self.on_current_space, self.space_ids, self.kind, self.geometry_status)
     def __eq__(self, other):
         if self.window_id != other.window_id:
             return False
@@ -5311,6 +5737,8 @@ class WindowInfo:
             return False
         if self.kind != other.kind:
             return False
+        if self.geometry_status != other.geometry_status:
+            return False
         return True
 
 class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
@@ -5330,6 +5758,7 @@ class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
             on_current_space=_UniffiFfiConverterOptionalBoolean.read(buf),
             space_ids=_UniffiFfiConverterOptionalSequenceUInt64.read(buf),
             kind=_UniffiFfiConverterOptionalString.read(buf),
+            geometry_status=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
@@ -5347,6 +5776,7 @@ class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalBoolean.check_lower(value.on_current_space)
         _UniffiFfiConverterOptionalSequenceUInt64.check_lower(value.space_ids)
         _UniffiFfiConverterOptionalString.check_lower(value.kind)
+        _UniffiFfiConverterOptionalString.check_lower(value.geometry_status)
 
     @staticmethod
     def write(value, buf):
@@ -5363,6 +5793,7 @@ class _UniffiFfiConverterTypeWindowInfo(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalBoolean.write(value.on_current_space, buf)
         _UniffiFfiConverterOptionalSequenceUInt64.write(value.space_ids, buf)
         _UniffiFfiConverterOptionalString.write(value.kind, buf)
+        _UniffiFfiConverterOptionalString.write(value.geometry_status, buf)
 
 class _UniffiFfiConverterSequenceTypeWindowInfo(_UniffiConverterRustBuffer):
     @classmethod
@@ -5387,21 +5818,52 @@ class _UniffiFfiConverterSequenceTypeWindowInfo(_UniffiConverterRustBuffer):
             _UniffiFfiConverterTypeWindowInfo.read(buf) for i in range(count)
         ]
 
+class _UniffiFfiConverterOptionalTypeInventoryStatus(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeInventoryStatus.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeInventoryStatus.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeInventoryStatus.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 @dataclass
 class ListWindowsOutput:
-    def __init__(self, *, windows:typing.List[WindowInfo], current_space_id:typing.Optional[int]):
+    def __init__(self, *, windows:typing.List[WindowInfo], current_space_id:typing.Optional[int], inventory:typing.Optional[InventoryStatus] = _DEFAULT):
         self.windows = windows
         self.current_space_id = current_space_id
+        if inventory is _DEFAULT:
+            self.inventory = None
+        else:
+            self.inventory = inventory
 
 
 
 
     def __str__(self):
-        return "ListWindowsOutput(windows={}, current_space_id={})".format(self.windows, self.current_space_id)
+        return "ListWindowsOutput(windows={}, current_space_id={}, inventory={})".format(self.windows, self.current_space_id, self.inventory)
     def __eq__(self, other):
         if self.windows != other.windows:
             return False
         if self.current_space_id != other.current_space_id:
+            return False
+        if self.inventory != other.inventory:
             return False
         return True
 
@@ -5411,17 +5873,20 @@ class _UniffiFfiConverterTypeListWindowsOutput(_UniffiConverterRustBuffer):
         return ListWindowsOutput(
             windows=_UniffiFfiConverterSequenceTypeWindowInfo.read(buf),
             current_space_id=_UniffiFfiConverterOptionalUInt64.read(buf),
+            inventory=_UniffiFfiConverterOptionalTypeInventoryStatus.read(buf),
         )
 
     @staticmethod
     def check_lower(value):
         _UniffiFfiConverterSequenceTypeWindowInfo.check_lower(value.windows)
         _UniffiFfiConverterOptionalUInt64.check_lower(value.current_space_id)
+        _UniffiFfiConverterOptionalTypeInventoryStatus.check_lower(value.inventory)
 
     @staticmethod
     def write(value, buf):
         _UniffiFfiConverterSequenceTypeWindowInfo.write(value.windows, buf)
         _UniffiFfiConverterOptionalUInt64.write(value.current_space_id, buf)
+        _UniffiFfiConverterOptionalTypeInventoryStatus.write(value.inventory, buf)
 
 @dataclass
 class MoveCursorInput:
@@ -6730,6 +7195,78 @@ class _UniffiFfiConverterTypePressKeyInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeActionTarget.write(value.target, buf)
         _UniffiFfiConverterOptionalString.write(value.session, buf)
         _UniffiFfiConverterOptionalSequenceString.write(value.modifiers, buf)
+
+@dataclass
+class ScreenMonitor:
+    def __init__(self, *, name:str, width:int, height:int, scale:float, powered:bool, frame_x:typing.Optional[int] = _DEFAULT, frame_y:typing.Optional[int] = _DEFAULT):
+        self.name = name
+        self.width = width
+        self.height = height
+        self.scale = scale
+        self.powered = powered
+        if frame_x is _DEFAULT:
+            self.frame_x = None
+        else:
+            self.frame_x = frame_x
+        if frame_y is _DEFAULT:
+            self.frame_y = None
+        else:
+            self.frame_y = frame_y
+
+
+
+
+    def __str__(self):
+        return "ScreenMonitor(name={}, width={}, height={}, scale={}, powered={}, frame_x={}, frame_y={})".format(self.name, self.width, self.height, self.scale, self.powered, self.frame_x, self.frame_y)
+    def __eq__(self, other):
+        if self.name != other.name:
+            return False
+        if self.width != other.width:
+            return False
+        if self.height != other.height:
+            return False
+        if self.scale != other.scale:
+            return False
+        if self.powered != other.powered:
+            return False
+        if self.frame_x != other.frame_x:
+            return False
+        if self.frame_y != other.frame_y:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeScreenMonitor(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ScreenMonitor(
+            name=_UniffiFfiConverterString.read(buf),
+            width=_UniffiFfiConverterUInt32.read(buf),
+            height=_UniffiFfiConverterUInt32.read(buf),
+            scale=_UniffiFfiConverterFloat64.read(buf),
+            powered=_UniffiFfiConverterBoolean.read(buf),
+            frame_x=_UniffiFfiConverterOptionalInt32.read(buf),
+            frame_y=_UniffiFfiConverterOptionalInt32.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.name)
+        _UniffiFfiConverterUInt32.check_lower(value.width)
+        _UniffiFfiConverterUInt32.check_lower(value.height)
+        _UniffiFfiConverterFloat64.check_lower(value.scale)
+        _UniffiFfiConverterBoolean.check_lower(value.powered)
+        _UniffiFfiConverterOptionalInt32.check_lower(value.frame_x)
+        _UniffiFfiConverterOptionalInt32.check_lower(value.frame_y)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.name, buf)
+        _UniffiFfiConverterUInt32.write(value.width, buf)
+        _UniffiFfiConverterUInt32.write(value.height, buf)
+        _UniffiFfiConverterFloat64.write(value.scale, buf)
+        _UniffiFfiConverterBoolean.write(value.powered, buf)
+        _UniffiFfiConverterOptionalInt32.write(value.frame_x, buf)
+        _UniffiFfiConverterOptionalInt32.write(value.frame_y, buf)
 
 
 
@@ -8235,7 +8772,7 @@ class _UniffiFfiConverterOptionalTypeElementFrame(_UniffiConverterRustBuffer):
 
 @dataclass
 class WindowElement:
-    def __init__(self, *, element_index:int, role:str, depth:int, element_token:typing.Optional[str], automation_id:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], value_description:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool], is_password:typing.Optional[bool], in_web_content:typing.Optional[bool], actions:typing.Optional[typing.List[str]], custom_actions:typing.Optional[typing.List[ElementCustomAction]], parent_index:typing.Optional[int], frame:typing.Optional[ElementFrame], min:typing.Optional[float], max:typing.Optional[float], url:typing.Optional[str]):
+    def __init__(self, *, element_index:int, role:str, depth:int, element_token:typing.Optional[str], automation_id:typing.Optional[str], label:typing.Optional[str], value:typing.Optional[str], value_description:typing.Optional[str], enabled:typing.Optional[bool], selected:typing.Optional[bool], is_password:typing.Optional[bool], in_web_content:typing.Optional[bool], actions:typing.Optional[typing.List[str]], custom_actions:typing.Optional[typing.List[ElementCustomAction]], parent_index:typing.Optional[int], frame:typing.Optional[ElementFrame], min:typing.Optional[float], max:typing.Optional[float], url:typing.Optional[str], screenshot_frame:typing.Optional[ElementFrame] = _DEFAULT):
         self.element_index = element_index
         self.role = role
         self.depth = depth
@@ -8255,12 +8792,16 @@ class WindowElement:
         self.min = min
         self.max = max
         self.url = url
+        if screenshot_frame is _DEFAULT:
+            self.screenshot_frame = None
+        else:
+            self.screenshot_frame = screenshot_frame
 
 
 
 
     def __str__(self):
-        return "WindowElement(element_index={}, role={}, depth={}, element_token={}, automation_id={}, label={}, value={}, value_description={}, enabled={}, selected={}, is_password={}, in_web_content={}, actions={}, custom_actions={}, parent_index={}, frame={}, min={}, max={}, url={})".format(self.element_index, self.role, self.depth, self.element_token, self.automation_id, self.label, self.value, self.value_description, self.enabled, self.selected, self.is_password, self.in_web_content, self.actions, self.custom_actions, self.parent_index, self.frame, self.min, self.max, self.url)
+        return "WindowElement(element_index={}, role={}, depth={}, element_token={}, automation_id={}, label={}, value={}, value_description={}, enabled={}, selected={}, is_password={}, in_web_content={}, actions={}, custom_actions={}, parent_index={}, frame={}, min={}, max={}, url={}, screenshot_frame={})".format(self.element_index, self.role, self.depth, self.element_token, self.automation_id, self.label, self.value, self.value_description, self.enabled, self.selected, self.is_password, self.in_web_content, self.actions, self.custom_actions, self.parent_index, self.frame, self.min, self.max, self.url, self.screenshot_frame)
     def __eq__(self, other):
         if self.element_index != other.element_index:
             return False
@@ -8300,6 +8841,8 @@ class WindowElement:
             return False
         if self.url != other.url:
             return False
+        if self.screenshot_frame != other.screenshot_frame:
+            return False
         return True
 
 class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
@@ -8325,6 +8868,7 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
             min=_UniffiFfiConverterOptionalFloat64.read(buf),
             max=_UniffiFfiConverterOptionalFloat64.read(buf),
             url=_UniffiFfiConverterOptionalString.read(buf),
+            screenshot_frame=_UniffiFfiConverterOptionalTypeElementFrame.read(buf),
         )
 
     @staticmethod
@@ -8348,6 +8892,7 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalFloat64.check_lower(value.min)
         _UniffiFfiConverterOptionalFloat64.check_lower(value.max)
         _UniffiFfiConverterOptionalString.check_lower(value.url)
+        _UniffiFfiConverterOptionalTypeElementFrame.check_lower(value.screenshot_frame)
 
     @staticmethod
     def write(value, buf):
@@ -8370,6 +8915,7 @@ class _UniffiFfiConverterTypeWindowElement(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalFloat64.write(value.min, buf)
         _UniffiFfiConverterOptionalFloat64.write(value.max, buf)
         _UniffiFfiConverterOptionalString.write(value.url, buf)
+        _UniffiFfiConverterOptionalTypeElementFrame.write(value.screenshot_frame, buf)
 
 @dataclass
 class WindowObservation:
@@ -8593,9 +9139,34 @@ class _UniffiFfiConverterSequenceTypeSnapshotImage(_UniffiConverterRustBuffer):
             _UniffiFfiConverterTypeSnapshotImage.read(buf) for i in range(count)
         ]
 
+class _UniffiFfiConverterOptionalTypeCaptureEvidence(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeCaptureEvidence.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeCaptureEvidence.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeCaptureEvidence.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 @dataclass
 class WindowStateOutput:
-    def __init__(self, *, pid:int, window_id:int, snapshot_id:typing.Optional[str], app_name:typing.Optional[str], window_title:typing.Optional[str], tree_markdown:typing.Optional[str], elements:typing.Optional[typing.List[WindowElement]], observations:typing.Optional[typing.List[WindowObservation]], observations_truncated:typing.Optional[bool], element_count:typing.Optional[int], total_element_count:typing.Optional[int], returned_element_count:typing.Optional[int], filtered_element_count:typing.Optional[int], elements_complete:typing.Optional[bool], degraded:typing.Optional[bool], degraded_reason:typing.Optional[str], truncated:typing.Optional[bool], truncation_reason:typing.Optional[str], truncation_hint:typing.Optional[str], tree_format:typing.Optional[str], since:typing.Optional[str], since_status:typing.Optional[str], tree_diff:typing.Optional[str], screenshot_width:typing.Optional[int], screenshot_height:typing.Optional[int], screenshot_scale:typing.Optional[float], screenshot_mime_type:typing.Optional[str], screenshot_file_path:typing.Optional[str], screenshot_frame_valid:typing.Optional[bool], window_bounds:typing.Optional[WindowBounds], images:typing.List[SnapshotImage]):
+    def __init__(self, *, pid:int, window_id:int, snapshot_id:typing.Optional[str], app_name:typing.Optional[str], window_title:typing.Optional[str], tree_markdown:typing.Optional[str], elements:typing.Optional[typing.List[WindowElement]], observations:typing.Optional[typing.List[WindowObservation]], observations_truncated:typing.Optional[bool], element_count:typing.Optional[int], total_element_count:typing.Optional[int], returned_element_count:typing.Optional[int], filtered_element_count:typing.Optional[int], elements_complete:typing.Optional[bool], degraded:typing.Optional[bool], degraded_reason:typing.Optional[str], truncated:typing.Optional[bool], truncation_reason:typing.Optional[str], truncation_hint:typing.Optional[str], tree_format:typing.Optional[str], since:typing.Optional[str], since_status:typing.Optional[str], tree_diff:typing.Optional[str], screenshot_width:typing.Optional[int], screenshot_height:typing.Optional[int], screenshot_scale:typing.Optional[float], screenshot_mime_type:typing.Optional[str], screenshot_file_path:typing.Optional[str], screenshot_frame_valid:typing.Optional[bool], window_bounds:typing.Optional[WindowBounds], images:typing.List[SnapshotImage], capture_id:typing.Optional[str] = _DEFAULT, capture_provenance:typing.Optional[CaptureEvidence] = _DEFAULT, screenshot_error:typing.Optional[str] = _DEFAULT, frame_suppressed_reason:typing.Optional[str] = _DEFAULT, geometry_status:typing.Optional[str] = _DEFAULT):
         self.pid = pid
         self.window_id = window_id
         self.snapshot_id = snapshot_id
@@ -8627,12 +9198,32 @@ class WindowStateOutput:
         self.screenshot_frame_valid = screenshot_frame_valid
         self.window_bounds = window_bounds
         self.images = images
+        if capture_id is _DEFAULT:
+            self.capture_id = None
+        else:
+            self.capture_id = capture_id
+        if capture_provenance is _DEFAULT:
+            self.capture_provenance = None
+        else:
+            self.capture_provenance = capture_provenance
+        if screenshot_error is _DEFAULT:
+            self.screenshot_error = None
+        else:
+            self.screenshot_error = screenshot_error
+        if frame_suppressed_reason is _DEFAULT:
+            self.frame_suppressed_reason = None
+        else:
+            self.frame_suppressed_reason = frame_suppressed_reason
+        if geometry_status is _DEFAULT:
+            self.geometry_status = None
+        else:
+            self.geometry_status = geometry_status
 
 
 
 
     def __str__(self):
-        return "WindowStateOutput(pid={}, window_id={}, snapshot_id={}, app_name={}, window_title={}, tree_markdown={}, elements={}, observations={}, observations_truncated={}, element_count={}, total_element_count={}, returned_element_count={}, filtered_element_count={}, elements_complete={}, degraded={}, degraded_reason={}, truncated={}, truncation_reason={}, truncation_hint={}, tree_format={}, since={}, since_status={}, tree_diff={}, screenshot_width={}, screenshot_height={}, screenshot_scale={}, screenshot_mime_type={}, screenshot_file_path={}, screenshot_frame_valid={}, window_bounds={}, images={})".format(self.pid, self.window_id, self.snapshot_id, self.app_name, self.window_title, self.tree_markdown, self.elements, self.observations, self.observations_truncated, self.element_count, self.total_element_count, self.returned_element_count, self.filtered_element_count, self.elements_complete, self.degraded, self.degraded_reason, self.truncated, self.truncation_reason, self.truncation_hint, self.tree_format, self.since, self.since_status, self.tree_diff, self.screenshot_width, self.screenshot_height, self.screenshot_scale, self.screenshot_mime_type, self.screenshot_file_path, self.screenshot_frame_valid, self.window_bounds, self.images)
+        return "WindowStateOutput(pid={}, window_id={}, snapshot_id={}, app_name={}, window_title={}, tree_markdown={}, elements={}, observations={}, observations_truncated={}, element_count={}, total_element_count={}, returned_element_count={}, filtered_element_count={}, elements_complete={}, degraded={}, degraded_reason={}, truncated={}, truncation_reason={}, truncation_hint={}, tree_format={}, since={}, since_status={}, tree_diff={}, screenshot_width={}, screenshot_height={}, screenshot_scale={}, screenshot_mime_type={}, screenshot_file_path={}, screenshot_frame_valid={}, window_bounds={}, images={}, capture_id={}, capture_provenance={}, screenshot_error={}, frame_suppressed_reason={}, geometry_status={})".format(self.pid, self.window_id, self.snapshot_id, self.app_name, self.window_title, self.tree_markdown, self.elements, self.observations, self.observations_truncated, self.element_count, self.total_element_count, self.returned_element_count, self.filtered_element_count, self.elements_complete, self.degraded, self.degraded_reason, self.truncated, self.truncation_reason, self.truncation_hint, self.tree_format, self.since, self.since_status, self.tree_diff, self.screenshot_width, self.screenshot_height, self.screenshot_scale, self.screenshot_mime_type, self.screenshot_file_path, self.screenshot_frame_valid, self.window_bounds, self.images, self.capture_id, self.capture_provenance, self.screenshot_error, self.frame_suppressed_reason, self.geometry_status)
     def __eq__(self, other):
         if self.pid != other.pid:
             return False
@@ -8696,6 +9287,16 @@ class WindowStateOutput:
             return False
         if self.images != other.images:
             return False
+        if self.capture_id != other.capture_id:
+            return False
+        if self.capture_provenance != other.capture_provenance:
+            return False
+        if self.screenshot_error != other.screenshot_error:
+            return False
+        if self.frame_suppressed_reason != other.frame_suppressed_reason:
+            return False
+        if self.geometry_status != other.geometry_status:
+            return False
         return True
 
 class _UniffiFfiConverterTypeWindowStateOutput(_UniffiConverterRustBuffer):
@@ -8733,6 +9334,11 @@ class _UniffiFfiConverterTypeWindowStateOutput(_UniffiConverterRustBuffer):
             screenshot_frame_valid=_UniffiFfiConverterOptionalBoolean.read(buf),
             window_bounds=_UniffiFfiConverterOptionalTypeWindowBounds.read(buf),
             images=_UniffiFfiConverterSequenceTypeSnapshotImage.read(buf),
+            capture_id=_UniffiFfiConverterOptionalString.read(buf),
+            capture_provenance=_UniffiFfiConverterOptionalTypeCaptureEvidence.read(buf),
+            screenshot_error=_UniffiFfiConverterOptionalString.read(buf),
+            frame_suppressed_reason=_UniffiFfiConverterOptionalString.read(buf),
+            geometry_status=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
@@ -8768,6 +9374,11 @@ class _UniffiFfiConverterTypeWindowStateOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalBoolean.check_lower(value.screenshot_frame_valid)
         _UniffiFfiConverterOptionalTypeWindowBounds.check_lower(value.window_bounds)
         _UniffiFfiConverterSequenceTypeSnapshotImage.check_lower(value.images)
+        _UniffiFfiConverterOptionalString.check_lower(value.capture_id)
+        _UniffiFfiConverterOptionalTypeCaptureEvidence.check_lower(value.capture_provenance)
+        _UniffiFfiConverterOptionalString.check_lower(value.screenshot_error)
+        _UniffiFfiConverterOptionalString.check_lower(value.frame_suppressed_reason)
+        _UniffiFfiConverterOptionalString.check_lower(value.geometry_status)
 
     @staticmethod
     def write(value, buf):
@@ -8802,6 +9413,134 @@ class _UniffiFfiConverterTypeWindowStateOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalBoolean.write(value.screenshot_frame_valid, buf)
         _UniffiFfiConverterOptionalTypeWindowBounds.write(value.window_bounds, buf)
         _UniffiFfiConverterSequenceTypeSnapshotImage.write(value.images, buf)
+        _UniffiFfiConverterOptionalString.write(value.capture_id, buf)
+        _UniffiFfiConverterOptionalTypeCaptureEvidence.write(value.capture_provenance, buf)
+        _UniffiFfiConverterOptionalString.write(value.screenshot_error, buf)
+        _UniffiFfiConverterOptionalString.write(value.frame_suppressed_reason, buf)
+        _UniffiFfiConverterOptionalString.write(value.geometry_status, buf)
+
+@dataclass
+class ZoomInput:
+    def __init__(self, *, window_id:int, x1:float, y1:float, x2:float, y2:float, pid:typing.Optional[int] = _DEFAULT):
+        self.window_id = window_id
+        self.x1 = x1
+        self.y1 = y1
+        self.x2 = x2
+        self.y2 = y2
+        if pid is _DEFAULT:
+            self.pid = None
+        else:
+            self.pid = pid
+
+
+
+
+    def __str__(self):
+        return "ZoomInput(window_id={}, x1={}, y1={}, x2={}, y2={}, pid={})".format(self.window_id, self.x1, self.y1, self.x2, self.y2, self.pid)
+    def __eq__(self, other):
+        if self.window_id != other.window_id:
+            return False
+        if self.x1 != other.x1:
+            return False
+        if self.y1 != other.y1:
+            return False
+        if self.x2 != other.x2:
+            return False
+        if self.y2 != other.y2:
+            return False
+        if self.pid != other.pid:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeZoomInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ZoomInput(
+            window_id=_UniffiFfiConverterUInt64.read(buf),
+            x1=_UniffiFfiConverterFloat64.read(buf),
+            y1=_UniffiFfiConverterFloat64.read(buf),
+            x2=_UniffiFfiConverterFloat64.read(buf),
+            y2=_UniffiFfiConverterFloat64.read(buf),
+            pid=_UniffiFfiConverterOptionalUInt32.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterUInt64.check_lower(value.window_id)
+        _UniffiFfiConverterFloat64.check_lower(value.x1)
+        _UniffiFfiConverterFloat64.check_lower(value.y1)
+        _UniffiFfiConverterFloat64.check_lower(value.x2)
+        _UniffiFfiConverterFloat64.check_lower(value.y2)
+        _UniffiFfiConverterOptionalUInt32.check_lower(value.pid)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterUInt64.write(value.window_id, buf)
+        _UniffiFfiConverterFloat64.write(value.x1, buf)
+        _UniffiFfiConverterFloat64.write(value.y1, buf)
+        _UniffiFfiConverterFloat64.write(value.x2, buf)
+        _UniffiFfiConverterFloat64.write(value.y2, buf)
+        _UniffiFfiConverterOptionalUInt32.write(value.pid, buf)
+
+@dataclass
+class ZoomOutput:
+    def __init__(self, *, width:int, height:int, format:str, mime_type:typing.Optional[str] = _DEFAULT, capture_provenance:typing.Optional[CaptureEvidence] = _DEFAULT):
+        self.width = width
+        self.height = height
+        self.format = format
+        if mime_type is _DEFAULT:
+            self.mime_type = None
+        else:
+            self.mime_type = mime_type
+        if capture_provenance is _DEFAULT:
+            self.capture_provenance = None
+        else:
+            self.capture_provenance = capture_provenance
+
+
+
+
+    def __str__(self):
+        return "ZoomOutput(width={}, height={}, format={}, mime_type={}, capture_provenance={})".format(self.width, self.height, self.format, self.mime_type, self.capture_provenance)
+    def __eq__(self, other):
+        if self.width != other.width:
+            return False
+        if self.height != other.height:
+            return False
+        if self.format != other.format:
+            return False
+        if self.mime_type != other.mime_type:
+            return False
+        if self.capture_provenance != other.capture_provenance:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeZoomOutput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ZoomOutput(
+            width=_UniffiFfiConverterUInt32.read(buf),
+            height=_UniffiFfiConverterUInt32.read(buf),
+            format=_UniffiFfiConverterString.read(buf),
+            mime_type=_UniffiFfiConverterOptionalString.read(buf),
+            capture_provenance=_UniffiFfiConverterOptionalTypeCaptureEvidence.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterUInt32.check_lower(value.width)
+        _UniffiFfiConverterUInt32.check_lower(value.height)
+        _UniffiFfiConverterString.check_lower(value.format)
+        _UniffiFfiConverterOptionalString.check_lower(value.mime_type)
+        _UniffiFfiConverterOptionalTypeCaptureEvidence.check_lower(value.capture_provenance)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterUInt32.write(value.width, buf)
+        _UniffiFfiConverterUInt32.write(value.height, buf)
+        _UniffiFfiConverterString.write(value.format, buf)
+        _UniffiFfiConverterOptionalString.write(value.mime_type, buf)
+        _UniffiFfiConverterOptionalTypeCaptureEvidence.write(value.capture_provenance, buf)
 
 
 
@@ -8902,6 +9641,11 @@ __all__ = [
     "ActionResult",
     "AppInfo",
     "BoundsExpectation",
+    "SessionSummary",
+    "OperationStatus",
+    "HelperStatus",
+    "CapabilityReport",
+    "CaptureEvidence",
     "ClickInput",
     "ClipboardReadInput",
     "ClipboardReadOutput",
@@ -8924,6 +9668,7 @@ __all__ = [
     "ElementPredicate",
     "EndSessionInput",
     "EndSessionOutput",
+    "FrameOrigin",
     "GetAgentCursorStateInput",
     "GetAgentCursorStateOutput",
     "GetCursorPositionInput",
@@ -8932,6 +9677,7 @@ __all__ = [
     "GetSessionInput",
     "GetWindowStateInput",
     "HotkeyInput",
+    "InventoryStatus",
     "InvokeMenuInput",
     "ListAppsInput",
     "ListAppsOutput",
@@ -8955,6 +9701,7 @@ __all__ = [
     "ParseVisualRegionsOutput",
     "PredicateOutcome",
     "PressKeyInput",
+    "ScreenMonitor",
     "ScrollInput",
     "SessionStateOutput",
     "SetAgentCursorBadgeInput",
@@ -8978,4 +9725,6 @@ __all__ = [
     "WindowElement",
     "WindowObservation",
     "WindowStateOutput",
+    "ZoomInput",
+    "ZoomOutput",
 ]

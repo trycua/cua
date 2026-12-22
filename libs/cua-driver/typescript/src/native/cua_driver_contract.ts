@@ -764,6 +764,302 @@ const FfiConverterTypeBoundsExpectation = (() => {
     return new FFIConverter();
 })();
 
+/**
+ * Describes a desktop without exposing process IDs, paths or window titles.
+ */
+export type SessionSummary = {
+    backend: string,
+    attestation: string,
+    compositor?: string,
+    reason?: string
+}
+
+/**
+ * Generated factory for {@link SessionSummary} record objects.
+ */
+export const SessionSummary = (() => {
+    const defaults = () => ({
+        compositor: undefined,
+        reason: undefined
+    });
+    const create = (() => {
+        return uniffiCreateRecord<SessionSummary, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<SessionSummary>,
+    });
+})();
+
+const FfiConverterTypeSessionSummary = (() => {
+    type TypeName = SessionSummary;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                backend: FfiConverterString.read(from),
+                attestation: FfiConverterString.read(from),
+                compositor: FfiConverterOptionalString.read(from),
+                reason: FfiConverterOptionalString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.backend, into);
+            FfiConverterString.write(value.attestation, into);
+            FfiConverterOptionalString.write(value.compositor, into);
+            FfiConverterOptionalString.write(value.reason, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.backend) +
+             FfiConverterString.allocationSize(value.attestation) +
+             FfiConverterOptionalString.allocationSize(value.compositor) +
+             FfiConverterOptionalString.allocationSize(value.reason);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type OperationStatus = {
+    operation: string,
+    /**
+     * available, limited, consent_required, unavailable or untested.
+     */
+    state: string,
+    provider?: string,
+    reason?: string,
+    remedy?: string
+}
+
+/**
+ * Generated factory for {@link OperationStatus} record objects.
+ */
+export const OperationStatus = (() => {
+    const defaults = () => ({
+        provider: undefined,
+        reason: undefined,
+        remedy: undefined
+    });
+    const create = (() => {
+        return uniffiCreateRecord<OperationStatus, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<OperationStatus>,
+    });
+})();
+
+const FfiConverterTypeOperationStatus = (() => {
+    type TypeName = OperationStatus;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                operation: FfiConverterString.read(from),
+                state: FfiConverterString.read(from),
+                provider: FfiConverterOptionalString.read(from),
+                reason: FfiConverterOptionalString.read(from),
+                remedy: FfiConverterOptionalString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.operation, into);
+            FfiConverterString.write(value.state, into);
+            FfiConverterOptionalString.write(value.provider, into);
+            FfiConverterOptionalString.write(value.reason, into);
+            FfiConverterOptionalString.write(value.remedy, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.operation) +
+             FfiConverterString.allocationSize(value.state) +
+             FfiConverterOptionalString.allocationSize(value.provider) +
+             FfiConverterOptionalString.allocationSize(value.reason) +
+             FfiConverterOptionalString.allocationSize(value.remedy);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type HelperStatus = {
+    name: string,
+    /**
+     * Unknown facts are omitted. Only a verified helper can report running.
+     */
+    installed?: boolean,
+    running?: boolean,
+    protocol?: string,
+    required?: string
+}
+
+/**
+ * Generated factory for {@link HelperStatus} record objects.
+ */
+export const HelperStatus = (() => {
+    const defaults = () => ({
+        installed: undefined,
+        running: undefined,
+        protocol: undefined,
+        required: undefined
+    });
+    const create = (() => {
+        return uniffiCreateRecord<HelperStatus, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<HelperStatus>,
+    });
+})();
+
+const FfiConverterTypeHelperStatus = (() => {
+    type TypeName = HelperStatus;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                name: FfiConverterString.read(from),
+                installed: FfiConverterOptionalBoolean.read(from),
+                running: FfiConverterOptionalBoolean.read(from),
+                protocol: FfiConverterOptionalString.read(from),
+                required: FfiConverterOptionalString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.name, into);
+            FfiConverterOptionalBoolean.write(value.installed, into);
+            FfiConverterOptionalBoolean.write(value.running, into);
+            FfiConverterOptionalString.write(value.protocol, into);
+            FfiConverterOptionalString.write(value.required, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.name) +
+             FfiConverterOptionalBoolean.allocationSize(value.installed) +
+             FfiConverterOptionalBoolean.allocationSize(value.running) +
+             FfiConverterOptionalString.allocationSize(value.protocol) +
+             FfiConverterOptionalString.allocationSize(value.required);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type CapabilityReport = {
+    session: SessionSummary,
+    operations: Array<OperationStatus>,
+    buildFeatures: Array<string>,
+    helpers: Array<HelperStatus>
+}
+
+/**
+ * Generated factory for {@link CapabilityReport} record objects.
+ */
+export const CapabilityReport = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<CapabilityReport, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<CapabilityReport>,
+    });
+})();
+
+const FfiConverterTypeCapabilityReport = (() => {
+    type TypeName = CapabilityReport;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                session: FfiConverterTypeSessionSummary.read(from),
+                operations: FfiConverterSequenceTypeOperationStatus.read(from),
+                buildFeatures: FfiConverterSequenceString.read(from),
+                helpers: FfiConverterSequenceTypeHelperStatus.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterTypeSessionSummary.write(value.session, into);
+            FfiConverterSequenceTypeOperationStatus.write(value.operations, into);
+            FfiConverterSequenceString.write(value.buildFeatures, into);
+            FfiConverterSequenceTypeHelperStatus.write(value.helpers, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterTypeSessionSummary.allocationSize(value.session) +
+             FfiConverterSequenceTypeOperationStatus.allocationSize(value.operations) +
+             FfiConverterSequenceString.allocationSize(value.buildFeatures) +
+             FfiConverterSequenceTypeHelperStatus.allocationSize(value.helpers);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * The pixels returned by this observation. All names are open strings so
+ * a newer capture provider can be read by an older client.
+ */
+export type CaptureEvidence = {
+    /**
+     * `exact_window`, `verified_crop` or `display`.
+     */
+    scope: string,
+    provider: string,
+    /**
+     * Opaque layout identity. Compare for equality only.
+     */
+    layoutRevision?: string,
+    /**
+     * `excluded`, `may_be_included` or `unknown`.
+     */
+    agentOverlay?: string
+}
+
+/**
+ * Generated factory for {@link CaptureEvidence} record objects.
+ */
+export const CaptureEvidence = (() => {
+    const defaults = () => ({
+        layoutRevision: undefined,
+        agentOverlay: undefined
+    });
+    const create = (() => {
+        return uniffiCreateRecord<CaptureEvidence, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<CaptureEvidence>,
+    });
+})();
+
+const FfiConverterTypeCaptureEvidence = (() => {
+    type TypeName = CaptureEvidence;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                scope: FfiConverterString.read(from),
+                provider: FfiConverterString.read(from),
+                layoutRevision: FfiConverterOptionalString.read(from),
+                agentOverlay: FfiConverterOptionalString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.scope, into);
+            FfiConverterString.write(value.provider, into);
+            FfiConverterOptionalString.write(value.layoutRevision, into);
+            FfiConverterOptionalString.write(value.agentOverlay, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.scope) +
+             FfiConverterString.allocationSize(value.provider) +
+             FfiConverterOptionalString.allocationSize(value.layoutRevision) +
+             FfiConverterOptionalString.allocationSize(value.agentOverlay);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
 
 // Enum: ActionTarget
 export enum ActionTarget_Tags {
@@ -2691,6 +2987,52 @@ const FfiConverterTypeEndSessionOutput = (() => {
     return new FFIConverter();
 })();
 
+/**
+ * Top left of the delivered desktop frame in logical layout units.
+ */
+export type FrameOrigin = {
+    x: number,
+    y: number
+}
+
+/**
+ * Generated factory for {@link FrameOrigin} record objects.
+ */
+export const FrameOrigin = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<FrameOrigin, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<FrameOrigin>,
+    });
+})();
+
+const FfiConverterTypeFrameOrigin = (() => {
+    type TypeName = FrameOrigin;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                x: FfiConverterInt32.read(from),
+                y: FfiConverterInt32.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterInt32.write(value.x, into);
+            FfiConverterInt32.write(value.y, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterInt32.allocationSize(value.x) +
+             FfiConverterInt32.allocationSize(value.y);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
 export type GetAgentCursorStateInput = {
     /**
      * Public label of the session whose cursor to inspect.
@@ -3160,6 +3502,57 @@ const FfiConverterTypeHotkeyInput = (() => {
             return FfiConverterSequenceString.allocationSize(value.keys) +
              FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
              FfiConverterOptionalString.allocationSize(value.session);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type InventoryStatus = {
+    provider: string,
+    /**
+     * `complete` or `partial`. A failed provider returns a tool error.
+     */
+    completeness: string,
+    reason?: string
+}
+
+/**
+ * Generated factory for {@link InventoryStatus} record objects.
+ */
+export const InventoryStatus = (() => {
+    const defaults = () => ({
+        reason: undefined
+    });
+    const create = (() => {
+        return uniffiCreateRecord<InventoryStatus, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<InventoryStatus>,
+    });
+})();
+
+const FfiConverterTypeInventoryStatus = (() => {
+    type TypeName = InventoryStatus;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                provider: FfiConverterString.read(from),
+                completeness: FfiConverterString.read(from),
+                reason: FfiConverterOptionalString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.provider, into);
+            FfiConverterString.write(value.completeness, into);
+            FfiConverterOptionalString.write(value.reason, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.provider) +
+             FfiConverterString.allocationSize(value.completeness) +
+             FfiConverterOptionalString.allocationSize(value.reason);
 
         }
     };
@@ -3711,7 +4104,11 @@ export type WindowInfo = {
      * capture, but it is not one of the app's windows. Omitted for ordinary
      * windows.
      */
-    kind?: string
+    kind?: string,
+    /**
+     * `exact` or `unavailable`. Only exact bounds are usable for targeting.
+     */
+    geometryStatus?: string
 }
 
 /**
@@ -3719,7 +4116,8 @@ export type WindowInfo = {
  */
 export const WindowInfo = (() => {
     const defaults = () => ({
-        kind: undefined
+        kind: undefined,
+        geometryStatus: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<WindowInfo, ReturnType<typeof defaults>>(defaults);
@@ -3748,7 +4146,8 @@ const FfiConverterTypeWindowInfo = (() => {
                 currentSpaceId: FfiConverterOptionalUInt64.read(from),
                 onCurrentSpace: FfiConverterOptionalBoolean.read(from),
                 spaceIds: FfiConverterOptionalSequenceUInt64.read(from),
-                kind: FfiConverterOptionalString.read(from)
+                kind: FfiConverterOptionalString.read(from),
+                geometryStatus: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -3765,6 +4164,7 @@ const FfiConverterTypeWindowInfo = (() => {
             FfiConverterOptionalBoolean.write(value.onCurrentSpace, into);
             FfiConverterOptionalSequenceUInt64.write(value.spaceIds, into);
             FfiConverterOptionalString.write(value.kind, into);
+            FfiConverterOptionalString.write(value.geometryStatus, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterUInt64.allocationSize(value.windowId) +
@@ -3779,7 +4179,8 @@ const FfiConverterTypeWindowInfo = (() => {
              FfiConverterOptionalUInt64.allocationSize(value.currentSpaceId) +
              FfiConverterOptionalBoolean.allocationSize(value.onCurrentSpace) +
              FfiConverterOptionalSequenceUInt64.allocationSize(value.spaceIds) +
-             FfiConverterOptionalString.allocationSize(value.kind);
+             FfiConverterOptionalString.allocationSize(value.kind) +
+             FfiConverterOptionalString.allocationSize(value.geometryStatus);
 
         }
     };
@@ -3788,7 +4189,8 @@ const FfiConverterTypeWindowInfo = (() => {
 
 export type ListWindowsOutput = {
     windows: Array<WindowInfo>,
-    currentSpaceId?: bigint
+    currentSpaceId?: bigint,
+    inventory?: InventoryStatus
 }
 
 /**
@@ -3796,6 +4198,7 @@ export type ListWindowsOutput = {
  */
 export const ListWindowsOutput = (() => {
     const defaults = () => ({
+        inventory: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<ListWindowsOutput, ReturnType<typeof defaults>>(defaults);
@@ -3813,16 +4216,19 @@ const FfiConverterTypeListWindowsOutput = (() => {
         read(from: RustBuffer): TypeName {
             return {
                 windows: FfiConverterSequenceTypeWindowInfo.read(from),
-                currentSpaceId: FfiConverterOptionalUInt64.read(from)
+                currentSpaceId: FfiConverterOptionalUInt64.read(from),
+                inventory: FfiConverterOptionalTypeInventoryStatus.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterSequenceTypeWindowInfo.write(value.windows, into);
             FfiConverterOptionalUInt64.write(value.currentSpaceId, into);
+            FfiConverterOptionalTypeInventoryStatus.write(value.inventory, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterSequenceTypeWindowInfo.allocationSize(value.windows) +
-             FfiConverterOptionalUInt64.allocationSize(value.currentSpaceId);
+             FfiConverterOptionalUInt64.allocationSize(value.currentSpaceId) +
+             FfiConverterOptionalTypeInventoryStatus.allocationSize(value.inventory);
 
         }
     };
@@ -5022,6 +5428,74 @@ const FfiConverterTypePressKeyInput = (() => {
              FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
              FfiConverterOptionalString.allocationSize(value.session) +
              FfiConverterOptionalSequenceString.allocationSize(value.modifiers);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type ScreenMonitor = {
+    name: string,
+    width: number,
+    height: number,
+    scale: number,
+    powered: boolean,
+    /**
+     * Origin in the desktop frame. Off outputs have no frame coordinates.
+     */
+    frameX?: number,
+    frameY?: number
+}
+
+/**
+ * Generated factory for {@link ScreenMonitor} record objects.
+ */
+export const ScreenMonitor = (() => {
+    const defaults = () => ({
+        frameX: undefined,
+        frameY: undefined
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ScreenMonitor, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ScreenMonitor>,
+    });
+})();
+
+const FfiConverterTypeScreenMonitor = (() => {
+    type TypeName = ScreenMonitor;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                name: FfiConverterString.read(from),
+                width: FfiConverterUInt32.read(from),
+                height: FfiConverterUInt32.read(from),
+                scale: FfiConverterFloat64.read(from),
+                powered: FfiConverterBool.read(from),
+                frameX: FfiConverterOptionalInt32.read(from),
+                frameY: FfiConverterOptionalInt32.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.name, into);
+            FfiConverterUInt32.write(value.width, into);
+            FfiConverterUInt32.write(value.height, into);
+            FfiConverterFloat64.write(value.scale, into);
+            FfiConverterBool.write(value.powered, into);
+            FfiConverterOptionalInt32.write(value.frameX, into);
+            FfiConverterOptionalInt32.write(value.frameY, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.name) +
+             FfiConverterUInt32.allocationSize(value.width) +
+             FfiConverterUInt32.allocationSize(value.height) +
+             FfiConverterFloat64.allocationSize(value.scale) +
+             FfiConverterBool.allocationSize(value.powered) +
+             FfiConverterOptionalInt32.allocationSize(value.frameX) +
+             FfiConverterOptionalInt32.allocationSize(value.frameY);
 
         }
     };
@@ -6393,7 +6867,11 @@ export type WindowElement = {
      * macOS only, from `AXURL`: a link's navigation target, or a web
      * area's document URL. Windows and Linux omit this.
      */
-    url?: string
+    url?: string,
+    /**
+     * Window-local pixels of the delivered image, after any downscaling.
+     */
+    screenshotFrame?: ElementFrame
 }
 
 /**
@@ -6401,6 +6879,7 @@ export type WindowElement = {
  */
 export const WindowElement = (() => {
     const defaults = () => ({
+        screenshotFrame: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<WindowElement, ReturnType<typeof defaults>>(defaults);
@@ -6435,7 +6914,8 @@ const FfiConverterTypeWindowElement = (() => {
                 frame: FfiConverterOptionalTypeElementFrame.read(from),
                 min: FfiConverterOptionalFloat64.read(from),
                 max: FfiConverterOptionalFloat64.read(from),
-                url: FfiConverterOptionalString.read(from)
+                url: FfiConverterOptionalString.read(from),
+                screenshotFrame: FfiConverterOptionalTypeElementFrame.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -6458,6 +6938,7 @@ const FfiConverterTypeWindowElement = (() => {
             FfiConverterOptionalFloat64.write(value.min, into);
             FfiConverterOptionalFloat64.write(value.max, into);
             FfiConverterOptionalString.write(value.url, into);
+            FfiConverterOptionalTypeElementFrame.write(value.screenshotFrame, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterUInt64.allocationSize(value.elementIndex) +
@@ -6478,7 +6959,8 @@ const FfiConverterTypeWindowElement = (() => {
              FfiConverterOptionalTypeElementFrame.allocationSize(value.frame) +
              FfiConverterOptionalFloat64.allocationSize(value.min) +
              FfiConverterOptionalFloat64.allocationSize(value.max) +
-             FfiConverterOptionalString.allocationSize(value.url);
+             FfiConverterOptionalString.allocationSize(value.url) +
+             FfiConverterOptionalTypeElementFrame.allocationSize(value.screenshotFrame);
 
         }
     };
@@ -6621,7 +7103,19 @@ export type WindowStateOutput = {
     /**
      * Image content belongs to the MCP envelope, never structuredContent.
      */
-    images: Array<SnapshotImage>
+    images: Array<SnapshotImage>,
+    /**
+     * Opaque action binding for the delivered image. Absent for preview reads.
+     */
+    captureId?: string,
+    captureProvenance?: CaptureEvidence,
+    /**
+     * Stable refusal code on platforms with structured errors. Older
+     * producers may return a free-form explanation in its place.
+     */
+    screenshotError?: string,
+    frameSuppressedReason?: string,
+    geometryStatus?: string
 }
 
 /**
@@ -6629,6 +7123,11 @@ export type WindowStateOutput = {
  */
 export const WindowStateOutput = (() => {
     const defaults = () => ({
+        captureId: undefined,
+        captureProvenance: undefined,
+        screenshotError: undefined,
+        frameSuppressedReason: undefined,
+        geometryStatus: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<WindowStateOutput, ReturnType<typeof defaults>>(defaults);
@@ -6675,7 +7174,12 @@ const FfiConverterTypeWindowStateOutput = (() => {
                 screenshotFilePath: FfiConverterOptionalString.read(from),
                 screenshotFrameValid: FfiConverterOptionalBoolean.read(from),
                 windowBounds: FfiConverterOptionalTypeWindowBounds.read(from),
-                images: FfiConverterSequenceTypeSnapshotImage.read(from)
+                images: FfiConverterSequenceTypeSnapshotImage.read(from),
+                captureId: FfiConverterOptionalString.read(from),
+                captureProvenance: FfiConverterOptionalTypeCaptureEvidence.read(from),
+                screenshotError: FfiConverterOptionalString.read(from),
+                frameSuppressedReason: FfiConverterOptionalString.read(from),
+                geometryStatus: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -6710,6 +7214,11 @@ const FfiConverterTypeWindowStateOutput = (() => {
             FfiConverterOptionalBoolean.write(value.screenshotFrameValid, into);
             FfiConverterOptionalTypeWindowBounds.write(value.windowBounds, into);
             FfiConverterSequenceTypeSnapshotImage.write(value.images, into);
+            FfiConverterOptionalString.write(value.captureId, into);
+            FfiConverterOptionalTypeCaptureEvidence.write(value.captureProvenance, into);
+            FfiConverterOptionalString.write(value.screenshotError, into);
+            FfiConverterOptionalString.write(value.frameSuppressedReason, into);
+            FfiConverterOptionalString.write(value.geometryStatus, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterUInt32.allocationSize(value.pid) +
@@ -6742,7 +7251,129 @@ const FfiConverterTypeWindowStateOutput = (() => {
              FfiConverterOptionalString.allocationSize(value.screenshotFilePath) +
              FfiConverterOptionalBoolean.allocationSize(value.screenshotFrameValid) +
              FfiConverterOptionalTypeWindowBounds.allocationSize(value.windowBounds) +
-             FfiConverterSequenceTypeSnapshotImage.allocationSize(value.images);
+             FfiConverterSequenceTypeSnapshotImage.allocationSize(value.images) +
+             FfiConverterOptionalString.allocationSize(value.captureId) +
+             FfiConverterOptionalTypeCaptureEvidence.allocationSize(value.captureProvenance) +
+             FfiConverterOptionalString.allocationSize(value.screenshotError) +
+             FfiConverterOptionalString.allocationSize(value.frameSuppressedReason) +
+             FfiConverterOptionalString.allocationSize(value.geometryStatus);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type ZoomInput = {
+    windowId: bigint,
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    pid?: number
+}
+
+/**
+ * Generated factory for {@link ZoomInput} record objects.
+ */
+export const ZoomInput = (() => {
+    const defaults = () => ({
+        pid: undefined
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ZoomInput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ZoomInput>,
+    });
+})();
+
+const FfiConverterTypeZoomInput = (() => {
+    type TypeName = ZoomInput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                windowId: FfiConverterUInt64.read(from),
+                x1: FfiConverterFloat64.read(from),
+                y1: FfiConverterFloat64.read(from),
+                x2: FfiConverterFloat64.read(from),
+                y2: FfiConverterFloat64.read(from),
+                pid: FfiConverterOptionalUInt32.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterUInt64.write(value.windowId, into);
+            FfiConverterFloat64.write(value.x1, into);
+            FfiConverterFloat64.write(value.y1, into);
+            FfiConverterFloat64.write(value.x2, into);
+            FfiConverterFloat64.write(value.y2, into);
+            FfiConverterOptionalUInt32.write(value.pid, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterUInt64.allocationSize(value.windowId) +
+             FfiConverterFloat64.allocationSize(value.x1) +
+             FfiConverterFloat64.allocationSize(value.y1) +
+             FfiConverterFloat64.allocationSize(value.x2) +
+             FfiConverterFloat64.allocationSize(value.y2) +
+             FfiConverterOptionalUInt32.allocationSize(value.pid);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type ZoomOutput = {
+    width: number,
+    height: number,
+    format: string,
+    mimeType?: string,
+    captureProvenance?: CaptureEvidence
+}
+
+/**
+ * Generated factory for {@link ZoomOutput} record objects.
+ */
+export const ZoomOutput = (() => {
+    const defaults = () => ({
+        mimeType: undefined,
+        captureProvenance: undefined
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ZoomOutput, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ZoomOutput>,
+    });
+})();
+
+const FfiConverterTypeZoomOutput = (() => {
+    type TypeName = ZoomOutput;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                width: FfiConverterUInt32.read(from),
+                height: FfiConverterUInt32.read(from),
+                format: FfiConverterString.read(from),
+                mimeType: FfiConverterOptionalString.read(from),
+                captureProvenance: FfiConverterOptionalTypeCaptureEvidence.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterUInt32.write(value.width, into);
+            FfiConverterUInt32.write(value.height, into);
+            FfiConverterString.write(value.format, into);
+            FfiConverterOptionalString.write(value.mimeType, into);
+            FfiConverterOptionalTypeCaptureEvidence.write(value.captureProvenance, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterUInt32.allocationSize(value.width) +
+             FfiConverterUInt32.allocationSize(value.height) +
+             FfiConverterString.allocationSize(value.format) +
+             FfiConverterOptionalString.allocationSize(value.mimeType) +
+             FfiConverterOptionalTypeCaptureEvidence.allocationSize(value.captureProvenance);
 
         }
     };
@@ -6811,14 +7442,20 @@ const FfiConverterOptionalTypeActionNextCall = new FfiConverterOptional(FfiConve
 // FfiConverter for number | undefined
 const FfiConverterOptionalFloat64 = new FfiConverterOptional(FfiConverterFloat64);
 
-// FfiConverter for ClickButton | undefined
-const FfiConverterOptionalTypeClickButton = new FfiConverterOptional(FfiConverterTypeClickButton);
+// FfiConverter for Array<OperationStatus>
+const FfiConverterSequenceTypeOperationStatus = new FfiConverterArray(FfiConverterTypeOperationStatus);
 
 // FfiConverter for Array<string>
 const FfiConverterSequenceString = new FfiConverterArray(FfiConverterString);
 
 // FfiConverter for boolean | undefined
 const FfiConverterOptionalBoolean = new FfiConverterOptional(FfiConverterBool);
+
+// FfiConverter for Array<HelperStatus>
+const FfiConverterSequenceTypeHelperStatus = new FfiConverterArray(FfiConverterTypeHelperStatus);
+
+// FfiConverter for ClickButton | undefined
+const FfiConverterOptionalTypeClickButton = new FfiConverterOptional(FfiConverterTypeClickButton);
 
 // FfiConverter for CursorEffectSetting | undefined
 const FfiConverterOptionalTypeCursorEffectSetting = new FfiConverterOptional(FfiConverterTypeCursorEffectSetting);
@@ -6873,6 +7510,9 @@ const FfiConverterOptionalSequenceUInt64 = new FfiConverterOptional(FfiConverter
 
 // FfiConverter for Array<WindowInfo>
 const FfiConverterSequenceTypeWindowInfo = new FfiConverterArray(FfiConverterTypeWindowInfo);
+
+// FfiConverter for InventoryStatus | undefined
+const FfiConverterOptionalTypeInventoryStatus = new FfiConverterOptional(FfiConverterTypeInventoryStatus);
 
 // FfiConverter for Array<VisualRegionKind>
 const FfiConverterSequenceTypeVisualRegionKind = new FfiConverterArray(FfiConverterTypeVisualRegionKind);
@@ -6943,6 +7583,9 @@ const FfiConverterOptionalTypeWindowBounds = new FfiConverterOptional(FfiConvert
 // FfiConverter for Array<SnapshotImage>
 const FfiConverterSequenceTypeSnapshotImage = new FfiConverterArray(FfiConverterTypeSnapshotImage);
 
+// FfiConverter for CaptureEvidence | undefined
+const FfiConverterOptionalTypeCaptureEvidence = new FfiConverterOptional(FfiConverterTypeCaptureEvidence);
+
 
 /**
  * This should be called before anything else.
@@ -6984,6 +7627,8 @@ export default Object.freeze({
     FfiConverterTypeActionTarget,
     FfiConverterTypeAppInfo,
     FfiConverterTypeBoundsExpectation,
+    FfiConverterTypeCapabilityReport,
+    FfiConverterTypeCaptureEvidence,
     FfiConverterTypeClickButton,
     FfiConverterTypeClickInput,
     FfiConverterTypeClickPosition,
@@ -7013,6 +7658,7 @@ export default Object.freeze({
     FfiConverterTypeElementSelector,
     FfiConverterTypeEndSessionInput,
     FfiConverterTypeEndSessionOutput,
+    FfiConverterTypeFrameOrigin,
     FfiConverterTypeGetAgentCursorStateInput,
     FfiConverterTypeGetAgentCursorStateOutput,
     FfiConverterTypeGetCursorPositionInput,
@@ -7020,8 +7666,10 @@ export default Object.freeze({
     FfiConverterTypeGetScreenSizeInput,
     FfiConverterTypeGetSessionInput,
     FfiConverterTypeGetWindowStateInput,
+    FfiConverterTypeHelperStatus,
     FfiConverterTypeHotkeyInput,
     FfiConverterTypeInputDeliveryMode,
+    FfiConverterTypeInventoryStatus,
     FfiConverterTypeInvokeMenuInput,
     FfiConverterTypeListAppsInput,
     FfiConverterTypeListAppsOutput,
@@ -7030,12 +7678,14 @@ export default Object.freeze({
     FfiConverterTypeListWindowsInput,
     FfiConverterTypeListWindowsOutput,
     FfiConverterTypeMoveCursorInput,
+    FfiConverterTypeOperationStatus,
     FfiConverterTypeParseVisualRegionsInput,
     FfiConverterTypeParseVisualRegionsOptions,
     FfiConverterTypeParseVisualRegionsOutput,
     FfiConverterTypePlatform,
     FfiConverterTypePredicateOutcome,
     FfiConverterTypePressKeyInput,
+    FfiConverterTypeScreenMonitor,
     FfiConverterTypeScrollBy,
     FfiConverterTypeScrollDirection,
     FfiConverterTypeScrollInput,
@@ -7043,6 +7693,7 @@ export default Object.freeze({
     FfiConverterTypeSessionLifecycleState,
     FfiConverterTypeSessionOutput,
     FfiConverterTypeSessionStateOutput,
+    FfiConverterTypeSessionSummary,
     FfiConverterTypeSessionTransportOutput,
     FfiConverterTypeSetAgentCursorBadgeInput,
     FfiConverterTypeSetAgentCursorBadgeOutput,
@@ -7080,5 +7731,7 @@ export default Object.freeze({
     FfiConverterTypeWindowObservation,
     FfiConverterTypeWindowPredicate,
     FfiConverterTypeWindowStateOutput,
+    FfiConverterTypeZoomInput,
+    FfiConverterTypeZoomOutput,
   }
 });

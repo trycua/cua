@@ -835,6 +835,13 @@ impl Tool for GetWindowStateTool {
                             "window_id={hwnd} pid={pid} size={w}x{h} screenshot written to {fp}"
                         )));
                     }
+                    // A composited screen-region fallback has weaker evidence.
+                    // Preserve screenshot_composited without labeling it an exact copy.
+                    if !composited {
+                        structured["capture_provenance"] = json!(
+                            cua_driver_contract::CaptureEvidence::exact_window("win32_window")
+                        );
+                    }
                     structured["screenshot_width"] = json!(w);
                     structured["screenshot_height"] = json!(h);
                     structured["screenshot_frame_valid"] = json!(frame.is_some());
@@ -876,6 +883,11 @@ impl Tool for GetWindowStateTool {
                     }
                     let (x, y, w, h) = frame.map_or((*x, *y, *w, *h), |crop| {
                         (crop.left, crop.top, crop.width, crop.height)
+                    });
+                    structured["geometry_status"] = json!(if w > 0 && h > 0 {
+                        "exact"
+                    } else {
+                        "unavailable"
                     });
                     structured["window_bounds"] =
                         json!({ "x": x, "y": y, "width": w, "height": h });

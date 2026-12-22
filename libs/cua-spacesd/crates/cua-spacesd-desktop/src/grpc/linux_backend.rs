@@ -664,7 +664,7 @@ impl DesktopBackend for LinuxBackend {
                 if node.enabled == Some(true) {
                     states.push("enabled".to_owned());
                 }
-                if node.checked == Some(true) {
+                if node.checked.and_then(|checked| checked.as_bool()) == Some(true) {
                     states.push("checked".to_owned());
                 }
                 if node.selected == Some(true) {

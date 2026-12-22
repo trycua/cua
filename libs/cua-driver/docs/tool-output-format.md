@@ -77,7 +77,7 @@ several labels in one form. Linux omits it.
 
 Rows in `elements` may also carry `checked` (`true`, `false`, or `"mixed"`) and
 `expanded` (`true` or `false`). Both fields are omitted when the platform does
-not expose the state or the control is not checkable or expandable — absence
+not expose the state or the control is not checkable or expandable; absence
 never means `false`. On Linux, `checked` comes from AT-SPI `CHECKED` and
 `INDETERMINATE` on `CHECKABLE` controls, `expanded` comes from `EXPANDED` only
 when `EXPANDABLE`, and checkboxes no longer copy `CHECKED` into `selected`.

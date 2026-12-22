@@ -26,6 +26,10 @@ use atspi::{CoordType, Interface, State, StateSet};
 use atspi_connection::AccessibilityConnection;
 
 use super::{AtspiIdentity, AtspiNode};
+use crate::type_text_readback::{
+    poll_readback, readback_text_range, ReadbackValue, ReadbackVerdict, READBACK_POLL_INTERVAL,
+    READBACK_SETTLE_BUDGET,
+};
 
 pub mod hit;
 pub(crate) mod hit_test;
@@ -732,6 +736,7 @@ struct Visited<'a> {
     actions: Vec<String>,
     has_editable: bool,
     has_value: bool,
+    has_text: bool,
     has_component: bool,
     focused: bool,
     /// True when an ancestor is a web document (e.g. role "document web"),
@@ -760,6 +765,15 @@ struct Visited<'a> {
 pub struct ObjectRef {
     pub bus: String,
     pub path: String,
+}
+
+/// The exact accessible written by an AT-SPI text insert, together with the
+/// value read from it immediately before the write (when available within the
+/// pre-write reserve).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WrittenEditable {
+    pub object_ref: ObjectRef,
+    pub before: ReadbackValue,
 }
 
 /// Why a tree walk stopped before exhausting the application's tree.
@@ -3583,6 +3597,7 @@ async fn collect_visited_bounded_opts<'a>(
             actions,
             has_editable,
             has_value,
+            has_text,
             has_component,
             focused,
             in_web_doc,
@@ -4902,17 +4917,27 @@ fn pick_editable_index(
 }
 
 /// Try to write `text` into the best editable node in `visited` via AT-SPI
-/// EditableText. Returns `Ok(true)` if the write landed,
-/// `Ok(false)` if no editable was found / the EditableText write was rejected.
-async fn write_into_editable(visited: &[Visited<'_>], complete: bool, text: &str) -> Result<bool> {
+/// EditableText. Returns `Ok(Some(written))` when the toolkit accepted the
+/// write (carrying the target `ObjectRef` and its pre-write snapshot), or
+/// `Ok(None)` if no editable was found / the EditableText write was rejected.
+async fn write_into_editable(
+    conn: &AccessibilityConnection,
+    visited: &[Visited<'_>],
+    complete: bool,
+    text: &str,
+) -> Result<Option<WrittenEditable>> {
     let target = match pick_editable(visited, complete) {
         Some(t) => t,
-        None => return Ok(false),
+        None => return Ok(None),
     };
-    write_into_editable_target(target, text).await
+    write_into_editable_target(conn, target, text).await
 }
 
-async fn write_into_editable_target(target: &Visited<'_>, text: &str) -> Result<bool> {
+async fn write_into_editable_target(
+    conn: &AccessibilityConnection,
+    target: &Visited<'_>,
+    text: &str,
+) -> Result<Option<WrittenEditable>> {
     dlog!(
         "insert target: role={:?} in_web_doc={} focused={} has_component={}",
         target.role,
@@ -4920,7 +4945,27 @@ async fn write_into_editable_target(target: &Visited<'_>, text: &str) -> Result<
         target.focused,
         target.has_component
     );
-    write_into_editable_acc(&target.acc, target.has_component, text).await
+    let before = read_before_write(
+        conn,
+        &target.acc,
+        &target.role,
+        ValueRead {
+            value: target.has_value,
+            text: target.has_text,
+            selection: false,
+            anchor_caret: true,
+        },
+        text,
+    )
+    .await;
+    if write_into_editable_acc(&target.acc, target.has_component, text).await? {
+        Ok(Some(WrittenEditable {
+            object_ref: target.object_ref.clone(),
+            before,
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 /// EditableText write against a bare accessible (from a cached snapshot ref or
@@ -5077,13 +5122,19 @@ async fn toolkit_of(acc: &AccessibleProxy<'_>) -> Option<String> {
 /// Write into the best editable exposed by the current AT-SPI tree without
 /// falling through to synthetic X11 input.
 pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
+    type_into_editable_target(pid, text).map(drop)
+}
+
+/// Like [`type_into_editable`], returning the exact accessible written and its
+/// pre-write snapshot so callers can verify read-back.
+pub(crate) fn type_into_editable_target(pid: u32, text: &str) -> Result<WrittenEditable> {
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
             let conn = shared_connection().await?;
             // Focused editable known from the event log: write there directly.
-            if let Some(true) = write_into_focused_editable(conn, pid, text).await? {
-                return Ok(());
+            if let Some(written) = write_into_focused_editable(conn, pid, text).await? {
+                return Ok(written);
             }
             let Collected {
                 visited,
@@ -5092,11 +5143,9 @@ pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
             } = walk_before_write(collect_visited_bounded(conn, pid, 0, None, None))
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            if write_into_editable(&visited, truncation.is_none(), text).await? {
-                Ok(())
-            } else {
-                Err(anyhow!("no writable AT-SPI element found for pid {pid}"))
-            }
+            write_into_editable(conn, &visited, truncation.is_none(), text)
+                .await?
+                .ok_or_else(|| anyhow!("no writable AT-SPI element found for pid {pid}"))
         },
         || Err(anyhow!("AT-SPI editable lookup timed out for pid {pid}")),
     )
@@ -5104,6 +5153,16 @@ pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
 
 /// Write into the exact indexed editable exposed by the caller's snapshot.
 pub fn type_into_editable_at(pid: u32, idx: usize, text: &str) -> Result<()> {
+    type_into_editable_at_target(pid, idx, text).map(drop)
+}
+
+/// Like [`type_into_editable_at`], returning the exact accessible written and
+/// its pre-write snapshot so callers can verify read-back.
+pub(crate) fn type_into_editable_at_target(
+    pid: u32,
+    idx: usize,
+    text: &str,
+) -> Result<WrittenEditable> {
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async {
@@ -5116,30 +5175,23 @@ pub fn type_into_editable_at(pid: u32, idx: usize, text: &str) -> Result<()> {
                 .filter(|node| is_indexable(node))
                 .nth(idx)
                 .ok_or_else(|| anyhow!("element {idx} not found (total: {})", visited.len()))?;
-            if write_into_editable_target(target, text).await? {
-                Ok(())
-            } else {
-                // GrabFocus can rebuild WebKitGTK's accessibility object. Walk
-                // the same index space again and retry only that exact element;
-                // never fall through to a different focused/first editable.
-                let refreshed = walk_before_write(collect_visited(conn, pid))
-                    .await?
-                    .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-                let refreshed_target = refreshed
-                    .iter()
-                    .filter(|node| is_indexable(node))
-                    .nth(idx)
-                    .ok_or_else(|| {
-                        anyhow!("element {idx} disappeared after AT-SPI focus refresh")
-                    })?;
-                if write_into_editable_target(refreshed_target, text).await? {
-                    Ok(())
-                } else {
-                    Err(anyhow!(
-                        "element {idx} is not writable through AT-SPI EditableText"
-                    ))
-                }
+            if let Some(written) = write_into_editable_target(conn, target, text).await? {
+                return Ok(written);
             }
+            // GrabFocus can rebuild WebKitGTK's accessibility object. Walk
+            // the same index space again and retry only that exact element;
+            // never fall through to a different focused/first editable.
+            let refreshed = walk_before_write(collect_visited(conn, pid))
+                .await?
+                .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
+            let refreshed_target = refreshed
+                .iter()
+                .filter(|node| is_indexable(node))
+                .nth(idx)
+                .ok_or_else(|| anyhow!("element {idx} disappeared after AT-SPI focus refresh"))?;
+            write_into_editable_target(conn, refreshed_target, text)
+                .await?
+                .ok_or_else(|| anyhow!("element {idx} is not writable through AT-SPI EditableText"))
         },
         || {
             Err(anyhow!(
@@ -5150,12 +5202,18 @@ pub fn type_into_editable_at(pid: u32, idx: usize, text: &str) -> Result<()> {
 }
 
 pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
+    insert_text_target(pid, text).map(|written| written.is_some())
+}
+
+/// Like [`insert_text`], returning the exact accessible written and its
+/// pre-write snapshot so callers can verify read-back.
+pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenEditable>> {
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
             let conn = shared_connection().await?;
-            if let Some(true) = write_into_focused_editable(conn, pid, text).await? {
-                return Ok(true);
+            if let Some(written) = write_into_focused_editable(conn, pid, text).await? {
+                return Ok(Some(written));
             }
             let Collected {
                 visited,
@@ -5163,7 +5221,7 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
                 ..
             } = match walk_before_write(collect_visited_bounded(conn, pid, 0, None, None)).await? {
                 Some(v) => v,
-                None => return Ok(false),
+                None => return Ok(None),
             };
             let complete = truncation.is_none();
 
@@ -5182,15 +5240,15 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
             // keyboard focus without activating the window, so toolkits that expose
             // EditableText on an unfocused window (Qt6, and GTK4 with GTK_A11Y=atspi)
             // accept the write here.
-            if write_into_editable(&visited, complete, text).await? {
-                return Ok(true);
+            if let Some(written) = write_into_editable(conn, &visited, complete, text).await? {
+                return Ok(Some(written));
             }
             if !complete {
                 // A partial walk cannot prove there is no better field further
                 // down the tree; the click+type guess below would be a silent
                 // misdelivery. Let the caller refuse honestly instead.
                 dlog!("insert_text: walk incomplete; skipping the entry-guess fallback");
-                return Ok(false);
+                return Ok(None);
             }
 
             // GTK3 fallback: the toolkit exposes entry/text nodes in the tree (so
@@ -5223,21 +5281,35 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
                             // Get the window XID for this app so we can send X11 events to it.
                             let Some(xid) = entry_find_window_xid(pid).await else {
                                 dlog!("GTK3 fallback: could not find window XID");
-                                return Ok(false);
+                                return Ok(None);
                             };
 
                             // Translate screen coords to window-local coords for XSendEvent.
                             let Some((wx, wy)) = screen_to_window_coords(xid, cx, cy) else {
                                 dlog!("GTK3 fallback: screen-to-window coord translation failed");
-                                return Ok(false);
+                                return Ok(None);
                             };
 
                             dlog!("GTK3 fallback: window XID {xid}, local coords ({wx},{wy})");
 
+                            let before = read_before_write(
+                                conn,
+                                &entry.acc,
+                                &entry.role,
+                                ValueRead {
+                                    value: entry.has_value,
+                                    text: entry.has_text,
+                                    selection: false,
+                                    anchor_caret: true,
+                                },
+                                text,
+                            )
+                            .await;
+
                             // Click the entry to focus the widget (widget focus, not window focus).
                             if let Err(e) = crate::input::send_click(xid, wx, wy, 1, 1) {
                                 dlog!("GTK3 fallback: click failed: {e}");
-                                return Ok(false);
+                                return Ok(None);
                             };
 
                             // Small delay for the click to register and the widget to update focus.
@@ -5247,21 +5319,24 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
                             // so it should accept the keystrokes even though the window is unfocused.
                             if let Err(e) = crate::input::send_type_text(xid, text) {
                                 dlog!("GTK3 fallback: send_type_text failed: {e}");
-                                return Ok(false);
+                                return Ok(None);
                             }
 
                             dlog!("GTK3 fallback: X11 click+type succeeded");
-                            return Ok(true);
+                            return Ok(Some(WrittenEditable {
+                                object_ref: entry.object_ref.clone(),
+                                before,
+                            }));
                         }
                     }
                 }
             }
 
-            Ok(false)
+            Ok(None)
         },
         || {
             dlog!("insert_text timed out for pid {pid}; falling back to synthetic typing");
-            Ok(false)
+            Ok(None)
         },
     )
 }
@@ -7544,11 +7619,20 @@ pub fn focus_element_ref(object_ref: &ObjectRef) -> Result<bool> {
 
 /// [`type_into_editable_at`] on a snapshot-cached element identity.
 pub fn type_into_editable_ref(object_ref: &ObjectRef, text: &str) -> Result<()> {
+    type_into_editable_ref_target(object_ref, text).map(drop)
+}
+
+/// Like [`type_into_editable_ref`], returning the exact accessible written and
+/// its pre-write snapshot so callers can verify read-back.
+pub(crate) fn type_into_editable_ref_target(
+    object_ref: &ObjectRef,
+    text: &str,
+) -> Result<WrittenEditable> {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
-            let (acc, _) = live_accessible(conn, object_ref).await?;
+            let (acc, role) = live_accessible(conn, object_ref).await?;
             let ifaces = match call(acc.get_interfaces()).await {
                 Some(Ok(ifaces)) => ifaces,
                 _ => return Err(anyhow!("cached element interfaces unavailable")),
@@ -7556,8 +7640,24 @@ pub fn type_into_editable_ref(object_ref: &ObjectRef, text: &str) -> Result<()> 
             if !ifaces.contains(Interface::EditableText) {
                 return Err(anyhow!("cached element is not editable"));
             }
+            let before = read_before_write(
+                conn,
+                &acc,
+                &role,
+                ValueRead {
+                    value: ifaces.contains(Interface::Value),
+                    text: ifaces.contains(Interface::Text),
+                    selection: false,
+                    anchor_caret: true,
+                },
+                text,
+            )
+            .await;
             if write_into_editable_acc(&acc, ifaces.contains(Interface::Component), text).await? {
-                Ok(())
+                Ok(WrittenEditable {
+                    object_ref: object_ref.clone(),
+                    before,
+                })
             } else {
                 Err(anyhow!("EditableText write was rejected"))
             }
@@ -7567,14 +7667,14 @@ pub fn type_into_editable_ref(object_ref: &ObjectRef, text: &str) -> Result<()> 
 }
 
 /// Write `text` into the focused widget known from the focus-event log, if it
-/// is editable. `Some(true)` = written, `Some(false)` = focused but not
-/// editable (or write rejected), `None` = no usable focus record. A write that
-/// may have landed is an error, so the caller does not write another field.
+/// is editable. `Ok(Some(written))` = accepted by the toolkit, `Ok(None)` = no
+/// usable focus record, not editable, or write rejected. A write that may have
+/// landed is an error, so the caller does not write another field.
 async fn write_into_focused_editable(
     conn: &AccessibilityConnection,
     pid: u32,
     text: &str,
-) -> Result<Option<bool>> {
+) -> Result<Option<WrittenEditable>> {
     let Some((acc, oref)) = focused_accessible_via_events(conn, pid).await else {
         return Ok(None);
     };
@@ -7583,14 +7683,47 @@ async fn write_into_focused_editable(
     };
     if !ifaces.contains(Interface::EditableText) {
         dlog!("focused object {} is not editable", oref.path);
-        return Ok(Some(false));
+        return Ok(None);
     }
+    let has_value = ifaces.contains(Interface::Value);
+    let has_text = ifaces.contains(Interface::Text);
+    let role = if text.trim().is_empty() || (!has_value && !has_text) {
+        None
+    } else {
+        before_write_reserve(accessible_role_name(&acc))
+            .await
+            .flatten()
+            .and_then(Result::ok)
+    };
+    // Require a known role before reading Text so a password field's mask is
+    // never read back if GetRoleName timed out.
+    let before = if let Some(role) = role {
+        read_before_write(
+            conn,
+            &acc,
+            &role,
+            ValueRead {
+                value: has_value,
+                text: has_text,
+                selection: false,
+                anchor_caret: true,
+            },
+            text,
+        )
+        .await
+    } else {
+        ReadbackValue::Unavailable
+    };
     match write_into_editable_acc(&acc, ifaces.contains(Interface::Component), text).await {
-        Ok(written) => Ok(Some(written)),
+        Ok(true) => Ok(Some(WrittenEditable {
+            object_ref: oref,
+            before,
+        })),
+        Ok(false) => Ok(None),
         Err(error) if error.is::<InputMayHaveLanded>() => Err(error),
         Err(error) => {
             dlog!("focused editable write failed: {error:#}");
-            Ok(Some(false))
+            Ok(None)
         }
     }
 }
@@ -9701,6 +9834,110 @@ async fn selected_child_name(
     call(acc.name()).await?.ok()
 }
 
+#[derive(Clone, Copy)]
+struct ValueRead {
+    value: bool,
+    text: bool,
+    selection: bool,
+    anchor_caret: bool,
+}
+
+async fn read_value_on(
+    conn: &AccessibilityConnection,
+    acc: &AccessibleProxy<'_>,
+    role: &str,
+    proxies: &atspi::proxy::proxy_ext::Proxies<'_>,
+    object_ref: Option<&ObjectRef>,
+    opts: ValueRead,
+) -> ReadbackValue {
+    if opts.value {
+        if let Some(Ok(vp)) = call(proxies.value()).await {
+            if let Some(Ok(v)) = call(vp.current_value()).await {
+                return ReadbackValue::Complete(format_value(v));
+            }
+        }
+    }
+    let role_lower = role.to_ascii_lowercase();
+    if opts.text && !is_password_role(&role_lower) {
+        if let Some(Ok(tp)) = call(proxies.text()).await {
+            // Require a real non-negative character count: defaulting an error
+            // or timeout to 0 would fabricate an empty string and turn a lost
+            // read into a false suspected_noop.
+            if let Some(count) = call(tp.character_count())
+                .await
+                .and_then(Result::ok)
+                .filter(|&count| count >= 0)
+            {
+                let terminal = is_terminal_role(&role_lower);
+                let (start, end, truncated) = if opts.anchor_caret {
+                    let caret = if count > TEXT_READ_CAP && !terminal {
+                        call(tp.caret_offset()).await.and_then(Result::ok)
+                    } else {
+                        None
+                    };
+                    readback_text_range(count, caret, terminal, TEXT_READ_CAP)
+                } else {
+                    let (start, end) = text_read_range(count, terminal);
+                    (start, end, count > TEXT_READ_CAP)
+                };
+                if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
+                    // Chromium can expose only the embedded menu object
+                    // here, even after a successful selection. Try
+                    // Selection below instead of reporting a mismatch.
+                    if !role.eq_ignore_ascii_case("combo box") || t != "\u{fffc}" {
+                        return if truncated {
+                            ReadbackValue::Truncated(t)
+                        } else {
+                            ReadbackValue::Complete(t)
+                        };
+                    }
+                }
+            }
+        }
+    }
+    if opts.selection {
+        return selected_child_name(conn, proxies)
+            .await
+            .map_or(ReadbackValue::Unavailable, ReadbackValue::Complete);
+    }
+    if let Some(object_ref) = object_ref {
+        if chromium_combo(acc, role).await {
+            // Text is just the embedded-object marker on a select.
+            for option in list_options(conn, &raw_ref(object_ref)).await.options {
+                let Some(Ok(item)) = call(accessible_for(conn, &option.oref)).await else {
+                    continue;
+                };
+                if matches!(call(item.get_state()).await, Some(Ok(state)) if state.contains(State::Selected))
+                {
+                    return ReadbackValue::Complete(option.name);
+                }
+            }
+        }
+    }
+    ReadbackValue::Unavailable
+}
+
+async fn read_before_write(
+    conn: &AccessibilityConnection,
+    acc: &AccessibleProxy<'_>,
+    role: &str,
+    opts: ValueRead,
+    text: &str,
+) -> ReadbackValue {
+    if text.trim().is_empty() || (!opts.value && !opts.text) {
+        return ReadbackValue::Unavailable;
+    }
+    let read = async {
+        let Some(Ok(proxies)) = call(acc.proxies()).await else {
+            return ReadbackValue::Unavailable;
+        };
+        read_value_on(conn, acc, role, &proxies, None, opts).await
+    };
+    before_write_reserve(read)
+        .await
+        .unwrap_or(ReadbackValue::Unavailable)
+}
+
 /// Current value of a cached element for read-back after a write: the
 /// `Value` interface's number, else the `Text` content. `None` when the
 /// element exposes neither (or does not answer in time). A password field's
@@ -9720,50 +9957,63 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                 Some(Ok(proxies)) => proxies,
                 _ => return Ok(None),
             };
-            if ifaces.contains(Interface::Value) {
-                if let Some(Ok(vp)) = call(proxies.value()).await {
-                    if let Some(Ok(v)) = call(vp.current_value()).await {
-                        return Ok(Some(format_value(v)));
-                    }
-                }
-            }
-            if ifaces.contains(Interface::Text) && !is_password_role(&role.to_ascii_lowercase()) {
-                if let Some(Ok(tp)) = call(proxies.text()).await {
-                    let count = call(tp.character_count())
-                        .await
-                        .and_then(|r| r.ok())
-                        .unwrap_or(0);
-                    let terminal = is_terminal_role(&role.to_ascii_lowercase());
-                    let (start, end) = text_read_range(count, terminal);
-                    if let Some(Ok(t)) = call(tp.get_text(start, end)).await {
-                        // Chromium can expose only the embedded menu object
-                        // here, even after a successful selection. Try
-                        // Selection below instead of reporting a mismatch.
-                        if !role.eq_ignore_ascii_case("combo box") || t != "\u{fffc}" {
-                            return Ok(Some(t));
-                        }
-                    }
-                }
-            }
-            if ifaces.contains(Interface::Selection) {
-                return Ok(selected_child_name(conn, &proxies).await);
-            }
-            if chromium_combo(&acc, &role).await {
-                // Text is just the embedded-object marker on a select.
-                for option in list_options(conn, &raw_ref(object_ref)).await.options {
-                    let Some(Ok(item)) = call(accessible_for(conn, &option.oref)).await else {
-                        continue;
-                    };
-                    if matches!(call(item.get_state()).await, Some(Ok(state)) if state.contains(State::Selected))
-                    {
-                        return Ok(Some(option.name));
-                    }
-                }
-            }
-            Ok(None)
+            let opts = ValueRead {
+                value: ifaces.contains(Interface::Value),
+                text: ifaces.contains(Interface::Text),
+                selection: ifaces.contains(Interface::Selection),
+                anchor_caret: false,
+            };
+            Ok(
+                read_value_on(conn, &acc, &role, &proxies, Some(object_ref), opts)
+                    .await
+                    .into_option(),
+            )
         },
         || Err(anyhow!("read_value (cached element) timed out")),
     )
+}
+
+/// Poll `object_ref` briefly after an accepted AT-SPI text write and classify
+/// whether `text` landed. Synchronous toolkits confirm on the first read with
+/// no sleep; async toolkits (such as Firefox/Gecko e10s) are given up to
+/// [`READBACK_SETTLE_BUDGET`] before a non-matching complete value is reported
+/// as [`ReadbackVerdict::Mismatch`].
+pub(crate) fn verify_typed_ref(
+    object_ref: &ObjectRef,
+    text: &str,
+    before: &ReadbackValue,
+) -> ReadbackVerdict {
+    if text.trim().is_empty() {
+        return ReadbackVerdict::Unverifiable;
+    }
+    bounded_for(
+        REF_ACTION_BUDGET,
+        async {
+            let conn = shared_connection().await?;
+            let (acc, role) = live_accessible(conn, object_ref).await?;
+            let Some(Ok(ifaces)) = call(acc.get_interfaces()).await else {
+                return Ok(ReadbackVerdict::Unverifiable);
+            };
+            let Some(Ok(proxies)) = call(acc.proxies()).await else {
+                return Ok(ReadbackVerdict::Unverifiable);
+            };
+            let opts = ValueRead {
+                value: ifaces.contains(Interface::Value),
+                text: ifaces.contains(Interface::Text),
+                selection: false,
+                anchor_caret: true,
+            };
+            let budget = READBACK_SETTLE_BUDGET.min(remaining_budget());
+            Ok(
+                poll_readback(text, before, budget, READBACK_POLL_INTERVAL, || {
+                    read_value_on(conn, &acc, &role, &proxies, None, opts)
+                })
+                .await,
+            )
+        },
+        || Ok(ReadbackVerdict::Unverifiable),
+    )
+    .unwrap_or(ReadbackVerdict::Unverifiable)
 }
 
 pub fn get_element_bounds(pid: u32, idx: usize) -> Result<(i32, i32, u32, u32)> {

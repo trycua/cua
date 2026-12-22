@@ -1345,10 +1345,16 @@ pub(crate) fn typing_budget(chars: usize, niri: bool) -> std::time::Duration {
 }
 
 /// The budget of a `type_text` call that types `text`, whichever input route it
-/// takes. libei text with line breaks takes time between its parts.
+/// takes. libei text with line breaks takes time between its parts, and X11
+/// text with non-ASCII characters settles around remaps and ASCII/non-ASCII
+/// boundaries.
 pub(crate) fn text_typing_budget(text: &str) -> std::time::Duration {
-    typing_budget(text.chars().count(), crate::wayland::niri::is_session())
-        + crate::wayland::text_pacing(text)
+    let extra = if crate::wayland::is_wayland() {
+        crate::wayland::text_pacing(text)
+    } else {
+        crate::x11_text_plan::x11_text_pacing(text)
+    };
+    typing_budget(text.chars().count(), crate::wayland::niri::is_session()) + extra
 }
 
 #[cfg(test)]
@@ -1888,7 +1894,7 @@ pub(crate) fn non_ax_escalation() -> Value {
 /// any Electron/CEF app. On these surfaces an AT-SPI `EditableText.insertText`
 /// can succeed at the bridge while the Chromium *renderer* never observes it,
 /// so the AT-SPI "ax" rung must not be trusted as a confirmed insert (see
-/// [`type_text_ax_result`]).
+/// [`crate::type_text_readback::type_text_verdict_result`]).
 ///
 /// This is the Linux analogue of macOS `ElectronJs::is_electron` (which checks
 /// for a bundled Electron Framework). Linux has no bundle, so the signal is
@@ -5285,17 +5291,7 @@ pub(crate) fn is_modifier(k: &str) -> bool {
 }
 
 /// Numeric-aware equality for the `set_value` read-back ("40" == "40.0").
-pub(crate) fn values_agree(wanted: &str, observed: &str) -> bool {
-    let wanted = wanted.trim();
-    let observed = observed.trim();
-    if wanted == observed {
-        return true;
-    }
-    match (wanted.parse::<f64>(), observed.parse::<f64>()) {
-        (Ok(a), Ok(b)) => (a - b).abs() <= 1e-6 * a.abs().max(1.0),
-        _ => false,
-    }
-}
+pub(crate) use crate::type_text_readback::values_agree;
 
 /// Read the true X11 root-window size in pixels: (width, height).
 /// Shared by `get_screen_size` and `get_desktop_state`.

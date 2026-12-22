@@ -642,12 +642,126 @@ struct PreparedProfile {
     marker: ProfileMarker,
 }
 
+#[cfg(unix)]
+const ISOLATED_BROWSER_SIGTERM_GRACE: Duration = Duration::from_millis(200);
+#[cfg(unix)]
+const ISOLATED_BROWSER_EXIT_POLL: Duration = Duration::from_millis(10);
+
+/// Signal the process group led by `pid` only when `pid` is a valid group
+/// leader (`2..=i32::MAX`) and is still an unreaped direct child of this
+/// process (checked via `waitid(P_PID, ..., WEXITED | WNOWAIT | WNOHANG)`).
+/// Refusing `pid <= 1`, overflow, and already-reaped leaders prevents calling
+/// `kill(0, ...)`, `kill(-1, ...)`, or signalling a recycled PGID.
+///
+/// Returns `true` when at least one group signal was issued.
+#[cfg(unix)]
+fn terminate_process_group(pid: u32, grace: Duration) -> bool {
+    let Some(group) = crate::process::process_group_target(pid) else {
+        return false;
+    };
+    let Ok(exited) = crate::process::leader_exited(pid, false) else {
+        return false;
+    };
+    if exited || grace.is_zero() {
+        // SAFETY: `process_group_target` never yields 0 or -1, and
+        // `leader_exited` just confirmed `pid` is still an unreaped child
+        // pinning its PGID.
+        unsafe {
+            libc::kill(group, libc::SIGKILL);
+        }
+        return true;
+    }
+    // SAFETY: `process_group_target` never yields 0 or -1, and
+    // `leader_exited` just confirmed `pid` is still an unreaped child
+    // pinning its PGID.
+    if unsafe { libc::kill(group, libc::SIGTERM) } != 0 {
+        return false;
+    }
+    let deadline = Instant::now() + grace;
+    loop {
+        match crate::process::leader_exited(pid, false) {
+            Ok(true) => break,
+            // Already reaped elsewhere; never signal a potentially reused PGID.
+            Err(_) => return true,
+            Ok(false) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep(ISOLATED_BROWSER_EXIT_POLL.min(deadline - now));
+            }
+        }
+    }
+    // Sweep any remaining descendants (or a leader that ignored SIGTERM) while
+    // the unreaped leader still holds its PGID.
+    // SAFETY: same bounds and unreaped-child invariant verified immediately above.
+    unsafe {
+        libc::kill(group, libc::SIGKILL);
+    }
+    true
+}
+
+fn terminate_isolated_browser(child: &mut dyn IsolatedBrowserProcess, owned_pid: Option<i64>) {
+    #[cfg(unix)]
+    {
+        let _ = owned_pid;
+        // The isolated browser is spawned as its own process group. Chrome
+        // fans out into renderer/utility descendants, so killing only the
+        // root Child can leave profile writers or helpers alive after cleanup.
+        terminate_process_group(child.id(), ISOLATED_BROWSER_SIGTERM_GRACE);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(owned_pid) = owned_pid.filter(|pid| *pid != i64::from(child.id())) {
+        // Edge on Windows ARM may use a short-lived launcher process and
+        // transfer the browser role to a descendant. The listener owner
+        // was attested inside that driver-spawned process tree, so reap
+        // that exact process tree when its owning session ends.
+        let _ = Command::new("taskkill.exe")
+            .args(["/PID", &owned_pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    let _ = owned_pid;
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+/// Non-blocking exit check matching `ManagedChild::try_wait`: on Unix, once
+/// the leader exits, terminate the rest of its process group while the zombie
+/// still pins its PID/PGID before reaping it.
+fn try_wait_isolated_browser(
+    child: &mut dyn IsolatedBrowserProcess,
+) -> std::io::Result<Option<ExitStatus>> {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if crate::process::process_group_target(pid).is_some() {
+            match crate::process::leader_exited(pid, false) {
+                Ok(false) => return Ok(None),
+                Ok(true) => {
+                    terminate_process_group(pid, Duration::ZERO);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    child.try_wait()
+}
+
 pub(crate) struct ManagedBrowser {
     child: Box<dyn IsolatedBrowserProcess>,
     owned_pid: i64,
     /// The launched process instance; `None` when it could not be attested,
     /// which never proves ownership.
     fingerprint: Option<super::types::ProcessFingerprint>,
+    /// The isolated browser's DevTools WebSocket URL, when known. Evicted from
+    /// `CdpPool` when reaped so its socket does not linger in `CLOSE_WAIT`.
+    endpoint_ws_url: Option<String>,
     profile: PathBuf,
     delete_profile: bool,
     marker: ProfileMarker,
@@ -656,28 +770,7 @@ pub(crate) struct ManagedBrowser {
 
 impl Drop for ManagedBrowser {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        unsafe {
-            // The isolated browser is spawned as its own process group. Chrome
-            // fans out into renderer/utility descendants, so killing only the
-            // root Child can leave profile writers alive after cleanup.
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        #[cfg(target_os = "windows")]
-        if self.owned_pid != i64::from(self.child.id()) {
-            // Edge on Windows ARM may use a short-lived launcher process and
-            // transfer the browser role to a descendant. The listener owner
-            // was attested inside that driver-spawned process tree, so reap
-            // that exact process tree when its owning session ends.
-            let _ = Command::new("taskkill.exe")
-                .args(["/PID", &self.owned_pid.to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_isolated_browser(self.child.as_mut(), Some(self.owned_pid));
         if self.delete_profile {
             remove_owned_profile_as_browser(self.child.as_ref(), &self.profile, &self.marker);
         }
@@ -762,8 +855,7 @@ fn cleanup_created_profile_as_browser(
     browser: &mut dyn IsolatedBrowserProcess,
     profile: &PreparedProfile,
 ) {
-    let _ = browser.kill();
-    let _ = browser.wait();
+    terminate_isolated_browser(browser, None);
     if profile.delete_on_cleanup {
         remove_owned_profile_as_browser(browser, &profile.path, &profile.marker);
     }
@@ -1204,7 +1296,7 @@ async fn wait_for_spawned_endpoint(
         if is_security_prompt_open(platform).await {
             return Err(security_prompt_refusal(false));
         }
-        if let Some(status) = child.try_wait().map_err(|error| {
+        if let Some(status) = try_wait_isolated_browser(child).map_err(|error| {
             BrowserRefusal::new(
                 BrowserRefusalCode::BrowserRouteUnavailable,
                 format!("could not inspect the isolated browser process: {error}"),
@@ -1379,13 +1471,33 @@ impl BrowserEngine {
             *browsers = kept;
             reaped
         };
+        let mut evicted_urls = Vec::new();
         for browser in &reaped {
+            if let Some(ws_url) = &browser.endpoint_ws_url {
+                evicted_urls.push(ws_url.clone());
+            }
             let Some(fingerprint) = &browser.fingerprint else {
                 continue;
             };
             for owner in &browser.owner_sessions {
                 self.protected_resource_ownership
                     .remove_process(owner, fingerprint);
+            }
+        }
+        drop(reaped);
+        for ws_url in evicted_urls {
+            if !self.pool.try_evict(&ws_url) {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let pool = self.pool.shared_handle();
+                    runtime.spawn(async move {
+                        pool.evict(&ws_url).await;
+                    });
+                } else {
+                    tracing::warn!(
+                        ws_url = %ws_url,
+                        "CDP pool lock was contended outside a Tokio runtime; could not evict reaped browser socket"
+                    );
+                }
             }
         }
     }
@@ -1599,6 +1711,7 @@ impl BrowserEngine {
             child,
             owned_pid: prepared_pid,
             fingerprint,
+            endpoint_ws_url: Some(endpoint.ws_url.clone()),
             profile: prepared_profile.path,
             delete_profile: prepared_profile.delete_on_cleanup,
             marker: prepared_profile.marker,
@@ -3482,5 +3595,343 @@ mod tests {
             (true, false)
         );
         assert!(restores.is_empty());
+    }
+
+    struct StubIsolatedProcess {
+        pid: u32,
+        killed: Arc<std::sync::atomic::AtomicBool>,
+        waited: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl IsolatedBrowserProcess for StubIsolatedProcess {
+        fn id(&self) -> u32 {
+            self.pid
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            self.waited.store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "stub process cannot return ExitStatus",
+            ))
+        }
+    }
+
+    fn stub_managed_browser(
+        pid: u32,
+        endpoint_ws_url: Option<String>,
+        session: &str,
+    ) -> (
+        ManagedBrowser,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let browser = ManagedBrowser {
+            child: Box::new(StubIsolatedProcess {
+                pid,
+                killed: killed.clone(),
+                waited: waited.clone(),
+            }),
+            owned_pid: i64::from(pid),
+            fingerprint: None,
+            endpoint_ws_url,
+            profile: PathBuf::new(),
+            delete_profile: false,
+            marker: ProfileMarker {
+                schema: PROFILE_SCHEMA.to_owned(),
+                mode: PrepareProfileMode::IsolatedNew,
+                name: None,
+            },
+            owner_sessions: vec![session.to_owned()],
+        };
+        (browser, killed, waited)
+    }
+
+    #[cfg(unix)]
+    struct KillOnDrop(i32);
+
+    #[cfg(unix)]
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if self.0 > 1 {
+                // SAFETY: test-owned grandchild PID validated > 1.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes existence of `pid`.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn wait_pid_gone(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !pid_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    fn spawn_group_leader_with_grandchild(script: &str) -> (std::process::Child, KillOnDrop) {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = command.spawn().expect("spawn sh");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("piped stdout"))
+            .read_line(&mut line)
+            .expect("read grandchild pid");
+        let grandchild: i32 = line.trim().parse().expect("parse grandchild pid");
+        (child, KillOnDrop(grandchild))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_process_group_rejects_invalid_and_already_reaped_pids() {
+        for invalid in [0_u32, 1, (i32::MAX as u32) + 1, u32::MAX] {
+            assert!(
+                !terminate_process_group(invalid, Duration::from_millis(50)),
+                "pid {invalid} must never be signalled as a process group"
+            );
+            let (browser, killed, waited) = stub_managed_browser(invalid, None, "invalid-pid");
+            drop(browser);
+            assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(waited.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // Reap the leader directly while its grandchild remains in the old
+        // process group: `terminate_process_group` must refuse to signal the
+        // PGID once `waitid` can no longer confirm an unreaped leader.
+        let (mut child, grandchild) = spawn_group_leader_with_grandchild("sleep 60 & echo $!");
+        let leader_pid = child.id();
+        assert!(child.wait().expect("reap leader").success());
+        assert!(pid_alive(grandchild.0));
+        assert!(
+            !terminate_process_group(leader_pid, Duration::from_millis(50)),
+            "already-reaped leader pid {leader_pid} must not be signalled"
+        );
+        assert!(
+            pid_alive(grandchild.0),
+            "grandchild in reaped leader's PGID must not be killed after reaping"
+        );
+        let grandchild_pid = grandchild.0;
+        drop(grandchild);
+        assert!(wait_pid_gone(grandchild_pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_browser_drop_kills_process_group_including_sigterm_ignoring_descendant() {
+        let (child, grandchild) = spawn_group_leader_with_grandchild(
+            "trap '' TERM; (trap '' TERM; exec sleep 60) & echo $!; wait",
+        );
+        let leader = child.id() as i32;
+        assert!(pid_alive(grandchild.0));
+        let browser = ManagedBrowser {
+            child: Box::new(child),
+            owned_pid: i64::from(leader),
+            fingerprint: None,
+            endpoint_ws_url: None,
+            profile: PathBuf::new(),
+            delete_profile: false,
+            marker: ProfileMarker {
+                schema: PROFILE_SCHEMA.to_owned(),
+                mode: PrepareProfileMode::IsolatedNew,
+                name: None,
+            },
+            owner_sessions: vec!["drop-sigterm-ignore".to_owned()],
+        };
+        drop(browser);
+        assert!(wait_pid_gone(leader), "leader {leader} outlived drop");
+        assert!(
+            wait_pid_gone(grandchild.0),
+            "grandchild {} outlived SIGTERM->SIGKILL escalation",
+            grandchild.0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_created_profile_as_browser_kills_process_group_and_removes_profile() {
+        let root = temp_profile_root("failed-launch");
+        let path = root.join("isolated-failed");
+        fs::create_dir(&path).unwrap();
+        let marker = ProfileMarker {
+            schema: PROFILE_SCHEMA.to_owned(),
+            mode: PrepareProfileMode::IsolatedNew,
+            name: None,
+        };
+        write_profile_marker(&path, &marker).unwrap();
+        let profile = PreparedProfile {
+            path: path.clone(),
+            created: true,
+            delete_on_cleanup: true,
+            marker,
+        };
+        let (mut child, grandchild) =
+            spawn_group_leader_with_grandchild("sleep 60 & echo $!; wait");
+        let leader = child.id() as i32;
+        assert!(pid_alive(grandchild.0));
+
+        cleanup_created_profile_as_browser(&mut child, &profile);
+
+        assert!(wait_pid_gone(leader), "leader {leader} outlived cleanup");
+        assert!(
+            wait_pid_gone(grandchild.0),
+            "grandchild {} leaked on failed-launch cleanup",
+            grandchild.0
+        );
+        assert!(!path.exists(), "driver-owned profile must be removed");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_wait_isolated_browser_kills_process_group_before_reaping_exited_leader() {
+        let (mut child, grandchild) = spawn_group_leader_with_grandchild("sleep 60 & echo $!");
+        let leader_pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = try_wait_isolated_browser(&mut child).expect("try_wait") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "leader never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success());
+        assert!(
+            wait_pid_gone(grandchild.0),
+            "grandchild {} outlived early leader exit",
+            grandchild.0
+        );
+        assert!(
+            !terminate_process_group(leader_pid, Duration::from_millis(50)),
+            "reaped leader must not be signalled on subsequent cleanup"
+        );
+    }
+
+    async fn accept_once_and_signal_close() -> (
+        String,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::StreamExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(_)) = ws.next().await {}
+            let _ = closed_tx.send(());
+        });
+        (
+            format!("ws://127.0.0.1:{port}/devtools/browser/isolated"),
+            closed_rx,
+            task,
+        )
+    }
+
+    #[tokio::test]
+    async fn cleanup_prepared_session_evicts_and_closes_reaped_browser_socket() {
+        let f = super::super::v2_tests::fixture().await;
+        let (url_reaped, closed_reaped, server_reaped) = accept_once_and_signal_close().await;
+        let (url_kept, _closed_kept, server_kept) = accept_once_and_signal_close().await;
+        let (url_contended, closed_contended, server_contended) =
+            accept_once_and_signal_close().await;
+
+        let conn_reaped = f.engine.pool.get(&url_reaped).await.unwrap();
+        let conn_kept = f.engine.pool.get(&url_kept).await.unwrap();
+        let conn_contended = f.engine.pool.get(&url_contended).await.unwrap();
+        let weak_reaped = Arc::downgrade(&conn_reaped);
+        let weak_contended = Arc::downgrade(&conn_contended);
+
+        let session_reaped = format!("cleanup-evict-reaped-{}", uuid::Uuid::new_v4());
+        let session_kept = format!("cleanup-evict-kept-{}", uuid::Uuid::new_v4());
+        let session_contended = format!("cleanup-evict-contended-{}", uuid::Uuid::new_v4());
+        let (browser_reaped, _, waited_reaped) =
+            stub_managed_browser(0, Some(url_reaped.clone()), &session_reaped);
+        let (browser_kept, _, _) = stub_managed_browser(0, Some(url_kept.clone()), &session_kept);
+        let (browser_contended, _, _) =
+            stub_managed_browser(0, Some(url_contended.clone()), &session_contended);
+        {
+            let mut browsers = f.engine.managed_browsers.lock().unwrap();
+            browsers.push(browser_reaped);
+            browsers.push(browser_kept);
+            browsers.push(browser_contended);
+        }
+
+        drop(conn_reaped);
+        f.engine.cleanup_prepared_session(&session_reaped);
+        assert!(waited_reaped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            weak_reaped.upgrade().is_none(),
+            "reaped browser connection must be evicted from CdpPool immediately"
+        );
+        tokio::time::timeout(Duration::from_secs(2), closed_reaped)
+            .await
+            .expect("peer must observe evicted socket closing")
+            .expect("server close signal");
+
+        let still_kept = f.engine.pool.get(&url_kept).await.unwrap();
+        assert!(Arc::ptr_eq(&conn_kept, &still_kept));
+        assert!(!still_kept.is_closed());
+
+        drop(conn_contended);
+        let lock = f.engine.pool.lock_for_test().await;
+        f.engine.cleanup_prepared_session(&session_contended);
+        assert!(
+            weak_contended.upgrade().is_some(),
+            "contended cleanup must not block waiting on the pool mutex"
+        );
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak_contended.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("contended cleanup must evict asynchronously once the pool lock drops");
+        tokio::time::timeout(Duration::from_secs(2), closed_contended)
+            .await
+            .expect("peer must observe asynchronously evicted socket closing")
+            .expect("server close signal");
+
+        f.engine.cleanup_prepared_session(&session_kept);
+        server_reaped.abort();
+        server_kept.abort();
+        server_contended.abort();
     }
 }

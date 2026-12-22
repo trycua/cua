@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.43.14](https://github.com/trycua/cua/compare/cua-spaces-v0.43.13...cua-spaces-v0.43.14) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-cli:** bundle and sign cua-netgw in SDK release archives ([#10114](https://github.com/trycua/cua/issues/10114)) ([247e42e](https://github.com/trycua/cua/commit/247e42e68637dffca6ca75ac35857aea9292d87c)), closes [#7904](https://github.com/trycua/cua/issues/7904)
+
+## [0.43.13](https://github.com/trycua/cua/compare/cua-spaces-v0.43.12...cua-spaces-v0.43.13) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-vmm:** support split-/usr engines in the privileged helper ([#10103](https://github.com/trycua/cua/issues/10103)) ([a9e25c9](https://github.com/trycua/cua/commit/a9e25c9eb03928efb8723e8ebb8c4ced940ddeae)), closes [#8713](https://github.com/trycua/cua/issues/8713)
+
 ## [0.43.12](https://github.com/trycua/cua/compare/cua-spaces-v0.43.11...cua-spaces-v0.43.12) (2026-12-22)
 
 

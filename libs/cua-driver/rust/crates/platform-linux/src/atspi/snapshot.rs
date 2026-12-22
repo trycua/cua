@@ -75,13 +75,12 @@ impl AtspiSnapshot {
         let mut elements: HashMap<usize, CachedElement> = nodes
             .iter()
             .filter_map(|node| {
-                let index = node.element_index?;
-                let identity = node.identity.clone()?;
+                let (index, identity) = node.snapshot_address()?;
                 Some((
                     index,
                     CachedElement {
                         key: node.element_key,
-                        identity,
+                        identity: identity.clone(),
                         object_ref: node.object_ref.clone(),
                         role: node.role.clone(),
                         disabled: node.enabled == Some(false),

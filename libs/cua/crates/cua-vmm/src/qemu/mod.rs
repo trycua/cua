@@ -2364,17 +2364,27 @@ impl QemuRuntime {
     }
 }
 
-/// What is left of a start's readiness budget (see [`QemuRuntime::start`]).
+/// One shared readiness budget for a start (see [`QemuRuntime::start`]).
+/// Each phase receives only what is left ([`Self::spec`]), while any timeout
+/// surfaced from a phase reports the whole start's budget ([`Self::report`])
+/// instead of the leftover slice (which can be `0s` after an earlier phase
+/// such as golden recording consumed the entire budget).
 #[derive(Clone, Copy, Debug)]
-struct Budget(tokio::time::Instant);
+struct Budget {
+    deadline: tokio::time::Instant,
+    total: Duration,
+}
 
 impl Budget {
     fn new(total: Duration) -> Self {
-        Self(tokio::time::Instant::now() + total)
+        Self {
+            deadline: tokio::time::Instant::now() + total,
+            total,
+        }
     }
 
     fn left(&self) -> Duration {
-        self.0
+        self.deadline
             .saturating_duration_since(tokio::time::Instant::now())
     }
 
@@ -2383,6 +2393,12 @@ impl Budget {
         let mut s = spec.clone();
         s.ready_timeout = self.left();
         s
+    }
+
+    /// Rewrites a phase timeout to the full start budget so the error never
+    /// reports only the remaining slice (e.g. `0s`).
+    fn report(&self, err: VmmError) -> VmmError {
+        err.with_timeout(self.total)
     }
 }
 
@@ -3190,7 +3206,11 @@ impl Runtime for QemuRuntime {
             crate::progress::report(crate::progress::Progress::phase(
                 crate::progress::Phase::Booting,
             ));
-            match self.golden(&st, &budget.spec(spec), backing, &key).await {
+            match self
+                .golden(&st, &budget.spec(spec), backing, &key)
+                .await
+                .map_err(|e| budget.report(e))
+            {
                 Ok(snap) => self.adopt_snapshot(&mut st, &snap).await?,
                 Err(e) => {
                     tracing::warn!(error = %e, "could not record a golden QEMU snapshot; booting cold")
@@ -3235,6 +3255,7 @@ impl Runtime for QemuRuntime {
                 && let Err(e) = self
                     .restore_memory(&mut st, &budget.spec(spec), &snap)
                     .await
+                    .map_err(|e| budget.report(e))
             {
                 let _ = self.force_stop(&mut st, Duration::ZERO).await;
                 // No room on this host: the snapshot is fine.
@@ -3289,7 +3310,8 @@ impl Runtime for QemuRuntime {
         }
         let ready = self
             .wait_probes(&st, &inst.endpoints, &budget.spec(spec))
-            .await;
+            .await
+            .map_err(|e| budget.report(e));
         // Booted (or restored) and answering, or not going to: from here on
         // the VM counts what it really uses, not what it was expected to.
         self.release(&st.name);
@@ -5108,19 +5130,106 @@ mod tests {
 
     /// Every phase of a start (golden recording, restore, cold boot,
     /// probes) gets what is left of one budget, never the whole budget
-    /// again: a spent budget leaves the next phase nothing.
+    /// again: a spent budget leaves the next phase nothing, while any
+    /// timeout error reports the whole budget rather than the leftover slice.
     #[tokio::test]
     async fn phases_of_a_start_share_one_readiness_budget() {
-        let spec =
-            StartSpec::new("a", ImageSource::Existing).ready_timeout(Duration::from_secs(60));
+        let spec = StartSpec::new("w11", ImageSource::Existing)
+            .ready_timeout(Duration::from_secs(1500))
+            .probe(Probe::tcp(3211));
         let budget = Budget::new(spec.ready_timeout);
         let first = budget.spec(&spec).ready_timeout;
-        assert!(first <= Duration::from_secs(60) && first > Duration::from_secs(59));
+        assert!(first <= Duration::from_secs(1500) && first > Duration::from_secs(1499));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(budget.spec(&spec).ready_timeout < first);
-        assert_eq!(budget.spec(&spec).name, "a");
-        let spent = Budget::new(Duration::ZERO);
-        assert_eq!(spent.spec(&spec).ready_timeout, Duration::ZERO);
+        assert_eq!(budget.spec(&spec).name, "w11");
+
+        // An earlier phase (e.g. golden snapshot recording) exhausted the whole
+        // 1500s budget: `wait_probes` is handed 0s left, yet the surfaced error
+        // must still report 1500s instead of `was not ready after 0s`.
+        let exhausted = Budget {
+            deadline: tokio::time::Instant::now(),
+            total: spec.ready_timeout,
+        };
+        assert_eq!(exhausted.spec(&spec).ready_timeout, Duration::ZERO);
+        let tmp = tempfile::tempdir().unwrap();
+        let r = rt(tmp.path());
+        let st = QemuState {
+            name: "w11".into(),
+            kind: EntryKind::Instance,
+            arch: Arch::Aarch64,
+            os: GuestOs::Windows,
+            disk: tmp.path().join("disk.qcow2"),
+            disk_format: "qcow2".into(),
+            install_iso: None,
+            seed_iso: None,
+            firmware: Firmware::Bios,
+            cpus: 2,
+            memory_mb: 4096,
+            ports: BTreeMap::new(),
+            vnc_display: None,
+            qmp_port: None,
+            qmp_socket: None,
+            vnc_password: None,
+            pid: Some(std::process::id()),
+            accel: "hvf".into(),
+            ssh: None,
+            restrict_network: false,
+            egress: None,
+            network: None,
+            netns: false,
+            pasta_pid: None,
+            gateway_control: Some(format!(
+                "unix://{}",
+                tmp.path().join("missing-gateway.sock").display()
+            )),
+            extra_args: vec![],
+            snapshots: vec![],
+            paused: false,
+            source: None,
+            created_at: 0,
+            gpu: None,
+            restore_from: None,
+            memory: None,
+            last_start: None,
+            free_page_reporting: false,
+            ram_file: None,
+            headless: false,
+            shared_memory: false,
+            pinned: false,
+            bulk: false,
+            tpm: false,
+        };
+        let ep = r.endpoints_of(&st);
+        let raw = r
+            .wait_probes(&st, &ep, &exhausted.spec(&spec))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(raw, VmmError::Timeout { secs: 0, .. }),
+            "raw wait_probes error should reflect 0s left: {raw:?}"
+        );
+        let reported = exhausted.report(raw);
+        assert_eq!(
+            reported.to_string(),
+            "sandbox 'w11' was not ready after 1500s: probe Tcp { port: 3211 } never passed"
+        );
+        // Non-timeout errors pass through untouched, and a true 0s budget stays 0s.
+        assert!(matches!(
+            exhausted.report(VmmError::other("boom")),
+            VmmError::Other(m) if m == "boom"
+        ));
+        let zero = Budget::new(Duration::ZERO);
+        assert_eq!(zero.spec(&spec).ready_timeout, Duration::ZERO);
+        assert_eq!(
+            zero.report(VmmError::Timeout {
+                name: "w11".into(),
+                secs: 0,
+                detail: "probe Tcp { port: 3211 } never passed".into(),
+            })
+            .to_string(),
+            "sandbox 'w11' was not ready after 0s: probe Tcp { port: 3211 } never passed"
+        );
     }
 
     #[test]

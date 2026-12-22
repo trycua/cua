@@ -32,8 +32,6 @@ const X_KEYCODE_OFFSET: u16 = 8;
 /// Highest evdev key code the uinput keyboard advertises (KEY_* range below
 /// the BTN_* block at 0x100, so libinput classifies it as a keyboard only).
 const MAX_EVDEV_KEY: u16 = 0xff;
-/// Unicode keysyms are the codepoint with this bit set (X11 keysym encoding).
-const UNICODE_KEYSYM_BASE: u32 = 0x0100_0000;
 /// How long the server gets to report the awaited key events as raw events
 /// before a confirm gives up.
 const DELIVERY_CONFIRM_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -91,13 +89,9 @@ pub(super) fn evdev_code_for_x_keycode(keycode: u8) -> Option<u16> {
 
 /// Keysym for a typed character: Latin-1 keysyms are the codepoint, everything
 /// above is the Unicode keysym; `\n` and `\t` become Return and Tab.
+#[cfg(test)]
 pub(super) fn keysym_for_char(ch: char) -> u32 {
-    match ch {
-        '\n' | '\r' => 0xff0d,
-        '\t' => 0xff09,
-        c if (c as u32) < 0x100 => c as u32,
-        c => UNICODE_KEYSYM_BASE | c as u32,
-    }
+    crate::x11_text_plan::keysym_for_char(ch)
 }
 
 /// Press/release steps for one key at `keycode`, wrapped in Shift when the
@@ -135,6 +129,7 @@ fn tap_steps(keycode: u8, needs_shift: bool, shift: Option<u16>, steps: &mut Vec
 /// (an in-map prefix, a character needing remap, more in-map text) keeps its
 /// original order in `steps` — remapping a character never defers it behind
 /// the characters that came after it in `text`.
+#[cfg(test)]
 pub(super) fn plan_text_with_fallback<G>(
     mapping: &GetKeyboardMappingReply,
     shift_x_keycode: Option<u8>,
@@ -148,6 +143,30 @@ pub(super) fn plan_text_with_fallback<G>(
         Ok(())
     })?;
     Ok((steps, guards))
+}
+
+/// Convert one [`crate::x11_text_plan::PlannedBatch`]'s keys into evdev
+/// transitions plus the sorted step indices after which the sender must flush
+/// and pause before crossing an ASCII / non-ASCII (or borrowed-keycode)
+/// boundary.
+fn plan_batch_steps(
+    keys: &[crate::x11_text_plan::PlannedKey],
+    shift_x_keycode: Option<u8>,
+) -> (Vec<KeyStep>, Vec<usize>) {
+    let shift = shift_x_keycode.and_then(evdev_code_for_x_keycode);
+    let mut steps = Vec::with_capacity(keys.len() * 2);
+    let mut boundaries = Vec::new();
+    for key in keys {
+        if key.flush_before {
+            if let Some(last) = steps.len().checked_sub(1) {
+                if boundaries.last() != Some(&last) {
+                    boundaries.push(last);
+                }
+            }
+        }
+        tap_steps(key.keycode, key.needs_shift, shift, &mut steps);
+    }
+    (steps, boundaries)
 }
 
 /// Plan a chord: modifiers pressed in order, the key tapped (with Shift when
@@ -389,7 +408,7 @@ fn disable_key_repeat(display: *mut x11::xlib::Display, slave_keyboard_id: i32) 
 /// The key a new keyboard taps to warm up: evdev `KEY_UNKNOWN`, `NoSymbol` in
 /// every evdev keymap, so it types nothing anywhere. No text borrows it
 /// (`is_spare_keycode`), so it stays that way.
-pub(super) const WARM_UP_X_KEYCODE: u8 = 248;
+pub(super) const WARM_UP_X_KEYCODE: u8 = crate::x11_text_plan::WARM_UP_X_KEYCODE;
 const WARM_UP_EVDEV_CODE: u16 = WARM_UP_X_KEYCODE as u16 - X_KEYCODE_OFFSET;
 
 /// The first key events of a freshly hot-plugged keyboard were observed to
@@ -672,16 +691,17 @@ impl StepPacing {
 }
 
 /// Deliver `steps` to `target_window` through the session's virtual master
-/// keyboard. The caller holds the session's MPX operation guard. `borrowed`
+/// keyboard. The caller holds the session's MPX operation guard. `client`
 /// keeps any spare-keycode remaps alive until the server has processed the
-/// events.
+/// events and the target has been synced / waited out the idle window.
 fn deliver(
     cursor_id: &str,
     target_window: u64,
     steps: &[KeyStep],
-    mut borrowed: BorrowedKeycodes<'_>,
-    keymap_conn: &RustConnection,
+    boundaries: &[usize],
+    mut client: TextClient<'_>,
     pacing: StepPacing,
+    has_extended: bool,
 ) -> Result<KeyboardDeliveryReport> {
     // The kernel drops a press of a held key and a release of a free one, so
     // the server would never report them and the confirm count would stall.
@@ -730,11 +750,22 @@ fn deliver(
             );
         }
 
-        let confirm_at = confirm_points(steps);
+        let mut confirm_at = confirm_points(steps);
+        for &boundary in boundaries {
+            if boundary + 1 < steps.len() {
+                confirm_at.push(boundary);
+            }
+        }
+        confirm_at.sort_unstable();
+        confirm_at.dedup();
         for (sent, step) in steps.iter().enumerate() {
+            let keycode = step.x_keycode();
+            if step.press {
+                client.record_recipient(keycode);
+            }
             delivery.write(*step)?;
-            borrowed.mark_sent(step.x_keycode());
-            let pacing = if borrowed.contains(step.x_keycode()) {
+            client.borrowed.mark_sent(keycode);
+            let step_pacing = if has_extended || client.borrowed.contains(keycode) {
                 StepPacing {
                     step: pacing.step.max(StepPacing::keys().step),
                     ..pacing
@@ -743,9 +774,9 @@ fn deliver(
                 pacing
             };
             let pause = if step.press {
-                pacing.step
+                step_pacing.step
             } else {
-                pacing.step + pacing.after_release
+                step_pacing.step + step_pacing.after_release
             };
             if !pause.is_zero() {
                 sleep(pause);
@@ -758,13 +789,16 @@ fn deliver(
                     characters(&steps[..=sent])
                 );
             }
+            if !step.press && boundaries.binary_search(&sent).is_ok() {
+                pause_unless_zero(crate::x11_text_plan::boundary_pause(pause));
+            }
         }
         let delivery_confirmed = delivery.read_all();
         // The raw event proves the server consumed the transition; give the
         // toolkit a beat to translate it under any temporary remap before the
         // keymap is restored.
-        sleep(borrowed.idle_left().max(Duration::from_millis(30)));
-        let _ = keymap_conn.get_input_focus()?.reply();
+        sleep(client.borrowed.idle_left().max(Duration::from_millis(30)));
+        let _ = client.conn.get_input_focus()?.reply();
         let virtual_focus_held = xi_get_focus(display, ids.keyboard_id) == Some(window);
         let core_focus_unchanged = core_focus(display) == core_before;
         if !delivery_confirmed {
@@ -788,7 +822,7 @@ fn deliver(
     })();
     // The delivery has ended, and unplugged a keyboard with unread keys, so
     // the server reads none of them under the restored keymap.
-    drop(borrowed);
+    drop(client);
     // The master pair is retained for reuse. Per-call teardown would hot-plug
     // a uinput keyboard and churn the XInput hierarchy on every keystroke
     // batch — enough to crash LibreOffice VCL. The pair is released (pooled, or
@@ -887,25 +921,30 @@ fn keyboard_text(
 ) -> Result<KeyboardDeliveryReport> {
     let (_op, cursor_id) = session_guard(session, target_window)?;
     let keymap = Keymap::load()?;
-    // Characters absent from the keymap (a sparse layout, or a non-Latin
-    // glyph) are hosted on spare keycodes, with a guard that
-    // restores the map after delivery. plan_text_with_fallback resolves each
-    // character in ORIGINAL text order — remapping a character never defers
-    // it behind the characters that came after it, or a mixed-script string
-    // (e.g. an ASCII prefix, a character needing remap, then more ASCII)
-    // would come out with all the in-map characters first, reordering the
-    // typed text relative to what was asked for.
-    let (steps, guards) =
-        plan_text_with_fallback(&keymap.mapping, keymap.shift, text, |ch, mapping| {
-            keycode_for_keysym(&keymap.conn, mapping, keysym_for_char(ch), &ch.to_string())
-        })?;
+    // Characters absent from columns 0 and 1 (a sparse layout, an AltGr-only
+    // glyph, or a non-Latin glyph) are hosted on spare keycodes, with a guard
+    // that restores the map after delivery. plan_single_batch allocates
+    // contiguous spares up front in original text order so all bindings commit
+    // in the fewest ChangeKeyboardMapping calls and settle before typing.
+    let batch = crate::x11_text_plan::plan_single_batch(
+        text,
+        keymap.mapping.keysyms_per_keycode,
+        &keymap.mapping.keysyms,
+    )?;
+    let mut client = TextClient::new(&keymap.conn, Some(target_window as Window));
+    client.bind_batch(keymap.mapping.keysyms_per_keycode, &batch.bindings)?;
+    if !batch.bindings.is_empty() {
+        client.wait_after_bind();
+    }
+    let (steps, boundaries) = plan_batch_steps(&batch.keys, keymap.shift);
     deliver(
         &cursor_id,
         target_window,
         &steps,
-        BorrowedKeycodes::new(guards),
-        &keymap.conn,
+        &boundaries,
+        client,
         StepPacing::for_text(pacing),
+        batch.has_extended,
     )
 }
 
@@ -956,13 +995,19 @@ fn keyboard_key(
         }
     };
     let steps = plan_chord(&modifier_keycodes, keycode, needs_shift, keymap.shift);
+    let mut client = TextClient::new(&keymap.conn, Some(target_window as Window));
+    client.adopt_guards(guards);
+    if !client.borrowed.is_empty() {
+        client.wait_after_bind();
+    }
     deliver(
         &cursor_id,
         target_window,
         &steps,
-        BorrowedKeycodes::new(guards),
-        &keymap.conn,
+        &[],
+        client,
         StepPacing::keys(),
+        false,
     )
 }
 
@@ -1260,6 +1305,48 @@ mod tests {
         assert_eq!(json["skipped_characters"], "€");
         assert_eq!(json["released_stuck_input"][0], "button1");
         assert!(report.delivery_notes().contains("button1"));
+    }
+
+    #[test]
+    fn batch_steps_for_grosse_preserve_order_and_mark_boundaries() {
+        let mut keymap = mapping();
+        let set = |keysyms: &mut [u32], keycode: usize, syms: [u32; 2]| {
+            let idx = (keycode - 8) * 2;
+            keysyms[idx..idx + 2].copy_from_slice(&syms);
+        };
+        set(&mut keymap.keysyms, 42, [b'g' as u32, b'G' as u32]);
+        set(&mut keymap.keysyms, 27, [b'r' as u32, b'R' as u32]);
+        set(&mut keymap.keysyms, 26, [b'e' as u32, b'E' as u32]);
+        let batch = crate::x11_text_plan::plan_single_batch(
+            "Größe",
+            keymap.keysyms_per_keycode,
+            &keymap.keysyms,
+        )
+        .unwrap();
+        assert!(batch.has_extended);
+        assert_eq!(batch.bindings.len(), 2);
+        let oe = evdev_code_for_x_keycode(batch.bindings[0].keycode).unwrap();
+        let ss = evdev_code_for_x_keycode(batch.bindings[1].keycode).unwrap();
+        let (steps, boundaries) = plan_batch_steps(&batch.keys, Some(50));
+        assert_eq!(
+            steps,
+            vec![
+                step(42, true),
+                step(34, true),
+                step(34, false),
+                step(42, false),
+                step(19, true),
+                step(19, false),
+                step(oe, true),
+                step(oe, false),
+                step(ss, true),
+                step(ss, false),
+                step(18, true),
+                step(18, false),
+            ]
+        );
+        // Flush after 'r' release (index 5) and after 'ß' release (index 9).
+        assert_eq!(boundaries, vec![5, 9]);
     }
 
     #[test]

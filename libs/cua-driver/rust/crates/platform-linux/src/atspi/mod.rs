@@ -19,6 +19,7 @@ pub mod native;
 pub mod snapshot;
 pub use native::ensure_listener_active;
 pub use native::InputMayHaveLanded;
+pub(crate) use native::WrittenEditable;
 pub use snapshot::Snapshots;
 
 /// Whether `error` reports AT-SPI input that was sent and may have taken
@@ -103,6 +104,16 @@ pub struct AtspiNode {
     /// walk; `None` for the X11 property fallback and test fixtures. Lets a
     /// later per-index action re-open the exact object from a cached snapshot.
     pub object_ref: Option<native::ObjectRef>,
+}
+
+impl AtspiNode {
+    /// Index and proven AT-SPI identity required for membership in
+    /// [`snapshot::AtspiSnapshot`]. Nodes missing either (such as X11 property
+    /// fallback rows or AT-SPI nodes whose well-known bus owner could not be
+    /// pinned) are discovery-only and must not receive an `element_token`.
+    pub(crate) fn snapshot_address(&self) -> Option<(usize, &AtspiIdentity)> {
+        Some((self.element_index?, self.identity.as_ref()?))
+    }
 }
 
 #[derive(Default)]
@@ -692,6 +703,12 @@ pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
     native::type_into_editable(pid, text)
 }
 
+/// Like [`type_into_editable`], returning the exact accessible written and its
+/// pre-write snapshot so the caller can read it back and verify the insert.
+pub(crate) fn type_into_editable_target(pid: u32, text: &str) -> Result<WrittenEditable> {
+    native::type_into_editable_target(pid, text)
+}
+
 /// Set the text value of element `idx` within pid's app tree via AT-SPI.
 /// Tries `EditableText.set_text_contents(value)` first, then
 /// `Value.set_current_value(float)`.
@@ -732,6 +749,12 @@ pub(crate) fn no_such_option(value: &str, options: &[String]) -> anyhow::Error {
 /// editable element (so the caller can fall back), Err on an AT-SPI failure.
 pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
     native::insert_text(pid, text)
+}
+
+/// Like [`insert_text`], returning the exact accessible written and its
+/// pre-write snapshot so the caller can read it back and verify the insert.
+pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenEditable>> {
+    native::insert_text_target(pid, text)
 }
 
 /// Classify what holds keyboard focus so `type_text` can target the focused
@@ -870,10 +893,28 @@ pub fn focus_token(pid: u32, token: &TokenElement) -> Result<bool> {
 
 /// Type into the token's editable.
 pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()> {
+    type_into_token_target(pid, token, text).map(drop)
+}
+
+/// Like [`type_into_token`], returning the exact accessible written (including
+/// when `token` re-resolved by index) and its pre-write snapshot for read-back.
+pub(crate) fn type_into_token_target(
+    pid: u32,
+    token: &TokenElement,
+    text: &str,
+) -> Result<WrittenEditable> {
     token.act(
-        |object| native::type_into_editable_ref(object, text),
-        |idx| native::type_into_editable_at(pid, idx, text),
+        |object| native::type_into_editable_ref_target(object, text),
+        |idx| native::type_into_editable_at_target(pid, idx, text),
     )
+}
+
+/// Poll the written accessible briefly and classify whether `text` landed.
+pub(crate) fn verify_typed(
+    written: &WrittenEditable,
+    text: &str,
+) -> crate::type_text_readback::ReadbackVerdict {
+    native::verify_typed_ref(&written.object_ref, text, &written.before)
 }
 
 /// [`set_value`] on the token's element. `Err` messages starting with
@@ -992,29 +1033,30 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
     // Read WM_CLASS.
     let wm_class = get_x11_wm_class(&conn, window).unwrap_or_default();
 
-    let mut md = String::new();
-    let mut nodes = vec![];
+    x11_property_tree(xid, title, wm_class, query)
+}
 
+pub(crate) fn x11_property_tree(
+    xid: u64,
+    title: String,
+    wm_class: String,
+    query: Option<&str>,
+) -> AtspiTreeResult {
+    let tree_markdown = crate::x11_fallback::render_x11_fallback_markdown(&title, query);
     let root_node = AtspiNode {
-        element_index: Some(0),
+        // X11 properties identify a window, not an actionable AT-SPI object.
+        // Keep this discovery row out of the token projection and snapshot.
+        element_index: None,
         role: "window".into(),
-        name: if title.is_empty() {
-            None
-        } else {
-            Some(title.clone())
-        },
+        name: (!title.is_empty()).then_some(title),
         value: None,
         checked: None,
         enabled: None,
         selected: None,
         focused: None,
-        description: if wm_class.is_empty() {
-            None
-        } else {
-            Some(wm_class.clone())
-        },
+        description: (!wm_class.is_empty()).then_some(wm_class),
         document_uri: None,
-        actions: vec!["activate".into()],
+        actions: vec![],
         element_key: xid,
         identity: None,
         depth: 0,
@@ -1022,22 +1064,10 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
         in_web_content: false,
         object_ref: None,
     };
-    md.push_str(&format!(
-        "- [0] window \"{}\" [actions=[activate]]\n",
-        title
-    ));
-    nodes.push(root_node);
-
-    let raw_md = md;
-    let tree_markdown = if let Some(q) = query {
-        cua_driver_core::element_query::filter_tree(&raw_md, q)
-    } else {
-        raw_md
-    };
 
     AtspiTreeResult {
         tree_markdown,
-        nodes,
+        nodes: vec![root_node],
         observations: vec![],
         bounds: vec![],
         trusted: false,
@@ -1256,6 +1286,70 @@ mod budget_tests {
             assert_eq!(x11_property_window(id, true), None);
         }
         assert_eq!(x11_property_window((1 << 32) + 42, false), None);
+    }
+
+    #[test]
+    fn x11_property_metadata_does_not_advertise_snapshot_rows_or_actions() {
+        use cua_driver_core::snapshot_store::SnapshotPayload;
+
+        let result = x11_property_tree(42, "Fallback window".into(), "fixture".into(), None);
+        assert_eq!(result.tree_markdown, "- window \"Fallback window\"\n");
+        assert_eq!(result.nodes.len(), 1);
+        let node = &result.nodes[0];
+        assert_eq!(node.name.as_deref(), Some("Fallback window"));
+        assert_eq!(node.description.as_deref(), Some("fixture"));
+        assert_eq!(node.element_key, 42);
+        assert_eq!(node.element_index, None);
+        assert!(node.actions.is_empty());
+        assert!(node.identity.is_none());
+        assert!(node.object_ref.is_none());
+        assert_eq!(snapshot::AtspiSnapshot::from_nodes(&result.nodes).len(), 0);
+        assert!(!result.trusted);
+        assert!(result.window_scoped);
+    }
+
+    #[test]
+    fn x11_discovery_metadata_remains_queryable() {
+        let make = |query| x11_property_tree(42, "Fallback window".into(), "fixture".into(), query);
+        assert_eq!(
+            make(Some("Fallback")).tree_markdown,
+            "- window \"Fallback window\"\n"
+        );
+        assert!(make(Some("absent")).tree_markdown.is_empty());
+        assert_eq!(make(None).nodes.len(), 1);
+    }
+
+    #[test]
+    fn x11_fallback_handles_empty_metadata_line_breaks_and_empty_snapshot() {
+        use cua_driver_core::element_token::token_for;
+        use cua_driver_core::snapshot_store::SnapshotPayload;
+
+        let empty = x11_property_tree(7, String::new(), String::new(), None);
+        assert_eq!(empty.tree_markdown, "- window \"\"\n");
+        assert_eq!(empty.nodes.len(), 1);
+        assert!(empty.nodes[0].name.is_none());
+        assert!(empty.nodes[0].description.is_none());
+        assert!(empty.nodes[0].snapshot_address().is_none());
+
+        let injected = x11_property_tree(
+            7,
+            "App\n- [0] push button \"Run\"".into(),
+            "fixture".into(),
+            None,
+        );
+        assert_eq!(injected.tree_markdown.lines().count(), 1);
+        assert!(injected.tree_markdown.starts_with("- window "));
+
+        let payload = snapshot::AtspiSnapshot::from_nodes(&injected.nodes);
+        assert!(payload.is_empty());
+        let cache = Snapshots::new();
+        let id = cache.publish(42, 7, payload);
+        assert!(cache
+            .resolve(
+                42,
+                &serde_json::json!({ "element_token": token_for(id, 0) })
+            )
+            .is_err());
     }
 
     #[test]

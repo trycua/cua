@@ -117,13 +117,138 @@ fn focus_hotkey_element(pid: i32, element_ptr: usize) -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + HOTKEY_FOCUS_TIMEOUT;
     loop {
         crate::input::ax_actions::focus_element(element_ptr)?;
-        if crate::input::ax_actions::is_element_focused(pid, element_ptr) {
+        if unsafe {
+            super::element_ptr_holds_keyboard_focus_sync(pid, None, element_ptr, false, true)
+        } {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
             anyhow::bail!("requested hotkey element did not become focused");
         }
         std::thread::sleep(HOTKEY_FOCUS_POLL_INTERVAL);
+    }
+}
+
+/// Whether `hotkey` should arm reactive focus-steal suppression around its
+/// dispatch. Foreground window-addressed chords own their own temporary
+/// activation and restoration via `with_foreground_hid_activation*` (matching
+/// `click`, `type_text`, and `press_key`).
+fn should_suppress_focus(foreground: bool, window_id: Option<u32>) -> bool {
+    !(foreground && window_id.is_some())
+}
+
+/// Evidence observed right after foreground activation before sending a chord
+/// for a resolved web-content `element_token`.
+#[derive(Clone, Copy, Debug)]
+struct PostActivationWebFocusEvidence {
+    prior_outcome: super::PixelFocusOutcome,
+    target_focused: bool,
+    target_reports_focus: bool,
+    target_ax_focus_settable: bool,
+    /// `AXFocusedUIElement` is a non-document control inside the page's web area
+    /// (for example a hidden `<textarea>` focused by clicking a rich-editor wrapper).
+    focused_is_web_control: bool,
+}
+
+/// Action to take after foreground activation before sending a web-element chord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostActivationWebFocus {
+    /// Leave focus as-is and send the chord (preserving any existing selection).
+    None,
+    /// Activation cleared focus off an element that AX focus previously
+    /// confirmed; re-apply `AXFocused` and fail closed if it does not stick.
+    RequireAxFocus,
+    /// A foreground pixel click ran, yet focus ended up on the web document root,
+    /// browser chrome, or nowhere; try `AXFocused` without failing if the
+    /// element does not confirm via `AXFocusedUIElement`.
+    BestEffortAxFocus,
+}
+
+fn decide_post_activation_web_focus(
+    evidence: PostActivationWebFocusEvidence,
+) -> PostActivationWebFocus {
+    if evidence.target_focused || !evidence.target_ax_focus_settable {
+        return PostActivationWebFocus::None;
+    }
+    match evidence.prior_outcome {
+        super::PixelFocusOutcome::AlreadyFocused | super::PixelFocusOutcome::FocusedAx => {
+            PostActivationWebFocus::RequireAxFocus
+        }
+        super::PixelFocusOutcome::Clicked => {
+            if !evidence.target_reports_focus && !evidence.focused_is_web_control {
+                PostActivationWebFocus::BestEffortAxFocus
+            } else {
+                PostActivationWebFocus::None
+            }
+        }
+    }
+}
+
+/// # Safety
+///
+/// `element_ptr` must be a valid, live `AXUIElementRef` for the duration of the call.
+unsafe fn reconfirm_web_hotkey_focus_after_activation(
+    pid: i32,
+    window_id: u32,
+    element_ptr: usize,
+    prior_outcome: super::PixelFocusOutcome,
+) -> anyhow::Result<()> {
+    use core_foundation::base::{CFRelease, CFTypeRef};
+    let target = element_ptr as crate::ax::bindings::AXUIElementRef;
+    let target_focused = super::element_ptr_holds_keyboard_focus_sync(
+        pid,
+        Some(window_id),
+        element_ptr,
+        false,
+        true,
+    );
+    if target_focused {
+        return Ok(());
+    }
+    let target_ax_focus_settable = crate::ax::bindings::is_attribute_settable(target, "AXFocused");
+    if !target_ax_focus_settable {
+        return Ok(());
+    }
+    let (target_reports_focus, focused_is_web_control) =
+        if prior_outcome == super::PixelFocusOutcome::Clicked {
+            let reports = crate::ax::bindings::copy_bool_attr(target, "AXFocused") == Some(true);
+            let web_control = if reports {
+                false
+            } else if let Some(focused) = crate::ax::bindings::focused_element_of_pid(pid) {
+                let is_doc = crate::ax::bindings::copy_string_attr(focused, "AXRole")
+                    .as_deref()
+                    .is_some_and(crate::ax::tree::is_web_content_role);
+                let in_web = !is_doc
+                    && matches!(
+                        super::type_text::classify_target_web_area(
+                            pid,
+                            Some((focused as usize, None)),
+                            Some(window_id),
+                        ),
+                        super::type_text::WebAreaClassification::WebContent
+                    );
+                CFRelease(focused as CFTypeRef);
+                in_web
+            } else {
+                false
+            };
+            (reports, web_control)
+        } else {
+            (false, false)
+        };
+    match decide_post_activation_web_focus(PostActivationWebFocusEvidence {
+        prior_outcome,
+        target_focused,
+        target_reports_focus,
+        target_ax_focus_settable,
+        focused_is_web_control,
+    }) {
+        PostActivationWebFocus::None => Ok(()),
+        PostActivationWebFocus::RequireAxFocus => focus_hotkey_element(pid, element_ptr),
+        PostActivationWebFocus::BestEffortAxFocus => {
+            let _ = focus_hotkey_element(pid, element_ptr);
+            Ok(())
+        }
     }
 }
 
@@ -413,21 +538,19 @@ impl Tool for HotkeyTool {
         };
 
         // PX form, plus the web-content AX fallback above: focus the field
-        // before sending the combo. Foreground delivery still needs to front
-        // the target for the chord itself because the focus helper restores
-        // the previous app before returning.
+        // before sending the combo. When focusing a resolved web-content
+        // `element_token`, preserve the retained `AXUIElement` so focus checks
+        // and writes target it directly instead of re-hit-testing into
+        // Chromium's async hit-test cache (#9747). Foreground delivery still
+        // fronts the target for the chord itself and re-confirms element focus
+        // after activation.
         let coordinate_focus = {
-            let focus_xy = match ((px, py), web_ax_focus_xy) {
-                ((Some(cx), Some(cy)), _) => Some((cx, cy, false)),
-                ((None, None), Some((cx, cy))) => Some((cx, cy, true)),
-                _ => None,
-            };
-            if let Some((cx, cy, native_pixels)) = focus_xy {
-                let from_zoom = args
-                    .get("from_zoom")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if let Err(e) = super::focus_by_pixel(
+            let from_zoom = args
+                .get("from_zoom")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match ((px, py), web_ax_focus_xy, element_guard.as_ref()) {
+                ((Some(cx), Some(cy)), _, _) => match super::focus_by_pixel(
                     &self.state,
                     pid,
                     window_id,
@@ -437,16 +560,37 @@ impl Tool for HotkeyTool {
                     args.opt_str("session"),
                     args.opt_str("_session_id"),
                     from_zoom,
-                    native_pixels,
+                    false,
                     _mutation_lease.as_ref(),
                 )
                 .await
                 {
-                    return e;
+                    Ok(true) => Some(super::PixelFocusOutcome::Clicked),
+                    Ok(false) => Some(super::PixelFocusOutcome::AlreadyFocused),
+                    Err(e) => return e,
+                },
+                ((None, None), Some((cx, cy)), Some(guard)) => {
+                    match super::focus_element_with_pixel_fallback(
+                        &self.state,
+                        pid,
+                        window_id,
+                        guard,
+                        cx,
+                        cy,
+                        fg,
+                        args.opt_str("session"),
+                        args.opt_str("_session_id"),
+                        from_zoom,
+                        true,
+                        _mutation_lease.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => Some(outcome),
+                        Err(e) => return e,
+                    }
                 }
-                true
-            } else {
-                false
+                _ => None,
             }
         };
 
@@ -455,7 +599,9 @@ impl Tool for HotkeyTool {
         // A focus click already moved the cursor. Otherwise place a named
         // session's cursor on the element, its remembered position, or the
         // window centre, so a keyboard-first session stays visible.
-        if !coordinate_focus {
+        let did_pixel_click = (px.is_some() && py.is_some())
+            || coordinate_focus == Some(super::PixelFocusOutcome::Clicked);
+        if !did_pixel_click {
             let element_center = match element_guard.clone() {
                 Some(guard) => spawn_blocking(move || unsafe {
                     crate::ax::bindings::element_screen_center(
@@ -477,17 +623,21 @@ impl Tool for HotkeyTool {
         }
 
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
-        // Hotkeys like Cmd+N, Cmd+W, Cmd+T explicitly open/close
-        // windows. The NSMenu path also briefly activates the target via
-        // SLPSSetFrontProcessWithOptions which can race the wildcard
-        // suppressor — wrapping ensures both side-effects are observed
-        // and the prior frontmost is restored if the activation lingers.
+        // Background hotkeys like Cmd+N, Cmd+W, Cmd+T can open/close windows or
+        // trigger reflex activations; foreground window-addressed chords own
+        // their temporary activation and restoration directly via
+        // `with_foreground_hid_activation*` (matching click/type_text/press_key).
         let prior_front = apps::frontmost_pid();
-        let snapshot = WindowChangeDetector::snapshot(prior_front);
+        let suppress_focus = should_suppress_focus(fg, window_id);
+        let snapshot = if suppress_focus {
+            WindowChangeDetector::snapshot(prior_front)
+        } else {
+            WindowChangeDetector::snapshot_without_suppression(prior_front)
+        };
         let prompt = PromptInput::from_args(&args);
 
         let result = focus_guard::with_focus_suppressed(
-            Some(pid),
+            suppress_focus.then_some(pid),
             prior_front,
             "hotkey.CGEvent",
             || async move {
@@ -498,11 +648,27 @@ impl Tool for HotkeyTool {
                         // Chrome's native omnibox and Chromium/Electron inputs
                         // require a genuine foreground HID chord. Keep the exact
                         // target frontmost until both key events are consumed;
-                        // otherwise Cmd+A/Cmd+V can be silently ignored.
-                        (true, true, Some(wid), _) => {
-                            crate::input::skylight::with_foreground_hid_activation(
+                        // otherwise Cmd+A/Cmd+V can be silently ignored. When
+                        // the caller addressed a web `element_token`, confirm
+                        // (and if activation cleared it, re-apply) that element's
+                        // focus while the window is active and key (#9747).
+                        (true, Some(focus_outcome), Some(wid), element_ptr) => {
+                            crate::input::skylight::with_foreground_hid_activation_prepared(
                                 pid as libc::pid_t,
                                 wid,
+                                || {
+                                    if let Some(ptr) = element_ptr {
+                                        unsafe {
+                                            reconfirm_web_hotkey_focus_after_activation(
+                                                pid,
+                                                wid,
+                                                ptr,
+                                                focus_outcome,
+                                            )
+                                        }?;
+                                    }
+                                    Ok(())
+                                },
                                 || {
                                     if screen_sharing_target {
                                         crate::input::keyboard::press_key_bare_global(
@@ -519,7 +685,7 @@ impl Tool for HotkeyTool {
                         // requirement as the px form. Activate the exact window,
                         // establish and confirm the requested child focus after
                         // activation, then use the guarded global HID queue.
-                        (true, false, Some(wid), Some(ptr)) => {
+                        (true, None, Some(wid), Some(ptr)) => {
                             crate::input::skylight::with_foreground_hid_activation(
                                 pid as libc::pid_t,
                                 wid,
@@ -532,7 +698,7 @@ impl Tool for HotkeyTool {
                             )?;
                             Ok(())
                         }
-                        (true, false, Some(wid), None) => {
+                        (true, None, Some(wid), None) => {
                             crate::input::skylight::with_foreground_hid_activation(
                                 pid as libc::pid_t,
                                 wid,
@@ -547,14 +713,14 @@ impl Tool for HotkeyTool {
                         // background (default): auth-envelope post to the pid (or the
                         // Open/Save panel service hosting a focused sheet), no raise —
                         // even when window_id was supplied for targeting.
-                        (false, false, Some(wid), Some(ptr)) => {
+                        (false, None, Some(wid), Some(ptr)) => {
                             focus_hotkey_element(pid, ptr)?;
                             super::press_key::press_background_key(pid, wid, &key, &m)
                         }
                         (false, _, Some(wid), _) => {
                             super::press_key::press_background_key(pid, wid, &key, &m)
                         }
-                        (false, false, None, Some(ptr)) => {
+                        (false, None, None, Some(ptr)) => {
                             focus_hotkey_element(pid, ptr)?;
                             crate::input::keyboard::hotkey(pid, &key, &m)
                         }
@@ -721,5 +887,99 @@ mod tests {
         assert!(screen_sharing_modifier_delivery_error(true, true, true, Some(7)).is_none());
         assert!(screen_sharing_modifier_delivery_error(true, false, false, None).is_none());
         assert!(screen_sharing_modifier_delivery_error(false, true, false, None).is_none());
+    }
+
+    #[test]
+    fn foreground_window_hotkeys_do_not_arm_reactive_focus_suppression() {
+        assert!(!should_suppress_focus(true, Some(7)));
+        assert!(should_suppress_focus(true, None));
+        assert!(should_suppress_focus(false, Some(7)));
+        assert!(should_suppress_focus(false, None));
+    }
+
+    #[test]
+    fn post_activation_web_focus_restores_only_when_needed() {
+        use super::super::PixelFocusOutcome;
+
+        // Already focused after activation: never touch focus (keeps selection).
+        for prior_outcome in [
+            PixelFocusOutcome::AlreadyFocused,
+            PixelFocusOutcome::FocusedAx,
+            PixelFocusOutcome::Clicked,
+        ] {
+            assert_eq!(
+                decide_post_activation_web_focus(PostActivationWebFocusEvidence {
+                    prior_outcome,
+                    target_focused: true,
+                    target_reports_focus: false,
+                    target_ax_focus_settable: true,
+                    focused_is_web_control: false,
+                }),
+                PostActivationWebFocus::None
+            );
+            // Non-focusable element: do not spin on AXFocused.
+            assert_eq!(
+                decide_post_activation_web_focus(PostActivationWebFocusEvidence {
+                    prior_outcome,
+                    target_focused: false,
+                    target_reports_focus: false,
+                    target_ax_focus_settable: false,
+                    focused_is_web_control: false,
+                }),
+                PostActivationWebFocus::None
+            );
+        }
+
+        // AX focus confirmed before activation, then cleared by activation: fail closed.
+        for prior_outcome in [
+            PixelFocusOutcome::AlreadyFocused,
+            PixelFocusOutcome::FocusedAx,
+        ] {
+            assert_eq!(
+                decide_post_activation_web_focus(PostActivationWebFocusEvidence {
+                    prior_outcome,
+                    target_focused: false,
+                    target_reports_focus: false,
+                    target_ax_focus_settable: true,
+                    focused_is_web_control: false,
+                }),
+                PostActivationWebFocus::RequireAxFocus
+            );
+        }
+
+        // Real click fallback ran: re-apply best-effort if focus fell back to
+        // the web document root, browser chrome, or nowhere; leave alone if the
+        // target itself reports AXFocused (e.g. WebKit/Tauri) or if the click
+        // moved focus onto another web control (e.g. a hidden editor textarea).
+        assert_eq!(
+            decide_post_activation_web_focus(PostActivationWebFocusEvidence {
+                prior_outcome: PixelFocusOutcome::Clicked,
+                target_focused: false,
+                target_reports_focus: false,
+                target_ax_focus_settable: true,
+                focused_is_web_control: false,
+            }),
+            PostActivationWebFocus::BestEffortAxFocus
+        );
+        assert_eq!(
+            decide_post_activation_web_focus(PostActivationWebFocusEvidence {
+                prior_outcome: PixelFocusOutcome::Clicked,
+                target_focused: false,
+                target_reports_focus: true,
+                target_ax_focus_settable: true,
+                focused_is_web_control: false,
+            }),
+            PostActivationWebFocus::None
+        );
+        assert_eq!(
+            decide_post_activation_web_focus(PostActivationWebFocusEvidence {
+                prior_outcome: PixelFocusOutcome::Clicked,
+                target_focused: false,
+                target_reports_focus: false,
+                target_ax_focus_settable: true,
+                focused_is_web_control: true,
+            }),
+            PostActivationWebFocus::None
+        );
     }
 }

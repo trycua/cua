@@ -45,6 +45,7 @@ pub use mpx_keyboard::{
     send_virtual_keyboard_text_paced, KeyboardDeliveryReport, MPX_UINPUT_PATH,
 };
 
+use crate::x11_text_plan::{self, KEY_DELAY_MS, SPARE_KEYCODE_BIND_SETTLE, SPARE_KEYCODE_IDLE};
 use anyhow::{anyhow, bail, Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
@@ -64,7 +65,6 @@ use x11rb::rust_connection::RustConnection;
 
 const CLICK_DELAY_MS: u64 = 35;
 pub(crate) const DOUBLE_CLICK_DELAY_MS: u64 = 50;
-const KEY_DELAY_MS: u64 = 10;
 
 /// How `type_text` paces key delivery on X11 (see
 /// [`cua_driver_core::type_pacing`] for the shared contract). The default,
@@ -109,13 +109,6 @@ impl TypePacing {
     }
 }
 const PING_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long borrowed keycodes stay bound after the last key on them. X11
-/// has no signal that a client has translated a key event: Xlib and Qt look
-/// keys up in their own copy of the keymap, and a server round trip or a
-/// `_NET_WM_PING` answer does not prove the lookup happened. A client that
-/// looks a key up later than this after it was sent reads `NoSymbol`
-/// (pinned by `spare_keycode_restore_tests`).
-const SPARE_KEYCODE_IDLE: Duration = Duration::from_millis(150);
 static PING_SERIAL: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone, Debug)]
@@ -3751,6 +3744,7 @@ fn pause_unless_zero(d: Duration) {
     }
 }
 
+#[cfg(test)]
 fn type_text_with_preflight<G>(
     text: &str,
     keymap: &GetKeyboardMappingReply,
@@ -3769,12 +3763,11 @@ fn type_text_with_preflight<G>(
                     Some(key) => key,
                     None => {
                         let (keycode, guard) = remap(ch, &mut mapping).map_err(|error| {
-                            let needed = text
-                                .chars()
-                                .map(mpx_keyboard::keysym_for_char)
-                                .filter(|keysym| !keymap.keysyms.contains(keysym))
-                                .collect::<std::collections::HashSet<_>>()
-                                .len();
+                            let needed = x11_text_plan::missing_keysym_count(
+                                text,
+                                keymap.keysyms_per_keycode,
+                                &keymap.keysyms,
+                            );
                             anyhow::anyhow!(
                                 "typed 0 of {} characters: the text needs {needed} spare keycodes: {error:#}",
                                 text.chars().count()
@@ -3796,84 +3789,38 @@ fn type_text_with_preflight<G>(
     Ok(guards)
 }
 
-fn type_text_in_spare_batches<G>(
-    text: &str,
-    mapping: &GetKeyboardMappingReply,
-    mut remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
-    mut send: impl FnMut(u8, bool) -> Result<()>,
-    mut finish: impl FnMut() -> bool,
-) -> Result<()> {
-    let total = text.chars().count();
-    let spares = match mapping.keysyms_per_keycode as usize {
-        0 => 0,
-        per => mapping
-            .keysyms
-            .chunks(per)
-            .enumerate()
-            .filter(|&(i, syms)| is_spare_keycode(8 + i, syms))
-            .count(),
-    };
-    let mut rest = text.chars().peekable();
-    let mut typed = 0;
-    while rest.peek().is_some() {
-        let mut mapping = mapping.clone();
-        let mut guards = Vec::new();
-        let mut resolved = std::collections::HashMap::new();
-        let mut remapped = 0;
-        let mut keys = Vec::new();
-        while let Some(&ch) = rest.peek() {
-            let key = match resolved
-                .get(&ch)
-                .copied()
-                .or_else(|| char_to_keycode_shift(&mapping, mpx_keyboard::keysym_for_char(ch)))
-            {
-                Some(key) => key,
-                None if spares > 0 && remapped == spares => break,
-                None => {
-                    let (keycode, guard) = remap(ch, &mut mapping).map_err(|error| {
-                        anyhow::anyhow!("typed {typed} of {total} characters: {error:#}")
-                    })?;
-                    remapped += 1;
-                    guards.extend(guard);
-                    resolved.insert(ch, (keycode, false));
-                    (keycode, false)
-                }
-            };
-            keys.push(key);
-            rest.next();
-        }
-        for (keycode, needs_shift) in keys {
-            send(keycode, needs_shift)?;
-            typed += 1;
-        }
-        if !finish() && rest.peek().is_some() {
-            bail!(
-                "typed {typed} of {total} characters: the client has not confirmed reading the keys on the spare keycodes the next characters need"
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Type a string with an additional `inter_char_ms` delay between each character.
 pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Result<()> {
     let pacing = TypePacing {
         delay_ms: inter_char_ms,
     };
-    let sent = std::cell::Cell::new(0usize);
+    let sent = Cell::new(0usize);
+    let prev_gap = Cell::new(Duration::ZERO);
     let (conn, _) = connect_x11_for_input()?;
     let window = xid as u32;
     let root = conn.setup().roots[0].root;
     let mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
+    let per = mapping.keysyms_per_keycode;
+    let batches = x11_text_plan::plan_text_batches(text, per, &mapping.keysyms)?;
     let client = RefCell::new(TextClient::new(&conn, Some(window)));
-    type_text_in_spare_batches(
-        text,
-        &mapping,
-        |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
-        |keycode, needs_shift| {
-            client.borrow_mut().record_recipient(keycode);
-            let pacing = client.borrow().pacing_for(keycode, pacing);
-            let state = if needs_shift {
+    x11_text_plan::run_planned_batches(
+        batches,
+        text.chars().count(),
+        |bindings| client.borrow_mut().bind_batch(per, bindings),
+        |()| {
+            client.borrow_mut().wait_after_bind();
+            Ok(())
+        },
+        |key, has_extended| {
+            if key.flush_before {
+                conn.get_input_focus()?.reply()?;
+                pause_unless_zero(x11_text_plan::boundary_pause(prev_gap.get()));
+            }
+            client.borrow_mut().record_recipient(key.keycode);
+            let key_pacing = TypePacing {
+                delay_ms: x11_text_plan::effective_delay_ms(pacing.delay_ms, has_extended),
+            };
+            let state = if key.needs_shift {
                 KeyButMask::SHIFT
             } else {
                 KeyButMask::from(0u16)
@@ -3881,7 +3828,7 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
 
             let press = KeyPressEvent {
                 response_type: KEY_PRESS_EVENT,
-                detail: keycode,
+                detail: key.keycode,
                 sequence: 0,
                 time: x11rb::CURRENT_TIME,
                 root,
@@ -3896,7 +3843,7 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
             };
             let release = KeyReleaseEvent {
                 response_type: KEY_RELEASE_EVENT,
-                detail: keycode,
+                detail: key.keycode,
                 sequence: 0,
                 time: x11rb::CURRENT_TIME,
                 root,
@@ -3913,19 +3860,24 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
             admitted(|| conn.send_event(false, window, EventMask::KEY_PRESS, press))?;
             // Start the hold interval after sending the press, not while it is buffered.
             conn.flush()?;
-            pause_unless_zero(pacing.hold());
+            pause_unless_zero(key_pacing.hold());
             conn.send_event(false, window, EventMask::KEY_RELEASE, release)?;
             conn.flush()?;
-            client.borrow_mut().borrowed.mark_sent(keycode);
-            pause_unless_zero(pacing.gap());
+            client.borrow_mut().borrowed.mark_sent(key.keycode);
+            let gap = key_pacing.gap();
+            pause_unless_zero(gap);
+            prev_gap.set(gap);
             sent.set(sent.get() + 1);
-            if pacing.batch_boundary(sent.get()) {
+            if key_pacing.batch_boundary(sent.get()) {
                 // Bound what the client has queued before sending more.
                 conn.get_input_focus()?.reply()?;
             }
             Ok(())
         },
-        || client.borrow_mut().release(),
+        |()| {
+            prev_gap.set(Duration::ZERO);
+            client.borrow_mut().release()
+        },
     )?;
     // Deliver the final release before this short-lived connection closes.
     conn.get_input_focus()?.reply()?;
@@ -3949,10 +3901,13 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
     type_text_xtest(&conn, text, pacing)
 }
 
-fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Result<()> {
+pub(crate) fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Result<()> {
     use x11rb::protocol::xtest::ConnectionExt as _;
-    let sent = std::cell::Cell::new(0usize);
+    let sent = Cell::new(0usize);
+    let prev_gap = Cell::new(Duration::ZERO);
     let mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
+    let per = mapping.keysyms_per_keycode;
+    let batches = x11_text_plan::plan_text_batches(text, per, &mapping.keysyms)?;
     // Shift keycode (modifier index 0) for shifted characters.
     let modmap = conn.get_modifier_mapping()?.reply()?;
     let kpm = modmap.keycodes_per_modifier() as usize;
@@ -3963,36 +3918,56 @@ fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Res
         .unwrap_or(50);
     let caps_lock = CapsLockOff::engage(conn, modmap.keycodes.get(kpm..2 * kpm).unwrap_or(&[]))?;
     let client = RefCell::new(TextClient::new(conn, None));
-    type_text_in_spare_batches(
-        text,
-        &mapping,
-        |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
-        |keycode, needs_shift| {
-            client.borrow_mut().record_recipient(keycode);
-            let pacing = client.borrow().pacing_for(keycode, pacing);
+    x11_text_plan::run_planned_batches(
+        batches,
+        text.chars().count(),
+        |bindings| client.borrow_mut().bind_batch(per, bindings),
+        |()| {
+            client.borrow_mut().wait_after_bind();
+            Ok(())
+        },
+        |key, has_extended| {
+            if key.flush_before {
+                conn.get_input_focus()?.reply()?;
+                pause_unless_zero(x11_text_plan::boundary_pause(prev_gap.get()));
+            }
+            client.borrow_mut().record_recipient(key.keycode);
+            let key_pacing = TypePacing {
+                delay_ms: x11_text_plan::effective_delay_ms(pacing.delay_ms, has_extended),
+            };
             let mut delivered = Delivered::new(conn);
-            for kc in needs_shift.then_some(shift_kc).into_iter().chain([keycode]) {
+            for kc in key
+                .needs_shift
+                .then_some(shift_kc)
+                .into_iter()
+                .chain([key.keycode])
+            {
                 delivered.press(KEY_PRESS_EVENT, kc, || {
                     conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
                 })?;
             }
-            if !pacing.hold().is_zero() {
+            if !key_pacing.hold().is_zero() {
                 conn.flush()?;
-                pause_unless_zero(pacing.hold());
+                pause_unless_zero(key_pacing.hold());
             }
             delivered.release_held()?;
             conn.flush()?;
-            client.borrow_mut().borrowed.mark_sent(keycode);
+            client.borrow_mut().borrowed.mark_sent(key.keycode);
             delivered.confirmed();
-            pause_unless_zero(pacing.gap());
+            let gap = key_pacing.gap();
+            pause_unless_zero(gap);
+            prev_gap.set(gap);
             sent.set(sent.get() + 1);
-            if pacing.batch_boundary(sent.get()) {
+            if key_pacing.batch_boundary(sent.get()) {
                 // Bound what the server and client have queued before sending more.
                 conn.get_input_focus()?.reply()?;
             }
             Ok(())
         },
-        || client.borrow_mut().release(),
+        |()| {
+            prev_gap.set(Duration::ZERO);
+            client.borrow_mut().release()
+        },
     )?;
     drop(caps_lock);
     // Round-trip so the server delivers the final character's key events before
@@ -4523,19 +4498,7 @@ fn send_key_to_target(
 /// unshifted column when a keysym appears in both. Keysym for ASCII / Latin-1
 /// is just the codepoint.
 fn char_to_keycode_shift(mapping: &GetKeyboardMappingReply, keysym: u32) -> Option<(u8, bool)> {
-    let per = mapping.keysyms_per_keycode as usize;
-    if per == 0 {
-        return None;
-    }
-    for (i, syms) in mapping.keysyms.chunks(per).enumerate() {
-        if syms.first() == Some(&keysym) {
-            return Some(((8 + i) as u8, false));
-        }
-        if per > 1 && syms.get(1) == Some(&keysym) {
-            return Some(((8 + i) as u8, true));
-        }
-    }
-    None
+    x11_text_plan::lookup_keycode_shift(mapping.keysyms_per_keycode, &mapping.keysyms, keysym)
 }
 
 /// Map a human key name (e.g. "Return", "F5", "a") to its X11 keysym. Pure name
@@ -4859,24 +4822,35 @@ mod spare_keycode_restore_tests {
 
         let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
         let mapping = conn.get_keyboard_mapping(8, 248).unwrap().reply().unwrap();
+        let per = mapping.keysyms_per_keycode;
+        let batches = x11_text_plan::plan_text_batches(TEXT, per, &mapping.keysyms).unwrap();
         let client = RefCell::new(TextClient::new(&conn, None));
-        type_text_in_spare_batches(
-            TEXT,
-            &mapping,
-            |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
-            |keycode, _| {
-                client.borrow_mut().record_recipient(keycode);
-                let pacing = client.borrow().pacing_for(keycode, TypePacing::default());
+        x11_text_plan::run_planned_batches(
+            batches,
+            TEXT.chars().count(),
+            |bindings| client.borrow_mut().bind_batch(per, bindings),
+            |()| {
+                client.borrow_mut().wait_after_bind();
+                Ok(())
+            },
+            |key, has_extended| {
+                client.borrow_mut().record_recipient(key.keycode);
+                let pacing = TypePacing {
+                    delay_ms: x11_text_plan::effective_delay_ms(
+                        TypePacing::default().delay_ms,
+                        has_extended,
+                    ),
+                };
                 assert_eq!(pacing.delay_ms, KEY_DELAY_MS);
                 for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
-                    conn.xtest_fake_input(kind, keycode, 0, x11rb::NONE, 0, 0, 0)?;
+                    conn.xtest_fake_input(kind, key.keycode, 0, x11rb::NONE, 0, 0, 0)?;
                 }
                 conn.flush()?;
-                client.borrow_mut().borrowed.mark_sent(keycode);
+                client.borrow_mut().borrowed.mark_sent(key.keycode);
                 pause_unless_zero(pacing.hold() + pacing.gap());
                 Ok(())
             },
-            || client.borrow_mut().release(),
+            |()| client.borrow_mut().release(),
         )
         .unwrap();
 
@@ -5217,17 +5191,19 @@ mod caps_lock_tests {
 #[cfg(test)]
 mod key_name_alias_tests {
     use super::{
-        char_to_keycode_shift, key_name_to_keysym, reserve_spare_keycode,
-        type_text_in_spare_batches, GetKeyboardMappingReply,
+        char_to_keycode_shift, key_name_to_keysym, reserve_spare_keycode, x11_text_plan,
+        GetKeyboardMappingReply,
     };
 
     #[test]
     fn text_batches_types_more_distinct_unmapped_characters_than_spares() {
         use std::cell::RefCell;
-        struct Restore<'a>(u8, &'a RefCell<Vec<(&'static str, u8)>>);
+        struct Restore<'a>(Vec<u8>, &'a RefCell<Vec<(&'static str, u8)>>);
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
-                self.1.borrow_mut().push(("restore", self.0));
+                for &keycode in &self.0 {
+                    self.1.borrow_mut().push(("restore", keycode));
+                }
             }
         }
         let mapping = GetKeyboardMappingReply {
@@ -5235,26 +5211,28 @@ mod key_name_alias_tests {
             sequence: 0,
             keysyms: vec!['a' as u32, 'A' as u32, 0, 0, 0, 0],
         };
+        let text = "a你好你世a世";
+        let batches =
+            x11_text_plan::plan_text_batches(text, mapping.keysyms_per_keycode, &mapping.keysyms)
+                .unwrap();
         let log = RefCell::new(Vec::new());
-        type_text_in_spare_batches(
-            "a你好你世a世",
-            &mapping,
-            |ch, mapping| {
-                reserve_spare_keycode(
-                    mapping,
-                    super::mpx_keyboard::keysym_for_char(ch),
-                    |spare, _, _, _| {
-                        log.borrow_mut().push(("remap", spare));
-                        Ok(Restore(spare, &log))
-                    },
-                )
-                .map(|(keycode, guard)| (keycode, Some(guard)))
+        x11_text_plan::run_planned_batches(
+            batches,
+            text.chars().count(),
+            |bindings| {
+                let mut keycodes = Vec::with_capacity(bindings.len());
+                for binding in bindings {
+                    log.borrow_mut().push(("remap", binding.keycode));
+                    keycodes.push(binding.keycode);
+                }
+                Ok(Restore(keycodes, &log))
             },
-            |keycode, _| {
-                log.borrow_mut().push(("send", keycode));
+            |_| Ok(()),
+            |key, _| {
+                log.borrow_mut().push(("send", key.keycode));
                 Ok(())
             },
-            || true,
+            |_| true,
         )
         .unwrap();
         assert_eq!(
@@ -5316,23 +5294,21 @@ mod key_name_alias_tests {
             sequence: 0,
             keysyms: vec![0, 0, 0, 0, 'a' as u32, 'A' as u32],
         };
+        let text = "你好";
+        let batches =
+            x11_text_plan::plan_text_batches(text, mapping.keysyms_per_keycode, &mapping.keysyms)
+                .unwrap();
         let mut events = Vec::new();
-        type_text_in_spare_batches(
-            "你好",
-            &mapping,
-            |ch, mapping| {
-                reserve_spare_keycode(
-                    mapping,
-                    super::mpx_keyboard::keysym_for_char(ch),
-                    |_, _, _, _| Ok(()),
-                )
-                .map(|(keycode, guard)| (keycode, Some(guard)))
-            },
-            |keycode, _| {
-                events.push(keycode);
+        x11_text_plan::run_planned_batches(
+            batches,
+            text.chars().count(),
+            |_| Ok(()),
+            |()| Ok(()),
+            |key, _| {
+                events.push(key.keycode);
                 Ok(())
             },
-            || true,
+            |()| true,
         )
         .unwrap();
         assert_eq!(events, [9, 9]);
@@ -5345,19 +5321,30 @@ mod key_name_alias_tests {
             sequence: 0,
             keysyms: vec!['a' as u32, 'A' as u32, 0, 0],
         };
+        let text = "你a好";
+        let batches =
+            x11_text_plan::plan_text_batches(text, mapping.keysyms_per_keycode, &mapping.keysyms)
+                .unwrap();
         let mut events = Vec::new();
-        let error = type_text_in_spare_batches::<()>(
-            "你a好",
-            &mapping,
-            |ch, _| match ch {
-                '你' => Ok((9, None)),
-                _ => anyhow::bail!("keymap changed"),
+        let mut batch_idx = 0usize;
+        let error = x11_text_plan::run_planned_batches(
+            batches,
+            text.chars().count(),
+            |_| {
+                let current = batch_idx;
+                batch_idx += 1;
+                if current == 0 {
+                    Ok(())
+                } else {
+                    anyhow::bail!("keymap changed")
+                }
             },
-            |keycode, _| {
-                events.push(keycode);
+            |()| Ok(()),
+            |key, _| {
+                events.push(key.keycode);
                 Ok(())
             },
-            || true,
+            |()| true,
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "typed 2 of 3 characters: keymap changed");
@@ -5375,23 +5362,23 @@ mod key_name_alias_tests {
             ("你", Ok(vec![9])),
             ("你好", Err("typed 1 of 2 characters: the client has not confirmed reading the keys on the spare keycodes the next characters need")),
         ] {
-            let mut events = Vec::new();
-            let typed = type_text_in_spare_batches(
+            let batches = x11_text_plan::plan_text_batches(
                 text,
-                &mapping,
-                |ch, mapping| {
-                    reserve_spare_keycode(
-                        mapping,
-                        super::mpx_keyboard::keysym_for_char(ch),
-                        |_, _, _, _| Ok(()),
-                    )
-                    .map(|(keycode, guard)| (keycode, Some(guard)))
-                },
-                |keycode, _| {
-                    events.push(keycode);
+                mapping.keysyms_per_keycode,
+                &mapping.keysyms,
+            )
+            .unwrap();
+            let mut events = Vec::new();
+            let typed = x11_text_plan::run_planned_batches(
+                batches,
+                text.chars().count(),
+                |_| Ok(()),
+                |()| Ok(()),
+                |key, _| {
+                    events.push(key.keycode);
                     Ok(())
                 },
-                || false,
+                |()| false,
             )
             .map(|()| events)
             .map_err(|error| error.to_string());
@@ -5464,23 +5451,59 @@ pub(crate) struct RemappedKeycode<'a> {
     keycode: u8,
     keysyms_per_keycode: u8,
     original_keysyms: Vec<u32>,
+    restored: bool,
+}
+
+fn write_keymap_runs(conn: &RustConnection, runs: &[x11_text_plan::KeymapRun]) -> Result<()> {
+    for run in runs {
+        conn.change_keyboard_mapping(
+            run.keycode_count,
+            run.first_keycode,
+            run.keysyms_per_keycode,
+            &run.keysyms,
+        )?;
+    }
+    Ok(())
+}
+
+fn restore_keymap_runs(conn: &RustConnection, runs: Vec<x11_text_plan::KeymapRun>) {
+    if runs.is_empty() {
+        return;
+    }
+    let restored = write_keymap_runs(conn, &runs)
+        .and_then(|()| conn.get_input_focus().map_err(anyhow::Error::from))
+        .and_then(|cookie| cookie.reply().map_err(anyhow::Error::from));
+    if restored.is_ok() {
+        return;
+    }
+    let Some(action) = action::current().filter(|action| action.is_abandoned()) else {
+        return;
+    };
+    let restore = move |conn: &RustConnection| write_keymap_runs(conn, &runs);
+    if let Err(error) = send_abandoned(action, restore) {
+        tracing::warn!("restoring borrowed keycodes after an abandoned call failed: {error:#}");
+    }
 }
 
 impl Drop for RemappedKeycode<'_> {
     fn drop(&mut self) {
-        let _ = self.conn.change_keyboard_mapping(
-            1,
+        if self.restored {
+            return;
+        }
+        let original = std::mem::take(&mut self.original_keysyms);
+        let runs = x11_text_plan::group_restore_runs(vec![(
             self.keycode,
             self.keysyms_per_keycode,
-            &self.original_keysyms,
-        );
-        let _ = self.conn.get_input_focus().map(|cookie| cookie.reply());
+            original,
+        )]);
+        restore_keymap_runs(self.conn, runs);
     }
 }
 
 /// The spare keycodes one text has borrowed and when it last sent a key on
 /// one. They stay bound until [`SPARE_KEYCODE_IDLE`] after that key:
-/// `restore` waits out the rest of it, and so does dropping this.
+/// `restore` waits out the rest of it and restores them in contiguous runs,
+/// and so does dropping this.
 pub(crate) struct BorrowedKeycodes<'a> {
     guards: Vec<RemappedKeycode<'a>>,
     last_key: Option<Instant>,
@@ -5496,6 +5519,14 @@ impl<'a> BorrowedKeycodes<'a> {
 
     fn push(&mut self, guard: RemappedKeycode<'a>) {
         self.guards.push(guard);
+    }
+
+    fn extend(&mut self, guards: Vec<RemappedKeycode<'a>>) {
+        self.guards.extend(guards);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.guards.is_empty()
     }
 
     fn contains(&self, keycode: u8) -> bool {
@@ -5516,9 +5547,30 @@ impl<'a> BorrowedKeycodes<'a> {
     }
 
     fn restore(&mut self) {
-        sleep(self.idle_left());
-        self.guards.clear();
+        if self.guards.is_empty() {
+            self.last_key = None;
+            return;
+        }
+        let idle = self.idle_left();
+        if !idle.is_zero() {
+            sleep(idle);
+        }
+        let conn = self.guards[0].conn;
+        let entries: Vec<(u8, u8, Vec<u32>)> = self
+            .guards
+            .drain(..)
+            .filter_map(|mut guard| {
+                if guard.restored {
+                    return None;
+                }
+                guard.restored = true;
+                let original = std::mem::take(&mut guard.original_keysyms);
+                Some((guard.keycode, guard.keysyms_per_keycode, original))
+            })
+            .collect();
         self.last_key = None;
+        let runs = x11_text_plan::group_restore_runs(entries);
+        restore_keymap_runs(conn, runs);
     }
 }
 
@@ -5533,8 +5585,7 @@ impl Drop for BorrowedKeycodes<'_> {
 /// evdev KEY_RESERVED, which a virtual keyboard cannot send, and the virtual
 /// keyboard's warm-up taps its own keycode, so neither is ever borrowed.
 fn is_spare_keycode(keycode: usize, keysyms: &[u32]) -> bool {
-    let warm_up = usize::from(mpx_keyboard::WARM_UP_X_KEYCODE);
-    keycode > 8 && keycode != warm_up && keysyms.iter().all(|&s| s == 0)
+    x11_text_plan::is_spare_keycode(keycode, keysyms)
 }
 
 /// Reserve a fully unused keycode for `keysym`, calling `bind` before updating
@@ -5593,37 +5644,21 @@ fn keycode_for_keysym<'a>(
 
     // Not in the map — fall back to remapping a spare keycode.
     let (keycode, guard) = reserve_spare_keycode(mapping, keysym, |spare, per, original, new| {
-        conn.change_keyboard_mapping(1, spare, per, new)?;
+        let cookie = conn.change_keyboard_mapping(1, spare, per, new)?;
         let guard = RemappedKeycode {
             conn,
             keycode: spare,
             keysyms_per_keycode: per,
             original_keysyms: original.to_vec(),
+            restored: false,
         };
-        let _ = conn.get_input_focus()?.reply();
+        cookie.check()?;
         Ok(guard)
     })
     .with_context(|| {
         format!("Keysym 0x{keysym:X} not in keyboard map for key '{key}' and no spare keycode could be remapped")
     })?;
     Ok((keycode, Some(guard)))
-}
-
-fn text_keycode(
-    client: &mut TextClient<'_>,
-    mapping: &mut GetKeyboardMappingReply,
-    ch: char,
-) -> Result<(u8, Option<()>)> {
-    let keysym = mpx_keyboard::keysym_for_char(ch);
-    let (keycode, guard) = keycode_for_keysym(client.conn, mapping, keysym, &ch.to_string())?;
-    let Some(guard) = guard else {
-        return Ok((keycode, None));
-    };
-    client.borrowed.push(guard);
-    if let Some(window) = client.recipient() {
-        client.ping(window);
-    }
-    Ok((keycode, Some(())))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5637,6 +5672,7 @@ struct TextClient<'a> {
     conn: &'a RustConnection,
     target: Option<Window>,
     borrowed: BorrowedKeycodes<'a>,
+    bound_at: Option<Instant>,
     sent: Vec<Window>,
     unanswered: Vec<Window>,
 }
@@ -5647,8 +5683,80 @@ impl<'a> TextClient<'a> {
             conn,
             target,
             borrowed: BorrowedKeycodes::new(Vec::new()),
+            bound_at: None,
             sent: Vec::new(),
             unanswered: Vec::new(),
+        }
+    }
+
+    fn adopt_guards(&mut self, guards: Vec<RemappedKeycode<'a>>) {
+        if guards.is_empty() {
+            return;
+        }
+        self.borrowed.extend(guards);
+        self.bound_at = Some(Instant::now());
+    }
+
+    fn bind_batch(&mut self, per: u8, bindings: &[x11_text_plan::SpareBinding]) -> Result<()> {
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn;
+        let runs = x11_text_plan::group_bind_runs(per, bindings);
+        let mut by_keycode: HashMap<u8, &x11_text_plan::SpareBinding> =
+            bindings.iter().map(|b| (b.keycode, b)).collect();
+        let mut cookies = Vec::with_capacity(runs.len());
+        for run in &runs {
+            let cookie = conn.change_keyboard_mapping(
+                run.keycode_count,
+                run.first_keycode,
+                run.keysyms_per_keycode,
+                &run.keysyms,
+            )?;
+            // Register restore guards immediately after sending each request so
+            // a later failure or panic restores every run already queued.
+            let start = u16::from(run.first_keycode);
+            let end = start + u16::from(run.keycode_count);
+            for kc in start..end {
+                if let Some(binding) = by_keycode.remove(&(kc as u8)) {
+                    self.borrowed.push(RemappedKeycode {
+                        conn,
+                        keycode: binding.keycode,
+                        keysyms_per_keycode: per,
+                        original_keysyms: binding.original_keysyms.clone(),
+                        restored: false,
+                    });
+                }
+            }
+            cookies.push(cookie);
+        }
+        for cookie in cookies {
+            cookie.check()?;
+        }
+        self.bound_at = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Sync the current recipient window (and any window focus shifts to while
+    /// waiting, up to [`x11_text_plan::MAX_BIND_SYNC_WINDOWS`]) after binding
+    /// spare keycodes, then wait out the remainder of
+    /// [`SPARE_KEYCODE_BIND_SETTLE`] so secondary X11 connections (such as
+    /// Chromium's GTK `GdkDisplay` and `ibus-x11`) also observe
+    /// `MappingNotify` before the first key event is emitted.
+    fn wait_after_bind(&mut self) {
+        let mut synced = Vec::new();
+        while synced.len() < x11_text_plan::MAX_BIND_SYNC_WINDOWS {
+            let Some(window) = self.recipient() else {
+                break;
+            };
+            if synced.contains(&window) {
+                break;
+            }
+            synced.push(window);
+            self.ping(window);
+        }
+        if let Some(bound_at) = self.bound_at.take() {
+            pause_unless_zero(SPARE_KEYCODE_BIND_SETTLE.saturating_sub(bound_at.elapsed()));
         }
     }
 
@@ -5670,16 +5778,6 @@ impl<'a> TextClient<'a> {
         }
     }
 
-    fn pacing_for(&self, keycode: u8, pacing: TypePacing) -> TypePacing {
-        if self.borrowed.contains(keycode) {
-            TypePacing {
-                delay_ms: pacing.delay_ms.max(KEY_DELAY_MS),
-            }
-        } else {
-            pacing
-        }
-    }
-
     fn ping(&mut self, window: Window) {
         if self.unanswered.contains(&window) {
             return;
@@ -5694,6 +5792,7 @@ impl<'a> TextClient<'a> {
         for &window in &sent {
             self.ping(window);
         }
+        self.bound_at = None;
         self.borrowed.restore();
         let unanswered = std::mem::take(&mut self.unanswered);
         !sent.iter().any(|window| unanswered.contains(window))

@@ -34,6 +34,14 @@ pub mod x11;
 #[cfg(any(target_os = "linux", test))]
 mod x11_client_pid;
 
+#[cfg(any(target_os = "linux", test))]
+mod x11_fallback;
+
+// Pure X11 spare-keycode planning, contiguous keymap-run batching, and
+// non-ASCII typing pacing; un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_text_plan;
+
 #[cfg(target_os = "linux")]
 pub mod input;
 
@@ -126,6 +134,11 @@ pub mod terminal;
 // on every host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod at_point_policy;
+
+// Pure post-write AT-SPI type_text read-back classification, settling, and
+// result formatting; un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod type_text_readback;
 
 // Pure screen-lock probe ordering, session matching, admission decisions, and
 // guard wrapper; un-gated so their unit tests run on every host.

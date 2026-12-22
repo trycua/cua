@@ -1658,6 +1658,35 @@ pub fn resolve_image_with(
     )
 }
 
+/// The guest OS the image catalog records for `image`, ignoring a local
+/// backend prefix such as `vm:` or `lume:` (and skipping `disk:`, which names
+/// a host file rather than a registry reference).
+fn catalog_os_of(image: &str) -> Option<String> {
+    let trimmed = image.trim();
+    let bare = match trimmed.split_once(':') {
+        Some(("disk", r)) if !r.starts_with("//") => return None,
+        Some((p, r))
+            if matches!(p, "container" | "docker" | "vm" | "lume") && !r.starts_with("//") =>
+        {
+            r
+        }
+        _ => trimmed,
+    };
+    cua_image::catalog::catalog_os(bare)
+}
+
+/// [`resolve_image`] with a fallback to the image catalog for the guest OS
+/// when `image` is a full catalog reference (such as
+/// `ghcr.io/trycua/windows:11`) rather than a short alias (`windows:11`).
+pub(crate) fn resolve_image_os(
+    image: &str,
+    tier: Option<&str>,
+) -> Result<(String, Option<String>), CuaError> {
+    let (resolved, os) = resolve_image(image, tier)?;
+    let os = os.or_else(|| catalog_os_of(&resolved));
+    Ok((resolved, os))
+}
+
 fn word_error(e: cua_image::ImageError) -> CuaError {
     match e {
         cua_image::ImageError::NotPublished { .. } => CuaError::ImageNotPublished(e.to_string()),
@@ -1904,10 +1933,9 @@ pub fn creates_vm_here(cmd: &SandboxCmd) -> bool {
     if !matches!(a.on, None | Some(On::Local)) {
         return false;
     }
-    let Ok((resolved, os)) = resolve_image(image, a.tier.as_deref()) else {
+    let Ok((_, os)) = resolve_image_os(image, a.tier.as_deref()) else {
         return false;
     };
-    let os = os.or_else(|| cua_image::catalog::catalog_os(&resolved));
     matches!(os.as_deref(), Some("windows" | "macos"))
 }
 
@@ -1963,15 +1991,10 @@ async fn create(
             ));
         }
         if let Some(image) = image {
-            let (resolved, os) = resolve_image(&image, a.tier.as_deref())?;
+            let (resolved, os) = resolve_image_os(&image, a.tier.as_deref())?;
             if cua.embedded_runtime().is_some()
                 && on == On::Local
-                && matches!(
-                    os.clone()
-                        .or_else(|| cua_image::catalog::catalog_os(&resolved))
-                        .as_deref(),
-                    Some("windows" | "macos")
-                )
+                && matches!(os.as_deref(), Some("windows" | "macos"))
             {
                 return Err(CuaError::InvalidArgument(EMBEDDED_VM_REFUSED.into()));
             }
@@ -2636,7 +2659,7 @@ pub async fn run(
                 env,
                 json,
             } => {
-                let (resolved, os) = resolve_image(&image, None)?;
+                let (resolved, os) = resolve_image_os(&image, None)?;
                 let options = cua_sdk::PoolCreateOptions {
                     name,
                     on: on.map(|o| o.to_string()),
@@ -4196,6 +4219,111 @@ mod tests {
         assert_eq!(r, "ghcr.io/trycua/windows:11");
         assert_eq!(os.as_deref(), Some("windows"));
         assert!(cua_image::windows::build::local_build_target(&r).is_some());
+        // Full catalog references (not only short aliases) also resolve their OS.
+        for (input, want_ref, want_os) in [
+            (
+                "ghcr.io/trycua/windows:11",
+                "ghcr.io/trycua/windows:11",
+                Some("windows"),
+            ),
+            ("windows:11", "ghcr.io/trycua/windows:11", Some("windows")),
+            (
+                "vm:ghcr.io/trycua/windows:11",
+                "vm:ghcr.io/trycua/windows:11",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/windows:10",
+                "ghcr.io/trycua/windows:10",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/windows:2022",
+                "ghcr.io/trycua/windows:2022",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/windows:2025",
+                "ghcr.io/trycua/windows:2025",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/macos:26",
+                "ghcr.io/trycua/macos:26",
+                Some("macos"),
+            ),
+            (
+                "lume:ghcr.io/trycua/macos:26",
+                "lume:ghcr.io/trycua/macos:26",
+                Some("macos"),
+            ),
+            ("disk:/tmp/windows.qcow2", "disk:/tmp/windows.qcow2", None),
+            ("python:3.12-slim", "python:3.12-slim", None),
+        ] {
+            let (got_ref, got_os) = resolve_image_os(input, None).unwrap();
+            assert_eq!(got_ref, want_ref, "input={input}");
+            assert_eq!(got_os.as_deref(), want_os, "input={input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_create_propagates_windows_os_for_full_ref_and_alias() {
+        let home = tempfile::tempdir().unwrap();
+        let local = Arc::new(FakeRuntime {
+            port: 3211,
+            started: Mutex::new(vec![]),
+            deleted: Mutex::new(vec![]),
+            running: Mutex::new(BTreeMap::new()),
+        });
+        let runtime = cua_daemon::Runtime::new(cua_daemon::RuntimeConfig {
+            local: Some(local.clone()),
+            state_dir: Some(home.path().join("sandboxes")),
+            spaces_home: Some(home.path().join("spaces")),
+            ..Default::default()
+        })
+        .unwrap();
+        let server = cua_daemon::server::start(
+            runtime,
+            cua_daemon::server::ServerConfig {
+                socket_path: None,
+                loopback: Some("127.0.0.1:0".parse().unwrap()),
+                token: "fixture".into(),
+                discovery_path: Some(home.path().join("daemon.json")),
+                bridge_ticket_ttl: std::time::Duration::from_secs(30),
+            },
+        )
+        .await
+        .unwrap();
+        let cua = Arc::new(
+            Cua::connect(server.loopback_url.clone(), Some(server.token.clone())).unwrap(),
+        );
+        for (image, name) in [
+            ("ghcr.io/trycua/windows:11", "w11-full"),
+            ("windows:11", "w11-short"),
+        ] {
+            let mut out = Vec::new();
+            let args = CreateArgs {
+                image: Some(image.into()),
+                on: Some(On::Local),
+                kind: Some(Kind::Auto),
+                runtime: Some(Runtime::Auto),
+                name: Some(name.into()),
+                ..Default::default()
+            };
+            create(&cua, args, false, true, &mut out).await.unwrap();
+        }
+        server.shutdown();
+        let started = local.started.lock().unwrap();
+        assert_eq!(started.len(), 2);
+        for (spec, expected_name) in started.iter().zip(["w11-full", "w11-short"]) {
+            assert_eq!(spec.name, expected_name);
+            assert_eq!(spec.image, "ghcr.io/trycua/windows:11");
+            assert_eq!(spec.os, "windows", "spec for {expected_name} lost os");
+            assert!(
+                !spec.env.contains_key("CUA_ENV_TOKEN"),
+                "windows create for {expected_name} should not mint a cloud-init token"
+            );
+        }
     }
 
     #[tokio::test]

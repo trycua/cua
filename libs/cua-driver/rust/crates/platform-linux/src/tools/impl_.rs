@@ -1345,10 +1345,16 @@ pub(crate) fn typing_budget(chars: usize, niri: bool) -> std::time::Duration {
 }
 
 /// The budget of a `type_text` call that types `text`, whichever input route it
-/// takes. libei text with line breaks takes time between its parts.
+/// takes. libei text with line breaks takes time between its parts, and X11
+/// text with non-ASCII characters settles around remaps and ASCII/non-ASCII
+/// boundaries.
 pub(crate) fn text_typing_budget(text: &str) -> std::time::Duration {
-    typing_budget(text.chars().count(), crate::wayland::niri::is_session())
-        + crate::wayland::text_pacing(text)
+    let extra = if crate::wayland::is_wayland() {
+        crate::wayland::text_pacing(text)
+    } else {
+        crate::x11_text_plan::x11_text_pacing(text)
+    };
+    typing_budget(text.chars().count(), crate::wayland::niri::is_session()) + extra
 }
 
 #[cfg(test)]

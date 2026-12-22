@@ -117,6 +117,7 @@ extern "C" {
     fn CFRunLoopGetCurrent() -> *mut c_void;
     fn CFRunLoopAddSource(run_loop: *mut c_void, source: *mut c_void, mode: *const c_void);
     fn CFRunLoopRun();
+    fn CFMachPortInvalidate(port: MachPortRef);
     fn CFRelease(cf: *const c_void);
 }
 
@@ -239,8 +240,8 @@ extern "C" fn on_event(
     }
     // A panic must not unwind into CoreGraphics.
     let _ = std::panic::catch_unwind(|| {
-        // SAFETY: `user_info` is the context `listen` leaked for the life of
-        // the process.
+        // SAFETY: `user_info` is the context `listen` keeps for as long as the
+        // tap can call back.
         let context = unsafe { &*(user_info as *const TapContext) };
         if matches!(
             event_type,
@@ -282,8 +283,27 @@ extern "C" fn on_event(
     event
 }
 
+/// How long [`start`] waits for the tap before it gives up on it.
+const TAP_READY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Tell [`start`] the tap is up, then `serve` it. The channel holds nothing, so
+/// the send succeeds only when `start` takes it: once `start` has given up,
+/// nobody arms the controller, and the tap must `shut_down` instead.
+fn serve_if_awaited(
+    ready: &mpsc::SyncSender<Option<&'static str>>,
+    location: &'static str,
+    serve: impl FnOnce(),
+    shut_down: impl FnOnce(),
+) {
+    if ready.send(Some(location)).is_ok() {
+        serve();
+    } else {
+        shut_down();
+    }
+}
+
 /// Create the tap on this thread and serve it for the life of the process.
-fn listen(controller: Arc<PreemptionController>, ready: mpsc::Sender<Option<&'static str>>) {
+fn listen(controller: Arc<PreemptionController>, ready: mpsc::SyncSender<Option<&'static str>>) {
     let context = Box::into_raw(Box::new(TapContext {
         controller,
         port: AtomicPtr::new(std::ptr::null_mut()),
@@ -311,11 +331,18 @@ fn listen(controller: Arc<PreemptionController>, ready: mpsc::Sender<Option<&'st
         let _ = ready.send(None);
         return;
     }
-    // SAFETY: `context` is live and now owned by the tap for good.
+    // Events reach the callback only from this thread's run loop.
+    let shut_down = || unsafe {
+        CFMachPortInvalidate(port);
+        CFRelease(port as *const c_void);
+        // SAFETY: the tap is gone, so nothing holds the context.
+        drop(Box::from_raw(context));
+    };
+    // SAFETY: `context` is live until the tap is shut down.
     unsafe { (*context).port.store(port, Ordering::Release) };
     let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0) };
     if source.is_null() {
-        unsafe { CFRelease(port as *const c_void) };
+        shut_down();
         let _ = ready.send(None);
         return;
     }
@@ -323,8 +350,15 @@ fn listen(controller: Arc<PreemptionController>, ready: mpsc::Sender<Option<&'st
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes.cast());
         CGEventTapEnable(port, true);
     }
-    let _ = ready.send(Some(location));
-    unsafe { CFRunLoopRun() };
+    serve_if_awaited(
+        &ready,
+        location,
+        || unsafe { CFRunLoopRun() },
+        || {
+            unsafe { CFRelease(source as *const c_void) };
+            shut_down();
+        },
+    );
 }
 
 fn start() -> Result<&'static str, NotArmed> {
@@ -344,14 +378,14 @@ fn start() -> Result<&'static str, NotArmed> {
             );
         })),
     ));
-    let (ready, started) = mpsc::channel();
+    let (ready, started) = mpsc::sync_channel(0);
     let for_tap = controller.clone();
     std::thread::Builder::new()
         .name("cua-human-preemption".to_owned())
         .spawn(move || listen(for_tap, ready))
         .map_err(|_| NotArmed::TapNotCreated)?;
     let location = started
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(TAP_READY_TIMEOUT)
         .ok()
         .flatten()
         .ok_or(NotArmed::TapNotCreated)?;
@@ -565,6 +599,26 @@ mod tests {
         );
         assert_eq!(may_listen(true, false, || true, listen), Ok(()));
         assert!(asked.get());
+    }
+
+    #[test]
+    fn a_tap_nobody_waits_for_any_more_shuts_down() {
+        for awaited in [true, false] {
+            let (ready, started) = mpsc::sync_channel(0);
+            let (served, shut) = (Cell::new(false), Cell::new(false));
+            std::thread::scope(|threads| {
+                if awaited {
+                    threads.spawn(move || {
+                        assert_eq!(started.recv_timeout(TAP_READY_TIMEOUT), Ok(Some("hid")));
+                    });
+                } else {
+                    assert!(started.recv_timeout(Duration::from_millis(1)).is_err());
+                    drop(started);
+                }
+                serve_if_awaited(&ready, "hid", || served.set(true), || shut.set(true));
+            });
+            assert_eq!((served.get(), shut.get()), (awaited, !awaited));
+        }
     }
 
     #[test]

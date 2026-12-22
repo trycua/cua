@@ -93,3 +93,39 @@ function(cua_detect_hyprland_window_api output includes flags manager_api)
         set(${output} unsupported PARENT_SCOPE)
     endif()
 endfunction()
+
+# XWayland moved from global g_pXWayland to XWayland::xwayland() after 0.57.2
+# (hyprwm/Hyprland 0594e171). Probe the client pointer path instead of pinning a
+# Hyprland version; under NO_XWAYLAND the server pointer is absent.
+function(cua_detect_hyprland_xwayland_api output includes flags)
+    set(CMAKE_CXX_STANDARD 26)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    set(CMAKE_REQUIRED_INCLUDES ${includes})
+    string(JOIN " " CMAKE_REQUIRED_FLAGS ${flags})
+    unset(CUA_HYPRLAND_HAS_XWAYLAND_DISABLED CACHE)
+    unset(CUA_HYPRLAND_HAS_XWAYLAND_NAMESPACE_API CACHE)
+    unset(CUA_HYPRLAND_HAS_LEGACY_XWAYLAND_API CACHE)
+    check_cxx_source_compiles(
+        "#ifndef NO_XWAYLAND\n#error XWayland enabled\n#endif\nvoid probe() {}"
+        CUA_HYPRLAND_HAS_XWAYLAND_DISABLED)
+    if(CUA_HYPRLAND_HAS_XWAYLAND_DISABLED)
+        set(${output} disabled PARENT_SCOPE)
+        return()
+    endif()
+    check_cxx_source_compiles(
+        "#include <src/xwayland/XWayland.hpp>\nbool probe(const wl_client* c) { const auto& xw = ::XWayland::xwayland(); return xw && xw->m_server && xw->m_server->m_xwaylandClient == c; }"
+        CUA_HYPRLAND_HAS_XWAYLAND_NAMESPACE_API)
+    if(CUA_HYPRLAND_HAS_XWAYLAND_NAMESPACE_API)
+        set(${output} 1 PARENT_SCOPE)
+        return()
+    endif()
+    check_cxx_source_compiles(
+        "#include <src/xwayland/XWayland.hpp>\nbool probe(const wl_client* c) { return g_pXWayland && g_pXWayland->m_server && g_pXWayland->m_server->m_xwaylandClient == c; }"
+        CUA_HYPRLAND_HAS_LEGACY_XWAYLAND_API)
+    if(CUA_HYPRLAND_HAS_LEGACY_XWAYLAND_API)
+        set(${output} 0 PARENT_SCOPE)
+    else()
+        set(${output} unsupported PARENT_SCOPE)
+    endif()
+endfunction()

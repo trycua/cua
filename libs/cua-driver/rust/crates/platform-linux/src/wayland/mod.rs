@@ -39,8 +39,6 @@ pub mod persistent_vptr;
 pub(crate) mod portal;
 pub mod portal_screenshot;
 mod primary_seat;
-#[cfg(any(feature = "portal-input", test))]
-mod region_route;
 pub mod shell_helper;
 pub mod sway_ipc;
 mod text_keys;
@@ -4640,70 +4638,6 @@ mod tests {
 
     use super::*;
 
-    fn region(offset_x: f32) -> region_route::RegionRect {
-        region_route::RegionRect {
-            offset_x,
-            offset_y: 0.0,
-            width: 3840.0,
-            height: 2160.0,
-        }
-    }
-
-    #[test]
-    fn absolute_point_on_second_monitor_routes_to_its_region() {
-        let (l, r) = ([region(0.0)], [region(3840.0)]);
-        let one = [("abs", &[l[0], r[0]][..])];
-        assert_eq!(
-            region_route::route_absolute(one, 6237.0, 1014.0).unwrap(),
-            Some("abs")
-        );
-        let two = [("left", &l[..]), ("right", &r[..])];
-        assert_eq!(
-            region_route::route_absolute(two, 6237.0, 1014.0).unwrap(),
-            Some("right")
-        );
-    }
-
-    #[test]
-    fn point_outside_announced_regions_is_an_error() {
-        let both = [region(0.0), region(3840.0)];
-        for x in [8000.0, 7680.0] {
-            let err = region_route::route_absolute([("abs", &both[..])], x, 100.0).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                format!("libei: ({x}, 100) lies outside every announced pointer region")
-            );
-        }
-    }
-
-    #[test]
-    fn unmatched_point_cannot_escape_through_an_empty_candidate() {
-        let l = [region(0.0)];
-        let none: [region_route::RegionRect; 0] = [];
-        let mixed = [("empty", &none[..]), ("left", &l[..])];
-        let err = region_route::route_absolute(mixed, 6237.0, 1014.0).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "libei: (6237, 1014) lies outside every announced pointer region"
-        );
-    }
-
-    #[test]
-    fn a_negative_layout_point_is_refused_even_inside_a_region() {
-        let wrapped = region_route::RegionRect {
-            offset_x: -1920.0,
-            offset_y: 0.0,
-            width: 1920.0,
-            height: 1080.0,
-        };
-        let regions = [wrapped];
-        let err = region_route::route_absolute([("left", &regions[..])], -100.0, 10.0).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "libei: (-100, 10) is left of or above the layout origin, which libei cannot address"
-        );
-    }
-
     #[cfg(feature = "portal-input")]
     mod libei_adapters {
         use super::super::*;
@@ -4788,15 +4722,6 @@ mod tests {
             );
             assert_eq!(events, vec![]);
         }
-    }
-
-    #[test]
-    fn no_announced_regions_falls_back() {
-        let none: [region_route::RegionRect; 0] = [];
-        assert_eq!(
-            region_route::route_absolute([("abs", &none[..])], 6237.0, 1.0).unwrap(),
-            None
-        );
     }
 
     #[test]

@@ -118,6 +118,23 @@ impl Endpoints {
         .then(|| runtime.join("hypr").join(sig))
     }
 
+    #[cfg(all(target_os = "linux", feature = "portal-input"))]
+    pub(crate) fn libei_path(&self) -> anyhow::Result<Option<PathBuf>> {
+        let Some(path) = self.path("LIBEI_SOCKET") else {
+            return Ok(None);
+        };
+        if path.is_absolute() {
+            return Ok(Some(path));
+        }
+        let runtime = self
+            .path("XDG_RUNTIME_DIR")
+            .filter(|d| d.is_absolute())
+            .ok_or_else(|| {
+                anyhow::anyhow!("relative EIS socket needs an absolute XDG_RUNTIME_DIR")
+            })?;
+        Ok(Some(runtime.join(path)))
+    }
+
     pub(crate) fn wayland_path(&self) -> Option<PathBuf> {
         let display = self.path("WAYLAND_DISPLAY")?;
         if display.is_absolute() {

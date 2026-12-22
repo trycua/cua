@@ -45,6 +45,9 @@ pub use mpx_keyboard::{
     send_virtual_keyboard_text_paced, KeyboardDeliveryReport, MPX_UINPUT_PATH,
 };
 
+use crate::x11_mpx_pool::{
+    self, PairPreference, ParkedSlave, SlavePool, XiDevice, UINPUT_POINTER_SUFFIX,
+};
 use crate::x11_text_plan::{self, KEY_DELAY_MS, SPARE_KEYCODE_BIND_SETTLE, SPARE_KEYCODE_IDLE};
 use anyhow::{anyhow, bail, Context, Result};
 use evdev::uinput::VirtualDevice;
@@ -202,11 +205,18 @@ struct MasterPointerIds {
     _slave_pointer_id: i32,
 }
 
+struct UinputPointer {
+    device: Arc<Mutex<VirtualDevice>>,
+    slave_id: i32,
+    device_name: String,
+}
+
 static MPX_POINTERS: OnceLock<Mutex<HashMap<String, MasterPointerIds>>> = OnceLock::new();
 /// Each session's master pointer name, so a removal can check that the
 /// session's device id still names its own pair.
 static MPX_POINTER_NAMES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-static UINPUT_POINTERS: OnceLock<Mutex<HashMap<String, Arc<Mutex<VirtualDevice>>>>> =
+static UINPUT_POINTERS: OnceLock<Mutex<HashMap<String, UinputPointer>>> = OnceLock::new();
+static POOLED_UINPUT_POINTERS: OnceLock<Mutex<SlavePool<Arc<Mutex<VirtualDevice>>>>> =
     OnceLock::new();
 static XLIB_THREADS_READY: OnceLock<Result<(), String>> = OnceLock::new();
 /// Serialises every MPX operation against the idle reaper (and each other),
@@ -217,10 +227,10 @@ static MPX_IDLE_REAPER: std::sync::Once = std::sync::Once::new();
 static MPX_CLICK_POPUPS: OnceLock<Mutex<HashMap<String, ClickPopups>>> = OnceLock::new();
 /// A session's master pair is released after this much inactivity;
 /// `end_session` and the startup recovery cover the explicit and crash cases.
-/// Releasing unplugs the session's uinput slaves, and re-plugging them on the
-/// next action costs a hotplug (per-call churn crashes LibreOffice VCL), so
-/// the pair must outlive the inter-action idle of a live session; a long
-/// terminal-only stretch leaves the pointer unused far past a few minutes.
+/// In pooling mode, healthy idle uinput slaves are parked in this process and
+/// reused by later sessions instead of destroyed and re-hotplugged (per-session
+/// churn emits uinput disconnects and XI2 hierarchy events); under
+/// [`REMOVE_MASTERS_ENV`], slaves are closed before removing the master pair.
 /// Pairs are pooled unless [`REMOVE_MASTERS_ENV`] is `1`; see [`release_master_pair`].
 const MPX_IDLE_TTL: Duration = Duration::from_secs(1800);
 const MPX_IDLE_REAPER_PERIOD: Duration = Duration::from_secs(60);
@@ -235,7 +245,6 @@ static MPX_NAME_COUNTER: AtomicU64 = AtomicU64::new(1);
 // evdev 0.12.2 asserts `name.len() + 1 < UINPUT_MAX_NAME_SIZE` while building
 // a device. Linux defines UINPUT_MAX_NAME_SIZE as 80, leaving 78 usable bytes.
 const EVDEV_UINPUT_NAME_MAX_BYTES: usize = 78;
-const UINPUT_POINTER_SUFFIX: &str = " uinput pointer";
 pub const UINPUT_UNAVAILABLE_CODE: &str = "uinput_unavailable";
 /// Result `path` for pointer actions delivered as real button events from the
 /// session's MPX virtual master pointer.
@@ -362,8 +371,43 @@ fn stale_cursor_ids(
         .collect()
 }
 
-fn uinput_pointers() -> &'static Mutex<HashMap<String, Arc<Mutex<VirtualDevice>>>> {
+fn uinput_pointers() -> &'static Mutex<HashMap<String, UinputPointer>> {
     UINPUT_POINTERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn uinput_pointer_device(cursor_id: &str) -> Option<Arc<Mutex<VirtualDevice>>> {
+    uinput_pointers()
+        .lock()
+        .unwrap()
+        .get(cursor_id)
+        .map(|pointer| pointer.device.clone())
+}
+
+fn pooled_uinput_pointers() -> &'static Mutex<SlavePool<Arc<Mutex<VirtualDevice>>>> {
+    POOLED_UINPUT_POINTERS.get_or_init(|| Mutex::new(SlavePool::new()))
+}
+
+fn park_uinput_pointer(pointer: UinputPointer) {
+    pooled_uinput_pointers().lock().unwrap().push(ParkedSlave {
+        slave_id: pointer.slave_id,
+        device_name: pointer.device_name,
+        device: pointer.device,
+    });
+}
+
+fn pooled_pointer_master_ids(display: *mut x11::xlib::Display) -> Vec<i32> {
+    if !MasterMode::current().takes_from_pool()
+        || pooled_uinput_pointers().lock().unwrap().is_empty()
+    {
+        return Vec::new();
+    }
+    let Ok(devices) = xi2_query_devices_info(display) else {
+        return Vec::new();
+    };
+    pooled_uinput_pointers()
+        .lock()
+        .unwrap()
+        .live_attachments(&devices, x11::xinput2::XISlavePointer)
 }
 
 fn master_pointer_name(cursor_id: &str) -> String {
@@ -376,7 +420,7 @@ fn master_pointer_name(cursor_id: &str) -> String {
     let prefix = "CUA ";
     let suffix = format!(" mp-{}-{nonce}", std::process::id());
     let max_cursor_bytes = EVDEV_UINPUT_NAME_MAX_BYTES
-        .saturating_sub(prefix.len() + suffix.len() + UINPUT_POINTER_SUFFIX.len());
+        .saturating_sub(prefix.len() + suffix.len() + x11_mpx_pool::MAX_UINPUT_SLAVE_SUFFIX_LEN);
     let cursor_id = sanitize_device_name(cursor_id);
     format!(
         "{prefix}{}{suffix}",
@@ -466,14 +510,14 @@ fn open_named_display(name: *const std::ffi::c_char) -> Result<*mut x11::xlib::D
     Ok(display)
 }
 
-fn xi2_query_devices(display: *mut x11::xlib::Display) -> Result<Vec<(i32, i32, String)>> {
+fn xi2_query_devices_info(display: *mut x11::xlib::Display) -> Result<Vec<XiDevice>> {
     let mut count = 0;
     let ptr =
         unsafe { x11::xinput2::XIQueryDevice(display, x11::xinput2::XIAllDevices, &mut count) };
     if ptr.is_null() {
         bail!("XIQueryDevice returned null");
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     for i in 0..count {
         let info = unsafe { *ptr.add(i as usize) };
         let name = if info.name.is_null() {
@@ -483,10 +527,23 @@ fn xi2_query_devices(display: *mut x11::xlib::Display) -> Result<Vec<(i32, i32, 
                 .to_string_lossy()
                 .into_owned()
         };
-        out.push((info.deviceid, info._use, name));
+        out.push(XiDevice {
+            device_id: info.deviceid,
+            use_: info._use,
+            attachment: info.attachment,
+            enabled: info.enabled != 0,
+            name,
+        });
     }
     unsafe { x11::xinput2::XIFreeDeviceInfo(ptr) };
     Ok(out)
+}
+
+fn xi2_query_devices(display: *mut x11::xlib::Display) -> Result<Vec<(i32, i32, String)>> {
+    Ok(xi2_query_devices_info(display)?
+        .into_iter()
+        .map(|device| (device.device_id, device.use_, device.name))
+        .collect())
 }
 
 fn x_server_vendor(display: *mut x11::xlib::Display) -> String {
@@ -659,6 +716,13 @@ pub fn real_pointer_input_available() -> bool {
     supported
 }
 
+fn reject_unsafe_hotplug_session(unsafe_hotplug_session: bool, recovery: &str) -> Result<()> {
+    if let Some(reason) = x11_mpx_pool::unsafe_hotplug_refusal(unsafe_hotplug_session, recovery) {
+        return Err(uinput_unavailable(reason));
+    }
+    Ok(())
+}
+
 fn ensure_master_pointer(cursor_id: &str) -> Result<MasterPointerIds> {
     ensure_master_pointer_for_session(cursor_id, crate::desktop::kde_x11())
 }
@@ -667,11 +731,10 @@ fn ensure_master_pointer_for_session(
     cursor_id: &str,
     unsafe_hotplug_session: bool,
 ) -> Result<MasterPointerIds> {
-    if unsafe_hotplug_session {
-        return Err(uinput_unavailable(
-            "disabled on KDE Plasma X11; retry with delivery_mode='foreground'",
-        ));
-    }
+    reject_unsafe_hotplug_session(
+        unsafe_hotplug_session,
+        "retry with delivery_mode='foreground'",
+    )?;
 
     if let Some(ids) = mpx_pointers().lock().unwrap().get(cursor_id).copied() {
         return Ok(ids);
@@ -683,8 +746,61 @@ fn ensure_master_pointer_for_session(
     result
 }
 
-/// Plug in the session's uinput pointer, take a master pair (from the pool unless
-/// [`REMOVE_MASTERS_ENV`] is `1`, else a fresh one), and attach the pointer to it.
+fn plug_fresh_uinput_pointer(
+    display: *mut x11::xlib::Display,
+    base: &str,
+) -> Result<UinputPointer> {
+    let device_name = normalize_uinput_device_name(&slave_pointer_name(base));
+    let device = create_uinput_pointer(&device_name)?;
+    let slave_id = wait_for_slave_id(
+        display,
+        &device_name,
+        x11::xinput2::XISlavePointer,
+        Duration::from_secs(5),
+    )?;
+    Ok(UinputPointer {
+        device: Arc::new(Mutex::new(device)),
+        slave_id,
+        device_name,
+    })
+}
+
+fn acquire_pointer_for_claimed_pair(
+    display: *mut x11::xlib::Display,
+    base: &str,
+    pair: &ClaimedPair,
+) -> Result<(UinputPointer, bool)> {
+    let devices = xi2_query_devices_info(display)?;
+    let reused = pooled_uinput_pointers().lock().unwrap().take_matching(
+        &devices,
+        x11::xinput2::XISlavePointer,
+        pair.pointer_id,
+    );
+    if let Some((parked, attachment)) = reused {
+        if x11_mpx_pool::needs_reattach(attachment, pair.pointer_id) {
+            attach_slave_to_master(display, parked.slave_id, pair.pointer_id)?;
+            set_flat_pointer_accel(display, parked.slave_id);
+        }
+        return Ok((
+            UinputPointer {
+                device: parked.device,
+                slave_id: parked.slave_id,
+                device_name: parked.device_name,
+            },
+            true,
+        ));
+    }
+    // Every parked pointer vanished between the pre-claim scan and claim.
+    let pointer = plug_fresh_uinput_pointer(display, base)?;
+    attach_slave_to_master(display, pointer.slave_id, pair.pointer_id)?;
+    set_flat_pointer_accel(display, pointer.slave_id);
+    Ok((pointer, false))
+}
+
+/// Reuse a parked uinput pointer when one is still live in pooling mode (or
+/// plug a fresh one in first on a server with no parked pointer), take a master
+/// pair (from the pool unless [`REMOVE_MASTERS_ENV`] is `1`, else a fresh one),
+/// and attach the pointer when it is not already attached to that master.
 fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result<MasterPointerIds> {
     let mut major = 2;
     let mut minor = 3;
@@ -693,37 +809,48 @@ fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result
         bail!("XIQueryVersion failed with status {rc}");
     }
 
-    let base = master_pointer_name(cursor_id);
-    let device_name = slave_pointer_name(&base);
-    // The uinput slave must show up as an X device before any master pair is
-    // taken or added. A server without uinput hotplug (no udev/libinput) then
-    // fails here with its hierarchy untouched, and never gains a pair that
-    // could only be removed again.
-    let uinput_device = create_uinput_pointer(&device_name)?;
-    let slave_pointer_id = wait_for_slave_id(
-        display,
-        &device_name,
-        x11::xinput2::XISlavePointer,
-        Duration::from_secs(5),
-    )?;
     let mode = MasterMode::current();
-    let pair = MasterEvents::Core.take(display, &base)?;
-    if let Err(error) = attach_slave_to_master(display, slave_pointer_id, pair.pointer_id) {
-        mode.retire(display, pair.pointer_id, &pair.pointer_name);
-        return Err(error);
-    }
-    set_flat_pointer_accel(display, slave_pointer_id);
+    let base = master_pointer_name(cursor_id);
+    let live_attachments = pooled_pointer_master_ids(display);
+    let (pair, pointer, reused_slave) = if !live_attachments.is_empty() {
+        // A live parked uinput pointer already proves this X server hotplugs
+        // uinput devices. Prefer a claimable master pair it is already attached
+        // to so reuse emits no XIChangeHierarchy request at all.
+        let pair =
+            MasterEvents::Core.take(display, &base, PairPreference::Prefer(&live_attachments))?;
+        match acquire_pointer_for_claimed_pair(display, &base, &pair) {
+            Ok((pointer, reused_slave)) => (pair, pointer, reused_slave),
+            Err(error) => {
+                mode.retire(display, pair.pointer_id, &pair.pointer_name);
+                return Err(error);
+            }
+        }
+    } else {
+        // The uinput slave must show up as an X device before any master pair
+        // is taken or added. A server without uinput hotplug (no udev/libinput)
+        // then fails here with its hierarchy untouched, and never gains a pair
+        // that could only be removed again.
+        let pointer = plug_fresh_uinput_pointer(display, &base)?;
+        let pair = MasterEvents::Core.take(display, &base, PairPreference::Any)?;
+        if let Err(error) = attach_slave_to_master(display, pointer.slave_id, pair.pointer_id) {
+            mode.retire(display, pair.pointer_id, &pair.pointer_name);
+            return Err(error);
+        }
+        set_flat_pointer_accel(display, pointer.slave_id);
+        (pair, pointer, false)
+    };
     tracing::debug!(
         cursor_id,
         pointer_id = pair.pointer_id,
         added = pair.added,
+        reused_slave,
         "took MPX master pair"
     );
 
     let ids = MasterPointerIds {
         pointer_id: pair.pointer_id,
         keyboard_id: pair.keyboard_id,
-        _slave_pointer_id: slave_pointer_id,
+        _slave_pointer_id: pointer.slave_id,
     };
     mpx_pointers()
         .lock()
@@ -736,7 +863,7 @@ fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result
     uinput_pointers()
         .lock()
         .unwrap()
-        .insert(cursor_id.to_owned(), Arc::new(Mutex::new(uinput_device)));
+        .insert(cursor_id.to_owned(), pointer);
     Ok(ids)
 }
 
@@ -818,18 +945,23 @@ fn spawn_popup_waiter(cursor_id: String, remove_by: Instant) -> Result<()> {
     Ok(())
 }
 
-/// Release the session's master pair. The uinput slaves are unplugged (closing
-/// their fds removes them from the server), then the pair is pooled, its cursor
-/// parked and its holder mark cleared, or removed under [`REMOVE_MASTERS_ENV`].
+/// Release the session's master pair.
 ///
-/// Unless [`REMOVE_MASTERS_ENV`] is `1`, never `XIRemoveMaster`: every Qt 6.5+ client on the
-/// display segfaults when any master device is removed (QTBUG-146876,
-/// trycua/cua#7325), and mutter 42.x crashes on the hierarchy churn. Pairs
-/// live until the X server exits, as many as sessions that ever held one at
-/// the same time, the pattern long-lived MPX tools use.
+/// In pooling mode (default), healthy idle uinput slaves whose master is still
+/// live are parked inside this process for reuse by later sessions (closed once
+/// when the process exits, avoiding kernel uinput disconnect/hotplug and XI2
+/// hierarchy churn on every session end or idle expiry); slaves with stuck
+/// buttons/modifiers or a vanished master are closed immediately so the kernel
+/// clears them. The master pair itself is parked and its holder mark cleared.
+///
+/// Unless [`REMOVE_MASTERS_ENV`] is `1`, never `XIRemoveMaster`: every Qt 6.5+
+/// client on the display segfaults when any master device is removed
+/// (QTBUG-146876, trycua/cua#7325), and mutter 42.x crashes on the hierarchy
+/// churn. Under [`REMOVE_MASTERS_ENV`], the uinput slaves are closed before
+/// removing the pair so Xorg does not return them to the virtual core devices.
 fn release_master_pair(cursor_id: &str) {
-    uinput_pointers().lock().unwrap().remove(cursor_id);
-    mpx_keyboard::unplug_keyboard(cursor_id);
+    let pointer = uinput_pointers().lock().unwrap().remove(cursor_id);
+    let keyboard = mpx_keyboard::take_keyboard(cursor_id);
     let pointer_name = mpx_pointer_names()
         .lock()
         .unwrap()
@@ -842,10 +974,35 @@ fn release_master_pair(cursor_id: &str) {
     let Ok(display) = open_display() else {
         return;
     };
-    MasterMode::current().retire(display, ids.pointer_id, &pointer_name);
+    let mode = MasterMode::current();
+    let (mut parked_pointer, mut parked_keyboard) = (false, false);
+    if mode.takes_from_pool() && (pointer.is_some() || keyboard.is_some()) {
+        let state = try_virtual_master_input_state(display, ids.pointer_id);
+        let master_live = state.is_some();
+        let pointer_idle = state.as_ref().is_some_and(|(held, _)| held.is_empty());
+        let keyboard_idle = state.as_ref().is_some_and(|(_, mods)| mods.base == 0);
+        if let Some(pointer) =
+            pointer.filter(|_| x11_mpx_pool::should_park_uinput(true, master_live, pointer_idle))
+        {
+            park_uinput_pointer(pointer);
+            parked_pointer = true;
+        }
+        if let Some(keyboard) =
+            keyboard.filter(|_| x11_mpx_pool::should_park_uinput(true, master_live, keyboard_idle))
+        {
+            mpx_keyboard::park_keyboard(keyboard);
+            parked_keyboard = true;
+        }
+    } else {
+        drop(pointer);
+        drop(keyboard);
+    }
+    mode.retire(display, ids.pointer_id, &pointer_name);
     tracing::debug!(
         cursor_id,
         pointer_id = ids.pointer_id,
+        parked_pointer,
+        parked_keyboard,
         "released MPX master pair"
     );
     unsafe { x11::xlib::XCloseDisplay(display) };
@@ -1049,10 +1206,15 @@ impl MasterEvents {
         }
     }
 
-    fn take(self, display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
+    fn take(
+        self,
+        display: *mut x11::xlib::Display,
+        base: &str,
+        preference: PairPreference<'_>,
+    ) -> Result<ClaimedPair> {
         let base = base.replacen(Self::Core.prefix(), self.prefix(), 1);
         if MasterMode::current().takes_from_pool() {
-            claim_master_pair(display, &base, self)
+            claim_master_pair(display, &base, self, preference)
         } else {
             add_master_pair(display, &base, self)
         }
@@ -1065,6 +1227,7 @@ fn claim_master_pair(
     display: *mut x11::xlib::Display,
     base: &str,
     events: MasterEvents,
+    preference: PairPreference<'_>,
 ) -> Result<ClaimedPair> {
     let current = mpx_owner::Owner::current().ok();
     let mark = own_holder_mark(current.as_ref());
@@ -1073,6 +1236,7 @@ fn claim_master_pair(
         bail!("could not intern {MPX_HOLDER_PROPERTY:?}");
     }
     with_server_grabbed(display, || {
+        let mut claimable = Vec::new();
         for (pointer_id, keyboard_id, name) in xi2_master_pointers(display)? {
             if !name.starts_with(events.prefix()) {
                 continue;
@@ -1087,14 +1251,19 @@ fn claim_master_pair(
                     .is_some_and(|current| owner.stale_in(current))
             };
             if pair_claimable(&holder, gone) {
-                write_holder_mark(display, pointer_id, atom, &mark);
-                return Ok(ClaimedPair {
-                    pointer_id,
-                    keyboard_id,
-                    pointer_name: name,
-                    added: false,
-                });
+                claimable.push((pointer_id, keyboard_id, name));
             }
+        }
+        let claimable_ids: Vec<i32> = claimable.iter().map(|(id, _, _)| *id).collect();
+        if let Some(index) = x11_mpx_pool::pick_claimable_pair(&claimable_ids, preference) {
+            let (pointer_id, keyboard_id, pointer_name) = claimable.swap_remove(index);
+            write_holder_mark(display, pointer_id, atom, &mark);
+            return Ok(ClaimedPair {
+                pointer_id,
+                keyboard_id,
+                pointer_name,
+                added: false,
+            });
         }
 
         let pair = add_master_pair(display, base, events)?;
@@ -1137,7 +1306,7 @@ fn add_master_pair(
 }
 
 /// Park a pair's cursor in the bottom-right corner of the screen and mark the
-/// pair free. Its slaves are already unplugged (or never attached).
+/// pair free. Any healthy uinput slaves are already parked or closed.
 fn free_master_pair(display: *mut x11::xlib::Display, pointer_id: i32) {
     let screen = unsafe { x11::xlib::XDefaultScreen(display) };
     let width = unsafe { x11::xlib::XDisplayWidth(display, screen) };
@@ -1520,11 +1689,13 @@ fn xinput_opcode(display: *mut x11::xlib::Display) -> Option<std::os::raw::c_int
 const MODIFIER_EVDEV_CODES: [u16; 8] = [42, 54, 29, 97, 56, 100, 125, 126];
 
 /// Buttons (1..=3) currently held on the master pointer `pointer_id`, plus the
-/// paired master keyboard's modifier state, via `XIQueryPointer`.
-fn virtual_master_input_state(
+/// paired master keyboard's modifier state, via `XIQueryPointer`. Returns
+/// `None` when `XIQueryPointer` reports failure (for example, the master was
+/// removed externally).
+fn try_virtual_master_input_state(
     display: *mut x11::xlib::Display,
     pointer_id: i32,
-) -> (Vec<u8>, x11::xinput2::XIModifierState) {
+) -> Option<(Vec<u8>, x11::xinput2::XIModifierState)> {
     let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
     let mut root_ret = 0;
     let mut child_ret = 0;
@@ -1550,18 +1721,34 @@ fn virtual_master_input_state(
         )
     };
     unsafe { x11::xlib::XSetErrorHandler(prev) };
+    if rc == 0 {
+        if !buttons.mask.is_null() {
+            unsafe { x11::xlib::XFree(buttons.mask as *mut _) };
+        }
+        return None;
+    }
     let mut held = Vec::new();
-    if rc != 0 && !buttons.mask.is_null() && buttons.mask_len > 0 {
-        let mask = unsafe { std::slice::from_raw_parts(buttons.mask, buttons.mask_len as usize) };
-        for button in 1u8..=3 {
-            let byte = (button / 8) as usize;
-            if mask.get(byte).is_some_and(|b| b & (1 << (button % 8)) != 0) {
-                held.push(button);
+    if !buttons.mask.is_null() {
+        if buttons.mask_len > 0 {
+            let mask =
+                unsafe { std::slice::from_raw_parts(buttons.mask, buttons.mask_len as usize) };
+            for button in 1u8..=3 {
+                let byte = (button / 8) as usize;
+                if mask.get(byte).is_some_and(|b| b & (1 << (button % 8)) != 0) {
+                    held.push(button);
+                }
             }
         }
         unsafe { x11::xlib::XFree(buttons.mask as *mut _) };
     }
-    (held, mods)
+    Some((held, mods))
+}
+
+fn virtual_master_input_state(
+    display: *mut x11::xlib::Display,
+    pointer_id: i32,
+) -> (Vec<u8>, x11::xinput2::XIModifierState) {
+    try_virtual_master_input_state(display, pointer_id).unwrap_or_default()
 }
 
 /// Release anything the session's virtual master still holds from an earlier
@@ -1582,7 +1769,7 @@ fn release_stuck_virtual_input(
     let mut released = Vec::new();
     let (held, mods) = virtual_master_input_state(display, ids.pointer_id);
     if !held.is_empty() {
-        if let Some(pointer) = uinput_pointers().lock().unwrap().get(cursor_id).cloned() {
+        if let Some(pointer) = uinput_pointer_device(cursor_id) {
             let mut pointer = pointer.lock().unwrap();
             for &button in &held {
                 if emit_button(&mut pointer, button, false).is_ok() {
@@ -1899,11 +2086,7 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
     let result = (|| -> Result<()> {
         for (cursor_id, drag) in drags {
             let ids = ensure_master_pointer(cursor_id)?;
-            let device = uinput_pointers()
-                .lock()
-                .unwrap()
-                .get(cursor_id)
-                .cloned()
+            let device = uinput_pointer_device(cursor_id)
                 .ok_or_else(|| anyhow!("missing uinput pointer for '{cursor_id}'"))?;
             let (cum, total) = path_cumulative(&drag.path);
             let start = *drag.path.first().unwrap_or(&(0, 0));
@@ -2010,7 +2193,7 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
     // Whatever happened above, no virtual master may keep a button held
     // (a stuck Button1 poisons the core modifier state for later chords).
     for (cursor_id, drag) in drags {
-        if let Some(device) = uinput_pointers().lock().unwrap().get(cursor_id).cloned() {
+        if let Some(device) = uinput_pointer_device(cursor_id) {
             release_button_best_effort(&device, drag.button);
         }
     }
@@ -2746,11 +2929,7 @@ pub fn send_virtual_pointer_click(
             click.y,
         )?;
         let ids = ensure_master_pointer(cursor_id)?;
-        let device = uinput_pointers()
-            .lock()
-            .unwrap()
-            .get(cursor_id)
-            .cloned()
+        let device = uinput_pointer_device(cursor_id)
             .ok_or_else(|| anyhow!("missing uinput pointer for '{cursor_id}'"))?;
         let count = click.count.max(1);
         // A device left frozen by an earlier synchronous grab (a WM that never
@@ -2852,11 +3031,7 @@ pub fn send_virtual_pointer_drag(
             start.1,
         )?;
         let ids = ensure_master_pointer(cursor_id)?;
-        let device = uinput_pointers()
-            .lock()
-            .unwrap()
-            .get(cursor_id)
-            .cloned()
+        let device = uinput_pointer_device(cursor_id)
             .ok_or_else(|| anyhow!("missing uinput pointer for '{cursor_id}'"))?;
         let (cum, total) = path_cumulative(&drag.path);
         let steps = drag.steps.max(1);
@@ -2956,11 +3131,7 @@ pub fn send_virtual_pointer_scroll(cursor_id: &str, scroll: &VirtualPointerScrol
 
     let result = (|| -> Result<()> {
         let ids = ensure_master_pointer(cursor_id)?;
-        let device = uinput_pointers()
-            .lock()
-            .unwrap()
-            .get(cursor_id)
-            .cloned()
+        let device = uinput_pointer_device(cursor_id)
             .ok_or_else(|| anyhow!("missing uinput pointer for '{cursor_id}'"))?;
 
         warp_master_pointer(display, ids, scroll.x, scroll.y)?;

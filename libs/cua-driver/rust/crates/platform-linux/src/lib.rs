@@ -42,6 +42,11 @@ mod x11_fallback;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod x11_text_plan;
 
+// Pure X11 MPX master/uinput-slave pooling and hotplug-guard decisions;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_mpx_pool;
+
 #[cfg(target_os = "linux")]
 pub mod input;
 

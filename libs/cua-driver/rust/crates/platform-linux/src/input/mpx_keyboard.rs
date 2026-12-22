@@ -22,9 +22,9 @@
 //! non-MPX-aware WM never sees a lingering foreign master.
 
 use super::*;
+use crate::x11_mpx_pool::UINPUT_KEYBOARD_SUFFIX;
 use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply};
 
-const UINPUT_KEYBOARD_SUFFIX: &str = " uinput keyboard";
 /// Structured `path` reported for a delivery through the virtual master keyboard.
 pub const MPX_UINPUT_PATH: &str = "mpx_uinput";
 /// evdev keycodes are X keycodes minus this offset (X reserves 0..=7).
@@ -39,22 +39,43 @@ const UNCONFIRMED_STEPS: usize = 8;
 
 /// A session's plugged-in uinput keyboard and the id the X server gave its
 /// slave device. A session has a keyboard exactly while it is in
-/// [`uinput_keyboards`]: [`plugged_keyboard`] adds it once it is warm, and
-/// [`unplug_keyboard`] removes it. Closing the device makes the kernel
-/// discard whatever the server has not read. See `models/virtual_keyboard.tla`.
-struct Keyboard {
+/// [`uinput_keyboards`]: [`plugged_keyboard`] adds it once it is warm,
+/// [`unplug_keyboard`] drops it (used when a call ends with unread keys so the
+/// kernel discards whatever the server has not read), and [`park_keyboard`]
+/// moves a clean idle keyboard into the process-local pool in pooling mode so
+/// later sessions reuse it without a hotplug cycle. See
+/// `models/virtual_keyboard.tla`.
+pub(super) struct Keyboard {
     device: Mutex<VirtualDevice>,
     slave_id: i32,
+    device_name: String,
 }
 
 static UINPUT_KEYBOARDS: OnceLock<Mutex<HashMap<String, Arc<Keyboard>>>> = OnceLock::new();
+static POOLED_UINPUT_KEYBOARDS: OnceLock<Mutex<SlavePool<Arc<Keyboard>>>> = OnceLock::new();
 
 fn uinput_keyboards() -> &'static Mutex<HashMap<String, Arc<Keyboard>>> {
     UINPUT_KEYBOARDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn pooled_uinput_keyboards() -> &'static Mutex<SlavePool<Arc<Keyboard>>> {
+    POOLED_UINPUT_KEYBOARDS.get_or_init(|| Mutex::new(SlavePool::new()))
+}
+
+pub(super) fn take_keyboard(cursor_id: &str) -> Option<Arc<Keyboard>> {
+    uinput_keyboards().lock().unwrap().remove(cursor_id)
+}
+
 pub(super) fn unplug_keyboard(cursor_id: &str) {
-    uinput_keyboards().lock().unwrap().remove(cursor_id);
+    let _ = take_keyboard(cursor_id);
+}
+
+pub(super) fn park_keyboard(keyboard: Arc<Keyboard>) {
+    pooled_uinput_keyboards().lock().unwrap().push(ParkedSlave {
+        slave_id: keyboard.slave_id,
+        device_name: keyboard.device_name.clone(),
+        device: keyboard,
+    });
 }
 
 fn slave_keyboard_name(master_name: &str) -> String {
@@ -320,9 +341,10 @@ fn create_uinput_keyboard(name: &str) -> Result<VirtualDevice> {
     })
 }
 
-/// The session's plugged-in keyboard, plugging one in first when it has none;
-/// creates the pair (pointer + keyboard master, uinput pointer) through
-/// `ensure_master_pointer` when needed.
+/// The session's plugged-in keyboard, reusing a live parked keyboard from the
+/// process-local pool in pooling mode or plugging a fresh one in when none is
+/// available; creates or claims the master pair through `ensure_master_pointer`
+/// when needed.
 fn plugged_keyboard(cursor_id: &str) -> Result<(MasterPointerIds, Arc<Keyboard>)> {
     let ids = ensure_master_pointer(cursor_id)?;
     if let Some(keyboard) = uinput_keyboards().lock().unwrap().get(cursor_id).cloned() {
@@ -331,14 +353,40 @@ fn plugged_keyboard(cursor_id: &str) -> Result<(MasterPointerIds, Arc<Keyboard>)
 
     let display = open_display()?;
     let result = (|| -> Result<(MasterPointerIds, Arc<Keyboard>)> {
-        // The master keyboard's device name is "<base> keyboard"; recover the
-        // base to derive the slave's name so the reaper can pair them by eye.
-        let base = xi2_query_devices(display)?
-            .into_iter()
-            .find(|(id, _, _)| *id == ids.keyboard_id)
-            .and_then(|(_, _, name)| name.strip_suffix(" keyboard").map(str::to_owned))
-            .ok_or_else(|| anyhow!("master keyboard {} vanished", ids.keyboard_id))?;
-        let device_name = slave_keyboard_name(&base);
+        let devices = xi2_query_devices_info(display)?;
+        if !devices.iter().any(|device| {
+            device.device_id == ids.keyboard_id && device.use_ == x11::xinput2::XIMasterKeyboard
+        }) {
+            bail!("master keyboard {} vanished", ids.keyboard_id);
+        }
+        let reused = if MasterMode::current().takes_from_pool() {
+            pooled_uinput_keyboards().lock().unwrap().take_matching(
+                &devices,
+                x11::xinput2::XISlaveKeyboard,
+                ids.keyboard_id,
+            )
+        } else {
+            None
+        };
+        if let Some((parked, attachment)) = reused {
+            let keyboard = parked.device;
+            if x11_mpx_pool::needs_reattach(attachment, ids.keyboard_id) {
+                attach_slave_to_master(display, keyboard.slave_id, ids.keyboard_id)?;
+                disable_key_repeat(display, keyboard.slave_id)?;
+                warm_up_keyboard(display, cursor_id, keyboard.clone())?;
+            }
+            uinput_keyboards()
+                .lock()
+                .unwrap()
+                .insert(cursor_id.to_owned(), keyboard.clone());
+            return Ok((ids, keyboard));
+        }
+
+        // Derive the slave name from this process's own owner/nonce rather than
+        // the pooled master's name so two processes sharing a pooled master
+        // pair never collide on an already-parked uinput keyboard.
+        let base = master_pointer_name(cursor_id);
+        let device_name = normalize_uinput_device_name(&slave_keyboard_name(&base));
         // A keyboard unplugged by an earlier call can still be listed under
         // this name; never attach it in place of the new one.
         let deadline = crate::interaction::operation_deadline(Duration::from_secs(5));
@@ -360,7 +408,11 @@ fn plugged_keyboard(cursor_id: &str) -> Result<(MasterPointerIds, Arc<Keyboard>)
         )?;
         attach_slave_to_master(display, slave_id, ids.keyboard_id)?;
         disable_key_repeat(display, slave_id)?;
-        let keyboard = Arc::new(Keyboard { device, slave_id });
+        let keyboard = Arc::new(Keyboard {
+            device,
+            slave_id,
+            device_name,
+        });
         warm_up_keyboard(display, cursor_id, keyboard.clone())?;
         uinput_keyboards()
             .lock()
@@ -1355,5 +1407,20 @@ mod tests {
         let name = slave_keyboard_name(&owner.master_name(u64::MAX));
         assert!(name.len() <= EVDEV_UINPUT_NAME_MAX_BYTES, "{name}");
         assert!(name.ends_with(UINPUT_KEYBOARD_SUFFIX));
+    }
+
+    #[test]
+    fn slave_keyboard_names_from_master_pointer_name_are_unique_and_bounded() {
+        let first = normalize_uinput_device_name(&slave_keyboard_name(&master_pointer_name(
+            &"k".repeat(200),
+        )));
+        let second = normalize_uinput_device_name(&slave_keyboard_name(&master_pointer_name(
+            &"k".repeat(200),
+        )));
+        assert_ne!(first, second);
+        assert!(first.len() <= EVDEV_UINPUT_NAME_MAX_BYTES, "{first}");
+        assert!(first.ends_with(UINPUT_KEYBOARD_SUFFIX), "{first}");
+        assert!(second.len() <= EVDEV_UINPUT_NAME_MAX_BYTES, "{second}");
+        assert!(second.ends_with(UINPUT_KEYBOARD_SUFFIX), "{second}");
     }
 }

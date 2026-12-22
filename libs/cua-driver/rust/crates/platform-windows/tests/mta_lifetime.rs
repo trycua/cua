@@ -35,7 +35,7 @@ fn registry_keeps_process_mta_alive_across_worker_thread_exits() {
         CO_E_NOTINITIALIZED
     );
 
-    let _registry = platform_windows::tools::build_registry(false);
+    let _registry = platform_windows::tools::build_registry();
 
     thread::spawn(|| unsafe {
         assert!(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());

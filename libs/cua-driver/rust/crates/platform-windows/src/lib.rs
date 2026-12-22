@@ -155,18 +155,57 @@ mod dxgi_duplication;
 #[cfg(target_os = "windows")]
 pub mod launch_uwp;
 
+#[cfg(any(target_os = "windows", test))]
+struct RetryablePin {
+    pinned: std::sync::atomic::AtomicBool,
+    guard: std::sync::Mutex<()>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl RetryablePin {
+    const fn new() -> Self {
+        Self {
+            pinned: std::sync::atomic::AtomicBool::new(false),
+            guard: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn ensure<E>(&self, acquire: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        use std::sync::atomic::Ordering;
+
+        if self.pinned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _lock = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pinned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        acquire()?;
+        self.pinned.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
 /// Hold one process-lifetime COM MTA reference via `CoIncrementMTAUsage` so
 /// retiring Tokio blocking threads cannot tear down the MTA and unload
 /// `uiautomationcore.dll` while retained UIA snapshots are still alive.
+/// Transient failures are not cached so subsequent callers can retry.
 #[cfg(target_os = "windows")]
 pub fn keep_mta_alive() -> windows::core::Result<()> {
-    use std::sync::OnceLock;
     use windows::Win32::System::Com::CoIncrementMTAUsage;
 
-    static PINNED: OnceLock<windows::core::Result<()>> = OnceLock::new();
-    PINNED
-        .get_or_init(|| unsafe { CoIncrementMTAUsage().map(|_| ()) })
-        .clone()
+    static PINNED: RetryablePin = RetryablePin::new();
+    PINNED.ensure(|| unsafe { CoIncrementMTAUsage().map(|_| ()) })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn pin_mta_or_warn() {
+    if let Err(error) = keep_mta_alive() {
+        tracing::warn!(
+            target: "platform_windows",
+            "CoIncrementMTAUsage failed; COM MTA will not stay pinned across worker exits: {error}"
+        );
+    }
 }
 
 pub fn register_tools() -> ToolRegistry {
@@ -186,4 +225,69 @@ pub fn register_tools_with_cursor_and_provider(
         overlay::run_on_thread();
     }
     tools::build_registry_with_provider(provider)
+}
+
+#[cfg(test)]
+mod mta_pin_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use super::RetryablePin;
+
+    #[test]
+    fn retries_after_transient_error_then_pins_once() {
+        let pin = RetryablePin::new();
+        let calls = AtomicUsize::new(0);
+
+        let err = pin
+            .ensure(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err::<(), &str>("transient")
+            })
+            .unwrap_err();
+        assert_eq!(err, "transient");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        pin.ensure(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<(), &str>(())
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        pin.ensure(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err::<(), &str>("must not run once pinned")
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn concurrent_callers_acquire_at_most_once() {
+        let pin = Arc::new(RetryablePin::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let pin = Arc::clone(&pin);
+                let calls = Arc::clone(&calls);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    pin.ensure(|| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok::<(), ()>(())
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }

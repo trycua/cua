@@ -1382,12 +1382,7 @@ pub(crate) fn physical_screen_size() -> (i32, i32) {
 pub fn build_registry_with_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 ) -> ToolRegistry {
-    if let Err(error) = crate::keep_mta_alive() {
-        tracing::warn!(
-            target: "platform_windows",
-            "CoIncrementMTAUsage failed; COM MTA will not stay pinned across worker exits: {error}"
-        );
-    }
+    crate::pin_mta_or_warn();
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
     let state = ToolState::new(Some(r.capture_service()));
     {

@@ -107,64 +107,91 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for State {
     }
 }
 
-pub(super) fn hotkey(modifiers: &[String], key: &str) -> anyhow::Result<()> {
-    let transitions = hotkey_transitions(modifiers, key)?;
-    let conn = Connection::connect_to_env()?;
+use super::Answered;
+use crate::interaction::Prepared;
+use cua_driver_core::action_record::ActionTransport;
+use wayland_client::protocol::wl_callback::WlCallback;
+wayland_client::delegate_dispatch!(State: [WlCallback: Answered] => Answered);
+
+/// Absence of the protocol or of a physical key mapping is decided
+/// before creating a virtual keyboard. Every later failure is terminal.
+pub(super) fn prepare(
+    modifiers: &[String],
+    key: &str,
+) -> anyhow::Result<Option<Prepared<'static>>> {
+    let Ok(transitions) = hotkey_transitions(modifiers, key) else {
+        return Ok(None);
+    };
+    let deadline = crate::interaction::operation_deadline(super::ROUNDTRIP_TIMEOUT);
+    let conn = super::connection_until(deadline)?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
     let mut state = State::default();
-    queue.roundtrip(&mut state)?;
-    queue.roundtrip(&mut state)?;
-
+    super::bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
+    let Some(manager) = state.manager.clone() else {
+        return Ok(None);
+    };
+    super::bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
     let seat = state
         .seats
         .selected()
-        .ok_or_else(|| anyhow::anyhow!("compositor exposes no wl_seat"))?;
-    let manager = state
-        .manager
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor exposes no zwp_virtual_keyboard_manager_v1"))?;
-    let keyboard = manager.create_virtual_keyboard(&seat, &qh, ());
+        .ok_or_else(|| anyhow::anyhow!("no primary keyboard seat"))?;
     let keymap = keymap_file()?;
-    keyboard.keymap(1, keymap.as_fd(), XKB_KEYMAP.len() as u32 + 1);
-    queue.roundtrip(&mut state)?;
-
-    // A harmless Shift tap absorbs the first-event loss seen on fresh
-    // headless wlroots seats without changing the requested chord.
-    send_key(&keyboard, &mut queue, &mut state, 42, KEY_PRESSED)?;
-    send_key(&keyboard, &mut queue, &mut state, 42, KEY_RELEASED)?;
-    for transition in transitions {
-        send_key(
-            &keyboard,
-            &mut queue,
-            &mut state,
-            transition.keycode,
-            if transition.pressed {
-                KEY_PRESSED
-            } else {
-                KEY_RELEASED
-            },
-        )?;
-        keyboard.modifiers(transition.modifier_mask, 0, 0, 0);
-        queue.roundtrip(&mut state)?;
-    }
-    keyboard.destroy();
-    queue.roundtrip(&mut state)?;
-    Ok(())
-}
-
-fn send_key(
-    keyboard: &ZwpVirtualKeyboardV1,
-    queue: &mut wayland_client::EventQueue<State>,
-    state: &mut State,
-    keycode: u32,
-    key_state: u32,
-) -> anyhow::Result<()> {
-    keyboard.key(super::event_time_ms(), keycode, key_state);
-    queue.roundtrip(state)?;
-    crate::interaction::pause(std::time::Duration::from_millis(4));
-    Ok(())
+    Ok(Some(Prepared::new(
+        ActionTransport::LinuxWaylandVirtualKeyboard,
+        move || {
+            let keyboard = manager.create_virtual_keyboard(&seat, &qh, ());
+            keyboard.keymap(1, keymap.as_fd(), XKB_KEYMAP.len() as u32 + 1);
+            let mut sync = || {
+                super::bounded_roundtrip(
+                    &conn,
+                    &mut queue,
+                    &mut state,
+                    crate::interaction::operation_deadline(super::ROUNDTRIP_TIMEOUT),
+                )
+            };
+            let mut held = Vec::new();
+            let result = (|| {
+                sync()?;
+                // Prime a newly created keyboard. The compositor may swallow
+                // its first event. Keep the primer inside this one dispatch.
+                let primer = [true, false].map(|pressed| KeyTransition {
+                    keycode: 42,
+                    pressed,
+                    modifier_mask: 0,
+                });
+                for step in primer.into_iter().chain(transitions) {
+                    if step.pressed {
+                        super::check_keyboard_target()?;
+                        crate::input::action::admit(|| {
+                            keyboard.key(super::event_time_ms(), step.keycode, KEY_PRESSED);
+                            held.push(step.keycode);
+                        })?;
+                    } else {
+                        keyboard.key(super::event_time_ms(), step.keycode, KEY_RELEASED);
+                        held.retain(|&code| code != step.keycode);
+                    }
+                    keyboard.modifiers(step.modifier_mask, 0, 0, 0);
+                    sync()?;
+                    crate::interaction::pause(std::time::Duration::from_millis(4));
+                }
+                Ok(())
+            })();
+            for code in held.into_iter().rev() {
+                keyboard.key(super::event_time_ms(), code, KEY_RELEASED);
+            }
+            keyboard.modifiers(0, 0, 0, 0);
+            keyboard.destroy();
+            let cleanup = super::bounded_roundtrip(
+                &conn,
+                &mut queue,
+                &mut state,
+                std::time::Instant::now() + std::time::Duration::from_millis(400),
+            );
+            result.and(cleanup)
+        },
+    )))
 }
 
 fn keymap_file() -> anyhow::Result<File> {

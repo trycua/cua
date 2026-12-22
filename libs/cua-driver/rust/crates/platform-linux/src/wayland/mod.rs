@@ -21,7 +21,6 @@ pub mod hyprland;
 pub mod hyprland_capture;
 mod hyprland_compatibility;
 pub mod hyprland_input;
-pub mod keyboard_route;
 pub mod kwin_access;
 pub mod kwin_capture;
 pub(crate) mod kwin_gate;
@@ -63,7 +62,7 @@ use cua_driver_core::image_utils::CapturedImage;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use keyboard_route::{note as note_route, KeyboardVia};
+use crate::interaction::Prepared;
 
 use wayland_client::{
     event_created_child,
@@ -99,7 +98,7 @@ const BTN_LEFT: u32 = 0x110;
 
 use crate::routes::{
     CursorReadout, CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, DisplayRoute,
-    KeyboardRoute, LinuxKeyboard as _, Outcome, WindowRoute,
+    KeyboardRoute, Outcome, WindowRoute,
 };
 use crate::x11::WindowInfo;
 
@@ -2581,45 +2580,62 @@ impl DesktopPointerRoute {
     }
 }
 
-/// Type Unicode text into the focused Wayland surface via `wtype` (the
-/// virtual-keyboard tool — `zwp_virtual_keyboard_v1` under the hood; it builds
-/// the xkb keymap and resolves shift levels for us). This mirrors the X11
-/// backend's XSendEvent typing and the capture slice's shell-out to `grim`.
-/// foreign-toplevel exposes no pid and Wayland delivers keys to the *focused*
-/// surface, so this is window_id-free; pair it with `click`/`activate` to put
-/// the intended window in focus first. Under niri, text goes out on niri's
-/// own keymap instead (see [`niri::keyboard`]).
-pub fn type_text(window_id: u64, text: &str) -> anyhow::Result<()> {
-    type_into(Some(window_id), text)
+/// A keyboard intent is normalized once, before route selection. A route
+/// may decline to prepare, but no failed process or protocol send is retried.
+#[derive(Clone, Copy)]
+enum Keys<'a> {
+    Text(&'a str),
+    Press(&'a str),
+    Chord(&'a [String]),
 }
 
-/// Type into a surface whose exact Sway container is already held focused by
-/// the caller. This avoids re-resolving a title that can change mid-sequence
-/// (for example after opening a Chromium tab). Under niri, text goes out on
-/// niri's own keymap and stops if focus leaves the window that had it.
-pub fn type_text_focused(text: &str) -> anyhow::Result<()> {
-    type_into(None, text)
-}
-
-/// [`type_text_focused`] one character at a time, `gap` after each. The whole
-/// text is checked and its line endings made line feeds first, so a character
-/// that can't be typed refuses it with nothing sent, and `\r\n` is one Return.
-pub fn type_text_focused_paced(text: &str, gap: std::time::Duration) -> anyhow::Result<()> {
-    let text = text_keys::typable_text(text)?;
-    let total = text.chars().count();
-    let mut buf = [0u8; 4];
-    for (done, ch) in text.chars().enumerate() {
-        match type_into(None, ch.encode_utf8(&mut buf)) {
-            Err(error) if done > 0 => return Err(stopped_after(done, total, &error)),
-            result => result?,
-        }
-        std::thread::sleep(gap);
+fn check_keyboard_target() -> anyhow::Result<()> {
+    if let Some((pid, id)) = current_foreground_target() {
+        anyhow::ensure!(
+            crate::inventory::exact(pid, id)?.has_focus()?,
+            "foreground_unavailable: keyboard focus changed before input"
+        );
     }
     Ok(())
 }
 
-/// A stop after `done` characters went out. A refusal of the next one loses its
-/// claim that nothing was typed, which held only for that character.
+fn keyboard(keys: Keys<'_>) -> anyhow::Result<ActionTransport> {
+    let routes = crate::routes::routes();
+    let prepared =
+        crate::routes::first_route("keyboard", &routes.keyboard, |route| route.prepare(keys))?;
+    check_keyboard_target()?;
+    prepared
+        .dispatch()?
+        .finish()
+        .map(|(transport, ())| transport)
+}
+
+pub(crate) fn type_text_focused(text: &str) -> anyhow::Result<ActionTransport> {
+    let text = text_keys::typable_text(text)?;
+    anyhow::ensure!(!text.is_empty(), "type_text needs nonempty text");
+    keyboard(Keys::Text(&text))
+}
+
+pub(crate) fn type_text_focused_paced(
+    text: &str,
+    gap: std::time::Duration,
+) -> anyhow::Result<ActionTransport> {
+    let text = text_keys::typable_text(text)?;
+    let total = text.chars().count();
+    let mut transport = None;
+    let mut buf = [0; 4];
+    for (done, ch) in text.chars().enumerate() {
+        match keyboard(Keys::Text(ch.encode_utf8(&mut buf))) {
+            Err(error) if done > 0 => return Err(stopped_after(done, total, &error)),
+            result => transport = Some(result?),
+        }
+        if done + 1 < total {
+            crate::interaction::pause(gap);
+        }
+    }
+    transport.ok_or_else(|| anyhow::anyhow!("type_text needs nonempty text"))
+}
+
 fn stopped_after(done: usize, total: usize, error: &anyhow::Error) -> anyhow::Error {
     let detail = format!("{error:#}");
     let detail = detail
@@ -2629,284 +2645,129 @@ fn stopped_after(done: usize, total: usize, error: &anyhow::Error) -> anyhow::Er
 }
 
 /// [`type_text`] into `window`, activated first, or [`type_text_focused`].
-fn type_into(window: Option<u64>, text: &str) -> anyhow::Result<()> {
-    kwin_bound(window, || {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let text = &*text_keys::typable_text(text)?;
-        window.map_or(Ok(()), activate_window_for_input)?;
-        crate::routes::routes().type_text(window, text)
-    })
+pub(crate) fn press_key_focused(key: &str) -> anyhow::Result<ActionTransport> {
+    keyboard(Keys::Press(key))
 }
 
-/// Type text and press one key while an outer exact-container focus guard is
-/// active. Keeping both operations in one virtual-keyboard lifetime avoids a
-/// headless wlroots seat dropping the first event from a second `wtype`
-/// process after the text has landed.
-pub fn type_text_then_key_focused(text: &str, key: &str) -> anyhow::Result<()> {
-    let text = &*text_keys::typable_text(text)?;
-    let keysym = key_to_keysym(key);
-    if crate::session::native_is(crate::session::Compositor::Niri) {
-        niri::keyboard::type_text(niri_expected_window(), text)?;
-        return niri::keyboard::press(niri_expected_window(), &[], &keysym)
-            .inspect(|()| note_route(KeyboardVia::Niri));
-    }
-    let result = wtype_output(&[
-        "-k",
-        "Shift_L",
-        "-s",
-        "30",
-        text,
-        "-s",
-        "50",
-        "-k",
-        keysym.as_str(),
-    ]);
-    match result {
-        Ok(out) if out.status.success() => {
-            note_route(KeyboardVia::VirtualKeyboard);
-            Ok(())
-        }
-        other => with_wtype_libei_fallback(
-            || {
-                libei_wait_keyboard_ready()?;
-                libei_type_text(text)?;
-                libei_press_key(key)
-            },
-            other.map(|out| String::from_utf8_lossy(&out.stderr).into_owned()),
-        ),
-    }
-}
-
-/// Press a single named key into the focused Wayland surface via `wtype -k`.
-pub fn press_key(window_id: u64, key: &str) -> anyhow::Result<()> {
-    press_into(Some(window_id), key)
-}
-
-/// Press one key while an outer exact-container focus guard is active.
-pub fn press_key_focused(key: &str) -> anyhow::Result<()> {
-    press_into(None, key)
-}
-
-/// [`press_key`] into `window`, activated first, or [`press_key_focused`].
-fn press_into(window: Option<u64>, key: &str) -> anyhow::Result<()> {
-    kwin_bound(window, || {
-        window.map_or(Ok(()), activate_window_for_input)?;
-        crate::routes::routes().press_key(window, key)
-    })
-}
-
-/// Press a key combination (modifiers + final key) via `wtype`. Each modifier
-/// is pressed before the key, then released after, exactly like
-/// `wtype -M ctrl -M shift -k key -m shift -m ctrl`. Unknown values pass
-/// straight to wtype's `-k` so single-character keys and X keysym names work
-/// as-is. This is the Wayland equivalent of the X11 `send_key` modifier mask.
-pub fn hotkey(window_id: u64, keys: &[String]) -> anyhow::Result<()> {
-    chord_into(Some(window_id), keys)
-}
-
-/// Send a chord while an outer exact-container focus guard is active.
-pub fn hotkey_focused(keys: &[String]) -> anyhow::Result<()> {
-    chord_into(None, keys)
-}
-
-/// [`hotkey`] into `window`, activated first, or [`hotkey_focused`].
-fn chord_into(window: Option<u64>, keys: &[String]) -> anyhow::Result<()> {
-    kwin_bound(window, || {
-        window.map_or(Ok(()), activate_window_for_input)?;
-        crate::routes::routes().hotkey(window, keys)
-    })
+pub(crate) fn hotkey_focused(keys: &[String]) -> anyhow::Result<ActionTransport> {
+    keyboard(Keys::Chord(keys))
 }
 
 impl KeyboardRoute {
-    /// Type `text` on this route.
-    pub(crate) fn type_text(self, window: Option<u64>, text: &str) -> Outcome<()> {
-        match self {
-            // cua-compositor has no virtual keyboard for `wtype`; window-less
-            // text goes to the verified foreground target, as keys do.
-            KeyboardRoute::Injected => {
-                if window.is_some() || !is_inject_mode() {
-                    return Outcome::NotApplicable;
-                }
-                inject_focused_target()
-                    .and_then(|(pid, window_id)| inject_type_text(pid, window_id, text))
-                    .inspect(|()| note_route(KeyboardVia::Compositor))
-                    .into()
-            }
-            KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
-            KeyboardRoute::Niri => {
-                if !crate::session::native_is(crate::session::Compositor::Niri) {
-                    return Outcome::NotApplicable;
-                }
-                niri::keyboard::type_text(window.or_else(niri_expected_window), text)
-                    .inspect(|()| note_route(KeyboardVia::Niri))
-                    .into()
-            }
-            KeyboardRoute::Wtype => {
-                // Lead with a no-op Shift_L tap: on a freshly-focused window under a headless
-                // seat (notably sway), the compositor needs the first virtual-keyboard event
-                // to wire up keyboard routing, and that first key is dropped. Sacrificing a
-                // modifier tap (no character) absorbs the drop so the real text lands intact;
-                // it's harmless where routing is already live (labwc).
-                let result = wtype_output(&["-k", "Shift_L", "--", text]);
-                match result {
-                    Ok(out) if out.status.success() => {
-                        note_route(KeyboardVia::VirtualKeyboard);
-                        Outcome::Done(())
-                    }
-                    // `wtype` relies on `zwp_virtual_keyboard_v1`, which KWin/Plasma and
-                    // Mutter/GNOME don't implement (and the binary may be missing wtype
-                    // entirely). On a portal-input build, route typing through libei's
-                    // `ei_text` interface instead. See #1982.
-                    other => with_wtype_libei_fallback(
-                        || {
-                            libei_wait_keyboard_ready()?;
-                            window.map_or(Ok(()), activate_window_for_input)?;
-                            libei_type_text(text)
-                        },
-                        other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()),
-                    )
-                    .into(),
-                }
-            }
+    fn prepare(self, keys: Keys<'_>) -> Outcome<Prepared<'_>> {
+        use ActionTransport::*;
+        if kwin_gate::armed() && self != Self::Libei {
+            return Outcome::NotApplicable;
         }
-    }
-
-    /// Press one key on this route.
-    pub(crate) fn press_key(self, window: Option<u64>, key: &str) -> Outcome<()> {
-        match self {
-            KeyboardRoute::Injected => {
-                if window.is_some() || !is_inject_mode() {
-                    return Outcome::NotApplicable;
+        let candidate = || -> anyhow::Result<Option<Prepared<'_>>> {
+            Ok(Some(match self {
+                Self::Injected => {
+                    let (pid, id) = inject_focused_target()?;
+                    Prepared::new(LinuxCuaCompositorInject, move || match keys {
+                        Keys::Text(text) => inject_type_text(pid, id, text),
+                        Keys::Press(key) => inject_press_key(pid, id, key),
+                        Keys::Chord(chord) => inject_hotkey(pid, id, chord),
+                    })
                 }
-                inject_focused_target()
-                    .and_then(|(pid, window_id)| inject_press_key(pid, window_id, key))
-                    .inspect(|()| note_route(KeyboardVia::Compositor))
-                    .into()
-            }
-            KeyboardRoute::Niri => {
-                if !crate::session::native_is(crate::session::Compositor::Niri) {
-                    return Outcome::NotApplicable;
-                }
-                let keysym = key_to_keysym(key);
-                niri::keyboard::press(window.or_else(niri_expected_window), &[], &keysym)
-                    .inspect(|()| note_route(KeyboardVia::Niri))
-                    .into()
-            }
-            KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
-            KeyboardRoute::Wtype => {
-                let keysym = key_to_keysym(key);
-                // Keep the sacrificial modifier and requested key in one virtual-keyboard
-                // lifetime. Starting a second wtype process creates a fresh protocol object,
-                // causing headless seats to drop the requested key as their first event.
-                let result = wtype_output(&["-k", "Shift_L", "-k", keysym.as_str()]);
-                match result {
-                    Ok(out) if out.status.success() => {
-                        note_route(KeyboardVia::VirtualKeyboard);
-                        Outcome::Done(())
-                    }
-                    other => with_wtype_libei_fallback(
-                        || {
-                            libei_wait_keyboard_ready()?;
-                            window.map_or(Ok(()), activate_window_for_input)?;
-                            libei_press_key(key)
-                        },
-                        other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()),
-                    )
-                    .into(),
-                }
-            }
-        }
-    }
-
-    /// Press the chord `keys` on this route. A chord with no final key is
-    /// refused by the first route past the injected one.
-    pub(crate) fn hotkey(self, window: Option<u64>, keys: &[String]) -> Outcome<()> {
-        match self {
-            KeyboardRoute::Injected => {
-                if window.is_some() || !is_inject_mode() {
-                    return Outcome::NotApplicable;
-                }
-                inject_focused_target()
-                    .and_then(|(pid, window_id)| inject_hotkey(pid, window_id, keys))
-                    .inspect(|()| note_route(KeyboardVia::Compositor))
-                    .into()
-            }
-            route => match partition_modifiers(keys) {
-                Ok((mods, final_key)) => route.chord(window, &mods, &final_key),
-                Err(error) => Outcome::Refused(error),
-            },
-        }
-    }
-
-    /// Press `mods` with `final_key` on this route.
-    fn chord(self, window: Option<u64>, mods: &[String], final_key: &str) -> Outcome<()> {
-        match self {
-            KeyboardRoute::Injected => Outcome::NotApplicable,
-            KeyboardRoute::Niri => {
-                if !crate::session::native_is(crate::session::Compositor::Niri) {
-                    return Outcome::NotApplicable;
-                }
-                let expected = window.or_else(niri_expected_window);
-                niri::keyboard::press(expected, mods, &chord_keysym(final_key))
-                    .inspect(|()| note_route(KeyboardVia::Niri))
-                    .into()
-            }
-            // KWin's input gate sees only libei input.
-            KeyboardRoute::VirtualKeyboard if kwin_gate::armed() => Outcome::NotApplicable,
-            KeyboardRoute::VirtualKeyboard => match virtual_keyboard::hotkey(mods, final_key) {
-                Ok(()) => {
-                    note_route(KeyboardVia::VirtualKeyboard);
-                    Outcome::Done(())
-                }
-                Err(_) => Outcome::NotApplicable,
-            },
-            KeyboardRoute::Wtype => {
-                let keysym = key_to_keysym(final_key);
-                let args = wtype_hotkey_args(mods, &keysym);
-                let result = wtype_output(&args);
-                match result {
-                    Ok(out) if out.status.success() => {
-                        note_route(KeyboardVia::VirtualKeyboard);
-                        Outcome::Done(())
-                    }
-                    other => {
-                        let stderr = other.map(|o| String::from_utf8_lossy(&o.stderr).into_owned());
-                        #[cfg(feature = "portal-input")]
-                        {
-                            with_wtype_libei_fallback(
-                                || {
-                                    libei::wait_keyboard_ready()?;
-                                    window.map_or(Ok(()), activate_window_for_input)?;
-                                    libei_hotkey(mods, final_key)
-                                },
-                                stderr,
-                            )
-                            .into()
+                Self::Niri => {
+                    let expected = niri_expected_window();
+                    Prepared::new(LinuxWaylandVirtualKeyboard, move || match keys {
+                        Keys::Text(text) => niri::keyboard::type_text(expected, text),
+                        Keys::Press(key) => {
+                            niri::keyboard::press(expected, &[], &key_to_keysym(key))
                         }
-                        #[cfg(not(feature = "portal-input"))]
-                        {
-                            Outcome::Refused(anyhow::anyhow!(
-                                "wtype {} failed: {}",
-                                args.join(" "),
-                                stderr.unwrap_or_else(|_| "wtype unavailable".into())
-                            ))
+                        Keys::Chord(chord) => {
+                            let (mods, key) = partition_modifiers(chord)?;
+                            niri::keyboard::press(expected, &mods, &chord_keysym(&key))
                         }
-                    }
+                    })
                 }
-            }
+                Self::VirtualKeyboard => {
+                    let Keys::Chord(chord) = keys else {
+                        return Ok(None);
+                    };
+                    let (mods, key) = partition_modifiers(chord)?;
+                    return virtual_keyboard::prepare(&mods, &key);
+                }
+                Self::Wtype => {
+                    let Some(exe) = crate::session::executable("wtype") else {
+                        return Ok(None);
+                    };
+                    let args = match keys {
+                        Keys::Text(text) => {
+                            vec!["-k".into(), "Shift_L".into(), "--".into(), text.into()]
+                        }
+                        Keys::Press(key) => vec![
+                            "-k".into(),
+                            "Shift_L".into(),
+                            "-k".into(),
+                            key_to_keysym(key),
+                        ],
+                        Keys::Chord(chord) => {
+                            let (mods, key) = partition_modifiers(chord)?;
+                            wtype_hotkey_args(&mods, &chord_keysym(&key))
+                        }
+                    };
+                    Prepared::new(LinuxWtype, move || run_wtype(exe, &args))
+                }
+                #[cfg(feature = "portal-input")]
+                Self::Libei => {
+                    libei::wait_keyboard_ready()?;
+                    Prepared::new(LinuxLibei, move || match keys {
+                        Keys::Text(text) => libei::type_text(text),
+                        Keys::Press(key) => libei_press_key(key),
+                        Keys::Chord(chord) => {
+                            let (mods, key) = partition_modifiers(chord)?;
+                            libei_hotkey(&mods, &key)
+                        }
+                    })
+                }
+                #[cfg(not(feature = "portal-input"))]
+                Self::Libei => return Ok(None),
+            }))
+        };
+        match candidate() {
+            Ok(Some(prepared)) => Outcome::Done(prepared),
+            Ok(None) => Outcome::NotApplicable,
+            Err(error) => Outcome::Refused(error),
         }
     }
 }
 
-/// Run `wtype` with `args`.
-fn wtype_output<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> std::io::Result<std::process::Output> {
-    if kwin_gate::armed() {
-        // KWin's input gate sees only libei input.
-        return Err(std::io::Error::other("KWin input goes through libei"));
+fn run_wtype(exe: std::path::PathBuf, args: &[String]) -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let display = crate::session::current()
+        .endpoints
+        .wayland_path()
+        .ok_or_else(|| anyhow::anyhow!("attested Wayland display unavailable"))?;
+    // Use the same display even if the daemon inherited a WAYLAND_SOCKET.
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .env("WAYLAND_DISPLAY", display)
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::null());
+    let deadline = crate::interaction::operation_deadline(Duration::from_secs(30));
+    let mut child = crate::input::action::admit(|| cmd.spawn())??;
+    let result = (|| loop {
+        if let Some(status) = child.try_wait()? {
+            anyhow::ensure!(
+                status.success(),
+                "wtype exited with {status}, input may be partial"
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(Instant::now() < deadline, "wtype timed out");
+        crate::input::action::admit(|| ())?;
+        std::thread::sleep(Duration::from_millis(5));
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    std::process::Command::new("wtype").args(args).output()
+    result
 }
 
 fn wtype_hotkey_args(mods: &[String], keysym: &str) -> Vec<String> {
@@ -3001,49 +2862,6 @@ fn key_to_keysym(key: &str) -> String {
     .to_string()
 }
 
-// ── libei / portal fallback adapters ───────────────────────────────────────
-//
-// These bridge the wlroots-shaped public input API (output-relative integer
-// coordinates, cua button codes, X-keysym key names) onto the libei worker
-// (`libei` module), which speaks logical device-region floats and evdev
-// codes. They are the recovery path for compositors with no
-// `zwlr_virtual_pointer_v1` (KWin/Plasma, Mutter/GNOME) — see #1982.
-//
-// In a build WITHOUT the `portal-input` feature the `libei` module does not
-// exist, so each adapter compiles to an error stub. The dispatch seams above
-// only ever CALL these inside `#[cfg(feature = "portal-input")]` branches, so
-// the stubs are dead in that build; they exist purely so the closures passed
-// to `with_libei_fallback` / `with_wtype_libei_fallback` type-check.
-
-/// libei recovery wrapper for the `wtype`-based typing/key functions: when the
-/// virtual-keyboard shell-out failed (`wtype_err`), try the libei `run` on a
-/// portal-input build, otherwise surface the original wtype failure.
-fn with_wtype_libei_fallback(
-    #[allow(unused_variables)] run: impl FnOnce() -> anyhow::Result<()>,
-    wtype_err: Result<String, std::io::Error>,
-) -> anyhow::Result<()> {
-    #[cfg(feature = "portal-input")]
-    {
-        match wtype_err {
-            Ok(stderr) => {
-                tracing::info!("wtype failed ({stderr}); falling back to libei/portal typing")
-            }
-            Err(e) => {
-                tracing::info!("wtype unavailable ({e}); falling back to libei/portal typing")
-            }
-        }
-        run()
-    }
-    #[cfg(not(feature = "portal-input"))]
-    {
-        let _ = run;
-        match wtype_err {
-            Ok(stderr) => anyhow::bail!("wtype failed: {stderr}"),
-            Err(e) => anyhow::bail!("wtype unavailable: {e}"),
-        }
-    }
-}
-
 /// Under niri, input goes only to the attested compositor: a failed
 /// attested route is refused, keeping its detail, rather than recovered.
 fn niri_refuses_libei(detail: String) -> anyhow::Error {
@@ -3053,19 +2871,12 @@ fn niri_refuses_libei(detail: String) -> anyhow::Error {
     )
 }
 
-// Stubs for the no-feature build: the dispatch seams never call these (the
-// libei branch in `with_libei_fallback` / `with_wtype_libei_fallback` is
-// `#[cfg]`-d out), but the closures still need them to exist to type-check.
 #[cfg(not(feature = "portal-input"))]
 fn libei_wait_pointer_ready() -> anyhow::Result<()> {
     unreachable!("libei fallback compiled out (no portal-input feature)")
 }
 #[cfg(not(feature = "portal-input"))]
 fn libei_wait_scroll_ready() -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_wait_keyboard_ready() -> anyhow::Result<()> {
     unreachable!("libei fallback compiled out (no portal-input feature)")
 }
 #[cfg(not(feature = "portal-input"))]
@@ -3084,14 +2895,6 @@ fn libei_move_absolute(_: Aimed) -> anyhow::Result<()> {
 fn libei_drag(_: Aimed, _: Aimed, _: u32, _: u64, _: u8) -> anyhow::Result<()> {
     anyhow::bail!("native portal input is not compiled")
 }
-#[cfg(not(feature = "portal-input"))]
-fn libei_type_text(_text: &str) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_press_key(_key: &str) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
 #[cfg(feature = "portal-input")]
 fn cua_button_to_libei(button: u8) -> libei::Button {
     match button {
@@ -3109,11 +2912,6 @@ fn libei_wait_pointer_ready() -> anyhow::Result<()> {
 #[cfg(feature = "portal-input")]
 fn libei_wait_scroll_ready() -> anyhow::Result<()> {
     libei::wait_scroll_ready()
-}
-
-#[cfg(feature = "portal-input")]
-fn libei_wait_keyboard_ready() -> anyhow::Result<()> {
-    libei::wait_keyboard_ready()
 }
 
 #[cfg(feature = "portal-input")]
@@ -3187,18 +2985,10 @@ pub(crate) fn text_pacing(text: &str) -> std::time::Duration {
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_type_text(text: &str) -> anyhow::Result<()> {
-    if text.is_empty() {
-        return Ok(());
-    }
-    libei::type_text(text).inspect(|()| note_route(KeyboardVia::Libei))
-}
-
-#[cfg(feature = "portal-input")]
 fn libei_press_key(key: &str) -> anyhow::Result<()> {
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    libei::press_key(keycode).inspect(|()| note_route(KeyboardVia::Libei))
+    libei::press_key(keycode)
 }
 
 #[cfg(feature = "portal-input")]
@@ -3222,7 +3012,7 @@ fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
     transitions.push(Press(keycode));
     transitions.push(Release(keycode));
     transitions.extend(modifier_codes.iter().rev().copied().map(Release));
-    libei::key_sequence(&transitions).inspect(|()| note_route(KeyboardVia::Libei))
+    libei::key_sequence(&transitions)
 }
 
 /// Map cua key names to Linux evdev keycodes for the libei `press_key` path

@@ -44,17 +44,18 @@ wayland_client::delegate_dispatch!(Report: [WlCallback: Answered] => Answered);
 pub(crate) fn identify(
     connection: &Connection,
     deadline: std::time::Instant,
-) -> anyhow::Result<Option<Compositor>> {
+) -> anyhow::Result<(Option<Compositor>, std::collections::BTreeSet<String>)> {
     let mut queue = connection.new_event_queue::<Report>();
     connection.display().get_registry(&queue.handle(), ());
     let mut report = Report::default();
     super::bounded_roundtrip(connection, &mut queue, &mut report, deadline)?;
-    Ok(report.announced.compositor())
+    Ok((report.announced.compositor(), report.announced.protocols))
 }
 
 /// The globals that tell the compositors apart.
 #[derive(Debug, Default)]
 struct Announced {
+    protocols: std::collections::BTreeSet<String>,
     kwin: bool,
     gtk_shell: bool,
     wlroots: bool,
@@ -62,6 +63,7 @@ struct Announced {
 
 impl Announced {
     fn note(&mut self, interface: &str) {
+        self.protocols.insert(interface.to_owned());
         self.kwin |= announces_kwin(interface);
         self.gtk_shell |= interface == "gtk_shell1";
         self.wlroots |= interface.starts_with("zwlr_");

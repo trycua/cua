@@ -113,7 +113,7 @@ impl Tool for HotkeyTool {
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::session::is_wayland();
-            let path = if wayland { "wayland_focused" } else { "xtest" };
+            use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
             let result =
                 spawn_blocking_bounded("desktop hotkey", foreground_budget(1), move || {
                     if wayland {
@@ -121,14 +121,19 @@ impl Tool for HotkeyTool {
                     } else {
                         let refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                         crate::input::send_key_xtest(&key, &refs)
+                            .map(|()| ActionTransport::LinuxXTest)
                     }
                 })
                 .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!("Pressed desktop hotkey {display}."))
-                    .with_structured(
-                        json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
-                    ),
+                Ok(Ok(transport)) => crate::interaction::recorded(
+                    ToolResult::text(format!("Pressed desktop hotkey {display}."))
+                        .with_structured(json!({"scope":"desktop","effect":"unverifiable"})),
+                    "hotkey",
+                    &args,
+                    transport,
+                    ActualDelivery::NotApplicable,
+                ),
                 Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
@@ -468,7 +473,7 @@ impl Tool for HotkeyTool {
                         crate::interaction::session_policy().key,
                         || crate::wayland::hotkey_focused(&combo),
                     )
-                    .map(|()| KeyRoute::Synthetic);
+                    .map(KeyRoute::Native);
                 }
                 let m: Vec<&str> = mods.iter().map(String::as_str).collect();
                 // foreground: activate the target first, then inject the accelerator
@@ -488,16 +493,13 @@ impl Tool for HotkeyTool {
             },
         )
         .await;
-        let mode_label = if deliver_fg {
-            "foreground"
-        } else {
-            "background"
-        };
         match result {
             Ok(Ok(route)) => key_route_result(
+                "hotkey",
+                &args,
                 &format!("Pressed {key_display} on pid {pid}"),
                 route,
-                mode_label,
+                deliver_fg,
             ),
             Ok(Err(e)) => input_error_result(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),

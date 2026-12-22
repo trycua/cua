@@ -19,6 +19,80 @@ use crate::session::{Backend, Compositor};
 pub mod facts;
 pub mod policy;
 
+use cua_driver_core::action_record::{ActionExecutionRecord, ActionTransport, ActualDelivery};
+use cua_driver_core::protocol::ToolResult;
+use serde_json::Value;
+
+/// Only preparation may return Outcome::NotApplicable. There is no retry
+/// transition out of a dispatch, including on a lost or partial reply.
+pub(crate) struct Prepared<'a, T = ()> {
+    transport: ActionTransport,
+    send: Box<dyn FnOnce() -> Result<T> + 'a>,
+}
+
+pub(crate) enum Dispatched<T> {
+    Sent(ActionTransport, T),
+    Unknown(ActionTransport, anyhow::Error),
+}
+
+#[derive(Debug)]
+pub(crate) struct DeliveryUnknown(pub ActionTransport, String);
+
+impl std::fmt::Display for DeliveryUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}. Input on {:?} may have been delivered, verify the result before retrying",
+            self.1, self.0
+        )
+    }
+}
+
+impl<'a, T> Prepared<'a, T> {
+    pub(crate) fn new(transport: ActionTransport, send: impl FnOnce() -> Result<T> + 'a) -> Self {
+        Self {
+            transport,
+            send: Box::new(send),
+        }
+    }
+    pub(crate) fn dispatch(self) -> Result<Dispatched<T>> {
+        crate::input::action::admit(|| ())?;
+        Ok(match (self.send)() {
+            Ok(value) => Dispatched::Sent(self.transport, value),
+            Err(error) => Dispatched::Unknown(self.transport, error),
+        })
+    }
+}
+
+impl<T> Dispatched<T> {
+    pub(crate) fn finish(self) -> Result<(ActionTransport, T)> {
+        match self {
+            Self::Sent(transport, value) => Ok((transport, value)),
+            Self::Unknown(transport, error) => {
+                let detail = error.to_string();
+                Err(error.context(DeliveryUnknown(transport, detail)))
+            }
+        }
+    }
+}
+
+pub(crate) fn recorded(
+    mut result: ToolResult,
+    tool: &str,
+    args: &Value,
+    transport: ActionTransport,
+    delivery: ActualDelivery,
+) -> ToolResult {
+    if let Some(record) = &mut result.action_record {
+        record.transport = transport;
+    } else {
+        let evidence = result.structured_content.as_ref().unwrap_or(&Value::Null);
+        result.action_record =
+            ActionExecutionRecord::from_dispatch(tool, args, evidence, transport, Some(delivery));
+    }
+    result
+}
+
 /// Refuse an operation of `scope` the session lock does not admit.
 /// `focused` is the target's exact focus, read back right before dispatch.
 pub fn admit_lock(scope: policy::Scope, focused: facts::Fact<bool>) -> Result<()> {
@@ -543,6 +617,54 @@ pub fn settled<T, K: PartialEq, E>(
 mod tests {
     use super::*;
     use crate::input::action::{bind, Action};
+
+    #[test]
+    fn a_lost_reply_cannot_select_a_second_sender() {
+        use crate::routes::{first_route, Outcome};
+        use ActionTransport::*;
+        let mut attempts = Vec::new();
+        let picked = first_route(
+            "keyboard",
+            &[LinuxWaylandVirtualKeyboard, LinuxWtype, LinuxLibei],
+            |route| {
+                attempts.push(route);
+                if route == LinuxWaylandVirtualKeyboard {
+                    return Outcome::NotApplicable;
+                }
+                Outcome::Done(Prepared::new(route, || -> Result<()> {
+                    anyhow::bail!("lost reply")
+                }))
+            },
+        )
+        .unwrap();
+        let error = picked.dispatch().unwrap().finish().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DeliveryUnknown>().unwrap().0,
+            LinuxWtype
+        );
+        assert_eq!(attempts, [LinuxWaylandVirtualKeyboard, LinuxWtype]);
+    }
+
+    #[test]
+    fn sender_evidence_cannot_be_overridden_by_a_legacy_label() {
+        use ActionTransport::*;
+        for transport in [
+            LinuxWaylandVirtualKeyboard,
+            LinuxWtype,
+            LinuxLibei,
+            LinuxCuaCompositorInject,
+        ] {
+            let result = recorded(
+                ToolResult::text("sent")
+                    .with_structured(serde_json::json!({"path":"x11_xtest_fg"})),
+                "hotkey",
+                &serde_json::json!({"delivery_mode":"foreground"}),
+                transport,
+                ActualDelivery::Foreground,
+            );
+            assert_eq!(result.action_record.unwrap().transport, transport);
+        }
+    }
 
     #[test]
     fn a_dialog_opened_over_the_prior_window_is_not_a_failed_restore() {

@@ -143,7 +143,7 @@ fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
     with_target_foreground(pid, window_id, session_policy().setup, || {
         crate::security_prompt::refuse_active_prompt()?;
         if crate::session::is_wayland() {
-            crate::wayland::hotkey(window_id, &["ctrl".to_owned(), "w".to_owned()])
+            crate::wayland::hotkey_focused(&["ctrl".to_owned(), "w".to_owned()]).map(drop)
         } else {
             crate::input::send_key_xtest("w", &["ctrl"])
         }
@@ -256,7 +256,7 @@ fn trusted_setup_navigation(
         with_target_foreground(pid, window_id, session_policy().setup, || {
             crate::security_prompt::refuse_active_prompt()?;
             if wayland {
-                crate::wayland::hotkey_focused(&["ctrl".to_owned(), "l".to_owned()])
+                crate::wayland::hotkey_focused(&["ctrl".to_owned(), "l".to_owned()]).map(drop)
             } else {
                 crate::input::send_key_xtest("l", &["ctrl"])
             }
@@ -266,7 +266,7 @@ fn trusted_setup_navigation(
     with_target_foreground(pid, window_id, session_policy().setup, || {
         crate::security_prompt::refuse_active_prompt()?;
         if wayland {
-            crate::wayland::hotkey_focused(&["ctrl".to_owned(), "t".to_owned()])
+            crate::wayland::hotkey_focused(&["ctrl".to_owned(), "t".to_owned()]).map(drop)
         } else {
             crate::input::send_key_xtest("t", &["ctrl"])
         }
@@ -308,12 +308,15 @@ fn trusted_setup_navigation(
                     crate::security_prompt::refuse_active_prompt()?;
                     match (input, wayland) {
                         (AddressInput::Ctrl(key), true) => {
-                            crate::wayland::hotkey_focused(&["ctrl".to_owned(), (*key).to_owned()])?
+                            crate::wayland::hotkey_focused(&["ctrl".to_owned(), (*key).to_owned()])
+                                .map(drop)?
                         }
                         (AddressInput::Ctrl(key), false) => {
                             crate::input::send_key_xtest(key, &["ctrl"])?
                         }
-                        (AddressInput::Text(text), _) => crate::wayland::type_text_focused(text)?,
+                        (AddressInput::Text(text), _) => {
+                            crate::wayland::type_text_focused(text).map(drop)?
+                        }
                     }
                 }
                 Ok(())
@@ -326,7 +329,7 @@ fn trusted_setup_navigation(
     with_target_foreground(pid, window_id, session_policy().setup, || {
         crate::security_prompt::refuse_active_prompt()?;
         if wayland {
-            crate::wayland::hotkey_focused(&["enter".to_owned()])
+            crate::wayland::hotkey_focused(&["enter".to_owned()]).map(drop)
         } else {
             crate::input::send_key_xtest("enter", &[])
         }

@@ -16,6 +16,20 @@ use anyhow::{bail, Context, Result};
 #[cfg(target_os = "linux")]
 use std::{os::fd::AsRawFd, time::Duration};
 
+/// Resolve the program used for a route without launching it or
+/// starting a desktop portal. The sender executes this same path.
+#[cfg(target_os = "linux")]
+pub(crate) fn executable(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
 pub const ENABLE_WAYLAND_ENV: &str = "CUA_DRIVER_RS_ENABLE_WAYLAND";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,9 +169,15 @@ pub struct LinuxSession {
     pub attestation: Attestation,
     pub(crate) endpoints: Endpoints,
     pub(crate) display_peer: Option<ProcessInstance>,
+    /// Globals from the attested display's registry, without a second probe.
+    pub(crate) protocols: std::collections::BTreeSet<String>,
 }
 
 impl LinuxSession {
+    pub(crate) fn supports(&self, interface: &str) -> bool {
+        self.protocols.contains(interface)
+    }
+
     pub(crate) fn detect(generation: u64) -> Self {
         let endpoints = Endpoints::read(|key| std::env::var_os(key));
         let backend = endpoints.backend();
@@ -169,6 +189,7 @@ impl LinuxSession {
             attestation: Attestation::Unclaimed,
             endpoints,
             display_peer: None,
+            protocols: Default::default(),
         };
         #[cfg(target_os = "linux")]
         if backend != Backend::X11 {
@@ -186,6 +207,7 @@ impl LinuxSession {
             attestation: Attestation::Unclaimed,
             endpoints: Endpoints::default(),
             display_peer: None,
+            protocols: Default::default(),
         }
     }
 
@@ -582,18 +604,20 @@ mod attest {
         if let (Some(socket), Some(peer)) = (display, peer) {
             if let Ok(conn) = wayland_client::Connection::from_socket(socket) {
                 match crate::wayland::logical_layout::identify(&conn, deadline) {
-                    Ok(Some(kind)) => {
-                        let owner = bus_owner(kind, deadline);
-                        let by = if kind == Compositor::KWin
-                            && owner.is_some_and(|o| o != peer && kwin_wrapper(peer, o))
-                        {
-                            Proof::KWinWrapper
-                        } else {
-                            Proof::BusOwner
-                        };
-                        claims.push((kind, owner, by));
+                    Ok((compositor, protocols)) => {
+                        session.protocols = protocols;
+                        if let Some(kind) = compositor {
+                            let owner = bus_owner(kind, deadline);
+                            let by = if kind == Compositor::KWin
+                                && owner.is_some_and(|o| o != peer && kwin_wrapper(peer, o))
+                            {
+                                Proof::KWinWrapper
+                            } else {
+                                Proof::BusOwner
+                            };
+                            claims.push((kind, owner, by));
+                        }
                     }
-                    Ok(None) => {}
                     Err(_) if claims.is_empty() => {
                         session.display_peer = Some(peer);
                         session.attestation = Attestation::Unproven {

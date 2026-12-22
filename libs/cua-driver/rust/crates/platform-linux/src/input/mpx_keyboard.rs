@@ -220,6 +220,15 @@ pub struct KeyboardDeliveryReport {
 }
 
 impl KeyboardDeliveryReport {
+    pub(crate) fn transport(&self) -> cua_driver_core::action_record::ActionTransport {
+        use cua_driver_core::action_record::ActionTransport::*;
+        if self.grab_popup.is_some() {
+            LinuxXTest
+        } else {
+            LinuxX11MpxUinput
+        }
+    }
+
     pub fn to_json(&self) -> serde_json::Value {
         let mut json = serde_json::json!({
             "path": self.path,

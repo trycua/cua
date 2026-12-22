@@ -122,7 +122,10 @@ fn a_failed_focus_out_never_hides_a_write_that_was_sent() {
 /// `wayland::type_text_focused`, one call per character when `pacing` is
 /// positive. Wayland backends send a whole string in one request, so the
 /// default needs no batching here.
-fn wayland_focused_paced(text: &str, pacing: crate::input::TypePacing) -> anyhow::Result<()> {
+fn wayland_focused_paced(
+    text: &str,
+    pacing: crate::input::TypePacing,
+) -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
     if pacing.is_batched() {
         return crate::wayland::type_text_focused(text);
     }
@@ -395,7 +398,7 @@ impl Tool for TypeTextTool {
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::session::is_wayland();
-            let path = if wayland { "wayland_focused" } else { "xtest" };
+            use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
             let result = spawn_blocking_bounded(
                 "desktop type_text",
                 text_typing_budget(&text) + paced_extra(text.chars().count(), pacing),
@@ -404,15 +407,20 @@ impl Tool for TypeTextTool {
                         wayland_focused_paced(&text, pacing)
                     } else {
                         crate::input::send_type_text_xtest_paced(&text, pacing)
+                            .map(|()| ActionTransport::LinuxXTest)
                     }
                 },
             )
             .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text("Typed text into the focused desktop application.")
-                    .with_structured(
-                        json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
-                    ),
+                Ok(Ok(transport)) => crate::interaction::recorded(
+                    ToolResult::text("Typed text into the focused desktop application.")
+                        .with_structured(json!({"scope":"desktop","effect":"unverifiable"})),
+                    "type_text",
+                    &args,
+                    transport,
+                    ActualDelivery::NotApplicable,
+                ),
                 Ok(Err(error)) => input_error_result(error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
@@ -779,20 +787,21 @@ impl Tool for TypeTextTool {
                                     "AT-SPI Component.GrabFocus returned false for element {idx}"
                                 );
                                 }
-                                crate::wayland::keyboard_route::tracked(|| {
-                                    wayland_focused_paced(&text_w, pacing)
-                                })
+                                wayland_focused_paced(&text_w, pacing)
                             },
                         )
                     },
                 )
                 .await;
                 return match result {
-                    Ok(Ok(((), route))) => ToolResult::text(format!(
-                        "Typed {text_len} character(s){}.",
-                        crate::wayland::keyboard_route::via(route)
-                    ))
-                    .with_structured(type_text_structured("key_events", text_len, false)),
+                    Ok(Ok(transport)) => crate::interaction::recorded(
+                        ToolResult::text(format!("Typed {text_len} character(s)."))
+                            .with_structured(type_text_structured("key_events", text_len, false)),
+                        "type_text",
+                        &args,
+                        transport,
+                        cua_driver_core::action_record::ActualDelivery::Foreground,
+                    ),
                     Ok(Err(error)) => stale_observed_element("type_text", idx, &error)
                         .unwrap_or_else(|| ToolResult::error(error.to_string())),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
@@ -875,24 +884,21 @@ impl Tool for TypeTextTool {
                                     );
                                 }
                             }
-                            crate::wayland::keyboard_route::tracked(|| {
-                                wayland_focused_paced(&text_w, pacing)
-                            })
+                            wayland_focused_paced(&text_w, pacing)
                         },
                     )
                 },
             )
             .await;
             return match result {
-                Ok(Ok(((), route))) => ToolResult::text(format!(
-                    "Typed {text_len} character(s){}.",
-                    crate::wayland::keyboard_route::via(route)
-                ))
-                .with_structured(type_text_structured(
-                    "key_events",
-                    text_len,
-                    false,
-                )),
+                Ok(Ok(transport)) => crate::interaction::recorded(
+                    ToolResult::text(format!("Typed {text_len} character(s)."))
+                        .with_structured(type_text_structured("key_events", text_len, false)),
+                    "type_text",
+                    &args,
+                    transport,
+                    cua_driver_core::action_record::ActualDelivery::Foreground,
+                ),
                 Ok(Err(e)) => resolved_elem_idx
                     .and_then(|idx| stale_observed_element("type_text", idx, &e))
                     .unwrap_or_else(|| ToolResult::error(e.to_string())),

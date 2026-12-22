@@ -59,17 +59,6 @@ pub(crate) trait LinuxCapture {
     ) -> anyhow::Result<WindowFrame>;
 }
 
-/// Keyboard input into the focused surface. The caller has already
-/// activated `window`, when there is one; without one the keys go to the
-/// surface that has focus.
-pub(crate) trait LinuxKeyboard {
-    /// `text`, already checked to be typable.
-    fn type_text(&self, window: Option<u64>, text: &str) -> anyhow::Result<()>;
-    fn press_key(&self, window: Option<u64>, key: &str) -> anyhow::Result<()>;
-    /// A chord of modifiers and one final key.
-    fn hotkey(&self, window: Option<u64>, keys: &[String]) -> anyhow::Result<()>;
-}
-
 /// The agent-cursor overlay.
 pub(crate) trait LinuxOverlay {
     /// Hand `msg` to this desktop's overlay renderer. Returns whether a
@@ -157,10 +146,10 @@ pub(crate) enum KeyboardRoute {
     Injected,
     /// niri's own keymap. Applies once niri is attested; then terminal.
     Niri,
-    /// In-process zwp_virtual_keyboard_v1, chords only. A failure passes on.
+    /// In-process zwp_virtual_keyboard_v1 for mapped physical chords.
     VirtualKeyboard,
-    /// `wtype`, then libei on a portal-input build. Terminal.
     Wtype,
+    Libei,
 }
 
 /// An overlay route. The bodies are in `overlay.rs`.
@@ -229,7 +218,18 @@ pub(crate) fn keyboard_routes(session: &LinuxSession) -> Vec<KeyboardRoute> {
     match session.native() {
         Some(Compositor::Injected) => vec![Injected],
         Some(Compositor::Niri) => vec![Niri],
-        Some(_) => vec![VirtualKeyboard, Wtype],
+        Some(_) => {
+            let mut routes = Vec::new();
+            if session.supports("zwp_virtual_keyboard_manager_v1") {
+                routes.extend([VirtualKeyboard, Wtype]);
+            }
+            if cfg!(feature = "portal-input")
+                && session.endpoints.text("CUA_WAYLAND_NEST").is_none()
+            {
+                routes.push(Libei);
+            }
+            routes
+        }
         None => vec![],
     }
 }
@@ -344,7 +344,7 @@ pub(crate) fn cursor_readout_routes(session: &LinuxSession) -> Vec<CursorReadout
 pub(crate) struct LinuxRoutes {
     display_capture: Vec<DisplayRoute>,
     window_capture: Vec<WindowRoute>,
-    keyboard: Vec<KeyboardRoute>,
+    pub(crate) keyboard: Vec<KeyboardRoute>,
     desktop_pointer: Vec<DesktopPointerRoute>,
     overlay: Vec<OverlayRoute>,
     cursor_readout: Vec<CursorReadoutRoute>,
@@ -374,27 +374,6 @@ impl LinuxCapture for LinuxRoutes {
         preview: Option<u32>,
     ) -> anyhow::Result<WindowFrame> {
         request.run(&self.window_capture, preview)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl LinuxKeyboard for LinuxRoutes {
-    fn type_text(&self, window: Option<u64>, text: &str) -> anyhow::Result<()> {
-        first_route("keyboard", &self.keyboard, |route| {
-            route.type_text(window, text)
-        })
-    }
-
-    fn press_key(&self, window: Option<u64>, key: &str) -> anyhow::Result<()> {
-        first_route("keyboard", &self.keyboard, |route| {
-            route.press_key(window, key)
-        })
-    }
-
-    fn hotkey(&self, window: Option<u64>, keys: &[String]) -> anyhow::Result<()> {
-        first_route("keyboard", &self.keyboard, |route| {
-            route.hotkey(window, keys)
-        })
     }
 }
 

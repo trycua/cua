@@ -341,6 +341,9 @@ struct Request {
 struct Ticket {
     action: Arc<Action>,
     aim: Option<super::Aimed>,
+    /// Revalidate the transaction target on the EIS thread as well as the
+    /// caller. The caller may have been waiting for consent or a device.
+    keyboard_target: Option<(u32, u64)>,
     deadline: Instant,
     sent: Arc<AtomicBool>,
 }
@@ -353,6 +356,7 @@ impl Ticket {
             deadline: deadline.min(action.deadline()),
             action,
             aim: None,
+            keyboard_target: super::current_foreground_target(),
             sent: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -378,13 +382,23 @@ impl Ticket {
             .map_err(|_| anyhow::anyhow!("libei worker unavailable before submission"))
     }
 
+    fn check_target(&self) -> anyhow::Result<()> {
+        if let Some(aim) = self.aim {
+            aim.holds()?;
+        } else if let Some((pid, id)) = self.keyboard_target {
+            ensure!(
+                crate::inventory::exact(pid, id)?.has_focus()?,
+                "foreground_unavailable: target lost focus while waiting for the keyboard"
+            );
+        }
+        Ok(())
+    }
+
     fn admit<T>(&self, send: impl FnOnce() -> T) -> anyhow::Result<T> {
         self.check()?;
         // Never block a caller's cancellation while reading compositor
         // state. Check the deadline again inside the admitted send.
-        if let Some(aim) = self.aim {
-            aim.holds()?;
-        }
+        self.check_target()?;
         self.action.admit(|| {
             self.check()?;
             self.sent.store(true, Ordering::Release);
@@ -1900,7 +1914,11 @@ impl EisState {
         if Instant::now() < job.next_step_at {
             return Ok(false);
         }
-        let callback = job.budget.action.admit(|| self.send_text_step(step))??;
+        job.budget.check_target()?;
+        let callback = job.budget.action.admit(|| {
+            anyhow::ensure!(!job.ticket.is_abandoned(), "the caller stopped waiting");
+            self.send_text_step(step)
+        })??;
         let chars = step.chars();
         job.steps.pop_front();
         job.unacknowledged = Some((callback, Instant::now(), chars));

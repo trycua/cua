@@ -2455,6 +2455,7 @@ mod qt_shortcut_tests {
 /// Outcome of one background/foreground keyboard delivery on X11, funnelled
 /// through `spawn_blocking`'s success type so the tool can report the route.
 pub(crate) enum KeyRoute {
+    Native(cua_driver_core::action_record::ActionTransport),
     /// Activated the window and injected via XTest.
     Foreground(crate::input::ForegroundReport),
     /// Real key events through the session's XI2 virtual master keyboard.
@@ -2651,8 +2652,28 @@ pub(crate) fn push_evidence(structured: &mut Value, item: Value) {
 }
 
 /// Tool result for a completed keyboard route (`press_key` / `hotkey`).
-pub(crate) fn key_route_result(action: &str, route: KeyRoute, mode_label: &str) -> ToolResult {
-    match route {
+pub(crate) fn key_route_result(
+    tool: &str,
+    args: &Value,
+    action: &str,
+    route: KeyRoute,
+    foreground: bool,
+) -> ToolResult {
+    use cua_driver_core::action_record::{ActionTransport::*, ActualDelivery};
+    let mode_label = if foreground {
+        "foreground"
+    } else {
+        "background"
+    };
+    let transport = match &route {
+        KeyRoute::Native(transport) => *transport,
+        KeyRoute::Foreground(_) => LinuxXTest,
+        KeyRoute::Mpx(report) => report.transport(),
+        KeyRoute::Synthetic => LinuxXSendEvent,
+        KeyRoute::Terminal => LinuxPty,
+    };
+    let result = match route {
+        KeyRoute::Native(_) => ToolResult::text(format!("{action}.")),
         KeyRoute::Foreground(report) => ToolResult::text(format!(
             "{action} as a real key event (delivery_mode=foreground, focus_after={}); \
              unconfirmed. Check the image.{}",
@@ -2719,7 +2740,18 @@ pub(crate) fn key_route_result(action: &str, route: KeyRoute, mode_label: &str) 
             ToolResult::text(format!("{action} (delivery_mode={mode_label})."))
                 .with_structured(json!({ "verified": false, "delivery_mode": mode_label }))
         }
-    }
+    };
+    crate::interaction::recorded(
+        result,
+        tool,
+        args,
+        transport,
+        if foreground {
+            ActualDelivery::Foreground
+        } else {
+            ActualDelivery::Background
+        },
+    )
 }
 
 /// Background pointer input (wheel, right / double click, drag) to a toolkit

@@ -95,6 +95,8 @@ pub enum ActionTransport {
     LinuxX11MpxUinput,
     LinuxLibei,
     LinuxWaylandVirtualPointer,
+    LinuxWaylandVirtualKeyboard,
+    LinuxWtype,
     LinuxCuaCompositorInject,
     LinuxHyprlandIsolatedInput,
     LinuxHyprlandForegroundInput,
@@ -103,6 +105,9 @@ pub enum ActionTransport {
     LinuxSwayIpc,
     LinuxHyprlandIpc,
     LinuxNiriIpc,
+    LinuxKWin,
+    LinuxUmbrielIpc,
+    LinuxX11Activate,
     BrowserCdpInputMouse,
     BrowserCdpInputKey,
     BrowserCdpRuntimeFunction,
@@ -139,6 +144,8 @@ impl ActionTransport {
         Self::LinuxX11MpxUinput,
         Self::LinuxLibei,
         Self::LinuxWaylandVirtualPointer,
+        Self::LinuxWaylandVirtualKeyboard,
+        Self::LinuxWtype,
         Self::LinuxCuaCompositorInject,
         Self::LinuxHyprlandIsolatedInput,
         Self::LinuxHyprlandForegroundInput,
@@ -147,6 +154,9 @@ impl ActionTransport {
         Self::LinuxSwayIpc,
         Self::LinuxHyprlandIpc,
         Self::LinuxNiriIpc,
+        Self::LinuxKWin,
+        Self::LinuxUmbrielIpc,
+        Self::LinuxX11Activate,
         Self::BrowserCdpInputMouse,
         Self::BrowserCdpInputKey,
         Self::BrowserCdpRuntimeFunction,
@@ -182,6 +192,8 @@ impl ActionTransport {
             | Self::LinuxX11MpxUinput
             | Self::LinuxLibei
             | Self::LinuxWaylandVirtualPointer
+            | Self::LinuxWaylandVirtualKeyboard
+            | Self::LinuxWtype
             | Self::LinuxHyprlandForegroundInput
             | Self::LinuxCuaCompositorInject => ActionRoute::GlobalInput,
             Self::WindowsSetWindowPos
@@ -190,6 +202,9 @@ impl ActionTransport {
             | Self::LinuxSwayIpc
             | Self::LinuxHyprlandIpc
             | Self::LinuxNiriIpc
+            | Self::LinuxKWin
+            | Self::LinuxUmbrielIpc
+            | Self::LinuxX11Activate
             | Self::MacosAppleEvent => ActionRoute::SystemApi,
             Self::BrowserCdpRuntimeFunction => ActionRoute::Dom,
             Self::BrowserCdpInputMouse | Self::BrowserCdpInputKey => ActionRoute::TrustedInput,
@@ -517,7 +532,6 @@ impl ActionExecutionRecord {
         if tool_name == "move_cursor" && effect != ActionEffect::Refused {
             return None;
         }
-        let requested_delivery = requested_delivery(args);
         let raw_path = structured
             .get("path")
             .or_else(|| structured.get("route"))
@@ -525,7 +539,20 @@ impl ActionExecutionRecord {
         let transport = transport_from_legacy(tool_name, args, raw_path)?;
         let actual_delivery = actual_delivery_from_legacy(args, structured, raw_path, effect);
 
-        let mut record = Self::new(effect, transport, requested_delivery);
+        Self::from_dispatch(tool_name, args, structured, transport, actual_delivery)
+    }
+
+    /// Preserve evidence and readback supplied by a platform, using the
+    /// transport the sender selected. No response wording chooses a route.
+    pub fn from_dispatch(
+        tool_name: &str,
+        args: &serde_json::Value,
+        structured: &serde_json::Value,
+        transport: ActionTransport,
+        actual_delivery: Option<ActualDelivery>,
+    ) -> Option<Self> {
+        let effect = legacy_effect(structured);
+        let mut record = Self::new(effect, transport, requested_delivery(args));
         record.actual_delivery = actual_delivery;
         record.delivered_count = structured
             .get("delivered_chars")
@@ -1100,6 +1127,8 @@ fn transport_name(transport: ActionTransport) -> &'static str {
         ActionTransport::LinuxX11MpxUinput => "linux_x11_mpx_uinput",
         ActionTransport::LinuxLibei => "linux_libei",
         ActionTransport::LinuxWaylandVirtualPointer => "linux_wayland_virtual_pointer",
+        ActionTransport::LinuxWaylandVirtualKeyboard => "linux_wayland_virtual_keyboard",
+        ActionTransport::LinuxWtype => "linux_wtype",
         ActionTransport::LinuxCuaCompositorInject => "linux_cua_compositor_inject",
         ActionTransport::LinuxHyprlandIsolatedInput => "linux_hyprland_isolated_input",
         ActionTransport::LinuxHyprlandForegroundInput => "linux_hyprland_foreground_input",
@@ -1108,6 +1137,9 @@ fn transport_name(transport: ActionTransport) -> &'static str {
         ActionTransport::LinuxSwayIpc => "linux_sway_ipc",
         ActionTransport::LinuxHyprlandIpc => "linux_hyprland_ipc",
         ActionTransport::LinuxNiriIpc => "linux_niri_ipc",
+        ActionTransport::LinuxKWin => "linux_kwin",
+        ActionTransport::LinuxUmbrielIpc => "linux_umbriel_ipc",
+        ActionTransport::LinuxX11Activate => "linux_x11_activate",
 
         ActionTransport::BrowserCdpInputMouse => "browser_cdp_input_mouse",
         ActionTransport::BrowserCdpInputKey => "browser_cdp_input_key",

@@ -117,7 +117,7 @@ impl Tool for PressKeyTool {
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::session::is_wayland();
-            let path = if wayland { "wayland_focused" } else { "xtest" };
+            use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
             let result =
                 spawn_blocking_bounded("desktop press_key", foreground_budget(1), move || {
                     if wayland && modifiers.is_empty() {
@@ -129,14 +129,19 @@ impl Tool for PressKeyTool {
                     } else {
                         let refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                         crate::input::send_key_xtest(&key, &refs)
+                            .map(|()| ActionTransport::LinuxXTest)
                     }
                 })
                 .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!("Pressed desktop key '{display}'."))
-                    .with_structured(
-                        json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
-                    ),
+                Ok(Ok(transport)) => crate::interaction::recorded(
+                    ToolResult::text(format!("Pressed desktop key '{display}'."))
+                        .with_structured(json!({"scope":"desktop","effect":"unverifiable"})),
+                    "press_key",
+                    &args,
+                    transport,
+                    ActualDelivery::NotApplicable,
+                ),
                 Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
@@ -411,19 +416,22 @@ impl Tool for PressKeyTool {
                                 );
                             }
                         }
-                        crate::wayland::keyboard_route::tracked(|| match chord {
+                        match chord {
                             Some(keys) => crate::wayland::hotkey_focused(&keys),
                             None => crate::wayland::press_key_focused(&key_w),
-                        })
+                        }
                     },
                 )
             })
             .await;
             return match result {
-                Ok(Ok(((), route))) => ToolResult::text(format!(
-                    "Pressed key '{key}'{}.",
-                    crate::wayland::keyboard_route::via(route)
-                )),
+                Ok(Ok(transport)) => key_route_result(
+                    "press_key",
+                    &args,
+                    &format!("Pressed key '{key}'"),
+                    KeyRoute::Native(transport),
+                    true,
+                ),
                 Ok(Err(e)) => resolved_element_index
                     .and_then(|idx| stale_observed_element("press_key", idx, &e))
                     .unwrap_or_else(|| ToolResult::error(e.to_string())),
@@ -501,13 +509,14 @@ impl Tool for PressKeyTool {
             },
         )
         .await;
-        let mode_label = if deliver_fg {
-            "foreground"
-        } else {
-            "background"
-        };
         match result {
-            Ok(Ok(route)) => key_route_result(&format!("Pressed key '{key}'"), route, mode_label),
+            Ok(Ok(route)) => key_route_result(
+                "press_key",
+                &args,
+                &format!("Pressed key '{key}'"),
+                route,
+                deliver_fg,
+            ),
             Ok(Err(e)) => input_error_result(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }

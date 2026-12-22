@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.33.2](https://github.com/trycua/cua/compare/cua-sdk-v0.33.1...cua-sdk-v0.33.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-host:** confirm Windows service restarts with verified-PID exit wait and rollback ([#9993](https://github.com/trycua/cua/issues/9993)) ([2c41069](https://github.com/trycua/cua/commit/2c410692fd7d2a09386de85d80a9337214782429))
+
 ## [0.33.1](https://github.com/trycua/cua/compare/cua-sdk-v0.33.0...cua-sdk-v0.33.1) (2026-12-21)
 
 

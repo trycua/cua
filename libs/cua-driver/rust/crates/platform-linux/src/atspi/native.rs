@@ -1607,6 +1607,11 @@ fn kwin_surface_origin(
     Some((x.checked_add(border)?, y.checked_add(title_bar)?))
 }
 
+/// Maximum allowed client-side shadow margin on any edge (in logical pixels),
+/// keeping normal toolkit drop shadows while rejecting oversized `wl_buffer`
+/// surfaces.
+const MAX_KWIN_SHADOW_MARGIN: i32 = 256;
+
 /// [`kwin_surface_origin`] for a client that draws its own shadow around the
 /// window, from where KWin's helper places its surface. The toolkit's frame is
 /// either that whole surface (GTK 3, Chromium) or the window inside it
@@ -1616,6 +1621,9 @@ fn kwin_shadowed_surface_origin(
     frame: (i32, i32, i32, i32),
     placement: &crate::wayland::kwin_capture::Placement,
 ) -> Option<(i32, i32)> {
+    if frame.0 < 0 || frame.1 < 0 || frame.2 <= 0 || frame.3 <= 0 {
+        return None;
+    }
     // KWin's geometry is fractional under a display scale.
     let near = |a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)| {
         a.0.abs_diff(b.0) <= 1
@@ -1636,12 +1644,13 @@ fn kwin_shadowed_surface_origin(
     }
     let left = window.x.checked_sub(surface.x)?;
     let top = window.y.checked_sub(surface.y)?;
-    let around = left >= 0
-        && top >= 0
-        && window.w > 0
+    let right = surface.w.checked_sub(left.checked_add(window.w)?)?;
+    let bottom = surface.h.checked_sub(top.checked_add(window.h)?)?;
+    let around = window.w > 0
         && window.h > 0
-        && surface.w >= window.w
-        && surface.h >= window.h;
+        && [left, top, right, bottom]
+            .into_iter()
+            .all(|margin| (0..=MAX_KWIN_SHADOW_MARGIN).contains(&margin));
     let whole = (frame.0, frame.1) == (0, 0) && near(frame, (0, 0, surface.w, surface.h));
     (around && (whole || near(frame, (left, top, window.w, window.h))))
         .then_some((surface.x, surface.y))
@@ -1658,8 +1667,9 @@ struct KwinSurfaceGate {
 /// listing and explicit gate checks. Fails closed when KWin capture is not
 /// allowed, when `xid` is a popup, when the window is not confirmed native
 /// Wayland (for example XWayland), when `pid` or `xid` is zero, when
-/// `window.pid` does not match `pid`, or when neither KWin's geometry nor the
-/// helper's `placement`, asked for only then, fits `frame`.
+/// `window.pid` or `placement.pid` does not match `pid`, or when neither
+/// KWin's geometry nor the helper's `placement`, asked for only then, fits
+/// `frame`.
 fn resolve_kwin_native_surface(
     windows: &[crate::x11::WindowInfo],
     pid: u32,
@@ -1679,7 +1689,13 @@ fn resolve_kwin_native_surface(
         (0, 0, width, height) => kwin_surface_origin(window, (width, height)),
         _ => None,
     };
-    decorated.or_else(|| kwin_shadowed_surface_origin(window, frame, &placement()?))
+    decorated.or_else(|| {
+        let placement = placement()?;
+        if placement.pid != pid {
+            return None;
+        }
+        kwin_shadowed_surface_origin(window, frame, &placement)
+    })
 }
 
 #[cfg(test)]
@@ -1776,15 +1792,21 @@ mod kwin_surface_origin_tests {
     const WINDOW: (i32, i32, u32, u32) = (417, 249, 500, 347);
     const SURFACE: (i32, i32, i32, i32) = (391, 226, 552, 399);
 
-    fn placed(
+    fn placed_with_pid(
+        pid: u32,
         (x, y, w, h): (i32, i32, u32, u32),
         surface: Option<(i32, i32, i32, i32)>,
     ) -> Placement {
-        let mut window = serde_json::json!({"uuid": "a", "x": x, "y": y, "w": w, "h": h});
+        let mut window =
+            serde_json::json!({"uuid": "a", "pid": pid, "x": x, "y": y, "w": w, "h": h});
         if let Some((x, y, w, h)) = surface {
             window["surface"] = serde_json::json!({"x": x, "y": y, "w": w, "h": h});
         }
         serde_json::from_value(window).unwrap()
+    }
+
+    fn placed(window: (i32, i32, u32, u32), surface: Option<(i32, i32, i32, i32)>) -> Placement {
+        placed_with_pid(42, window, surface)
     }
 
     #[test]
@@ -1832,6 +1854,123 @@ mod kwin_surface_origin_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn shadowed_surface_rejects_partial_containment_bad_frames_and_huge_margins() {
+        // Surface wider/taller than the window but shifted so its right or bottom
+        // edge stops short of the window, or strictly smaller than the window.
+        for surface in [
+            (391, 226, 525, 399),
+            (391, 226, 500, 399),
+            (391, 226, 552, 369),
+            (391, 226, 552, 347),
+            (417, 249, 499, 347),
+            (417, 249, 500, 346),
+        ] {
+            let frame = (0, 0, surface.2, surface.3);
+            assert_eq!(
+                kwin_shadowed_surface_origin(WINDOW, frame, &placed(WINDOW, Some(surface))),
+                None,
+                "surface {surface:?} does not contain window on right/bottom"
+            );
+        }
+
+        // Unrealized (0, 0, 0, 0) frame against a 1x1 window/surface must fail
+        // rather than match within the 1px display-scale tolerance.
+        let tiny = placed((5, 5, 1, 1), Some((5, 5, 1, 1)));
+        for frame in [(0, 0, 0, 0), (0, 0, 0, 1), (0, 0, 1, 0), (0, 0, -1, 1)] {
+            assert_eq!(
+                kwin_shadowed_surface_origin((5, 5, 1, 1), frame, &tiny),
+                None,
+                "{frame:?}"
+            );
+        }
+
+        // Negative frame offsets are rejected even when left/top margins are 0.
+        let tight = placed(WINDOW, Some((417, 249, 500, 347)));
+        for frame in [(-1, 0, 500, 347), (0, -1, 500, 347), (-1, -1, 500, 347)] {
+            assert_eq!(
+                kwin_shadowed_surface_origin(WINDOW, frame, &tight),
+                None,
+                "{frame:?}"
+            );
+        }
+
+        // Maximum shadow margin (256) on all four edges is accepted.
+        let max_surface = (417 - 256, 249 - 256, 500 + 512, 347 + 512);
+        assert_eq!(
+            kwin_shadowed_surface_origin(
+                WINDOW,
+                (0, 0, max_surface.2, max_surface.3),
+                &placed(WINDOW, Some(max_surface)),
+            ),
+            Some((161, -7))
+        );
+        assert_eq!(
+            kwin_shadowed_surface_origin(
+                WINDOW,
+                (256, 256, 500, 347),
+                &placed(WINDOW, Some(max_surface)),
+            ),
+            Some((161, -7))
+        );
+
+        // Any single margin above 256 is rejected (both whole-surface and
+        // inner-window toolkit frames).
+        for (surface, frame) in [
+            ((417 - 257, 249, 500 + 257, 347), (0, 0, 500 + 257, 347)),
+            ((417 - 257, 249, 500 + 257, 347), (257, 0, 500, 347)),
+            ((417, 249 - 257, 500, 347 + 257), (0, 0, 500, 347 + 257)),
+            ((417, 249, 500 + 257, 347), (0, 0, 500 + 257, 347)),
+            ((417, 249, 500, 347 + 257), (0, 0, 500, 347 + 257)),
+        ] {
+            assert_eq!(
+                kwin_shadowed_surface_origin(WINDOW, frame, &placed(WINDOW, Some(surface))),
+                None,
+                "oversized margin {surface:?} / {frame:?}"
+            );
+        }
+
+        // Extreme dimensions must not overflow checked containment math.
+        assert_eq!(
+            kwin_shadowed_surface_origin(
+                (0, 0, i32::MAX as u32, 10),
+                (0, 0, i32::MAX, 10),
+                &placed((0, 0, i32::MAX as u32, 10), Some((-1, 0, i32::MAX, 10))),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn shadowed_surface_rejects_helper_placement_pid_mismatch() {
+        let allow = KwinSurfaceGate {
+            allowed: true,
+            is_popup: false,
+            native_wayland: true,
+        };
+        let xid = 0xE000_0001;
+        let windows = [sample_window(xid, Some(42), WINDOW)];
+        for placement_pid in [0, 43] {
+            let mut asked = false;
+            let origin = resolve_kwin_native_surface(
+                &windows,
+                42,
+                xid,
+                (0, 0, 552, 399),
+                || {
+                    asked = true;
+                    Some(placed_with_pid(placement_pid, WINDOW, Some(SURFACE)))
+                },
+                allow,
+            );
+            assert_eq!(
+                (origin, asked),
+                (None, true),
+                "placement pid {placement_pid}"
+            );
+        }
     }
 
     #[test]
@@ -10296,12 +10435,9 @@ fn project_screen_extents(
         return None;
     }
     let (document_x, document_y) = document_origin.unwrap_or((0, 0));
-    Some((
-        x + offset_x + document_x,
-        y + offset_y + document_y,
-        w as u32,
-        h as u32,
-    ))
+    let projected_x = x.checked_add(offset_x)?.checked_add(document_x)?;
+    let projected_y = y.checked_add(offset_y)?.checked_add(document_y)?;
+    Some((projected_x, projected_y, w as u32, h as u32))
 }
 
 fn scoped_component_nodes<'a, T>(
@@ -11121,6 +11257,24 @@ mod screen_override_tests {
             project_screen_extents((10, 20, 30, 40), (955, 349), Some((0, 80))),
             Some((965, 449, 30, 40))
         );
+    }
+
+    #[test]
+    fn project_screen_extents_rejects_coordinate_overflow() {
+        for (raw, offset, doc) in [
+            ((i32::MAX, 0, 10, 10), (1, 0), None),
+            ((0, i32::MAX, 10, 10), (0, 1), None),
+            ((10, 20, 10, 10), (i32::MAX - 5, 0), None),
+            ((10, 20, 10, 10), (0, 0), Some((i32::MAX, 0))),
+            ((-16, 0, 10, 10), (i32::MIN, 0), None),
+            ((0, -16, 10, 10), (0, 0), Some((0, i32::MIN))),
+        ] {
+            assert_eq!(
+                project_screen_extents(raw, offset, doc),
+                None,
+                "{raw:?} + {offset:?} + {doc:?}"
+            );
+        }
     }
 }
 

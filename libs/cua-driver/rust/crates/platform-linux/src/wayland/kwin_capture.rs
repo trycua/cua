@@ -559,6 +559,8 @@ pub(crate) struct Rect {
 #[derive(serde::Deserialize)]
 pub(crate) struct Placement {
     uuid: String,
+    #[serde(default)]
+    pub pid: u32,
     #[serde(flatten)]
     pub frame: Rect,
     pub surface: Option<Rect>,
@@ -567,11 +569,17 @@ pub(crate) struct Placement {
 fn placement_in(windows: &str, uuid: &str) -> anyhow::Result<Option<Placement>> {
     Ok(serde_json::from_str::<Vec<Placement>>(windows)?
         .into_iter()
-        .find(|window| same_uuid(&window.uuid, uuid)))
+        .find(|window| same_uuid(&window.uuid, uuid))
+        .filter(|window| window.pid != 0))
 }
 
-/// Where the helper says the window is now. `None` without a helper.
+/// Where the helper says the window is now. `None` without a helper, when
+/// `window_id` is not an allowed top-level KWin window, or when the helper
+/// omits a non-zero owning PID.
 pub(crate) fn placement(window_id: u64) -> Option<Placement> {
+    if !knows_window(window_id) || popup_owner(window_id).is_some() {
+        return None;
+    }
     let uuid = uuid_for(window_id)?;
     run(async move {
         let connection = zbus::Connection::session().await?;
@@ -1786,15 +1794,27 @@ mod tests {
     #[test]
     fn a_placement_has_a_surface_only_from_a_helper_that_reports_it() {
         let windows = r#"[
-            {"uuid":"a","x":10,"y":20,"w":500,"h":347,"surface":{"x":-16,"y":-3,"w":552,"h":399}},
-            {"uuid":"old","x":10,"y":20,"w":500,"h":347,"title":"no surface"}]"#;
+            {"uuid":"a","pid":42,"x":10,"y":20,"w":500,"h":347,"surface":{"x":-16,"y":-3,"w":552,"h":399}},
+            {"uuid":"old","pid":42,"x":10,"y":20,"w":500,"h":347,"title":"no surface"},
+            {"uuid":"zero","pid":0,"x":10,"y":20,"w":500,"h":347},
+            {"uuid":"nopid","x":10,"y":20,"w":500,"h":347}]"#;
         let placed = placement_in(windows, "{a}").unwrap().unwrap();
+        assert_eq!(placed.pid, 42);
         assert_eq!((placed.frame.x, placed.frame.h), (10, 347));
         assert_eq!(placed.surface.map(|s| (s.x, s.w)), Some((-16, 552)));
         let old = placement_in(windows, "old").unwrap().unwrap();
+        assert_eq!(old.pid, 42);
         assert!(old.surface.is_none());
+        assert!(placement_in(windows, "zero").unwrap().is_none());
+        assert!(placement_in(windows, "nopid").unwrap().is_none());
         assert!(placement_in(windows, "missing").unwrap().is_none());
+        assert!(placement_in(
+            r#"[{"uuid":"neg","pid":-1,"x":10,"y":20,"w":500,"h":347}]"#,
+            "neg"
+        )
+        .is_err());
         assert!(placement_in("not json", "a").is_err());
+        assert!(placement(0).is_none());
     }
 
     #[test]

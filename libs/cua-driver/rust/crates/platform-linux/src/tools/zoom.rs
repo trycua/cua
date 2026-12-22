@@ -98,17 +98,32 @@ impl Tool for ZoomTool {
         );
         let state = self.state.clone();
         let result = tokio::task::spawn_blocking(move || {
-            // Route through the Wayland-aware window capture dispatcher so
-            // pure-Wayland sessions surface a typed "per-window capture not
-            // supported yet" error instead of accidentally calling the
-            // X11-only path with a foreign-toplevel id.
-            let png = crate::routes::routes().capture_window(xid, None)?;
-            cursor_overlay::capture_utils::crop_png_to_jpeg(&png, x1, y1, x2, y2, 500)
+            let target = crate::inventory::exact(u32::try_from(pid)?, xid)?;
+            let frame = crate::routes::routes().capture_window(&target, None)?;
+            let provenance = frame.evidence();
+            // ZoomContext is in logical window units. Match the compositor’s
+            // scale once, before choosing the rectangle and storing its origin.
+            let (w, h) = frame.map.local_size;
+            let physical = frame.image.dimensions()?;
+            let mut png = frame.image.into_png()?;
+            if physical != (w, h) {
+                anyhow::ensure!(
+                    crate::layout::valid_dimensions(w, h),
+                    crate::capture::frame::CaptureRefusal::Scale
+                );
+                let local = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?
+                    .resize_exact(w, h, image::imageops::FilterType::Triangle);
+                let mut encoded = std::io::Cursor::new(Vec::new());
+                local.write_to(&mut encoded, image::ImageFormat::Png)?;
+                png = encoded.into_inner();
+            }
+            let crop = cursor_overlay::capture_utils::crop_png_to_jpeg(&png, x1, y1, x2, y2, 500)?;
+            Ok::<_, anyhow::Error>((crop, provenance))
         })
         .await;
 
         match result {
-            Ok(Ok(crop)) => {
+            Ok(Ok((crop,provenance))) => {
                 if let Err(refusal) = state.snapshots.set_zoom(
                     pid,
                     session_id.as_deref(),
@@ -137,12 +152,14 @@ impl Tool for ZoomTool {
                     // onto the structured payload (additive — `format` stays).
                     structured_content: Some(json!({
                         "width": w, "height": h, "format": "jpeg",
-                        "mime_type": "image/jpeg"
+                        "mime_type": "image/jpeg","capture_provenance":provenance
                     })),
                     action_record: None,
                 }
             }
-            Ok(Err(e)) => ToolResult::error(format!("Zoom failed: {e}")),
+            Ok(Err(e)) => ToolResult::error(format!("Zoom failed: {e}")).with_structured(json!({
+                "screenshot_error":{"code":crate::capture::frame::refusal_code(&e),"reason":e.to_string(),"window_id":xid}
+            })),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }

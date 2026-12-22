@@ -54,7 +54,7 @@ pub fn publish_window(
     pid: u32,
     window_id: u64,
     encoded_dimensions: (u32, u32),
-    native_action_dimensions: (u32, u32),
+    native_action_dimensions: NativeActionDimensions,
 ) -> anyhow::Result<String> {
     publish(
         service,
@@ -62,7 +62,7 @@ pub fn publish_window(
         png_bytes,
         window_target(pid, window_id),
         encoded_dimensions,
-        NativeActionDimensions::new(native_action_dimensions.0, native_action_dimensions.1)?,
+        native_action_dimensions,
     )
 }
 
@@ -144,26 +144,13 @@ fn admit_with_live_dimensions(
 
 #[cfg(target_os = "linux")]
 fn live_action_dimensions(target: &CaptureTarget) -> anyhow::Result<NativeActionDimensions> {
-    use crate::routes::LinuxCapture as _;
-    let dimensions = match target {
+    let layout = crate::layout::LayoutSnapshot::current()?;
+    match target {
         CaptureTarget::Window { pid, window_id } => {
-            let identity_matches = if crate::session::is_wayland() {
-                crate::inventory::exact(*pid, *window_id).is_ok()
-            } else {
-                crate::x11::window_belongs_to_pid(*window_id, *pid)
-            };
-            anyhow::ensure!(
-                identity_matches,
-                "native window identity changed after capture"
-            );
-            let png = crate::routes::routes().capture_window(*window_id, Some(*pid))?;
-            crate::capture::png_dimensions_pub(&png)?
+            layout.window_dimensions(&crate::inventory::exact(*pid, *window_id)?)
         }
-        CaptureTarget::PrimaryDesktop => {
-            return crate::layout::LayoutSnapshot::current()?.native_dimensions()
-        }
-    };
-    Ok(NativeActionDimensions::new(dimensions.0, dimensions.1)?)
+        CaptureTarget::PrimaryDesktop => layout.native_dimensions(),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -305,7 +292,7 @@ mod tests {
             41,
             99,
             (2, 2),
-            (4, 4),
+            NativeActionDimensions::new(4, 4).unwrap(),
         )
         .expect("publish window capture");
         let binding = service.binding_from_args(&args("digest")).unwrap();
@@ -329,7 +316,7 @@ mod tests {
             7,
             11,
             (10, 10),
-            (20, 20),
+            NativeActionDimensions::new(20, 20).unwrap(),
         )
         .unwrap();
 
@@ -371,7 +358,7 @@ mod tests {
             8,
             13,
             (3, 2),
-            (5, 3),
+            NativeActionDimensions::new(5, 3).unwrap(),
         )
         .unwrap();
 
@@ -499,7 +486,7 @@ mod tests {
             8,
             13,
             (4, 3),
-            (8, 6),
+            NativeActionDimensions::new(8, 6).unwrap(),
         )
         .unwrap();
         let mut dispatches = 0;

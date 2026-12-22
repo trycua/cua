@@ -92,7 +92,7 @@ impl Tool for ListWindowsTool {
             crate::proc_fs::is_process_live,
         );
         let mut lines = vec![format!("Found {} windows:", windows.len())];
-        if status["reason"] == "xwayland_only" {
+        if status.reason.as_deref() == Some("xwayland_only") {
             lines.push(crate::inventory::XWAYLAND_NOTE.into());
         }
         for w in &windows {

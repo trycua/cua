@@ -61,6 +61,8 @@ pub(crate) mod portal_screencast;
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
 
+use crate::capture::frame::{CaptureRefusal, DisplayFrame, WindowPixels};
+use crate::capture::DisplayCoverage;
 use cua_driver_core::action_record::ActionTransport;
 use cua_driver_core::image_utils::CapturedImage;
 use std::collections::HashMap;
@@ -102,7 +104,7 @@ const BTN_LEFT: u32 = 0x110;
 
 use crate::routes::{
     CursorReadout, CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, DisplayRoute,
-    KeyboardRoute, LinuxCapture as _, LinuxKeyboard as _, Outcome, WindowRoute,
+    KeyboardRoute, LinuxKeyboard as _, Outcome, WindowRoute,
 };
 use crate::x11::WindowInfo;
 
@@ -665,14 +667,24 @@ fn wlr_windows() -> anyhow::Result<Vec<WindowInfo>> {
 /// screencopy manager or `wl_shm` is unavailable so users on lighter wlroots
 /// builds stay supported.
 pub fn screenshot_bytes() -> anyhow::Result<Vec<u8>> {
+    wlr_display().map(|(png, _)| png)
+}
+
+fn wlr_display() -> anyhow::Result<(Vec<u8>, &'static str)> {
     let deadline = capture_deadline();
     match screencopy_until(None, deadline) {
-        Ok((bytes, _)) => Ok(bytes),
+        Ok((png, _)) => Ok((png, "wlr_screencopy")),
         Err(error) => {
             tracing::debug!("native screencopy unavailable: {error:#}");
-            command::grim(None, deadline)
+            Ok((command::grim(None, deadline)?, "grim"))
         }
     }
+}
+
+pub(crate) fn named_output(name: &str, transform: u32) -> anyhow::Result<Vec<u8>> {
+    let (png, observed) = screencopy_output(Some(name))?;
+    anyhow::ensure!(observed.as_deref() == Some(name), CaptureRefusal::Changed);
+    orient_png_for_niri_transform(png, transform)
 }
 
 /// Copy one output, or the first advertised output when `wanted` is `None`.
@@ -932,14 +944,6 @@ pub fn is_surface_identity_unproven(error: &anyhow::Error) -> bool {
     error.downcast_ref::<SurfaceIdentityUnproven>().is_some()
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct WaylandWindowCrop {
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-}
-
 fn surface_identity_unproven(
     window_id: u64,
     reason: impl Into<std::borrow::Cow<'static, str>>,
@@ -949,65 +953,6 @@ fn surface_identity_unproven(
         reason: reason.into(),
     }
     .into()
-}
-
-fn attested_wayland_crop(
-    xid: u64,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    visible: bool,
-) -> anyhow::Result<WaylandWindowCrop> {
-    if !visible {
-        return Err(surface_identity_unproven(
-            xid,
-            "the compositor reports the surface is not visible on the active workspace",
-        ));
-    }
-    if width == 0 || height == 0 {
-        return Err(surface_identity_unproven(
-            xid,
-            "the compositor reports empty surface geometry",
-        ));
-    }
-    Ok(WaylandWindowCrop {
-        x,
-        y,
-        width,
-        height,
-    })
-}
-
-/// Resolve a crop only from compositor-owned metadata that also proves the
-/// surface is present on the currently rendered workspace. X11 geometry and
-/// AT-SPI bounds are intentionally insufficient: an off-workspace XWayland
-/// window retains both while the output contains another application's pixels.
-fn wayland_window_crop(xid: u64) -> anyhow::Result<WaylandWindowCrop> {
-    if let Some(window) = sway_ipc::window_for_id(xid) {
-        return attested_wayland_crop(
-            xid,
-            window.x,
-            window.y,
-            window.width,
-            window.height,
-            window.visible,
-        );
-    }
-    if let Some(window) = umbriel_ipc::window_for_id(xid) {
-        return attested_wayland_crop(
-            xid,
-            window.x,
-            window.y,
-            window.width,
-            window.height,
-            window.visible,
-        );
-    }
-    Err(surface_identity_unproven(
-        xid,
-        "no compositor-attested window geometry is available",
-    ))
 }
 
 /// Copy the toplevel an ext-foreign-toplevel-list window_id names, or `None`
@@ -1030,30 +975,31 @@ fn ext_toplevel_window(xid: u64, capture: Option<anyhow::Result<Vec<u8>>>) -> Ou
     }
 }
 
-/// Crop the display capture to the window's compositor-attested geometry,
-/// failing closed before any capture when the geometry is unproven.
-fn crop_attested_window(
-    xid: u64,
-    wayland_crop: impl FnOnce(u64) -> anyhow::Result<WaylandWindowCrop>,
-    display_capture: impl FnOnce() -> anyhow::Result<Vec<u8>>,
-) -> anyhow::Result<Vec<u8>> {
-    let crop = wayland_crop(xid)?;
-    let output = display_capture()?;
-    crop_png_to_rect(
-        &output,
-        crop.x,
-        crop.y,
-        crop.width,
-        crop.height,
-        &format!("Wayland window {xid}"),
-    )
-}
-
 impl WindowRoute {
-    /// Capture window `xid` on this route. Wayland crops output pixels only
-    /// when compositor metadata proves that the requested surface is
-    /// currently rendered; otherwise it fails closed.
-    pub(crate) fn run(self, xid: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+    pub(crate) fn run(
+        self,
+        target: &crate::inventory::WindowRecord,
+        layout: &LayoutSnapshot,
+        preview: Option<u32>,
+    ) -> Outcome<WindowPixels> {
+        use crate::inventory::Provider;
+        // Public identifiers can coincide across protocols. A matching number
+        // in an old ext or KWin list does not attest an IPC window.
+        if !matches!(
+            (self, target.provider),
+            (Self::KWin, Provider::KWin)
+                | (Self::Hyprland, Provider::Hyprland)
+                | (Self::Niri, Provider::Niri)
+                | (Self::CuaCompositor, Provider::Injected)
+                | (Self::GnomeHelper, Provider::Mutter)
+                | (Self::ExtToplevel, Provider::Ext | Provider::Umbriel)
+                | (Self::OutputCrop, Provider::Sway | Provider::Umbriel)
+                | (Self::X11, Provider::X11)
+        ) {
+            return Outcome::NotApplicable;
+        }
+        let xid = target.key.id;
+        let pid = target.info.pid;
         let png = match self {
             WindowRoute::KWin => {
                 if !kwin_capture::knows_window(xid) {
@@ -1082,7 +1028,7 @@ impl WindowRoute {
                 if !crate::session::native_is(crate::session::Compositor::Niri) {
                     return Outcome::NotApplicable;
                 }
-                niri_window_capture(xid, pid).into()
+                return niri_window_capture(xid, pid, layout.revision).into();
             }
             WindowRoute::CuaCompositor => cua_compositor_capture::capture(xid, pid)
                 .map_err(|error| {
@@ -1090,20 +1036,46 @@ impl WindowRoute {
                 })
                 .into(),
             WindowRoute::GnomeHelper => {
+                if let (Some(pid), Some(max)) = (pid, preview) {
+                    if let Some((png, w, h)) =
+                        shell_helper::screenshot_window_preview(xid, pid, max)
+                    {
+                        if target.size != Some((w, h)) {
+                            return Outcome::Refused(CaptureRefusal::Changed.into());
+                        }
+                        return Outcome::Done(WindowPixels::exact(
+                            CapturedImage::Png(png),
+                            "winrects_preview",
+                        ));
+                    }
+                }
                 match gnome_window_capture(xid, shell_helper::screenshot_window(xid, pid)) {
                     Some(result) => result.into(),
                     None => Outcome::NotApplicable,
                 }
             }
             WindowRoute::ExtToplevel => ext_toplevel_window(xid, ext_toplevel_capture(xid)),
-            WindowRoute::OutputCrop => crop_attested_window(xid, wayland_window_crop, || {
-                crate::routes::routes().capture_display()
-            })
-            .into(),
-            WindowRoute::X11 => return crate::capture::screenshot_window_image(xid).into(),
+            WindowRoute::OutputCrop => {
+                return crate::capture::crop::verified(target, layout).into()
+            }
+            WindowRoute::X11 => {
+                return crate::capture::screenshot_window_image(xid)
+                    .map(|image| WindowPixels::exact(image, "x11_drawable"))
+                    .into()
+            }
+        };
+        let provider = match self {
+            Self::KWin => "kwin_screenshot2",
+            Self::Hyprland => "hyprland_toplevel_export",
+            Self::CuaCompositor => "cua_compositor",
+            Self::GnomeHelper => "winrects",
+            Self::ExtToplevel => "ext_image_copy",
+            Self::Niri | Self::X11 | Self::OutputCrop => unreachable!(),
         };
         match png {
-            Outcome::Done(bytes) => Outcome::Done(CapturedImage::Png(bytes)),
+            Outcome::Done(bytes) => {
+                Outcome::Done(WindowPixels::exact(CapturedImage::Png(bytes), provider))
+            }
             Outcome::NotApplicable => Outcome::NotApplicable,
             Outcome::Refused(error) => Outcome::Refused(error),
         }
@@ -1192,7 +1164,11 @@ pub(super) fn umbriel_capture_output_png(name: &str) -> anyhow::Result<Vec<u8>> 
 /// crop a settled display capture to a placed, unoverlapped window and scale
 /// it to the window's logical size, the window-local coordinate frame input
 /// uses. A window niri reports no place for refuses.
-fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
+fn niri_window_capture(
+    xid: u64,
+    pid: Option<u32>,
+    revision: [u8; 32],
+) -> anyhow::Result<WindowPixels> {
     // niri captures a toplevel directly once it ships
     // ext_foreign_toplevel_image_capture_source_manager_v1 (niri #4599,
     // merged for the release after 26.04). The toplevel identifier is the
@@ -1206,14 +1182,19 @@ fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
             tracing::debug!(
                 "niri: captured window {xid} through ext-image-copy-capture toplevel source"
             );
-            return fit_niri_window_png(png, size);
+            return Ok(WindowPixels::exact(
+                CapturedImage::Png(fit_niri_window_png(png, size)?),
+                "niri_ext_toplevel",
+            ));
         }
         Err(error) => {
             tracing::debug!("niri toplevel capture unavailable; using geometry: {error:#}");
         }
     }
-    let (png, plan) = niri::capture_window(xid, pid, niri_display_capture)
-        .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))?;
+    let (png, plan) = overlay::without_cursor(|| {
+        niri::capture_window(xid, pid, niri_display_capture)
+            .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))
+    })?;
     let pixels = plan.pixels;
     let crop = crop_png_to_rect(
         &png,
@@ -1223,18 +1204,13 @@ fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
         pixels.height,
         &format!("niri window {xid}"),
     )?;
-    let image = image::load_from_memory_with_format(&crop, image::ImageFormat::Png)?;
-    if (image.width(), image.height()) == (plan.width, plan.height) {
-        return Ok(crop);
-    }
-    let image = image.resize_exact(
-        plan.width,
-        plan.height,
-        image::imageops::FilterType::Triangle,
-    );
-    let mut out = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut out, image::ImageFormat::Png)?;
-    Ok(out.into_inner())
+    let fitted = fit_niri_window_png(crop, Some((plan.width, plan.height)))?;
+    Ok(WindowPixels::crop(
+        fitted,
+        "niri_screencopy",
+        plan.output,
+        revision,
+    ))
 }
 
 /// niri's toplevel capture is the client content box; window bounds include
@@ -1260,23 +1236,21 @@ fn crop_png_to_rect(
     rect_y: i32,
     rect_width: u32,
     rect_height: u32,
-    label: &str,
+    _label: &str,
 ) -> anyhow::Result<Vec<u8>> {
     let image = image::load_from_memory(output_png)?;
     let image_width = image.width();
     let image_height = image.height();
-    let x = rect_x.max(0) as u32;
-    let y = rect_y.max(0) as u32;
-    if x >= image_width || y >= image_height {
-        anyhow::bail!(
-            "{label} origin ({x},{y}) is outside captured output {image_width}x{image_height}"
-        );
-    }
-    let width = rect_width.min(image_width - x);
-    let height = rect_height.min(image_height - y);
-    if width == 0 || height == 0 {
-        anyhow::bail!("{label} has empty capture geometry");
-    }
+    let x = u32::try_from(rect_x).map_err(|_| CaptureRefusal::Spanning)?;
+    let y = u32::try_from(rect_y).map_err(|_| CaptureRefusal::Spanning)?;
+    let (width, height) = (rect_width, rect_height);
+    anyhow::ensure!(
+        width > 0
+            && height > 0
+            && x.checked_add(width).is_some_and(|end| end <= image_width)
+            && y.checked_add(height).is_some_and(|end| end <= image_height),
+        CaptureRefusal::Spanning
+    );
     let cropped = image.crop_imm(x, y, width, height);
     let mut cursor = std::io::Cursor::new(Vec::new());
     cropped.write_to(&mut cursor, image::ImageFormat::Png)?;
@@ -1285,7 +1259,36 @@ fn crop_png_to_rect(
 
 impl DisplayRoute {
     /// Capture the whole display on this route.
-    pub(crate) fn run(self) -> Outcome<Vec<u8>> {
+    pub(crate) fn run(self) -> Outcome<DisplayFrame> {
+        let provider = match self {
+            Self::X11Root => return crate::capture::screenshot_display_bytes_x11().into(),
+            Self::Niri => "niri_screencopy",
+            Self::HyprlandOutputs => "hyprland_grim",
+            Self::GnomeHelper => "winrects",
+            Self::KWinWorkspace => "kwin_screenshot2",
+            Self::WlrScreencopy => {
+                return match wlr_display() {
+                    Ok((png, provider)) => orient_display_png(png)
+                        .map(|png| DisplayFrame::new(png, DisplayCoverage::Screen, provider))
+                        .into(),
+                    Err(error) => {
+                        tracing::debug!(%error,"wlroots capture unavailable");
+                        Outcome::NotApplicable
+                    }
+                }
+            }
+            Self::ExtImageCopy => "ext_image_copy",
+            Self::Portal => "portal_screenshot",
+        };
+        match self.raw() {
+            Outcome::Done(png) => {
+                Outcome::Done(DisplayFrame::new(png, DisplayCoverage::Screen, provider))
+            }
+            Outcome::Refused(error) => Outcome::Refused(error),
+            Outcome::NotApplicable => Outcome::NotApplicable,
+        }
+    }
+    fn raw(self) -> Outcome<Vec<u8>> {
         match self {
             DisplayRoute::Niri => {
                 if !crate::session::native_is(crate::session::Compositor::Niri) {
@@ -1321,16 +1324,7 @@ impl DisplayRoute {
                 Some(bytes) => Outcome::Done(bytes),
                 None => Outcome::NotApplicable,
             },
-            // Native wlroots screencopy (fast, zero consent).
-            DisplayRoute::WlrScreencopy => match screenshot_bytes() {
-                Ok(bytes) => orient_display_png(bytes).into(),
-                Err(e) => {
-                    tracing::debug!(
-                        "wlroots screencopy unavailable ({e}); trying ext-image-copy-capture-v1"
-                    );
-                    Outcome::NotApplicable
-                }
-            },
+            DisplayRoute::WlrScreencopy | DisplayRoute::X11Root => unreachable!(),
             // sway 1.10+, labwc 0.8+, hyprland, KDE 6.2+, GNOME 47+.
             DisplayRoute::ExtImageCopy => match ext_screencopy::screenshot_via_ext_copy() {
                 Ok(bytes) => orient_display_png(bytes).into(),
@@ -1344,7 +1338,6 @@ impl DisplayRoute {
             // GNOME, KDE, COSMIC fallback. Asks once and saves the answer; the
             // request has a 30-second deadline, after which X11 is tried.
             DisplayRoute::Portal => portal_route(portal_screenshot::screenshot_via_portal),
-            DisplayRoute::X11Root => crate::capture::screenshot_display_bytes_x11().into(),
         }
     }
 }
@@ -4935,29 +4928,6 @@ mod tests {
     }
 
     #[test]
-    fn unproven_wayland_geometry_fails_closed_before_capture() {
-        let display_called = std::cell::Cell::new(false);
-        let error = crop_attested_window(
-            0x2962,
-            |xid| {
-                Err(surface_identity_unproven(
-                    xid,
-                    "fixture surface is off-workspace",
-                ))
-            },
-            || {
-                display_called.set(true);
-                Ok(vec![9, 9, 9])
-            },
-        )
-        .expect_err("Wayland output pixels cannot prove a window surface");
-
-        assert!(is_surface_identity_unproven(&error));
-        assert!(error.to_string().contains("window 10594"));
-        assert!(!display_called.get());
-    }
-
-    #[test]
     fn gnome_window_capture_refuses_helpers_below_api_9() {
         for (api, loaded) in [
             (Some(8), "the loaded GNOME helper is API 8;"),
@@ -4989,34 +4959,6 @@ mod tests {
             Some(vec![1])
         );
         assert!(gnome_window_capture(0x2962, shell_helper::WindowCapture::NoHelper).is_none());
-    }
-
-    #[test]
-    fn compositor_attested_visible_wayland_surface_keeps_window_capture() {
-        let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            8,
-            6,
-            image::Rgba([20, 40, 60, 255]),
-        ));
-        let mut encoded = std::io::Cursor::new(Vec::new());
-        source
-            .write_to(&mut encoded, image::ImageFormat::Png)
-            .expect("encode fixture PNG");
-        let cropped = crop_attested_window(
-            42,
-            |_| {
-                Ok(WaylandWindowCrop {
-                    x: 2,
-                    y: 1,
-                    width: 3,
-                    height: 4,
-                })
-            },
-            || Ok(encoded.into_inner()),
-        )
-        .expect("visible compositor-attested Wayland surface should capture");
-        let decoded = image::load_from_memory(&cropped).expect("decode cropped PNG");
-        assert_eq!((decoded.width(), decoded.height()), (3, 4));
     }
 
     #[test]

@@ -2190,7 +2190,7 @@ async fn resolve_window_frame(
                 let proxies = call(acc.proxies()).await?.ok()?;
                 let component = call(proxies.component()).await?.ok()?;
                 let (_, _, width, height) =
-                    call(component.get_extents(CoordType::Screen)).await?.ok()?;
+                    call(component.get_extents(CoordType::Window)).await?.ok()?;
                 Some((width, height))
             } else {
                 None
@@ -3788,6 +3788,7 @@ pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
 /// One accessibility snapshot, plus whether it was provably narrowed to the
 /// caller's window.
 pub struct WalkedTree {
+    pub(crate) grounding: Option<super::grounding::Grounding>,
     pub markdown: String,
     /// The rows `markdown` renders, `(depth, row)`, for a `query` filter.
     pub rows: Vec<(usize, String)>,
@@ -3873,6 +3874,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
                     nodes: Vec::new(),
                     observations: Vec::new(),
                     bounds: Vec::new(),
+                    grounding: None,
                     window_scoped: false,
                     truncation: Some(Truncation {
                         reason: "app_lookup_timeout",
@@ -3893,6 +3895,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
                     nodes: Vec::new(),
                     observations: Vec::new(),
                     bounds: Vec::new(),
+                    grounding: None,
                     window_scoped: false,
                     truncation: Some(Truncation {
                         reason: "timeout",
@@ -3928,24 +3931,27 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let bounds_deadline = deadline
             .max(tokio::time::Instant::now() + (timeout / 2).min(Duration::from_millis(1500)));
         let bounds_backstop = bounds_deadline + Duration::from_millis(500);
-        let (bounds, display_bounds, bounds_complete, bounds_suppressed) =
-            match before_snapshot_deadline(
-                bounds_backstop,
-                OP_DEADLINE.scope(
-                    bounds_deadline,
-                    element_and_display_bounds(&visited, pid, xid, scoped_frame, true),
-                ),
-            )
-            .await
-            {
-                Ok((bounds, display, complete, suppressed)) => {
-                    (bounds, display, complete, suppressed)
-                }
-                Err(_) => {
-                    dlog!("element bounds timed out for pid {pid}");
-                    (Vec::new(), Vec::new(), false, None)
-                }
-            };
+        let super::grounding::Measured {
+            actions: bounds,
+            display: display_bounds,
+            local: grounding,
+            complete: bounds_complete,
+            suppressed: bounds_suppressed,
+        } = match before_snapshot_deadline(
+            bounds_backstop,
+            OP_DEADLINE.scope(
+                bounds_deadline,
+                element_and_display_bounds(&visited, pid, xid, scoped_frame, true),
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                dlog!("element bounds timed out for pid {pid}");
+                super::grounding::Measured::default()
+            }
+        };
         let mut observations = observations;
         for (ordinal, x, y, w, h) in display_bounds {
             if let Some(row) = observations.get_mut(ordinal) {
@@ -3983,6 +3989,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
             nodes,
             observations,
             bounds,
+            grounding,
             window_scoped: scoped_frame.is_some(),
             truncation,
             bounds_complete,
@@ -9668,8 +9675,8 @@ fn project_screen_extents(
     }
     let (document_x, document_y) = document_origin.unwrap_or((0, 0));
     Some((
-        x + offset_x + document_x,
-        y + offset_y + document_y,
+        x.checked_add(offset_x)?.checked_add(document_x)?,
+        y.checked_add(offset_y)?.checked_add(document_y)?,
         w as u32,
         h as u32,
     ))
@@ -10034,16 +10041,9 @@ async fn element_bounds_for_visited(
     xid: u64,
     scoped_frame: Option<usize>,
 ) -> (Vec<(usize, i32, i32, u32, u32)>, bool, Option<String>) {
-    let (bounds, _display, complete, suppressed) =
-        element_and_display_bounds(visited, pid, xid, scoped_frame, false).await;
-    (bounds, complete, suppressed)
+    let result = element_and_display_bounds(visited, pid, xid, scoped_frame, false).await;
+    (result.actions, result.complete, result.suppressed)
 }
-
-/// Screen extents of the display-only rows (`WindowObservation`s) are what a
-/// text-only model needs to aim a hover at a label or a hot zone that has no
-/// index. They are measured in the same pass and with the same projection as
-/// the indexed elements, keyed by the display row's ordinal.
-type DisplayBounds = Vec<(usize, i32, i32, u32, u32)>;
 
 async fn element_and_display_bounds(
     visited: &[Visited<'_>],
@@ -10051,66 +10051,43 @@ async fn element_and_display_bounds(
     xid: u64,
     scoped_frame: Option<usize>,
     include_display: bool,
-) -> (
-    Vec<(usize, i32, i32, u32, u32)>,
-    DisplayBounds,
-    bool,
-    Option<String>,
-) {
-    // Query WINDOW-relative extents and add a deterministic screen offset
-    // (X11 window origin + GTK4 CSD inset). This fixes GTK4 — whose
-    // CoordType::Screen reports every element at (0,0) — by using the
-    // distinct per-widget WINDOW coords instead. On Wayland / when no X11
-    // window resolves, `offset` is None and we keep the legacy Screen path
-    // so non-X11 behaviour is unchanged.
-    let window_title = visited.iter().find_map(|node| {
-        (scoped_frame.is_none_or(|scope| node.frame_ordinal == scope)
-            && matches!(
-                node.role.to_ascii_lowercase().as_str(),
-                "frame" | "window" | "dialog" | "alert" | "file chooser"
-            ))
-        .then_some(node.name.as_str())
-    });
-    // Wayland's `window_to_screen_offset` path never touches X11 (it reads
-    // compositor IPC / AT-SPI state instead), so only the X11 branch risks an
-    // un-timed blocking round-trip; still route both through `bounded_blocking`
-    // so this single call site can't stall the walk past its budget (#42).
-    let window_title_owned = window_title.map(str::to_owned);
-    let offset =
-        bounded_blocking(move || window_to_screen_offset(pid, xid, window_title_owned.as_deref()))
+) -> super::grounding::Measured {
+    use super::grounding::Measured;
+    // Native Window extents are already local. Keep them separate until
+    // after the traversal, including when a tiled window has no placement.
+    let native = if crate::session::is_wayland() {
+        if scoped_frame.is_none() {
+            return Measured::suppressed("ambiguous_accessible_root");
+        }
+        let Some(record) = bounded_blocking(move || {
+            if xid == 0 {
+                crate::inventory::for_pid(pid)
+            } else {
+                crate::inventory::exact(pid, xid)
+            }
+        })
+        .await
+        .and_then(Result::ok) else {
+            return Measured::suppressed("surface_identity_unproven");
+        };
+        let Some(basis) = record.basis() else {
+            return Measured::suppressed("window_geometry_unavailable");
+        };
+        Some((record, basis))
+    } else {
+        None
+    };
+    let offset = match &native {
+        Some((record, _)) if record.provider == crate::inventory::Provider::Injected => {
+            Some(record.content_offset)
+        }
+        Some(_) => Some((0, 0)),
+        None => bounded_blocking(move || window_to_screen_offset(pid, xid, None))
             .await
-            .flatten();
-    if crate::session::is_wayland()
-        && (crate::session::native_is(crate::session::Compositor::Hyprland)
-            || crate::session::native_is(crate::session::Compositor::Niri))
-        && (offset.is_none() || scoped_frame.is_none())
-    {
-        return (
-            Vec::new(),
-            Vec::new(),
-            true,
-            Some("the compositor window origin could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
-        );
-    }
-    if offset.is_none()
-        && bounded_blocking(move || exact_wayland_origin_required(xid))
-            .await
-            .unwrap_or(true)
-    {
-        return (
-            Vec::new(),
-            Vec::new(),
-            true,
-            Some("the compositor window origin could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
-        );
-    }
+            .flatten(),
+    };
     if !window_scope_proven_async(pid, xid, scoped_frame).await {
-        return (
-            Vec::new(),
-            Vec::new(),
-            true,
-            Some("the window scope could not be proven; element frames are omitted. Use element_token clicks instead of pixel coordinates.".into()),
-        );
+        return Measured::suppressed("ambiguous_accessible_root");
     }
     let coord = if offset.is_some() {
         CoordType::Window
@@ -10198,36 +10175,26 @@ async fn element_and_display_bounds(
         None
     };
     let window_frame_origin = window_frame_extents.map(|(x, y, _, _)| (x, y));
-    // niri's origin is its window geometry. A toolkit's Window extents start
-    // there only when its frame is that size: GTK 3 measures from its
-    // client-side shadow, Chromium from its resize margins, and where the
-    // window starts inside such a frame is not on the bus. Publish no frames
-    // rather than shifted ones.
-    if crate::session::is_wayland() && crate::session::native_is(crate::session::Compositor::Niri) {
-        let window_size = bounded_blocking(move || {
-            let record = if xid == 0 {
-                crate::inventory::for_pid(pid)
-            } else {
-                crate::inventory::exact(pid, xid)
-            }
-            .ok()?;
-            record.placement.map(|rect| (rect.width, rect.height))
-        })
-        .await
-        .flatten();
-        if !niri_frame_fits(window_frame_extents, window_size) {
-            dlog!(
-                "element bounds: niri window {xid} is {window_size:?} but its accessible frame \
-                 is {window_frame_extents:?}; publishing no frames"
-            );
-            return (
-                Vec::new(),
-                Vec::new(),
-                true,
-                Some(
-                    "the toolkit frame includes client-side decoration margins and does not match niri's window size, so shifted element frames were not published. Use element_token clicks; to get frames, set niri's prefer-no-csd window rule for this app and re-read.".into(),
-                ),
-            );
+    if let Some((record, basis)) = &native {
+        // A toolkit frame spanning a CSD shadow, or belonging to a
+        // different same-title top-level, cannot establish a pixel map.
+        let fits = niri_frame_fits(window_frame_extents, Some(basis.size));
+        let decorated = matches!(
+            record.provider,
+            crate::inventory::Provider::Injected | crate::inventory::Provider::Sway
+        ) && window_frame_extents.is_some_and(|(_, _, w, h)| {
+            let (cx, cy) = record.content_offset;
+            (cx, cy) != (0, 0)
+                && cx >= 0
+                && cy >= 0
+                && w > 0
+                && h > 0
+                && (i64::from(w) + 2 * i64::from(cx) - i64::from(basis.size.0)).abs() <= 1
+                && (i64::from(h) + i64::from(cy) + i64::from(cx) - i64::from(basis.size.1)).abs()
+                    <= 1
+        });
+        if !fits && !decorated {
+            return Measured::suppressed("accessible_frame_size_mismatch");
         }
     }
     // Add compositor decorations and the embedded document origin for web
@@ -10269,9 +10236,7 @@ async fn element_and_display_bounds(
     // Bounds are independent read-only queries. Overlap a bounded number of
     // calls instead of serializing thousands of unrealized menu components.
     // Preserve original indices, all extents checks, and per-call timeouts.
-    let origin_attested = bounded_blocking(move || native_wayland_origin_attested(pid, xid))
-        .await
-        .unwrap_or(false);
+    let allow_screen = native.is_none();
     let queries = scoped_component_nodes(&action_nodes, scoped_frame, |node| {
         (node.frame_ordinal, node.has_component)
     })
@@ -10281,9 +10246,9 @@ async fn element_and_display_bounds(
         // A trustworthy Screen answer wins over the Window reconstruction
         // (see `screen_extents_trusted`); web content keeps its document
         // origin path.
-        if coord == CoordType::Window && !node.in_web_doc {
+        if allow_screen && coord == CoordType::Window && !node.in_web_doc {
             if let Some(Ok(raw)) = call(comp.get_extents(CoordType::Screen)).await {
-                if screen_answer_overrides_window(raw, display, origin_attested) {
+                if screen_answer_overrides_window(raw, display, false) {
                     return project_screen_extents(raw, (0, 0), None).map(|bounds| (idx, bounds));
                 }
             }
@@ -10315,7 +10280,16 @@ async fn element_and_display_bounds(
             display.push((idx - action_count, x, y, w, h));
         }
     }
-    (actions, display, complete, None)
+    let result = Measured {
+        actions,
+        display,
+        complete,
+        ..Default::default()
+    };
+    match native {
+        Some((record, basis)) => result.ground(basis, record.placement),
+        None => result,
+    }
 }
 
 #[cfg(test)]

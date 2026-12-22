@@ -95,7 +95,30 @@ pub struct WindowRecord {
     pub info: WindowInfo,
 }
 
+/// The invariants shared by window-local accessibility extents and pixels.
+/// Placement can change without changing a local coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowBasis {
+    pub key: WindowKey,
+    pub owner: ProcessInstance,
+    pub size: (u32, u32),
+    pub content_offset: (i32, i32),
+    pub provider: Provider,
+}
 impl WindowRecord {
+    pub(crate) fn basis(&self) -> Option<WindowBasis> {
+        if !self.exact() {
+            return None;
+        }
+        Some(WindowBasis {
+            key: self.key,
+            owner: self.owner?,
+            size: self.size?,
+            content_offset: self.content_offset,
+            provider: self.provider,
+        })
+    }
+
     pub(super) fn new(generation: u64, provider: Provider, info: WindowInfo) -> Self {
         let owner = info.pid.and_then(ProcessInstance::read);
         let key = WindowKey {
@@ -219,15 +242,17 @@ impl Listing {
         }
     }
 
-    pub fn status(&self) -> serde_json::Value {
-        let mut report = serde_json::json!({
-            "provider":self.provider.name(),
-            "completeness":if self.partial_reason.is_some(){"partial"}else{"complete"}
-        });
-        if let Some(reason) = self.partial_reason {
-            report["reason"] = reason.into();
+    pub fn status(&self) -> cua_driver_contract::InventoryStatus {
+        cua_driver_contract::InventoryStatus {
+            provider: self.provider.name().into(),
+            completeness: if self.partial_reason.is_some() {
+                "partial"
+            } else {
+                "complete"
+            }
+            .into(),
+            reason: self.partial_reason.map(str::to_owned),
         }
-        report
     }
 
     pub fn into_infos(self) -> Vec<WindowInfo> {

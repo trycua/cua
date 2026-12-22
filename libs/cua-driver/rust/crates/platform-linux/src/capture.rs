@@ -21,6 +21,12 @@
 //! map FD; `shm_get_image(..., seg, 0).reply()` writes into mapped memory;
 //! `shm_detach(seg)` on replacement/drop.
 
+pub(crate) mod crop;
+pub(crate) mod frame;
+mod projection;
+use crate::routes::LinuxCapture as _;
+use frame::DisplayFrame;
+
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
@@ -1200,29 +1206,59 @@ pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
 // `CUA_DRIVER_RS_DEDUP_AUDIT.md`. RGBA-encoding callers below now go
 // through `cua_driver_core::image_utils::encode_rgba_to_png`.
 
-pub(crate) fn display_in(
-    layout: &crate::layout::LayoutSnapshot,
-) -> anyhow::Result<(Vec<u8>, DisplayCoverage)> {
+/// Composite only named outputs from this layout. A missing output
+/// invalidates the frame instead of stretching the first monitor across it.
+fn composite(layout: &crate::layout::LayoutSnapshot) -> Result<DisplayFrame> {
     use crate::layout::Provider;
-    if !layout.composite {
-        return screenshot_display_bytes_with_coverage();
-    }
     let frame = &layout.frame;
-    let png = match layout.provider {
-        Provider::Hyprland => crate::wayland::hyprland::compose_desktop_capture(frame)?,
-        Provider::Niri => crate::wayland::niri::compose_desktop_capture(frame)?,
-        Provider::Umbriel => crate::wayland::umbriel_ipc::compose_desktop_capture(frame)?,
-        _ => anyhow::bail!("capture_unavailable: layout requires an unavailable monitor composer"),
+    let (png, provider) = match layout.provider {
+        Provider::Hyprland => (
+            crate::wayland::hyprland::compose_desktop_capture(frame)?,
+            "hyprland_grim",
+        ),
+        Provider::Niri => (
+            crate::wayland::niri::compose_desktop_capture(frame)?,
+            "niri_screencopy",
+        ),
+        Provider::Umbriel => (
+            crate::wayland::umbriel_ipc::compose_desktop_capture(frame)?,
+            "umbriel_screencopy",
+        ),
+        Provider::XdgOutput | Provider::WlOutput => {
+            let canvas = crate::wayland::hyprland::compose_frame(frame, |rect| {
+                let output = layout
+                    .outputs
+                    .iter()
+                    .find(|o| o.rect == *rect && o.powered)
+                    .ok_or(frame::CaptureRefusal::Changed)?;
+                let size = crop::output_size(output)?;
+                let png = crate::wayland::named_output(&rect.name, output.transform)?;
+                anyhow::ensure!(
+                    png_dimensions_pub(&png)? == size,
+                    frame::CaptureRefusal::Scale
+                );
+                Ok(
+                    image::load_from_memory_with_format(&png, image::ImageFormat::Png)?
+                        .into_rgba8(),
+                )
+            })?;
+            (
+                cua_driver_core::image_utils::encode_rgba_to_png(
+                    canvas.as_raw(),
+                    canvas.width(),
+                    canvas.height(),
+                )?,
+                "wlr_screencopy",
+            )
+        }
+        _ => bail!("capture_unavailable: no named output route for this layout"),
     };
-    Ok((png, DisplayCoverage::Screen))
+    Ok(DisplayFrame::new(png, DisplayCoverage::Screen, provider))
 }
 
-/// Capture the primary display as raw PNG bytes, through this desktop's
-/// [`DisplayRoute`](crate::routes::DisplayRoute)s: X11 and XWayland capture
-/// the root window; native Wayland tries the compositor routes first.
+/// Unbound callers can still take an explicit desktop screenshot.
 pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
-    use crate::routes::LinuxCapture as _;
-    crate::routes::routes().capture_display()
+    Ok(screenshot_display_bytes_with_coverage()?.0)
 }
 
 /// How much of the screen a desktop capture shows.
@@ -1247,29 +1283,31 @@ impl DisplayCoverage {
     }
 }
 
-thread_local! {
-    /// The coverage of the last X11 root capture on this thread.
-    static X11_ROOT_COVERAGE: std::cell::Cell<DisplayCoverage> =
-        const { std::cell::Cell::new(DisplayCoverage::Screen) };
-}
-
-/// [`screenshot_display_bytes`] and how much of the screen it shows.
+/// An explicit desktop observation. Layout-free consumers (e.g. portal
+/// diagnosis) do not publish an action binding.
 pub fn screenshot_display_bytes_with_coverage() -> Result<(Vec<u8>, DisplayCoverage)> {
-    // Every display route runs on the calling thread.
-    X11_ROOT_COVERAGE.with(|c| c.set(DisplayCoverage::Screen));
-    let png = screenshot_display_bytes()?;
-    Ok((png, X11_ROOT_COVERAGE.with(|c| c.get())))
+    let layout = if crate::session::is_wayland() {
+        crate::layout::LayoutSnapshot::current().ok()
+    } else {
+        None
+    };
+    let frame = crate::routes::routes().capture_display(layout.as_ref())?;
+    Ok((frame.png, frame.coverage))
 }
 
-/// The X11 root window: the last display capture route on every desktop.
-pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
+/// An X11 root capture or an explicitly partial XWayland composition.
+pub(crate) fn screenshot_display_bytes_x11() -> Result<DisplayFrame> {
     // Try `import -window root png:-` (ImageMagick).
     let out = Command::new("import")
         .args(["-window", "root", "png:-"])
         .output();
     if let Ok(o) = out {
         if o.status.success() && !o.stdout.is_empty() {
-            return Ok(o.stdout);
+            return Ok(DisplayFrame::new(
+                o.stdout,
+                DisplayCoverage::Screen,
+                "x11_import",
+            ));
         }
     }
     // Fallback: x11rb XGetImage on the root window.
@@ -1296,16 +1334,20 @@ pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
         );
     }
     let full = Rect { x: 0, y: 0, w, h };
-    let rgba = match read_drawable_rgba(&conn, &pixels, root, full, false) {
-        Ok(rgba) => rgba,
-        Err(e) if is_root_unreadable(&e) => {
-            let rgba = compose_top_level_windows(&conn, &pixels, root, (w, h))?;
-            X11_ROOT_COVERAGE.with(|c| c.set(DisplayCoverage::X11WindowsOnly));
-            rgba
-        }
+    let (rgba, coverage, provider) = match read_drawable_rgba(&conn, &pixels, root, full, false) {
+        Ok(rgba) => (rgba, DisplayCoverage::Screen, "x11_root"),
+        Err(e) if is_root_unreadable(&e) => (
+            compose_top_level_windows(&conn, &pixels, root, (w, h))?,
+            DisplayCoverage::X11WindowsOnly,
+            "x11_windows",
+        ),
         Err(e) => return Err(e),
     };
-    cua_driver_core::image_utils::encode_rgba_to_png(&rgba, w, h)
+    Ok(DisplayFrame::new(
+        cua_driver_core::image_utils::encode_rgba_to_png(&rgba, w, h)?,
+        coverage,
+        provider,
+    ))
 }
 
 /// Whether the X server refuses pixel reads of the root window. A rootless
@@ -2679,15 +2721,15 @@ mod tests {
         // Let the server and any compositor show both windows.
         std::thread::sleep(Duration::from_millis(500));
 
-        X11_ROOT_COVERAGE.with(|c| c.set(DisplayCoverage::Screen));
-        let png = screenshot_display_bytes_x11().expect("desktop capture");
+        let DisplayFrame { png, coverage, .. } =
+            screenshot_display_bytes_x11().expect("desktop capture");
         // A frame composed from the X11 windows says so (#7582).
         let expected = if x11_root_unreadable().expect("root probe") {
             DisplayCoverage::X11WindowsOnly
         } else {
             DisplayCoverage::Screen
         };
-        assert_eq!(X11_ROOT_COVERAGE.with(|c| c.get()), expected);
+        assert_eq!(coverage, expected);
         let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
             .expect("decode")
             .to_rgb8();

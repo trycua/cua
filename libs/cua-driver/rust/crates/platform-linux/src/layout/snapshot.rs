@@ -136,6 +136,62 @@ impl LayoutSnapshot {
         )
     }
 
+    /// Window-local pixels survive translations, even between two outputs
+    /// with the same buffer geometry. A new owner, size, scale or transform
+    /// invalidates them. Unplaced windows conservatively include every mode.
+    pub(crate) fn window_dimensions(
+        &self,
+        record: &crate::inventory::WindowRecord,
+    ) -> Result<cua_driver_core::capture_runtime::NativeActionDimensions> {
+        let owner = record.require_exact()?;
+        ensure!(
+            record.key.generation == self.generation,
+            "window_identity_stale: layout is from another session"
+        );
+        let (width, height) = record
+            .size
+            .ok_or_else(|| anyhow::anyhow!("geometry_unavailable: unknown window content size"))?;
+        let mut hash = Sha256::new();
+        hash.update(b"cua-linux-window-v1");
+        hash.update(self.generation.to_le_bytes());
+        hash.update(record.key.id.to_le_bytes());
+        hash.update([record.provider as u8]);
+        hash.update(owner.pid.to_le_bytes());
+        hash.update(owner.start_time.to_le_bytes());
+        hash.update(width.to_le_bytes());
+        hash.update(height.to_le_bytes());
+        hash.update(record.content_offset.0.to_le_bytes());
+        hash.update(record.content_offset.1.to_le_bytes());
+        let mut modes: Vec<_> = self
+            .outputs
+            .iter()
+            .filter(|o| o.powered)
+            .filter(|o| {
+                record.placement.is_none_or(|r| {
+                    let a = &o.rect;
+                    i64::from(r.x) < i64::from(a.x) + i64::from(a.width)
+                        && i64::from(a.x) < i64::from(r.x) + i64::from(r.width)
+                        && i64::from(r.y) < i64::from(a.y) + i64::from(a.height)
+                        && i64::from(a.y) < i64::from(r.y) + i64::from(r.height)
+                })
+            })
+            .map(|o| (o.scale.to_bits(), o.transform))
+            .collect();
+        modes.sort_unstable();
+        modes.dedup();
+        for (scale, transform) in modes {
+            hash.update(scale.to_le_bytes());
+            hash.update(transform.to_le_bytes());
+        }
+        Ok(
+            cua_driver_core::capture_runtime::NativeActionDimensions::stamped(
+                width,
+                height,
+                FrameStamp::from_digest(hash.finalize().into()),
+            )?,
+        )
+    }
+
     pub(crate) fn desktop_stamp(&self) -> FrameStamp {
         FrameStamp::from_digest(self.revision)
     }
@@ -263,5 +319,47 @@ mod tests {
             }
             assert_ne!(layout(vec![changed, b.clone()]).desktop_stamp(), reference);
         }
+    }
+
+    #[test]
+    fn window_stamp_follows_content_across_moves_but_not_scale_transform_or_owner_changes() {
+        use crate::inventory::{Provider as Source, WindowRecord};
+        let mut w = WindowRecord::new(
+            session::current().generation,
+            Source::Sway,
+            crate::x11::WindowInfo {
+                xid: 8,
+                pid: Some(std::process::id()),
+                x: 5,
+                y: 10,
+                width: 70,
+                height: 50,
+                is_on_screen: true,
+                title: "name".into(),
+                app_name: "app".into(),
+                z_index: None,
+            },
+        );
+        let mut second = output("B", 100, 0);
+        let snapshot = layout(vec![output("A", 0, 0), second.clone()]);
+        let original = snapshot.window_dimensions(&w).unwrap();
+        w.placement.as_mut().unwrap().x = 115;
+        w.info.title = "new title".into();
+        assert_eq!(original, snapshot.window_dimensions(&w).unwrap());
+        second.transform = 2;
+        assert_ne!(
+            original,
+            layout(vec![second.clone()]).window_dimensions(&w).unwrap()
+        );
+        second.transform = 0;
+        second.scale = 2.0;
+        assert_ne!(
+            original,
+            layout(vec![second]).window_dimensions(&w).unwrap()
+        );
+        w.key.id += 1;
+        assert_ne!(original, snapshot.window_dimensions(&w).unwrap());
+        w.owner.as_mut().unwrap().start_time += 1;
+        assert!(snapshot.window_dimensions(&w).is_err());
     }
 }

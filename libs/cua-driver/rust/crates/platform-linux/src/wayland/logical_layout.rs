@@ -401,6 +401,13 @@ pub(crate) fn layout(kind: Compositor) -> anyhow::Result<LayoutSnapshot> {
         })
         .collect();
     let mut snapshot = LayoutSnapshot::new(provider, frame, metadata)?;
+    // Single-output protocol requests cannot describe a whole virtual
+    // desktop. Even a single rotated Sway output needs explicit orientation.
+    snapshot.composite = matches!(
+        kind,
+        Compositor::Sway | Compositor::Generic | Compositor::Injected
+    ) && (snapshot.frame.outputs.len() > 1
+        || snapshot.outputs.iter().any(|o| o.transform != 0));
     if observed == Compositor::KWin {
         snapshot.distorted = distorted_capture(&outputs, super::kwin_helper::support_information);
     }

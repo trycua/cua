@@ -105,8 +105,11 @@ pub struct AtspiNode {
     pub object_ref: Option<native::ObjectRef>,
 }
 
+pub(crate) mod grounding;
+
 #[derive(Default)]
 pub struct AtspiTreeResult {
+    pub(crate) grounding: Option<grounding::Grounding>,
     pub tree_markdown: String,
     pub nodes: Vec<AtspiNode>,
     /// Display-only rows of a native walk, unfiltered by `query`. Empty for
@@ -201,6 +204,7 @@ impl AtspiTreeResult {
             nodes: walked.nodes,
             observations: walked.observations,
             bounds: walked.bounds,
+            grounding: walked.grounding,
             trusted: true,
             degraded_reason: None,
             window_scoped: walked.window_scoped,
@@ -1040,6 +1044,7 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
         nodes,
         observations: vec![],
         bounds: vec![],
+        grounding: None,
         trusted: false,
         // Built by reading this exact window's X11 properties, so it describes
         // one window by construction — but `trusted: false` still bars it from
@@ -1137,6 +1142,7 @@ mod budget_tests {
             ],
             observations: Vec::new(),
             bounds: vec![(1, 10, 10, 50, 20)],
+            grounding: None,
             window_scoped: true,
             truncation,
             bounds_complete: false,

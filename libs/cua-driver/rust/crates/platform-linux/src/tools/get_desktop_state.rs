@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::routes::LinuxCapture as _;
 use async_trait::async_trait;
 use cua_driver_contract::GetDesktopStateInput;
 use cua_driver_core::{
@@ -57,16 +58,21 @@ impl Tool for GetDesktopStateTool {
             // reported) instead of being baked over the controls it reads.
             let layout = crate::layout::LayoutSnapshot::current()?;
             let frame = &layout.frame;
-            let ((native_png, coverage), overlay_capture) =
+            let (captured, overlay_capture) =
                 cursor_overlay::capture_exclusion::capture_excluding_overlays(
                     &crate::overlay_capture::OverlayExcluder,
                     |hidden| {
-                        let (png, coverage) = crate::capture::display_in(&layout)?;
+                        let mut captured =
+                            crate::routes::routes().capture_display(Some(&layout))?;
                         let (png, residual) =
-                            crate::overlay_capture::verify_hidden_capture(png, hidden);
-                        Ok::<_, anyhow::Error>(((png, coverage), residual))
+                            crate::overlay_capture::verify_hidden_capture(captured.png, hidden);
+                        captured.png = png;
+                        Ok::<_, anyhow::Error>((captured, residual))
                     },
                 )?;
+            let provenance = captured.evidence(&overlay_capture);
+            let coverage = captured.coverage;
+            let native_png = captured.png;
             let (screen_w, screen_h) = (frame.width, frame.height);
             let (png, shot_w, shot_h, _) =
                 normalize_desktop_capture_for_action_frame(native_png, screen_w, screen_h)?;
@@ -125,6 +131,7 @@ impl Tool for GetDesktopStateTool {
                 inventory,
                 capture_id,
                 overlay_capture,
+                provenance,
                 kwin_distorted,
                 coverage,
             ))
@@ -145,6 +152,7 @@ impl Tool for GetDesktopStateTool {
                 inventory,
                 capture_id,
                 overlay_capture,
+                provenance,
                 kwin_distorted,
                 coverage,
             ))) => {
@@ -166,7 +174,7 @@ impl Tool for GetDesktopStateTool {
                     "screenshot_mime_type": "image/png",
                     "inventory":inventory,"windows": windows.iter().map(|w|geometry.describe(w,window_record_json(w))).collect::<Vec<_>>(),
                     "capture_id": capture_id,
-                    "agent_overlay_capture": overlay_capture,
+                    "agent_overlay_capture": overlay_capture,"capture_provenance": provenance,
                 });
                 if (frame_scale - 1.0).abs() > 0.001 {
                     // Capped: the uncapped capture is the action frame.

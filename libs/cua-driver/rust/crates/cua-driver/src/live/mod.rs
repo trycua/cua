@@ -138,7 +138,13 @@ fn retry_walk_timeout(data: &Value, saved: Option<usize>, cold: Option<u64>) -> 
 // never on a partial list, a valid empty tree or an ambiguous image.
 fn transient_gap(images: &[ImageContent], data: &Value) -> bool {
     match images {
-        [] => data["screenshot_error"].is_string(),
+        [] => {
+            data["screenshot_error"].is_string()
+                || matches!(
+                    data["screenshot_error"]["code"].as_str(),
+                    Some("layout_changed" | "capture_unavailable")
+                )
+        }
         [image] if image.data_base64.len() <= MAX_FRAME_BYTES => empty_tree_timeout(data),
         _ => false,
     }
@@ -160,7 +166,19 @@ fn window_image(
         frame.data_base64.len() <= MAX_FRAME_BYTES,
         "oversized frame"
     );
-    Ok(json!({"type":"image","mimeType":frame.mime_type,"data":frame.data_base64}))
+    #[cfg(target_os = "linux")]
+    ensure!(
+        matches!(
+            data["capture_provenance"]["scope"].as_str(),
+            Some("exact_window" | "verified_crop")
+        ),
+        "no identified window capture"
+    );
+    let mut image = json!({"type":"image","mimeType":frame.mime_type,"data":frame.data_base64});
+    if let Some(proof) = data.get("capture_provenance") {
+        image["capture_provenance"] = proof.clone();
+    }
+    Ok(image)
 }
 
 fn text(s: impl AsRef<str>) -> Value {
@@ -1654,13 +1672,41 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn previews_never_substitute_a_display_or_an_unverified_crop() {
+        let shot = [ImageContent {
+            mime_type: "image/png".into(),
+            data_base64: "eA==".into(),
+        }];
+        for foreground in [true, false] {
+            for scope in ["display", "unknown", "verified_crop", "exact_window"] {
+                let state = json!({"capture_provenance":{"scope":scope}});
+                assert_eq!(
+                    window_image(5, &shot, &state, foreground).is_ok(),
+                    matches!(scope, "verified_crop" | "exact_window")
+                );
+            }
+            assert!(window_image(5, &shot, &json!({}), foreground).is_err());
+        }
+        assert!(!transient_gap(
+            &[],
+            &json!({"screenshot_error":{"code":"window_occluded"}})
+        ));
+        assert!(transient_gap(
+            &[],
+            &json!({"screenshot_error":{"code":"layout_changed"}})
+        ));
+    }
+
     #[test]
     fn screen_crops_need_foreground_and_never_bypass_a_modal() {
         let shot = [ImageContent {
             mime_type: "image/png".into(),
             data_base64: "eA==".into(),
         }];
-        let data = json!({"screenshot_composited":true});
+        let data =
+            json!({"screenshot_composited":true,"capture_provenance":{"scope":"verified_crop"}});
         assert_eq!(
             window_image(1, &shot, &data, false)
                 .unwrap_err()
@@ -1669,7 +1715,7 @@ mod tests {
         );
         assert_eq!(window_image(1, &shot, &data, true).unwrap()["data"], "eA==");
         for foreground in [true, false] {
-            let mut owner = json!({"window_enabled":false, "owned_windows":[{"window_id":2}]});
+            let mut owner = json!({"capture_provenance":{"scope":"exact_window"},"window_enabled":false, "owned_windows":[{"window_id":2}]});
             assert_eq!(
                 window_image(1, &shot, &owner, foreground)
                     .unwrap_err()
@@ -1679,7 +1725,7 @@ mod tests {
             owner["window_enabled"] = json!(true);
             assert!(window_image(1, &shot, &owner, foreground).is_ok());
             let data = json!({"dialogs":[{"modal":true, "transient_for":1}],
-                "screenshot_composited":foreground});
+                "screenshot_composited":foreground,"capture_provenance":{"scope":"verified_crop"}});
             assert_eq!(
                 window_image(1, &shot, &data, foreground)
                     .unwrap_err()

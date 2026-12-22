@@ -121,12 +121,17 @@ pub fn screenshot_for_recording(
                     cua_driver_core::recording::TARGET_UNAVAILABLE,
                 );
             };
-            let Ok(owner) = target.require_exact() else {
+            if target.require_exact().is_err() {
                 return ScreenshotCapture::unavailable("surface_identity_unproven");
-            };
-            match crate::routes::routes().capture_window(target.key.id, Some(owner.pid)) {
-                Ok(png) if target.refresh().is_ok() => ScreenshotCapture::captured(png),
-                _ => ScreenshotCapture::unavailable("surface_identity_unproven"),
+            }
+            match crate::routes::routes()
+                .capture_window(&target, None)
+                .and_then(|frame| frame.image.into_png())
+            {
+                Ok(png) => ScreenshotCapture::captured(png),
+                Err(error) => {
+                    ScreenshotCapture::unavailable(crate::capture::frame::refusal_code(&error))
+                }
             }
         },
     )

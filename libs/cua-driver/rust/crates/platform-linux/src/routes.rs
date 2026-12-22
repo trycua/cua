@@ -8,7 +8,12 @@
 use std::sync::Arc;
 
 use crate::session::{Backend, Compositor, LinuxSession};
-use cua_driver_core::image_utils::CapturedImage;
+#[cfg(target_os = "linux")]
+use crate::{
+    capture::frame::{DisplayFrame, WindowFrame},
+    inventory::WindowRecord,
+    layout::LayoutSnapshot,
+};
 
 /// What one route made of a call.
 pub(crate) enum Outcome<T> {
@@ -45,15 +50,14 @@ pub(crate) fn first_route<R: Copy, T>(
 }
 
 /// Screen and window capture.
+#[cfg(target_os = "linux")]
 pub(crate) trait LinuxCapture {
-    /// The whole desktop as PNG bytes.
-    fn capture_display(&self) -> anyhow::Result<Vec<u8>>;
-    /// One window. On Wayland, `pid` lets a compositor tie the
-    /// capture to the process that owns `xid`.
-    fn capture_window_image(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<CapturedImage>;
-    fn capture_window(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
-        self.capture_window_image(xid, pid)?.into_png()
-    }
+    fn capture_display(&self, layout: Option<&LayoutSnapshot>) -> anyhow::Result<DisplayFrame>;
+    fn capture_window(
+        &self,
+        target: &WindowRecord,
+        preview: Option<u32>,
+    ) -> anyhow::Result<WindowFrame>;
 }
 
 /// Keyboard input into the focused surface. The caller has already
@@ -210,7 +214,7 @@ pub(crate) fn window_routes(session: &LinuxSession) -> Vec<WindowRoute> {
         None => vec![X11],
         Some(Compositor::Niri) => vec![Niri],
         Some(Compositor::Hyprland) => vec![Hyprland],
-        Some(Compositor::KWin) => vec![KWin],
+        Some(Compositor::KWin) => vec![KWin, ExtToplevel],
         Some(Compositor::Mutter) => vec![GnomeHelper, ExtToplevel],
         Some(Compositor::Injected) => vec![CuaCompositor],
         Some(Compositor::Sway | Compositor::Umbriel) => vec![ExtToplevel, OutputCrop],
@@ -362,14 +366,15 @@ impl LinuxRoutes {
 
 #[cfg(target_os = "linux")]
 impl LinuxCapture for LinuxRoutes {
-    fn capture_display(&self) -> anyhow::Result<Vec<u8>> {
-        first_route("display capture", &self.display_capture, DisplayRoute::run)
+    fn capture_display(&self, layout: Option<&LayoutSnapshot>) -> anyhow::Result<DisplayFrame> {
+        DisplayFrame::read(&self.display_capture, layout)
     }
-
-    fn capture_window_image(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<CapturedImage> {
-        first_route("window capture", &self.window_capture, |route| {
-            route.run(xid, pid)
-        })
+    fn capture_window(
+        &self,
+        target: &WindowRecord,
+        preview: Option<u32>,
+    ) -> anyhow::Result<WindowFrame> {
+        WindowFrame::read(&self.window_capture, target, preview)
     }
 }
 

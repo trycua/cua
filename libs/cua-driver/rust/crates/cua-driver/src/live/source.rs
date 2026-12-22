@@ -61,7 +61,7 @@ impl Source {
         let pid = driver.target.pid;
         let (pulse, changes) = cua_driver_core::desktop_state::desktop().surface(window);
         #[cfg(target_os = "linux")]
-        if platform_linux::session::backend() == platform_linux::session::Backend::X11 {
+        if !platform_linux::session::is_wayland() {
             use anyhow::Context;
             use platform_linux::input::focus_guard::live::WindowWatch;
             let feed = WindowWatch::open(pid, window).await.context(

@@ -34,7 +34,6 @@ use cursor_overlay::{
     ScreenFrame,
 };
 use wayland_client::{
-    globals::{registry_queue_init, GlobalListContents},
     protocol::{
         wl_buffer::WlBuffer,
         wl_callback::{self, WlCallback},
@@ -62,6 +61,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 /// SetPressed) are forwarded as-is so the layer-shell overlay matches the
 /// X11 visual: bloom + animated arrow + click pulse + press ring.
 enum WlOverlayCmd {
+    Capture(HideForCapture),
     Cmd {
         key: CursorKey,
         cmd: OverlayCommand,
@@ -83,38 +83,91 @@ static TX: OnceLock<Sender<WlOverlayCmd>> = OnceLock::new();
 // lazy forwarding from bypassing --no-overlay before any window exists.
 static CONFIG_ENABLED: AtomicBool = AtomicBool::new(false);
 static CONFIG_TEMPLATE: OnceLock<CursorConfig> = OnceLock::new();
-static LAYER_SHELL_AVAILABLE: OnceLock<bool> = OnceLock::new();
+// A capture owns the release sender. Dropping it (also on unwind) lets
+// the renderer redraw. A late acknowledgement cannot authorize old pixels.
+struct HideForCapture {
+    hidden: Sender<()>,
+    released: Receiver<()>,
+    deadline: Instant,
+}
 
-struct LayerShellProbe;
-
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LayerShellProbe {
-    fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
+impl HideForCapture {
+    fn hold(self) {
+        if self.hidden.send(()).is_ok() {
+            let _ = self.released.recv_deadline(self.deadline);
+        }
     }
 }
 
-/// Probe once so a queued command is never mistaken for a usable layer-shell
-/// backend. This lets an older compositor helper remain a real fallback when
-/// the compositor does not advertise `zwlr_layer_shell_v1`.
+/// A verified crop must not contain the agent cursor. The renderer clears
+/// all painted outputs, synchronizes with the compositor and parks until
+/// this operation returns. No capture proceeds on a failed handshake.
+pub(crate) fn without_cursor<T>(read: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    if !CONFIG_ENABLED.load(Ordering::Acquire) && tx().is_none() {
+        return read();
+    }
+    if tx().is_none() && !ensure_started() {
+        anyhow::bail!("cannot exclude the Wayland agent overlay");
+    }
+    let owner = tx().ok_or_else(|| anyhow::anyhow!("Wayland overlay owner unavailable"))?;
+    let deadline = super::capture_deadline();
+    let acknowledge_by = deadline.min(Instant::now() + Duration::from_millis(750));
+    let (hidden, confirmation) = bounded(1);
+    let (release, released) = bounded(1);
+    owner
+        .send_deadline(
+            WlOverlayCmd::Capture(HideForCapture {
+                hidden,
+                released,
+                deadline,
+            }),
+            acknowledge_by,
+        )
+        .map_err(|_| anyhow::anyhow!("Wayland overlay hold unavailable"))?;
+    confirmation
+        .recv_deadline(acknowledge_by)
+        .map_err(|_| anyhow::anyhow!("Wayland overlay did not acknowledge exclusion"))?;
+    let result = read();
+    let finished = Instant::now();
+    drop(release);
+    anyhow::ensure!(
+        finished < deadline,
+        "Wayland overlay hold expired during capture"
+    );
+    result
+}
+
+struct LayerShellProbe(bool);
+
+use super::Answered;
+wayland_client::delegate_dispatch!(LayerShellProbe: [WlCallback: Answered] => Answered);
+wayland_client::delegate_dispatch!(OverlayState: [WlCallback: Answered] => Answered);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for LayerShellProbe {
+    fn event(
+        state: &mut Self,
+        _: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global { interface, .. } = event {
+            state.0 |= interface == "zwlr_layer_shell_v1";
+        }
+    }
+}
+
+/// A bounded registry observation on the current compositor connection.
 pub fn available() -> bool {
-    *LAYER_SHELL_AVAILABLE.get_or_init(|| {
-        let Ok(conn) = Connection::connect_to_env() else {
-            return false;
-        };
-        let Ok((globals, _queue)) = registry_queue_init::<LayerShellProbe>(&conn) else {
-            return false;
-        };
-        globals.contents().with_list(|list| {
-            list.iter()
-                .any(|global| global.interface == "zwlr_layer_shell_v1")
-        })
-    })
+    let deadline = crate::interaction::operation_deadline(super::ROUNDTRIP_TIMEOUT);
+    let Ok(conn) = super::connection_until(deadline) else {
+        return false;
+    };
+    let mut queue = conn.new_event_queue::<LayerShellProbe>();
+    conn.display().get_registry(&queue.handle(), ());
+    let mut probe = LayerShellProbe(false);
+    super::bounded_roundtrip(&conn, &mut queue, &mut probe, deadline).is_ok() && probe.0
 }
 
 pub fn set_config(config: CursorConfig) {
@@ -822,6 +875,7 @@ fn wait_for_renderer_command(
 ) -> Option<WlOverlayCmd> {
     while let Ok(command) = rx.recv() {
         match command {
+            WlOverlayCmd::Capture(hold) => hold.hold(),
             WlOverlayCmd::Shutdown => return None,
             WlOverlayCmd::MoveAndWait { key, x, y, arrival } => {
                 if arrival.is_pending() {
@@ -858,12 +912,17 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
     };
 
     dbg("connecting after positioned cursor command");
-    let conn = Connection::connect_to_env()?;
+    let conn = super::connection_until(Instant::now() + super::ROUNDTRIP_TIMEOUT)?;
     let mut queue = conn.new_event_queue::<OverlayState>();
     let qh = queue.handle();
     let _registry = conn.display().get_registry(&qh, ());
 
-    queue.roundtrip(&mut state)?;
+    super::bounded_roundtrip(
+        &conn,
+        &mut queue,
+        &mut state,
+        Instant::now() + super::ROUNDTRIP_TIMEOUT,
+    )?;
 
     state
         .compositor
@@ -887,7 +946,12 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
     // Give every enabled output a chance to configure. Disabled outputs may
     // stay advertised without configuring and are excluded from selection.
     for _ in 0..10 {
-        queue.roundtrip(&mut state)?;
+        super::bounded_roundtrip(
+            &conn,
+            &mut queue,
+            &mut state,
+            Instant::now() + super::ROUNDTRIP_TIMEOUT,
+        )?;
         ensure_output_resources(&mut state, &qh);
         if state
             .outputs
@@ -915,7 +979,12 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
     // output now, before entering the demand-driven loop; a cursor already
     // selected on an output can share this same first frame.
     redraw(&mut state, &shm, &qh)?;
-    queue.roundtrip(&mut state)?;
+    super::bounded_roundtrip(
+        &conn,
+        &mut queue,
+        &mut state,
+        Instant::now() + super::ROUNDTRIP_TIMEOUT,
+    )?;
 
     // Demand-driven main loop. Stable cursors perform only a cheap Wayland
     // maintenance roundtrip once per second so output topology changes are
@@ -951,6 +1020,20 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
         loop {
             let received = pending.take().map(Ok).unwrap_or_else(|| rx.try_recv());
             match received {
+                Ok(WlOverlayCmd::Capture(hold)) => {
+                    if Instant::now() >= hold.deadline {
+                        continue;
+                    }
+                    // Redraw the previously painted outputs fully transparent.
+                    // Keep the cursor states and in-flight arrivals intact.
+                    let cursors = std::mem::take(&mut state.render.cursors);
+                    let cleared = redraw(&mut state, &shm, &qh);
+                    state.render.cursors = cursors;
+                    cleared?;
+                    super::bounded_roundtrip(&conn, &mut queue, &mut state, hold.deadline)?;
+                    hold.hold();
+                    dirty = true;
+                }
                 Ok(WlOverlayCmd::Shutdown) => {
                     shutdown = true;
                     break;
@@ -1049,7 +1132,12 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
 
                     let topology_was_dirty = state.topology_dirty;
                     state.topology_dirty = false;
-                    queue.roundtrip(&mut state)?;
+                    super::bounded_roundtrip(
+                        &conn,
+                        &mut queue,
+                        &mut state,
+                        Instant::now() + super::ROUNDTRIP_TIMEOUT,
+                    )?;
                     ensure_output_resources(&mut state, &qh);
                     dirty |= topology_was_dirty || state.topology_dirty;
                     state.topology_dirty = false;
@@ -1062,7 +1150,12 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
             // Flush the committed frame and dispatch wl_buffer.release before
             // parking. The buffer map remains authoritative until release, so
             // no mmap/fd can be reclaimed while the compositor still uses it.
-            queue.roundtrip(&mut state)?;
+            super::bounded_roundtrip(
+                &conn,
+                &mut queue,
+                &mut state,
+                Instant::now() + super::ROUNDTRIP_TIMEOUT,
+            )?;
         }
         // Report arrivals only once the frame at the target is committed, so
         // a pointer action lands after the viewer saw the glide end (the X11
@@ -1076,7 +1169,12 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
     for output in state.outputs.values_mut() {
         output.destroy_surfaces();
     }
-    queue.roundtrip(&mut state)?;
+    super::bounded_roundtrip(
+        &conn,
+        &mut queue,
+        &mut state,
+        Instant::now() + super::ROUNDTRIP_TIMEOUT,
+    )?;
     Ok(())
 }
 
@@ -2770,5 +2868,28 @@ mod click_arrival_tests {
     async fn disabled_overlay_skips_arrival_and_allows_input() {
         CONFIG_ENABLED.store(false, Ordering::Release);
         animate_and_wait("agent".into(), 10.0, 20.0).await.unwrap();
+    }
+
+    #[test]
+    fn capture_hold_acknowledges_and_releases_without_starting_a_renderer() {
+        let (hidden, confirmation) = bounded(1);
+        let (release, released) = bounded(1);
+        let (tx, rx) = bounded(2);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        tx.send(WlOverlayCmd::Capture(HideForCapture {
+            hidden,
+            released,
+            deadline,
+        }))
+        .unwrap();
+        tx.send(WlOverlayCmd::Shutdown).unwrap();
+        let owner = std::thread::spawn(move || {
+            let mut state = OverlayState::new(CursorConfig::default());
+            assert!(wait_for_renderer_command(&rx, &mut state).is_none());
+        });
+        confirmation.recv_deadline(deadline).unwrap();
+        assert!(!owner.is_finished());
+        drop(release);
+        owner.join().unwrap();
     }
 }

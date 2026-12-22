@@ -207,6 +207,25 @@ pub(crate) fn pid_on_screen_windows_any_layer(pid: i32) -> Vec<WindowInfo> {
     .windows
 }
 
+/// Whether `pid` currently owns at least one on-screen normal window or modal
+/// panel larger than 1×1 pt, matching `list_windows({"on_screen_only": true})`
+/// without querying Spaces or normalizing stacking order.
+pub(crate) fn pid_has_on_screen_window(pid: i32) -> bool {
+    let windows =
+        descriptions(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements);
+    has_listed_on_screen_window(&windows, pid)
+}
+
+fn has_listed_on_screen_window(windows: &[WindowDescription], pid: i32) -> bool {
+    windows.iter().any(|window| {
+        window.pid == pid
+            && window.is_on_screen
+            && LayerFilter::ZeroAndModalPanels.admits(window)
+            && window.bounds.width > 1.0
+            && window.bounds.height > 1.0
+    })
+}
+
 /// On-screen windows of every app on every layer, front to back, without the
 /// Space snapshot. Use this, not [`all_windows_any_layer`], to compare two
 /// apps' window order: the all-windows list (off-screen windows included) did
@@ -2393,5 +2412,46 @@ mod tests {
             panel_key_recipient_in(&[frame, service], 800, 1253, |pid| pid == 900),
             Some(900)
         );
+    }
+
+    #[test]
+    fn has_listed_on_screen_window_ignores_offscreen_helpers_and_non_panel_layers() {
+        let desc = |pid, layer, is_on_screen, alpha, width, height| WindowDescription {
+            window_id: 1,
+            pid,
+            app_name: "TextEdit".into(),
+            title: String::new(),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            },
+            layer,
+            is_on_screen,
+            alpha,
+        };
+
+        // Off-screen 500x500 helper (#4525), 1x1 shim, transparent modal layer,
+        // status-bar layer, and another pid's window do not count as visible.
+        assert!(!has_listed_on_screen_window(
+            &[
+                desc(100, 0, false, 1.0, 500.0, 500.0),
+                desc(100, 0, true, 1.0, 1.0, 1.0),
+                desc(100, MODAL_PANEL_LAYER, true, 0.0, 400.0, 300.0),
+                desc(100, MODAL_PANEL_LAYER, true, 1.0, 20.0, 20.0),
+                desc(100, 25, true, 1.0, 100.0, 24.0),
+                desc(200, 0, true, 1.0, 586.0, 488.0),
+            ],
+            100,
+        ));
+        assert!(has_listed_on_screen_window(
+            &[desc(100, 0, true, 1.0, 586.0, 488.0)],
+            100,
+        ));
+        assert!(has_listed_on_screen_window(
+            &[desc(100, MODAL_PANEL_LAYER, true, 1.0, 400.0, 300.0)],
+            100,
+        ));
     }
 }

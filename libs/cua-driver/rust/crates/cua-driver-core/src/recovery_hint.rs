@@ -1122,8 +1122,12 @@ fn effect_hint(c: &Ctx, effect: &str) -> Option<RecoveryHint> {
              moved, start the press inside the item (pixels of the latest screenshot) or use a Move \
              control or menu instead."
         }
-        ("type_text", _) => {
+        ("type_text", false) => {
             "The text was delivered but not read back. Read the field before typing again, or it may be \
+             duplicated."
+        }
+        ("type_text", true) => {
+            "The text probably did not land. Read the field before retrying, or it may be \
              duplicated."
         }
         ("press_key" | "hotkey", _) => {

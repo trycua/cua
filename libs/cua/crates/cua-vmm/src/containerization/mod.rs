@@ -519,7 +519,9 @@ impl ContainerizationRuntime {
         };
         let ep = Self::endpoints_of(&c);
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        crate::probe::wait_all(name, &ep, probes, left).await?;
+        crate::probe::wait_all(name, &ep, probes, left)
+            .await
+            .map_err(|e| e.with_timeout(timeout))?;
         Ok(Self::instance(&c, name))
     }
 

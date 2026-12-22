@@ -19,6 +19,7 @@ pub mod native;
 pub mod snapshot;
 pub use native::ensure_listener_active;
 pub use native::InputMayHaveLanded;
+pub(crate) use native::WrittenEditable;
 pub use snapshot::Snapshots;
 
 /// Whether `error` reports AT-SPI input that was sent and may have taken
@@ -702,6 +703,12 @@ pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
     native::type_into_editable(pid, text)
 }
 
+/// Like [`type_into_editable`], returning the exact accessible written and its
+/// pre-write snapshot so the caller can read it back and verify the insert.
+pub(crate) fn type_into_editable_target(pid: u32, text: &str) -> Result<WrittenEditable> {
+    native::type_into_editable_target(pid, text)
+}
+
 /// Set the text value of element `idx` within pid's app tree via AT-SPI.
 /// Tries `EditableText.set_text_contents(value)` first, then
 /// `Value.set_current_value(float)`.
@@ -742,6 +749,12 @@ pub(crate) fn no_such_option(value: &str, options: &[String]) -> anyhow::Error {
 /// editable element (so the caller can fall back), Err on an AT-SPI failure.
 pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
     native::insert_text(pid, text)
+}
+
+/// Like [`insert_text`], returning the exact accessible written and its
+/// pre-write snapshot so the caller can read it back and verify the insert.
+pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenEditable>> {
+    native::insert_text_target(pid, text)
 }
 
 /// Classify what holds keyboard focus so `type_text` can target the focused
@@ -880,10 +893,28 @@ pub fn focus_token(pid: u32, token: &TokenElement) -> Result<bool> {
 
 /// Type into the token's editable.
 pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()> {
+    type_into_token_target(pid, token, text).map(drop)
+}
+
+/// Like [`type_into_token`], returning the exact accessible written (including
+/// when `token` re-resolved by index) and its pre-write snapshot for read-back.
+pub(crate) fn type_into_token_target(
+    pid: u32,
+    token: &TokenElement,
+    text: &str,
+) -> Result<WrittenEditable> {
     token.act(
-        |object| native::type_into_editable_ref(object, text),
-        |idx| native::type_into_editable_at(pid, idx, text),
+        |object| native::type_into_editable_ref_target(object, text),
+        |idx| native::type_into_editable_at_target(pid, idx, text),
     )
+}
+
+/// Poll the written accessible briefly and classify whether `text` landed.
+pub(crate) fn verify_typed(
+    written: &WrittenEditable,
+    text: &str,
+) -> crate::type_text_readback::ReadbackVerdict {
+    native::verify_typed_ref(&written.object_ref, text, &written.before)
 }
 
 /// [`set_value`] on the token's element. `Err` messages starting with

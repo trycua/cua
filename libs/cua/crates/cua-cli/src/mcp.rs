@@ -1456,7 +1456,7 @@ impl Server {
                             "sandbox_pool_create needs an image".into(),
                         ));
                     }
-                    let (img, os) = sandbox::resolve_image(image, None)?;
+                    let (img, os) = sandbox::resolve_image_os(image, None)?;
                     let text =
                         |k: &str| a[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
                     let options = cua_sdk::PoolCreateOptions {
@@ -1544,7 +1544,7 @@ impl Server {
                     if let Some(p) = pool {
                         o.pool = Some(p.into());
                     } else {
-                        let (img, os) = sandbox::resolve_image(&image, None)?;
+                        let (img, os) = sandbox::resolve_image_os(&image, None)?;
                         o.image = img;
                         o.os = os;
                     }

@@ -355,8 +355,7 @@ pub struct CdpConnection {
 
 impl Drop for CdpConnection {
     fn drop(&mut self) {
-        self.reader.abort();
-        self.demux.close();
+        self.close();
     }
 }
 
@@ -426,6 +425,12 @@ impl CdpConnection {
     /// never recovers; the pool redials.
     pub fn is_closed(&self) -> bool {
         self.demux.closed.load(Ordering::SeqCst)
+    }
+
+    /// Abort the reader task and fail any pending callers immediately.
+    pub(crate) fn close(&self) {
+        self.reader.abort();
+        self.demux.close();
     }
 
     /// Subscribe to unsolicited CDP events. Delivery is in socket
@@ -964,13 +969,34 @@ impl CdpPool {
     /// Drop a (likely dead) unrestricted connection so the next call
     /// redials. Grant-owned sockets are never evicted by the legacy route.
     pub async fn evict(&self, ws_url: &str) {
-        let mut conns = self.inner.conns.lock().await;
-        if conns
-            .get(ws_url)
-            .is_some_and(|entry| entry.shared.is_none())
-        {
-            conns.remove(ws_url);
+        let removed = {
+            let mut conns = self.inner.conns.lock().await;
+            remove_unrestricted(&mut conns, ws_url)
+        };
+        if let Some(entry) = removed {
+            entry.conn.close();
         }
+    }
+
+    /// Synchronously drop and close a cached unrestricted connection when the
+    /// pool lock is uncontended. Returns `true` when the pool was inspected, or
+    /// `false` if the lock was held and callers should schedule [`Self::evict`].
+    pub(crate) fn try_evict(&self, ws_url: &str) -> bool {
+        let removed = {
+            let Ok(mut conns) = self.inner.conns.try_lock() else {
+                return false;
+            };
+            remove_unrestricted(&mut conns, ws_url)
+        };
+        if let Some(entry) = removed {
+            entry.conn.close();
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) async fn lock_for_test(&self) -> TestPoolLock<'_> {
+        TestPoolLock(self.inner.conns.lock().await)
     }
 
     /// Release grant `generation`'s hold on the socket for `ws_url`, closing
@@ -1017,6 +1043,22 @@ impl CdpPool {
 impl Default for CdpPool {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestPoolLock<'a>(
+    #[allow(dead_code)] tokio::sync::MutexGuard<'a, HashMap<String, PoolEntry>>,
+);
+
+fn remove_unrestricted(conns: &mut HashMap<String, PoolEntry>, ws_url: &str) -> Option<PoolEntry> {
+    if conns
+        .get(ws_url)
+        .is_some_and(|entry| entry.shared.is_none())
+    {
+        conns.remove(ws_url)
+    } else {
+        None
     }
 }
 
@@ -1741,6 +1783,44 @@ mod tests {
             "pool must redial a closed connection"
         );
         second.call(None, "Ping.pong", json!({})).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn try_evict_closes_unrestricted_entry_respects_contention_and_keeps_shared() {
+        let server = MockCdpServer::start(StdArc::new(|_| MockReply::ok(json!({})))).await;
+        let url = server.ws_url();
+        let pool = CdpPool::new();
+        let conn = pool.get(&url).await.unwrap();
+        let weak = StdArc::downgrade(&conn);
+
+        let guard = pool.lock_for_test().await;
+        assert!(
+            !pool.try_evict(&url),
+            "try_evict must report contention while the pool lock is held"
+        );
+        assert!(!conn.is_closed());
+        drop(guard);
+
+        assert!(pool.try_evict(&url));
+        assert!(
+            conn.is_closed(),
+            "eviction must close the removed connection"
+        );
+        drop(conn);
+        assert!(
+            weak.upgrade().is_none(),
+            "evicted connection must leave the pool immediately"
+        );
+
+        let shared = pool.claim_existing(&url, 1).await.unwrap();
+        assert!(pool.try_evict(&url));
+        assert!(
+            !shared.is_closed(),
+            "try_evict must never evict a grant-owned shared socket"
+        );
+        let retained = pool.get_existing(&url, 1).await.unwrap();
+        assert!(StdArc::ptr_eq(&shared, &retained));
+        pool.release_existing(&url, 1).await;
     }
 
     /// Live check against a real Chrome whose remote debugging was allowed in

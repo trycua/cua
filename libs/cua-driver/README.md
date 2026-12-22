@@ -77,6 +77,10 @@ enabled and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
 `WAYLAND_DISPLAY`. An explicit socket takes precedence. The driver verifies
 that both sockets belong to the same compositor before using niri IPC.
 
+Once the driver recognizes niri, `list_windows` reports an error if it cannot
+read the window list over IPC. A successful response with `windows: []` means
+the desktop is empty or no windows matched the filters.
+
 ## Permission modes
 
 `standard` is the promptless default for normal automation. `bounded` admits

@@ -85,6 +85,16 @@ class Routing(unittest.TestCase):
         self.assertIn("sdk-bindings", got)
         self.assertIn("spaces-app-bindings", got)
 
+    def test_sdk_node_runtime_inputs_run_lockfile_check(self):
+        for path in (
+            "libs/cua/scripts/build-node-runtime.mjs",
+            "libs/cua/scripts/node-runtime-Cargo.lock",
+            "libs/cua/typescript/package.json",
+            "libs/cua/typescript/package-lock.json",
+        ):
+            self.assertIn("sdk-node-runtime-lock", ids([path]), path)
+        self.assertNotIn("sdk-node-runtime-lock", ids(["libs/cua/scripts/README.md"]))
+
     def test_spaces_crate_runs_the_contract_check(self):
         self.assertIn("spaces-contract", ids(["libs/cua/crates/cua-spaces/src/spaces.rs"], crate_hits={"cua-spaces"}))
         self.assertNotIn("spaces-contract", ids(["libs/cua/crates/cua-image/src/manifest.rs"]))

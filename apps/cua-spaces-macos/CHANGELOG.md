@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.43.7](https://github.com/trycua/cua/compare/cua-spaces-v0.43.6...cua-spaces-v0.43.7) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** clear npm/pnpm Medium Dependabot alerts ([#10009](https://github.com/trycua/cua/issues/10009)) ([6b0b9b7](https://github.com/trycua/cua/commit/6b0b9b7de168379b3b95150e529f35c3ab7534d0)), closes [#9781](https://github.com/trycua/cua/issues/9781)
+
+## [0.43.6](https://github.com/trycua/cua/compare/cua-spaces-v0.43.5...cua-spaces-v0.43.6) (2026-12-22)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.33.2 in Cua Spaces ([#10002](https://github.com/trycua/cua/issues/10002)) ([b200618](https://github.com/trycua/cua/commit/b2006189ff7c2ce16ce3309204165e6b8417b542))
+
+## [0.43.5](https://github.com/trycua/cua/compare/cua-spaces-v0.43.4...cua-spaces-v0.43.5) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-host:** guard unix mode assertions in host unit test for Windows ([#10003](https://github.com/trycua/cua/issues/10003)) ([ab545e4](https://github.com/trycua/cua/commit/ab545e446afd923f2c56ad902bacadb2a3cff0cf))
+
+## [0.43.4](https://github.com/trycua/cua/compare/cua-spaces-v0.43.3...cua-spaces-v0.43.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-host:** confirm Windows service restarts with verified-PID exit wait and rollback ([#9993](https://github.com/trycua/cua/issues/9993)) ([2c41069](https://github.com/trycua/cua/commit/2c410692fd7d2a09386de85d80a9337214782429))
+
+## [0.43.3](https://github.com/trycua/cua/compare/cua-spaces-v0.43.2...cua-spaces-v0.43.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.33.1 in Cua Spaces ([#9975](https://github.com/trycua/cua/issues/9975)) ([3c180e4](https://github.com/trycua/cua/commit/3c180e4e311181d10494131c723df0de74c2df5c))
+
+## [0.43.2](https://github.com/trycua/cua/compare/cua-spaces-v0.43.1...cua-spaces-v0.43.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* **cua:** retire cua-agent package and remove workspace dependencies ([#9806](https://github.com/trycua/cua/issues/9806)) ([8efbf70](https://github.com/trycua/cua/commit/8efbf7065cc2f3a302331cc053cd9aebbef1e4c7))
+* **security:** upgrade http-cache-semantics to &gt;=4.3.0 (GHSA-f27v-pv5m-c5g6) ([#9966](https://github.com/trycua/cua/issues/9966)) ([8539d17](https://github.com/trycua/cua/commit/8539d176f2c516a5fea5a45fe752d6295a432124))
+
+## [0.43.1](https://github.com/trycua/cua/compare/cua-spaces-v0.43.0...cua-spaces-v0.43.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.33.0 in Cua Spaces ([#9910](https://github.com/trycua/cua/issues/9910)) ([3873a99](https://github.com/trycua/cua/commit/3873a995209c1c13786c5ea702c26e5fd37fb67d))
+
 ## [0.43.0](https://github.com/trycua/cua/compare/cua-spaces-v0.42.0...cua-spaces-v0.43.0) (2026-12-21)
 
 

@@ -435,6 +435,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
+          # Full history: the branch guard needs a merge base between origin/main
+          # and the bound branch even after main advances past the branch.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Raise cua-sandbox's cua-driver bound for an open Driver release
@@ -512,13 +515,34 @@ jobs:
             git push "$REMOTE" "HEAD:refs/heads/$BOUND_BRANCH"
             HEAD_SHA=$(git rev-parse HEAD)
           fi
-          PR=$(gh pr list --state open --base main --head "$BOUND_BRANCH" \
-            --json number --jq '.[0].number // empty')
+          # The branch is unprotected, so a path-scoped diff cannot show a commit that
+          # touched other files. Check every commit and the whole branch, and refuse
+          # to enable auto-merge on anything the sync did not produce.
+          # Fork PRs can reuse the branch name, so the lookup is filtered server side
+          # to heads owned by this repository (owner:branch); a pile of fork PRs
+          # cannot page the same-repository PR out of the result.
+          same_repo_pr() {
+            gh api "repos/$REPO/pulls?state=open&base=main&head=${REPO%/*}:$BOUND_BRANCH&per_page=100" \
+              --jq '.[0].number // empty'
+          }
+          if ! python3 -I .github/scripts/verify_cua_sandbox_driver_bound_branch.py \
+            --base origin/main --head "$HEAD_SHA" --expected HEAD; then
+            # Never leave auto-merge armed on a branch that failed the guard.
+            OPEN_PR=$(same_repo_pr || true)
+            if [[ -n "$OPEN_PR" ]]; then
+              gh pr merge "$OPEN_PR" --disable-auto || true
+            fi
+            exit 1
+          fi
+          PR=$(same_repo_pr)
           if [[ -z "$PR" ]]; then
             gh pr create --base main --head "$BOUND_BRANCH" --title "$TITLE" --body \
               "Cua Driver $DRIVER_VERSION is about to release, and cua-sandbox's \`driver\` extra stops below the next minor, so \`pip install cua-sandbox[driver]\` would stay on the old Driver. This raises the upper bound to the next minor everywhere it is recorded. Opened by the release workflow (.github/scripts/sync_cua_sandbox_driver_bound.py); the cua-driver contract clients CI gates it, and it merges on green."
-            PR=$(gh pr list --state open --base main --head "$BOUND_BRANCH" \
-              --json number --jq '.[0].number')
+            PR=$(same_repo_pr)
+          fi
+          if [[ -z "$PR" ]]; then
+            echo "::error::No open same-repository PR for $BOUND_BRANCH"
+            exit 1
           fi
           # Re-enabled on every run, so a run that died before this line heals.
           # With a merge queue on main the queue sets the method and gh refuses --squash.

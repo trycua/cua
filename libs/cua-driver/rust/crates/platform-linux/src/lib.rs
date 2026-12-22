@@ -74,6 +74,8 @@ pub mod a11y;
 
 #[cfg(target_os = "linux")]
 pub mod recording_hooks;
+#[cfg(target_os = "linux")]
+pub mod security_prompt;
 
 #[cfg(target_os = "linux")]
 pub mod video_wayland;
@@ -130,6 +132,13 @@ pub(crate) mod test_env {
     use std::sync::{Mutex, MutexGuard};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static X11_FOCUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Serialize live-X11 unit tests that share the process `DISPLAY` and
+    /// mutate input focus, window mapping, or root EWMH properties.
+    pub(crate) fn x11_focus_lock() -> &'static tokio::sync::Mutex<()> {
+        &X11_FOCUS_LOCK
+    }
 
     pub(crate) struct DisplayOverride {
         display: Option<OsString>,

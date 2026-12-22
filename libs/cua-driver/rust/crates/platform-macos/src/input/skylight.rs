@@ -456,6 +456,25 @@ type GetWindowOwnerFn = unsafe extern "C" fn(u32, u32, *mut u32) -> i32;
 /// `OSStatus SLSGetConnectionPSN(uint32_t cid, void *psn)`
 type GetConnectionPSNFn = unsafe extern "C" fn(u32, *mut c_void) -> i32;
 
+/// `CGError SLSFindWindowAndOwner(uint32_t cid, uint32_t filter_window,
+/// int32_t order_op, uint32_t zero, const CGPoint *screen_point,
+/// CGPoint *window_point, uint32_t *out_window, uint32_t *out_cid)`
+///
+/// WindowServer's mouse hit-test backing
+/// `+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:]`. Works off
+/// the main thread without `NSApp` and takes CoreGraphics global points
+/// (top-left origin, y-down).
+type FindWindowAndOwnerFn = unsafe extern "C" fn(
+    u32,
+    u32,
+    i32,
+    u32,
+    *const core_graphics::geometry::CGPoint,
+    *mut core_graphics::geometry::CGPoint,
+    *mut u32,
+    *mut u32,
+) -> i32;
+
 // ── WindowServer connection health (CUA-1777) ───────────────────────────────
 
 /// `SLPSPostEventRecordTo` result for "invalid connection". The daemon gets it
@@ -630,6 +649,15 @@ fn get_window_owner_fn() -> Option<GetWindowOwnerFn> {
 fn get_connection_psn_fn() -> Option<GetConnectionPSNFn> {
     static SYM: OnceLock<Option<GetConnectionPSNFn>> = OnceLock::new();
     *SYM.get_or_init(|| find_sym(b"SLSGetConnectionPSN\0").map(|p| unsafe { as_fn(p) }))
+}
+
+fn find_window_and_owner_fn() -> Option<FindWindowAndOwnerFn> {
+    static SYM: OnceLock<Option<FindWindowAndOwnerFn>> = OnceLock::new();
+    *SYM.get_or_init(|| {
+        find_sym(b"SLSFindWindowAndOwner\0")
+            .or_else(|| find_sym(b"CGSFindWindowAndOwner\0"))
+            .map(|p| unsafe { as_fn(p) })
+    })
 }
 
 fn post_event_record_to_fn() -> Option<PostEventRecordToFn> {
@@ -816,6 +844,51 @@ pub(super) fn set_integer_field(event_ptr: *mut c_void, field: u32, value: i64) 
 /// Return the Skylight main connection ID for the current process.
 pub fn main_connection_id() -> Option<u32> {
     connection_id_fn().map(|f| unsafe { f() })
+}
+
+fn find_window_order_op(below_window: u32) -> i32 {
+    // kCGSOrderBelow (-1) searches strictly below `below_window`;
+    // kCGSOrderAbove (1) with window 0 searches from the frontmost window.
+    if below_window == 0 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Frontmost mouse-receiving window at CoreGraphics global point `(x, y)`
+/// strictly below `below_window` (or from the front when `below_window == 0`),
+/// skipping click-through windows.
+///
+/// Used when AppKit's public `windowNumberAtPoint:belowWindowWithWindowNumber:`
+/// cannot run (for example `--no-overlay`, `mcp --live`, direct CLI/MCP, or SDK
+/// embedders without `NSApp` or a pumped main queue). Returns `None` on
+/// non-finite coordinates, missing SPI/connection, error status, or no hit.
+pub(crate) fn window_at_point_below(x: f64, y: f64, below_window: u32) -> Option<u32> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let cid = main_connection_id().filter(|&id| id != 0)?;
+    let find = find_window_and_owner_fn()?;
+    let screen_point = core_graphics::geometry::CGPoint::new(x, y);
+    let mut window_point = core_graphics::geometry::CGPoint::new(0.0, 0.0);
+    let mut out_window: u32 = 0;
+    let mut out_owner: u32 = 0;
+    // SAFETY: all pointers reference valid initialized stack locals matching
+    // SkyLight's `SLSFindWindowAndOwner` ABI.
+    let status = unsafe {
+        find(
+            cid,
+            below_window,
+            find_window_order_op(below_window),
+            0,
+            &screen_point,
+            &mut window_point,
+            &mut out_window,
+            &mut out_owner,
+        )
+    };
+    (status == 0 && out_window != 0).then_some(out_window)
 }
 
 /// WindowServer's parent window of `window_id`, when it has one.
@@ -2034,6 +2107,18 @@ mod tests {
         assert!(!preserves_exact_existing_focus(
             true, target, target, None, 42
         ));
+    }
+
+    #[test]
+    fn window_at_point_below_rejects_non_finite_coordinates_and_picks_order_op() {
+        assert_eq!(super::find_window_order_op(0), 1);
+        assert_eq!(super::find_window_order_op(42), -1);
+        assert_eq!(super::window_at_point_below(f64::NAN, 0.0, 0), None);
+        assert_eq!(super::window_at_point_below(0.0, f64::INFINITY, 0), None);
+        assert_eq!(
+            super::window_at_point_below(f64::NEG_INFINITY, 0.0, 42),
+            None
+        );
     }
 }
 

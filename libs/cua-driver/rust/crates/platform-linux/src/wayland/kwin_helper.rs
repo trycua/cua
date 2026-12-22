@@ -74,28 +74,50 @@ pub fn active_layout() -> Option<u32> {
     parse_first_u32(&reply)
 }
 
+static HELPER_RECOGNIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn window_infos_from_kwin(windows: Vec<KwinWindow>) -> Vec<WindowInfo> {
+    windows
+        .into_iter()
+        .map(|window| WindowInfo {
+            xid: window.token,
+            pid: Some(window.pid),
+            app_name: window.app_name,
+            title: window.title,
+            is_on_screen: !window.minimized && window.width > 0 && window.height > 0,
+            z_index: Some(window.stacking),
+            x: window.x,
+            y: window.y,
+            width: window.width,
+            height: window.height,
+        })
+        .collect()
+}
+
+/// Fallible KWin window enumeration via the verified target helper effect.
+///
+/// Returns `Ok(None)` when the helper has not been observed on this session.
+/// Returns `Err` when a verified helper is owned and `GetWindows` fails, or
+/// when a previously verified helper becomes unreachable.
+pub fn list_window_infos_checked() -> anyhow::Result<Option<Vec<WindowInfo>>> {
+    let Some(owner) = helper_owner() else {
+        if HELPER_RECOGNIZED.get().is_some() {
+            anyhow::bail!("KWin helper became unavailable");
+        }
+        return Ok(None);
+    };
+    let _ = HELPER_RECOGNIZED.set(());
+    let windows = snapshot_for_owner(&owner)
+        .ok_or_else(|| anyhow::anyhow!("KWin helper GetWindows call failed"))?;
+    Ok(Some(window_infos_from_kwin(windows)))
+}
+
 pub fn list_windows() -> Option<Vec<KwinWindow>> {
     snapshot_for_owner(&helper_owner()?)
 }
 
 pub fn list_window_infos() -> Option<Vec<WindowInfo>> {
-    Some(
-        list_windows()?
-            .into_iter()
-            .map(|window| WindowInfo {
-                xid: window.token,
-                pid: Some(window.pid),
-                app_name: window.app_name,
-                title: window.title,
-                is_on_screen: !window.minimized && window.width > 0 && window.height > 0,
-                z_index: Some(window.stacking),
-                x: window.x,
-                y: window.y,
-                width: window.width,
-                height: window.height,
-            })
-            .collect(),
-    )
+    list_window_infos_checked().ok().flatten()
 }
 
 pub fn trusted_window_for_id(pid: u32, token: u64) -> Option<KwinWindow> {

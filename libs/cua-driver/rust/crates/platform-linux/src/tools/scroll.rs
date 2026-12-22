@@ -158,6 +158,30 @@ pub struct ScrollTool {
     pub(crate) state: Arc<ToolState>,
 }
 
+fn parse_scroll_by(args: &Value) -> Result<cua_driver_contract::ScrollBy, ToolResult> {
+    serde_json::from_value::<cua_driver_contract::ScrollBy>(
+        args.get("by").cloned().unwrap_or(json!("line")),
+    )
+    .map_err(|error| ToolResult::error(format!("Invalid scroll by: {error}")))
+}
+
+impl ScrollTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        if args.opt_str("scope").as_deref() == Some("desktop")
+            && args.get("pid").is_none()
+            && args.get("window_id").is_none()
+        {
+            parse_typed_projection::<ScrollInput>("scroll", args)?;
+            return Ok(());
+        }
+        let pid = args.require_u32("pid")?;
+        args.require_str("direction")?;
+        parse_scroll_by(args)?;
+        self.state.snapshots.resolve(pid as i32, args)?;
+        Ok(())
+    }
+}
+
 fn atspi_scroll_result(progress: crate::atspi::ScrollProgress, foreground: bool) -> ToolResult {
     use cua_driver_core::action_record::{
         ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
@@ -346,11 +370,9 @@ impl Tool for ScrollTool {
             Err(e) => return e,
         };
         let amount = args.u64_or("amount", 3).clamp(1, 50) as usize;
-        let by = match serde_json::from_value::<cua_driver_contract::ScrollBy>(
-            args.get("by").cloned().unwrap_or(json!("line")),
-        ) {
+        let by = match parse_scroll_by(&args) {
             Ok(by) => by,
-            Err(error) => return ToolResult::error(format!("Invalid scroll by: {error}")),
+            Err(error) => return error,
         };
         // The Linux scroll implementation doesn't pre-focus the element (X11
         // scroll buttons go to the window root), but the token still needs to

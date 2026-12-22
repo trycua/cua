@@ -20,6 +20,7 @@ use super::impl_::{
     input_error_result, invalid_pointer_arguments, is_chromium_embedder, is_popup_keyboard_grab,
     is_terminal_process, is_webkitgtk_embedder, isolated_hyprland_background,
     isolated_hyprland_refusal, isolated_hyprland_result, isolated_hyprland_task_error,
+    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
     named_session_cursor_key, position_named_session_keyboard_cursor, prove_token_element,
     refuse_if_disabled, resolve_cursor_key, spawn_blocking_bounded, spawn_isolated_hyprland,
     stale_observed_element, text_typing_budget, unavailable_chromium_background,
@@ -332,6 +333,23 @@ pub struct TypeTextTool {
 }
 static TYPE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+impl TypeTextTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        use cua_driver_core::tool_args::ArgsExt as _;
+        if (args.opt_str("scope").as_deref() == Some("desktop")
+            || coordinate_frame_is_desktop(args))
+            && args.get("pid").is_none()
+        {
+            parse_typed_projection::<TypeTextInput>("type_text", args)?;
+            return Ok(());
+        }
+        let pid = args.u64_or("pid", 0) as u32;
+        args.require_str("text")?;
+        self.state.snapshots.resolve(pid as i32, args)?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Tool for TypeTextTool {
     fn def(&self) -> &ToolDef {
@@ -371,6 +389,9 @@ impl Tool for TypeTextTool {
             };
             let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
                 .into_owned();
+            if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -409,13 +430,6 @@ impl Tool for TypeTextTool {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let token = match prove_token_element(pid, &resolved, "type_text").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
-        };
-        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "type_text").await {
-            return refusal;
-        }
         let (resolved_elem_idx, resolved_window_id) = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element {
                 element_index,
@@ -475,6 +489,16 @@ impl Tool for TypeTextTool {
                 }
             }
         };
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
+        let token = match prove_token_element(pid, &resolved, "type_text").await {
+            Ok(token) => token,
+            Err(refusal) => return refusal,
+        };
+        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "type_text").await {
+            return refusal;
+        }
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         if isolated_hyprland_background(delivery)
             && resolved_elem_idx.is_none()

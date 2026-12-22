@@ -43,23 +43,23 @@ mcp = [
     "mcp>=1.30.0,<2",
 ]
 nano-vision = [
-    "transformers>=5.10.1,<6",
+    "transformers>=5.25.0,<6",
     "pillow>=13.0.0,<14",
 ]
 four-b = [
-    "transformers>=5.10.1,<6",
+    "transformers>=5.25.0,<6",
     "peft>=0.21,<1",
     "torchvision>=0.17,<1",
 ]
 four-b-train = [
-    "transformers>=5.10.1,<6",
+    "transformers>=5.25.0,<6",
     "peft>=0.13,<1",
     "accelerate>=0.34,<2",
     "torchvision>=0.17,<1",
     "cua-bench-s1",
 ]
 four-b-rl = [
-    "transformers>=5.10.1,<6",
+    "transformers>=5.25.0,<6",
     "peft>=0.13,<1",
     "accelerate>=0.34,<2",
     # The RL trainer renders its own set-of-mark screenshots (multimodal mode)
@@ -74,7 +74,7 @@ four-b-rl = [
 all = [
     "mcp>=1.30.0,<2",
     "pdfplumber>=0.11,<1",
-    "transformers>=5.10.1,<6",
+    "transformers>=5.25.0,<6",
     "pillow>=13.0.0,<14",
     "peft>=0.13,<1",
 ]

@@ -557,6 +557,15 @@ pub fn list_windows(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo> {
     native::list_windows(filter_pid)
 }
 
+/// Fallible AT-SPI top-level window enumeration, returning an error when the
+/// accessibility bus cannot be reached, its registry fails, or the walk times
+/// out.
+pub fn list_windows_checked(
+    filter_pid: Option<u32>,
+) -> anyhow::Result<Vec<crate::x11::WindowInfo>> {
+    native::list_windows_checked(filter_pid)
+}
+
 /// Resolve a window-local pixel to the actionable AT-SPI element at that point
 /// and perform its primary action — the no-focus-steal way to land a *pixel*
 /// click on toolkits (GTK) that drop synthetic X11 pointer events. Returns
@@ -958,33 +967,24 @@ pub fn scroll_token(
 
 // ── Internal helpers ─────────────────────────────────────────────────────────
 
+fn x11_property_window(xid: u64, wayland: bool) -> Option<u32> {
+    u32::try_from(xid).ok().filter(|_| !wayland)
+}
+
 /// Minimal X11 property-based tree (fallback when AT-SPI is unavailable).
 fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
     use x11rb::rust_connection::RustConnection;
 
-    let (conn, _) = match RustConnection::connect(None) {
-        Ok(r) => r,
-        Err(_) => {
-            return AtspiTreeResult {
-                tree_markdown: String::new(),
-                nodes: vec![],
-                observations: vec![],
-                bounds: vec![],
-                trusted: false,
-                degraded_reason: None,
-                window_scoped: false,
-                truncated: false,
-                truncation_reason: None,
-                nodes_visited: 0,
-                nodes_pending: 0,
-                bounds_complete: true,
-                frame_suppressed: None,
-                elapsed_ms: 0,
-            }
-        }
+    let empty = || AtspiTreeResult {
+        bounds_complete: true,
+        ..Default::default()
     };
-
-    let window = xid as u32;
+    let Some(window) = x11_property_window(xid, crate::wayland::is_wayland()) else {
+        return empty();
+    };
+    let Ok((conn, _)) = RustConnection::connect(None) else {
+        return empty();
+    };
 
     // Read window title.
     let title = get_x11_title(&conn, window).unwrap_or_default();
@@ -1247,6 +1247,15 @@ mod budget_tests {
         assert!(result.tree_markdown.contains("frame \"Untitled\""));
         // Nodes are the unfiltered prefix: indices stay valid for actuation.
         assert_eq!(result.nodes.len(), 2);
+    }
+
+    #[test]
+    fn x11_properties_never_read_a_wayland_handle_or_truncate_an_id() {
+        assert_eq!(x11_property_window(42, false), Some(42));
+        for id in [42, 0xE000_0001, 3_400_000 << 16, 1 << 52] {
+            assert_eq!(x11_property_window(id, true), None);
+        }
+        assert_eq!(x11_property_window((1 << 32) + 42, false), None);
     }
 
     #[test]

@@ -875,8 +875,8 @@ echo "== the web UI =="
 reset_fixture
 install
 WEB_DIST="$FAKE_REPO/apps/cua-spaces-web/dist"
-check "the web UI is built as the release build does: pnpm install --ignore-workspace --frozen-lockfile, then pnpm build, in apps/cua-spaces-web" \
-    '[ "$(cat "$WEB_LOG")" = "pnpm install --ignore-workspace --frozen-lockfile [in cua-spaces-web] CI=true
+check "the web UI is built as the release build does: pnpm install --frozen-lockfile, then pnpm build, in apps/cua-spaces-web" \
+    '[ "$(cat "$WEB_LOG")" = "pnpm install --frozen-lockfile [in cua-spaces-web] CI=true
 pnpm build [in cua-spaces-web] CI=" ]'
 check "it is built alongside the Rust build" '[ -s "$WEB_LOG" ] && [ -s "$CARGO_LOG" ]'
 check "the build is told where the web UI is, and the installed app has it" \
@@ -887,7 +887,7 @@ reset_fixture
 ALL_BEFORE="$(snap_all)"
 install --skip-web-build
 check "--skip-web-build with no web UI build stops with a clear message, before anything is built" \
-    '[ "$RC" != 0 ] && printf "%s" "$OUT" | grep >/dev/null "The new UI is not in this build" && printf "%s" "$OUT" | grep >/dev/null "pnpm install --ignore-workspace" && [ ! -s "$BUILD_LOG" ] && [ ! -s "$CARGO_LOG" ] && [ ! -s "$WEB_LOG" ]'
+    '[ "$RC" != 0 ] && printf "%s" "$OUT" | grep >/dev/null "The new UI is not in this build" && printf "%s" "$OUT" | grep >/dev/null "pnpm install" && [ ! -s "$BUILD_LOG" ] && [ ! -s "$CARGO_LOG" ] && [ ! -s "$WEB_LOG" ]'
 check "and nothing is installed" '[ ! -e "$LOCAL_APP" ] && [ "$(snap_all)" = "$ALL_BEFORE" ]'
 mkdir -p "$WEB_DIST" && echo "<!doctype html>" > "$WEB_DIST/index.html"
 install --skip-web-build

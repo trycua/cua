@@ -730,7 +730,7 @@ impl Tool for GetWindowStateTool {
                 `@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and \
                 hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px \
                 and 1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface \
-                cannot be identified.\n\
+                cannot be identified. window_minimized omits stale KWin images.\n\
                 \n\
                 For an open context menu or popover, read the click result's `popup.window_id` to get its \
                 item tokens. These windows are absent from list_windows.".into(),
@@ -1042,8 +1042,9 @@ impl Tool for GetWindowStateTool {
                         };
                         Some((b64, file_path, w, h, original_w, capture_id))
                     }
-                    Err(error) if crate::wayland::is_surface_identity_unproven(&error) => {
-                        screenshot_error = Some(error.to_string());
+                    Err(error) if crate::wayland::is_surface_identity_unproven(&error)
+                        || error.is::<crate::wayland::kwin_capture::WindowMinimized>() => {
+                        screenshot_error = Some(error);
                         None
                     }
                     // The window passed the ownership check above and went
@@ -1413,10 +1414,9 @@ impl Tool for GetWindowStateTool {
                         structured["screenshot_file_path"] = json!(fp);
                     }
                 }
-                if let Some(reason) = &screenshot_error {
+                if let Some(error) = &screenshot_error {
                     structured["screenshot_frame_valid"] = json!(false);
-                    structured["screenshot_error"] =
-                        surface_identity_unproven_error(xid, reason.clone());
+                    structured["screenshot_error"] = window_capture_error(xid, error);
                 }
                 // Window identity metadata (additive): app + title + on-screen
                 // rectangle for the requested window_id, useful on the
@@ -1558,11 +1558,19 @@ fn describe_tree_source(
 
 /// One-line, model-facing explanation of a partial tree and what to do about
 /// it. Shared by the text header and the structured `degraded_reason`.
-fn surface_identity_unproven_error(xid: u64, reason: String) -> Value {
+fn window_capture_error(xid: u64, error: &anyhow::Error) -> Value {
+    if error.is::<crate::wayland::kwin_capture::WindowMinimized>() {
+        return json!({
+            "code": "window_minimized",
+            "window_id": xid,
+            "reason": error.to_string(),
+            "suggestion": "Read the accessibility tree with include_screenshot:false or restore the window before taking a screenshot."
+        });
+    }
     json!({
         "code": "surface_identity_unproven",
         "window_id": xid,
-        "reason": reason,
+        "reason": error.to_string(),
         "suggestion": "capture the full output explicitly, or retry on a compositor backend that supports identified per-window capture"
     })
 }

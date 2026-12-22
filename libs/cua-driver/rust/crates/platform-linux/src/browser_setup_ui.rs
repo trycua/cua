@@ -141,6 +141,7 @@ fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
 
 fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
     with_target_foreground(pid, window_id, session_policy().setup, || {
+        crate::security_prompt::refuse_active_prompt()?;
         if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
             crate::wayland::hotkey(window_id, &["ctrl".to_owned(), "w".to_owned()])
         } else {
@@ -246,12 +247,14 @@ fn trusted_setup_navigation(
     clipboard: &dyn cua_driver_core::clipboard::ClipboardBackend,
 ) -> anyhow::Result<()> {
     let wayland = crate::desktop::desktop() != crate::desktop::Desktop::X11;
+    crate::security_prompt::refuse_active_prompt()?;
 
     // A fresh tab, so the setup page never displaces a page the user was on.
     // `ctrl+l` then focuses the address field. Both are single letters, so
     // neither depends on the keyboard layout the way punctuation does.
     let focus_omnibox = || -> anyhow::Result<()> {
         with_target_foreground(pid, window_id, session_policy().setup, || {
+            crate::security_prompt::refuse_active_prompt()?;
             if wayland {
                 crate::wayland::hotkey_focused(&["ctrl".to_owned(), "l".to_owned()])
             } else {
@@ -261,6 +264,7 @@ fn trusted_setup_navigation(
     };
 
     with_target_foreground(pid, window_id, session_policy().setup, || {
+        crate::security_prompt::refuse_active_prompt()?;
         if wayland {
             crate::wayland::hotkey_focused(&["ctrl".to_owned(), "t".to_owned()])
         } else {
@@ -290,6 +294,7 @@ fn trusted_setup_navigation(
         std::thread::sleep(Duration::from_millis(150));
     }
 
+    crate::security_prompt::refuse_active_prompt()?;
     enter_setup_url(
         descriptor.setup_url,
         wayland && crate::wayland::niri::is_session(),
@@ -300,6 +305,7 @@ fn trusted_setup_navigation(
                     if index > 0 {
                         std::thread::sleep(Duration::from_millis(60));
                     }
+                    crate::security_prompt::refuse_active_prompt()?;
                     match (input, wayland) {
                         (AddressInput::Ctrl(key), true) => {
                             crate::wayland::hotkey_focused(&["ctrl".to_owned(), (*key).to_owned()])?
@@ -318,6 +324,7 @@ fn trusted_setup_navigation(
     // Commit. Enter is the one synthesized keystroke left, and it carries no
     // layout dependency.
     with_target_foreground(pid, window_id, session_policy().setup, || {
+        crate::security_prompt::refuse_active_prompt()?;
         if wayland {
             crate::wayland::hotkey_focused(&["enter".to_owned()])
         } else {
@@ -704,6 +711,7 @@ fn set_remote_debugging(
                                 }
                                 desktop => desktop,
                             };
+                            crate::security_prompt::refuse_active_prompt()?;
                             crate::routes::LinuxRoutes::new(desktop).click_desktop(
                                 &crate::wayland::DesktopInputSpace::default(),
                                 (center_x, center_y),

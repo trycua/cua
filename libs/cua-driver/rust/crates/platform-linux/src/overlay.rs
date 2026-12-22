@@ -1773,7 +1773,15 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
                 HoldAnswer::Hidden(HiddenOverlay {
                     was_shown: false,
                     composited: compositor_present,
-                    residual: Vec::new(),
+                    // A prior capture hold unmapped the overlay without
+                    // painting the save-under backdrop back; retain its
+                    // patches so a back-to-back capture still scrubs any
+                    // unrepainted pixels.
+                    residual: if capture_held {
+                        backdrop.residual_patches(Instant::now())
+                    } else {
+                        Vec::new()
+                    },
                 })
             };
             capture_held = matches!(answer, HoldAnswer::Hidden(_));
@@ -4140,9 +4148,66 @@ mod tests {
     #[test]
     #[ignore = "requires a live X11 server (run under xvfb-run)"]
     fn x11_desktop_capture_hides_the_resting_overlay_and_restores_it() -> anyhow::Result<()> {
-        use cursor_overlay::capture_exclusion::{
-            capture_excluding_overlays, AgentOverlayCaptureStatus,
-        };
+        assert_x11_capture_excludes_resting_overlay(
+            "d-wl5-capture-exclusion-probe",
+            (0, 0),
+            &[("desktop", |_, _| {
+                let (png, report) = cursor_overlay::capture_exclusion::capture_excluding_overlays(
+                    &crate::overlay_capture::OverlayExcluder,
+                    |hidden| {
+                        let png = crate::capture::screenshot_display_bytes()?;
+                        Ok::<_, anyhow::Error>(crate::overlay_capture::verify_hidden_capture(
+                            png, hidden,
+                        ))
+                    },
+                )?;
+                Ok((png, report))
+            })],
+        )
+    }
+
+    /// #5945: X11 window and root-region captures at a non-zero origin exclude
+    /// the resting agent cursor overlay, report `excluded`, and restore it.
+    #[test]
+    #[ignore = "requires a live X11 server (run under xvfb-run)"]
+    fn x11_window_capture_hides_the_resting_overlay_and_restores_it() -> anyhow::Result<()> {
+        assert_x11_capture_excludes_resting_overlay(
+            "window-capture-exclusion-probe",
+            (40, 30),
+            &[
+                ("window", |target, _| {
+                    let (image, report) =
+                        crate::capture::screenshot_window_image_with_overlay_report(u64::from(
+                            target,
+                        ))?;
+                    Ok((image.into_png()?, report))
+                }),
+                ("root_region", |_, (ox, oy)| {
+                    crate::capture::screenshot_root_region_png_with_overlay_report(
+                        i32::from(ox),
+                        i32::from(oy),
+                        480,
+                        360,
+                    )
+                }),
+            ],
+        )
+    }
+
+    type X11CaptureProbe = fn(
+        u32,
+        (i16, i16),
+    ) -> anyhow::Result<(
+        Vec<u8>,
+        cursor_overlay::capture_exclusion::AgentOverlayCapture,
+    )>;
+
+    fn assert_x11_capture_excludes_resting_overlay(
+        cursor_id: &str,
+        target_origin: (i16, i16),
+        captures: &[(&str, X11CaptureProbe)],
+    ) -> anyhow::Result<()> {
+        use cursor_overlay::capture_exclusion::AgentOverlayCaptureStatus;
         use x11rb::connection::Connection;
         use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK};
         use x11rb::protocol::xproto::{
@@ -4242,8 +4307,8 @@ mod tests {
             screen.root_depth,
             target,
             root,
-            0,
-            0,
+            target_origin.0,
+            target_origin.1,
             480,
             360,
             0,
@@ -4261,7 +4326,6 @@ mod tests {
             "the probe rect is not a solid target background before the cursor shows"
         );
 
-        let cursor_id = "d-wl5-capture-exclusion-probe";
         init(CursorConfig {
             cursor_id: cursor_id.to_owned(),
             ..CursorConfig::default()
@@ -4290,51 +4354,55 @@ mod tests {
         wait_for_shape(&conn, overlay, "cursor show")?;
         // Let the arrival and the pill settle into their resting frame.
         std::thread::sleep(Duration::from_millis(400));
-        conn.configure_window(
-            overlay,
-            &x11rb::protocol::xproto::ConfigureWindowAux::new()
-                .stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
-        )?;
-        conn.flush()?;
-        let visible_before = live_foreign_pixels(&conn, root)?;
-        anyhow::ensure!(
-            visible_before >= 50,
-            "the resting cursor and pill are not visible on screen ({visible_before} pixels)"
+        let (ox, oy) = (
+            usize::try_from(target_origin.0)?,
+            usize::try_from(target_origin.1)?,
         );
-
-        let (png, report) =
-            capture_excluding_overlays(&crate::overlay_capture::OverlayExcluder, |hidden| {
-                let png = crate::capture::screenshot_display_bytes()?;
-                Ok::<_, anyhow::Error>(crate::overlay_capture::verify_hidden_capture(png, hidden))
-            })?;
-        anyhow::ensure!(
-            report.status == AgentOverlayCaptureStatus::Excluded,
-            "desktop capture did not exclude the overlay: {report:?}"
-        );
-        let image = image::load_from_memory(&png)?.to_rgba8();
-        let in_capture = foreign_pixels(|x, y| {
-            let [r, g, b, _] = image.get_pixel(x as u32, y as u32).0;
-            [r, g, b]
-        });
-        eprintln!("visible_before={visible_before} in_capture={in_capture} report={report:?}");
-        anyhow::ensure!(
-            in_capture == 0,
-            "desktop capture still contains {in_capture} overlay pixels over the target"
-        );
-
-        wait_for_shape(&conn, overlay, "restore after capture")?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let visible_after = live_foreign_pixels(&conn, root)?;
-            if visible_after >= 50 {
-                eprintln!("visible_after={visible_after}");
-                break;
-            }
+        for &(label, capture) in captures {
+            conn.configure_window(
+                overlay,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
+            )?;
+            conn.flush()?;
+            let visible_before = live_foreign_pixels(&conn, root)?;
             anyhow::ensure!(
-                Instant::now() < deadline,
-                "the cursor did not come back after the capture ({visible_after} pixels)"
+                visible_before >= 50,
+                "the resting cursor and pill are not visible on screen before {label} ({visible_before} pixels)"
             );
-            std::thread::sleep(Duration::from_millis(20));
+
+            let (png, report) = capture(target, target_origin)?;
+            anyhow::ensure!(
+                report.status == AgentOverlayCaptureStatus::Excluded,
+                "{label} capture did not exclude the overlay: {report:?}"
+            );
+            let image = image::load_from_memory(&png)?.to_rgba8();
+            let in_capture = foreign_pixels(|x, y| {
+                let [r, g, b, _] = image.get_pixel((x - ox) as u32, (y - oy) as u32).0;
+                [r, g, b]
+            });
+            eprintln!(
+                "label={label} visible_before={visible_before} in_capture={in_capture} report={report:?}"
+            );
+            anyhow::ensure!(
+                in_capture == 0,
+                "{label} capture still contains {in_capture} overlay pixels over the target"
+            );
+
+            wait_for_shape(&conn, overlay, "restore after capture")?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let visible_after = live_foreign_pixels(&conn, root)?;
+                if visible_after >= 50 {
+                    eprintln!("label={label} visible_after={visible_after}");
+                    break;
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "the cursor did not come back after {label} capture ({visible_after} pixels)"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         Ok(())
     }

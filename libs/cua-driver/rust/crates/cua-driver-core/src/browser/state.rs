@@ -189,10 +189,10 @@ impl BrowserState {
         };
         match method {
             "Page.javascriptDialogOpening" => {
-                let kind = match p["type"].as_str() {
-                    Some(kind @ ("alert" | "confirm" | "prompt" | "beforeunload")) => kind,
-                    _ => "other",
-                };
+                let kind = p["type"]
+                    .as_str()
+                    .filter(|kind| matches!(*kind, "alert" | "confirm" | "prompt" | "beforeunload"))
+                    .unwrap_or("other");
                 *next_dialog += 1;
                 dialogs.insert(
                     target.clone(),

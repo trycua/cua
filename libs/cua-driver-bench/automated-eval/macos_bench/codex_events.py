@@ -157,13 +157,23 @@ def summarize(events: list[tuple[float, dict[str, Any]]]) -> dict[str, Any]:
                             cls = "type"
                         elif method == "Input.dispatchKeyEvent":
                             cls = "key"
-                        elif method in ("Page.captureScreenshot", "Page.getFrameTree", "Accessibility.getFullAXTree"):
+                        elif method in (
+                            "Page.captureScreenshot",
+                            "Page.getFrameTree",
+                            "Accessibility.getFullAXTree",
+                        ):
                             cls = "observe"
                         elif method == "Input.dispatchMouseEvent":
                             params = arguments.get("params")
                             if isinstance(params, dict):
-                                cls = {"mouseWheel": "scroll", "mousePressed": "click"}.get(params.get("type"), "other")
-                    elif name == "browser" and isinstance(arguments, dict) and not arguments.get("steps"):
+                                cls = {"mouseWheel": "scroll", "mousePressed": "click"}.get(
+                                    params.get("type"), "other"
+                                )
+                    elif (
+                        name == "browser"
+                        and isinstance(arguments, dict)
+                        and not arguments.get("steps")
+                    ):
                         cls = "observe"
                     by_class[cls] += 1
                     latencies[cls].append(latency)

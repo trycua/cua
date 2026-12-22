@@ -919,7 +919,6 @@ mod tests {
         OwnedEndpoint, ProcessFingerprint,
     };
     use crate::protocol::Content;
-    use std::time::Duration;
 
     /// Minimal adapter: pid 1 is a CDP-capable browser with no endpoint
     /// (setup required); pid 2 is not a browser; pid 3 is Safari-like

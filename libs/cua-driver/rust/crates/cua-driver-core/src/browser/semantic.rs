@@ -90,6 +90,7 @@ impl Rect {
 struct DomMeta {
     tag: String,
     attrs: HashMap<String, String>,
+    title_source: Option<i64>,
     order: usize,
     css_hidden: bool,
     transparent: bool,
@@ -131,6 +132,7 @@ pub(crate) struct SemanticNode {
     pub(crate) role: String,
     pub(crate) name: Option<String>,
     pub(crate) value: Option<String>,
+    tooltip: Option<String>,
     pub(crate) states: BTreeMap<String, Value>,
     pub(crate) frame: FrameRef,
     pub(crate) visibility: BrowserVisibility,
@@ -322,10 +324,9 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
         let node_type = node.get("nodeType").and_then(Value::as_i64).unwrap_or(0);
         let attrs = attributes(node);
         let hidden = inherited_hidden || statically_hidden(&attrs);
-        let transparent = statically_transparent(&attrs)
-            || parent_backend_node_id
-                .and_then(|parent| index.nodes.get(&parent))
-                .is_some_and(|parent| parent.transparent);
+        let parent = parent_backend_node_id.and_then(|id| index.nodes.get(&id));
+        let transparent =
+            statically_transparent(&attrs) || parent.is_some_and(|parent| parent.transparent);
         let backend_node_id = node.get("backendNodeId").and_then(Value::as_i64);
         let frame_id = if node_type == 9 {
             node.get("frameId").and_then(Value::as_str)
@@ -341,11 +342,21 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
             if node_type == 1 && hidden && !inherited_hidden {
                 index.css_hidden_count += 1;
             }
+            // An explicit empty title suppresses inheritance. Only elements
+            // and text inherit, so a title cannot cross documents or shadow roots.
+            let title_source = if attrs.contains_key("title") {
+                Some(backend)
+            } else if matches!(node_type, 1 | 3) {
+                parent.and_then(|parent| parent.title_source)
+            } else {
+                None
+            };
             index.nodes.insert(
                 backend,
                 DomMeta {
                     tag,
                     attrs,
+                    title_source,
                     order: *order,
                     css_hidden: hidden,
                     transparent,
@@ -602,6 +613,16 @@ pub(crate) fn compose_accessibility_tree(
         let actions = action_kinds(&role, dom_meta, &states, layout_meta);
         let name = ax_value_string(ax.get("name")).and_then(clean_semantic_text);
         let value = ax_value_string(ax.get("value")).and_then(clean_semantic_text);
+        let tooltip = if matches!(role.as_str(), "statictext" | "text") {
+            dom_meta
+                .and_then(|meta| meta.title_source)
+                .and_then(|source| dom.nodes.get(&source))
+                .and_then(|source| source.attrs.get("title"))
+                .cloned()
+                .and_then(clean_semantic_text)
+        } else {
+            None
+        };
         let document_order = dom_meta.map_or(fallback_order, |meta| meta.order);
         nodes.push(SemanticNode {
             ax_id,
@@ -623,6 +644,7 @@ pub(crate) fn compose_accessibility_tree(
             role,
             name,
             value,
+            tooltip,
             states,
             frame: frame.clone(),
             visibility,
@@ -766,6 +788,7 @@ fn supplement_dom_actions(
                 .get("value")
                 .cloned()
                 .and_then(clean_semantic_text),
+            tooltip: None,
             states,
             frame: frame.clone(),
             visibility,
@@ -1231,6 +1254,14 @@ fn render_outline(nodes: &[SemanticNode], selected: &HashSet<usize>) -> String {
                 line.push_str(value);
             }
         }
+        if let Some(tooltip) = node
+            .tooltip
+            .as_ref()
+            .filter(|title| node.name.as_ref() != Some(*title))
+        {
+            let quoted = serde_json::to_string(tooltip).unwrap_or_else(|_| "\"\"".to_owned());
+            line.push_str(&format!(" [tooltip={quoted}]"));
+        }
         if !node.states.is_empty() {
             let states = node
                 .states
@@ -1282,6 +1313,7 @@ mod tests {
         let dom = DomMeta {
             tag: "input".into(),
             attrs: HashMap::from([("type".into(), "file".into())]),
+            title_source: None,
             order: 0,
             css_hidden: false,
             transparent: false,

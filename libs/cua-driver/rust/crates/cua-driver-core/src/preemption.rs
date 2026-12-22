@@ -228,9 +228,15 @@ pub fn is_coordinate_addressed(args: &Value) -> bool {
         .any(|(x, y)| number(x) && number(y))
 }
 
-/// A read that shows the caller the window as it is now.
+/// A read that shows the caller the window, or the page in it, as it is now.
 pub fn is_observation_tool(tool: &str) -> bool {
-    matches!(tool, "get_window_state" | "get_desktop_state")
+    matches!(tool, "get_window_state" | "get_desktop_state") || is_page_read(tool)
+}
+
+/// A page read lifts a stop, but shows nothing a native pixel action could be
+/// planned on.
+fn is_page_read(tool: &str) -> bool {
+    tool == "get_browser_state"
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -249,6 +255,17 @@ struct SessionMark {
 pub struct Observation {
     revision: u64,
     abort_told: u64,
+    shows_window: bool,
+}
+
+impl Observation {
+    /// The same read, made by `tool`.
+    pub fn by(self, tool: &str) -> Self {
+        Self {
+            shows_window: !is_page_read(tool),
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -311,6 +328,14 @@ impl State {
     /// for the kill switch is remembered: it is what later lets a fresh read
     /// clear it for this session.
     fn admit(&mut self, session: Option<&str>, now_ms: u64) -> Result<(), PreemptionNack> {
+        self.admit_not_stopped(session)?;
+        if let Some((kind, remaining)) = self.quiet(now_ms) {
+            return Err(self.nack(PreemptionReason::HumanPreempted, kind, remaining));
+        }
+        Ok(())
+    }
+
+    fn admit_not_stopped(&mut self, session: Option<&str>) -> Result<(), PreemptionNack> {
         if self.mark(session).abort_cleared < self.abort_revision {
             let abort_revision = self.abort_revision;
             self.mark_mut(session).abort_told = abort_revision;
@@ -319,9 +344,6 @@ impl State {
                 InterruptionKind::DoubleEscape,
                 0,
             ));
-        }
-        if let Some((kind, remaining)) = self.quiet(now_ms) {
-            return Err(self.nack(PreemptionReason::HumanPreempted, kind, remaining));
         }
         Ok(())
     }
@@ -498,6 +520,12 @@ impl PreemptionController {
         self.check_action_at(args, session, monotonic_now_ms())
     }
 
+    /// Whether an action that leaves the person's pointer and keyboard alone
+    /// may run now. Only a double Escape holds it back.
+    pub fn check_not_stopped(&self, session: Option<&str>) -> Result<(), PreemptionNack> {
+        self.lock().admit_not_stopped(session)
+    }
+
     /// Whether a batch that began at `batch_start_revision` may run its next
     /// step. Any interruption since then stops it, whatever the step is: the
     /// rest of the plan was made for a desktop the person has since touched.
@@ -529,6 +557,7 @@ impl PreemptionController {
         Observation {
             revision: state.interruption_revision,
             abort_told: state.mark(session).abort_told,
+            shows_window: true,
         }
     }
 
@@ -537,7 +566,9 @@ impl PreemptionController {
         let mut state = self.lock();
         let abort_revision = state.abort_revision;
         let mark = state.mark_mut(session);
-        mark.observed = mark.observed.max(observation.revision);
+        if observation.shows_window {
+            mark.observed = mark.observed.max(observation.revision);
+        }
         if abort_revision > 0
             && observation.abort_told >= abort_revision
             && observation.revision >= abort_revision
@@ -676,6 +707,7 @@ mod tests {
         Observation {
             revision,
             abort_told,
+            shows_window: true,
         }
     }
 

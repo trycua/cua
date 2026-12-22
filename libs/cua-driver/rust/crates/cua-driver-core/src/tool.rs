@@ -2634,10 +2634,15 @@ impl ToolRegistry {
             dispatch = dispatch.with_preemption_caller(identity.preemption_caller().into());
         }
         let yield_to_person = || {
-            let preemption = preemption
-                .as_ref()
-                .filter(|_| is_physical_desktop_action(name))?;
-            let action = preemption.check_action(&public_args, dispatch.preemption_caller());
+            let preemption = preemption.as_ref()?;
+            let caller = dispatch.preemption_caller();
+            let action = if is_physical_desktop_action(name) {
+                preemption.check_action(&public_args, caller)
+            } else if acts_without_desktop_input(name) {
+                preemption.check_not_stopped(caller)
+            } else {
+                return None;
+            };
             let nack = dispatch.check_request(preemption).and(action).err()?;
             Some(nack.to_tool_result())
         };
@@ -2647,7 +2652,11 @@ impl ToolRegistry {
         let observation = preemption
             .as_ref()
             .filter(|_| crate::preemption::is_observation_tool(name))
-            .map(|preemption| preemption.begin_observation(dispatch.preemption_caller()));
+            .map(|preemption| {
+                preemption
+                    .begin_observation(dispatch.preemption_caller())
+                    .by(name)
+            });
 
         // A queued text mutation can become stale while another agent is
         // typing into the same process. Refuse that overlap before cursor,
@@ -3806,6 +3815,14 @@ fn canonical_proposed_path(raw: &str) -> Result<String, ToolResult> {
 /// still activates a window.
 fn is_physical_desktop_action(tool: &str) -> bool {
     cua_driver_contract::is_desktop_action_result_tool(tool) || tool == "bring_to_front"
+}
+
+/// Tools that act on the person's apps without native input. They do not
+/// compete for the pointer or keyboard, so they take no desktop lane and wait
+/// for no quiet period, but a double Escape stops them like any other action.
+fn acts_without_desktop_input(tool: &str) -> bool {
+    matches!(tool, "launch_app" | "kill_app")
+        || (tool.starts_with("browser_") && tool != "browser_motion_policy")
 }
 
 pub(crate) fn requires_desktop_coordination(

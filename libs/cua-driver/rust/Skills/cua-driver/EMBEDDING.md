@@ -308,8 +308,10 @@ While it is on, an action the driver refuses has sent nothing. The result's
   request that was running, including a `run_steps` batch or a script, sends
   nothing more.
 - **How a session continues.** It has to be refused with `double_escape_abort`
-  and then read the window with `get_window_state` or `get_desktop_state`. Each
-  session does this for itself.
+  and then read the window with `get_window_state` or `get_desktop_state`, or
+  the page with `get_browser_state`. Each session does this for itself.
+- **Browser tools and launches.** `launch_app`, `kill_app` and the `browser_*`
+  actions send no native input, so only a double Escape refuses them.
 - **Secure input.** While an app has macOS secure input on, for example in a
   password field, macOS does not report key presses to the driver. A double
   Escape is not seen then.

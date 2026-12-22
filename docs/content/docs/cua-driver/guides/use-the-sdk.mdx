@@ -357,7 +357,8 @@ Python exposes the same objects:
   `reobserve_required_after_interruption` (read the window, then plan again) or
   `double_escape_abort`. After a double Escape, running requests send nothing
   more, and each session has to be refused once and then read the window before
-  it can act again. A double Escape is not seen while an app has macOS secure
+  it can act again. Browser actions, `launch_app` and `kill_app` are refused
+  only after a double Escape. A double Escape is not seen while an app has macOS secure
   input on, for example in a password field. `EmbeddedCuaDriverHost` admits the
   variable.
 

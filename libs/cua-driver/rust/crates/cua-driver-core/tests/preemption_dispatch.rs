@@ -71,6 +71,7 @@ struct Harness {
     registry: Arc<ToolRegistry>,
     context: Arc<EffectiveAuthorizationContext>,
     clicks: Arc<AtomicUsize>,
+    browser_clicks: Arc<AtomicUsize>,
     during_click: During,
     during_read: During,
     during_script: During,
@@ -80,11 +81,15 @@ fn harness() -> Harness {
     let mut registry = ToolRegistry::new();
     registry.register_session_tools();
     let clicks = Arc::new(AtomicUsize::new(0));
+    let browser_clicks = Arc::new(AtomicUsize::new(0));
     let [during_click, during_read, during_script]: [During; 3] = Default::default();
     for (name, calls, during) in [
         ("click", clicks.clone(), &during_click),
         ("get_window_state", Arc::default(), &during_read),
         ("run_script", Arc::default(), &during_script),
+        ("browser_click", browser_clicks.clone(), &During::default()),
+        ("launch_app", Arc::default(), &During::default()),
+        ("get_browser_state", Arc::default(), &During::default()),
     ] {
         registry.register(Box::new(Stub {
             def: ToolDef {
@@ -100,7 +105,7 @@ fn harness() -> Harness {
                         "y": {"type": "number"},
                     },
                 }),
-                read_only: name == "get_window_state",
+                read_only: name.starts_with("get_"),
                 destructive: false,
                 idempotent: false,
                 open_world: false,
@@ -115,6 +120,7 @@ fn harness() -> Harness {
         registry,
         context: unrestricted_context(),
         clicks,
+        browser_clicks,
         during_click,
         during_read,
         during_script,
@@ -628,6 +634,44 @@ async fn a_double_escape_stops_browser_input_but_not_its_releases() {
     assert_eq!(
         *received.lock().unwrap(),
         ["mousePressed", "mouseReleased", "keyUp", "read"]
+    );
+    preemption::disarm();
+}
+
+/// Browser tools and launches send no native input, so nothing but the stop
+/// holds them back, and a page read is enough to lift it for their caller.
+#[tokio::test]
+async fn a_double_escape_also_stops_browser_actions_and_launches() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+
+    controller.record_physical_event(human(PhysicalEventKind::PointerMove));
+    call(&h, "browser_click", window("page")).await;
+    assert_eq!(h.browser_clicks.load(Ordering::SeqCst), 1);
+
+    double_escape(&controller);
+    quiet().await;
+    told_then_read(&h, window("other")).await;
+    assert!(!controller.kill_switch_engaged());
+    for tool in ["browser_click", "launch_app"] {
+        let refused = call(&h, tool, window("page")).await;
+        assert_eq!(
+            code(&refused).as_deref(),
+            Some("double_escape_abort"),
+            "{tool}"
+        );
+    }
+    assert_eq!(h.browser_clicks.load(Ordering::SeqCst), 1);
+
+    call(&h, "get_browser_state", window("page")).await;
+    call(&h, "browser_click", window("page")).await;
+    assert_eq!(h.browser_clicks.load(Ordering::SeqCst), 2);
+    // The page says nothing about the window's pixels.
+    let blind = call(&h, "click", pixel("page")).await;
+    assert_eq!(
+        code(&blind).as_deref(),
+        Some("reobserve_required_after_interruption")
     );
     preemption::disarm();
 }

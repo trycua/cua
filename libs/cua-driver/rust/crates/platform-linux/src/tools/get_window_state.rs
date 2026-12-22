@@ -877,24 +877,28 @@ impl Tool for GetWindowStateTool {
         let process_is_live = crate::proc_fs::is_process_live(pid);
         // One connection for this observation. Do not cache window lists
         // across the AX walk or share an event queue with the desktop feed.
-        let probe = if crate::wayland::is_wayland() {
-            None
+        let (probe, wayland_meta) = if crate::wayland::is_wayland() {
+            // Run blocking compositor IPC off the Tokio worker thread (matching
+            // `list_windows` and the walk/capture block below) so a read-only
+            // `run_steps` post-failure `observe` does not inherit a stopped
+            // `Dispatch` whose `operation_deadline` is already `Instant::now()`.
+            let meta = tokio::task::spawn_blocking(move || {
+                crate::wayland::list_windows_dispatch(Some(pid))
+            })
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .find(|w| w.xid == xid);
+            (None, meta)
         } else {
             match X11::open() {
-                Ok(x) => Some(x),
+                Ok(x) => (Some(x), None),
                 Err(error) => {
                     return ToolResult::error(format!("cannot observe X11 window: {error}"))
                 }
             }
         };
         let popup_meta = probe.as_ref().and_then(|x| x.popup_info(xid));
-        let wayland_meta = if probe.is_none() {
-            crate::wayland::list_windows_dispatch(Some(pid))
-                .into_iter()
-                .find(|w| w.xid == xid)
-        } else {
-            None
-        };
         let window_matches = if let Some(x) = &probe {
             crate::x11::window_belongs_to_pid_on(&x.conn, xid, pid)
                 || popup_meta.as_ref().is_some_and(|popup| popup.pid == Some(pid))

@@ -294,6 +294,13 @@ fn element_click_prefers_ax(
     !has_modifiers && (!hyprland_foreground || (button == 1 && count == 1))
 }
 
+/// Whether a background element AT-SPI click runs under the X11 focus guard.
+/// Native Wayland sessions do not expose focus over X11, matching `invoke_menu`
+/// and `launch_app`.
+fn element_ax_guard_pid(foreground: bool, wayland: bool, pid: u32) -> Option<u32> {
+    (!foreground && !wayland).then_some(pid)
+}
+
 /// The token click's AT-SPI action did not finish within [`ELEMENT_AX_BUDGET`].
 /// It may still land, so the result carries no escalation: `run_steps` must
 /// not send it again before the caller has looked.
@@ -318,6 +325,80 @@ fn foreground_ax_click_unknown(pid: u32, idx: usize) -> ToolResult {
         crate::input::delivery::DeliveryMode::Foreground,
         None,
     )
+}
+
+#[cfg(test)]
+#[test]
+fn element_ax_guard_skips_native_wayland_and_foreground() {
+    assert_eq!(element_ax_guard_pid(false, true, 42), None);
+    assert_eq!(element_ax_guard_pid(true, true, 42), None);
+    assert_eq!(element_ax_guard_pid(true, false, 42), None);
+    assert_eq!(element_ax_guard_pid(false, false, 42), Some(42));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn recoverable_element_ax_miss_preserves_dispatch_deadline() {
+    use cua_driver_core::desktop_state::{request, Dispatch, Mode, Window, Worker};
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "CUA_TEST_CLICK_RECOVERABLE_AX";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tools::click::recoverable_element_ax_miss_preserves_dispatch_deadline",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    request(async {
+        let target = Window { pid: 42, id: 7 };
+        let prior = Window { pid: 99, id: 11 };
+        cua_driver_core::desktop_state::spawn_blocking(move || {
+            let worker = Worker::begin(target, prior, Mode::Background, |_| Ok(())).unwrap();
+            worker.validate(|| Ok(())).unwrap();
+            let inner = worker
+                .run(|| Ok(Err::<(), _>(anyhow::anyhow!("no safe activation action"))))
+                .expect("recoverable miss must not fail the guarded worker");
+            assert!(inner.is_err());
+        })
+        .await
+        .unwrap();
+
+        assert!(Dispatch::current().check().is_ok());
+        spawn_blocking_bounded("element click", Duration::from_secs(3), move || {
+            assert!(
+                crate::interaction::operation_deadline(Duration::from_secs(3))
+                    > Instant::now() + Duration::from_secs(2)
+            );
+            let fallback = Worker::begin(target, prior, Mode::Background, |_| Ok(()))?;
+            fallback.validate(|| Ok(()))?;
+            fallback.run(|| Ok(()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        Dispatch::current().interrupt("test cleanup");
+        assert!(crate::interaction::operation_deadline(Duration::from_secs(3)) <= Instant::now());
+        let detached = tokio::task::spawn_blocking(|| {
+            crate::interaction::operation_deadline(Duration::from_secs(3))
+        })
+        .await
+        .unwrap();
+        assert!(detached > Instant::now() + Duration::from_secs(2));
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -1335,57 +1416,69 @@ impl Tool for ClickTool {
                 )
             {
                 let observed_for_ax = observed.clone();
-                let guard_pid = (!delivery.is_foreground()).then_some(pid);
-                let ax_result = match tokio::time::timeout(
+                let guard_pid = element_ax_guard_pid(
+                    delivery.is_foreground(),
+                    crate::wayland::is_wayland(),
+                    pid,
+                );
+                // Keep a missing AT-SPI action distinct from a guard or worker
+                // failure, matching `atspi_write`: returning a recoverable miss
+                // as `Err` from the worker body revokes `Dispatch` and collapses
+                // `operation_deadline` to `Instant::now()` for the fallback and
+                // any trailing `run_steps` observation.
+                let (ax_outcome, guard) = match tokio::time::timeout(
                     ELEMENT_AX_BUDGET,
-                    cua_driver_core::desktop_state::spawn_blocking(move || {
-                        // Background: an AT-SPI action can open a menu (GTK/VCL
-                        // grab the keyboard and activate the toplevel) or map a
-                        // dialog mutter then focuses. Snapshot, act, restore.
-                        match guard_pid {
-                            Some(pid) => crate::input::focus_guard::accessibility(
-                                pid,
-                                window_id_resolved.unwrap_or_default(),
-                                || crate::atspi::perform_action_observed(&observed_for_ax),
-                            ),
-                            None => crate::atspi::perform_action_observed(&observed_for_ax)
-                                .map(|value| (value, None)),
-                        }
+                    cua_driver_core::desktop_state::spawn_blocking(move || match guard_pid {
+                        // Background on X11/XWayland: an AT-SPI action can open
+                        // a menu (GTK/VCL grab the keyboard and activate the
+                        // toplevel) or map a dialog mutter then focuses.
+                        // Snapshot, act, restore.
+                        Some(pid) => crate::input::focus_guard::accessibility(
+                            pid,
+                            window_id_resolved.unwrap_or_default(),
+                            || Ok(crate::atspi::perform_action_observed(&observed_for_ax)),
+                        ),
+                        None => Ok((
+                            crate::atspi::perform_action_observed(&observed_for_ax),
+                            None,
+                        )),
                     }),
                 )
                 .await
                 {
-                    Ok(joined) => joined,
+                    Ok(Ok(Ok(outcome))) => outcome,
+                    Ok(Ok(Err(error))) => return input_error_result(error),
+                    Ok(Err(error)) => return ToolResult::error(format!("Task error: {error}")),
                     Err(_elapsed) => return element_ax_timeout(idx),
                 };
-                if let Ok(Ok(((_action, suspected_noop, unacknowledged), guard))) = ax_result {
-                    let mut structured = json!({
-                        "path": "ax",
-                        "verified": false,
-                        "effect": if suspected_noop { "suspected_noop" } else { "unverifiable" },
-                    });
-                    if suspected_noop {
-                        structured["escalation"] = non_ax_escalation();
-                    } else if unacknowledged {
-                        structured["note"] = json!(
-                            "no acknowledgement received for the doAction call within the \
-                             AT-SPI timeout; its effect is unknown"
-                        );
+                match ax_outcome {
+                    Ok((_action, suspected_noop, unacknowledged)) => {
+                        let mut structured = json!({
+                            "path": "ax",
+                            "verified": false,
+                            "effect": if suspected_noop { "suspected_noop" } else { "unverifiable" },
+                        });
+                        if suspected_noop {
+                            structured["escalation"] = non_ax_escalation();
+                        } else if unacknowledged {
+                            structured["note"] = json!(
+                                "no acknowledgement received for the doAction call within the \
+                                 AT-SPI timeout; its effect is unknown"
+                            );
+                        }
+                        return note_action_still_running(
+                            attach_focus_guard(
+                                ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
+                                    .with_structured(structured),
+                                guard.as_ref(),
+                            ),
+                            pid,
+                        )
+                        .await;
                     }
-                    return note_action_still_running(
-                        attach_focus_guard(
-                            ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
-                                .with_structured(structured),
-                            guard.as_ref(),
-                        ),
-                        pid,
-                    )
-                    .await;
-                }
-                // The observed object is gone: the snapshot is stale. Refuse
-                // rather than retarget whatever now lives at that index.
-                if let Ok(Err(error)) = &ax_result {
-                    if error.is::<crate::atspi::native::CachedElementGone>() {
+                    // The observed object is gone: the snapshot is stale. Refuse
+                    // rather than retarget whatever now lives at that index.
+                    Err(error) if error.is::<crate::atspi::native::CachedElementGone>() => {
                         return ToolResult::error(format!(
                             "AT-SPI element click failed: stale_element_token: observed \
                              AT-SPI object [{idx}] is no longer present ({error}); \
@@ -1396,22 +1489,22 @@ impl Tool for ClickTool {
                             "effect": "none",
                         }));
                     }
-                }
-                // AT-SPI errors can arrive after dispatch. Do not introduce a
-                // primary-seat replay when its semantic outcome is uncertain.
-                if foreground_hyprland {
-                    return foreground_ax_click_unknown(pid, idx);
-                }
-                // A doAction that failed after it was sent may have clicked: a
-                // pointer click on top of it would click twice.
-                if let Ok(Err(error)) = &ax_result {
-                    if crate::atspi::input_may_have_landed(error) {
+                    // AT-SPI errors can arrive after dispatch. Do not introduce a
+                    // primary-seat replay when its semantic outcome is uncertain.
+                    Err(_) if foreground_hyprland => return foreground_ax_click_unknown(pid, idx),
+                    // A doAction that failed after it was sent may have clicked: a
+                    // pointer click on top of it would click twice.
+                    Err(error) if crate::atspi::input_may_have_landed(&error) => {
                         return atspi_click_outcome_unknown(
                             &format!("element [{idx}] (pid {pid})"),
                             delivery,
-                            error,
+                            &error,
                         );
                     }
+                    Err(_) => {}
+                }
+                if let Err(error) = cua_driver_core::desktop_state::Dispatch::current().check() {
+                    return input_error_result(error);
                 }
             }
             if foreground_hyprland {

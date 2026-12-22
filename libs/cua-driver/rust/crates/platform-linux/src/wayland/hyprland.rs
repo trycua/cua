@@ -308,9 +308,8 @@ pub fn is_session() -> bool {
         return false;
     }
     let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
-    let ipc = ipc_connection(deadline, None);
-    let ipc_peer = match &ipc {
-        Ok(stream) => peer_pid(stream.as_raw_fd()).map_err(|_| None),
+    let ipc_peer = match connect_instance(deadline, None) {
+        Ok(instance) => peer_pid(instance.ipc.as_raw_fd()).map_err(|_| None),
         Err(error) => Err(error.downcast_ref::<io::Error>().map(io::Error::kind)),
     };
     let wayland_peer = ipc_peer.ok().and_then(|_| wayland_peer_pid(deadline).ok());
@@ -404,14 +403,21 @@ fn wayland_peer_pid(deadline: Instant) -> Result<libc::pid_t> {
     peer_pid(wayland.as_raw_fd())
 }
 
-/// A connection to the instance under `runtime` whose process also serves
-/// `WAYLAND_DISPLAY`. Any other candidate is skipped, whatever its error; only
-/// running out of time fails the scan.
+/// A Hyprland instance: its directory and a connection to its IPC socket.
+#[derive(Debug)]
+struct Instance {
+    dir: PathBuf,
+    ipc: UnixStream,
+}
+
+/// The instance under `runtime` whose process also serves `WAYLAND_DISPLAY`.
+/// Any other candidate is skipped, whatever its error; only running out of time
+/// fails the scan.
 fn scan_instances(
     runtime: &Path,
     deadline: Instant,
     wayland_peer: Option<libc::pid_t>,
-) -> Result<Option<UnixStream>> {
+) -> Result<Option<Instance>> {
     if let Some(wayland_peer) = wayland_peer.or_else(|| wayland_peer_pid(deadline).ok()) {
         for dir in instance_dirs(runtime) {
             let timeout = query_time_remaining(deadline)?;
@@ -419,7 +425,7 @@ fn scan_instances(
                 continue;
             };
             if peer_pid(ipc.as_raw_fd()).is_ok_and(|peer| peer == wayland_peer) {
-                return Ok(Some(ipc));
+                return Ok(Some(Instance { dir, ipc }));
             }
         }
     }
@@ -427,11 +433,11 @@ fn scan_instances(
     Ok(None)
 }
 
-/// Connect to the configured signature's IPC socket or, when the signature is
-/// unset or its socket is gone, to the instance serving `WAYLAND_DISPLAY`,
+/// Connect to the configured signature's instance or, when the signature is
+/// unset or its IPC socket is gone, to the instance serving `WAYLAND_DISPLAY`,
 /// whose peer is `wayland_peer` if the caller already knows it. The configured
 /// instance's peer is left for the caller to attest.
-fn ipc_connection(deadline: Instant, wayland_peer: Option<libc::pid_t>) -> Result<UnixStream> {
+fn connect_instance(deadline: Instant, wayland_peer: Option<libc::pid_t>) -> Result<Instance> {
     let unavailable = if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")
         .is_none_or(|signature| signature.is_empty())
     {
@@ -440,9 +446,10 @@ fn ipc_connection(deadline: Instant, wayland_peer: Option<libc::pid_t>) -> Resul
             "missing HYPRLAND_INSTANCE_SIGNATURE and no Hyprland instance serves WAYLAND_DISPLAY",
         ))
     } else {
-        let path = ipc_path()?;
+        let dir = configured_instance_dir()?;
+        let path = dir.join(IPC_SOCKET);
         match connect_unix_with_timeout(&path, query_time_remaining(deadline)?) {
-            Ok(ipc) => return Ok(ipc),
+            Ok(ipc) => return Ok(Instance { dir, ipc }),
             Err(error) => {
                 let gone = matches!(
                     error.kind(),
@@ -462,6 +469,19 @@ fn ipc_connection(deadline: Instant, wayland_peer: Option<libc::pid_t>) -> Resul
     scan_instances(&runtime_dir()?, deadline, wayland_peer)?.ok_or(unavailable)
 }
 
+/// The directory of this session's instance, which also holds the input
+/// plugin's sockets.
+pub(super) fn instance_dir() -> Result<PathBuf> {
+    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    match connect_instance(deadline, None) {
+        Ok(instance) => Ok(instance.dir),
+        // Without a recovered instance the configured one stands: input to a
+        // busy compositor must fail its attestation, not look unavailable and
+        // take another route.
+        Err(error) => configured_instance_dir().map_err(|_| error),
+    }
+}
+
 /// Whether a scan finds the Hyprland instance serving `WAYLAND_DISPLAY`. Not
 /// capped by the current action: the caller keeps the answer for the life of
 /// the process, so an action short of time must not decide it.
@@ -474,7 +494,7 @@ pub(crate) fn serves_wayland_display() -> bool {
 /// An IPC connection served by `wayland_peer`, the process behind the caller's
 /// Wayland connection.
 fn attested_ipc_connection(deadline: Instant, wayland_peer: libc::pid_t) -> Result<UnixStream> {
-    let ipc = ipc_connection(deadline, Some(wayland_peer))?;
+    let ipc = connect_instance(deadline, Some(wayland_peer))?.ipc;
     if peer_pid(ipc.as_raw_fd())? != wayland_peer {
         bail!("Hyprland IPC and WAYLAND_DISPLAY name different compositor processes");
     }
@@ -2790,9 +2810,18 @@ mod tests {
                     assert!(is_session());
                     let (x, _) = cursor_position().unwrap();
                     assert_eq!(x.to_string(), expected);
+                    // Only the expected instance has the input plugin.
+                    let input_dir = super::super::hyprland_input::input_dir().unwrap();
+                    assert_eq!(input_dir, instance_dir().unwrap());
+                    assert!(input_dir.join("cua-input-v3.sock").exists());
                     move_cursor(1.0, 2.0).unwrap();
                 }
                 "unmatched" => {
+                    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+                        assert_eq!(instance_dir().unwrap(), configured_instance_dir().unwrap());
+                    } else {
+                        assert!(instance_dir().is_err());
+                    }
                     let error = cursor_position().unwrap_err();
                     assert!(error.to_string().contains(&expected), "{error:#}");
                     assert!(
@@ -2823,7 +2852,9 @@ mod tests {
         /// Answer as the instance whose cursor is at `x`.
         fn serve(socket: &Path, x: u32) {
             let listener = UnixListener::bind(socket).unwrap();
+            let plugin = UnixListener::bind(socket.with_file_name("cua-input-v3.sock")).unwrap();
             std::thread::spawn(move || {
+                let _plugin = plugin;
                 for stream in listener.incoming() {
                     let mut stream = stream.unwrap();
                     let mut request = [0u8; 64];
@@ -2870,7 +2901,8 @@ mod tests {
         drop(UnixListener::bind(&sockets[0]).unwrap());
         serve(&sockets[1], 1);
         let session_desktop = &[("XDG_SESSION_DESKTOP", "Hyprland")][..];
-        for vars in [stale, dead, unset, session_desktop] {
+        let live = &[("HYPRLAND_INSTANCE_SIGNATURE", "b")][..];
+        for vars in [live, stale, dead, unset, session_desktop] {
             run("recovers", dir.path(), "1", vars);
         }
 

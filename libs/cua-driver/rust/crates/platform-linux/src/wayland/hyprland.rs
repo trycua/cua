@@ -11,8 +11,9 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -341,11 +342,7 @@ pub(super) fn ipc_path() -> Result<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?;
     let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
         .context("missing HYPRLAND_INSTANCE_SIGNATURE")?;
-    if signature.is_empty()
-        || !signature
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if !is_valid_instance_signature(&signature) {
         bail!("invalid Hyprland instance signature");
     }
     let runtime = PathBuf::from(runtime);
@@ -355,22 +352,192 @@ pub(super) fn ipc_path() -> Result<PathBuf> {
     Ok(runtime.join("hypr").join(signature).join(".socket.sock"))
 }
 
+fn is_valid_instance_signature(signature: &str) -> bool {
+    !signature.is_empty()
+        && signature
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn parse_hyprland_lock(content: &str) -> Option<(u32, String)> {
+    let mut lines = content.lines();
+    let pid = lines.next()?.trim().parse::<u32>().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let wayland_display = lines.next()?.trim();
+    if wayland_display.is_empty() {
+        return None;
+    }
+    Some((pid, wayland_display.to_string()))
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn lock_matches_wayland_display(instance_dir: &Path, wayland_display: Option<&str>) -> bool {
+    let lock_path = instance_dir.join("hyprland.lock");
+    let Ok(meta) = std::fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(&lock_path) else {
+        return false;
+    };
+    let Some((pid, lock_display)) = parse_hyprland_lock(&content) else {
+        return false;
+    };
+    if !pid_is_alive(pid) {
+        return false;
+    }
+    match wayland_display {
+        Some(expected) if !expected.is_empty() => lock_display == expected,
+        _ => true,
+    }
+}
+
+fn candidate_ipc_paths(
+    runtime: &Path,
+    exclude_signature: Option<&str>,
+    wayland_display: Option<&str>,
+) -> Vec<PathBuf> {
+    let hypr_dir = runtime.join("hypr");
+    let Ok(hypr_meta) = std::fs::symlink_metadata(&hypr_dir) else {
+        return Vec::new();
+    };
+    if !hypr_meta.file_type().is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&hypr_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(bool, std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(signature) = file_name.to_str() else {
+            continue;
+        };
+        if !is_valid_instance_signature(signature) || exclude_signature == Some(signature) {
+            continue;
+        }
+        let instance_dir = entry.path();
+        let sock = instance_dir.join(".socket.sock");
+        let Ok(sock_meta) = std::fs::symlink_metadata(&sock) else {
+            continue;
+        };
+        if !sock_meta.file_type().is_socket() {
+            continue;
+        }
+        let mtime = sock_meta
+            .modified()
+            .or_else(|_| entry.metadata().and_then(|m| m.modified()))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let lock_match = lock_matches_wayland_display(&instance_dir, wayland_display);
+        candidates.push((lock_match, mtime, sock));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().map(|(_, _, path)| path).collect()
+}
+
+fn connect_unix_with_timeout(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    let addr = socket2::SockAddr::unix(path)?;
+    socket.connect_timeout(&addr, timeout)?;
+    Ok(socket.into())
+}
+
+fn ipc_connection_from_env_with_timeout(
+    runtime: Option<&Path>,
+    configured_signature: Option<&str>,
+    wayland_display: Option<&str>,
+    timeout: Duration,
+) -> Result<UnixStream> {
+    let runtime = runtime.context("missing XDG_RUNTIME_DIR")?;
+    if !runtime.is_absolute() {
+        bail!("XDG_RUNTIME_DIR must be absolute");
+    }
+    let deadline = Instant::now() + timeout;
+    let non_empty_signature = configured_signature.filter(|s| !s.is_empty());
+    let mut primary_error: Option<(PathBuf, io::Error)> = None;
+
+    if let Some(signature) = non_empty_signature {
+        if !is_valid_instance_signature(signature) {
+            bail!("invalid Hyprland instance signature");
+        }
+        let path = runtime.join("hypr").join(signature).join(".socket.sock");
+        let remaining = query_time_remaining(deadline)?;
+        match connect_unix_with_timeout(&path, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                primary_error = Some((path, err));
+            }
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "could not connect to Hyprland IPC socket {}",
+                    path.display()
+                )))
+            }
+        }
+    }
+
+    for candidate in candidate_ipc_paths(runtime, non_empty_signature, wayland_display) {
+        let remaining = query_time_remaining(deadline)?;
+        match connect_unix_with_timeout(&candidate, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    if let Some((path, err)) = primary_error {
+        Err(anyhow::Error::new(err).context(format!(
+            "could not connect to Hyprland IPC socket {}",
+            path.display()
+        )))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing HYPRLAND_INSTANCE_SIGNATURE and no live Hyprland IPC socket found",
+        )
+        .into())
+    }
+}
+
 fn ipc_connection() -> Result<UnixStream> {
     ipc_connection_with_timeout(action_capped(QUERY_TIMEOUT)?)
 }
 
 fn ipc_connection_with_timeout(timeout: Duration) -> Result<UnixStream> {
-    let path = ipc_path()?;
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    let addr = socket2::SockAddr::unix(&path)
-        .with_context(|| format!("invalid Hyprland IPC socket path {}", path.display()))?;
-    socket.connect_timeout(&addr, timeout).with_context(|| {
-        format!(
-            "could not connect to Hyprland IPC socket {}",
-            path.display()
-        )
-    })?;
-    Ok(socket.into())
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    ipc_connection_from_env_with_timeout(
+        runtime.as_deref(),
+        signature.as_deref(),
+        wayland_display.as_deref(),
+        timeout,
+    )
 }
 
 /// Bound the socket connection as well as protocol dispatch. Inherited
@@ -2823,5 +2990,116 @@ mod tests {
         let _ = UnixStream::connect(&empty_socket);
         server.join().unwrap();
         assert_passed("valid_empty_desktop", output);
+    }
+
+    #[test]
+    fn fallback_recovers_from_stale_or_missing_signature_and_prefers_lock_match() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path();
+        let hypr = runtime.join("hypr");
+        std::fs::create_dir_all(&hypr).unwrap();
+
+        let my_pid = std::process::id();
+
+        let stale_dir = hypr.join("stale_sig");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        let stale_sock = stale_dir.join(".socket.sock");
+        let stale_listener = UnixListener::bind(&stale_sock).unwrap();
+        drop(stale_listener);
+
+        let wrong_dir = hypr.join("wrong_display");
+        std::fs::create_dir_all(&wrong_dir).unwrap();
+        let _wrong_listener = UnixListener::bind(wrong_dir.join(".socket.sock")).unwrap();
+        std::fs::write(
+            wrong_dir.join("hyprland.lock"),
+            format!("{my_pid}\nwayland-99\n"),
+        )
+        .unwrap();
+
+        let match_dir = hypr.join("active_sig");
+        std::fs::create_dir_all(&match_dir).unwrap();
+        let match_sock = match_dir.join(".socket.sock");
+        let _match_listener = UnixListener::bind(&match_sock).unwrap();
+        std::fs::write(
+            match_dir.join("hyprland.lock"),
+            format!("{my_pid}\nwayland-1\n"),
+        )
+        .unwrap();
+
+        let dead_lock_dir = hypr.join("dead_lock_sig");
+        std::fs::create_dir_all(&dead_lock_dir).unwrap();
+        let _dead_listener = UnixListener::bind(dead_lock_dir.join(".socket.sock")).unwrap();
+        std::fs::write(
+            dead_lock_dir.join("hyprland.lock"),
+            "4294967294\nwayland-1\n",
+        )
+        .unwrap();
+
+        let invalid_dir = hypr.join("bad-sig");
+        std::fs::create_dir_all(&invalid_dir).unwrap();
+        let _invalid_listener = UnixListener::bind(invalid_dir.join(".socket.sock")).unwrap();
+
+        let symlink_dir = hypr.join("sym_sig");
+        std::os::unix::fs::symlink(&match_dir, &symlink_dir).unwrap();
+
+        let candidates = candidate_ipc_paths(runtime, Some("stale_sig"), Some("wayland-1"));
+        assert_eq!(candidates.first(), Some(&match_sock));
+        assert!(!candidates
+            .iter()
+            .any(|p| p.to_string_lossy().contains("bad-sig")));
+        assert!(!candidates
+            .iter()
+            .any(|p| p.to_string_lossy().contains("sym_sig")));
+        assert!(!candidates
+            .iter()
+            .any(|p| p.to_string_lossy().contains("stale_sig")));
+
+        let stream = ipc_connection_from_env_with_timeout(
+            Some(runtime),
+            Some("stale_sig"),
+            Some("wayland-1"),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        drop(stream);
+
+        let stream_missing = ipc_connection_from_env_with_timeout(
+            Some(runtime),
+            None,
+            Some("wayland-1"),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        drop(stream_missing);
+
+        assert!(ipc_connection_from_env_with_timeout(
+            Some(runtime),
+            Some("../escape"),
+            Some("wayland-1"),
+            Duration::from_millis(500),
+        )
+        .is_err());
+
+        assert!(ipc_connection_from_env_with_timeout(
+            Some(Path::new("relative/runtime")),
+            Some("stale_sig"),
+            Some("wayland-1"),
+            Duration::from_millis(500),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_hyprland_lock_validates_pid_and_display() {
+        assert_eq!(
+            parse_hyprland_lock("1672\nwayland-1\n"),
+            Some((1672, "wayland-1".to_string()))
+        );
+        assert_eq!(parse_hyprland_lock("0\nwayland-1\n"), None);
+        assert_eq!(parse_hyprland_lock("notpid\nwayland-1\n"), None);
+        assert_eq!(parse_hyprland_lock("1672\n\n"), None);
+        assert_eq!(parse_hyprland_lock("1672"), None);
     }
 }

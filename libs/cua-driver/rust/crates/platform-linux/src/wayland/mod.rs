@@ -2796,7 +2796,7 @@ impl ForeignToplevelSession {
         }
         handle.activate(&self.seat);
         let mut closed = false;
-        let confirmed = crate::interaction::confirm(deadline, |limit| {
+        let confirmed = crate::interaction::confirm(deadline, |limit| -> anyhow::Result<bool> {
             wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, limit)?;
             let snapshot = snapshot_toplevels(&self.state);
             match check_activation(protocol_id, &snapshot) {

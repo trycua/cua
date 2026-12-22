@@ -51,6 +51,8 @@ const platforms = [
 const runtimeFile = "cua_node_runtime.node"
 /** The `cua` CLI binary, shipped next to the SDK library when built. */
 const cliFile = (platform) => (platform.os === "win32" ? "cua.exe" : "cua")
+/** The `cua-netgw` network gateway, shipped next to `cua` and the SDK library. */
+const netgwFile = (platform) => (platform.os === "win32" ? "cua-netgw.exe" : "cua-netgw")
 const runtimeNotice = "node-runtime-NOTICE.md"
 /** The static Linux cua-spacesd injected into OCI images, next to `cua`. */
 const spacesdArch = { x64: "x86_64", arm64: "aarch64" }
@@ -103,6 +105,14 @@ for (const platform of platforms) {
     files.push(cliFile(platform))
   } else if (!allowPartial) {
     throw new Error(`missing cua CLI binary ${cliSource}`)
+  }
+  const netgwSource = join(nativeRoot, platform.triple, netgwFile(platform))
+  if (existsSync(netgwSource)) {
+    cpSync(netgwSource, join(destination, netgwFile(platform)))
+    chmodSync(join(destination, netgwFile(platform)), 0o755)
+    files.push(netgwFile(platform))
+  } else if (!allowPartial) {
+    throw new Error(`missing cua-netgw binary ${netgwSource}`)
   }
   // On Linux, `cua` injects a static cua-spacesd into images that lack one
   // and finds it next to itself (or next to the SDK library in-process).

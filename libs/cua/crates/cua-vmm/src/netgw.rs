@@ -60,33 +60,56 @@ pub const POINT: &str = "the Cua network gateway, a user-mode network per VM on 
      checks every connection the guest opens before making it";
 
 /// `cua-netgw`: `$CUA_NETGW`, next to the running executable, next to
-/// `cua-vz` (they ship together), `~/.cua/bin`, then `PATH`.
+/// `cua-vz` (they ship together), next to the loaded SDK library or in its
+/// `bin/` (Python wheels keep it at `cua/bin/`), `~/.cua/bin`, then `PATH`.
 pub fn bin() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("CUA_NETGW").map(PathBuf::from)
+    if let Some(p) = std::env::var_os("CUA_NETGW")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
         && p.is_file()
     {
         return Some(p);
     }
-    let beside = |dir: Option<PathBuf>| dir.map(|d| d.join(BIN)).filter(|p| p.is_file());
-    if let Some(p) = beside(
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(Path::to_path_buf)),
-    ) {
-        return Some(p);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    let vz_dir = std::env::var_os("CUA_VZ")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .and_then(|v| v.parent().map(Path::to_path_buf));
+    search_paths(
+        exe_dir.as_deref(),
+        vz_dir.as_deref(),
+        crate::inject::module_dir().as_deref(),
+        &host::cua_home(),
+    )
+    .into_iter()
+    .find(|p| p.is_file())
+    .or_else(|| host::which(BIN))
+}
+
+/// Candidate locations for [`bin`] before `PATH`, in lookup order.
+fn search_paths(
+    exe_dir: Option<&Path>,
+    vz_dir: Option<&Path>,
+    module_dir: Option<&Path>,
+    cua_home: &Path,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(d) = exe_dir {
+        out.push(d.join(BIN));
     }
-    if let Some(p) = beside(
-        std::env::var_os("CUA_VZ")
-            .map(PathBuf::from)
-            .and_then(|v| v.parent().map(Path::to_path_buf)),
-    ) {
-        return Some(p);
+    if let Some(d) = vz_dir.filter(|d| Some(*d) != exe_dir) {
+        out.push(d.join(BIN));
     }
-    let own = host::cua_home().join("bin").join(BIN);
-    if own.is_file() {
-        return Some(own);
+    if let Some(d) = module_dir.filter(|d| Some(*d) != exe_dir) {
+        if Some(d) != vz_dir {
+            out.push(d.join(BIN));
+        }
+        out.push(d.join("bin").join(BIN));
     }
-    host::which(BIN)
+    out.push(cua_home.join("bin").join(BIN));
+    out
 }
 
 /// The error when [`bin`] finds nothing: a VM with network never starts
@@ -573,5 +596,38 @@ mod tests {
         )));
         assert!(is_gateway(Path::new("/Users/me/.cua/bin/gvproxy-v0.9.0")));
         assert!(!is_gateway(Path::new("/usr/bin/ssh")));
+    }
+
+    #[test]
+    fn search_paths_checks_exe_vz_module_and_cua_home_in_order() {
+        let exe = Path::new("/bin");
+        let vz = Path::new("/opt/vz");
+        let module = Path::new("/venv/lib/python/site-packages/cua");
+        let home = Path::new("/home/u/.cua");
+        assert_eq!(
+            search_paths(Some(exe), Some(vz), Some(module), home),
+            vec![
+                exe.join(BIN),
+                vz.join(BIN),
+                module.join(BIN),
+                module.join("bin").join(BIN),
+                home.join("bin").join(BIN),
+            ]
+        );
+        // When linked into the executable itself, module_dir is not repeated.
+        assert_eq!(
+            search_paths(Some(exe), Some(exe), Some(exe), home),
+            vec![exe.join(BIN), home.join("bin").join(BIN)]
+        );
+        // When vz_dir matches module_dir, its bin/ subdirectory is still checked.
+        assert_eq!(
+            search_paths(Some(exe), Some(module), Some(module), home),
+            vec![
+                exe.join(BIN),
+                module.join(BIN),
+                module.join("bin").join(BIN),
+                home.join("bin").join(BIN),
+            ]
+        );
     }
 }

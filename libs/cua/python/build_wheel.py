@@ -9,14 +9,16 @@ libs/cua/target/release are used.
 
 - `cua`: the library next to `_native.py`. Every wheel also carries the
   static Linux cua-spacesd (`--spacesd`, the `cua-spacesd-linux-<arch>` that
-  .github/scripts/fetch_static_spacesd.sh fetches) in `cua/bin/`, where the
-  in-process SDK finds it to inject into images that lack one. The helper
-  runs in a Linux guest, so macOS and Windows wheels need it too: their local
+  .github/scripts/fetch_static_spacesd.sh fetches) and the network gateway
+  (`--netgw`, `cua-netgw` or `cua-netgw.exe` from libs/cua/netgw/build.sh) in
+  `cua/bin/`, where the in-process SDK finds them. The static cua-spacesd runs
+  in a Linux guest, so macOS and Windows wheels need it too: their local
   containers and microVMs are Linux.
 - `cua-cli` (cli/): `cua_cli/bin/cua[.exe]`, which the `cua` wheel requires
   at its own version (added at build time; a source install has no pin) and
   whose `cua` console command runs it, pointing it at that cua-spacesd
-  (`$CUA_SPACESD_STATIC`). `--no-cli` skips it.
+  (`$CUA_SPACESD_STATIC`) and, when no sibling sits next to `cua`, at that
+  network gateway (`$CUA_NETGW`). `--no-cli` skips it.
 
 The CLI and the library are separate wheels because each repeats most of
 the Rust code and PyPI caps a file at 100 MB. Both are tagged for the
@@ -26,6 +28,7 @@ it.
 Usage:
     python build_wheel.py [--library PATH] [--cli PATH|--no-cli]
                           [--spacesd PATH|--no-spacesd]
+                          [--netgw PATH|--no-netgw]
                           [--platform darwin|linux|windows]
                           [--arch x86_64|arm64|universal] [--out-dir DIR]
 """
@@ -93,6 +96,16 @@ def main() -> None:
         action="store_true",
         help="build a wheel without it (test builds: images without cua-spacesd fail)",
     )
+    parser.add_argument(
+        "--netgw",
+        type=Path,
+        help="the cua-netgw network gateway binary (required for every wheel)",
+    )
+    parser.add_argument(
+        "--no-netgw",
+        action="store_true",
+        help="build a wheel without it (test builds: networked VMs behind cua-netgw fail)",
+    )
     parser.add_argument("--platform", choices=sorted(LIB_NAMES))
     parser.add_argument("--arch", choices=["x86_64", "arm64", "universal"])
     parser.add_argument("--out-dir", type=Path, default=HERE / "dist")
@@ -124,9 +137,25 @@ def main() -> None:
             raise SystemExit(f"a {system} wheel needs --spacesd PATH (the static {name})")
         if not args.spacesd.is_file():
             raise SystemExit(f"missing static cua-spacesd {args.spacesd}")
-        bin_dir.mkdir()
+        bin_dir.mkdir(exist_ok=True)
         shutil.copy2(args.spacesd, bin_dir / name)
         (bin_dir / name).chmod(0o755)
+
+    if args.no_netgw:
+        if args.netgw is not None:
+            raise SystemExit("--netgw and --no-netgw conflict")
+    else:
+        netgw_name = "cua-netgw.exe" if system == "windows" else "cua-netgw"
+        if args.netgw is None:
+            raise SystemExit(f"a {system} wheel needs --netgw PATH ({netgw_name})")
+        netgw = args.netgw
+        if not netgw.exists() and system == "windows" and netgw.suffix.lower() != ".exe":
+            netgw = netgw.with_name(netgw.name + ".exe")
+        if not netgw.is_file():
+            raise SystemExit(f"missing cua-netgw binary {netgw}")
+        bin_dir.mkdir(exist_ok=True)
+        shutil.copy2(netgw, bin_dir / netgw_name)
+        (bin_dir / netgw_name).chmod(0o755)
 
     shutil.rmtree(CLI_BIN, ignore_errors=True)
     if not args.no_cli:

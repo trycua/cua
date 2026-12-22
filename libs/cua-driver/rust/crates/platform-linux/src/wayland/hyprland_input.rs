@@ -64,7 +64,7 @@ fn validate_target_route(target: &Value, route: DeliveryRoute) -> Result<()> {
 
 /// Validate the whole string before dispatching any keys. Physical key delivery
 /// uses the compositor's keyboard layout; these codes describe US ASCII keys.
-pub(crate) fn text_actions(text: &str) -> Result<Vec<Action>> {
+fn text_actions(text: &str) -> Result<Vec<Action>> {
     let text = super::text_keys::typable_text(text)?;
     if text.len() > 4096 || !text.is_ascii() {
         return Err(super::text_keys::refused(
@@ -141,7 +141,7 @@ const MAX_DETENTS_PER_PACKET: usize = 100;
 /// wheel packets. `amount` is the public 1..=50 count of lines or pages. A page
 /// request that exceeds one packet becomes several consecutive same-direction
 /// packets whose detents sum exactly to `amount * PAGE_WHEEL_DETENTS`.
-pub(crate) fn scroll_actions(
+fn scroll_actions(
     point: Option<(f64, f64)>,
     direction: &str,
     amount: usize,
@@ -1038,19 +1038,79 @@ pub fn cleanup_runtime(prefix: &str) {
     }
 }
 
-pub(crate) enum Command {
-    Single(Action),
-    Text(String),
-    Wheel(Vec<Action>),
+pub(crate) struct Command {
+    actions: Vec<Action>,
+    sequence: bool,
 }
-impl From<Action> for Command {
-    fn from(value: Action) -> Self {
-        Self::Single(value)
+
+impl Command {
+    pub(crate) fn prepare(input: crate::input::action::WindowCommand) -> Result<Self> {
+        use crate::input::action::WindowCommand as C;
+        let one = |action| Self {
+            actions: vec![action],
+            sequence: false,
+        };
+        Ok(match input {
+            C::Activate => one(Action::Activate),
+            C::Hover { x, y } => one(Action::Hover { x, y }),
+            C::Click {
+                point,
+                button,
+                count,
+            } => {
+                let (x, y) = point.local.xy();
+                one(Action::Click {
+                    x,
+                    y,
+                    button: button.into(),
+                    count,
+                })
+            }
+            C::Drag {
+                from,
+                to,
+                button,
+                duration_ms,
+                ..
+            } => {
+                ensure!(button == 1, "only an unmodified left drag is supported");
+                one(Action::Drag {
+                    from: from.local.xy(),
+                    to: to.local.xy(),
+                    duration_ms,
+                })
+            }
+            C::Key { key, modifiers } => {
+                ensure!(
+                    !key.is_empty() && (key == "+" || !key.contains('+')),
+                    "invalid modified key chord"
+                );
+                one(Action::Key { key, modifiers })
+            }
+            C::Scroll {
+                point,
+                direction,
+                amount,
+                by,
+            } => {
+                let actions = scroll_actions(point.map(|p| p.local.xy()), &direction, amount, by)?;
+                Self {
+                    sequence: actions.len() > 1,
+                    actions,
+                }
+            }
+            C::Text { text, .. } => {
+                let actions = text_actions(&text)?;
+                ensure!(!actions.is_empty(), "text must not be empty");
+                Self {
+                    actions,
+                    sequence: true,
+                }
+            }
+        })
     }
 }
 
-/// One lifecycle owns each lane. A primary-seat operation needs a foreground
-/// permit even when the same client previously handled an isolated action.
 pub(crate) fn execute(
     plan: crate::interaction::Admitted,
     owner: Option<String>,
@@ -1069,26 +1129,7 @@ pub(crate) fn execute(
     } else {
         DeliveryRoute::Background
     };
-    let (actions, sequence) = match input {
-        Command::Single(action) => (vec![action], false),
-        Command::Text(text) => {
-            let actions = text_actions(&text)?;
-            ensure!(
-                !actions.is_empty(),
-                "{} text must not be empty",
-                route.mode()
-            );
-            (actions, true)
-        }
-        Command::Wheel(actions) => {
-            ensure!(
-                !actions.is_empty() && actions.iter().all(|a| matches!(a, Action::Scroll { .. })),
-                "scroll requires wheel actions"
-            );
-            let sequence = actions.len() > 1;
-            (actions, sequence)
-        }
-    };
+    let Command { actions, sequence } = input;
     let (pid, address) = target;
     cancellation.check()?;
     ensure!(enabled(), "Hyprland isolated input is unavailable");

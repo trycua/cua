@@ -730,7 +730,10 @@ fn resolve_launched_windows(
     loop {
         // A popup of a running app is new and carries the app's class, but
         // no launch opened it.
-        let all = crate::wayland::kwin_capture::without_popups(crate::inventory::infos(None)?);
+        let all: Vec<_> = crate::inventory::infos(None)?
+            .into_iter()
+            .filter(|w| !crate::inventory::is_popup(w.xid))
+            .collect();
         if let Some(launched) = settle_launch(
             &all,
             launcher_pid,

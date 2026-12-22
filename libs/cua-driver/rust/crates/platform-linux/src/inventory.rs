@@ -441,6 +441,9 @@ pub(crate) fn default_window(pid: u32) -> Option<u64> {
     )
 }
 
+#[cfg(test)]
+pub(crate) use crate::wayland::kwin_capture::register_popup;
+
 pub(crate) fn is_popup(id: u64) -> bool {
     crate::wayland::kwin_capture::popup_owner(id).is_some()
 }
@@ -995,6 +998,15 @@ mod tests {
         assert!(Listing::new(Provider::Sway, windows)
             .find(first, Some(pid))
             .is_err());
+    }
+
+    #[test]
+    fn passive_popups_are_not_pid_defaults_even_with_the_highest_stacking_position() {
+        let popup = register_popup("pid-read-popup", "main");
+        let mut menu = record(popup, 0);
+        menu.info.z_index = Some(9);
+        let listing = Listing::new(Provider::KWin, vec![menu, record(1, 0)]);
+        assert_eq!(listing.for_pid(std::process::id()).unwrap().key.id, 1);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::action::{foreground_budget, WindowCommand};
+use crate::input::delivery::input_error_result;
 use async_trait::async_trait;
 use cua_driver_contract::MoveCursorInput;
 use cua_driver_core::{
@@ -15,8 +17,8 @@ use std::sync::Arc;
 use crate::routes::LinuxPointer as _;
 
 use super::impl_::{
-    foreground_budget, input_error_result, resolve_cursor_key, reveal_pointer_action_for,
-    screenshot_scale, spawn_blocking_bounded, start_plugin, ToolState,
+    resolve_cursor_key, reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded,
+    ToolState,
 };
 
 // ── move_cursor ───────────────────────────────────────────────────────────────
@@ -185,8 +187,11 @@ impl MoveCursorTool {
         if !plan.isolated() {
             return window_hover_result(&moved, args, HoverOutcome::Unavailable);
         }
-        let action = crate::wayland::hyprland_input::Action::Hover { x, y };
-        let (_cancellation, dispatch) = match start_plugin(plan, args, (pid, xid), action, None) {
+        let action = WindowCommand::Hover { x, y };
+        let (_cancellation, dispatch) = match plan
+            .prepare_plugin(pid, xid, action)
+            .and_then(|prepared| prepared.start(args, None))
+        {
             Ok(dispatch) => dispatch,
             Err(_) => return window_hover_result(&moved, args, HoverOutcome::Unavailable),
         };
@@ -333,7 +338,7 @@ fn window_hover_result(moved: &str, args: &Value, outcome: HoverOutcome) -> Tool
 /// Refusals of the X11 hover keep the click route's codes: an occluded or
 /// out-of-window point is refused before any input is sent.
 fn hover_error_result(error: anyhow::Error, moved: &str) -> ToolResult {
-    let mut result = super::impl_::linux_input_error(error);
+    let mut result = crate::input::delivery::linux_input_error(error);
     if let Some(structured) = result.structured_content.as_mut() {
         structured["hover_delivered"] = json!(false);
         structured["moved_overlay"] = json!(moved);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::action::{foreground_budget, WindowCommand, WindowPoint};
+use crate::input::delivery::{input_error_result, plugin_refusal};
 use async_trait::async_trait;
 use cua_driver_contract::ScrollInput;
 use cua_driver_core::{
@@ -15,9 +17,8 @@ use crate::routes::LinuxPointer as _;
 
 use super::impl_::{
     coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
-    desktop_to_window_local, explicit_keyboard_cursor_target, foreground_budget,
-    input_error_result, invalid_pointer_arguments, is_webkitgtk_embedder, keyboard_window_center,
-    named_session_cursor_key, plugin_action, plugin_refusal, prove_token_element,
+    desktop_to_window_local, explicit_keyboard_cursor_target, invalid_pointer_arguments,
+    is_webkitgtk_embedder, keyboard_window_center, named_session_cursor_key, prove_token_element,
     resolve_cursor_key, resolve_element_local_coords, reveal_pointer_action_for, screenshot_scale,
     spawn_blocking_bounded, stale_observed_element, unavailable_chromium_background,
     unavailable_synthetic_pointer_background, unavailable_webkit_background,
@@ -382,125 +383,50 @@ impl Tool for ScrollTool {
                 return refusal;
             }
         }
-        if plan.plugin() {
-            if xid_opt.is_none() {
+        if plan.is_native() {
+            if let Some(refusal) = plan.physical_refusal() {
+                return refusal;
+            }
+            if plan.plugin() && xid_opt.is_none() {
                 return plugin_refusal(
                     plan,
                     "an exact window_id or window-bound element token is required",
                 );
             }
-            let point = if let Some(element) = token.clone() {
-                match tokio::task::spawn_blocking(move || {
-                    resolve_element_local_coords(pid, &element, Some(xid))
+            let point =
+                match spawn_blocking_bounded("scroll target", foreground_budget(0), move || {
+                    let local = match (pixel_target, token) {
+                        (Some(point), _) => Some(point),
+                        (None, Some(element)) => {
+                            let (_, x, y) = resolve_element_local_coords(pid, &element, Some(xid))?;
+                            Some((x, y))
+                        }
+                        (None, None) => None,
+                    };
+                    local.map(|p| WindowPoint::resolve(pid, xid, p)).transpose()
                 })
                 .await
                 {
-                    Ok(Ok((_, x, y))) => Some((x, y)),
-                    _ => {
-                        return plugin_refusal(plan, "could not resolve exact element coordinates")
+                    Ok(Ok(point)) => point,
+                    Ok(Err(error)) => return input_error_result(error),
+                    Err(error) => {
+                        return ToolResult::error(format!("Scroll target task failed: {error}"))
                     }
-                }
-            } else {
-                pixel_target
-            };
-            let actions =
-                match crate::wayland::hyprland_input::scroll_actions(point, &direction, amount, by)
-                {
-                    Ok(actions) => actions,
-                    Err(error) => return plugin_refusal(plan, error.to_string()),
                 };
-            return plugin_action(
-                plan,
-                &args,
-                pid,
-                xid,
-                crate::wayland::hyprland_input::Command::Wheel(actions),
-            )
-            .await;
-        }
-        if plan.injected() {
-            let Some((x, y)) = pixel_target else {
-                return crate::input::delivery::background_unavailable_error(
-                    crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-                );
-            };
-            let direction_for_inject = direction.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                crate::wayland::inject_scroll(pid, xid, x, y, &direction_for_inject, amount as u32)
-            })
-            .await;
-            return match result {
-                Ok(Ok(())) => sent(
-                    "scroll",
+            return plan
+                .dispatch_pointer(
                     &args,
-                    ActionTransport::LinuxCuaCompositorInject,
-                    ActualDelivery::Background,
-                    format!("Scrolled {direction} {amount} ticks."),
-                ),
-                Ok(Err(error)) => input_error_result(error),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
-            };
-        }
-
-        if plan.is_native() {
-            if let Some(refusal) = plan.physical_refusal() {
-                return refusal;
-            }
-            let direction_for_wayland = direction.clone();
-            let local_point = match (pixel_target, token.clone()) {
-                (Some(point), _) => Some(point),
-                (None, Some(element)) => {
-                    let idx = element.index;
-                    match tokio::task::spawn_blocking(move || {
-                        resolve_element_local_coords(pid, &element, Some(xid))
-                    })
-                    .await
-                    {
-                        Ok(Ok((_resolved_xid, x, y))) => Some((x, y)),
-                        Ok(Err(error)) => {
-                            return ToolResult::error(format!(
-                                "Could not resolve scroll element [{idx}] coordinates: {error}"
-                            ))
-                        }
-                        Err(error) => {
-                            return ToolResult::error(format!(
-                                "Scroll element coordinate task failed: {error}"
-                            ))
-                        }
-                    }
-                }
-                (None, None) => None,
-            };
-            let output_point = match local_point
-                .map(|(x, y)| {
-                    crate::layout::space::Aimed::window(xid, x.round() as i32, y.round() as i32)
-                })
-                .transpose()
-            {
-                Ok(point) => point,
-                Err(error) => return input_error_result(error),
-            };
-            let ticks = plan.wheel_ticks(amount, by);
-            let result =
-                spawn_blocking_bounded("scroll", foreground_budget(ticks as usize), move || {
-                    plan.foreground(pid, xid, || {
-                        crate::wayland::scroll_at(xid, output_point, &direction_for_wayland, ticks)
-                    })
-                })
+                    pid,
+                    xid,
+                    WindowCommand::Scroll {
+                        point,
+                        direction,
+                        amount,
+                        by,
+                    },
+                )
                 .await;
-            return match result {
-                Ok(Ok(sender)) => sent(
-                    "scroll",
-                    &args,
-                    sender,
-                    ActualDelivery::Foreground,
-                    format!("Scrolled {direction} {ticks} ticks (delivery_mode=foreground)."),
-                ),
-                Ok(Err(error)) => input_error_result(error),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
-            };
         }
-
         if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
             return refusal;
         }

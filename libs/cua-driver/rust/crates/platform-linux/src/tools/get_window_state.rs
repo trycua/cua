@@ -52,17 +52,6 @@ fn megapixel_long_edge_cap(w: u32, h: u32, max_pixels: u64) -> Option<u32> {
     Some(edge)
 }
 
-/// The pid's topmost window when the KWin adapter listed it. Other compositors,
-/// and a KWin that doesn't let this executable enumerate, keep the existing choice.
-fn kwin_topmost_window(pid: u32) -> Option<u64> {
-    if !crate::session::is_wayland() || !crate::wayland::kwin_capture::may_be_session() {
-        return None;
-    }
-    super::impl_::pid_fallback_window_resolver()(i64::from(pid))
-        .filter(|window| crate::wayland::kwin_capture::knows_window(*window))
-}
-
-/// The window a pid-only read means when the input resolver chose none.
 #[derive(Debug, PartialEq)]
 enum PidRead {
     Window(u64),
@@ -492,15 +481,16 @@ impl Tool for GetWindowStateTool {
             None => {
                 let chosen = tokio::task::spawn_blocking(move || {
                     // A KWin handle first: X11's popup and focus reads can't choose among them.
-                    if let Some(window) = kwin_topmost_window(pid) {
-                        return PidRead::Window(window);
-                    }
-                    if let Some(popup) = X11::open().ok().and_then(|x| {
-                        x.popup_windows()
-                            .into_iter()
-                            .rev()
-                            .find(|p| app_popup(&x, p, pid))
-                    }) {
+                    if let Some(popup) = (!crate::session::is_wayland())
+                        .then(|| X11::open().ok())
+                        .flatten()
+                        .and_then(|x| {
+                            x.popup_windows()
+                                .into_iter()
+                                .rev()
+                                .find(|p| app_popup(&x, p, pid))
+                        })
+                    {
                         return PidRead::Window(popup.window);
                     }
                     super::impl_::pid_fallback_window_resolver()(i64::from(pid))
@@ -1241,19 +1231,16 @@ fn describe_tree_source(
 /// One-line, model-facing explanation of a partial tree and what to do about
 /// it. Shared by the text header and the structured `degraded_reason`.
 fn window_capture_error(xid: u64, error: &anyhow::Error) -> Value {
-    if error.is::<crate::wayland::kwin_capture::WindowMinimized>() {
-        return json!({
-            "code": "window_minimized",
-            "window_id": xid,
-            "reason": error.to_string(),
-            "suggestion": "Read the accessibility tree with include_screenshot:false or restore the window before taking a screenshot."
-        });
-    }
+    let code = crate::capture::refusal_code(error);
+    let suggestion = match code {
+        "window_minimized" => "Read the accessibility tree with include_screenshot:false or restore the window before taking a screenshot.",
+        _ => "Use the accessibility tree or refresh the window when it is fully visible on a single output.",
+    };
     json!({
-        "code":crate::capture::refusal_code(error),
+        "code":code,
         "window_id": xid,
         "reason": error.to_string(),
-        "suggestion": "Use the accessibility tree or refresh the window when it is fully visible on a single output."
+        "suggestion": suggestion
     })
 }
 

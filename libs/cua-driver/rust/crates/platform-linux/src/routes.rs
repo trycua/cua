@@ -412,6 +412,119 @@ mod tests {
         Injected, Hyprland, Niri, Mutter, KWin, Sway, Umbriel, Generic,
     ];
 
+    /// Keep adapter mechanics behind the session, inventory, layout and
+    /// input boundaries. A protocol handle keyed by u32 is not a PID origin.
+    #[test]
+    fn linux_source_boundaries() {
+        use std::path::Path;
+        fn scan(base: &Path, dir: &Path) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(base, &path);
+                    continue;
+                }
+                if path.extension().is_none_or(|ext| ext != "rs") {
+                    continue;
+                }
+                let name = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let source = std::fs::read_to_string(&path).unwrap();
+                let code = if name == "routes.rs" {
+                    source.split_once("#[cfg(test)]\nmod tests").unwrap().0
+                } else {
+                    &source
+                };
+                let compact: String = code
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .flat_map(str::split_whitespace)
+                    .collect();
+                let forbid = |pattern: &str| {
+                    assert!(
+                        !compact.contains(pattern),
+                        "{name} crosses a Linux boundary with {pattern}"
+                    )
+                };
+                if name != "session.rs" {
+                    forbid("is_session()");
+                    for key in [
+                        "HYPRLAND_INSTANCE_SIGNATURE",
+                        "NIRI_SOCKET",
+                        "SWAYSOCK",
+                        "UMBRIEL_SOCKET",
+                        "CUA_INJECT_SOCKET",
+                        "LIBEI_SOCKET",
+                        "WAYLAND_DISPLAY",
+                        "XDG_CURRENT_DESKTOP",
+                        "XDG_SESSION_DESKTOP",
+                        "XDG_SESSION_TYPE",
+                        "DESKTOP_SESSION",
+                        "CUA_DRIVER_RS_ENABLE_WAYLAND",
+                        "CUA_WAYLAND_NEST",
+                    ] {
+                        for read in ["var", "var_os"] {
+                            forbid(&format!(r#"{read}("{key}")"#));
+                        }
+                    }
+                }
+                if name.starts_with("tools/") || name.starts_with("atspi/") {
+                    forbid("wayland::");
+                    forbid("usecrate::wayland");
+                    forbid("usecrate::{wayland");
+                    forbid("activate_window(");
+                    forbid("request_activation(");
+                }
+                if !name.starts_with("x11/") {
+                    forbid("translate_coordinates(");
+                }
+                if name != "input/foreground.rs" {
+                    forbid("activate_window(");
+                    forbid("request_activation(");
+                }
+                forbid(r#""wayland_activate""#);
+                // Each allowed value type has a non-geometry use. A new
+                // process-only coordinate cache must not consume a spare slot.
+                let allowed: &[&str] = match name.as_str() {
+                    "atspi/native.rs" => &["HeldApp", "HeldApp"],
+                    "atspi/native/hit.rs" => &["(Vec<RawObjectRef>,Instant)"],
+                    "wayland/overlay.rs" => &["NativeOutput", "(*mutlibc::c_void,usize,i32)"],
+                    "wayland/ext_toplevel.rs" => &["PendingRecord", "ToplevelRecord", "String"],
+                    "wayland/mod.rs" => &["Toplevel", "ZwlrForeignToplevelHandleV1"],
+                    "input/focus_guard/events.rs" => &["(Window,Option<u32>)"],
+                    "tools/impl_.rs" => &["Vec<u32>", "Vec<u32>", "Vec<u32>"],
+                    _ => &[],
+                };
+                let mut allowed = allowed.to_vec();
+                for map in compact.split("HashMap<u32,").skip(1) {
+                    let Some(index) = allowed
+                        .iter()
+                        .position(|ty| map.starts_with(&format!("{ty}>")))
+                    else {
+                        panic!("{name} adds a u32-keyed map. Use WindowKey for window state.");
+                    };
+                    allowed.swap_remove(index);
+                }
+                let ceiling = match name.as_str() {
+                    "tools/impl_.rs" => 4500,
+                    "tools/click.rs" => 2000,
+                    "tools/get_window_state.rs" => 1400,
+                    "wayland/mod.rs" => 4900,
+                    _ => usize::MAX,
+                };
+                assert!(
+                    source.lines().count() <= ceiling,
+                    "{name} exceeds its {ceiling}-line budget"
+                );
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        scan(&root, &root);
+    }
+
     #[test]
     fn every_x_backend_uses_only_x_resources() {
         for backend in [Backend::X11, Backend::XWayland] {

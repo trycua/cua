@@ -140,9 +140,15 @@ pub(crate) mod space {
             }
 
             pub(crate) fn window(id: u64, x: i32, y: i32) -> anyhow::Result<Self> {
-                let record = inventory::resolve(WindowKey::current(id), None)?;
-                if record.placement.is_none() && record.provider == inventory::Provider::Niri {
-                    if let Some(error) = crate::wayland::niri::tiled_refusal(id) {
+                Self::from_inventory(None, id, x, y)
+            }
+            pub(crate) fn for_owner(pid: u32, id: u64, x: i32, y: i32) -> anyhow::Result<Self> {
+                Self::from_inventory(Some(pid), id, x, y)
+            }
+            fn from_inventory(pid: Option<u32>, id: u64, x: i32, y: i32) -> anyhow::Result<Self> {
+                let record = inventory::resolve(WindowKey::current(id), pid)?;
+                if record.placement.is_none() {
+                    if let Some(error) = missing_geometry_reason(id) {
                         return Err(error);
                     }
                 }
@@ -221,6 +227,11 @@ pub(crate) mod space {
                 self.target == other.target && self.revision == other.revision
             }
 
+            /// Check an exact, focus-independent route before sending local input.
+            pub(crate) fn check_target(self, pid: u32, id: u64) -> anyhow::Result<()> {
+                let window = inventory::exact(pid, id)?;
+                self.check(&LayoutSnapshot::current()?, Some(&window))
+            }
             pub(crate) fn holds(self) -> anyhow::Result<()> {
                 #[cfg(test)]
                 if self.revision == [0; 32] {
@@ -263,13 +274,20 @@ pub(crate) mod space {
             }
         }
 
-        pub(crate) fn placement(window_id: u64) -> anyhow::Result<(i32, i32, u32, u32)> {
-            if crate::session::is_wayland() {
-                return crate::wayland::window_geometry(window_id)
-                    .filter(|&(_, _, w, h)| w > 0 && h > 0)
-                    .ok_or_else(|| GeometryRefusal::Unplaced.into());
+        pub(crate) fn missing_geometry_reason(window_id: u64) -> Option<anyhow::Error> {
+            if crate::session::native_is(crate::session::Compositor::Niri) {
+                return crate::wayland::niri::tiled_refusal(window_id);
             }
-            crate::x11::XWindow::target(window_id)?.geometry()
+            None
+        }
+
+        pub(crate) fn placement(window_id: u64) -> anyhow::Result<(i32, i32, u32, u32)> {
+            if !crate::session::is_wayland() {
+                return crate::x11::XWindow::target(window_id)?.geometry();
+            }
+            let record = inventory::resolve(WindowKey::current(window_id), None)?;
+            record.require_exact()?;
+            Ok(record.placement.ok_or(GeometryRefusal::Unplaced)?.tuple())
         }
 
         pub(crate) fn local_to_screen(

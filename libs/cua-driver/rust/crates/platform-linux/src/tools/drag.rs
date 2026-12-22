@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::action::{foreground_budget, WindowCommand, WindowPoint};
+use crate::input::delivery::{input_error_result, plugin_refusal};
+use crate::overlay::{overlay_glide_to_for, overlay_snap_to_for};
 use async_trait::async_trait;
 use cua_driver_contract::{ClickButton, DragInput};
 use cua_driver_core::{
@@ -15,14 +18,12 @@ use crate::routes::LinuxPointer as _;
 
 use super::impl_::{
     coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
-    desktop_to_window_local, drag_steps, foreground_budget, input_error_result,
-    invalid_pointer_arguments, keys_refused_for_focused_app_while_action_runs,
-    keys_refused_while_action_runs, overlay_glide_to_for, overlay_snap_to_for, parse_mouse_button,
-    plugin_action_with_overlay, plugin_refusal, press_x11_drag_start, resolve_cursor_key,
-    screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
-    unavailable_chromium_background, unavailable_synthetic_pointer_background,
-    unavailable_webkit_background, window_local_to_screen, CoordinateContext, PointerRoute,
-    ToolState,
+    desktop_to_window_local, drag_steps, invalid_pointer_arguments,
+    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
+    parse_mouse_button, press_x11_drag_start, resolve_cursor_key, screenshot_scale,
+    spawn_blocking_bounded, synthetic_pointer_is_dropped, unavailable_chromium_background,
+    unavailable_synthetic_pointer_background, unavailable_webkit_background,
+    window_local_to_screen, CoordinateContext, PointerRoute, ToolState,
 };
 use crate::interaction::{recorded, sent};
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
@@ -404,69 +405,36 @@ impl Tool for DragTool {
             }
         }
 
-        if plan.plugin() {
-            if button_str != "left" || args.get("modifier").is_some_and(|value| !value.is_null()) {
-                return plugin_refusal(plan, "only an unmodified left drag is supported");
-            }
-            let aim = |x: f64, y: f64| {
-                crate::layout::space::Aimed::window(xid, x.round() as i32, y.round() as i32)
-            };
-            let (from, to) = match (aim(from_x, from_y), aim(to_x, to_y)) {
-                (Ok(from), Ok(to)) => (from.xy(), to.xy()),
-                (Err(error), _) | (_, Err(error)) => return input_error_result(error),
-            };
-            let input = crate::wayland::hyprland_input::Action::Drag {
-                from: (from_x, from_y),
-                to: (to_x, to_y),
-                duration_ms,
-            };
-            return plugin_action_with_overlay(
-                plan,
-                &args,
-                pid,
-                xid,
-                input,
-                Some(async move {
-                    overlay_snap_to_for(&cursor_id, from.0 as f64, from.1 as f64, None);
-                    track_overlay_drag_for(
-                        cursor_id,
-                        (from.0 as f64, from.1 as f64),
-                        (to.0 as f64, to.1 as f64),
-                        duration_ms,
-                        steps,
-                    )
-                    .await;
-                }),
-            )
-            .await;
-        }
-        crate::overlay::send_command_for(
-            cursor_id.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(xid),
-        );
-        let wayland_points = match plan
-            .is_native()
-            .then(|| {
-                crate::layout::space::Aimed::window(
-                    xid,
-                    from_x.round() as i32,
-                    from_y.round() as i32,
-                )
-                .and_then(|from| {
-                    crate::layout::space::Aimed::window(
-                        xid,
-                        to_x.round() as i32,
-                        to_y.round() as i32,
-                    )
-                    .map(|to| (from, to))
-                })
-            })
-            .transpose()
+        if plan.plugin()
+            && (button_str != "left" || args.get("modifier").is_some_and(|value| !value.is_null()))
         {
-            Ok(points) => points,
-            Err(error) => return input_error_result(error),
+            return plugin_refusal(plan, "only an unmodified left drag is supported");
+        }
+        let native_points = if plan.is_native() {
+            match spawn_blocking_bounded("drag targets", foreground_budget(0), move || {
+                let from = WindowPoint::resolve(pid, xid, (from_x, from_y))?;
+                let to = WindowPoint::resolve(pid, xid, (to_x, to_y))?;
+                anyhow::ensure!(from.aimed.same_target(to.aimed), "geometry_changed");
+                Ok((from, to))
+            })
+            .await
+            {
+                Ok(Ok(points)) => Some(points),
+                Ok(Err(error)) => return input_error_result(error),
+                Err(error) => {
+                    return ToolResult::error(format!("Drag target task failed: {error}"))
+                }
+            }
+        } else {
+            None
         };
-        let screen_from = if let Some((from, _)) = wayland_points {
+        if !plan.plugin() {
+            crate::overlay::send_command_for(
+                cursor_id.clone(),
+                cursor_overlay::OverlayCommand::PinAbove(xid),
+            );
+        }
+        let screen_from = if let Some((from, _)) = native_points {
             Some((from.xy().0 as f64, from.xy().1 as f64))
         } else {
             tokio::task::spawn_blocking(move || window_local_to_screen(xid, from_x, from_y))
@@ -474,7 +442,7 @@ impl Tool for DragTool {
                 .ok()
                 .and_then(|result| result.ok())
         };
-        if let Some((sx_from, sy_from)) = screen_from {
+        if let Some((sx_from, sy_from)) = screen_from.filter(|_| !plan.plugin()) {
             overlay_glide_to_for(&cursor_id, sx_from, sy_from).await;
             self.state
                 .cursor_registry
@@ -491,31 +459,43 @@ impl Tool for DragTool {
         // Native Wayland: emit press + interpolated motion + release as one
         // virtual-pointer (wlroots) or libei (GNOME/KDE) sequence, output-relative
         // coords. Returns early so we don't fall into the X11 XSendEvent loop below.
-        if let Some((from_aimed, to_aimed)) = wayland_points {
-            let steps_u32 = steps as u32;
-            let inject = plan.injected();
+        if let Some((from, to)) = native_points {
+            let command = WindowCommand::Drag {
+                from,
+                to,
+                steps,
+                button,
+                duration_ms,
+            };
+            let ((from_output_x, from_output_y), (to_output_x, to_output_y)) = (from.xy(), to.xy());
+            if plan.plugin() {
+                let prepared = match plan.prepare_plugin(pid, xid, command) {
+                    Ok(prepared) => prepared,
+                    Err(refusal) => return refusal,
+                };
+                return prepared
+                    .with_overlay(
+                        &args,
+                        Some(async move {
+                            let start = (f64::from(from_output_x), f64::from(from_output_y));
+                            overlay_snap_to_for(&cursor_id, start.0, start.1, None);
+                            track_overlay_drag_for(
+                                cursor_id,
+                                start,
+                                (f64::from(to_output_x), f64::from(to_output_y)),
+                                duration_ms,
+                                steps,
+                            )
+                            .await;
+                        }),
+                    )
+                    .await;
+            }
             let drag_result = spawn_blocking_bounded(
                 "drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
-                move || {
-                    if inject {
-                        return crate::wayland::inject_drag(
-                            pid,
-                            xid,
-                            (from_x, from_y),
-                            (to_x, to_y),
-                            steps,
-                            button as u32,
-                        )
-                        .map(|()| ActionTransport::LinuxCuaCompositorInject);
-                    }
-                    plan.foreground(pid, xid, || {
-                        crate::wayland::drag(from_aimed, to_aimed, steps_u32, duration_ms, button)
-                    })
-                },
+                move || plan.send_window(pid, xid, command, || Ok(())),
             );
-            let ((from_output_x, from_output_y), (to_output_x, to_output_y)) =
-                (from_aimed.xy(), to_aimed.xy());
             let visual_drag = track_overlay_drag_for(
                 cursor_id.clone(),
                 (f64::from(from_output_x), f64::from(from_output_y)),
@@ -536,11 +516,7 @@ impl Tool for DragTool {
                     "drag",
                     &args,
                     sender,
-                    if inject {
-                        ActualDelivery::Background
-                    } else {
-                        ActualDelivery::Foreground
-                    },
+                    plan.actual(),
                     format!(
                         "Posted drag ({button_str}) to pid {pid} \
                      from ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) \

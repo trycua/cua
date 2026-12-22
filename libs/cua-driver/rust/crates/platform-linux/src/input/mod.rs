@@ -1686,127 +1686,6 @@ fn ewmh_active_window(display: *mut x11::xlib::Display) -> Option<x11::xlib::Win
     }
 }
 
-/// Current X server time via the standard PropertyNotify round-trip.
-/// EWMH activation requests stamped CurrentTime(0) lose to the WM's
-/// focus-stealing prevention whenever any newer input exists.
-fn x_server_time(display: *mut x11::xlib::Display) -> x11::xlib::Time {
-    unsafe {
-        let root = x11::xlib::XDefaultRootWindow(display);
-        let win = x11::xlib::XCreateSimpleWindow(display, root, -1, -1, 1, 1, 0, 0, 0);
-        x11::xlib::XSelectInput(display, win, x11::xlib::PropertyChangeMask);
-        let atom = x11::xlib::XInternAtom(display, c"CUA_TIME_PROBE".as_ptr(), x11::xlib::False);
-        x11::xlib::XChangeProperty(
-            display,
-            win,
-            atom,
-            x11::xlib::XA_STRING,
-            8,
-            x11::xlib::PropModeReplace,
-            [0u8].as_ptr(),
-            0,
-        );
-        x11::xlib::XSync(display, 0);
-        let mut time: x11::xlib::Time = x11::xlib::CurrentTime;
-        let mut ev: x11::xlib::XEvent = std::mem::zeroed();
-        while x11::xlib::XCheckWindowEvent(display, win, x11::xlib::PropertyChangeMask, &mut ev)
-            != 0
-        {
-            if ev.get_type() == x11::xlib::PropertyNotify {
-                time = ev.property.time;
-            }
-        }
-        x11::xlib::XDestroyWindow(display, win);
-        x11::xlib::XFlush(display);
-        time
-    }
-}
-
-fn ewmh_activate_window(
-    display: *mut x11::xlib::Display,
-    window: x11::xlib::Window,
-    current_active: x11::xlib::Window,
-) {
-    unsafe {
-        let atom = x11::xlib::XInternAtom(display, c"_NET_ACTIVE_WINDOW".as_ptr(), x11::xlib::True);
-        if atom == 0 {
-            return;
-        }
-        let root = x11::xlib::XDefaultRootWindow(display);
-        let mut ev: x11::xlib::XClientMessageEvent = std::mem::zeroed();
-        ev.type_ = x11::xlib::ClientMessage;
-        ev.window = window;
-        ev.message_type = atom;
-        ev.format = 32;
-        ev.data.set_long(0, 2); // source indication: pager/tool
-        ev.data
-            .set_long(1, x_server_time(display) as std::os::raw::c_long);
-        ev.data.set_long(2, current_active as std::os::raw::c_long);
-        x11::xlib::XSendEvent(
-            display,
-            root,
-            x11::xlib::False,
-            x11::xlib::SubstructureRedirectMask | x11::xlib::SubstructureNotifyMask,
-            &mut ev as *mut _ as *mut x11::xlib::XEvent,
-        );
-        x11::xlib::XSync(display, 0);
-    }
-}
-
-/// Activate `xid` and LEAVE it active (no restore) — the persistent foreground
-/// swap behind `bring_to_front`. Returns the window that was active before, so
-/// the caller can report/inspect it. Best-effort; returns `None` prior on a
-/// headless display.
-pub(crate) fn x11_activate_window_persistent(
-    permit: &crate::interaction::ForegroundPermit,
-    xid: u64,
-) -> Result<Option<u64>> {
-    permit.check()?;
-    anyhow::ensure!(
-        !crate::session::is_wayland(),
-        "cannot activate a native window with X11"
-    );
-    // Called directly from the tool layer (bring_to_front / foreground
-    // activation), not through `send_virtual_pointer_*`/`deliver`, so without
-    // this guard its `XSetErrorHandler` swap below can race theirs: whichever
-    // thread restores its saved "previous" handler last can clobber the
-    // other's still-in-flight `ignore_x_error` installation, briefly leaving
-    // the process default handler active (which can abort the process on an
-    // unrelated async X11 error) — or vice versa. `MPX_OP_LOCK` is a leaf
-    // lock here (this function calls nothing that itself takes it), so no
-    // reentrancy risk.
-    let _op = mpx_op_guard("x11_activate_window_persistent");
-    let display = unsafe { x11::xlib::XOpenDisplay(ptr::null()) };
-    if display.is_null() {
-        bail!(
-            "cannot activate window: no X display (DISPLAY={:?})",
-            std::env::var("DISPLAY").ok()
-        );
-    }
-    let prior = ewmh_active_window(display);
-    ewmh_activate_window(
-        display,
-        xid as x11::xlib::Window,
-        prior.unwrap_or(0) as x11::xlib::Window,
-    );
-    unsafe {
-        // Some WMs honor `_NET_ACTIVE_WINDOW` as raise-only. Persistent
-        // activation must establish input focus too, just like the bounded
-        // foreground rung above, or `bring_to_front` can report success while
-        // keyboard focus remains on the previous window.
-        let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
-        x11::xlib::XSetInputFocus(
-            display,
-            xid as x11::xlib::Window,
-            x11::xlib::RevertToParent,
-            x11::xlib::CurrentTime,
-        );
-        x11::xlib::XSync(display, 0);
-        x11::xlib::XSetErrorHandler(previous_handler);
-        x11::xlib::XCloseDisplay(display);
-    }
-    Ok(prior)
-}
-
 fn button_code(button: u8) -> Result<Key> {
     match button {
         1 => Ok(Key::BTN_LEFT),
@@ -3185,7 +3064,7 @@ fn restore_focus_state(display: *mut x11::xlib::Display, saved: &SavedFocus) {
         if own_dialog(now) || !window_exists(display, prev) {
             return;
         }
-        ewmh_activate_window(display, prev, now.unwrap_or_default());
+        foreground::restore_mpx_focus(display, prev, now.unwrap_or_default());
         // If MPX left the WM's record behind, the outer guard can still
         // repair the WM-only change with its checked core-focus bounce.
         let expected = cua_driver_core::desktop_state::Window {
@@ -4671,6 +4550,9 @@ mod admission_tests {
         use cua_driver_core::desktop_state::{Dispatch, Mode, Window as Target, Worker};
         use x11rb::protocol::xtest::ConnectionExt as _;
         let (_server, display) = private_display();
+        // Keep the worker on this private desktop. Retiring a concurrent
+        // test's display would otherwise interrupt the worker before our veto.
+        let _display = crate::test_env::x11_display(&display);
         let (conn, screen) = RustConnection::connect(Some(&display))?;
         let root = conn.setup().roots[screen].root;
         conn.set_input_focus(InputFocus::PARENT, root, x11rb::CURRENT_TIME)?;
@@ -5843,8 +5725,7 @@ mod path_tests {
 
     /// Regression for the `XSetErrorHandler` swap race: every caller that
     /// could swap the process-global X11 error handler while an MPX
-    /// operation is mid-swap (`send_virtual_pointer_*`, `deliver`, and now
-    /// `x11_activate_window_persistent`) must take `MPX_OP_LOCK` first. This
+    /// operation is mid-swap must take the MPX operation lock first. This
     /// doesn't touch X11 (no display in CI), but proves the lock itself is
     /// exclusive and not reentrant-by-accident: a second `mpx_op_guard` call
     /// blocks until the first is dropped, exactly the property the handler

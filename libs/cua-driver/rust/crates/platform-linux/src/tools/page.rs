@@ -164,7 +164,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_withheld_tree_is_an_error_and_not_an_empty_page() {
-        let popup = crate::wayland::kwin_capture::register_popup("page-popup", "main");
+        let popup = crate::inventory::register_popup("page-popup", "main");
         let page = LinuxPageBackend::new();
         let errors = [
             page.get_text(i32::MAX, popup).await.err(),

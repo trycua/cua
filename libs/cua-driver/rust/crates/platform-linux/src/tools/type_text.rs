@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::action::{text_typing_budget, WindowCommand};
+use crate::input::delivery::{input_error_result, plugin_refusal};
 use crate::interaction::{recorded, sent};
 use async_trait::async_trait;
 use cua_driver_contract::TypeTextInput;
@@ -18,11 +20,11 @@ use super::impl_::{
     attach_focus_guard, background_keyboard_refusal, background_virtual_text,
     coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
     focus_hyprland_foreground, focus_nested_inject_target, foreground_structured,
-    inject_terminal_input, input_error_result, invalid_pointer_arguments, is_chromium_embedder,
-    is_terminal_process, is_webkitgtk_embedder, keys_refused_for_focused_app_while_action_runs,
-    keys_refused_while_action_runs, named_session_cursor_key, plugin_action, plugin_refusal,
+    inject_terminal_input, invalid_pointer_arguments, is_chromium_embedder, is_terminal_process,
+    is_webkitgtk_embedder, keys_refused_for_focused_app_while_action_runs,
+    keys_refused_while_action_runs, named_session_cursor_key,
     position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
-    resolve_cursor_key, spawn_blocking_bounded, stale_observed_element, text_typing_budget,
+    resolve_cursor_key, spawn_blocking_bounded, stale_observed_element,
     unavailable_chromium_background, unavailable_webkit_keyboard_background, values_agree,
     with_cleanup_warning, KeyRoute, ToolState,
 };
@@ -118,19 +120,6 @@ fn a_failed_focus_out_never_hides_a_write_that_was_sent() {
     );
     // Nothing written: the next route may run.
     assert!(attempt(Err(anyhow::anyhow!("no editable exposed"))).is_none());
-}
-
-/// `wayland::type_text_focused`, one call per character when `pacing` is
-/// positive. Wayland backends send a whole string in one request, so the
-/// default needs no batching here.
-fn wayland_focused_paced(
-    text: &str,
-    pacing: crate::input::TypePacing,
-) -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
-    if pacing.is_batched() {
-        return crate::wayland::type_text_focused(text);
-    }
-    crate::wayland::type_text_focused_paced(text, std::time::Duration::from_millis(pacing.delay_ms))
 }
 
 /// Extra call time a paced `type_text` needs on top of [`text_typing_budget`].
@@ -374,18 +363,10 @@ impl Tool for TypeTextTool {
             }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
-            let wayland = plan.is_native();
             let result = spawn_blocking_bounded(
                 "desktop type_text",
                 text_typing_budget(&text) + paced_extra(text.chars().count(), pacing),
-                move || {
-                    if wayland {
-                        wayland_focused_paced(&text, pacing)
-                    } else {
-                        crate::input::send_type_text_xtest_paced(&text, pacing)
-                            .map(|()| ActionTransport::LinuxXTest)
-                    }
-                },
+                move || WindowCommand::Text { text, pacing }.desktop_keyboard(plan),
             )
             .await;
             return match result {
@@ -537,11 +518,11 @@ impl Tool for TypeTextTool {
             if !isolated_top && !plan.plugin_foreground() {
                 return focused_only();
             }
-            match crate::wayland::hyprland_input::text_actions(&text) {
-                Ok(keys) if !keys.is_empty() => {}
-                Ok(_) => return plugin_refusal(plan, "text must not be empty"),
-                Err(error) => return plugin_refusal(plan, error.to_string()),
-            }
+            let prepared = match plan.prepare_plugin(pid, xid, WindowCommand::Text { text, pacing })
+            {
+                Ok(prepared) => prepared,
+                Err(error) => return error,
+            };
             if plan.plugin_foreground() {
                 if let Err(error) = focus_hyprland_foreground(
                     plan,
@@ -560,41 +541,18 @@ impl Tool for TypeTextTool {
                     announce_keyboard_target(&args, pid, xid, token.clone(), point).await;
                 }
             }
-            return plugin_action(
-                plan,
-                &args,
-                pid,
-                xid,
-                crate::wayland::hyprland_input::Command::Text(text),
-            )
-            .await;
+            return prepared.dispatch(&args).await;
         }
         if plan.injected() {
             if let Err(error) =
-                focus_nested_inject_target(&self.state, &args, pid, xid, token, point).await
+                focus_nested_inject_target(plan, &self.state, &args, pid, xid, token.clone(), point)
+                    .await
             {
                 return error;
             }
-            return match spawn_blocking_bounded("type_text", budget, move || {
-                crate::wayland::inject_type_text(pid, xid, &text)
-            })
-            .await
-            {
-                Ok(Ok(())) => sent(
-                    "type_text",
-                    &args,
-                    ActionTransport::LinuxCuaCompositorInject,
-                    ActualDelivery::Background,
-                    format!("Typed {text_len} character(s) via cua-compositor."),
-                ),
-                Ok(Err(error)) => input_error_result(error),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
-            };
-        }
-        if plan.is_native() && !delivery.is_foreground() {
+        } else if plan.is_native() && !delivery.is_foreground() {
             return focused_only();
-        }
-        if let Some(point) = point {
+        } else if let Some(point) = point {
             if let Err(error) = focus_by_pixel(
                 &self.state,
                 pid,
@@ -617,7 +575,11 @@ impl Tool for TypeTextTool {
                 || tokio::task::spawn_blocking(move || crate::terminal::is_terminal_window(xid))
                     .await
                     .unwrap_or(false));
-        if delivery.is_foreground() || terminal || crate::input::real_keyboard_input_available() {
+        if plan.injected()
+            || delivery.is_foreground()
+            || terminal
+            || crate::input::real_keyboard_input_available()
+        {
             let cursor = resolve_cursor_key(&args);
             let result = spawn_blocking_bounded(
                 "type_text",
@@ -634,11 +596,9 @@ impl Tool for TypeTextTool {
                         Ok(())
                     };
                     if plan.is_native() {
-                        return plan.foreground(pid, xid, || {
-                            focus()?;
-                            wayland_focused_paced(&text, pacing)
-                                .map(|sender| Some(KeyRoute::Native(sender)))
-                        });
+                        return plan
+                            .send_window(pid, xid, WindowCommand::Text { text, pacing }, focus)
+                            .map(|sender| Some(KeyRoute::Native(sender)));
                     }
                     if terminal && inject_terminal_input(pid, xid, &text)? {
                         return Ok(Some(KeyRoute::Terminal));
@@ -707,7 +667,7 @@ impl Tool for TypeTextTool {
                     "type_text",
                     &args,
                     transport,
-                    ActualDelivery::Foreground,
+                    plan.actual(),
                     format!("Typed {text_len} character(s)."),
                 ),
                 KeyRoute::Synthetic => unreachable!("text does not use XSendEvent"),

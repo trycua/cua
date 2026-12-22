@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::action::{foreground_budget, plugin_action, WindowCommand};
+use crate::input::delivery::{
+    foreground_hyprland_refusal, input_error_result, isolated_hyprland_refusal,
+};
 use async_trait::async_trait;
 use cua_driver_contract::{HotkeyInput, PressKeyInput};
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
@@ -14,15 +18,14 @@ use std::sync::Arc;
 
 use super::impl_::{
     background_key_route, coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
-    focus_hyprland_foreground, focus_nested_inject_target, foreground_budget,
-    foreground_hyprland_key, foreground_hyprland_refusal, inject_terminal_input,
-    input_error_result, invalid_pointer_arguments, is_chromium_embedder, is_modifier,
-    isolated_hyprland_refusal, key_route_result, keys_refused_for_focused_app_while_action_runs,
-    keys_refused_while_action_runs, plugin_action, position_named_session_keyboard_cursor,
-    prove_token_element, resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
-    split_key_combo, stale_observed_element, unavailable_chromium_background,
-    unavailable_gtk_keyboard_background, unavailable_qt_shortcut_background,
-    unavailable_webkit_keyboard_background, wm_chord_background, KeyRoute, ToolState,
+    focus_hyprland_foreground, focus_nested_inject_target, inject_terminal_input,
+    invalid_pointer_arguments, is_chromium_embedder, is_modifier, key_route_result,
+    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
+    position_named_session_keyboard_cursor, prove_token_element, resolve_cursor_key,
+    resolve_element_local_coords, spawn_blocking_bounded, split_key_combo, stale_observed_element,
+    unavailable_chromium_background, unavailable_gtk_keyboard_background,
+    unavailable_qt_shortcut_background, unavailable_webkit_keyboard_background,
+    wm_chord_background, KeyRoute, ToolState,
 };
 
 /// True when `key` names the Enter key in the shared X keysym vocabulary
@@ -55,11 +58,6 @@ struct Key {
 }
 
 impl Key {
-    fn chord(self) -> Vec<String> {
-        let mut keys = self.mods;
-        keys.push(self.key);
-        keys
-    }
     fn display(&self) -> String {
         self.mods
             .iter()
@@ -80,20 +78,6 @@ impl Key {
             key: ordinary.pop().unwrap(),
             mods,
         })
-    }
-    fn send_native(self) -> anyhow::Result<ActionTransport> {
-        if self.mods.is_empty() {
-            crate::wayland::press_key_focused(&self.key)
-        } else {
-            crate::wayland::hotkey_focused(&self.chord())
-        }
-    }
-    fn send_desktop(self, plan: crate::interaction::Admitted) -> anyhow::Result<ActionTransport> {
-        if plan.is_native() {
-            return self.send_native();
-        }
-        let mods = self.mods.iter().map(String::as_str).collect::<Vec<_>>();
-        crate::input::send_key_xtest(&self.key, &mods).map(|()| ActionTransport::LinuxXTest)
     }
 }
 
@@ -213,7 +197,11 @@ impl Tool for KeyTool {
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             return match spawn_blocking_bounded(tool, foreground_budget(1), move || {
-                stroke.send_desktop(plan)
+                WindowCommand::Key {
+                    key: stroke.key,
+                    modifiers: stroke.mods,
+                }
+                .desktop_keyboard(plan)
             })
             .await
             {
@@ -285,7 +273,7 @@ impl Tool for KeyTool {
                 &args,
                 pid,
                 xid,
-                crate::wayland::hyprland_input::Action::Key {
+                WindowCommand::Key {
                     key,
                     modifiers: mods,
                 },
@@ -340,7 +328,14 @@ impl Tool for KeyTool {
             if xid_opt.is_none() {
                 return foreground_hyprland_refusal("an exact window_id is required");
             }
-            let action = match foreground_hyprland_key(key, mods) {
+            let action = match plan.prepare_plugin(
+                pid,
+                xid,
+                WindowCommand::Key {
+                    key,
+                    modifiers: mods,
+                },
+            ) {
                 Ok(action) => action,
                 Err(error) => return error,
             };
@@ -369,7 +364,7 @@ impl Tool for KeyTool {
                 )
                 .await;
             }
-            return plugin_action(plan, &args, pid, xid, action).await;
+            return action.dispatch(&args).await;
         }
 
         position_named_session_keyboard_cursor(
@@ -383,38 +378,25 @@ impl Tool for KeyTool {
         )
         .await;
 
-        // Nested cua-compositor addresses the owning Wayland client directly.
-        // Preserve legacy modifiers by promoting the request to a chord.
         if plan.injected() {
-            if let Err(error) =
-                focus_nested_inject_target(&self.state, &args, pid, xid, token.clone(), px.zip(py))
-                    .await
+            if let Err(error) = focus_nested_inject_target(
+                plan,
+                &self.state,
+                &args,
+                pid,
+                xid,
+                token.clone(),
+                px.zip(py),
+            )
+            .await
             {
                 return error;
             }
-            let result = spawn_blocking_bounded(tool, foreground_budget(1), move || {
-                if mods.is_empty() {
-                    crate::wayland::inject_press_key(pid, xid, &key)
-                } else {
-                    crate::wayland::inject_hotkey(pid, xid, &Key { key, mods }.chord())
-                }
-            })
-            .await;
-            return match result {
-                Ok(Ok(())) => crate::interaction::sent(
-                    tool,
-                    &args,
-                    ActionTransport::LinuxCuaCompositorInject,
-                    ActualDelivery::Background,
-                    format!("Pressed '{display}' via cua-compositor."),
-                ),
-                Ok(Err(error)) => input_error_result(error),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
-            };
         }
         // Chromium needs a pointer focus on the live child before a
         // native chord. Use the same targeting rule for either spelling.
         if plan.is_native()
+            && !plan.injected()
             && delivery.is_foreground()
             && !mods.is_empty()
             && is_chromium_embedder(pid)
@@ -436,7 +418,9 @@ impl Tool for KeyTool {
                 }
             }
         }
-        let px_target = {
+        let px_target = if plan.injected() {
+            None
+        } else {
             if let (Some(cx), Some(cy)) = (px, py) {
                 let from_zoom = args.bool_or("from_zoom", false);
                 if let Err(e) = focus_by_pixel(
@@ -458,10 +442,6 @@ impl Tool for KeyTool {
             }
         };
 
-        // Native Wayland: send the key to the focused surface.
-        // `wayland::press_key` carries no modifier list, so a modified request has
-        // to become a chord here — otherwise the modifiers are dropped and the
-        // bare key is typed as a character (Ctrl+S inserts a literal "s").
         let cursor_id = resolve_cursor_key(&args);
         let result = spawn_blocking_bounded(
             tool,
@@ -478,10 +458,17 @@ impl Tool for KeyTool {
                     Ok(())
                 };
                 if plan.is_native() {
-                    return plan.foreground(pid, xid, || {
-                        focus_child()?;
-                        Key { key, mods }.send_native().map(KeyRoute::Native)
-                    });
+                    return plan
+                        .send_window(
+                            pid,
+                            xid,
+                            WindowCommand::Key {
+                                key,
+                                modifiers: mods,
+                            },
+                            focus_child,
+                        )
+                        .map(KeyRoute::Native);
                 }
                 if resolved_element_index.is_none()
                     && mods.is_empty()
@@ -509,7 +496,7 @@ impl Tool for KeyTool {
                 &args,
                 &format!("Pressed '{display}' on pid {pid}"),
                 route,
-                delivery.is_foreground(),
+                plan.actual() == ActualDelivery::Foreground,
             ),
             Ok(Err(error)) => resolved_element_index
                 .and_then(|idx| stale_observed_element(tool, idx, &error))
@@ -536,6 +523,11 @@ mod key_tests {
                 KeyKind::Press.parse(&target).unwrap(),
                 KeyKind::Hotkey.parse(&hotkey).unwrap()
             );
+            target["modifiers"] = json!(["alt"]);
+            target["key"] = json!("Ctrl+Shift+H");
+            let key = KeyKind::Press.parse(&target).unwrap();
+            assert_eq!(key.key, "H");
+            assert_eq!(key.mods, ["alt", "Ctrl", "Shift"]);
             hotkey["keys"] = json!(["ctrl", "c", "v"]);
             assert!(KeyKind::Hotkey.parse(&hotkey).is_err());
             hotkey["keys"] = json!(["ctrl", 3]);

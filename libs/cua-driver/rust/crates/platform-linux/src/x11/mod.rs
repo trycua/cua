@@ -25,6 +25,10 @@ impl XWindow {
         Self(window)
     }
 
+    pub(crate) fn id(self) -> Window {
+        self.0
+    }
+
     pub(crate) fn target(id: u64) -> Result<Self> {
         Self::checked(id, crate::session::backend())
     }

@@ -251,7 +251,7 @@ impl Tool for InvokeMenuTool {
 
         let outcome = super::impl_::spawn_blocking_bounded(
             "invoke_menu",
-            super::impl_::foreground_budget(0),
+            crate::input::action::foreground_budget(0),
             move || {
                 plan.foreground(pid, window_id, || {
                     crate::atspi::native::invoke_menu_path_in(

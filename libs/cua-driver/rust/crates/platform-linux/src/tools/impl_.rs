@@ -3,6 +3,12 @@
 
 //! Real Linux tool implementations (compiled only on Linux).
 
+use crate::input::action::{foreground_budget, plugin_action, MouseHoldState, WindowCommand};
+use crate::input::delivery::{
+    dispatch_unknown, foreground_hyprland_refusal, input_error_result, with_uinput_hint,
+    BackgroundPointerFailed, ElementBoundsUnusable,
+};
+use crate::overlay::overlay_glide_to_target_for;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolRegistry},
@@ -36,7 +42,7 @@ use super::{
     launch_app::LaunchAppTool,
     list_apps::ListAppsTool,
     list_windows::ListWindowsTool,
-    mouse_drag::{MouseButtonDownTool, MouseButtonUpTool, MouseDragTool, MouseHoldState},
+    mouse_drag::{MouseButtonDownTool, MouseButtonUpTool, MouseDragTool},
     move_cursor::MoveCursorTool,
     parallel_mouse_drag::ParallelMouseDragTool,
     press_key::{KeyKind, KeyTool},
@@ -136,30 +142,11 @@ fn topmost_window_at(
     (!tied).then_some(best.xid)
 }
 
-/// The window a pid-only keyboard action means in a multi-window app: the
-/// pid's window that holds the core focus, else its topmost transient dialog,
-/// else the WM's active window when it is the pid's, else the largest mapped
-/// toplevel (see [`crate::x11::pick_pid_window`]). A dialog the app just
-/// opened therefore receives the following `type_text` / `press_key` even
-/// while the main window is still the WM's active window.
+/// X11 follows the WM focus and transient hierarchy. A native choice needs
+/// a unique live owner and window, or the compositor's actual focus.
 pub(crate) fn pid_fallback_window_resolver(
 ) -> cua_driver_core::window_target::PidFallbackWindowResolver {
     Arc::new(|pid| crate::inventory::default_window(u32::try_from(pid).ok()?))
-}
-
-/// The only on-screen window, else the highest stacking position. Without one,
-/// several on-screen windows stay unresolved: list order is not stacking.
-#[cfg(test)]
-fn topmost_on_screen_window(windows: &[crate::x11::WindowInfo]) -> Option<u64> {
-    let on_screen: Vec<_> = windows.iter().filter(|w| w.is_on_screen).collect();
-    if let [only] = on_screen.as_slice() {
-        return Some(only.xid);
-    }
-    on_screen
-        .iter()
-        .filter_map(|w| Some((w.z_index?, w.xid)))
-        .max()
-        .map(|(_, xid)| xid)
 }
 
 #[cfg(test)]
@@ -221,18 +208,14 @@ mod pid_window_resolver_tests {
     }
 
     #[test]
-    fn a_kwin_popup_is_a_point_target_but_not_a_pid_only_default() {
-        let popup = crate::wayland::kwin_capture::register_popup("pid-default-popup", "main");
+    fn a_mapped_popup_can_be_an_explicit_point_target() {
+        let popup = crate::inventory::register_popup("pid-default-popup", "main");
         let windows = vec![
             win(1, Some(1), true, 800, 600),
             win(2, Some(2), true, 400, 300),
             win(popup, Some(9), true, 100, 20),
         ];
         assert_eq!(topmost_window_at(&windows, 7, 10.0, 10.0), Some(popup));
-        assert_eq!(
-            topmost_on_screen_window(&crate::wayland::kwin_capture::without_popups(windows)),
-            Some(2)
-        );
     }
 
     #[test]
@@ -272,29 +255,6 @@ mod pid_window_resolver_tests {
             crate::x11::pick_pid_window(&windows, Some(42), |_| None, None),
             Some(1)
         );
-    }
-
-    #[test]
-    fn wayland_fallback_needs_a_stacking_position_to_choose_among_on_screen_windows() {
-        let hidden = win(3, Some(9), false, 800, 600);
-        assert_eq!(
-            topmost_on_screen_window(&[win(1, None, true, 800, 600), hidden.clone()]),
-            Some(1)
-        );
-        assert_eq!(
-            topmost_on_screen_window(&[win(1, None, true, 800, 600), win(2, None, true, 800, 600)]),
-            None
-        );
-        assert_eq!(
-            topmost_on_screen_window(&[
-                win(1, Some(4), true, 800, 600),
-                win(2, Some(2), true, 800, 600),
-                win(4, None, true, 800, 600),
-                hidden.clone()
-            ]),
-            Some(1)
-        );
-        assert_eq!(topmost_on_screen_window(&[hidden]), None);
     }
 
     #[test]
@@ -466,11 +426,7 @@ pub(crate) fn screenshot_scale(
             // A tiled niri window never has a screenshot: say why instead of
             // asking for the get_window_state read that cannot give one.
             window_id
-                .filter(|_| {
-                    crate::session::is_wayland()
-                        && crate::session::native_is(crate::session::Compositor::Niri)
-                })
-                .and_then(crate::wayland::niri::tiled_refusal)
+                .and_then(crate::layout::space::missing_geometry_reason)
                 .map_or(missing, input_error_result)
         })
 }
@@ -798,48 +754,11 @@ pub(crate) fn resolve_element_local_coords(
     let xid = xid_hint
         .or_else(|| crate::inventory::default_window(pid))
         .ok_or_else(|| anyhow::anyhow!("No unique window for pid {pid}"))?;
-    if crate::session::is_wayland() {
-        let (window_x, window_y, window_width, window_height) =
-            crate::wayland::window_geometry(xid)
-                .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?;
-        if window_width == 0 || window_height == 0 {
-            anyhow::bail!("Wayland window {xid} has no usable geometry");
-        }
-        return Ok((
-            xid,
-            screen_cx - window_x as f64,
-            screen_cy - window_y as f64,
-        ));
-    }
-
-    let (ox, oy, _, _) = crate::x11::XWindow::target(xid)?.geometry()?;
+    let (ox, oy, _, _) = crate::layout::space::placement(xid)?;
     let local_x = screen_cx - f64::from(ox);
     let local_y = screen_cy - f64::from(oy);
     Ok((xid, local_x, local_y))
 }
-
-/// An element whose AT-SPI extents do not fall inside its own toplevel: GTK4
-/// reports empty extents for some widgets (a text view centre resolves to
-/// (0,0), the GNOME hot corner), and a real pointer click there would hit
-/// whatever is under that screen point. Refused before any input is sent.
-#[derive(Debug)]
-struct ElementBoundsUnusable {
-    idx: usize,
-    local: (f64, f64),
-    window: (u32, u32),
-}
-
-impl std::fmt::Display for ElementBoundsUnusable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "element [{}] resolves to window-local ({:.0}, {:.0}), outside its {}x{} window; \
-             the toolkit reported unusable AT-SPI extents, so no pointer input was sent",
-            self.idx, self.local.0, self.local.1, self.window.0, self.window.1
-        )
-    }
-}
-impl std::error::Error for ElementBoundsUnusable {}
 
 /// `resolve_element_local_coords` plus the sanity check that the centre lies
 /// inside the window it belongs to. Blocking.
@@ -1039,23 +958,6 @@ pub(crate) fn desktop_frame_unmapped(xid: u64, error: anyhow::Error) -> ToolResu
     ))
 }
 
-#[cfg(test)]
-#[test]
-fn a_niri_desktop_frame_window_refusal_is_structured() {
-    let refused =
-        desktop_frame_unmapped(31, crate::wayland::niri::desktop_frame_window_refusal(31));
-    let structured = refused.structured_content.unwrap();
-    assert_eq!(structured["code"], "foreground_unavailable");
-    assert_eq!(structured["effect"], "none");
-    assert!(structured["suggestion"]
-        .as_str()
-        .unwrap()
-        .starts_with("Drop pid and window_id"));
-}
-
-/// The `steps` of a `drag` or `mouse_drag`, held to the advertised 1..=200
-/// before the button goes down: every step is a motion sent with the
-/// button held.
 pub(crate) fn drag_steps(args: &Value) -> usize {
     args.u64_or("steps", 20).clamp(1, 200) as usize
 }
@@ -1139,52 +1041,6 @@ async fn input_that_cannot_be_cancelled_never_overlaps_the_next_desktop_action()
 }
 
 #[cfg(test)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cancelled_x11_press_is_recorded_before_the_next_call_on_its_cursor() {
-    use cua_driver_core::tool::DesktopCall;
-    let state = ToolState::new();
-    let hold = |xid| MouseHoldState {
-        source: super::mouse_drag::HeldPointer::X11(1),
-        pid: 1,
-        xid,
-        button: 1,
-        x: 0.0,
-        y: 0.0,
-    };
-    // Call 1: XTest is slow, and its client cancels the call.
-    let call = DesktopCall::acquire().await.unwrap();
-    let first = {
-        let state = state.clone();
-        async move {
-            call.scope(press_and_record_x11_hold(
-                state,
-                "default".to_owned(),
-                hold(1),
-                || {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    Ok(())
-                },
-            ))
-            .await
-        }
-    };
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(50), first).await;
-    // Call 2 on the same cursor checks for a hold once it has the desktop.
-    let _call = DesktopCall::acquire().await.unwrap();
-    let held = state
-        .mouse_hold
-        .lock()
-        .unwrap()
-        .get("default")
-        .map(|hold| hold.xid);
-    assert_eq!(
-        held,
-        Some(1),
-        "call 2 would find no hold, press window 2, and have call 1 overwrite its hold"
-    );
-}
-
-#[cfg(test)]
 #[tokio::test]
 async fn a_late_x11_drag_press_is_followed_by_its_release() {
     // The X server answers the press only after the call timed out. The
@@ -1247,69 +1103,6 @@ pub(crate) async fn press_x11_drag_start(
     .await
 }
 
-/// Press an X11 button and record its hold as soon as it is down, so a caller
-/// that goes away before the await resumes still leaves a hold that
-/// mouse_button_up can release. The worker keeps the call's desktop lease
-/// through both, so the next call on the cursor sees this hold instead of
-/// pressing and recording its own, which this one would then overwrite.
-pub(crate) async fn press_and_record_x11_hold(
-    state: Arc<ToolState>,
-    cursor_id: String,
-    hold: MouseHoldState,
-    press: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
-) -> Result<anyhow::Result<()>, tokio::task::JoinError> {
-    spawn_blocking_bounded("mouse_button_down", foreground_budget(0), move || {
-        press()?;
-        state.mouse_hold.lock().unwrap().insert(cursor_id, hold);
-        Ok(())
-    })
-    .await
-}
-
-/// Upper bound for one foreground input transaction: focus confirmation plus
-/// the injection itself. Typing sleeps per character, so scale with `chars`.
-pub(crate) fn foreground_budget(chars: usize) -> std::time::Duration {
-    std::time::Duration::from_millis(12_000 + (chars as u64) * 40)
-}
-
-/// The budget of a `type_text` call that types `chars` characters. niri's
-/// keyboard gives itself its own deadline, which starts once the window is
-/// focused and stops the call with how far it got; the call allows that
-/// plus the foreground setup, so that deadline ends it first.
-pub(crate) fn typing_budget(chars: usize, niri: bool) -> std::time::Duration {
-    let budget = foreground_budget(chars);
-    if niri {
-        budget.max(foreground_budget(0) + crate::wayland::niri_keyboard_budget(chars))
-    } else {
-        budget
-    }
-}
-
-/// The budget of a `type_text` call that types `text`, whichever input route it
-/// takes. libei text with line breaks takes time between its parts.
-pub(crate) fn text_typing_budget(text: &str) -> std::time::Duration {
-    typing_budget(
-        text.chars().count(),
-        crate::session::native_is(crate::session::Compositor::Niri),
-    ) + crate::wayland::text_pacing(text)
-}
-
-#[cfg(test)]
-#[test]
-fn niri_typing_outlasts_the_keyboard_deadline() {
-    // niri's keyboard allows itself a deadline per key and reports how far
-    // it got when that passes. A call budget that ran out first would cut
-    // the text off with a bare timeout, and a retry would type its start
-    // again.
-    for chars in [0, 1, 150, 1_000, 100_000] {
-        assert!(
-            typing_budget(chars, true) > crate::wayland::niri_keyboard_budget(chars),
-            "{chars} characters"
-        );
-        assert_eq!(typing_budget(chars, false), foreground_budget(chars));
-    }
-}
-
 /// A GTK edit can schedule a modal from the changed signal, whether the
 /// client inserted text or replaced the value. Keep a missing edit route
 /// distinct from a guard or worker failure. Only the former allows fallback.
@@ -1358,30 +1151,6 @@ pub(crate) fn atspi_outcome_unknown(
     dispatch_unknown(summary, transport, requested, detail)
 }
 
-fn dispatch_unknown(
-    summary: String,
-    transport: cua_driver_core::action_record::ActionTransport,
-    requested: cua_driver_core::action_record::RequestedDelivery,
-    detail: Option<String>,
-) -> ToolResult {
-    use cua_driver_core::action_record::{ActionEffect, ActionExecutionRecord, ActualDelivery};
-    let mut record =
-        ActionExecutionRecord::builder(ActionEffect::Unverifiable, transport, requested)
-            .actual_delivery(ActualDelivery::Unknown);
-    if let Some(detail) = detail {
-        record = record.detail(detail);
-    }
-    let record = record
-        .build()
-        .expect("uncertain semantic activation has no delivered count or replay");
-    let public = serde_json::to_value(record.public_result().unwrap()).unwrap();
-    ToolResult::error(summary)
-        .with_structured(public)
-        .with_action_record(record)
-}
-
-/// [`atspi_outcome_unknown`] for a `doAction` that failed after it was sent
-/// ([`crate::atspi::InputMayHaveLanded`]).
 pub(crate) fn atspi_click_outcome_unknown(
     target: &str,
     delivery: crate::input::delivery::DeliveryMode,
@@ -1436,92 +1205,6 @@ pub(crate) fn with_cleanup_warning(mut result: ToolResult, warning: Option<Strin
 /// Map an input-path error to a tool error, attaching the structured
 /// foreground `code` (`foreground_unavailable` / `foreground_timeout`) when the
 /// message carries one so the caller can branch instead of parsing prose.
-pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
-    if let Some(sent) = e.downcast_ref::<crate::interaction::DeliveryUnknown>() {
-        return dispatch_unknown(e.to_string(), sent.0, sent.2, Some(e.to_string()));
-    }
-    let text = e.to_string();
-    if e.is::<crate::atspi::native::WriteDeclined>() {
-        return ToolResult::error(text)
-            .with_structured(json!({"code":"atspi_declined","effect":"refused"}));
-    }
-    if crate::input::is_uinput_unavailable(&e) {
-        // The focus-free real-input route exists but this process cannot open
-        // /dev/uinput: an honest refusal the operator can act on, not a bare
-        // I/O error.
-        let mut refusal = with_uinput_hint(crate::input::delivery::background_unavailable_error(
-            crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-        ));
-        if let Some(structured) = refusal.structured_content.as_mut() {
-            structured["cause"] = json!(crate::input::UINPUT_UNAVAILABLE_CODE);
-            structured["detail"] = json!(text);
-        }
-        return refusal;
-    }
-    match crate::input::foreground::error_code(&e) {
-        Some(code) if text.ends_with(crate::wayland::NOTHING_TYPED) => {
-            ToolResult::error(text.clone()).with_structured(json!({
-                "code": code,
-                "detail": text,
-                "effect": "none",
-                // Set here so it isn't the generic hint for this code, which
-                // blames a window that could not be brought forward.
-                "hint": "This text can't be typed right now, so nothing was sent. The detail says why.",
-                "suggestion": "Use set_value on the element, or clipboard_write and then hotkey ctrl+v.",
-            }))
-        }
-        Some(code) => ToolResult::error(text.clone()).with_structured(json!({
-            "code": code,
-            "detail": text,
-            "effect": "none",
-            "suggestion": if code == crate::input::foreground::CODE_TIMEOUT {
-                "Take a screenshot (get_desktop_state) to confirm the desktop is responsive, then retry once."
-            } else {
-                crate::wayland::niri::refusal_suggestion(&text).unwrap_or(
-                    "Call bring_to_front on the window (or its modal dialog), confirm with get_window_state, then retry.",
-                )
-            },
-        })),
-        None => linux_input_error(e),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn a_refused_text_says_why_instead_of_blaming_a_window() {
-    let mut refused =
-        input_error_result(crate::wayland::type_text_focused("abc\u{8}").unwrap_err());
-    cua_driver_core::recovery_hint::annotate(
-        "type_text",
-        &cua_driver_core::recovery_hint::Seed::from_args(&json!({})),
-        &mut refused,
-    );
-    assert_eq!(
-        refused.structured_content.unwrap(),
-        json!({
-            "code": "foreground_unavailable",
-            "detail": "foreground_unavailable: control character U+0008 cannot be typed; nothing was typed",
-            "effect": "none",
-            "hint": "This text can't be typed right now, so nothing was sent. The detail says why.",
-            "suggestion": "Use set_value on the element, or clipboard_write and then hotkey ctrl+v.",
-        })
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn a_niri_refusal_suggests_its_own_remedy_instead_of_bring_to_front() {
-    let refused = input_error_result(anyhow::anyhow!(
-        "foreground_unavailable: the niri layout changed after the get_desktop_state screenshot, so its pixels may be elsewhere now; take a new screenshot"
-    ));
-    let structured = refused.structured_content.unwrap();
-    assert_eq!(structured["code"], "foreground_unavailable");
-    assert!(structured["suggestion"]
-        .as_str()
-        .unwrap()
-        .starts_with("Take a new screenshot"));
-}
-
 /// Structured payload for a completed foreground transaction.
 pub(crate) fn foreground_structured(
     path: &str,
@@ -1983,7 +1666,7 @@ pub(crate) fn unavailable_webkit_background(
 ) -> Option<ToolResult> {
     (!delivery.is_foreground()
         && is_webkitgtk_embedder(pid)
-        && !crate::wayland::is_inject_mode()
+        && !crate::session::native_is(crate::session::Compositor::Injected)
         && !crate::input::real_pointer_input_available())
     .then(|| {
         crate::input::delivery::background_unavailable_error(
@@ -1996,38 +1679,16 @@ pub(crate) fn unavailable_webkit_keyboard_background(
     pid: u32,
     delivery: crate::input::delivery::DeliveryMode,
 ) -> Option<ToolResult> {
-    (!delivery.is_foreground() && is_webkitgtk_embedder(pid) && !crate::wayland::is_inject_mode())
-        .then(|| {
-            crate::input::delivery::background_unavailable_error(
-                crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-            )
-        })
+    (!delivery.is_foreground()
+        && is_webkitgtk_embedder(pid)
+        && !crate::session::native_is(crate::session::Compositor::Injected))
+    .then(|| {
+        crate::input::delivery::background_unavailable_error(
+            crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
+        )
+    })
 }
 
-/// Operator-facing hint attached to a background keyboard refusal on X11: the
-/// focus-free route exists (XI2 MPX virtual master keyboard) but needs a
-/// writable `/dev/uinput`, which is a one-time host setup step.
-const UINPUT_KEYBOARD_HINT: &str = "Background keyboard delivery on X11 needs a virtual master \
-    keyboard fed by a uinput device. Grant this process access to /dev/uinput \
-    (modprobe uinput; chmod 0666 /dev/uinput, or add the driver's user to the \
-    'input' group and restart it) and retry. Xvfb/Xtigervnc cannot hot-add \
-    input devices, so the route is unavailable there.";
-
-fn with_uinput_hint(mut refusal: ToolResult) -> ToolResult {
-    refusal
-        .content
-        .push(cua_driver_core::protocol::Content::text(
-            UINPUT_KEYBOARD_HINT,
-        ));
-    if let Some(structured) = refusal.structured_content.as_mut() {
-        structured["hint"] = json!(UINPUT_KEYBOARD_HINT);
-    }
-    refusal
-}
-
-/// Honest refusal for a background keyboard action that has no focus-free
-/// actuator. Carries the uinput hint whenever the MPX route is missing only
-/// because `/dev/uinput` is not writable (the fixable case).
 pub(crate) fn background_keyboard_refusal(atspi_ok: bool) -> ToolResult {
     let mut refusal = crate::input::delivery::background_unavailable_error(
         crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
@@ -2056,7 +1717,7 @@ pub(crate) fn unavailable_gtk_keyboard_background(
 ) -> Option<ToolResult> {
     (!delivery.is_foreground()
         && is_gtk_process(pid)
-        && !crate::wayland::is_inject_mode()
+        && !crate::session::native_is(crate::session::Compositor::Injected)
         && !crate::input::real_keyboard_input_available())
     .then(|| background_keyboard_refusal(atspi_up()))
 }
@@ -2646,7 +2307,8 @@ pub(crate) fn unavailable_synthetic_pointer_background(
 ) -> Option<ToolResult> {
     synthetic_pointer_background_must_refuse(
         delivery.is_foreground(),
-        crate::wayland::is_inject_mode() || crate::input::real_pointer_input_available(),
+        crate::session::native_is(crate::session::Compositor::Injected)
+            || crate::input::real_pointer_input_available(),
         synthetic_pointer_is_dropped(pid),
     )
     .then(|| {
@@ -2710,8 +2372,8 @@ pub(crate) fn unavailable_chromium_background(
     // Chromium is an XInput2 client: real (non-synthetic) events from the MPX
     // virtual master pointer/keyboard reach its renderer like the private
     // compositor's do, so only the synthetic-XSendEvent-only host must refuse.
-    let focus_free_real_input =
-        crate::wayland::is_inject_mode() || crate::input::real_pointer_input_available();
+    let focus_free_real_input = crate::session::native_is(crate::session::Compositor::Injected)
+        || crate::input::real_pointer_input_available();
     if chromium_background_must_refuse(delivery.is_foreground(), focus_free_real_input, true) {
         Some(crate::input::delivery::background_unavailable_error(
             crate::input::delivery::BackgroundUnavailable::ChromiumInput,
@@ -2991,26 +2653,6 @@ impl PointerRoute {
     }
 }
 
-/// The focus-free real-pointer route existed but the press did not go
-/// through, on a toolkit that would silently drop the synthetic fallback.
-#[derive(Debug)]
-struct BackgroundPointerFailed {
-    reason: String,
-}
-
-impl std::fmt::Display for BackgroundPointerFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "background pointer delivery failed: the virtual master pointer route did not \
-             go through ({}) and this toolkit drops synthetic pointer events, so no click \
-             was delivered",
-            self.reason
-        )
-    }
-}
-impl std::error::Error for BackgroundPointerFailed {}
-
 /// X11 no-focus-steal pixel click. On a real Xorg host the MPX uinput pointer
 /// lands a *true* button event on XInput2 toolkits (GTK3/4, VCL, Qt,
 /// Chromium) that silently drop synthetic `XSendEvent` pointers — so right /
@@ -3134,115 +2776,6 @@ pub(crate) fn x11_pixel_click_no_focus_steal(
         }
     }
     crate::input::send_click(xid, lx, ly, count, button).map(|()| PointerRoute::Synthetic)
-}
-
-/// Typed tool error for a Linux input failure: uinput permission, an occluded
-/// target, or a real-pointer delivery that did not go through. Everything
-/// else keeps its full error chain in the text.
-pub(crate) fn linux_input_error(error: anyhow::Error) -> ToolResult {
-    if crate::input::is_uinput_unavailable(&error) {
-        return ToolResult::error(error.to_string()).with_structured(json!({
-            "code": crate::input::UINPUT_UNAVAILABLE_CODE,
-        }));
-    }
-    if let Some(occluded) = error.downcast_ref::<crate::input::TargetOccluded>() {
-        let hint = format!(
-            "The point is under window {}{}{}, which belongs to a different application, so \
-             a background pointer press there would hit that window instead of the target; \
-             no input was sent. Either act on that window (pass its window_id{} and click / \
-             press keys there, or dismiss it), click the target by element_token (an AT-SPI \
-             action that needs no pointer), or pick a point of the target that is not \
-             covered (list_windows gives bounds and z_index).",
-            occluded.covering_window,
-            if occluded.covering_title.is_empty() {
-                String::new()
-            } else {
-                format!(" \"{}\"", occluded.covering_title)
-            },
-            occluded
-                .covering_pid
-                .map(|pid| format!(" of pid {pid}"))
-                .unwrap_or_default(),
-            occluded
-                .covering_pid
-                .map(|pid| format!(" with pid {pid}"))
-                .unwrap_or_default(),
-        );
-        return ToolResult::error(format!("{occluded}. {hint}")).with_structured(json!({
-            "code": "target_occluded",
-            "effect": "refused",
-            "path": crate::input::MPX_POINTER_PATH,
-            "target_window": occluded.target_window,
-            "covering_window": occluded.covering_window,
-            "covering_title": occluded.covering_title,
-            "covering_pid": occluded.covering_pid,
-            "screen_point": [occluded.x, occluded.y],
-            "hint": hint,
-        }));
-    }
-    if let Some(grab) = error.downcast_ref::<crate::input::PopupKeyboardGrab>() {
-        let hint = format!(
-            "Keys for pid {} cannot be delivered while its {} is open: the popup's keyboard \
-             grab drops keys from the virtual keyboard, and the core keyboard would go to the \
-             focused application instead. Dismiss the popup first (click outside it, or \
-             click an item in it with pid/window_id={}), or click the popup's item by \
-             element_token after get_window_state(pid={}, window_id={}); then retry.",
-            grab.pid,
-            grab.popup.describe(),
-            grab.popup.window,
-            grab.pid,
-            grab.popup.window
-        );
-        return ToolResult::error(format!("{grab}. {hint}")).with_structured(json!({
-            "code": "popup_keyboard_grab",
-            "effect": "refused",
-            "verified": false,
-            "popup": grab.popup.to_json(),
-            "focus_owner_pid": grab.focus_owner,
-            "hint": hint,
-        }));
-    }
-    if let Some(outside) = error.downcast_ref::<crate::input::PointOutsideWindow>() {
-        let (bx, by, bw, bh) = outside.bounds;
-        let hint = format!(
-            "x/y are window-local pixels of window {} (0..{bw} x 0..{bh}, its top-left is at \
-             screen ({bx}, {by})). Pass window-local coordinates from get_window_state's \
-             screenshot, or screen pixels with coordinate_frame:\"desktop\".",
-            outside.target_window
-        );
-        return ToolResult::error(format!("{outside}. {hint}")).with_structured(json!({
-            "code": "point_outside_window",
-            "effect": "refused",
-            "path": crate::input::MPX_POINTER_PATH,
-            "target_window": outside.target_window,
-            "screen_point": [outside.screen_x, outside.screen_y],
-            "window_point": [outside.window_x, outside.window_y],
-            "window_bounds": { "x": bx, "y": by, "width": bw, "height": bh },
-            "hint": hint,
-        }));
-    }
-    if let Some(unusable) = error.downcast_ref::<ElementBoundsUnusable>() {
-        let hint = "Re-snapshot with get_window_state and click by pixel (x/y) from the \
-             screenshot, or pick a child element that reports a frame.";
-        return ToolResult::error(format!("{unusable}. {hint}")).with_structured(json!({
-            "code": "element_bounds_unavailable",
-            "effect": "none",
-            "element_index": unusable.idx,
-            "hint": hint,
-        }));
-    }
-    if let Some(failed) = error.downcast_ref::<BackgroundPointerFailed>() {
-        let hint = "Click by element_token (AT-SPI action) or retry with \
-             delivery_mode:\"foreground\".";
-        return ToolResult::error(format!("{failed}. {hint}")).with_structured(json!({
-            "code": "background_pointer_failed",
-            "effect": "none",
-            "path": crate::input::MPX_POINTER_PATH,
-            "reason": failed.reason,
-            "hint": hint,
-        }));
-    }
-    ToolResult::error(format!("{error:#}"))
 }
 
 pub(crate) fn element_needs_real_click(role: &str) -> bool {
@@ -3475,347 +3008,6 @@ pub(crate) fn split_key_combo(key: &str) -> (Vec<String>, String) {
     }
 }
 
-pub(crate) fn isolated_hyprland_refusal(detail: impl Into<String>) -> ToolResult {
-    let detail = detail.into();
-    ToolResult::error(format!("background_unavailable: {detail}")).with_structured(json!({
-        "ok": false, "code": "background_unavailable", "reason": "unsupported_operation",
-        "detail": detail, "route": "synthetic_events", "verified": false, "effect": "refused"
-    }))
-}
-
-#[cfg(test)]
-fn isolated_hyprland_result(result: anyhow::Result<Value>) -> ToolResult {
-    hyprland_input_result(result, false)
-}
-
-pub(crate) fn hyprland_input_result(result: anyhow::Result<Value>, foreground: bool) -> ToolResult {
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
-    };
-    let record = |effect| {
-        ActionExecutionRecord::builder(
-            effect,
-            if foreground {
-                ActionTransport::LinuxHyprlandForegroundInput
-            } else {
-                ActionTransport::LinuxHyprlandIsolatedInput
-            },
-            if foreground {
-                RequestedDelivery::Foreground
-            } else {
-                RequestedDelivery::Background
-            },
-        )
-    };
-    let actual = if foreground {
-        ActualDelivery::Foreground
-    } else {
-        ActualDelivery::Background
-    };
-    let unavailable = if foreground {
-        "foreground_unavailable"
-    } else {
-        "background_unavailable"
-    };
-    match result {
-        Ok(value) if value["ok"] == true => {
-            let outcome = record(ActionEffect::Unverifiable).actual_delivery(actual);
-            if value["admission"] == "user" {
-                let detail = "Admitted by the user's hyprland-apps.txt, not qualified by Cua.";
-                ToolResult::text(format!(
-                    "Dispatched exact-target Hyprland input; application effect is unverifiable. \
-                     {detail}"
-                ))
-                .with_structured(json!({"ok": true, "admission": "user"}))
-                .with_action_record(
-                    outcome
-                        .detail(detail)
-                        .build()
-                        .expect("isolated input record is valid"),
-                )
-            } else {
-                ToolResult::text(
-                    "Dispatched exact-target Hyprland input; application effect is unverifiable.",
-                )
-                .with_action_record(outcome.build().expect("isolated input record is valid"))
-            }
-        }
-        Ok(mut value) => {
-            if foreground && value["code"] == "foreground_partial_unknown" {
-                return hyprland_input_result(
-                    Err(crate::wayland::hyprland_input::unknown_dispatch(
-                        anyhow::anyhow!(
-                            "{}",
-                            value["detail"]
-                                .as_str()
-                                .unwrap_or("foreground acquisition may have changed focus")
-                        ),
-                        value["delivery"]["delivered_count"]
-                            .as_u64()
-                            .and_then(|count| u32::try_from(count).ok())
-                            .unwrap_or(0),
-                    )),
-                    true,
-                );
-            }
-            let code = value["code"]
-                .as_str()
-                .unwrap_or("protocol_error")
-                .to_owned();
-            let detail = value["detail"]
-                .as_str()
-                .unwrap_or("input refused")
-                .to_owned();
-            let refusal = if code == "stale_geometry" {
-                "stale_observation"
-            } else {
-                unavailable
-            };
-            if !foreground && code.starts_with("client_") {
-                value["hint"] = json!(
-                    "This app does not take background pointer or key input on Hyprland's \
-                     agent seats. Use element_token (accessibility actions), the browser \
-                     tools for a browser page, or delivery_mode:\"foreground\"."
-                );
-            }
-            value["reason"] = json!(code);
-            value["code"] = json!(refusal);
-            value["route"] = json!(if foreground {
-                "global_input"
-            } else {
-                "synthetic_events"
-            });
-            value["verified"] = json!(false);
-            let delivered = value["delivery"]["delivered_count"]
-                .as_u64()
-                .and_then(|count| u32::try_from(count).ok())
-                .filter(|count| *count > 0);
-            // Keys or wheel packets the compositor acknowledged before the
-            // stop stay reported, so a caller does not read them as unsent.
-            let partial = delivered.filter(|_| value["effect"] == "partial");
-            let outcome = if let Some(count) = partial {
-                record(ActionEffect::Partial)
-                    .actual_delivery(actual)
-                    .delivered_count(count)
-            } else {
-                value["effect"] = json!("refused");
-                value
-                    .as_object_mut()
-                    .expect("protocol reply is an object")
-                    .remove("delivery");
-                record(ActionEffect::Refused)
-            }
-            .detail(&detail)
-            .build()
-            .expect("isolated input outcome is valid");
-            ToolResult::error(format!("{refusal} ({code}): {detail}"))
-                .with_structured(value)
-                .with_action_record(outcome)
-        }
-        Err(error) if error.is::<crate::wayland::hyprland_input::LaneBusy>() => {
-            hyprland_input_result(
-                Ok(json!({
-                    "ok": false, "code": "lane_busy", "detail": error.to_string()
-                })),
-                foreground,
-            )
-        }
-        Err(error) if error.is::<crate::wayland::hyprland_input::ActionCancelled>() => {
-            hyprland_input_result(
-                Ok(json!({
-                    "ok": false, "code": "cancelled", "detail": error.to_string()
-                })),
-                foreground,
-            )
-        }
-        Err(error) => {
-            let count = error
-                .downcast_ref::<crate::wayland::hyprland_input::DispatchUnknown>()
-                .map(|error| error.acknowledged_phases)
-                .filter(|count| *count > 0);
-            let effect = if count.is_some() {
-                ActionEffect::Partial
-            } else {
-                ActionEffect::Unverifiable
-            };
-            let mut outcome = record(effect)
-                .actual_delivery(ActualDelivery::Unknown)
-                .detail(error.to_string());
-            if let Some(count) = count {
-                outcome = outcome.delivered_count(count);
-            }
-            let outcome = outcome
-                .build()
-                .expect("unknown delivery preserves acknowledged progress");
-            let mut value = serde_json::to_value(outcome.public_result().unwrap()).unwrap();
-            value["ok"] = json!(false);
-            value["code"] = json!(unavailable);
-            value["reason"] = json!("transport_or_protocol_error");
-            value["detail"] = json!(error.to_string());
-            ToolResult::error(format!("{unavailable}: {error}"))
-                .with_structured(value)
-                .with_action_record(outcome)
-        }
-    }
-}
-
-fn plugin_outcome(
-    plan: crate::interaction::Admitted,
-    result: Result<anyhow::Result<Value>, tokio::task::JoinError>,
-    started: bool,
-) -> ToolResult {
-    let result = result.unwrap_or_else(|error| {
-        Err(crate::wayland::hyprland_input::unknown_dispatch(
-            error.into(),
-            u32::from(started),
-        ))
-    });
-    hyprland_input_result(result, plan.plugin_foreground())
-}
-
-pub(crate) fn plugin_refusal(
-    plan: crate::interaction::Admitted,
-    detail: impl Into<String>,
-) -> ToolResult {
-    if plan.plugin_foreground() {
-        foreground_hyprland_refusal(detail)
-    } else {
-        isolated_hyprland_refusal(detail)
-    }
-}
-
-type PluginDispatch = Result<
-    (
-        crate::wayland::hyprland_input::CancelOnDrop,
-        tokio::task::JoinHandle<anyhow::Result<Value>>,
-    ),
-    ToolResult,
->;
-
-pub(super) fn start_plugin(
-    plan: crate::interaction::Admitted,
-    args: &Value,
-    target: (u32, u64),
-    input: impl Into<crate::wayland::hyprland_input::Command>,
-    started: Option<tokio::sync::oneshot::Sender<()>>,
-) -> PluginDispatch {
-    if !plan.plugin() || !crate::wayland::hyprland_input::enabled() {
-        return Err(plugin_refusal(plan, "Hyprland input plugin is unavailable"));
-    }
-    let owner = named_session_cursor_key(args);
-    let input = input.into();
-    spawn_isolated_hyprland(args, move |cancellation| {
-        crate::wayland::hyprland_input::execute(plan, owner, target, input, started, cancellation)
-    })
-    .map_err(|_| plugin_refusal(plan, "authenticated admitted lifecycle required"))
-}
-
-fn spawn_isolated_hyprland(
-    args: &Value,
-    work: impl FnOnce(crate::wayland::hyprland_input::ActionCancellation) -> anyhow::Result<Value>
-        + Send
-        + 'static,
-) -> PluginDispatch {
-    use cua_driver_core::session;
-    let owner = named_session_cursor_key(args)
-        .ok_or_else(|| isolated_hyprland_refusal("authenticated lifecycle required"))?;
-    let transport_owner = args
-        .get("_transport_session_id")
-        .and_then(Value::as_str)
-        .unwrap_or(&owner);
-    let snapshot = session::session_snapshot(&owner, transport_owner, std::time::Duration::ZERO)
-        .ok_or_else(|| isolated_hyprland_refusal("admitted lifecycle required"))?;
-    // Retain admission before spawning: aborting the async caller must not
-    // complete session teardown while its native worker still owns input.
-    let lifecycle = session::begin_session_dispatch(
-        &owner,
-        snapshot.public_label.as_deref(),
-        transport_owner,
-        snapshot.implicit,
-        snapshot.transport,
-        snapshot.client_kind,
-    )
-    .map_err(|refusal| isolated_hyprland_refusal(refusal.message()))?;
-    let (guard, cancellation) = crate::wayland::hyprland_input::ActionCancellation::invocation();
-    let dispatch = tokio::task::spawn_blocking(move || {
-        let _lifecycle = lifecycle;
-        work(cancellation)
-    });
-    Ok((guard, dispatch))
-}
-
-pub(crate) fn foreground_hyprland_refusal(detail: impl Into<String>) -> ToolResult {
-    hyprland_input_result(
-        Ok(json!({
-            "ok": false, "code": "unsupported_operation", "detail": detail.into()
-        })),
-        true,
-    )
-}
-
-pub(crate) async fn plugin_action(
-    plan: crate::interaction::Admitted,
-    args: &Value,
-    pid: u32,
-    xid: u64,
-    input: impl Into<crate::wayland::hyprland_input::Command>,
-) -> ToolResult {
-    plugin_action_with_overlay(plan, args, pid, xid, input, None::<std::future::Ready<()>>).await
-}
-
-/// The overlay may follow a drag only once the sender has acknowledged the
-/// press. Every plugin action keeps the same lifecycle lease until completion.
-pub(crate) async fn plugin_action_with_overlay(
-    plan: crate::interaction::Admitted,
-    args: &Value,
-    pid: u32,
-    xid: u64,
-    input: impl Into<crate::wayland::hyprland_input::Command>,
-    overlay: Option<impl std::future::Future<Output = ()>>,
-) -> ToolResult {
-    let (started, acknowledged) = tokio::sync::oneshot::channel();
-    let started = overlay.as_ref().map(|_| started);
-    let (_cancellation, mut dispatch) = match start_plugin(plan, args, (pid, xid), input, started) {
-        Ok(dispatch) => dispatch,
-        Err(refusal) => return refusal,
-    };
-    if let Some(overlay) = overlay {
-        if acknowledged.await.is_ok() {
-            let result = tokio::select! {
-                result=&mut dispatch=>result,
-                ()=overlay=>dispatch.await,
-            };
-            return plugin_outcome(plan, result, true);
-        }
-    }
-    plugin_outcome(plan, dispatch.await, false)
-}
-
-pub(crate) fn foreground_hyprland_key(
-    key: String,
-    mut modifiers: Vec<String>,
-) -> Result<crate::wayland::hyprland_input::Action, ToolResult> {
-    let parts: Vec<&str> = key.split('+').collect();
-    let key = if parts.len() > 1 && key != "+" {
-        if parts[..parts.len() - 1]
-            .iter()
-            .any(|part| !is_modifier(part))
-            || parts.last() == Some(&"")
-        {
-            return Err(foreground_hyprland_refusal("invalid modified key chord"));
-        }
-        modifiers.extend(
-            parts[..parts.len() - 1]
-                .iter()
-                .map(|part| part.to_lowercase()),
-        );
-        parts.last().unwrap().to_string()
-    } else {
-        key
-    };
-    Ok(crate::wayland::hyprland_input::Action::Key { key, modifiers })
-}
-
 pub(crate) async fn focus_hyprland_foreground(
     plan: crate::interaction::Admitted,
     state: &Arc<ToolState>,
@@ -3825,11 +3017,6 @@ pub(crate) async fn focus_hyprland_foreground(
     element: Option<crate::atspi::TokenElement>,
     pixel: Option<(f64, f64)>,
 ) -> Result<(), ToolResult> {
-    if !crate::wayland::hyprland_input::enabled() {
-        return Err(foreground_hyprland_refusal(
-            "production Hyprland input plugin is unavailable",
-        ));
-    }
     if let Some((x, y)) = pixel {
         return focus_by_pixel(
             state,
@@ -3843,14 +3030,7 @@ pub(crate) async fn focus_hyprland_foreground(
         .await;
     }
     if let Some(element) = element {
-        let activation = plugin_action(
-            plan,
-            args,
-            pid,
-            xid,
-            crate::wayland::hyprland_input::Action::Activate,
-        )
-        .await;
+        let activation = plugin_action(plan, args, pid, xid, WindowCommand::Activate).await;
         if activation.is_error == Some(true) {
             return Err(activation);
         }
@@ -3860,43 +3040,6 @@ pub(crate) async fn focus_hyprland_foreground(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn isolated_worker_retains_lifecycle_until_native_work_exits() {
-    use cua_driver_core::session::{self, SessionClientKind, SessionTransport};
-    let sid = "isolated-worker-lifecycle-test";
-    let owner = "isolated-worker-transport-test";
-    let caller = session::begin_session_dispatch(
-        sid,
-        None,
-        owner,
-        true,
-        SessionTransport::McpStdio,
-        SessionClientKind::Mcp,
-    )
-    .unwrap();
-    let (started, ready) = tokio::sync::oneshot::channel();
-    let (release, released) = std::sync::mpsc::channel();
-    let (cancellation, dispatch) = spawn_isolated_hyprland(
-        &json!({"_session_id":sid,"_transport_session_id":owner}),
-        move |_| {
-            started.send(()).unwrap();
-            released.recv().unwrap();
-            Ok(json!({"ok":true}))
-        },
-    )
-    .unwrap();
-    ready.await.unwrap();
-    drop(cancellation);
-    drop(caller);
-    assert!(session::end_session_for_owner(sid, owner));
-    assert!(session::is_session_ending(sid));
-    assert!(!session::is_session_ended(sid));
-    release.send(()).unwrap();
-    dispatch.await.unwrap().unwrap();
-    assert!(session::is_session_ended(sid));
 }
 
 #[cfg(test)]
@@ -3966,7 +3109,7 @@ fn session_end_releases_only_its_hold_before_discarding_state() {
     let state = ToolState::new();
     let session_id = "ending-session";
     let hold = MouseHoldState {
-        source: super::mouse_drag::HeldPointer::X11(1),
+        source: crate::input::action::HeldPointer::X11(1),
         pid: 42,
         xid: 7,
         button: 1,
@@ -3974,7 +3117,7 @@ fn session_end_releases_only_its_hold_before_discarding_state() {
         y: 20.0,
     };
     let other_hold = MouseHoldState {
-        source: super::mouse_drag::HeldPointer::X11(1),
+        source: crate::input::action::HeldPointer::X11(1),
         pid: 43,
         xid: 8,
         button: 3,
@@ -4011,7 +3154,7 @@ fn failed_session_end_release_remains_retryable_and_bounded() {
     let state = ToolState::new();
     let session_id = "failed-release-session";
     let hold = MouseHoldState {
-        source: super::mouse_drag::HeldPointer::X11(1),
+        source: crate::input::action::HeldPointer::X11(1),
         pid: 42,
         xid: 7,
         button: 1,
@@ -4065,253 +3208,10 @@ fn failed_session_end_release_remains_retryable_and_bounded() {
 
 #[cfg(test)]
 #[test]
-fn a_user_admitted_dispatch_says_the_user_qualified_it() {
-    let user = isolated_hyprland_result(Ok(json!({"ok": true, "admission": "user"})));
-    assert_eq!(user.is_error, None);
-    assert_eq!(
-        user.structured_content.as_ref().unwrap()["admission"],
-        "user"
-    );
-    assert!(serde_json::to_string(&user.content)
-        .unwrap()
-        .contains("not qualified by Cua"));
-    assert!(user
-        .action_record
-        .unwrap()
-        .detail
-        .unwrap()
-        .contains("hyprland-apps.txt"));
-    let driver = isolated_hyprland_result(Ok(json!({"ok": true})));
-    assert!(driver.structured_content.is_none());
-    assert!(driver.action_record.unwrap().detail.is_none());
-}
-
-#[cfg(test)]
-#[test]
-fn background_client_refusals_name_the_alternatives() {
-    for code in ["client_not_bound", "client_xwayland", "client_unattested"] {
-        let result = isolated_hyprland_result(Ok(json!({"ok":false,"code":code,"detail":code})));
-        let value = result.structured_content.as_ref().unwrap();
-        assert_eq!(value["code"], "background_unavailable");
-        assert_eq!(value["reason"], code);
-        assert!(value["hint"].as_str().unwrap().contains("element_token"));
-    }
-    let foreground = hyprland_input_result(
-        Ok(json!({"ok":false,"code":"client_not_bound","detail":"client_not_bound"})),
-        true,
-    );
-    assert!(foreground.structured_content.as_ref().unwrap()["hint"].is_null());
-    let other = isolated_hyprland_result(Ok(
-        json!({"ok":false,"code":"primary_target_busy","detail":"primary_target_busy"}),
-    ));
-    assert!(other.structured_content.as_ref().unwrap()["hint"].is_null());
-}
-
-#[cfg(test)]
-#[test]
-fn isolated_hyprland_refused_partial_and_unknown_outcomes_stay_distinct() {
-    let busy = isolated_hyprland_result(Err(crate::wayland::hyprland_input::LaneBusy.into()));
-    let content = busy.structured_content.as_ref().unwrap();
-    assert_eq!(content["reason"], "lane_busy");
-    assert_eq!(content["effect"], "refused");
-    assert!(content.get("delivery").is_none());
-    assert!(busy
-        .action_record
-        .unwrap()
-        .public_result()
-        .unwrap()
-        .delivery
-        .is_none());
-
-    let refused = isolated_hyprland_result(Ok(
-        json!({"ok":false,"code":"stale_target","detail":"stale_target"}),
-    ));
-    assert_eq!(
-        refused.structured_content.as_ref().unwrap()["effect"],
-        "refused"
-    );
-    let public = refused.action_record.unwrap().public_result().unwrap();
-    assert!(public.delivery.is_none());
-    public.validate_invariants().unwrap();
-
-    for foreground in [false, true] {
-        let stale = hyprland_input_result(
-            Ok(json!({"ok":false,"code":"stale_geometry","detail":"stale_geometry"})),
-            foreground,
-        );
-        let value = stale.structured_content.as_ref().unwrap();
-        assert_eq!(value["code"], "stale_observation");
-        assert_eq!(value["reason"], "stale_geometry");
-        assert_eq!(value["effect"], "refused");
-        assert!(stale
-            .action_record
-            .unwrap()
-            .public_result()
-            .unwrap()
-            .delivery
-            .is_none());
-    }
-
-    let partial = isolated_hyprland_result(Ok(
-        json!({"ok":false,"code":"cancelled","detail":"cancelled",
-        "effect":"partial","delivery":{"mode":"background","delivered_count":1}}),
-    ));
-    let public = partial.action_record.unwrap().public_result().unwrap();
-    assert_eq!(public.effect, cua_driver_contract::ActionEffect::Partial);
-    assert_eq!(public.delivery.unwrap().delivered_count, Some(1));
-
-    // Text interrupted after three keys: those keys landed, so the result is
-    // partial with its count, never a refusal that reads as "nothing sent".
-    let typed = isolated_hyprland_result(Ok(json!({
-        "ok": false, "code": "text_interrupted", "detail": "lane lost",
-        "effect": "partial", "delivery": {"mode": "background", "delivered_count": 3}
-    })));
-    let content = typed.structured_content.as_ref().unwrap();
-    assert_eq!(content["effect"], "partial");
-    assert_eq!(content["delivery"]["delivered_count"], 3);
-    assert!(content.get("escalation").is_none());
-    let public = typed.action_record.unwrap().public_result().unwrap();
-    public.validate_invariants().unwrap();
-    assert_eq!(public.effect, cua_driver_contract::ActionEffect::Partial);
-    let delivery = public.delivery.unwrap();
-    assert_eq!(
-        delivery.mode,
-        cua_driver_contract::ActionDeliveryMode::Background
-    );
-    assert_eq!(delivery.delivered_count, Some(3));
-
-    let unknown = isolated_hyprland_result(Err(anyhow::anyhow!("connection lost")));
-    let public = unknown.action_record.unwrap().public_result().unwrap();
-    assert_eq!(
-        public.effect,
-        cua_driver_contract::ActionEffect::Unverifiable
-    );
-    assert_eq!(
-        public.delivery.as_ref().unwrap().mode,
-        cua_driver_contract::ActionDeliveryMode::Unknown
-    );
-    assert_eq!(public.delivery.unwrap().delivered_count, None);
-
-    let unknown_after_start = isolated_hyprland_result(Err(
-        crate::wayland::hyprland_input::unknown_dispatch(anyhow::anyhow!("connection lost"), 1),
-    ));
-    let public = unknown_after_start
-        .action_record
-        .unwrap()
-        .public_result()
-        .unwrap();
-    public.validate_invariants().unwrap();
-    assert_eq!(public.effect, cua_driver_contract::ActionEffect::Partial);
-    let delivery = public.delivery.unwrap();
-    assert_eq!(
-        delivery.mode,
-        cua_driver_contract::ActionDeliveryMode::Unknown
-    );
-    assert_eq!(delivery.delivered_count, Some(1));
-}
-
-#[cfg(test)]
-#[test]
-fn experimental_pending_grant_is_an_error_with_operator_context() {
-    let result = isolated_hyprland_result(Ok(json!({
-        "ok": false, "code": "permission_required", "detail": "external approval pending",
-        "epoch": "epoch", "challenge": "challenge", "target": "target", "revision": 3
-    })));
-    assert_eq!(result.is_error, Some(true));
-    let value = result.structured_content.unwrap();
-    assert_eq!(value["code"], "background_unavailable");
-    assert_eq!(value["reason"], "permission_required");
-    assert_eq!(value["challenge"], "challenge");
-    assert_eq!(value["target"], "target");
-    assert_eq!(value["revision"], 3);
-    assert_eq!(value["verified"], false);
-}
-
-#[cfg(test)]
-#[test]
-fn experimental_dispatch_does_not_claim_application_success() {
-    let result = isolated_hyprland_result(Ok(json!({
-        "ok": true, "effect": "unverifiable", "route": "synthetic_events"
-    })));
-    assert_ne!(result.is_error, Some(true));
-    let public = result.action_record.unwrap().public_result().unwrap();
-    public.validate_invariants().unwrap();
-    let value = serde_json::to_value(public).unwrap();
-    assert_eq!(value["effect"], "unverifiable");
-    assert_eq!(value["route"], "synthetic_events");
-    assert!(value.get("verified").is_none());
-}
-
-#[cfg(test)]
-#[test]
-fn foreground_hyprland_reports_foreground_and_preserves_partial_progress() {
-    use cua_driver_core::action_record::{ActionTransport, RequestedDelivery};
-    for (reply, expected_effect, count) in [
-        (json!({"ok":true}), "unverifiable", None),
-        (
-            json!({"ok":false,"code":"stale_target","detail":"stale"}),
-            "refused",
-            None,
-        ),
-        (
-            json!({"ok":false,"code":"cancelled","detail":"cancelled","effect":"partial",
-            "delivery":{"mode":"foreground","delivered_count":3}}),
-            "partial",
-            Some(3),
-        ),
-    ] {
-        let result = hyprland_input_result(Ok(reply), true);
-        let record = result.action_record.unwrap();
-        assert_eq!(
-            record.transport,
-            ActionTransport::LinuxHyprlandForegroundInput
-        );
-        assert_eq!(record.requested_delivery, RequestedDelivery::Foreground);
-        let public = record.public_result().unwrap();
-        public.validate_invariants().unwrap();
-        let value = serde_json::to_value(public).unwrap();
-        assert_eq!(value["route"], "global_input");
-        assert_eq!(value["effect"], expected_effect);
-        if expected_effect == "refused" {
-            assert!(value.get("delivery").is_none());
-        } else {
-            assert_eq!(value["delivery"]["mode"], "foreground");
-            assert_eq!(value["delivery"]["delivered_count"].as_u64(), count);
-        }
-    }
-    for reply in [
-        Err(crate::wayland::hyprland_input::unknown_dispatch(
-            anyhow::anyhow!("lost"),
-            2,
-        )),
-        Ok(json!({"ok":false,"code":"foreground_partial_unknown","detail":"focus changed"})),
-    ] {
-        let unknown = hyprland_input_result(reply, true);
-        let value =
-            serde_json::to_value(unknown.action_record.unwrap().public_result().unwrap()).unwrap();
-        assert_eq!(value["delivery"]["mode"], "unknown");
-        assert_ne!(value["effect"], "refused");
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn foreground_hyprland_chords_preserve_all_modifiers() {
-    let action = foreground_hyprland_key("Ctrl+Shift+H".into(), vec!["alt".into()]).unwrap();
-    match action {
-        crate::wayland::hyprland_input::Action::Key { key, modifiers } => {
-            assert_eq!(key, "H");
-            assert_eq!(modifiers, ["alt", "ctrl", "shift"]);
-        }
-        _ => panic!("expected a key chord"),
-    }
-    assert!(foreground_hyprland_key("bogus+H".into(), vec![]).is_err());
-}
-
-#[cfg(test)]
-#[test]
 fn uinput_failure_has_a_stable_structured_code() {
-    let result = linux_input_error(crate::input::uinput_unavailable("synthetic failure"));
+    let result = crate::input::delivery::linux_input_error(crate::input::uinput_unavailable(
+        "synthetic failure",
+    ));
     assert_eq!(result.is_error, Some(true));
     assert_eq!(
         result
@@ -4420,68 +3320,6 @@ where
     Ok(())
 }
 
-pub(crate) fn overlay_snap_to_for(cursor_id: &str, sx: f64, sy: f64, heading: Option<f64>) {
-    crate::overlay::send_command_for(
-        cursor_id.to_owned(),
-        cursor_overlay::OverlayCommand::SnapTo {
-            x: sx,
-            y: sy,
-            heading_radians: heading,
-        },
-    );
-}
-
-/// [`overlay_move_to_for`] with the targeted element's screen rect
-/// `[x, y, width, height]` (same space as `sx`/`sy`).
-pub(crate) fn overlay_move_to_target_for(
-    cursor_id: &str,
-    sx: f64,
-    sy: f64,
-    heading: Option<f64>,
-    target: Option<[f64; 4]>,
-) {
-    crate::overlay::send_command_for(
-        cursor_id.to_owned(),
-        cursor_overlay::OverlayCommand::MoveTo {
-            x: sx,
-            y: sy,
-            end_heading_radians: heading.unwrap_or(std::f64::consts::FRAC_PI_4),
-            target,
-        },
-    );
-}
-
-pub(crate) async fn overlay_glide_to_for(cursor_id: &str, sx: f64, sy: f64) {
-    overlay_glide_to_target_for(cursor_id, sx, sy, None).await;
-}
-
-/// [`overlay_glide_to_for`] with the targeted element's screen rect
-/// `[x, y, width, height]` (same space as `sx`/`sy`); `None` for pixel actions.
-async fn overlay_glide_to_target_for(cursor_id: &str, sx: f64, sy: f64, target: Option<[f64; 4]>) {
-    // Input always revives its agent cursor. Hiding it is useful while idle,
-    // but a hidden cursor must not make pointer or keyboard control invisible.
-    crate::overlay::send_command_for(
-        cursor_id.to_owned(),
-        cursor_overlay::OverlayCommand::SetEnabled(true),
-    );
-    // Every Wayland backend owns its animation loop. Send one destination and
-    // let the Linux overlay layer select the semantic helper, layer-shell, or
-    // older helper fallback without an interpolated stream fighting it.
-    if crate::session::is_wayland() {
-        overlay_move_to_target_for(cursor_id, sx, sy, None, target);
-        return;
-    }
-    let pos = crate::overlay::current_position_for(cursor_id);
-    if pos.is_none() {
-        crate::overlay::send_command_for(
-            cursor_id.to_owned(),
-            cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
-        );
-        return;
-    }
-    crate::overlay::animate_cursor_to_target_for(cursor_id.to_owned(), sx, sy, target).await;
-}
-
 /// The compositor snapshot a desktop-scope action is addressed in. One
 /// snapshot converts the action's points, places the overlay and sizes the
 /// virtual pointer, so they cannot disagree about the monitor layout.
@@ -4495,154 +3333,6 @@ pub(crate) async fn desktop_input_space() -> anyhow::Result<crate::layout::Layou
     })
     .await
     .map_err(|error| anyhow::anyhow!("task error: {error}"))?
-}
-
-/// Whether a desktop click glides the agent cursor to its point and waits for
-/// the layer-shell frame before the input is sent. A session that draws no
-/// cursor (a human viewer's input, see `cua_driver_core::agent_cursor`) has no
-/// glide to wait for: it must neither enable, move nor reveal an agent cursor.
-pub(crate) fn desktop_click_awaits_cursor_arrival(layer_shell: bool, draws_cursor: bool) -> bool {
-    layer_shell && draws_cursor
-}
-
-pub(crate) async fn prepare_desktop_click_cursor(
-    layer_shell: bool,
-    wayland_arrival: impl std::future::Future<Output = anyhow::Result<()>>,
-    best_effort_reveal: impl std::future::Future<Output = ()>,
-) -> anyhow::Result<()> {
-    if layer_shell {
-        wayland_arrival.await
-    } else {
-        best_effort_reveal.await;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod desktop_click_arrival_tests {
-    use super::{desktop_click_awaits_cursor_arrival, prepare_desktop_click_cursor};
-    use std::cell::Cell;
-
-    #[test]
-    fn a_human_origin_session_draws_no_cursor() {
-        use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
-        let key = "desktop-click-human-origin-1";
-        assert!(crate::overlay::draws_cursor(key));
-        set_input_origin(key, InputOrigin::Human);
-        assert!(!crate::overlay::draws_cursor(key));
-        assert!(!desktop_click_awaits_cursor_arrival(
-            true,
-            crate::overlay::draws_cursor(key)
-        ));
-        set_input_origin(key, InputOrigin::Agent);
-    }
-
-    #[tokio::test]
-    async fn click_tool_delivers_when_wayland_overlay_probe_cannot_connect() {
-        const CHILD: &str = "CUA_TEST_UNAVAILABLE_CLICK_OVERLAY";
-        if std::env::var_os(CHILD).is_none() {
-            // Isolate process-wide Wayland environment and the cached probe from
-            // other tests. A nonexistent socket reproduces available() == false.
-            let directory = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tools::impl_::desktop_click_arrival_tests::click_tool_delivers_when_wayland_overlay_probe_cannot_connect",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env(crate::wayland::ENABLE_WAYLAND_ENV, "1")
-                .env("WAYLAND_DISPLAY", directory.path().join("missing-compositor"))
-                .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
-                .env_remove("NIRI_SOCKET")
-                .env_remove("CUA_INJECT_SOCKET")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            return;
-        }
-        assert!(crate::session::is_wayland());
-        assert!(!crate::wayland::overlay::available());
-        crate::wayland::overlay::set_config(cursor_overlay::CursorConfig::default());
-        let reveals = Cell::new(0);
-        let clicks = Cell::new(0);
-        prepare_desktop_click_cursor(
-            crate::overlay::wayland_overlay_backend()
-                == crate::overlay::WaylandOverlayBackend::LayerShell,
-            async { panic!("unavailable layer-shell must not gate clicks") },
-            async { reveals.set(reveals.get() + 1) },
-        )
-        .await
-        .unwrap();
-        clicks.set(clicks.get() + 1);
-        assert_eq!(reveals.get(), 1);
-        assert_eq!(clicks.get(), 1);
-    }
-
-    #[tokio::test]
-    async fn layer_shell_arrival_failure_refuses_click_without_fallback() {
-        let overlay_available = false;
-        let arrival_attempts = Cell::new(0);
-        let native_clicks = Cell::new(0);
-        let x11_reveals = Cell::new(0);
-        let result: anyhow::Result<()> = async {
-            prepare_desktop_click_cursor(
-                true,
-                async {
-                    arrival_attempts.set(arrival_attempts.get() + 1);
-                    anyhow::ensure!(overlay_available, "Wayland arrival renderer unavailable");
-                    Ok(())
-                },
-                async { x11_reveals.set(x11_reveals.get() + 1) },
-            )
-            .await?;
-            native_clicks.set(native_clicks.get() + 1);
-            Ok(())
-        }
-        .await;
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Wayland arrival renderer unavailable"
-        );
-        assert_eq!(arrival_attempts.get(), 1);
-        assert_eq!(native_clicks.get(), 0);
-        assert_eq!(x11_reveals.get(), 0);
-    }
-
-    #[tokio::test]
-    async fn layer_shell_click_waits_for_arrival_before_one_delivery() {
-        let (ack, arrived) = tokio::sync::oneshot::channel();
-        let native_clicks = Cell::new(0);
-        let arrival_authorized = Cell::new(false);
-        let action = async {
-            prepare_desktop_click_cursor(
-                true,
-                async {
-                    arrived.await?;
-                    arrival_authorized.set(true);
-                    Ok(())
-                },
-                async { panic!("native Wayland must never use X11 reveal") },
-            )
-            .await?;
-            assert!(arrival_authorized.get());
-            native_clicks.set(native_clicks.get() + 1);
-            Ok::<(), anyhow::Error>(())
-        };
-        tokio::pin!(action);
-        tokio::select! {
-            result = &mut action => panic!("click completed before arrival: {result:?}"),
-            _ = tokio::task::yield_now() => {}
-        }
-        assert_eq!(native_clicks.get(), 0);
-        ack.send(()).unwrap();
-        action.await.unwrap();
-        assert_eq!(native_clicks.get(), 1);
-    }
 }
 
 /// Keep the logical cursor position in sync with every visibly targeted
@@ -4710,32 +3400,22 @@ pub(crate) fn keyboard_window_center(xid: u64) -> Option<(f64, f64)> {
     if xid == 0 {
         return None;
     }
-    if crate::session::is_wayland() {
-        return crate::wayland::window_geometry(xid).and_then(|(x, y, width, height)| {
-            (width > 0 && height > 0).then_some((
-                f64::from(x) + f64::from(width) / 2.0,
-                f64::from(y) + f64::from(height) / 2.0,
-            ))
-        });
-    }
     window_screen_center(xid)
         .ok()
         .map(|(x, y)| (f64::from(x), f64::from(y)))
 }
 
 fn current_pointer_position() -> Option<(f64, f64)> {
-    if crate::session::is_wayland() {
-        return crate::wayland::last_synth_cursor_pos().map(|(x, y)| (f64::from(x), f64::from(y)));
-    }
-
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    use x11rb::rust_connection::RustConnection;
-
-    let (connection, screen_num) = RustConnection::connect(None).ok()?;
-    let root = connection.setup().roots[screen_num].root;
-    let reply = connection.query_pointer(root).ok()?.reply().ok()?;
-    Some((f64::from(reply.root_x), f64::from(reply.root_y)))
+    use crate::routes::{routes, CursorReadout, LinuxCursorReadout};
+    let (x, y) = match routes().cursor_position().ok()? {
+        CursorReadout::X11(x, y) => (x, y),
+        CursorReadout::Compositor(x, y) => crate::layout::LayoutSnapshot::current()
+            .ok()?
+            .input_layout(x, y)
+            .ok()?,
+        CursorReadout::Unsupported { .. } => return None,
+    };
+    Some((f64::from(x), f64::from(y)))
 }
 
 pub(crate) fn explicit_keyboard_cursor_target(
@@ -4750,10 +3430,6 @@ pub(crate) fn explicit_keyboard_cursor_target(
     }
 
     let (x, y) = pixel_target?;
-    if crate::session::is_wayland() {
-        return crate::wayland::window_geometry(xid)
-            .map(|(wx, wy, _, _)| (f64::from(wx) + x.round(), f64::from(wy) + y.round()));
-    }
     window_local_to_screen(xid, x, y).ok()
 }
 
@@ -5066,6 +3742,7 @@ pub(crate) fn nested_inject_focus_point(
 /// PX sends a private per-surface left click at the requested point, mapped
 /// by [`nested_inject_focus_point`].
 pub(crate) async fn focus_nested_inject_target(
+    plan: crate::interaction::Admitted,
     state: &ToolState,
     args: &Value,
     pid: u32,
@@ -5089,13 +3766,28 @@ pub(crate) async fn focus_nested_inject_target(
     }
     if let Some(pixel) = pixel {
         let (x, y) = nested_inject_focus_point(state, args, pid, window_id, pixel)?;
-        return match tokio::task::spawn_blocking(move || {
-            crate::wayland::inject_click(pid, window_id, x, y, 1, 1)
-        })
+        return match crate::input::action::spawn_blocking_bounded(
+            "focus by click",
+            foreground_budget(0),
+            move || {
+                let point = crate::input::action::WindowPoint::resolve(pid, window_id, (x, y))?;
+                plan.send_window(
+                    pid,
+                    window_id,
+                    WindowCommand::Click {
+                        point,
+                        button: 1,
+                        count: 1,
+                    },
+                    || Ok(()),
+                )
+                .map(|_| ())
+            },
+        )
         .await
         {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(ToolResult::error(error.to_string())),
+            Ok(Err(error)) => Err(input_error_result(error)),
             Err(error) => Err(ToolResult::error(format!("Task error: {error}"))),
         };
     }
@@ -5265,7 +3957,7 @@ pub fn build_registry_with_provider(
                     session_id,
                     |cursor, held| held.release_for_session(cursor),
                 )?;
-                crate::wayland::persistent_vptr::release_unrecorded(session_id)
+                crate::input::action::retire_session(session_id)
                     .map_err(|error| error.to_string())?;
 
                 state_for_session_end
@@ -5273,8 +3965,6 @@ pub fn build_registry_with_provider(
                     .retire_session_screenshots(session_id);
                 cursor_registry.remove(session_id);
                 crate::overlay::remove_cursor(session_id.to_owned());
-                crate::input::forget_master_pointer(session_id);
-                crate::wayland::hyprland_input::cleanup_session(session_id);
                 Ok(())
             },
         )
@@ -5290,9 +3980,10 @@ pub fn build_registry_with_provider(
         let prefix = format!("__cua_runtime_{runtime_scope}:");
         let cursor_registry = state.cursor_registry.clone();
         let capture_service = state.capture_service.clone();
+        let runtime_state = state.clone();
         r.retain_runtime_cleanup(move || {
             crate::capture_action_frame::retire_runtime(&capture_service);
-            crate::wayland::hyprland_input::cleanup_runtime(&prefix);
+            crate::input::action::retire_runtime(&prefix, &runtime_state.mouse_hold);
             for cursor in cursor_registry
                 .all_states()
                 .into_iter()

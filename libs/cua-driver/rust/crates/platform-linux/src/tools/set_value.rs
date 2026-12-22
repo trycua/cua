@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::action::foreground_budget;
+use crate::input::delivery::input_error_result;
 use async_trait::async_trait;
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 use cua_driver_core::{
@@ -14,11 +16,10 @@ use crate::atspi::native::{OptionPick, OptionPickSent};
 
 use super::impl_::{
     atspi_write, attach_focus_guard, background_virtual_key, background_virtual_text,
-    foreground_budget, input_error_result, keys_refused_while_action_runs, non_ax_escalation,
-    position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
-    resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
-    stale_observed_element, values_agree, window_local_to_screen, with_cleanup_warning,
-    x11_pixel_click_no_focus_steal, ToolState,
+    keys_refused_while_action_runs, non_ax_escalation, position_named_session_keyboard_cursor,
+    prove_token_element, refuse_if_disabled, resolve_cursor_key, resolve_element_local_coords,
+    spawn_blocking_bounded, stale_observed_element, values_agree, window_local_to_screen,
+    with_cleanup_warning, x11_pixel_click_no_focus_steal, ToolState,
 };
 
 // ── set_value ─────────────────────────────────────────────────────────────────

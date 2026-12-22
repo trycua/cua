@@ -357,6 +357,96 @@ fn same_x11_client(a: Window, b: Window, resource_id_mask: u32) -> bool {
     a & !resource_id_mask == b & !resource_id_mask
 }
 
+/// Current X server time via the standard PropertyNotify round-trip.
+/// EWMH activation requests stamped CurrentTime(0) lose to the WM's
+/// focus-stealing prevention whenever any newer input exists.
+fn x_server_time(display: *mut x11::xlib::Display) -> x11::xlib::Time {
+    unsafe {
+        let root = x11::xlib::XDefaultRootWindow(display);
+        let win = x11::xlib::XCreateSimpleWindow(display, root, -1, -1, 1, 1, 0, 0, 0);
+        x11::xlib::XSelectInput(display, win, x11::xlib::PropertyChangeMask);
+        let atom = x11::xlib::XInternAtom(display, c"CUA_TIME_PROBE".as_ptr(), x11::xlib::False);
+        x11::xlib::XChangeProperty(
+            display,
+            win,
+            atom,
+            x11::xlib::XA_STRING,
+            8,
+            x11::xlib::PropModeReplace,
+            [0u8].as_ptr(),
+            0,
+        );
+        x11::xlib::XSync(display, 0);
+        let mut time: x11::xlib::Time = x11::xlib::CurrentTime;
+        let mut ev: x11::xlib::XEvent = std::mem::zeroed();
+        while x11::xlib::XCheckWindowEvent(display, win, x11::xlib::PropertyChangeMask, &mut ev)
+            != 0
+        {
+            if ev.get_type() == x11::xlib::PropertyNotify {
+                time = ev.property.time;
+            }
+        }
+        x11::xlib::XDestroyWindow(display, win);
+        x11::xlib::XFlush(display);
+        time
+    }
+}
+
+/// Restore the previously active Xlib window after an MPX operation. The
+/// caller has already checked for a new application dialog on this display.
+pub(super) fn restore_mpx_focus(
+    display: *mut x11::xlib::Display,
+    window: x11::xlib::Window,
+    current_active: x11::xlib::Window,
+) {
+    unsafe {
+        let atom = x11::xlib::XInternAtom(display, c"_NET_ACTIVE_WINDOW".as_ptr(), x11::xlib::True);
+        if atom == 0 {
+            return;
+        }
+        let root = x11::xlib::XDefaultRootWindow(display);
+        let mut ev: x11::xlib::XClientMessageEvent = std::mem::zeroed();
+        ev.type_ = x11::xlib::ClientMessage;
+        ev.window = window;
+        ev.message_type = atom;
+        ev.format = 32;
+        ev.data.set_long(0, 2); // source indication: pager/tool
+        ev.data
+            .set_long(1, x_server_time(display) as std::os::raw::c_long);
+        ev.data.set_long(2, current_active as std::os::raw::c_long);
+        x11::xlib::XSendEvent(
+            display,
+            root,
+            x11::xlib::False,
+            x11::xlib::SubstructureRedirectMask | x11::xlib::SubstructureNotifyMask,
+            &mut ev as *mut _ as *mut x11::xlib::XEvent,
+        );
+        x11::xlib::XSync(display, 0);
+    }
+}
+
+/// A persistent foreground change, without a keyboard grab or a restore.
+/// Reuse the bounded, cancellable X11 transport of foreground transactions.
+pub(crate) fn bring_to_front(
+    permit: &crate::interaction::ForegroundPermit,
+    pid: u32,
+    id: u64,
+) -> Result<Option<u64>> {
+    permit.check()?;
+    let target = crate::x11::XWindow::target(id)?;
+    let deadline = operation_deadline(Duration::from_secs(2));
+    let x = X11::connect(true)?;
+    let target = target.id();
+    anyhow::ensure!(
+        x.window_pid(target) == Some(pid),
+        "window_identity_stale: X11 window owner changed"
+    );
+    let prior = x.active_window();
+    permit.check()?;
+    x.request_activation(target, prior.unwrap_or_default(), deadline)?;
+    Ok(prior.map(u64::from))
+}
+
 impl X11 {
     /// The focus sits on a window the window manager created for itself
     /// (mutter's `no_focus_window` between two focused clients): a parking

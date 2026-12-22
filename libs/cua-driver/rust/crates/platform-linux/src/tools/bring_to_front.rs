@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::action::{plugin_action, WindowCommand};
+use crate::input::delivery::foreground_hyprland_refusal;
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
 };
 use serde_json::Value;
-
-use super::impl_::{foreground_hyprland_refusal, plugin_action};
 
 // ── bring_to_front (Linux) ───────────────────────────────────────────────────
 
@@ -68,18 +68,11 @@ impl Tool for BringToFrontTool {
             },
         };
         if plan.plugin_foreground() {
-            return plugin_action(
-                plan,
-                &args,
-                pid,
-                window_id,
-                crate::wayland::hyprland_input::Action::Activate,
-            )
-            .await;
+            return plugin_action(plan, &args, pid, window_id, WindowCommand::Activate).await;
         }
         match super::impl_::spawn_blocking_bounded(
             "bring_to_front",
-            super::impl_::foreground_budget(0),
+            crate::input::action::foreground_budget(0),
             move || plan.bring_to_front(pid, window_id),
         )
         .await

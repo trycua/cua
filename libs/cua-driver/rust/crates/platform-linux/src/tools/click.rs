@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::action::{foreground_budget, WindowCommand, WindowPoint};
+use crate::input::delivery::{foreground_hyprland_refusal, input_error_result, plugin_refusal};
 use async_trait::async_trait;
 use cua_driver_contract::ClickButton;
 use cua_driver_core::{
@@ -16,19 +18,16 @@ use crate::routes::LinuxPointer as _;
 use super::impl_::{
     apply_foreground_report, atspi_click_outcome_unknown, atspi_outcome_unknown,
     attach_focus_guard, capture_admission_error, checked_element_local_coords,
-    coordinate_frame_schema, desktop_click_awaits_cursor_arrival, desktop_frame_requested,
-    desktop_frame_unmapped, desktop_input_space, desktop_to_window_local, element_is_menu_role,
-    element_needs_real_click, element_screen_center, emit_cursor_hook, foreground_budget,
-    foreground_hyprland_refusal, foreground_structured, input_error_result,
-    isolated_hyprland_refusal, keys_refused_for_focused_app_while_action_runs,
+    coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
+    desktop_to_window_local, element_is_menu_role, element_needs_real_click, element_screen_center,
+    emit_cursor_hook, foreground_structured, keys_refused_for_focused_app_while_action_runs,
     keys_refused_while_action_runs, non_ax_escalation, note_action_still_running,
-    parse_mouse_button, plugin_action, plugin_refusal, prepare_desktop_click_cursor,
-    prove_token_element, push_evidence, refuse_if_disabled, require_point_args, resolve_cursor_key,
-    resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
-    screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
-    unavailable_chromium_background, window_local_to_screen, window_scope_unproven_refusal,
-    with_pixel_points, x11_background_click, x11_pixel_click_no_focus_steal, CoordinateContext,
-    PointerRoute, ToolState,
+    parse_mouse_button, prove_token_element, push_evidence, refuse_if_disabled, require_point_args,
+    resolve_cursor_key, resolve_element_local_coords, reveal_pointer_action_for,
+    reveal_pointer_action_target_for, screenshot_scale, spawn_blocking_bounded,
+    synthetic_pointer_is_dropped, unavailable_chromium_background, window_local_to_screen,
+    window_scope_unproven_refusal, with_pixel_points, x11_background_click,
+    x11_pixel_click_no_focus_steal, CoordinateContext, PointerRoute, ToolState,
 };
 use crate::interaction::{recorded, sent};
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
@@ -1131,41 +1130,12 @@ impl Tool for ClickTool {
             // sees the cursor "click somewhere else."
             // The overlay draws in layout coordinates, like the input below.
             let (overlay_x, overlay_y) = space.to_layout(sx, sy);
-            let arrival = prepare_desktop_click_cursor(
-                desktop_click_awaits_cursor_arrival(
-                    plan.is_native()
-                        && crate::overlay::wayland_overlay_backend()
-                            == crate::overlay::WaylandOverlayBackend::LayerShell,
-                    crate::overlay::draws_cursor(&cursor_id),
-                ),
-                async {
-                    self.state.cursor_registry.set_enabled(&cursor_id, true);
-                    self.state.cursor_registry.update_position(
-                        &cursor_id,
-                        f64::from(overlay_x),
-                        f64::from(overlay_y),
-                    );
-                    emit_cursor_hook(
-                        &cursor_id,
-                        f64::from(overlay_x),
-                        f64::from(overlay_y),
-                        false,
-                    );
-                    crate::wayland::overlay::animate_and_wait(
-                        cursor_id.clone(),
-                        f64::from(overlay_x),
-                        f64::from(overlay_y),
-                    )
-                    .await
-                },
-                reveal_pointer_action_for(
-                    &self.state,
-                    &cursor_id,
-                    f64::from(overlay_x),
-                    f64::from(overlay_y),
-                    false,
-                ),
-            )
+            let (x, y) = (f64::from(overlay_x), f64::from(overlay_y));
+            let arrival = crate::overlay::prepare_desktop_click_cursor(&cursor_id, x, y, || {
+                self.state.cursor_registry.set_enabled(&cursor_id, true);
+                self.state.cursor_registry.update_position(&cursor_id, x, y);
+                emit_cursor_hook(&cursor_id, x, y, false);
+            })
             .await;
             if let Err(error) = arrival {
                 return ToolResult::error(error.to_string());
@@ -1503,19 +1473,22 @@ impl Tool for ClickTool {
                         return plugin_refusal(plan, "could not resolve exact element coordinates")
                     }
                 };
-                return plugin_action(
-                    plan,
-                    &args,
-                    pid,
-                    xid,
-                    crate::wayland::hyprland_input::Action::Click {
-                        x,
-                        y,
-                        button: u32::from(button),
-                        count,
-                    },
-                )
-                .await;
+                let point = match WindowPoint::resolve(pid, xid, (x, y)) {
+                    Ok(point) => point,
+                    Err(error) => return input_error_result(error),
+                };
+                return plan
+                    .dispatch_pointer(
+                        &args,
+                        pid,
+                        xid,
+                        WindowCommand::Click {
+                            point,
+                            button,
+                            count,
+                        },
+                    )
+                    .await;
             }
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
@@ -1733,15 +1706,15 @@ impl Tool for ClickTool {
         // Resolve the screen point the cursor glides to. Tool coordinates are
         // always window-local screenshot pixels; native Wayland translates
         // through compositor/AT-SPI geometry while X11 uses XTranslateCoordinates.
-        let wayland_output_point = if plan.is_native() {
-            match crate::layout::space::Aimed::window(xid, x.round() as i32, y.round() as i32) {
+        let native_point = if plan.is_native() {
+            match WindowPoint::resolve(pid, xid, (x, y)) {
                 Ok(point) => Some(point),
                 Err(error) => return input_error_result(error),
             }
         } else {
             None
         };
-        let glide_target = if let Some(at) = wayland_output_point {
+        let glide_target = if let Some(at) = native_point {
             let (sx, sy) = at.xy();
             Some((sx as f64, sy as f64))
         } else {
@@ -1757,19 +1730,22 @@ impl Tool for ClickTool {
         let (xi, yi) = (x as i32, y as i32);
         let pixel_screen_point =
             glide_target.map(|(sx, sy)| (sx.round() as i32, sy.round() as i32));
-        if plan.plugin() {
+        if let Some(point) = native_point {
             if !modifiers.is_empty() {
-                return plugin_refusal(plan, "modified clicks are unsupported");
+                return if plan.plugin() {
+                    plugin_refusal(plan, "modified clicks are unsupported")
+                } else {
+                    ToolResult::error(
+                        "modified coordinate clicks are unavailable on native Wayland",
+                    )
+                };
             }
-            if window_id_resolved.is_none() {
+            if plan.plugin() && window_id_resolved.is_none() {
                 return plugin_refusal(plan, "an exact window_id is required");
             }
-            if isolated_background && button == 1 && count == 1 {
-                let Some(aimed) = wayland_output_point else {
-                    return isolated_hyprland_refusal("missing exact placement");
-                };
-                let (output_x, output_y) = aimed.xy();
-                let semantic = tokio::task::spawn_blocking(move || {
+            if !delivery.is_foreground() && plain_left {
+                let (output_x, output_y) = point.xy();
+                let semantic = spawn_blocking_bounded("click", foreground_budget(0), move || {
                     crate::atspi::perform_action_at_screen_point(pid, xid, output_x, output_y)
                 })
                 .await;
@@ -1800,73 +1776,33 @@ impl Tool for ClickTool {
                     _ => {}
                 }
             }
-            return plugin_action(
-                plan,
-                &args,
-                pid,
-                xid,
-                crate::wayland::hyprland_input::Action::Click {
-                    x,
-                    y,
-                    button: u32::from(button),
-                    count,
-                },
-            )
-            .await;
+            let result = plan
+                .dispatch_pointer(
+                    &args,
+                    pid,
+                    xid,
+                    WindowCommand::Click {
+                        point,
+                        button,
+                        count,
+                    },
+                )
+                .await;
+            return with_pixel_points(
+                attach_focused_cell(result, pid).await,
+                pixel_screen_point,
+                (xi, yi),
+            );
         }
         let cursor_id_for_task = cursor_id.clone();
         let modifiers_for_task = modifiers.clone();
         // delivery_mode: background (default) = no-focus-steal injection;
         enum PixelClick {
-            Direct(ActionTransport),
             X11(Box<PointerRoute>),
-            NeedsFocus,
             Chromium,
             NoControl,
         }
         let result = spawn_blocking_bounded("foreground click", foreground_budget(0), move || -> anyhow::Result<(PixelClick,Option<crate::input::ForegroundReport>, Option<crate::input::FocusGuardReport>)> {
-            if let Some(aimed) = wayland_output_point {
-                let (output_x,output_y) = aimed.xy();
-                if !modifiers_for_task.is_empty() {
-                    anyhow::bail!(
-                        "modified coordinate clicks are unavailable on native Wayland: \
-                         the pointer route cannot carry keyboard modifier state"
-                    );
-                }
-                // Vision/pixel click on native Wayland. Mutter drops synthetic
-                // virtual-pointer events (the `wayland::click` warp doesn't land),
-                // so for a plain left single click resolve the screen pixel to the
-                // covering accessible element and fire its action by
-                // `element_index` — the coordinate-free path already verified
-                // working. (x,y) are screen coords here, matching the frames in
-                // `get_window_state`. Miss → fall through to the injection paths.
-                if !delivery.is_foreground() && button == 1 && count == 1 {
-                    match crate::atspi::perform_action_at_screen_point(pid, xid, output_x, output_y)
-                    {
-                        Ok(Some(_)) => return Ok((PixelClick::Direct(ActionTransport::LinuxAtSpiAction),None,None)),
-                        // Sent and failed: neither another route nor a
-                        // foreground retry may click a second time.
-                        Err(error) if crate::atspi::input_may_have_landed(&error) => {
-                            return Err(error)
-                        }
-                        _ => {}
-                    }
-                }
-                if plan.injected() {
-                    crate::wayland::inject_click(pid, xid, x, y, count as u32, button)?;
-                    return Ok((PixelClick::Direct(ActionTransport::LinuxCuaCompositorInject),None,None));
-                }
-                if !delivery.is_foreground() {
-                    return Ok((PixelClick::NeedsFocus,None,None));
-                }
-                // Native Wayland: focus+raise the target toplevel
-                // (foreign-toplevel `activate`), then drive `count` virtual-pointer
-                // button events. Wayland injection routes to the compositor focus.
-                let sender=plan.foreground(pid, xid, || {
-                    crate::wayland::click_focused(aimed, count as u32, button)
-                })?;
-                return Ok((PixelClick::Direct(sender),None,None));
-            }
             let inject = |fg: bool| -> anyhow::Result<PixelClick> {
                             if !fg && button == 1 && count == 1 && modifiers_for_task.is_empty() {
                     // The accessible action under the point may open a menu or
@@ -1976,11 +1912,6 @@ impl Tool for ClickTool {
                     &error,
                 )
             }
-            Ok(Ok((PixelClick::NeedsFocus, _, _))) => {
-                crate::input::delivery::background_unavailable_error(
-                    crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-                )
-            }
             Ok(Ok((PixelClick::Chromium, _, _))) => {
                 crate::input::delivery::background_unavailable_error(
                     crate::input::delivery::BackgroundUnavailable::ChromiumInput,
@@ -2007,20 +1938,6 @@ impl Tool for ClickTool {
             // verified:false, effect:"unverifiable"; the caller confirms via
             // screenshot. path reports the rung taken; a foreground click also
             // reports the activation/focus transaction it confirmed first.
-            Ok(Ok((PixelClick::Direct(sender), _, _))) => {
-                let actual = if plan.injected() || sender == ActionTransport::LinuxAtSpiAction {
-                    ActualDelivery::Background
-                } else {
-                    plan.actual()
-                };
-                sent(
-                    "click",
-                    &args,
-                    sender,
-                    actual,
-                    format!("Clicked at ({x:.1}, {y:.1}) × {count}."),
-                )
-            }
             Ok(Ok((PixelClick::X11(route), report, guard))) => {
                 let mut structured = route.structured(mode_label);
                 let mut suffix = route.text_suffix(mode_label);

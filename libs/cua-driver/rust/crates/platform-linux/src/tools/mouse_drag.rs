@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::action::{foreground_budget, HeldPointer, Motion, MouseHoldState};
+use crate::input::delivery::{input_error_result, DeliveryMode};
+use crate::overlay::{overlay_glide_to_for, overlay_move_to_target_for, overlay_snap_to_for};
 use async_trait::async_trait;
 use cua_driver_core::{
     protocol::ToolResult,
@@ -12,75 +15,11 @@ use std::sync::Arc;
 
 use super::impl_::{
     clear_mouse_hold_after_release, coordinate_frame_schema, desktop_frame_requested,
-    desktop_frame_unmapped, desktop_to_window_local, drag_steps, foreground_budget,
-    held_target_mismatch, input_error_result, mouse_button_name, mouse_hold_json,
-    overlay_glide_to_for, overlay_move_to_target_for, overlay_snap_to_for, parse_mouse_button,
-    press_and_record_x11_hold, require_point_args, resolve_cursor_key, screenshot_scale,
-    spawn_blocking_bounded, window_local_to_screen, ToolState,
+    desktop_frame_unmapped, desktop_to_window_local, drag_steps, held_target_mismatch,
+    mouse_button_name, mouse_hold_json, parse_mouse_button, require_point_args, resolve_cursor_key,
+    screenshot_scale, spawn_blocking_bounded, window_local_to_screen, ToolState,
 };
-use crate::input::delivery::DeliveryMode;
-use crate::interaction::{recorded, Gesture, Planned};
-use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
-
-/// A cursor holds the sender selected at button-down until release. The
-/// compositor may disappear while a hold exists. Never translate its handle
-/// through a different display, and always release through the original seat.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum HeldPointer {
-    X11(u64),
-    Virtual(u64),
-}
-impl HeldPointer {
-    fn check(self) -> anyhow::Result<()> {
-        let (Self::X11(generation) | Self::Virtual(generation)) = self;
-        anyhow::ensure!(
-            crate::session::current().generation == generation,
-            "window_identity_stale: desktop changed during hold"
-        );
-        Ok(())
-    }
-    fn native(self) -> bool {
-        matches!(self, Self::Virtual(_))
-    }
-    fn result(self, tool: &str, args: &Value, result: ToolResult) -> ToolResult {
-        let (sender, delivery) = match self {
-            Self::X11(_) => (ActionTransport::LinuxXSendEvent, ActualDelivery::Background),
-            Self::Virtual(_) => (
-                ActionTransport::LinuxWaylandVirtualPointer,
-                ActualDelivery::Foreground,
-            ),
-        };
-        recorded(result, tool, args, sender, delivery)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct MouseHoldState {
-    pub(super) source: HeldPointer,
-    pub pid: u32,
-    pub xid: u64,
-    pub button: u8,
-    pub x: f64,
-    pub y: f64,
-}
-impl MouseHoldState {
-    pub(super) fn release_for_session(&self, cursor: &str) -> anyhow::Result<()> {
-        if self.source.native() {
-            crate::wayland::persistent_vptr::release_at_session_end(cursor, self.button)
-        } else if self.source.check().is_ok() && crate::inventory::exact(self.pid, self.xid).is_ok()
-        {
-            crate::input::send_button_up(
-                self.xid,
-                self.x.round() as i32,
-                self.y.round() as i32,
-                self.button,
-            )
-        } else {
-            // The X11 client is gone. A re-used handle cannot receive this release.
-            Ok(())
-        }
-    }
-}
+use crate::interaction::{Gesture, Planned};
 
 // ── mouse_button_down / mouse_drag / mouse_button_up ────────────────────────
 
@@ -148,6 +87,11 @@ impl Tool for MouseButtonDownTool {
             Ok(target) => target,
             Err(e) => return e,
         };
+        let plan = Planned::new(Gesture::Hold, DeliveryMode::from_args(&args)).admit();
+        let source = match HeldPointer::select(plan) {
+            Ok(source) => source,
+            Err(refusal) => return refusal,
+        };
         let button_name = args.str_or("button", "left");
         let button = parse_mouse_button(button_name.as_str());
         let mut x = args.f64_or("x", 0.0);
@@ -197,20 +141,6 @@ impl Tool for MouseButtonDownTool {
             );
         }
 
-        let xi = x as i32;
-        let yi = y as i32;
-        let plan = Planned::new(Gesture::Hold, DeliveryMode::from_args(&args)).admit();
-        let generation = crate::session::current().generation;
-        let source = if plan.is_native() {
-            if plan.delivery() == DeliveryMode::BackgroundStrict {
-                return crate::input::delivery::background_unavailable_error(
-                    crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-                );
-            }
-            HeldPointer::Virtual(generation)
-        } else {
-            HeldPointer::X11(generation)
-        };
         let hold = MouseHoldState {
             source,
             pid,
@@ -219,43 +149,19 @@ impl Tool for MouseButtonDownTool {
             x,
             y,
         };
-        let result = if source.native() {
-            let cid = cursor_id.clone();
-            let aimed = match crate::layout::space::Aimed::window(xid, xi, yi) {
-                Ok(point) => point,
-                Err(error) => return input_error_result(error),
-            };
-            let state = self.state.clone();
-            let hold = hold.clone();
-            spawn_blocking_bounded("mouse_button_down", foreground_budget(0), move || {
-                let press = || {
-                    source.check()?;
-                    crate::inventory::exact(pid, xid)?;
-                    crate::wayland::persistent_vptr::press(&cid, xid, aimed, button, || {
-                        state.mouse_hold.lock().unwrap().insert(cid.clone(), hold);
-                    })
-                };
-                if plan.delivery().is_foreground() {
-                    plan.foreground(pid, xid, press)
-                } else {
-                    aimed.holds()?;
-                    press()
-                }
+        let state = self.state.clone();
+        let cid = cursor_id.clone();
+        let pressed = hold.clone();
+        let result = spawn_blocking_bounded("mouse_button_down", foreground_budget(0), move || {
+            pressed.press(plan, &cid, || {
+                state
+                    .mouse_hold
+                    .lock()
+                    .unwrap()
+                    .insert(cid.clone(), pressed.clone());
             })
-            .await
-        } else {
-            press_and_record_x11_hold(
-                self.state.clone(),
-                cursor_id.clone(),
-                hold.clone(),
-                move || {
-                    source.check()?;
-                    crate::inventory::exact(pid, xid)?;
-                    crate::input::send_button_down(xid, xi, yi, button)
-                },
-            )
-            .await
-        };
+        })
+        .await;
         match result {
             Ok(Ok(())) => {
                 if let Ok(Ok((sx, sy))) =
@@ -407,20 +313,18 @@ impl Tool for MouseDragTool {
             );
         }
 
-        let button = hold.button;
         let step_delay_ms = if steps > 1 {
             duration_ms / steps as u64
         } else {
             duration_ms
         };
-        let mut result: anyhow::Result<()> = Ok(());
+        let mut result = Ok(Motion::Moved);
         let mut moved = 0;
         let mut prev_x = from_x;
         let mut prev_y = from_y;
         if let Err(error) = hold.source.check() {
             return input_error_result(error);
         }
-        let is_wl = hold.source.native();
         for i in 1..=steps {
             let t = i as f64 / steps as f64;
             let ix = from_x + (to_x - from_x) * t;
@@ -429,30 +333,18 @@ impl Tool for MouseDragTool {
             // pointer so the held button stays held across the entire drag;
             // X11 keeps the existing input::send_motion path.
             let cid_inner = cursor_id.clone();
-            let move_result = if is_wl {
+            let moving = hold.clone();
+            let move_result =
                 spawn_blocking_bounded("mouse_drag", foreground_budget(0), move || {
-                    let at = crate::layout::space::Aimed::window(
-                        xid,
-                        ix.round() as i32,
-                        iy.round() as i32,
-                    )?;
-                    crate::wayland::persistent_vptr::move_to(&cid_inner, at)
+                    moving.move_to(&cid_inner, ix.round() as i32, iy.round() as i32)
                 })
-                .await
-            } else {
-                spawn_blocking_bounded("mouse_drag", foreground_budget(0), move || {
-                    hold.source.check()?;
-                    crate::input::send_motion(
-                        xid,
-                        ix.round() as i32,
-                        iy.round() as i32,
-                        Some(button),
-                    )
-                })
-                .await
-            };
+                .await;
             match move_result {
-                Ok(Ok(())) => {
+                Ok(Ok(Motion::Released(error))) => {
+                    result = Ok(Motion::Released(error));
+                    break;
+                }
+                Ok(Ok(Motion::Moved)) => {
                     if let Ok(Ok((sx, sy))) =
                         tokio::task::spawn_blocking(move || window_local_to_screen(xid, ix, iy))
                             .await
@@ -488,7 +380,7 @@ impl Tool for MouseDragTool {
         }
 
         match result {
-            Ok(()) => {
+            Ok(Motion::Moved) => {
                 hold.x = to_x;
                 hold.y = to_y;
                 self.state
@@ -524,7 +416,7 @@ impl Tool for MouseDragTool {
                     .with_structured(mouse_hold_json(&cursor_id, Some(&hold))),
                 )
             }
-            Err(e) if e.is::<crate::wayland::persistent_vptr::HeldPointerEnded>() => {
+            Ok(Motion::Released(e)) => {
                 // The persistent pointer released the button and discarded
                 // the cursor: it holds nothing any more.
                 self.state.mouse_hold.lock().unwrap().remove(&cursor_id);
@@ -678,22 +570,22 @@ impl Tool for MouseButtonUpTool {
                 let cid = cursor_id.clone();
                 let released =
                     spawn_blocking_bounded("mouse_button_up", foreground_budget(0), move || {
-                        crate::wayland::persistent_vptr::release_unrecorded(&cid)
+                        HeldPointer::release_orphan(&cid)
                     })
                     .await;
                 let unheld = mouse_hold_json(&cursor_id, None);
                 match released {
-                    Ok(Ok(true)) => {
+                    Ok(Ok(Some(source))) => {
                         crate::overlay::send_command_for(
                             cursor_id.clone(),
                             cursor_overlay::OverlayCommand::SetPressed(false),
                         );
-                        return HeldPointer::Virtual(crate::session::current().generation).result("mouse_button_up",&args,ToolResult::text(format!(
+                        return source.result("mouse_button_up",&args,ToolResult::text(format!(
                             "✅ Cursor '{cursor_id}' released a button an earlier call pressed but could not record."
                         ))
                         .with_structured(unheld));
                     }
-                    Ok(Ok(false)) => {}
+                    Ok(Ok(None)) => {}
                     Ok(Err(e)) => return ToolResult::error(e.to_string()).with_structured(unheld),
                     Err(e) => {
                         return ToolResult::error(format!("Task error: {e}"))
@@ -754,27 +646,12 @@ impl Tool for MouseButtonUpTool {
         }
 
         let button = hold.button;
-        let xi = x as i32;
-        let yi = y as i32;
-        // Native Wayland: release through the persistent virtual-pointer so
-        // the same vptr device that emitted the press also emits the release
-        // (single logical drag rather than a click pair).
-        let result = if hold.source.native() {
-            let cid = cursor_id.clone();
-            spawn_blocking_bounded("mouse_button_up", foreground_budget(0), move || {
-                crate::wayland::persistent_vptr::release(&cid, button)
-            })
-            .await
-        } else {
-            // XSendEvent does not read the call's action, so the release
-            // still goes out if the call ends first.
-            spawn_blocking_bounded("mouse_button_up", foreground_budget(0), move || {
-                hold.source.check()?;
-                crate::inventory::exact(hold.pid, xid)?;
-                crate::input::send_button_up(xid, xi, yi, button)
-            })
-            .await
-        };
+        let cid = cursor_id.clone();
+        let releasing = hold.clone();
+        let result = spawn_blocking_bounded("mouse_button_up", foreground_budget(0), move || {
+            releasing.release(&cid, x.round() as i32, y.round() as i32)
+        })
+        .await;
         match result {
             Ok(Ok(())) => {
                 if let Ok(Ok((sx, sy))) =

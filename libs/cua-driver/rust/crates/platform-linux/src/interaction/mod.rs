@@ -215,7 +215,7 @@ impl Admitted {
     }
 
     pub(crate) fn actual(self) -> ActualDelivery {
-        if self.delivery().is_foreground() {
+        if self.delivery().is_foreground() && !self.injected() {
             ActualDelivery::Foreground
         } else {
             ActualDelivery::Background
@@ -310,7 +310,7 @@ impl Admitted {
         );
         let window = crate::inventory::exact(pid, id)?;
         if !self.is_native() {
-            let prior = crate::input::x11_activate_window_persistent(&permit, id)?;
+            let prior = crate::input::foreground::bring_to_front(&permit, pid, id)?;
             return Ok((LinuxX11Activate, prior));
         }
         let route = ForegroundRoute::for_record(&window)?;

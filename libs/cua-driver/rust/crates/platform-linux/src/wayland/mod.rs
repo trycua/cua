@@ -1948,14 +1948,6 @@ fn click_vptr(mut sess: VptrSession, at: Aimed, count: u32, button: u8) -> anyho
     sess.finish()
 }
 
-/// Only an exact, live key may establish a window's logical placement.
-pub fn window_geometry(window_id: u64) -> Option<(i32, i32, u32, u32)> {
-    let record =
-        crate::inventory::resolve(crate::inventory::WindowKey::current(window_id), None).ok()?;
-    record.require_exact().ok()?;
-    Some(record.placement?.tuple())
-}
-
 /// Scroll after positioning the synthetic pointer over an output-relative
 /// target. Wayland routes wheel events to the surface beneath the pointer, so
 /// pixel-addressed scrolls must not inherit an unrelated cursor position.
@@ -1968,8 +1960,7 @@ pub(crate) fn scroll_at(
     let at = match point {
         Some(p) => p,
         None => {
-            let (_, _, width, height) = window_geometry(window_id)
-                .ok_or(crate::layout::space::GeometryRefusal::Unplaced)?;
+            let (_, _, width, height) = crate::layout::space::placement(window_id)?;
             Aimed::window(
                 window_id,
                 i32::try_from(width / 2)?,

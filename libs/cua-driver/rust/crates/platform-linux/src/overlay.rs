@@ -886,6 +886,111 @@ fn seed_start_if_unplaced(key: &CursorKey, target_x: f64, target_y: f64) -> bool
     map.seed_start_if_unplaced(key, target_x, target_y, Some(frame))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn overlay_snap_to_for(cursor_id: &str, sx: f64, sy: f64, heading: Option<f64>) {
+    send_command_for(
+        cursor_id.to_owned(),
+        cursor_overlay::OverlayCommand::SnapTo {
+            x: sx,
+            y: sy,
+            heading_radians: heading,
+        },
+    );
+}
+
+/// Move to the targeted element's screen rect
+/// `[x, y, width, height]` (same space as `sx`/`sy`).
+#[cfg(target_os = "linux")]
+pub(crate) fn overlay_move_to_target_for(
+    cursor_id: &str,
+    sx: f64,
+    sy: f64,
+    heading: Option<f64>,
+    target: Option<[f64; 4]>,
+) {
+    send_command_for(
+        cursor_id.to_owned(),
+        cursor_overlay::OverlayCommand::MoveTo {
+            x: sx,
+            y: sy,
+            end_heading_radians: heading.unwrap_or(std::f64::consts::FRAC_PI_4),
+            target,
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn overlay_glide_to_for(cursor_id: &str, sx: f64, sy: f64) {
+    overlay_glide_to_target_for(cursor_id, sx, sy, None).await;
+}
+
+/// [`overlay_glide_to_for`] with the targeted element's screen rect
+/// `[x, y, width, height]` (same space as `sx`/`sy`); `None` for pixel actions.
+#[cfg(target_os = "linux")]
+pub(crate) async fn overlay_glide_to_target_for(
+    cursor_id: &str,
+    sx: f64,
+    sy: f64,
+    target: Option<[f64; 4]>,
+) {
+    // Input always revives its agent cursor. Hiding it is useful while idle,
+    // but a hidden cursor must not make pointer or keyboard control invisible.
+    send_command_for(
+        cursor_id.to_owned(),
+        cursor_overlay::OverlayCommand::SetEnabled(true),
+    );
+    // Every Wayland backend owns its animation loop. Send one destination and
+    // let the Linux overlay layer select the semantic helper, layer-shell, or
+    // older helper fallback without an interpolated stream fighting it.
+    if crate::session::is_wayland() {
+        overlay_move_to_target_for(cursor_id, sx, sy, None, target);
+        return;
+    }
+    let pos = current_position_for(cursor_id);
+    if pos.is_none() {
+        send_command_for(
+            cursor_id.to_owned(),
+            cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
+        );
+        return;
+    }
+    animate_cursor_to_target_for(cursor_id.to_owned(), sx, sy, target).await;
+}
+
+/// A layer-shell click requires the compositor's frame acknowledgement.
+/// The other renderers own their glide and have no acknowledgement channel.
+#[cfg(target_os = "linux")]
+pub(crate) async fn prepare_desktop_click_cursor(
+    key: &str,
+    x: f64,
+    y: f64,
+    register: impl FnOnce(),
+) -> anyhow::Result<()> {
+    if !draws_cursor(key) {
+        return Ok(());
+    }
+    register();
+    if crate::session::is_wayland()
+        && wayland_overlay_backend() == WaylandOverlayBackend::LayerShell
+    {
+        return crate::wayland::overlay::animate_and_wait(key.to_owned(), x, y).await;
+    }
+    overlay_glide_to_for(key, x, y).await;
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn human_input_neither_moves_nor_enables_an_agent_cursor() {
+    use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
+    let key = "desktop-click-human-origin-1";
+    set_input_origin(key, InputOrigin::Human);
+    prepare_desktop_click_cursor(key, 20.0, 30.0, || panic!("human input enabled cursor"))
+        .await
+        .unwrap();
+    set_input_origin(key, InputOrigin::Agent);
+}
+
 pub async fn animate_cursor_to_for(key: CursorKey, x: f64, y: f64) {
     animate_cursor_to_target_for(key, x, y, None).await;
 }

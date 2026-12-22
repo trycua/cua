@@ -1103,7 +1103,7 @@
    "read_only": false
   },
   {
-   "description": "Send a shortcut such as [\"ctrl\",\"c\"]. Put modifiers (ctrl/control, shift, alt, win/windows) before the key. Use window_id to select an HWND when the pid has multiple windows.\n\nIn background, XAML, WinUI and UWP use a matching UIA accelerator. Other targets use PostMessage where supported. Missing accelerators and unsupported posted modifiers return background_unavailable. Explicit foreground uses SendInput and may briefly switch focus. Check the current state before retrying a chord.",
+   "description": "Send a shortcut such as [\"ctrl\",\"c\"]. Put modifiers (ctrl/control, shift, alt, win/windows) before the key. Use window_id to select an HWND when the pid has multiple windows.\n\nIn background, XAML, WinUI and UWP use a matching UIA accelerator. With an explicit window_id, a classic Win32 menu can handle an advertised Ctrl shortcut. Other targets use PostMessage where supported. Missing shortcuts and unsupported posted modifiers return background_unavailable. Explicit foreground uses SendInput and may briefly switch focus. Check the current state before retrying a chord.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {

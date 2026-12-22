@@ -1448,14 +1448,13 @@ fn explain_session_unavailable(
         value["display_asleep"] = json!(true);
         value["hint"] = json!(
             "The display is powered off (DPMS standby), so Hyprland input is refused until it is \
-             on. Typed browser tools (browser_navigate, browser_type, browser_click with \
-             input_route dom_event) and accessibility actions do not need the display."
+             on. Browser commands via browser_cdp and accessibility actions do not need the display."
         );
     } else if predicate.as_deref() == Some("session_locked") {
         value["session_locked"] = json!(true);
         value["hint"] = json!(
             "The Hyprland session is locked, so input is refused until the person unlocks it. \
-             Typed browser tools with input_route dom_event do not need input focus."
+             Reading a bound tab with browser_cdp does not require input focus."
         );
     }
 }
@@ -2043,7 +2042,7 @@ mod tests {
         let mut value = refusal(Some("compositor_dpms_off"));
         explain_session_unavailable(&mut value, || panic!("predicate present"));
         assert_eq!(value["display_asleep"], true);
-        assert!(value["hint"].as_str().unwrap().contains("dom_event"));
+        assert!(value["hint"].as_str().unwrap().contains("browser_cdp"));
         let mut value = refusal(Some("session_locked"));
         explain_session_unavailable(&mut value, || Some("compositor_dpms_off"));
         assert_eq!(value["session_locked"], true);

@@ -6,15 +6,15 @@
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use cua_driver_core::browser::platform::{
     select_isolated_browser_executable, BrowserConsentOutcome, BrowserConsentRequest,
-    BrowserForegroundWatch, BrowserPlatform, BrowserVisualAction, BrowserVisualActionKind,
-    ExistingProfileSetupOutcome, ExistingProfileSetupRequest, IsolatedBrowserProcess,
-    PrepareAction, PrepareOutcome, PrepareRequest,
+    BrowserForegroundWatch, BrowserPlatform, ExistingProfileSetupOutcome,
+    ExistingProfileSetupRequest, IsolatedBrowserProcess, PrepareAction, PrepareOutcome,
+    PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
@@ -25,7 +25,7 @@ use cua_driver_core::browser::types::{
 };
 use cua_driver_core::browser::{
     existing_profile_setup_descriptor, fetch_json_version_ws_url, is_firefox,
-    loopback_websocket_port, parse_devtools_active_port, BrowserCursorTracker,
+    loopback_websocket_port, parse_devtools_active_port,
 };
 use serde::Serialize;
 
@@ -212,20 +212,10 @@ where
     cleanup_result.map(|_| changed)
 }
 
-#[derive(Clone)]
-pub struct MacOsBrowserPlatform {
-    cursor_registry: Arc<crate::cursor::CursorRegistry>,
-    browser_cursors: Arc<Mutex<BrowserCursorTracker>>,
-}
+#[derive(Clone, Default)]
+pub struct MacOsBrowserPlatform;
 
 impl MacOsBrowserPlatform {
-    pub fn new(cursor_registry: Arc<crate::cursor::CursorRegistry>) -> Self {
-        Self {
-            cursor_registry,
-            browser_cursors: Arc::new(Mutex::new(BrowserCursorTracker::default())),
-        }
-    }
-
     async fn discover_endpoint(
         &self,
         pid: i64,
@@ -273,12 +263,6 @@ impl MacOsBrowserPlatform {
             discovered = Some(endpoint);
         }
         Ok(discovered)
-    }
-}
-
-impl Default for MacOsBrowserPlatform {
-    fn default() -> Self {
-        Self::new(Arc::new(crate::cursor::CursorRegistry::new()))
     }
 }
 
@@ -1158,76 +1142,6 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         restore_front_app_if_browser_front(previous_pid, browser_pid)
     }
 
-    async fn visualize_browser_action(&self, action: BrowserVisualAction) {
-        if action.session.is_empty()
-            || action.cdp_target_id.is_empty()
-            || cua_driver_core::session::is_session_ended(&action.session)
-        {
-            return;
-        }
-
-        let visibility_updates = self.browser_cursors.lock().unwrap().update(
-            &action.session,
-            action.window_id,
-            &action.cdp_target_id,
-            action.tab_is_active,
-        );
-        let cursor_enabled = self
-            .cursor_registry
-            .get_or_create(&action.session)
-            .config
-            .enabled;
-        for (key, visible) in visibility_updates {
-            let enabled = if key == action.session {
-                visible && cursor_enabled
-            } else {
-                visible
-                    && self
-                        .cursor_registry
-                        .get(&key)
-                        .is_some_and(|state| state.config.enabled)
-            };
-            crate::cursor::overlay::send_command(
-                key,
-                cursor_overlay::OverlayCommand::SetEnabled(enabled),
-            );
-        }
-        if !action.tab_is_active || !cursor_enabled {
-            return;
-        }
-        let (Some(screen_x), Some(screen_y)) = (action.screen_x, action.screen_y) else {
-            return;
-        };
-        if !screen_x.is_finite() || !screen_y.is_finite() {
-            return;
-        }
-
-        crate::cursor::overlay::send_command(
-            action.session.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(action.window_id),
-        );
-        crate::cursor::overlay::animate_cursor_to(action.session.clone(), screen_x, screen_y).await;
-        self.cursor_registry
-            .update_position(&action.session, screen_x, screen_y);
-
-        if matches!(
-            action.kind,
-            BrowserVisualActionKind::Click
-                | BrowserVisualActionKind::Type
-                | BrowserVisualActionKind::RightClick
-                | BrowserVisualActionKind::DoubleClick
-                | BrowserVisualActionKind::Drag
-        ) {
-            crate::cursor::overlay::send_command(
-                action.session,
-                cursor_overlay::OverlayCommand::ClickPulse {
-                    x: screen_x,
-                    y: screen_y,
-                },
-            );
-        }
-    }
-
     async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal> {
         let (app, fallback_name, fallback_bundle_id, electron_app) =
             tokio::task::spawn_blocking(move || {
@@ -2096,57 +2010,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn browser_visual_feedback_updates_the_declared_session_cursor() {
-        let registry = Arc::new(crate::cursor::CursorRegistry::new());
-        let platform = MacOsBrowserPlatform::new(registry.clone());
-        platform
-            .visualize_browser_action(BrowserVisualAction {
-                session: "browser-cursor-test".to_owned(),
-                window_id: 77,
-                cdp_target_id: "tab-A".to_owned(),
-                tab_is_active: true,
-                screen_x: Some(321.0),
-                screen_y: Some(456.0),
-                kind: BrowserVisualActionKind::Click,
-            })
-            .await;
-
-        let state = registry
-            .get("browser-cursor-test")
-            .expect("browser action should materialize its session cursor");
-        let position = state.position.expect("browser cursor position");
-        assert_eq!((position.x, position.y), (321.0, 456.0));
-    }
-
-    #[tokio::test]
-    async fn inactive_tab_feedback_materializes_but_does_not_move_its_cursor() {
-        let registry = Arc::new(crate::cursor::CursorRegistry::new());
-        let platform = MacOsBrowserPlatform::new(registry.clone());
-        platform
-            .visualize_browser_action(BrowserVisualAction {
-                session: "browser-cursor-hidden".to_owned(),
-                window_id: 77,
-                cdp_target_id: "tab-hidden".to_owned(),
-                tab_is_active: false,
-                screen_x: Some(321.0),
-                screen_y: Some(456.0),
-                kind: BrowserVisualActionKind::Click,
-            })
-            .await;
-
-        let state = registry
-            .get("browser-cursor-hidden")
-            .expect("browser action should establish its session-to-tab binding");
-        assert!(
-            state.position.is_none(),
-            "an inactive tab must not animate or move its visible cursor"
-        );
-    }
-
     #[test]
     fn existing_profile_attach_declares_its_foreground_limitation() {
-        let platform = MacOsBrowserPlatform::default();
+        let platform = MacOsBrowserPlatform;
         let limitation = platform
             .existing_profile_attach_background_limitation()
             .expect("macOS Chrome attachment brings Chrome forward");
@@ -2388,7 +2254,7 @@ mod tests {
         }
         let take_counts =
             || std::array::from_fn::<_, 3, _>(|index| counts[index].swap(0, Ordering::SeqCst));
-        let platform = MacOsBrowserPlatform::new(Arc::new(crate::cursor::CursorRegistry::new()));
+        let platform = MacOsBrowserPlatform;
         let endpoint = platform.discover_owned_endpoint(pid).await;
         let expected_counts = match case {
             "absolute" | "conflicting" | "malformed" | "unreadable" => [0, 0, 0],

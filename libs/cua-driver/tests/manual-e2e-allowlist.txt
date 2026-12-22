@@ -27,8 +27,6 @@ kwin_logical_frame_test::a_screenshot_pixel_lands_on_target_on_every_output | Ma
 # Optional external-app suite: the canonical Windows image has no LibreOffice.
 harness_libreoffice_test::harness_lo_vcl_font_color_expand_opens_picker | Optional Windows suite that needs LibreOffice Writer installed; under review in the lane-3 prune (#4094)
 
-# Experimental motion-policy isolated-browser test, pending native qualification.
-standalone_browser_behavior_test::standalone_browser_reduced_motion_policy | Manual driver-owned Chromium/isolated-profile E2E: no canonical host runner selects this experimental policy row; run with disposable desktop and source-built Driver
 packed_mcp_surface_test::chrome_streams_verified_tab_commands_across_native_turns | Requires a private X11 desktop, Chrome, Openbox and AT-SPI for live browser and native input
 
 # Real input or real per-user state outside a canonical harness row.

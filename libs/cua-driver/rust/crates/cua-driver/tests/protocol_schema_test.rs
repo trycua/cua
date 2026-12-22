@@ -158,22 +158,16 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
             .unwrap_or(false)
     };
 
-    // Browser v1 is a cross-platform source-owned surface. Keep its full
-    // roster, capability inputs, and read-only boundary pinned at the spawned
-    // driver layer so platform registration drift cannot pass core-only tests.
-    for name in [
-        "get_browser_state",
-        "browser_prepare",
-        "browser_cdp",
-        "browser_navigate",
-        "browser_click",
-        "browser_type",
-    ] {
-        assert!(
-            tools.iter().any(|tool| tool["name"] == name),
-            "browser tool {name} missing from tools/list"
-        );
-    }
+    let mut browser_names: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| name.starts_with("browser_") || *name == "get_browser_state")
+        .collect();
+    browser_names.sort_unstable();
+    assert_eq!(
+        browser_names,
+        ["browser_cdp", "browser_prepare", "get_browser_state"]
+    );
     let browser_state = tools
         .iter()
         .find(|tool| tool["name"] == "get_browser_state")
@@ -182,22 +176,27 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         browser_state["annotations"]["readOnlyHint"], true,
         "get_browser_state must remain side-effect free"
     );
-    for field in ["pid", "window_id", "target_id", "tab_id", "session"] {
+    let fields = ["pid", "window_id", "refresh_target_id", "session"];
+    assert_eq!(
+        browser_state["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .len(),
+        fields.len()
+    );
+    assert_eq!(
+        browser_state["inputSchema"]["required"],
+        serde_json::json!(["pid", "window_id"])
+    );
+    for field in fields {
         assert!(
             browser_state["inputSchema"]["properties"][field].is_object(),
             "get_browser_state schema missing {field}"
         );
     }
-    assert_eq!(
-        browser_state["inputSchema"]["properties"]["include_screenshot"]["default"], false,
-        "get_browser_state should advertise opt-in exact-tab capture"
-    );
     for (name, required) in [
         ("browser_prepare", &[][..]),
         ("browser_cdp", &["target_id", "tab_id", "method"][..]),
-        ("browser_navigate", &["target_id", "tab_id", "url"][..]),
-        ("browser_click", &["target_id", "tab_id"][..]),
-        ("browser_type", &["target_id", "tab_id", "ref", "text"][..]),
     ] {
         let tool = tools
             .iter()
@@ -232,12 +231,9 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         "scroll",
         // Foreground may activate the window and open menus (Linux).
         "invoke_menu",
-        "browser_dialog",
         // Trusted browser input may activate the browser window (Linux
         // Chromium); foreground accepts that.
         "browser_cdp",
-        "browser_click",
-        "browser_pointer",
         // Existing-profile attachment that would bring the browser forward
         // (macOS Chrome); foreground accepts that.
         "browser_prepare",

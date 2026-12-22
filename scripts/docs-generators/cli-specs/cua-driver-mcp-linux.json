@@ -2388,7 +2388,7 @@
    "read_only": true
   },
   {
-   "description": "Read-only legacy browser compatibility tool: read a page's text or query its DOM. Prefer get_browser_state and the typed browser_* tools for exact targeting, endpoint ownership, and consent; use this tool to read Safari and Firefox pages, which the typed tools do not cover. It cannot run JavaScript, click, or type: those page actions were removed, so act with the browser_* tools. Supports Chrome, Brave, Edge, Safari (via AppleScript on macOS), Electron apps (via CDP), Chromium/Firefox on Windows (via UIA), and WKWebView/Tauri/AT-SPI fallbacks.\n\nActions:\n- get_text: Extract visible text from the page. On macOS, structuredContent.source identifies javascript, cdp, or ax_fallback; a successful AX fallback preserves the triggering error and truncation state in structuredContent.\n- query_dom: Find elements matching a CSS selector, with the same macOS fallback metadata contract as get_text. The macOS AX fallback applies only `*` (or a blank selector) and bare tag selectors and refuses any other selector instead of returning every element.",
+   "description": "Read-only legacy browser compatibility tool: read a page's text or query its DOM. For Chromium, bind with get_browser_state and send commands with browser_cdp. Use page for read-only access to Safari and Firefox. Supports Chrome, Brave, Edge, Safari (via AppleScript on macOS), Electron apps (via CDP), Chromium/Firefox on Windows (via UIA), and WKWebView/Tauri/AT-SPI fallbacks.\n\nActions:\n- get_text: Extract visible text from the page. On macOS, structuredContent.source identifies javascript, cdp, or ax_fallback; a successful AX fallback preserves the triggering error and truncation state in structuredContent.\n- query_dom: Find elements matching a CSS selector, with the same macOS fallback metadata contract as get_text. The macOS AX fallback applies only `*` (or a blank selector) and bare tag selectors and refuses any other selector instead of returning every element.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -2435,124 +2435,40 @@
    "read_only": false
   },
   {
-   "description": "Read-only browser inspection. Mode 1 (bind): pass pid + window_id of a native browser window to classify it, correlate it to a CDP target (exact-or-refuse), and mint a session-scoped target id plus tab ids. Mode 2 (snapshot): pass target_id + tab_id. Provide a complete pair: (pid, window_id) OR (target_id, tab_id). The dom_refs_v1 compatibility format returns composed DOM refs. semantic_v2 joins accessibility, DOM, layout, and viewport state; ranks visible content before retained/offscreen state; and returns a semantic outline, typed action refs, content refs, scoped reads, and opaque continuation. Never performs setup: a browser that is not attached yet refuses with browser_consent_required or browser_requires_setup, and detail.next_call names the browser_prepare call that attaches it. Use this route for any web page in Chrome, Edge, Brave or Dia; desktop pointer tools move the user's pointer. Setup and recovery: `get_guide({topic:\"browser\"})`.",
+   "description": "Bind a native browser window by pid and window_id. Returns a session-scoped target_id and tabs with tab_id, title, URL and active state. Use browser_cdp on an exact binding. If setup is required, follow refusal.detail.next_call to browser_prepare and retry. Setup and recovery: `get_guide({topic:\"browser\"})`.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
-    "additionalProperties": true,
+    "additionalProperties": false,
     "properties": {
-     "continuation": {
-      "description": "Opaque continuation minted by an earlier semantic_v2 response.",
-      "type": "string"
-     },
-     "include_screenshot": {
-      "default": false,
-      "description": "Capture the exact tab viewport through CDP without selecting the tab or foregrounding its native window. Snapshot mode only. The request refuses if capture cannot be completed.",
-      "type": "boolean"
-     },
-     "include_snapshot": {
-      "default": true,
-      "description": "Snapshot mode only. false returns just the requested screenshot: no DOM walk, no refs, and the tab's current snapshot and refs stay valid. Requires include_screenshot:true; refuses with snapshot_format, scope_ref, query, or continuation.",
-      "type": "boolean"
-     },
-     "max_image_dimension": {
-      "description": "Long-edge cap for the requested screenshot, in pixels. Omitted or 0 returns the native viewport resolution. pixel_to_css_scale_x/y describe the delivered image. Requires include_screenshot:true.",
-      "minimum": 0,
-      "type": "integer"
-     },
      "pid": {
-      "description": "Native browser process id (bind mode).",
+      "description": "Native browser process id.",
       "type": "integer"
-     },
-     "query": {
-      "description": "Read-only semantic match over role, accessible name, and visible text.",
-      "type": "string"
      },
      "refresh_target_id": {
-      "description": "Bind mode only. Refresh this exact binding and retain IDs for tabs still in the same window.",
+      "description": "Refresh this exact binding and retain ids for tabs still in the same window.",
       "type": "string"
-     },
-     "scope_ref": {
-      "description": "Current semantic/content ref whose subtree should be observed.",
-      "type": "string"
-     },
-     "screenshot_clip": {
-      "additionalProperties": false,
-      "description": "Capture only this region of the viewport, in viewport CSS pixels from its top-left corner (the space of pixel_to_css_scale_x/y and browser_pointer). A region running past the right or bottom edge is cut to the viewport and reported with clip_clamped:true. A region with no visible part refuses. Requires include_screenshot:true.",
-      "properties": {
-       "height": {
-        "description": "Height in CSS px, greater than 0.",
-        "type": "number"
-       },
-       "width": {
-        "description": "Width in CSS px, greater than 0.",
-        "type": "number"
-       },
-       "x": {
-        "description": "Left edge, CSS px from the viewport's left.",
-        "minimum": 0,
-        "type": "number"
-       },
-       "y": {
-        "description": "Top edge, CSS px from the viewport's top.",
-        "minimum": 0,
-        "type": "number"
-       }
-      },
-      "required": [
-       "x",
-       "y",
-       "width",
-       "height"
-      ],
-      "type": "object"
-     },
-     "screenshot_format": {
-      "description": "Encoding of the requested screenshot: \"png\" (default) or \"jpeg\". Requires include_screenshot:true.",
-      "enum": [
-       "png",
-       "jpeg"
-      ],
-      "type": "string"
-     },
-     "screenshot_quality": {
-      "description": "JPEG quality, 1-95, with screenshot_format:\"jpeg\" only. Default 85.",
-      "maximum": 95,
-      "minimum": 1,
-      "type": "integer"
      },
      "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
-      "type": "string"
-     },
-     "snapshot_format": {
-      "description": "Versioned snapshot contract. dom_refs_v1 remains the compatibility default.",
-      "enum": [
-       "dom_refs_v1",
-       "semantic_v2"
-      ],
-      "type": "string"
-     },
-     "tab_id": {
-      "description": "Opaque tab id from get_browser_state (session-scoped).",
-      "type": "string"
-     },
-     "target_id": {
-      "description": "Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id).",
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets and tabs belong to the resolved lifecycle session.",
       "type": "string"
      },
      "window_id": {
-      "description": "Native window id owned by pid (bind mode).",
+      "description": "Native window id owned by pid.",
       "type": "integer"
      }
     },
+    "required": [
+     "pid",
+     "window_id"
+    ],
     "type": "object"
    },
    "name": "get_browser_state",
    "read_only": true
   },
   {
-   "description": "Attach the browser tools to a browser. For a page in the user's running Chrome, Edge, Brave or Dia (macOS), call it once with pid, window_id, session and strategy {\"kind\":\"existing_profile\"} when get_browser_state refuses with browser_consent_required or browser_requires_setup; then call get_browser_state again and act with browser_click, browser_type or browser_pointer. It attaches, or refuses with nothing changed and says why. Explicitly prepare an owned DevTools endpoint for a browser. pid is required for an existing process or existing-profile attachment, and optional only for allow_launch=true with an isolated profile. Existing endpoints are detected without side effects. Acting setup for an isolated profile follows the runtime permission mode and optional capability manifest. It requires allow_launch=true, launches a separate browser, and never copies, modifies, or terminates the requested user profile. Without pid, only a platform-attested system Chrome/Edge installation (or a root-owned package payload on Linux) is eligible; redirects and user-controlled locations fail closed. Existing-profile attachment is explicit and follows the runtime's immutable permission mode: standard requires an explicit --grant existing-profile launch grant or an embedding authorization host, bounded requires a launch-approved exact resource manifest, and unrestricted requires explicit trusted startup risk acceptance. Ordinary MCP transport approval never proves profile authorization. On proven platforms, an authorized request also permits one bounded exact-window setup: open the recognized browser product's fixed remote-debugging page, toggle its uniquely matched per-instance checkbox, prove the PID-owned loopback endpoint, and close the temporary tab. Every visible effect is reported; ambiguity is refused. Where attaching would bring the browser in front of the user's app (macOS Chrome shows its own remote-debugging prompt in front whenever the driver opens a new browser connection; sessions for the same browser share one approved connection, kept for up to 30 minutes idle and 8 hours in total, so later sessions do not prompt again), existing-profile attachment refuses with background_unavailable unless delivery_mode is \"foreground\" (the app that was in front is brought back afterwards) or the browser window is on another Space than the user's, where it attaches in the background while the driver reverts the browser's own brief activations. A driver-owned isolated launch result carries an advisory lifecycle object: the browser process ends with the calling session after idle_expires_in_seconds without session activity, an isolated_named profile persists after the session and an isolated_new profile does not, and explicit end, disconnect, revocation or shutdown end it earlier. Setup and recovery: `get_guide({topic:\"browser\"})`.",
+   "description": "Attach the browser tools to a browser. For a page in the user's running Chrome, Edge, Brave or Dia (macOS), call it once with pid, window_id, session and strategy {\"kind\":\"existing_profile\"} when get_browser_state refuses with browser_consent_required or browser_requires_setup; then call get_browser_state again and act with browser_cdp. It attaches, or refuses with nothing changed and says why. Explicitly prepare an owned DevTools endpoint for a browser. pid is required for an existing process or existing-profile attachment, and optional only for allow_launch=true with an isolated profile. Existing endpoints are detected without side effects. Acting setup for an isolated profile follows the runtime permission mode and optional capability manifest. It requires allow_launch=true, launches a separate browser, and never copies, modifies, or terminates the requested user profile. Without pid, only a platform-attested system Chrome/Edge installation (or a root-owned package payload on Linux) is eligible; redirects and user-controlled locations fail closed. Existing-profile attachment is explicit and follows the runtime's immutable permission mode: standard requires an explicit --grant existing-profile launch grant or an embedding authorization host, bounded requires a launch-approved exact resource manifest, and unrestricted requires explicit trusted startup risk acceptance. Ordinary MCP transport approval never proves profile authorization. On proven platforms, an authorized request also permits one bounded exact-window setup: open the recognized browser product's fixed remote-debugging page, toggle its uniquely matched per-instance checkbox, prove the PID-owned loopback endpoint, and close the temporary tab. Every visible effect is reported; ambiguity is refused. Where attaching would bring the browser in front of the user's app (macOS Chrome shows its own remote-debugging prompt in front whenever the driver opens a new browser connection; sessions for the same browser share one approved connection, kept for up to 30 minutes idle and 8 hours in total, so later sessions do not prompt again), existing-profile attachment refuses with background_unavailable unless delivery_mode is \"foreground\" (the app that was in front is brought back afterwards) or the browser window is on another Space than the user's, where it attaches in the background while the driver reverts the browser's own brief activations. A driver-owned isolated launch result carries an advisory lifecycle object: the browser process ends with the calling session after idle_expires_in_seconds without session activity, an isolated_named profile persists after the session and an isolated_new profile does not, and explicit end, disconnect, revocation or shutdown end it earlier. Setup and recovery: `get_guide({topic:\"browser\"})`.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -2597,7 +2513,7 @@
       "type": "object"
      },
      "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets and tabs belong to the resolved lifecycle session.",
       "type": "string"
      },
      "strategy": {
@@ -2628,7 +2544,7 @@
    "read_only": false
   },
   {
-   "description": "Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. Page.navigate accepts HTTP, HTTPS or about:blank. Runtime.evaluate executes JavaScript with the page's privileges.",
+   "description": "Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. Page.navigate accepts HTTP, HTTPS or about:blank. Runtime.evaluate executes JavaScript with the page's privileges. Setup and recovery: `get_guide({topic:\"browser\"})`.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -2653,7 +2569,7 @@
       "type": "object"
      },
      "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets and tabs belong to the resolved lifecycle session.",
       "type": "string"
      },
      "tab_id": {
@@ -2673,469 +2589,6 @@
     "type": "object"
    },
    "name": "browser_cdp",
-   "read_only": false
-  },
-  {
-   "description": "Navigate one tab of an exactly-bound browser target to a new URL (http/https/about only). Refused for heuristic bindings. Navigation invalidates all p<snapshot>:<index> refs for the tab.",
-   "destructive": false,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": true,
-    "properties": {
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
-      "type": "string"
-     },
-     "tab_id": {
-      "description": "Opaque tab id from get_browser_state (session-scoped).",
-      "type": "string"
-     },
-     "target_id": {
-      "description": "Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id).",
-      "type": "string"
-     },
-     "url": {
-      "description": "Destination URL (http:, https:, or about:).",
-      "type": "string"
-     }
-    },
-    "required": [
-     "target_id",
-     "tab_id",
-     "url"
-    ],
-    "type": "object"
-   },
-   "name": "browser_navigate",
-   "read_only": false
-  },
-  {
-   "description": "Apply or clear the standard prefers-reduced-motion media emulation for one exactly-bound driver-owned browser tab. This is an explicit experimental performance/accessibility policy: it does not inject CSS, freeze timers, video, canvas, or WebGL, and refuses existing user profiles in v0.",
-   "destructive": false,
-   "idempotent": true,
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "mode": {
-      "description": "reduce emulates prefers-reduced-motion: reduce; default clears the emulated media-feature override.",
-      "enum": [
-       "reduce",
-       "default"
-      ],
-      "type": "string"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
-      "type": "string"
-     },
-     "tab_id": {
-      "description": "Opaque tab id from get_browser_state (session-scoped).",
-      "type": "string"
-     },
-     "target_id": {
-      "description": "Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id).",
-      "type": "string"
-     }
-    },
-    "required": [
-     "target_id",
-     "tab_id",
-     "mode"
-    ],
-    "type": "object"
-   },
-   "name": "browser_motion_policy",
-   "read_only": false
-  },
-  {
-   "description": "Click a page element (by ref) or viewport coordinates in an exactly-bound tab. Default route is trusted hardware-like input (Input.dispatchMouseEvent), and refuses where that route cannot preserve standalone-browser background posture unless delivery_mode=\"foreground\" accepts that the browser window may activate (including Linux Chromium configurations whose trusted route cannot stay in the background; for example a browser inside a sandbox). input_route=\"dom_event\" (synthetic pointer and mouse down/up/click sequence at the element's center, ref required) is used only when explicitly requested; it proves dispatch, not control activation, because trust-gated controls may ignore synthetic events. If a click's handler opens a page-owned JavaScript dialog, on either route, the call returns at once with a dialog block (present, kind, dialog_id) to pass to browser_dialog. Refused while a page-owned dialog is open on the tab, and for heuristic bindings.",
-   "destructive": false,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": true,
-    "properties": {
-     "delivery_mode": {
-      "default": "background",
-      "description": "background (default) refuses trusted input where it would activate the browser window, including Linux Chromium and macOS Chromium configurations whose trusted route cannot stay in the background. foreground accepts that activation, for a browser whose window nobody else is using (for example inside a sandbox).",
-      "enum": [
-       "background",
-       "foreground"
-      ],
-      "type": "string"
-     },
-     "input_route": {
-      "description": "\"trusted\" (default): Input.dispatchMouseEvent. It refuses rather than foregrounding a standalone browser. \"dom_event\": synthetic full-background DOM click, only when explicitly requested. Its effect is confirmed when the target's own state changes or the click's handlers change the page; otherwise refresh page state and verify the expected postcondition.",
-      "enum": [
-       "trusted",
-       "dom_event"
-      ],
-      "type": "string"
-     },
-     "ref": {
-      "description": "Page element ref in the p<snapshot>:<index> namespace from get_browser_state. Refs are invalidated by navigation and by newer snapshots of the same tab.",
-      "type": "string"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
-      "type": "string"
-     },
-     "tab_id": {
-      "description": "Opaque tab id from get_browser_state (session-scoped).",
-      "type": "string"
-     },
-     "target_id": {
-      "description": "Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id).",
-      "type": "string"
-     },
-     "x": {
-      "description": "Viewport x (CSS px) — alternative to ref.",
-      "type": "number"
-     },
-     "y": {
-      "description": "Viewport y (CSS px) — alternative to ref.",
-      "type": "number"
-     }
-    },
-    "required": [
-     "target_id",
-     "tab_id"
-    ],
-    "type": "object"
-   },
-   "name": "browser_click",
-   "read_only": false
-  },
-  {
-   "description": "Type text into an exactly-bound tab via the Input domain. mode=\"insert_text\" (default) uses Input.insertText; mode=\"keystrokes\" dispatches per-character key events. Both insert at the caret, so typing into a field that already holds text appends to it; pass replace=true to set the field instead, or to clear it by typing an empty string. On a single-line input, a trailing newline is pressed as a real Enter (key, code, keyCode 13) after the text and the result reports enter_pressed; a textarea or contenteditable keeps it as content. Pass a ref to an editable element from the latest snapshot. A ref is required; heuristic bindings are refused.",
-   "destructive": false,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": true,
-    "properties": {
-     "mode": {
-      "description": "insert_text (default): bulk Input.insertText. keystrokes: per-character Input.dispatchKeyEvent.",
-      "enum": [
-       "insert_text",
-       "keystrokes"
-      ],
-      "type": "string"
-     },
-     "ref": {
-      "description": "Page element ref in the p<snapshot>:<index> namespace from get_browser_state. Refs are invalidated by navigation and by newer snapshots of the same tab.",
-      "type": "string"
-     },
-     "replace": {
-      "description": "false (default): insert at the caret, appending to whatever the field already holds. true: select the element's whole content first so the text replaces it — with an empty text this clears the field. Replacement goes through the selection, so beforeinput/input still fire and framework state stays consistent.",
-      "type": "boolean"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
-      "type": "string"
-     },
-     "tab_id": {
-      "description": "Opaque tab id from get_browser_state (session-scoped).",
-      "type": "string"
-     },
-     "target_id": {
-      "description": "Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id).",
-      "type": "string"
-     },
-     "text": {
-      "description": "Text to type. End it with \\n to press Enter after the text on a single-line input.",
-      "type": "string"
-     }
-    },
-    "required": [
-     "target_id",
-     "tab_id",
-     "ref",
-     "text"
-    ],
-    "type": "object"
-   },
-   "name": "browser_type",
-   "read_only": false
-  },
-  {
-   "description": "Select one option of a native HTML <select> ref on an exactly-bound tab without opening its popup. Pass exactly one of label or value; exactly one option must equal it. Refuses non-native, multiple-selection, and disabled selects, disabled options, and zero or ambiguous matches before changing anything. A change dispatches bubbling input and change events; they are synthetic, so verify the page accepted the selection. Selecting the option that is already selected dispatches no events.",
-   "destructive": false,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "label": {
-      "description": "Exact visible label of the option to select.",
-      "type": "string"
-     },
-     "ref": {
-      "description": "Page element ref in the p<snapshot>:<index> namespace from get_browser_state. Refs are invalidated by navigation and by newer snapshots of the same tab.",
-      "type": "string"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
-      "type": "string"
-     },
-     "tab_id": {
-      "description": "Opaque tab id from get_browser_state (session-scoped).",
-      "type": "string"
-     },
-     "target_id": {
-      "description": "Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id).",
-      "type": "string"
-     },
-     "value": {
-      "description": "Exact value attribute of the option to select.",
-      "type": "string"
-     }
-    },
-    "required": [
-     "target_id",
-     "tab_id",
-     "ref"
-    ],
-    "type": "object"
-   },
-   "name": "browser_select",
-   "read_only": false
-  },
-  {
-   "description": "Inspect or resolve a page-owned JavaScript alert, confirm, prompt, or beforeunload dialog on one exactly-bound tab. This never handles browser permission UI, extension UI, native dialogs, or file pickers. Inspect returns an opaque dialog_id; accept/dismiss require that exact current id. Resolution defaults to background delivery; Linux callers must explicitly request foreground delivery because Chromium's native modal cannot be resolved there without changing foreground posture.",
-   "destructive": false,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": true,
-    "properties": {
-     "action": {
-      "description": "inspect returns the current dialog and its dialog_id; accept or dismiss resolves that exact dialog.",
-      "enum": [
-       "inspect",
-       "accept",
-       "dismiss"
-      ],
-      "type": "string"
-     },
-     "delivery_mode": {
-      "default": "background",
-      "description": "Requested foreground posture for accept/dismiss. Linux Chromium requires foreground; inspect is read-only.",
-      "enum": [
-       "background",
-       "foreground"
-      ],
-      "type": "string"
-     },
-     "dialog_id": {
-      "description": "Opaque current dialog generation returned by action=inspect.",
-      "type": "string"
-     },
-     "prompt_text": {
-      "description": "Sensitive response text, valid only when accepting a prompt dialog.",
-      "type": "string"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
-      "type": "string"
-     },
-     "tab_id": {
-      "description": "Opaque tab id from get_browser_state (session-scoped).",
-      "type": "string"
-     },
-     "target_id": {
-      "description": "Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id).",
-      "type": "string"
-     }
-    },
-    "required": [
-     "target_id",
-     "tab_id",
-     "action"
-    ],
-    "type": "object"
-   },
-   "name": "browser_dialog",
-   "read_only": false
-  },
-  {
-   "description": "Assign one or more explicit absolute local files to an exact live <input type=file> ref through CDP. This bypasses native file pickers, rejects symlinks and non-regular files, and never returns local paths.",
-   "destructive": false,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": true,
-    "properties": {
-     "files": {
-      "description": "Absolute paths of 1 to 32 local regular files to assign to the input.",
-      "items": {
-       "description": "Absolute path to one local regular file.",
-       "type": "string"
-      },
-      "maxItems": 32,
-      "minItems": 1,
-      "type": "array"
-     },
-     "ref": {
-      "description": "Page element ref in the p<snapshot>:<index> namespace from get_browser_state. Refs are invalidated by navigation and by newer snapshots of the same tab.",
-      "type": "string"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
-      "type": "string"
-     },
-     "tab_id": {
-      "description": "Opaque tab id from get_browser_state (session-scoped).",
-      "type": "string"
-     },
-     "target_id": {
-      "description": "Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id).",
-      "type": "string"
-     }
-    },
-    "required": [
-     "target_id",
-     "tab_id",
-     "ref",
-     "files"
-    ],
-    "type": "object"
-   },
-   "name": "browser_set_input_files",
-   "read_only": false
-  },
-  {
-   "description": "Trigger one download through an exact live browser ref and save it inside an explicitly approved directory. Requires MCP-host destructive-tool approval, refuses ambiguous or stale capabilities, and never returns the source URL, filename, or destination path.",
-   "destructive": true,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": true,
-    "properties": {
-     "destination_root": {
-      "description": "Absolute, existing, canonical directory approved to receive the download.",
-      "type": "string"
-     },
-     "ref": {
-      "description": "Live page ref whose activation initiates the download.",
-      "type": "string"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. This tool requires the label that owns its browser target, tab, and refs.",
-      "type": "string"
-     },
-     "tab_id": {
-      "description": "Opaque exact tab id from get_browser_state.",
-      "type": "string"
-     },
-     "target_id": {
-      "description": "Opaque exact browser target id from get_browser_state.",
-      "type": "string"
-     },
-     "timeout_ms": {
-      "default": 30000,
-      "description": "How long to wait for the approved download to finish, in milliseconds. Defaults to 30000; raise it for downloads that legitimately take longer than 30 seconds.",
-      "maximum": 600000,
-      "minimum": 1,
-      "type": "integer"
-     }
-    },
-    "required": [
-     "session",
-     "target_id",
-     "tab_id",
-     "ref",
-     "destination_root"
-    ],
-    "type": "object"
-   },
-   "name": "browser_download",
-   "read_only": false
-  },
-  {
-   "description": "Perform hover, right-click, double-click, scroll, or drag in an exactly-bound browser tab. Semantic refs must declare pointer for hover, right-click, double-click, and drag; scroll accepts a scroll or pointer capability. The trusted route uses CDP Input events and refuses if standalone background posture cannot be preserved. The explicit dom_event route requires a page ref and synthesizes full-background DOM events. Never activates or brings a tab to the foreground.",
-   "destructive": false,
-   "idempotent": false,
-   "input_schema": {
-    "additionalProperties": true,
-    "properties": {
-     "action": {
-      "description": "Pointer gesture. scroll needs delta_x or delta_y; drag needs destination_ref or to_x/to_y.",
-      "enum": [
-       "hover",
-       "right_click",
-       "double_click",
-       "scroll",
-       "drag"
-      ],
-      "type": "string"
-     },
-     "delivery_mode": {
-      "default": "background",
-      "description": "background (default) refuses trusted input where it would activate the browser window, including Linux Chromium and macOS Chromium configurations whose trusted route cannot stay in the background. foreground accepts that activation, for a browser whose window nobody else is using (for example inside a sandbox).",
-      "enum": [
-       "background",
-       "foreground"
-      ],
-      "type": "string"
-     },
-     "delta_x": {
-      "description": "Horizontal scroll delta in CSS pixels.",
-      "type": "number"
-     },
-     "delta_y": {
-      "description": "Vertical scroll delta in CSS pixels.",
-      "type": "number"
-     },
-     "destination_ref": {
-      "description": "Drag destination page ref in the exact same frame.",
-      "type": "string"
-     },
-     "input_route": {
-      "default": "trusted",
-      "description": "trusted sends CDP Input events; dom_event synthesizes DOM events in the page and requires ref.",
-      "enum": [
-       "trusted",
-       "dom_event"
-      ],
-      "type": "string"
-     },
-     "ref": {
-      "description": "Origin page ref. Alternative to x/y.",
-      "type": "string"
-     },
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. This tool requires the label that owns its browser target, tab, and refs.",
-      "type": "string"
-     },
-     "tab_id": {
-      "description": "Opaque tab id minted by get_browser_state.",
-      "type": "string"
-     },
-     "target_id": {
-      "description": "Opaque target id minted by get_browser_state.",
-      "type": "string"
-     },
-     "to_x": {
-      "description": "Drag destination viewport x in CSS pixels.",
-      "type": "number"
-     },
-     "to_y": {
-      "description": "Drag destination viewport y in CSS pixels.",
-      "type": "number"
-     },
-     "x": {
-      "description": "Origin viewport x in CSS pixels.",
-      "type": "number"
-     },
-     "y": {
-      "description": "Origin viewport y in CSS pixels.",
-      "type": "number"
-     }
-    },
-    "required": [
-     "target_id",
-     "tab_id",
-     "session",
-     "action"
-    ],
-    "type": "object"
-   },
-   "name": "browser_pointer",
    "read_only": false
   },
   {

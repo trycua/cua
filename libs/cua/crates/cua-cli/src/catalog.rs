@@ -12,7 +12,7 @@ use crate::util::{self, hint_line, line};
 /// The catalog file, as built into this binary.
 pub const CATALOG_JSON: &str = include_str!("../../../../images/sandbox-images.json");
 
-/// Browsers cua-driver's typed browser tools drive (Chrome DevTools Protocol).
+/// Browsers that cua-driver can control through the Chrome DevTools Protocol.
 const CDP_BROWSERS: &[&str] = &["chromium", "chrome", "edge"];
 
 /// Filters for [`list`].

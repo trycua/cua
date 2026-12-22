@@ -71,7 +71,7 @@ fn assert_clean_surface(value: &str) {
         "browser.page(",
         "browser.list(",
         "page.download(",
-        "semantic_v2",
+        "snapshot_format",
     ] {
         assert!(
             !value.contains(stale),
@@ -263,7 +263,7 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
             );
             assert!(!content.contains("QuickJS") && !content.contains("\"script\""));
             let full = legacy.request("resources/read", json!({"uri":uri}));
-            assert!(full.to_string().contains("browser_download"));
+            assert!(full.to_string().contains("browser_cdp"));
         } else {
             assert_eq!(resource, &skills["result"]["resources"][idx]);
         }
@@ -374,7 +374,7 @@ fn pid_serves_only_the_live_computer_tool() {
         for tool in [
             "browser",
             "browser_cdp",
-            "browser_download",
+            "browser_prepare",
             "get_browser_state",
             "page",
         ] {

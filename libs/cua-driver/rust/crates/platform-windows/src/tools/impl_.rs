@@ -1608,9 +1608,7 @@ pub fn build_registry_with_provider(
         std::sync::Arc::new(super::page::WindowsPageBackend::new()),
     )));
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
-        std::sync::Arc::new(crate::browser_platform::WindowsBrowserPlatform::new(
-            state.cursor_registry.clone(),
-        )),
+        std::sync::Arc::new(crate::browser_platform::WindowsBrowserPlatform),
         r.approval_broker(),
         r.protected_resource_ownership(),
     );

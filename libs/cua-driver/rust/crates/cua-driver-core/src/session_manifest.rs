@@ -173,16 +173,9 @@ impl SessionManifest {
                 ) =>
             {
                 return Err(
-                    "the capability manifest requires typed browser operations for this method"
+                    "the capability manifest cannot restrict this method to an approved origin"
                         .into(),
                 )
-            }
-            "browser_navigate" => {
-                let url = args
-                    .get("url")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| "bounded browser navigation requires url".to_owned())?;
-                self.authorize_browser_url(url)?;
             }
             "launch_app" => self.authorize_launch(args)?,
             _ => {}
@@ -292,9 +285,6 @@ impl SessionManifest {
                 "display" => self.desktop_display.then_some(()).ok_or_else(|| {
                     "desktop display observation is outside the capability manifest".to_owned()
                 }),
-                "browser_target" | "authenticated_browser_tab" => {
-                    self.authorize_resource_origin(resource)
-                }
                 "session_trajectory_recording" => Ok(()),
                 _ => refused(),
             },
@@ -321,9 +311,7 @@ impl SessionManifest {
                 }
                 self.authorize_clipboard(resource)
             }
-            "browser_bound_input" | "browser_consequential_action" => {
-                self.authorize_resource_origin(resource)
-            }
+            "browser_bound_input" => self.authorize_resource_origin(resource),
             "process_control" => {
                 let pid = resource
                     .pointer("/fingerprint/pid")
@@ -558,35 +546,7 @@ impl SessionManifest {
         kind: &str,
         resource: &serde_json::Value,
     ) -> Result<(), String> {
-        let all_allowed =
-            |values: &serde_json::Value, allowed: &HashSet<String>, roots: &[PathGrant]| {
-                values.as_array().is_some_and(|values| {
-                    !values.is_empty()
-                        && values.iter().all(|value| {
-                            value
-                                .as_str()
-                                .is_some_and(|path| path_allowed(path, allowed, roots))
-                        })
-                })
-            };
         match kind {
-            "browser_upload" => {
-                if all_allowed(
-                    &resource["canonical_paths"],
-                    &self.readable_paths,
-                    &self.readable_roots,
-                ) {
-                    Ok(())
-                } else {
-                    Err("one or more upload paths are outside the capability manifest".to_owned())
-                }
-            }
-            "browser_download" => self.authorize_exact_path(
-                resource,
-                "canonical_destination_root",
-                &self.writable_paths,
-                &self.writable_roots,
-            ),
             "screenshot_output" => self.authorize_exact_path(
                 resource,
                 "canonical_output_path",
@@ -1128,7 +1088,7 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
                 .find(|tool| allow.contains(**tool))
             {
                 return Err(format!(
-                    "origin-scoped capability manifests cannot allow '{tool}' because it bypasses the typed browser origin adapter"
+                    "origin-scoped capability manifests cannot allow '{tool}' because it bypasses the browser origin checks"
                 ));
             }
         }
@@ -1620,13 +1580,13 @@ allow:
 deny:
   tools: [page]
 ask:
-  tools: [browser_download]
+  tools: [start_recording]
 "#,
         )
         .unwrap();
         assert_eq!(loaded.decision("start_session"), ManifestDecision::Allow);
         assert_eq!(loaded.decision("page"), ManifestDecision::Deny);
-        assert_eq!(loaded.decision("browser_download"), ManifestDecision::Deny);
+        assert_eq!(loaded.decision("start_recording"), ManifestDecision::Deny);
         assert_eq!(loaded.decision("click"), ManifestDecision::Undeclared);
     }
 
@@ -1801,7 +1761,7 @@ allow:
     - browser_prepare
     - get_window_state
     - kill_app
-    - browser_set_input_files
+    - clipboard_write
     - get_desktop_state
 "#,
             executable = executable.to_string_lossy(),
@@ -1868,8 +1828,8 @@ allow:
             .authorize_protected_resource(
                 "file_transfer_and_output",
                 &serde_json::json!({
-                    "kind": "browser_upload",
-                    "canonical_paths": [input.join("nested").join("fixture.txt")]
+                    "kind": "clipboard_local_file",
+                    "canonical_source_path": input.join("nested").join("fixture.txt")
                 }),
             )
             .unwrap();
@@ -1910,7 +1870,7 @@ resources:
     origins:
       - https://app.example.com
 allow:
-  tools: [browser_prepare, browser_navigate, browser_cdp]
+  tools: [browser_prepare, browser_cdp]
 "#,
         )
         .unwrap();
@@ -1988,7 +1948,7 @@ resources:
   browser:
     origins: [about:blank]
 allow:
-  tools: [browser_click]
+  tools: [browser_cdp]
 "#,
         )
         .unwrap();
@@ -2067,8 +2027,8 @@ resources:
         value: 1200
 allow:
   tools:
-    - browser_click
-    - browser_set_input_files
+    - browser_cdp
+    - clipboard_write
     - kill_app
     - set_config
 "#,
@@ -2118,8 +2078,8 @@ allow:
             .authorize_protected_resource(
                 "file_transfer_and_output",
                 &serde_json::json!({
-                    "kind": "browser_upload",
-                    "canonical_paths": [canonical_input]
+                    "kind": "clipboard_local_file",
+                    "canonical_source_path": canonical_input
                 }),
             )
             .unwrap();
@@ -2206,7 +2166,7 @@ resources:
         recursive: true
     deny: [{secrets_yaml}]
 allow:
-  tools: [browser_set_input_files]
+  tools: [clipboard_write]
 "#
         ))
         .unwrap();
@@ -2220,14 +2180,6 @@ allow:
         // attested resource is shown to be fenced by files.deny.
         let resource_for = |operation: &str, path: &str| -> Option<serde_json::Value> {
             Some(match operation {
-                "browser_set_input_files" => serde_json::json!({
-                    "kind": "browser_upload",
-                    "canonical_paths": [inside("ok.txt"), path],
-                }),
-                "browser_download" => serde_json::json!({
-                    "kind": "browser_download",
-                    "canonical_destination_root": path,
-                }),
                 "get_desktop_state[with_file_output]" | "get_window_state[with_file_output]" => {
                     serde_json::json!({
                         "kind": "screenshot_output",
@@ -2289,7 +2241,8 @@ allow:
 
         // A directory the tool works inside is refused when it contains a
         // denied path, since its files are not attested one by one.
-        for operation in ["browser_download", "start_recording"] {
+        {
+            let operation = "start_recording";
             let error = loaded
                 .authorize_protected_resource(
                     "file_transfer_and_output",
@@ -2426,13 +2379,13 @@ resources:
   browser:
     origins: [https://app.example.com]
 allow:
-  tools: [browser_navigate, {bypass_tool}]
+  tools: [browser_cdp, {bypass_tool}]
 "#
             );
             assert!(
                 manifest(&policy)
                     .unwrap_err()
-                    .contains("bypasses the typed browser origin adapter"),
+                    .contains("bypasses the browser origin checks"),
                 "{bypass_tool} must not bypass origin-scoped browser policy"
             );
         }

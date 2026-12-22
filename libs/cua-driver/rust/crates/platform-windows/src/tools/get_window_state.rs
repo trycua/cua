@@ -316,7 +316,7 @@ impl Tool for GetWindowStateTool {
                 Cross-check the image. Click in delivered screenshot pixels (centre of screenshot_frame). \
                 `frame` uses desktop coordinates and frame_scale reports resizing. Browser permission \
                 bubbles can lie outside the window. Check capture_coverage. For page dialogs use \
-                browser_dialog. After an ineffective action, use a fresh get_desktop_state only if \
+                browser_cdp with Page.handleJavaScriptDialog. After an ineffective action, use a fresh get_desktop_state only if \
                 authorized for desktop input, then verify with another desktop snapshot.".into(),
             input_schema: cua_driver_core::window_state_view::extend_input_schema(json!({"type":"object","required":["pid","window_id"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),

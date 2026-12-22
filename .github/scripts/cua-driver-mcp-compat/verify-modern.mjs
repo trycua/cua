@@ -203,14 +203,23 @@ try {
   const { tools } = await client.listTools();
   if (packed) {
     assert.deepEqual(
-      tools.slice(0, 2).map((tool) => tool.name),
-      ['apps', 'computer']
+      tools.map((tool) => tool.name),
+      ['apps', 'computer', 'browser', 'recording']
     );
     // Nothing is selected, so computer refuses without touching the desktop.
     const unselected = await client.callTool({ name: 'computer', arguments: {} });
     assert.equal(unselected.isError, true);
     assert.equal(unselected.content[0].text, 'No app selected. Use apps to select an app.');
   } else {
+    assert.deepEqual(
+      tools.map((tool) => tool.name)
+        .filter((name) => name === 'get_browser_state' || name.startsWith('browser_'))
+        .sort(),
+      ['browser_cdp', 'browser_prepare', 'get_browser_state']
+    );
+    const bind = tools.find((tool) => tool.name === 'get_browser_state').inputSchema;
+    assert.deepEqual(Object.keys(bind.properties).sort(), ['pid', 'refresh_target_id', 'session', 'window_id']);
+    assert.equal(bind.additionalProperties, false);
     assert(tools.some((tool) => tool.name === 'get_config'));
     const config = await client.callTool({ name: 'get_config', arguments: {} });
     assert.notEqual(config.isError, true, 'read-only get_config failed');
@@ -258,7 +267,7 @@ try {
     assert(split > 0, 'missing browser guide boundary');
     assert.deepEqual(data, source.subarray(0, split), `${name}: embedded source mismatch`);
     if (packed) {
-      assert.doesNotMatch(content.text, /browser_|get_browser_state|browser\.(?:list|attach|page)\(|semantic_v2/);
+      assert.doesNotMatch(content.text, /browser_|get_browser_state|browser\.(?:list|attach|page)\(|snapshot_format/);
     }
     assert.equal(manifest.size, data.length);
     assert.equal(manifest.digest, `sha256:${createHash('sha256').update(data).digest('hex')}`);

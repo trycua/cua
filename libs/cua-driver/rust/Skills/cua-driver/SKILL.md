@@ -105,7 +105,7 @@ Check the installed version and advertised schema before using unfamiliar parame
 | Web page in a browser                                     | Use the [browser guide](BROWSER.md) for page content and native tools for browser chrome                                                           |
 | LibreOffice, Preview and other macOS editors              | [macOS recipes](MACOS.md#libreoffice-numbers-and-other-editors-in-the-background)                                                                                   |
 | Text did not visibly change                               | Reobserve before retrying; [text and value semantics](WORKFLOW.md#act-once)                                                                                         |
-| Browser setup, binding, or ref refused                    | [Browser recovery](BROWSER.md)                                                                                                                       |
+| Browser setup, binding or tab refused                    | [Browser recovery](BROWSER.md)                                                                                                                       |
 | Any refusal, `unverifiable` or `suspected_noop`           | Read `hint` and make `next_call`; [Refusals and hints](WORKFLOW.md#refusals-and-hints)                                                                              |
 
 ## References
@@ -115,7 +115,7 @@ Load on demand; do not reabsorb these into this file:
 - [WORKFLOW.md](WORKFLOW.md): route selection, exact targets, observation, coordinates, verification, filesystem and clipboard proof.
 - [RUNTIME.md](RUNTIME.md): installation checks, CLI/MCP ownership, sessions, authorization, cursor controls, cleanup.
 - Current host only: [MACOS.md](MACOS.md), [WINDOWS.md](WINDOWS.md), or [LINUX.md](LINUX.md). Other platform files may be absent from a host-filtered installation.
-- [BROWSER.md](BROWSER.md): exact page binding and typed browser actions; only when the requested method permits them.
+- [BROWSER.md](BROWSER.md): bind a browser window and act on a tab when the task permits page automation.
 - [RECORDING.md](RECORDING.md): capture lifecycle, artifact checks, repeating a sequence.
 - [EMBEDDING.md](EMBEDDING.md): trusted application-host integration, not routine GUI operation.
 - `get_guide({topic})`: an MCP tool that returns the drag, browser, permissions, batching and menus sections of these files on demand, with no skill install or resource read. `overview` returns this file.

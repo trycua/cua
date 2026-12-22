@@ -170,7 +170,7 @@ async function replay(
 
 function withFieldValue(snapshot: BrowserSnapshot, value: string | null): BrowserSnapshot {
   const changed = structuredClone(snapshot);
-  for (const ref of changed.refs ?? []) {
+  for (const ref of changed.controls ?? []) {
     if (ref.role === 'textbox' && ref.name === 'verification value') ref.value = value;
   }
   return changed;
@@ -178,7 +178,7 @@ function withFieldValue(snapshot: BrowserSnapshot, value: string | null): Browse
 
 function withoutButton(snapshot: BrowserSnapshot): BrowserSnapshot {
   const changed = structuredClone(snapshot);
-  changed.refs = (changed.refs ?? []).filter((ref) => ref.role !== 'button');
+  changed.controls = (changed.controls ?? []).filter((ref) => ref.role !== 'button');
   return changed;
 }
 
@@ -192,7 +192,7 @@ async function singleRequests(build: Build, choose: Choose) {
   const noSubmit = { ...visual, regions: visual.regions.filter((r) => r.text !== 'Submit') };
   const submit = visual.regions.find((r) => r.text === 'Submit')!;
   const duplicated = { ...visual, regions: [...visual.regions, { ...submit, id: 'dup' }] };
-  const empty: BrowserSnapshot = { target_id: 'target', tab_id: 'tab', refs: [] };
+  const empty: BrowserSnapshot = { target_id: 'target', tab_id: 'tab', controls: [] };
   const cases: Record<
     string,
     [BrowserSnapshot, string, VisualObservation | undefined, boolean, boolean, VisualDelivery]

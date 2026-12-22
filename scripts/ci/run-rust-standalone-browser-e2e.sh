@@ -131,40 +131,25 @@ if [[ "${HOST_OS}" == Linux && "${CUA_E2E_WAYLAND_SESSION:-}" == generic ]]; the
   tests=(standalone_browser_generic_wayland_existing_profile_refusal)
 else
   tests=(
-    standalone_browser_background_type
-    standalone_browser_type_replace
-    standalone_browser_type_trailing_newline
     standalone_browser_owned_permission_prompt
-    standalone_browser_dialogs
+    standalone_browser_cdp_modal
   )
   if [[ "${HOST_OS}" == Linux ]]; then
     tests+=(
-      standalone_browser_dialog_background_refusal
       standalone_browser_capture_bound_pixel_click_background_refusal
       standalone_browser_capture_bound_pixel_click_background_control
     )
   fi
-  tests+=(
-    standalone_browser_download
-  )
   if [[ "${HOST_OS}" != Darwin ]]; then
     tests+=(standalone_browser_existing_profile_standard_refusal)
   fi
   tests+=(
     standalone_browser_existing_profile
     standalone_browser_existing_profile_setup
-    standalone_browser_frames
     standalone_browser_multi_tab
-    standalone_browser_pointer_actions
     standalone_browser_prepare_isolated
     standalone_browser_roundtrip
     standalone_browser_same_title_tabs
-    standalone_browser_semantic_state
-    standalone_browser_stale_ref
-    standalone_browser_trust_gated_dom_click
-    standalone_browser_trusted_click
-    standalone_browser_trusted_click_covered_ref
-    standalone_browser_upload
     standalone_browser_window_collision
   )
   if [[ "${HOST_OS}" == Darwin ]]; then

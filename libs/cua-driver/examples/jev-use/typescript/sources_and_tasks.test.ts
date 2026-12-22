@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { REDACTED_TOKEN, parseVisualRegions, type VisualObservation } from './core.js';
-import { BrowserSemanticSource, VisualRegionSource } from './sources.js';
+import { FIXTURE_ACTION, FixturePageSource, VisualRegionSource } from './sources.js';
 import { FixtureFormTask, fixtureSources, type Task, type TaskSources } from './tasks.js';
 
 const load = (name: string) =>
@@ -19,17 +19,17 @@ function observation(): VisualObservation {
 
 test('page source addresses refs with exact browser arguments', () => {
   const snapshot = PAGE.snapshots.after_typing;
-  const page = new BrowserSemanticSource(snapshot);
+  const page = new FixturePageSource(snapshot);
   const button = page.find('button', 'Submit');
   assert.ok(button);
-  assert.deepEqual([button.source, button.handle.ref], ['page', 'p4:2']);
+  assert.deepEqual([button.source, button.handle], ['page', 'p4:2']);
   const candidate = page.click(button, 'c', 'd');
-  assert.equal(candidate.tool, 'browser_click');
+  assert.equal(candidate.tool, 'browser_cdp');
   assert.deepEqual(candidate.arguments, {
     target_id: snapshot.target_id,
     tab_id: snapshot.tab_id,
-    ref: 'p4:2',
-    input_route: 'dom_event',
+    method: 'Runtime.callFunctionOn',
+    params: { objectId: 'p4:2', functionDeclaration: FIXTURE_ACTION, arguments: [] },
   });
   assert.equal(page.find('button', 'Cancel'), undefined);
 });
@@ -70,26 +70,22 @@ test('oracle classification uses the task budget', () => {
 
 test('candidates outside the allowed action kinds are refused', () => {
   const task = new FixtureFormTask(PAGE.token);
-  (task as { allowedActionKinds: ReadonlySet<string> }).allowedActionKinds = new Set([
-    'browser_type',
-  ]);
-  assert.throws(
-    () => task.candidates(fixtureSources(PAGE.snapshots.after_typing)),
-    /browser_click/
-  );
+  (task as { allowedActionKinds: ReadonlySet<string> }).allowedActionKinds = new Set(['click']);
+  assert.throws(() => task.candidates(fixtureSources(PAGE.snapshots.after_typing)), /browser_cdp/);
   assert.equal(
-    task.candidates(fixtureSources(PAGE.snapshots.before_typing))[0].tool,
-    'browser_type'
+    new FixtureFormTask(PAGE.token).candidates(fixtureSources(PAGE.snapshots.before_typing))[0]
+      .tool,
+    'browser_cdp'
   );
 });
 
 test('state summary reads the step sources', () => {
   const task = new FixtureFormTask(VISUAL.token);
   const after = VISUAL.snapshots.after_typing;
-  const pending: TaskSources = { page: new BrowserSemanticSource(after), visualPath: true };
+  const pending: TaskSources = { page: new FixturePageSource(after), visualPath: true };
   assert.equal(task.stateSummary(pending).submit_button, 'visual_check_pending');
   const parsed: TaskSources = {
-    page: new BrowserSemanticSource(after),
+    page: new FixturePageSource(after),
     visual: new VisualRegionSource(observation()),
     visualPath: true,
   };

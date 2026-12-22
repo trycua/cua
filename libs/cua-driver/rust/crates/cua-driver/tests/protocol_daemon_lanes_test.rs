@@ -167,7 +167,7 @@ async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|t| t["name"] != "browser" && t["name"] != "browser_download"));
+                .all(|t| t["name"] != "browser" && t["name"] != "browser_cdp"));
             let mut command = request(10, "tools/call");
             command["params"] = json!({"name":"browser","arguments":{}});
             lanes::send(&mut client.writer, &command).await.unwrap();

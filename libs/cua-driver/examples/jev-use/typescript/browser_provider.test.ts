@@ -12,9 +12,9 @@ function fixture(captureId?: string) {
     target_id: 'target',
     tab_id: 'tab',
     ...(captureId ? { capture_id: captureId } : {}),
-    refs: [
-      { role: 'textbox', name: 'verification value', ref: 'p1:0', value: '' },
-      { role: 'button', name: 'Submit', ref: 'p1:1' },
+    controls: [
+      { role: 'textbox', name: 'verification value', objectId: 'p1:0', value: '' },
+      { role: 'button', name: 'Submit', objectId: 'p1:1' },
     ],
   };
   const task = new FixtureFormTask(TOKEN);
@@ -37,7 +37,7 @@ test('browser request is bounded and carries no action arguments or secret', () 
     { selected_id: 'reobserve', outcome: task.historyEntry(1, 'reobserve').outcome },
   ]);
   const wire = JSON.stringify(request);
-  for (const forbidden of [TOKEN, 'arguments', 'browser_type', 'p1:0']) {
+  for (const forbidden of [TOKEN, 'arguments', 'browser_cdp', 'p1:0']) {
     assert.equal(wire.includes(forbidden), false, forbidden);
   }
 });

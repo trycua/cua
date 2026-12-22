@@ -128,6 +128,8 @@ impl Host<'_> {
             }
             Step::Eval { eval } => self.eval(&eval).await,
             Step::Cdp { cdp, params } => {
+                // Keep images out of the text log and apply the requested size limit.
+                ensure!(cdp != "Page.captureScreenshot", "Use image:true with optional format, quality and max_width for a scaled screenshot.");
                 let mut receipt = self.cdp_receipt(&cdp, Value::Object(params)).await?;
                 if receipt["interrupted_by_navigation"] == true {
                     return Ok(json!("navigated"));

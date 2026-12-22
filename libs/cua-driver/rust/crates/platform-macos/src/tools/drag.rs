@@ -56,7 +56,7 @@ fn def() -> &'static ToolDef {
             Background window drags leave the physical pointer and frontmost window in place. Electron \
             uses the app’s main process for pointer capture and HTML5 drops. An unresolved native drag \
             session returns background_unavailable (drag_and_drop_session). For an already bound \
-            browser tab use browser_pointer with action:\"drag\" and page refs. Check the image or AX \
+            browser tab use browser_cdp with Input.dispatchMouseEvent. Check the image or AX \
             tree before retrying. Retry in foreground only if nothing changed. This fronts the window \
             and moves the physical pointer.".into(),
         input_schema: serde_json::json!({
@@ -760,8 +760,7 @@ impl DragTool {
                     from_local.0, from_local.1, to_local.0, to_local.1,
                 ))
                 .with_structured(serde_json::json!({
-                    // Chromium trusted input (CDP Input or sendInputEvent), the
-                    // same public route as browser_pointer.
+                    // Chromium trusted input via CDP Input or sendInputEvent.
                     "path": "trusted",
                     "electron_route": route,
                     "drag_intercepted": drag_intercepted,

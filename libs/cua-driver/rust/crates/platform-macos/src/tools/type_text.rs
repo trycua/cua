@@ -71,7 +71,7 @@ fn def() -> &'static ToolDef {
             Longer inputs return a safe chunk size. target_focus_unconfirmed means no key was sent.\n\
             \n\
             AX echoes cannot confirm web input. Inspect the screenshot for an unverifiable result or \
-            use get_browser_state and browser_type. Some web views refuse background delivery. For \
+            use get_browser_state and browser_cdp with Input.insertText. Some web views refuse background delivery. For \
             embedded web fields, x/y without a token clicks then types. Open closed controls with AX \
             first. Use foreground only if background delivery fails.".into(),
         input_schema: serde_json::json!({
@@ -519,8 +519,7 @@ impl Tool for TypeTextTool {
                          result via the screenshot."
                     } else {
                         "Nothing confirmed that the text landed: check the screenshot before \
-                         relying on it. For a browser tab use `browser_type` (it drives the \
-                         DOM), `set_value` on the field, or `press_key`; for an embedded web \
+                         relying on it. For a browser tab use `browser_cdp` with Input.insertText, `set_value` on the field, or `press_key`; for an embedded web \
                          view, re-type with the px form (x,y)."
                     };
                     (
@@ -594,8 +593,7 @@ impl Tool for TypeTextTool {
                                  observed the input (AXValue read-back cannot prove it, and AX \
                                  type_text on a contenteditable is racy). Check the screenshot. To \
                                  be sure, drive the tab's DOM with get_browser_state then \
-                                 browser_type (rich-text editors that discard a one-shot write \
-                                 take its real key events), or write a plain input with \
+                                 browser_cdp with Input.dispatchKeyEvent, or write a plain input with \
                                  set_value, or send keys with press_key.",
                                 )),
                                 _ => None,

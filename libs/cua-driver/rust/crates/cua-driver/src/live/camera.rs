@@ -65,19 +65,8 @@ impl Capture {
         Ok(Self { max_dim, encoding })
     }
 
-    pub fn apply(self, args: &mut Value, browser: bool) {
+    pub fn apply(self, args: &mut Value) {
         args["max_image_dimension"] = json!(self.max_dim);
-        // CDP viewport images are read-only. All native surfaces use the
-        // same lossless source regardless of the requested wire encoding.
-        if browser {
-            args["screenshot_format"] = json!(match self.encoding {
-                ScreenshotEncoding::Png => "png",
-                ScreenshotEncoding::Jpeg { quality } => {
-                    args["screenshot_quality"] = json!(quality);
-                    "jpeg"
-                }
-            });
-        }
     }
 
     pub async fn encode(self, mut frame: Value) -> Result<Value> {
@@ -547,7 +536,7 @@ async fn read_preview(
         "pid":driver.target.pid, "window_id":window, "session":"live-preview", "display_only":true,
         "include_screenshot":true,"include_accessibility_tree":false
     });
-    settings.apply(&mut args, false);
+    settings.apply(&mut args);
     let result = call(driver, "get_window_state", args).await?;
     let data = structured(&result)?;
     ensure!(data["display_only"] == true, "preview unavailable");

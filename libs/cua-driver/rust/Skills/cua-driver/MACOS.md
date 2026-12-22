@@ -78,8 +78,8 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   `⌘⇧[`, `⌘⇧]`) are visibly disruptive even when delivered to a
   backgrounded pid.** The app's key handler processes the shortcut,
   the window re-renders the new tab's content, and the user sees their
-  tabs flipping. The typed browser route can inspect and mutate a returned
-  `tab_id` without driving this native shortcut. For unsupported browsers,
+  tabs flipping. The browser tool can work on a selected
+  tab without driving this native shortcut. For unsupported browsers,
   prefer a window of your own over visible tab switching; the
   `--new-window` route above is for Chrome only.
 
@@ -968,9 +968,8 @@ that mutation.
 
 ## Browsers on macOS
 
-Use `BROWSER.md` for the typed browser capability workflow. Chrome and Edge
-support exact native-window binding, page refs, navigation, typing, and an
-explicit synthetic DOM click. Existing-profile preparation is separately
+Use [the browser workflow](BROWSER.md) to bind a Chrome or Edge window,
+choose a tab and issue CDP commands. Existing-profile preparation is separately
 approved and may automate the exact product-specific remote-debugging control;
 it does not depend on System Events or direct profile-file edits. When Chrome
 withholds the setup page's web AX subtree, the adapter uses only a temporary
@@ -980,22 +979,11 @@ window, and PID-routes its bounded checkbox-pixel fallback. The same control's
 state must verify after mutation; unsupported appearance, scale, zoom,
 window-size, or toolbar geometry refuses without a click.
 
-CDP's trusted pointer route stays in the background on macOS Chrome: it delivers trusted events
-to the bound tab, even an inactive one, without activating or raising the
-browser window. Use `input_route:"dom_event"` only when synthetic events are
-acceptable; controls that check `event.isTrusted` ignore it. Embedded Electron has a separately bounded route;
-do not infer that route for arbitrary WKWebView or Tauri hosts.
-
-For a declared session, typed browser click, type, and pointer mutations animate
-the macOS agent-cursor overlay at the live main-page target. This is a
-recording/observation aid only: the physical pointer stays put and the overlay
-does not deliver input or foreground Chrome. Navigation itself has no pointer
-target and therefore does not synthesize cursor motion.
-
-Before drawing, the browser route checks the target page's live visibility
-without selecting it. An inactive tab's cursor stays hidden. For concurrent
-recordings, assign one session to each tab; the active tab's session color is
-the only browser cursor displayed in that Chrome window.
+Chrome can deliver trusted `Input.dispatchMouseEvent` events to the bound
+tab, including an inactive one, without raising the browser window or moving
+the physical pointer. A scripted DOM click is synthetic. Controls that check
+`event.isTrusted` can ignore it. An embedded Electron app needs its own
+verified endpoint. Use native controls for WKWebView and Tauri hosts.
 
 Browser chrome, permission prompts, downloads, file pickers, Safari, Firefox,
 and unbound embedded webviews remain native surfaces. Inspect them with

@@ -166,7 +166,7 @@ Action facts are not task outcomes:
 | `unverifiable`       | Delivery cannot prove effect; observe before retrying                                                 |
 | `suspected_noop`     | Available evidence suggests no useful change                                                          |
 | `refused`            | The route deliberately did not deliver                                                                |
-| `route`              | Public actuator class: `accessibility`, `synthetic_events`, `global_input`, `dom`, or `trusted_input` |
+| `route`              | Public actuator class: `accessibility`, `synthetic_events`, `global_input`, `system_api`, or `trusted_input` |
 | `escalation`         | Suggested next route/reason, never authorization or an automatic retry                                |
 | `hint`               | One sentence on what to do next; see [Refusals and hints](#refusals-and-hints)                        |
 | `next_call`          | `{tool, arguments}` safe to run as is; see [Refusals and hints](#refusals-and-hints)                  |
@@ -226,8 +226,7 @@ rather than the literal gesture of selecting and copying it, keep the operation
 semantic. Read the value from the narrowest typed source, call
 `clipboard_write`, then prove the real clipboard state with `clipboard_read`.
 For browser content, this means reading the [bound page](BROWSER.md) and
-writing the exact observed text; a passive page-text ref does not need to be
-clicked first.
+writing the exact observed text.
 
 Use visual selection followed by the platform copy hotkey only when the user
 explicitly asks for that gesture, the source cannot expose the value

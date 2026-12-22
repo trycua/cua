@@ -6,7 +6,7 @@ macOS, Windows, and Linux with the
 CLI or MCP server.
 
 It covers the canonical snapshot-action-verify loop, exact window addressing,
-accessibility and pixel actions, background/foreground delivery, typed browser
+accessibility and pixel actions, background/foreground delivery, browser
 automation, session recording, and
 platform-specific limitations. The skill
 defaults to background delivery and requires structured refusal or observed
@@ -67,7 +67,7 @@ Use `--all-platforms` when the agent assists users across operating systems.
 - `MACOS.md`, `WINDOWS.md`, or `LINUX.md`: host-specific launch, capture,
   accessibility, input delivery, permissions, and refusal boundaries.
 - `BROWSER.md`: exact browser-window binding, explicit profile preparation,
-  page refs, trust-classified click/type/navigation, and native fallbacks.
+  tab commands, trusted input and native fallbacks.
 - `VISUAL.md`: frozen (no new work). Load it only when the user explicitly asks for
   visual-region parsing or `jev-use`.
 - `RECORDING.md`: trajectory evidence and MP4 capture.

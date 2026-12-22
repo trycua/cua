@@ -135,7 +135,7 @@ resources:
   allows direct children only. `deny` lists absolute path prefixes that win
   over any `read` or `write` grant and cover their whole subtree. Every tool
   that takes a local path is checked, after the path is canonicalized. A
-  download destination or recording output directory is refused when a denied
+  recording output directory is refused when a denied
   path lies within it, or when a link inside it leads into a denied path or is
   broken. The driver checks `deny`, `read` and `write` against the canonical
   path when it admits the call. A link or folder that another process creates inside an approved
@@ -153,7 +153,9 @@ resources:
 - Version 1 and 2 manifests still load; their `ask.tools` entries are denied.
 
 <Callout type="warn">
-  A manifest that lists `resources.browser.origins` may only use the typed `browser_*` tools.
+  A manifest that lists `resources.browser.origins` limits browser work to the bound tab tools.
+  It checks `Page.navigate` destinations and refuses `Runtime.evaluate`,
+  `Runtime.callFunctionOn` and `Page.navigateToHistoryEntry`.
   Generic input and observation (`click`, `type_text`, `get_window_state`, `get_desktop_state`,
   `page`, and similar) see whatever tab is open, so the runtime refuses to start with both. Run
   browser work and desktop work in two runtimes, and scope the desktop one away from the browser
@@ -176,10 +178,7 @@ allow:
     - list_windows
     - browser_prepare
     - get_browser_state
-    - browser_navigate
-    - browser_click
-    - browser_type
-    - browser_download
+    - browser_cdp
 
 resources:
   browser:
@@ -327,8 +326,7 @@ A managed policy (`CUA_DRIVER_MANAGED_POLICY_FILE`) uses the same formats; a
 call must pass both. `cua-driver status` shows a hash of each loaded policy.
 Policies decide which calls run. They do not filter responses, rate-limit, or
 authenticate callers, and code running inside the runtime's process can bypass
-them. A browser `browser_navigate` host allowlist also cannot stop a page from
-redirecting after a click.
+them. An allowlist for `Page.navigate` destinations cannot prevent a later redirect.
 
 ## Host authorization
 

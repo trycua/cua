@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Read only the compact renderer result. Tab images use the same Capture
-//! options as the native camera, without building a DOM snapshot or refs.
+//! Read a compact renderer result and encode the selected tab’s viewport.
 
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use cua_driver_core::image_utils::CapturedImage;
 use std::collections::HashSet;
 
 const OUTPUT_LIMIT: usize = 8_000;
@@ -271,19 +272,32 @@ impl Host<'_> {
     }
 
     pub(super) async fn capture_image(&self, capture: Capture) -> Result<Value> {
-        let mut params = self.binding()?.args()?;
-        params["include_screenshot"] = json!(true);
-        params["include_snapshot"] = json!(false);
-        capture.apply(&mut params, true);
-        let (_, reply) = self.page_call("get_browser_state", params).await?;
-        let [frame] = reply.images.as_slice() else {
-            bail!("No unique tab image")
-        };
-        ensure!(
-            frame.data_base64.len() <= crate::live::MAX_FRAME_BYTES,
-            "Oversized tab image"
-        );
-        Ok(json!({"type":"image","mimeType":frame.mime_type,"data":frame.data_base64}))
+        let mut reply = self
+            .cdp_receipt(
+                "Page.captureScreenshot",
+                json!({
+                    "format":"png", "fromSurface":true, "captureBeyondViewport":false
+                }),
+            )
+            .await?;
+        let data = reply["result"]["data"].take();
+        tokio::task::spawn_blocking(move || {
+            let encoded = data.as_str().context("No tab image")?;
+            const LIMIT: usize = 16 * 1024 * 1024;
+            ensure!(encoded.len() <= LIMIT * 2, "Oversized tab image");
+            let png = STANDARD.decode(encoded)?;
+            ensure!(png.len() <= LIMIT, "Oversized tab image");
+            let (bytes, width, height) =
+                CapturedImage::Png(png).encode(capture.max_dim, capture.encoding)?;
+            ensure!(width > 0 && height > 0, "Empty tab image");
+            let data = STANDARD.encode(bytes);
+            ensure!(
+                data.len() <= crate::live::MAX_FRAME_BYTES,
+                "Oversized tab image"
+            );
+            Ok(json!({"type":"image","mimeType":capture.encoding.mime_type(),"data":data}))
+        })
+        .await?
     }
 }
 

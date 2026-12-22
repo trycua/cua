@@ -402,17 +402,9 @@ pub fn finite_computer_action_from_argv() -> bool {
 }
 
 fn finite_computer_action_from_args(args: &[String]) -> bool {
-    let Some(tool_name) = finite_tool_name_from_args(args) else {
-        return false;
-    };
-    let positionals = positional_args(args);
-    let json_arg = match positionals.as_slice() {
-        ["call", _, json, ..] | [_, json, ..] => Some(*json),
-        _ => None,
-    };
-    let parsed_args = json_arg.and_then(|json| serde_json::from_str(json).ok());
-    let operation = cua_driver_core::server::tool_operation(&tool_name, parsed_args.as_ref());
-    cua_driver_core::server::is_computer_action(&tool_name, operation)
+    finite_tool_name_from_args(args)
+        .as_deref()
+        .is_some_and(cua_driver_core::server::is_computer_action)
 }
 
 /// Return the bounded sub-operation for a finite command. This classifier
@@ -7042,8 +7034,8 @@ mod tests {
         ])));
         assert!(finite_computer_action_from_args(&args(&[
             "call",
-            "browser_pointer",
-            r#"{"action":"hover","text":"private"}"#,
+            "browser_cdp",
+            r#"{"method":"Input.insertText","params":{"text":"private"}}"#,
         ])));
         assert!(!finite_computer_action_from_args(&args(&[
             "call",

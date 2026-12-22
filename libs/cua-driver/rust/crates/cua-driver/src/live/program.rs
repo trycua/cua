@@ -682,11 +682,8 @@ mod tests {
         }
         let jpeg = capture(json!({"format":"jpeg","quality":42,"max_width":681})).unwrap();
         let mut request = json!({});
-        jpeg.apply(&mut request, false);
+        jpeg.apply(&mut request);
         assert_eq!(request, json!({"max_image_dimension":681}));
-        jpeg.apply(&mut request, true);
-        assert_eq!(request["screenshot_format"], "jpeg");
-        assert_eq!(request["screenshot_quality"], 42);
     }
 
     #[test]

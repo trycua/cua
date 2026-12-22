@@ -813,7 +813,7 @@ impl Live {
                 }
             }
             let mut args = turn.observation(self.driver.target.pid, id);
-            capture.apply(&mut args, false);
+            capture.apply(&mut args);
             if let Some(ms) = walk_timeout {
                 args["timeout_ms"] = json!(ms);
             }
@@ -1319,8 +1319,6 @@ where
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     );
-    let _lease =
-        matches!(surface, Surface::Tools { .. }).then(|| crate::serve::bind_proxy(&session.0));
     let frames = if versioned {
         let frames = lanes::FrameWriter::new()?;
         lanes::acknowledge(&mut writer, &session, &frames).await?;

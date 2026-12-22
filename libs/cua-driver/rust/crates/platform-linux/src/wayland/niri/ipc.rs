@@ -126,7 +126,7 @@ pub(super) fn attested_connection(deadline: Instant) -> Result<UnixStream> {
 /// a keyboard helper that must not rediscover the display on its own.
 pub(in crate::wayland) fn attested_wayland_socket() -> Result<UnixStream> {
     let pinned = recognised()?;
-    let socket = super::super::compositor_peer::wayland_socket_with_timeout(time_remaining(
+    let socket = crate::session::wayland_socket_with_timeout(time_remaining(
         crate::interaction::operation_deadline(QUERY_TIMEOUT),
     )?)?;
     let peer = peer_pid(socket.as_raw_fd())?;

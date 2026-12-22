@@ -15,7 +15,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::compositor_peer::{peer_pid, wayland_connection_with_timeout};
+use crate::session::{peer_pid, wayland_connection_with_timeout};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 const QUERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);

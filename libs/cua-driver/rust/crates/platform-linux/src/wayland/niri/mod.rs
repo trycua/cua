@@ -35,8 +35,8 @@ use std::path::PathBuf;
 
 use std::time::{Duration, Instant};
 
-use super::compositor_peer::{peer_pid, wayland_connection_with_timeout};
 use crate::interaction::{self, settled};
+use crate::session::{peer_pid, wayland_connection_with_timeout};
 
 mod capture;
 mod focus;

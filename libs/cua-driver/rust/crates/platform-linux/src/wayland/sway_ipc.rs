@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use super::compositor_peer::{peer_pid, wayland_socket_with_timeout};
+use crate::session::{peer_pid, wayland_socket_with_timeout};
 
 const MAGIC: &[u8; 6] = b"i3-ipc";
 const RUN_COMMAND: u32 = 0;

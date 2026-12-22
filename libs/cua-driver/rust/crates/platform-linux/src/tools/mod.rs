@@ -104,7 +104,7 @@ pub fn build_registry_with_provider(
                 Ok(Some(child)) => child.check()?,
                 Ok(None) => {}
             }
-            crate::runtime::admit()
+            crate::session::admit()
         });
         return registry;
     }

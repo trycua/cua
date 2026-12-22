@@ -239,7 +239,7 @@ pub fn list_capturable_windows() -> anyhow::Result<Option<Vec<WindowInfo>>> {
 
 fn enumerate(require_capture: bool) -> anyhow::Result<Option<Vec<WindowInfo>>> {
     let deadline = crate::interaction::operation_deadline(std::time::Duration::from_secs(2));
-    let conn = super::compositor_peer::wayland_connection_with_timeout(
+    let conn = crate::session::wayland_connection_with_timeout(
         deadline.saturating_duration_since(std::time::Instant::now()),
     )?;
     let mut queue = conn.new_event_queue::<State>();

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use super::compositor_peer::{peer_pid, wayland_socket_with_timeout};
+use crate::session::{peer_pid, wayland_socket_with_timeout};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 

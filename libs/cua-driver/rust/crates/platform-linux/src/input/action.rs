@@ -28,7 +28,7 @@ use cua_driver_core::desktop_state::Dispatch;
 /// One tool call: its deadline, whether its caller stopped waiting, and
 /// the desktop lease of the task that started it.
 pub struct Action {
-    runtime: Arc<crate::runtime::LinuxRuntime>,
+    runtime: Arc<crate::session::LinuxRuntime>,
     deadline: Instant,
     phase: Mutex<ActionPhase>,
     /// Held across each admitted send, so [`Action::abandon`] can wait for
@@ -53,7 +53,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Action {
     pub fn new(budget: Duration) -> Arc<Self> {
         Arc::new(Self {
-            runtime: crate::runtime::current(),
+            runtime: crate::session::runtime(),
             deadline: Instant::now() + budget,
             phase: Mutex::new(ActionPhase::Active(Vec::new())),
             sending: Mutex::new(()),

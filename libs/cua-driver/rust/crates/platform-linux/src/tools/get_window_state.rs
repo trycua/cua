@@ -708,9 +708,10 @@ impl Tool for GetWindowStateTool {
             };
             let screenshot = if should_capture {
                 let preview = (!want_tree && max_dim > 0).then_some(max_dim);
-                let captured = wayland_record.map(Ok)
-                    .unwrap_or_else(|| crate::inventory::exact(pid, xid))
-                    .and_then(|target| crate::routes::routes().capture_window(&target, preview));
+                use crate::capture::WindowCapture;
+                let request=wayland_record.map(WindowCapture::Resolved)
+                    .unwrap_or_else(||WindowCapture::request(xid, Some(pid)));
+                let captured=crate::routes::routes().capture_window(request, preview);
                 match captured {
                     Ok(frame) => {
                         let orig_w = frame.map.local_size.0;
@@ -1249,7 +1250,7 @@ fn window_capture_error(xid: u64, error: &anyhow::Error) -> Value {
         });
     }
     json!({
-        "code":crate::capture::frame::refusal_code(error),
+        "code":crate::capture::refusal_code(error),
         "window_id": xid,
         "reason": error.to_string(),
         "suggestion": "Use the accessibility tree or refresh the window when it is fully visible on a single output."

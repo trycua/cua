@@ -13,8 +13,6 @@
 //! it; otherwise they use output crops only for visible, compositor-attested
 //! surfaces and return a typed identity error.
 
-mod command;
-mod compositor_peer;
 mod cua_compositor_capture;
 mod dynamic_library;
 pub mod ext_screencopy;
@@ -38,7 +36,6 @@ pub mod overlay;
 pub mod persistent_vptr;
 pub(crate) mod portal;
 pub mod portal_screenshot;
-mod primary_seat;
 pub mod shell_helper;
 pub mod sway_ipc;
 mod text_keys;
@@ -59,8 +56,8 @@ pub(crate) mod portal_screencast;
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
 
-use crate::capture::frame::{CaptureRefusal, DisplayFrame, WindowPixels};
 use crate::capture::DisplayCoverage;
+use crate::capture::{CaptureRefusal, DisplayFrame, WindowPixels};
 use cua_driver_core::action_record::ActionTransport;
 use cua_driver_core::image_utils::CapturedImage;
 use std::collections::HashMap;
@@ -185,7 +182,7 @@ struct State {
     // Retain manager-issued objects until enumeration finishes. Their ids
     // have no meaning on another connection and may never activate a target.
     handles: HashMap<u32, ZwlrForeignToplevelHandleV1>,
-    seats: primary_seat::Seats<WlSeat>,
+    seats: Seats<WlSeat>,
     // Virtual-pointer manager + output dimensions, so `click` can land a real
     // button press at the output centre (over the just-activated window).
     vptr_manager: Option<ZwlrVirtualPointerManagerV1>,
@@ -321,7 +318,7 @@ fn sync_by(
 fn connection_until(deadline: std::time::Instant) -> anyhow::Result<Connection> {
     let timeout = deadline.saturating_duration_since(std::time::Instant::now());
     anyhow::ensure!(!timeout.is_zero(), "Wayland connection deadline expired");
-    compositor_peer::wayland_connection_with_timeout(timeout)
+    crate::session::wayland_connection_with_timeout(timeout)
 }
 
 fn capture_deadline() -> std::time::Instant {
@@ -610,7 +607,7 @@ struct ProtocolUnsupported(&'static str);
 /// title (`"<title> [<app_id>]"`) so callers matching on either still match.
 fn wlr_windows() -> anyhow::Result<Vec<WindowInfo>> {
     let deadline = crate::interaction::operation_deadline(std::time::Duration::from_secs(2));
-    let conn = compositor_peer::wayland_connection_with_timeout(
+    let conn = crate::session::wayland_connection_with_timeout(
         deadline.saturating_duration_since(std::time::Instant::now()),
     )?;
     let mut queue = conn.new_event_queue::<State>();
@@ -5237,5 +5234,201 @@ mod tests {
         assert!(parse_inject_geometry("geometry -26 -23 0 0 -560 757").is_err());
         assert!(parse_inject_geometry("err target-not-found").is_err());
         assert!(parse_inject_geometry("ok").is_err());
+    }
+}
+
+// Keep synthetic delivery seats out of the existing foreground input path.
+// Preserve the legacy last-advertised-seat choice among ordinary seats.
+
+struct Seats<T> {
+    entries: Vec<(T, Option<String>)>,
+}
+
+impl<T> Default for Seats<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T: Clone + PartialEq> Seats<T> {
+    fn add(&mut self, seat: T) {
+        self.entries.push((seat, None));
+    }
+
+    fn name(&mut self, seat: &T, name: String) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| &entry.0 == seat) {
+            entry.1 = Some(name);
+        }
+    }
+
+    fn selected(&self) -> Option<T> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| {
+                !entry.1.as_deref().is_some_and(|name| {
+                    name == "Cua-Test-Agent"
+                        || name.starts_with("Cua-Test-Agent-")
+                        || name == "Cua-Agent"
+                        || name == "Cua-Agent-2"
+                })
+            })
+            .map(|entry| entry.0.clone())
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::Seats;
+
+    #[test]
+    fn experimental_seat_never_replaces_primary_after_names_arrive() {
+        for order in [[1, 2], [2, 1]] {
+            let mut seats = Seats::default();
+            for seat in order {
+                seats.add(seat);
+            }
+            seats.name(&1, "seat0".into());
+            seats.name(&2, "Cua-Test-Agent".into());
+            assert_eq!(seats.selected(), Some(1));
+        }
+    }
+
+    #[test]
+    fn no_primary_seat_refuses_and_legacy_selection_is_preserved() {
+        let mut seats = Seats::default();
+        seats.add(2);
+        seats.name(&2, "Cua-Test-Agent".into());
+        assert_eq!(seats.selected(), None);
+        seats.add(4);
+        seats.name(&4, "Cua-Test-Agent-2".into());
+        assert_eq!(seats.selected(), None);
+        seats.add(1);
+        seats.add(3);
+        assert_eq!(seats.selected(), Some(3));
+    }
+
+    #[test]
+    fn production_seats_never_replace_the_primary_seat() {
+        let mut seats = Seats::default();
+        for (id, name) in [(1, "seat0"), (2, "Cua-Agent"), (3, "Cua-Agent-2")] {
+            seats.add(id);
+            seats.name(&id, name.into());
+        }
+        assert_eq!(seats.selected(), Some(1));
+    }
+}
+
+mod command {
+    //! The png stream and process exit are both part of the capture deadline.
+    //! Never block on a full pipe or orphan a screenshot process after timeout.
+
+    use anyhow::{bail, ensure, Context, Result};
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    pub(super) fn grim(output: Option<&str>, deadline: Instant) -> Result<Vec<u8>> {
+        let mut command = Command::new("grim");
+        command.args(["-t", "png", "-l", "0"]);
+        if let Some(output) = output {
+            command.args(["-o", output]);
+        }
+        command.arg("-");
+        read_command(&mut command, deadline, 256 * 1024 * 1024)
+    }
+
+    fn read_command(command: &mut Command, deadline: Instant, limit: usize) -> Result<Vec<u8>> {
+        let remaining = || {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .context("capture_timeout: screenshot helper deadline expired")
+        };
+        remaining()?;
+        let (mut reader, writer) = UnixStream::pair()?;
+        command
+            .stdin(Stdio::null())
+            .stdout(OwnedFd::from(writer))
+            .stderr(Stdio::null());
+        let mut child = command.spawn().context("unable to run screenshot helper")?;
+        // Command retains a copy of the writer. Close it so EOF means child EOF.
+        command.stdout(Stdio::null());
+        let result = (|| {
+            let mut out = Vec::new();
+            let mut chunk = [0; 16384];
+            loop {
+                reader.set_read_timeout(Some(remaining()?))?;
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        ensure!(
+                            out.len().saturating_add(count) <= limit,
+                            "screenshot helper output too large"
+                        );
+                        out.extend_from_slice(&chunk[..count]);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        bail!("capture_timeout: screenshot helper stalled")
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            loop {
+                let wait = remaining()?;
+                if let Some(status) = child.try_wait()? {
+                    ensure!(
+                        status.success() && !out.is_empty(),
+                        "screenshot helper failed ({status}) or returned no pixels"
+                    );
+                    return Ok(out);
+                }
+                std::thread::sleep(wait.min(Duration::from_millis(4)));
+            }
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn helper_stream_is_bounded_and_a_stalled_child_is_reaped() {
+            let deadline = || Instant::now() + Duration::from_secs(1);
+            let command = || {
+                let mut cmd = Command::new("printf");
+                cmd.arg("pixels");
+                cmd
+            };
+            assert_eq!(
+                read_command(&mut command(), deadline(), 6).unwrap(),
+                b"pixels"
+            );
+            assert!(read_command(&mut command(), deadline(), 5).is_err());
+            let start = Instant::now();
+            let error = read_command(
+                Command::new("sleep").arg("20"),
+                start + Duration::from_millis(60),
+                16,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("capture_timeout"));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(read_command(&mut command(), start, 6).is_err());
+        }
     }
 }

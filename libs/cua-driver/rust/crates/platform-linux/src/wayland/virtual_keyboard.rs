@@ -40,7 +40,7 @@ const KEY_PRESSED: u32 = 1;
 
 #[derive(Default)]
 struct State {
-    seats: super::primary_seat::Seats<WlSeat>,
+    seats: super::Seats<WlSeat>,
     manager: Option<ZwpVirtualKeyboardManagerV1>,
 }
 

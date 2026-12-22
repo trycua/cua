@@ -576,7 +576,7 @@ struct Keymap {
 
 #[derive(Default)]
 struct State {
-    seats: super::super::primary_seat::Seats<wl_seat::WlSeat>,
+    seats: super::super::Seats<wl_seat::WlSeat>,
     manager: Option<ZwpVirtualKeyboardManagerV1>,
     keymap: Option<Keymap>,
     error: Option<String>,

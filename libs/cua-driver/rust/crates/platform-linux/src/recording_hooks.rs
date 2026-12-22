@@ -109,29 +109,25 @@ pub fn screenshot_for_recording(
                 .unwrap_or_else(|_| ScreenshotCapture::unavailable("capture_failed"))
         },
         |window_id, pid| {
-            let target = match (window_id, pid) {
-                (Some(id), pid) => {
-                    crate::inventory::resolve(crate::inventory::WindowKey::current(id), pid)
-                }
-                (None, Some(pid)) => crate::inventory::for_pid(pid),
+            use crate::capture::WindowCapture;
+            let request = match (window_id, pid) {
+                (Some(id), pid) => WindowCapture::request(id, pid),
+                (None, Some(pid)) => match crate::inventory::for_pid(pid) {
+                    Ok(record) if record.exact() => WindowCapture::Resolved(record),
+                    _ => {
+                        return ScreenshotCapture::unavailable(
+                            cua_driver_core::recording::TARGET_UNAVAILABLE,
+                        )
+                    }
+                },
                 _ => unreachable!(),
             };
-            let Ok(target) = target else {
-                return ScreenshotCapture::unavailable(
-                    cua_driver_core::recording::TARGET_UNAVAILABLE,
-                );
-            };
-            if target.require_exact().is_err() {
-                return ScreenshotCapture::unavailable("surface_identity_unproven");
-            }
             match crate::routes::routes()
-                .capture_window(&target, None)
+                .capture_window(request, None)
                 .and_then(|frame| frame.image.into_png())
             {
                 Ok(png) => ScreenshotCapture::captured(png),
-                Err(error) => {
-                    ScreenshotCapture::unavailable(crate::capture::frame::refusal_code(&error))
-                }
+                Err(error) => ScreenshotCapture::unavailable(crate::capture::refusal_code(&error)),
             }
         },
     )

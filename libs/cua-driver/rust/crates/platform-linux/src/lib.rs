@@ -86,7 +86,6 @@ pub mod layout;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
-mod runtime;
 pub mod session;
 
 mod routes;
@@ -169,7 +168,7 @@ pub(crate) mod test_env {
         };
         std::env::set_var("DISPLAY", display);
         std::env::remove_var("WAYLAND_DISPLAY");
-        crate::runtime::reclassify();
+        crate::session::reclassify();
         guard
     }
 
@@ -184,7 +183,7 @@ pub(crate) mod test_env {
                     None => std::env::remove_var(name),
                 }
             }
-            crate::runtime::reclassify();
+            crate::session::reclassify();
         }
     }
 }

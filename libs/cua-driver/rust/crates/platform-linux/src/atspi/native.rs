@@ -3788,7 +3788,7 @@ pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
 /// One accessibility snapshot, plus whether it was provably narrowed to the
 /// caller's window.
 pub struct WalkedTree {
-    pub(crate) grounding: Option<super::grounding::Grounding>,
+    pub(crate) grounding: Option<super::Grounding>,
     pub markdown: String,
     /// The rows `markdown` renders, `(depth, row)`, for a `query` filter.
     pub rows: Vec<(usize, String)>,
@@ -3931,7 +3931,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let bounds_deadline = deadline
             .max(tokio::time::Instant::now() + (timeout / 2).min(Duration::from_millis(1500)));
         let bounds_backstop = bounds_deadline + Duration::from_millis(500);
-        let super::grounding::Measured {
+        let super::Measured {
             actions: bounds,
             display: display_bounds,
             local: grounding,
@@ -3949,7 +3949,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
             Ok(result) => result,
             Err(_) => {
                 dlog!("element bounds timed out for pid {pid}");
-                super::grounding::Measured::default()
+                super::Measured::default()
             }
         };
         let mut observations = observations;
@@ -10051,8 +10051,8 @@ async fn element_and_display_bounds(
     xid: u64,
     scoped_frame: Option<usize>,
     include_display: bool,
-) -> super::grounding::Measured {
-    use super::grounding::Measured;
+) -> super::Measured {
+    use super::Measured;
     // Native Window extents are already local. Keep them separate until
     // after the traversal, including when a tiled window has no placement.
     let native = if crate::session::is_wayland() {

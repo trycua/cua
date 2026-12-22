@@ -22,7 +22,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::compositor_peer::{peer_pid, wayland_socket_with_timeout};
+use crate::session::{peer_pid, wayland_socket_with_timeout};
 
 const QUERY_CAP: Duration = Duration::from_secs(1);
 const FOCUS_CAP: Duration = Duration::from_secs(2);

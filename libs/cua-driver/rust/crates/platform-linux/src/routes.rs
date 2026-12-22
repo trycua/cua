@@ -10,8 +10,7 @@ use std::sync::Arc;
 use crate::session::{Backend, Compositor, LinuxSession};
 #[cfg(target_os = "linux")]
 use crate::{
-    capture::frame::{DisplayFrame, WindowFrame},
-    inventory::WindowRecord,
+    capture::{DisplayFrame, WindowCapture, WindowFrame},
     layout::LayoutSnapshot,
 };
 
@@ -55,7 +54,7 @@ pub(crate) trait LinuxCapture {
     fn capture_display(&self, layout: Option<&LayoutSnapshot>) -> anyhow::Result<DisplayFrame>;
     fn capture_window(
         &self,
-        target: &WindowRecord,
+        request: WindowCapture,
         preview: Option<u32>,
     ) -> anyhow::Result<WindowFrame>;
 }
@@ -371,10 +370,10 @@ impl LinuxCapture for LinuxRoutes {
     }
     fn capture_window(
         &self,
-        target: &WindowRecord,
+        request: WindowCapture,
         preview: Option<u32>,
     ) -> anyhow::Result<WindowFrame> {
-        WindowFrame::read(&self.window_capture, target, preview)
+        request.run(&self.window_capture, preview)
     }
 }
 
@@ -466,7 +465,7 @@ impl LinuxCursorReadout for LinuxRoutes {
 }
 
 pub(crate) fn routes() -> Arc<LinuxRoutes> {
-    crate::runtime::current().routes.clone()
+    crate::session::runtime().routes.clone()
 }
 
 #[cfg(test)]
@@ -544,9 +543,9 @@ mod tests {
     #[test]
     fn reclassification_replaces_the_entire_runtime() {
         let _x11 = crate::test_env::x11_display(":9999999");
-        let before = crate::runtime::current();
-        crate::runtime::reclassify();
-        let after = crate::runtime::current();
+        let before = crate::session::runtime();
+        crate::session::reclassify();
+        let after = crate::session::runtime();
         assert!(after.session.generation > before.session.generation);
         assert!(!Arc::ptr_eq(&before.routes, &after.routes));
         assert_eq!(after.routes.display_capture, [DisplayRoute::X11Root]);

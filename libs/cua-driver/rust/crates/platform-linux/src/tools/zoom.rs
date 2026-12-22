@@ -98,8 +98,8 @@ impl Tool for ZoomTool {
         );
         let state = self.state.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let target = crate::inventory::exact(u32::try_from(pid)?, xid)?;
-            let frame = crate::routes::routes().capture_window(&target, None)?;
+            let request = crate::capture::WindowCapture::request(xid, Some(u32::try_from(pid)?));
+            let frame = crate::routes::routes().capture_window(request, None)?;
             let provenance = frame.evidence();
             // ZoomContext is in logical window units. Match the compositor’s
             // scale once, before choosing the rectangle and storing its origin.
@@ -109,7 +109,7 @@ impl Tool for ZoomTool {
             if physical != (w, h) {
                 anyhow::ensure!(
                     crate::layout::valid_dimensions(w, h),
-                    crate::capture::frame::CaptureRefusal::Scale
+                    crate::capture::CaptureRefusal::Scale
                 );
                 let local = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?
                     .resize_exact(w, h, image::imageops::FilterType::Triangle);
@@ -158,7 +158,7 @@ impl Tool for ZoomTool {
                 }
             }
             Ok(Err(e)) => ToolResult::error(format!("Zoom failed: {e}")).with_structured(json!({
-                "screenshot_error":{"code":crate::capture::frame::refusal_code(&e),"reason":e.to_string(),"window_id":xid}
+                "screenshot_error":{"code":crate::capture::refusal_code(&e),"reason":e.to_string(),"window_id":xid}
             })),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }

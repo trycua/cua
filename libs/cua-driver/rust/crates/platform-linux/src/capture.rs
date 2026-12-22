@@ -21,12 +21,7 @@
 //! map FD; `shm_get_image(..., seg, 0).reply()` writes into mapped memory;
 //! `shm_detach(seg)` on replacement/drop.
 
-pub(crate) mod crop;
-pub(crate) mod frame;
-mod projection;
 use crate::routes::LinuxCapture as _;
-use frame::DisplayFrame;
-
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
@@ -35,6 +30,313 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{Format, ImageOrder, Setup, VisualClass, Visualtype};
+
+// A window observation carries both its pixels and the basis used for
+// coordinates. There is no implicit conversion from a desktop capture.
+
+use crate::inventory::{self, Provider, WindowKey, WindowRecord};
+use crate::layout::LayoutSnapshot;
+use crate::routes::{first_route, DisplayRoute, WindowRoute};
+use anyhow::ensure;
+use cua_driver_contract::{AgentOverlayCapture, CaptureEvidence};
+use cua_driver_core::capture_runtime::NativeActionDimensions;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CaptureRefusal {
+    Identity,
+    Occluded,
+    Spanning,
+    Scale,
+    Changed,
+    Minimized,
+    Unavailable,
+}
+
+impl CaptureRefusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Identity => "surface_identity_unproven",
+            Self::Occluded => "window_occluded",
+            Self::Spanning => "window_spans_outputs",
+            Self::Scale => "capture_scale_mismatch",
+            Self::Changed => "layout_changed",
+            Self::Minimized => "window_minimized",
+            Self::Unavailable => "capture_unavailable",
+        }
+    }
+}
+impl std::fmt::Display for CaptureRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self {
+            Self::Identity => "the requested surface or its visibility could not be proven",
+            Self::Occluded => "a possibly higher window overlaps the target",
+            Self::Spanning => "the entire window must lie on one identifiable output",
+            Self::Scale => "output pixels cannot be mapped exactly to the window",
+            Self::Changed => "the window or display layout changed during capture",
+            Self::Minimized => "the target window is minimized",
+            Self::Unavailable => "the window capture provider failed",
+        };
+        write!(f, "{}: {reason}", self.code())
+    }
+}
+impl std::error::Error for CaptureRefusal {}
+
+impl CaptureRefusal {
+    pub(crate) fn from_error(error: &anyhow::Error) -> Self {
+        if let Some(reason) = error.downcast_ref::<Self>() {
+            return *reason;
+        }
+        if error.is::<crate::wayland::kwin_capture::WindowMinimized>() {
+            return Self::Minimized;
+        }
+        if crate::wayland::is_surface_identity_unproven(error) {
+            return Self::Identity;
+        }
+        Self::Unavailable
+    }
+}
+pub(crate) fn refusal_code(error: &anyhow::Error) -> &'static str {
+    CaptureRefusal::from_error(error).code()
+}
+
+/// All window consumers enter here. A pre-resolved inventory row obtained
+/// during a tree walk keeps its original owner and placement. Only the
+/// verified terminal state releases pixels. There is no display transition.
+pub(crate) enum WindowCapture {
+    Requested { key: WindowKey, pid: Option<u32> },
+    Resolved(WindowRecord),
+    Verified(WindowFrame),
+    Refused(CaptureRefusal, anyhow::Error),
+}
+impl WindowCapture {
+    pub(crate) fn request(id: u64, pid: Option<u32>) -> Self {
+        Self::Requested {
+            key: WindowKey::current(id),
+            pid,
+        }
+    }
+
+    pub(crate) fn run(
+        mut self,
+        routes: &[WindowRoute],
+        preview: Option<u32>,
+    ) -> Result<WindowFrame> {
+        loop {
+            self = match self {
+                Self::Requested { key, pid } => {
+                    match inventory::resolve(key, pid).and_then(|record| {
+                        record.require_exact()?;
+                        Ok(record)
+                    }) {
+                        Ok(record) => Self::Resolved(record),
+                        Err(error) => Self::Refused(CaptureRefusal::Identity, error),
+                    }
+                }
+                Self::Resolved(record) => match WindowFrame::verify(routes, &record, preview) {
+                    Ok(frame) => Self::Verified(frame),
+                    Err(error) => Self::Refused(CaptureRefusal::from_error(&error), error),
+                },
+                Self::Verified(frame) => return Ok(frame),
+                Self::Refused(reason, error) => {
+                    return Err(if error.is::<CaptureRefusal>() {
+                        error
+                    } else {
+                        error.context(reason)
+                    })
+                }
+            };
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum WindowProof {
+    ExactWindow,
+    VerifiedCrop { output: String, layout: [u8; 32] },
+}
+
+/// A route can only submit a compositor window copy or an explicitly
+/// verified crop. The final frame needs one more live ownership check.
+#[derive(Debug)]
+pub(crate) struct WindowPixels {
+    pub image: CapturedImage,
+    pub proof: WindowProof,
+    provider: &'static str,
+}
+
+impl WindowPixels {
+    pub(crate) fn exact(image: CapturedImage, provider: &'static str) -> Self {
+        Self {
+            image,
+            provider,
+            proof: WindowProof::ExactWindow,
+        }
+    }
+    pub(crate) fn crop(
+        png: Vec<u8>,
+        provider: &'static str,
+        output: String,
+        layout: [u8; 32],
+    ) -> Self {
+        Self {
+            image: CapturedImage::Png(png),
+            provider,
+            proof: WindowProof::VerifiedCrop { output, layout },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CaptureMap {
+    pub key: WindowKey,
+    pub basis: Option<inventory::WindowBasis>,
+    pub native: Option<NativeActionDimensions>,
+    pub origin: Option<(i32, i32)>,
+    pub local_size: (u32, u32),
+}
+
+pub(crate) struct WindowFrame {
+    pub image: CapturedImage,
+    pub map: CaptureMap,
+    pub proof: WindowProof,
+    provider: &'static str,
+    revision: [u8; 32],
+}
+
+fn revision(value: [u8; 32]) -> String {
+    use std::fmt::Write;
+    value.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+impl WindowFrame {
+    pub(crate) fn evidence(&self) -> CaptureEvidence {
+        let scope = match self.proof {
+            WindowProof::ExactWindow => "exact_window",
+            WindowProof::VerifiedCrop { .. } => "verified_crop",
+        };
+        CaptureEvidence {
+            scope: scope.into(),
+            provider: self.provider.into(),
+            layout_revision: Some(revision(self.revision)),
+            agent_overlay: Some(
+                if self.provider == "x11_drawable" {
+                    "unknown"
+                } else {
+                    "excluded"
+                }
+                .into(),
+            ),
+        }
+    }
+
+    fn verify(routes: &[WindowRoute], target: &WindowRecord, preview: Option<u32>) -> Result<Self> {
+        // An ext identifier names an exact toplevel even when the association
+        // with a toolkit PID is heuristic. It grants observation only.
+        let ext = target.provider == Provider::Ext;
+        if !ext {
+            target
+                .require_exact()
+                .map_err(|_| CaptureRefusal::Identity)?;
+        }
+        let layout = LayoutSnapshot::current()?;
+        let native = if !ext && target.size.is_some() {
+            Some(layout.window_dimensions(target)?)
+        } else {
+            None
+        };
+        let pixels = first_route("window capture", routes, |route| {
+            route.run(target, &layout, preview)
+        })?;
+        let current = if ext {
+            inventory::resolve(target.key, target.info.pid)
+        } else {
+            target.refresh()
+        }
+        .map_err(|_| CaptureRefusal::Identity)?;
+        if target.provider != current.provider
+            || current.size != target.size
+            || current.placement != target.placement
+            || target.content_offset != current.content_offset
+        {
+            return Err(CaptureRefusal::Changed.into());
+        }
+        if let WindowProof::VerifiedCrop {
+            output,
+            layout: proof,
+        } = &pixels.proof
+        {
+            ensure!(
+                !output.is_empty()
+                    && *proof == layout.revision
+                    && current.placement == target.placement,
+                CaptureRefusal::Changed
+            );
+        }
+        let latest = LayoutSnapshot::current().map_err(|_| CaptureRefusal::Changed)?;
+        ensure!(latest.revision == layout.revision, CaptureRefusal::Changed);
+        if let Some(expected) = native {
+            ensure!(
+                latest.window_dimensions(&current)? == expected,
+                CaptureRefusal::Changed
+            );
+        }
+        let local_size = if let Some(dim) = native {
+            (dim.width(), dim.height())
+        } else {
+            pixels.image.dimensions()?
+        };
+        Ok(Self {
+            image: pixels.image,
+            proof: pixels.proof,
+            provider: pixels.provider,
+            revision: layout.revision,
+            map: CaptureMap {
+                key: target.key,
+                basis: target.basis(),
+                native,
+                origin: target.placement.map(|r| (r.x, r.y)),
+                local_size,
+            },
+        })
+    }
+}
+
+pub(crate) struct DisplayFrame {
+    pub png: Vec<u8>,
+    pub coverage: DisplayCoverage,
+    pub provider: &'static str,
+    revision: Option<[u8; 32]>,
+}
+
+impl DisplayFrame {
+    pub(crate) fn new(png: Vec<u8>, coverage: DisplayCoverage, provider: &'static str) -> Self {
+        Self {
+            png,
+            coverage,
+            provider,
+            revision: None,
+        }
+    }
+
+    pub(crate) fn read(routes: &[DisplayRoute], layout: Option<&LayoutSnapshot>) -> Result<Self> {
+        let mut sample = match layout.filter(|l| l.composite) {
+            Some(layout) => composite(layout)?,
+            None => first_route("display capture", routes, DisplayRoute::run)?,
+        };
+        if let Some(layout) = layout {
+            layout.verify().map_err(|_| CaptureRefusal::Changed)?;
+            sample.revision = Some(layout.revision);
+        }
+        Ok(sample)
+    }
+
+    pub(crate) fn evidence(&self, overlay: &AgentOverlayCapture) -> CaptureEvidence {
+        CaptureEvidence::display(self.provider, self.revision.map(revision), overlay)
+    }
+}
 
 /// Max edge length accepted for a single SHM/XGetImage capture (px).
 const MAX_CAPTURE_DIM: u32 = 16_384;
@@ -1230,13 +1532,10 @@ fn composite(layout: &crate::layout::LayoutSnapshot) -> Result<DisplayFrame> {
                     .outputs
                     .iter()
                     .find(|o| o.rect == *rect && o.powered)
-                    .ok_or(frame::CaptureRefusal::Changed)?;
+                    .ok_or(CaptureRefusal::Changed)?;
                 let size = crop::output_size(output)?;
                 let png = crate::wayland::named_output(&rect.name, output.transform)?;
-                anyhow::ensure!(
-                    png_dimensions_pub(&png)? == size,
-                    frame::CaptureRefusal::Scale
-                );
+                anyhow::ensure!(png_dimensions_pub(&png)? == size, CaptureRefusal::Scale);
                 Ok(
                     image::load_from_memory_with_format(&png, image::ImageFormat::Png)?
                         .into_rgba8(),
@@ -2751,5 +3050,797 @@ mod tests {
         conn.destroy_window(top).unwrap();
         conn.destroy_window(bottom).unwrap();
         conn.sync().unwrap();
+    }
+}
+
+/// The only path from output pixels to a scoped window observation.
+pub(crate) mod crop {
+    //! The only generic path from output pixels to a window. Both observations
+    //! must agree, including layout, identity and absence of an obstruction.
+    //! niri has an additional fractional-geometry proof in its own adapter.
+
+    use super::{CaptureRefusal as Refusal, WindowPixels};
+    use crate::inventory::{self, Placement, Provider, WindowRecord};
+    use crate::layout::{FrameOutput, LayoutSnapshot, Output};
+    use anyhow::Result;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Plan {
+        output: String,
+        revision: [u8; 32],
+        transform: u32,
+        logical: Placement,
+        oriented_size: (u32, u32),
+        pixels: (u32, u32, u32, u32),
+    }
+
+    fn overlaps(a: Placement, b: Placement) -> bool {
+        let axis = |l: i32, w: u32, r: i32, d: u32| {
+            i64::from(l) < i64::from(r) + i64::from(d) && i64::from(r) < i64::from(l) + i64::from(w)
+        };
+        axis(a.x, a.width, b.x, b.width) && axis(a.y, a.height, b.y, b.height)
+    }
+
+    fn contained(r: Placement, o: &FrameOutput) -> bool {
+        let axis = |l: i32, w: u32, r: i32, d: u32| {
+            l >= r && i64::from(l) + i64::from(w) <= i64::from(r) + i64::from(d)
+        };
+        axis(r.x, r.width, o.x, o.width) && axis(r.y, r.height, o.y, o.height)
+    }
+
+    fn plan(
+        target: &WindowRecord,
+        others: &[WindowRecord],
+        layout: &LayoutSnapshot,
+    ) -> Result<Plan> {
+        target.require_exact()?;
+        if !matches!(target.provider, Provider::Sway | Provider::Umbriel)
+            || !target.info.is_on_screen
+        {
+            return Err(Refusal::Identity.into());
+        }
+        let r = target
+            .placement
+            .filter(|r| r.width > 0 && r.height > 0)
+            .ok_or(Refusal::Identity)?;
+        let mut candidates = layout
+            .outputs
+            .iter()
+            .filter(|o| o.powered && contained(r, &o.rect));
+        let output = candidates.next().ok_or(Refusal::Spanning)?;
+        if candidates.next().is_some() || output.rect.name.is_empty() {
+            return Err(Refusal::Spanning.into());
+        }
+        for other in others
+            .iter()
+            .filter(|w| w.info.is_on_screen && w.key != target.key)
+        {
+            if matches!((target.info.z_index,other.info.z_index),(Some(front),Some(back)) if front>back)
+            {
+                continue;
+            }
+            if other
+                .placement
+                .is_none_or(|candidate| overlaps(r, candidate))
+            {
+                return Err(Refusal::Occluded.into());
+            }
+        }
+        let oriented_size = output_size(output)?;
+        // Require integral, wholly owned device pixels. Rounding outwards at
+        // a fractional edge could include the neighbour's first column.
+        let pixel = |v: i64, logical: u32, physical: u32| -> Result<u32> {
+            let value = v.checked_mul(i64::from(physical)).ok_or(Refusal::Scale)?;
+            if logical == 0 || value % i64::from(logical) != 0 {
+                return Err(Refusal::Scale.into());
+            }
+            Ok(u32::try_from(value / i64::from(logical)).map_err(|_| Refusal::Scale)?)
+        };
+        let o = &output.rect;
+        let pixels = (
+            pixel(i64::from(r.x) - i64::from(o.x), o.width, oriented_size.0)?,
+            pixel(i64::from(r.y) - i64::from(o.y), o.height, oriented_size.1)?,
+            pixel(i64::from(r.width), o.width, oriented_size.0)?,
+            pixel(i64::from(r.height), o.height, oriented_size.1)?,
+        );
+        Ok(Plan {
+            output: o.name.clone(),
+            transform: output.transform,
+            logical: r,
+            revision: layout.revision,
+            oriented_size,
+            pixels,
+        })
+    }
+
+    pub(super) fn output_size(o: &Output) -> Result<(u32, u32)> {
+        let (w, h) = crate::wayland::logical_output_size(o.mode, o.transform);
+        let agrees = |d: u32, logical: u32| {
+            d > 0 && logical > 0 && (f64::from(d) - f64::from(logical) * o.scale).abs() <= 1.0
+        };
+        if !agrees(w, o.rect.width) || !agrees(h, o.rect.height) || o.transform > 7 {
+            return Err(Refusal::Scale.into());
+        }
+        Ok((w, h))
+    }
+
+    fn current(target: &WindowRecord, layout: &LayoutSnapshot) -> Result<Plan> {
+        let owner = target.require_exact()?;
+        let listing = inventory::list(None)?;
+        if listing.partial_reason.is_some() || listing.provider != target.provider {
+            return Err(Refusal::Identity.into());
+        }
+        let mut matches = listing.windows.iter().filter(|r| r.key == target.key);
+        let observed = matches.next().ok_or(Refusal::Identity)?;
+        if matches.next().is_some() || observed.require_exact()? != owner {
+            return Err(Refusal::Identity.into());
+        }
+        if target.placement != observed.placement {
+            return Err(Refusal::Changed.into());
+        }
+        plan(observed, &listing.windows, layout)
+    }
+
+    fn checked_crop(before: &Plan, after: &Plan, source: &[u8]) -> Result<WindowPixels> {
+        if before != after {
+            return Err(Refusal::Changed.into());
+        }
+        if super::png_dimensions_pub(source)? != before.oriented_size {
+            return Err(Refusal::Scale.into());
+        }
+        let (x, y, w, h) = before.pixels;
+        let frame = image::load_from_memory_with_format(source, image::ImageFormat::Png)?;
+        if w == 0
+            || h == 0
+            || x.checked_add(w).is_none_or(|x| x > frame.width())
+            || y.checked_add(h).is_none_or(|y| y > frame.height())
+        {
+            return Err(Refusal::Scale.into());
+        }
+        let mut image = frame.crop_imm(x, y, w, h);
+        let r = before.logical;
+        if (r.width, r.height) != (w, h) {
+            image = image.resize_exact(r.width, r.height, image::imageops::FilterType::Triangle);
+        }
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut encoded, image::ImageFormat::Png)?;
+        Ok(WindowPixels::crop(
+            encoded.into_inner(),
+            "wlr_screencopy",
+            before.output.clone(),
+            before.revision,
+        ))
+    }
+
+    pub(crate) fn verified(record: &WindowRecord, layout: &LayoutSnapshot) -> Result<WindowPixels> {
+        let before = current(record, layout)?;
+        let source = crate::wayland::overlay::without_cursor(|| {
+            crate::wayland::named_output(&before.output, before.transform)
+        })?;
+        let live = LayoutSnapshot::current().map_err(|_| Refusal::Changed)?;
+        if live.revision != before.revision {
+            return Err(Refusal::Changed.into());
+        }
+        let after = current(record, &live)?;
+        checked_crop(&before, &after, &source)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::layout::{DesktopFrame, Provider as LayoutProvider};
+
+        fn sample() -> (LayoutSnapshot, WindowRecord) {
+            let rect = FrameOutput {
+                name: "left".into(),
+                x: -200,
+                y: 10,
+                width: 200,
+                height: 100,
+            };
+            let output = Output {
+                rect: rect.clone(),
+                mode: (400, 200),
+                transform: 0,
+                scale: 2.0,
+                powered: true,
+            };
+            let layout = LayoutSnapshot::new(
+                LayoutProvider::XdgOutput,
+                DesktopFrame {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
+                    outputs: vec![rect],
+                    scale: 2.0,
+                },
+                vec![output],
+            )
+            .unwrap();
+            let record = WindowRecord::new(
+                layout.generation,
+                Provider::Sway,
+                crate::x11::WindowInfo {
+                    xid: 5,
+                    pid: Some(std::process::id()),
+                    app_name: "app".into(),
+                    title: "t".into(),
+                    x: -150,
+                    y: 20,
+                    width: 70,
+                    height: 40,
+                    is_on_screen: true,
+                    z_index: None,
+                },
+            );
+            (layout, record)
+        }
+        fn refused<T: std::fmt::Debug>(result: Result<T>, reason: Refusal) {
+            assert_eq!(result.unwrap_err().downcast_ref::<Refusal>(), Some(&reason));
+        }
+        #[test]
+        fn sway_unknown_stacking_or_hidden_or_unplaced_cannot_supply_pixels() {
+            let (layout, mut target) = sample();
+            let mut sibling = target.clone();
+            sibling.key.id += 1;
+            refused(
+                plan(&target, &[sibling.clone()], &layout),
+                Refusal::Occluded,
+            );
+            target.info.z_index = Some(1);
+            sibling.info.z_index = Some(1);
+            refused(
+                plan(&target, &[sibling.clone()], &layout),
+                Refusal::Occluded,
+            );
+            sibling.info.z_index = Some(0);
+            assert!(plan(&target, &[sibling.clone()], &layout).is_ok());
+            sibling.info.z_index = None;
+            sibling.placement.as_mut().unwrap().x += 70;
+            assert!(plan(&target, &[sibling.clone()], &layout).is_ok());
+            sibling.placement = None;
+            refused(plan(&target, &[sibling], &layout), Refusal::Occluded);
+            target.info.is_on_screen = false;
+            refused(plan(&target, &[], &layout), Refusal::Identity);
+            target.info.is_on_screen = true;
+            target.provider = Provider::Wlr;
+            refused(plan(&target, &[], &layout), Refusal::Identity);
+        }
+
+        #[test]
+        fn spanning_mismatched_scale_transform_and_output_change_fail_closed() {
+            let (mut layout, mut target) = sample();
+            let proof = plan(&target, &[], &layout).unwrap();
+            let mut changed = proof.clone();
+            changed.revision[0] ^= 1;
+            refused(checked_crop(&proof, &changed, &[]), Refusal::Changed);
+            let bad = cua_driver_core::image_utils::encode_rgba_to_png(&[0; 4], 1, 1).unwrap();
+            refused(checked_crop(&proof, &proof, &bad), Refusal::Scale);
+            layout.outputs[0].transform = 1;
+            refused(plan(&target, &[], &layout), Refusal::Scale);
+            layout.outputs[0].mode = (200, 400);
+            assert!(plan(&target, &[], &layout).is_ok());
+            layout.outputs[0].scale = 1.0;
+            refused(plan(&target, &[], &layout), Refusal::Scale);
+            target.placement.as_mut().unwrap().x = -60;
+            refused(plan(&target, &[], &layout), Refusal::Spanning);
+        }
+
+        #[test]
+        fn scaled_crop_uses_only_pixels_owned_by_window_even_with_negative_origin() {
+            let (layout, target) = sample();
+            let proof = plan(&target, &[], &layout).unwrap();
+            assert_eq!(proof.pixels, (100, 20, 140, 80));
+            let mut rgba = image::RgbaImage::from_pixel(400, 200, image::Rgba([19, 0, 0, 255]));
+            for y in 20..100 {
+                for x in 100..240 {
+                    rgba.put_pixel(x, y, image::Rgba([0, 88, 0, 255]));
+                }
+            }
+            let png =
+                cua_driver_core::image_utils::encode_rgba_to_png(rgba.as_raw(), 400, 200).unwrap();
+            let image = checked_crop(&proof, &proof, &png)
+                .unwrap()
+                .image
+                .into_png()
+                .unwrap();
+            let crop = image::load_from_memory(&image).unwrap().into_rgba8();
+            assert_eq!(crop.dimensions(), (70, 40));
+            assert!(crop.pixels().all(|px| px.0 == [0, 88, 0, 255]));
+        }
+    }
+}
+
+mod projection {
+    //! Project both indexed and display-only rows into the actual delivered
+    //! pixels. Do not resolve a second window or query a new accessibility tree.
+
+    use super::CaptureMap;
+    use crate::atspi::{Grounding, LocalRect};
+    use crate::inventory::Provider;
+    use crate::layout::space::{CapturePx, Point, WindowLocal};
+    use cua_driver_contract::WindowObservation;
+    use serde_json::{json, Value};
+
+    type PixelRect = (i64, i64, i64, i64);
+    type Rect = (f64, f64, f64, f64);
+
+    struct Projection {
+        local_size: (u32, u32),
+        delivered: (u32, u32),
+    }
+
+    impl Projection {
+        fn project(&self, (x, y, w, h): Rect) -> Option<PixelRect> {
+            let (ow, oh) = self.local_size;
+            let (dw, dh) = self.delivered;
+            if [ow, oh, dw, dh].contains(&0)
+                || w <= 0.0
+                || h <= 0.0
+                || ![x, y, w, h].iter().all(|v| v.is_finite())
+            {
+                return None;
+            }
+            let sx = f64::from(dw) / f64::from(ow);
+            let sy = f64::from(dh) / f64::from(oh);
+            let local = Point::<WindowLocal, f64>::new(x, y);
+            let (x, y) = local.xy();
+            let (x, y) = Point::<CapturePx, f64>::new(x * sx, y * sy).xy();
+            let result = (
+                x.round() as i64,
+                y.round() as i64,
+                (w * sx).round() as i64,
+                (h * sy).round() as i64,
+            );
+            (result.2 > 0 && result.3 > 0).then_some(result)
+        }
+
+        fn local(&self, rect: &LocalRect) -> Option<PixelRect> {
+            let (x, y) = rect.origin.xy();
+            self.project((x.into(), y.into(), rect.size.0.into(), rect.size.1.into()))
+        }
+    }
+    fn annotate(entry: &mut Value, pixels: Option<PixelRect>) {
+        if let Some((x, y, w, h)) = pixels {
+            entry["screenshot_frame"] = json!({"x":x,"y":y,"w":w,"h":h});
+        }
+    }
+
+    impl CaptureMap {
+        pub(crate) fn project(
+            &self,
+            delivered: (u32, u32),
+            elements: &mut [Value],
+            observations: &[WindowObservation],
+            grounding: Option<&Grounding>,
+        ) -> Result<Vec<Option<PixelRect>>, &'static str> {
+            let basis = self.basis.ok_or("surface_identity_unproven")?;
+            let projection = Projection {
+                local_size: self.local_size,
+                delivered,
+            };
+            if basis.provider == Provider::X11 {
+                let (x, y) = self.origin.ok_or("window_geometry_unavailable")?;
+                return Ok(project_x11(&projection, (x, y), elements, observations));
+            }
+            let tree = grounding.ok_or("ambiguous_accessible_root")?;
+            if tree.basis != basis {
+                return Err("window_changed_during_walk");
+            }
+            for entry in elements {
+                let frame = entry["element_index"]
+                    .as_u64()
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| tree.elements.get(&index))
+                    .and_then(|rect| projection.local(rect));
+                annotate(entry, frame);
+            }
+            Ok((0..observations.len())
+                .map(|index| {
+                    tree.observations
+                        .get(&index)
+                        .and_then(|rect| projection.local(rect))
+                })
+                .collect())
+        }
+    }
+
+    fn project_x11(
+        projection: &Projection,
+        origin: (i32, i32),
+        elements: &mut [Value],
+        observations: &[WindowObservation],
+    ) -> Vec<Option<PixelRect>> {
+        let (ww, wh) = projection.local_size;
+        let window = (origin.0, origin.1, ww as i32, wh as i32);
+        let dip = dip_window_frame(window, elements);
+        let (root, (ox, oy), scale) = match dip {
+            Some((root, origin, scale)) => (Some(elements[root]["frame"].clone()), origin, scale),
+            None => (None, (f64::from(origin.0), f64::from(origin.1)), 1.0),
+        };
+        let local = |x: f64, y: f64, w: f64, h: f64| {
+            ((x - ox) * scale, (y - oy) * scale, w * scale, h * scale)
+        };
+        for entry in elements {
+            let f = &entry["frame"];
+            let pixels = if root.as_ref() == Some(f) {
+                Some((
+                    0,
+                    0,
+                    projection.delivered.0.into(),
+                    projection.delivered.1.into(),
+                ))
+            } else if let [Some(x), Some(y), Some(w), Some(h)] =
+                ["x", "y", "w", "h"].map(|key| f[key].as_f64())
+            {
+                projection.project(local(x, y, w, h))
+            } else {
+                None
+            };
+            annotate(entry, pixels);
+        }
+        // The screen units of display-only rows cannot be inferred from a
+        // different toolkit's device-independent root.
+        if dip.is_some() {
+            return Vec::new();
+        }
+        observations
+            .iter()
+            .map(|row| {
+                let f = row.frame.as_ref()?;
+                projection.project(local(f.x, f.y, f.w, f.h))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::atspi::Measured;
+        use crate::inventory::{Placement, WindowBasis, WindowKey};
+        use crate::session::ProcessInstance;
+
+        fn basis() -> WindowBasis {
+            WindowBasis {
+                key: WindowKey {
+                    generation: 7,
+                    id: 12,
+                },
+                owner: ProcessInstance {
+                    pid: 4,
+                    start_time: 10,
+                },
+                size: (400, 301),
+                content_offset: (0, 0),
+                provider: Provider::Niri,
+            }
+        }
+
+        #[test]
+        fn unplaced_and_placed_windows_have_same_local_pixels_but_only_placed_have_screen_bounds() {
+            let basis = basis();
+            for placement in [
+                None,
+                Some(Placement {
+                    x: -250,
+                    y: 10,
+                    width: 400,
+                    height: 301,
+                }),
+            ] {
+                let measured = Measured {
+                    actions: vec![(4, 40, 60, 8, 20)],
+                    ..Default::default()
+                }
+                .ground(basis, placement);
+                if placement.is_none() {
+                    assert!(measured.actions.is_empty())
+                } else {
+                    assert_eq!(measured.actions, vec![(4, -210, 70, 8, 20)])
+                }
+                let map = CaptureMap {
+                    basis: Some(basis),
+                    key: basis.key,
+                    native: None,
+                    origin: placement.map(|r| (r.x, r.y)),
+                    local_size: basis.size,
+                };
+                let mut elements = vec![json!({"element_index":4}), json!({"element_index":3})];
+                map.project((200, 151), &mut elements, &[], measured.local.as_ref())
+                    .unwrap();
+                assert_eq!(
+                    elements[0]["screenshot_frame"],
+                    json!({"x":20,"y":30,"w":4,"h":10})
+                );
+                assert!(elements[1].get("screenshot_frame").is_none());
+                assert!(elements[0].get("frame").is_none());
+            }
+        }
+
+        #[test]
+        fn equal_sizes_cannot_join_a_reused_pid_sibling_or_restarted_session() {
+            let basis = basis();
+            let measured = Measured {
+                actions: vec![(1, 2, 3, 4, 5)],
+                ..Default::default()
+            }
+            .ground(basis, None);
+            for change in 0..5 {
+                let mut changed = basis;
+                match change {
+                    0 => changed.owner.start_time += 1,
+                    1 => changed.key.id += 1,
+                    2 => changed.key.generation += 1,
+                    3 => changed.content_offset.0 += 1,
+                    _ => changed.size.1 += 1,
+                }
+                let map = CaptureMap {
+                    basis: Some(changed),
+                    key: changed.key,
+                    native: None,
+                    origin: None,
+                    local_size: changed.size,
+                };
+                let mut elements = vec![json!({"element_index":1})];
+                assert!(map
+                    .project((200, 151), &mut elements, &[], measured.local.as_ref())
+                    .is_err());
+                assert!(elements[0].get("screenshot_frame").is_none());
+            }
+        }
+    }
+    /// The window's top-level frame when its frames are in DIPs: its position in
+    /// `elements`, its origin, and the X11 pixels per DIP. Chromium under a device
+    /// scale reports AT-SPI extents in DIPs while its X11 window is in device
+    /// pixels, so its frame is the X11 window rectangle divided by that scale.
+    /// Only the shallowest top-level frames are windows; an application-wide tree
+    /// holds several, and one that matches the window in pixels means no scale.
+    fn dip_window_frame(
+        window: (i32, i32, i32, i32),
+        elements: &[Value],
+    ) -> Option<(usize, (f64, f64), f64)> {
+        let (wx, wy, ww, wh) = window;
+        let top_level_depth = |entry: &Value| {
+            let role = entry["role"].as_str()?.to_ascii_lowercase();
+            let top_level = matches!(role.as_str(), "frame" | "window" | "dialog");
+            (top_level && entry.get("frame").is_some())
+                .then(|| entry["depth"].as_u64())
+                .flatten()
+        };
+        let depth = elements.iter().filter_map(top_level_depth).min()?;
+        let window = [wx, wy, ww, wh].map(f64::from);
+        let fits: Vec<(usize, [f64; 4], f64)> = elements
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| top_level_depth(entry) == Some(depth))
+            .filter_map(|(index, entry)| {
+                let frame = &entry["frame"];
+                let [x, y, w, h] = ["x", "y", "w", "h"].map(|key| frame[key].as_f64());
+                let frame = [x?, y?, w?, h?];
+                Some((index, frame, fitting_scale(frame, window)?))
+            })
+            .collect();
+        if fits.iter().any(|(_, _, scale)| *scale == 1.0) {
+            return None;
+        }
+        // Of several DIP frames, the one closest to the window is its own.
+        let miss = |frame: &[f64; 4], scale: f64| -> f64 {
+            frame
+                .iter()
+                .zip(window)
+                .map(|(f, w)| (f * scale - w).abs())
+                .sum()
+        };
+        fits.into_iter()
+            .min_by(|a, b| miss(&a.1, a.2).total_cmp(&miss(&b.1, b.2)))
+            .map(|(index, frame, scale)| (index, (frame[0], frame[1]), scale))
+    }
+
+    /// The X11 pixels per frame unit, at least 1, that map `frame` onto `window`
+    /// as `[x, y, w, h]`, or `None` when no scale does. Frames are whole units, so
+    /// each value may miss by up to one unit: `|f * scale - w| <= scale`. 1 when
+    /// it fits; otherwise the width ratio, held inside what every value allows.
+    fn fitting_scale(frame: [f64; 4], window: [f64; 4]) -> Option<f64> {
+        let (mut low, mut high) = (1.0_f64, f64::INFINITY);
+        for (f, w) in frame.into_iter().zip(window) {
+            if f * w < 0.0 {
+                return None;
+            }
+            let (f, w) = (f.abs(), w.abs());
+            low = low.max(w / (f + 1.0));
+            if f > 1.0 {
+                high = high.min(w / (f - 1.0));
+            }
+        }
+        if low > high || frame[2] <= 0.0 || frame[3] <= 0.0 {
+            return None;
+        }
+        Some(if low == 1.0 {
+            1.0
+        } else {
+            (window[2] / frame[2]).clamp(low, high)
+        })
+    }
+
+    #[cfg(test)]
+    mod x11_screenshot_frame_tests {
+        use super::{project_x11, Projection};
+        use serde_json::json;
+
+        fn frames(
+            window: (i32, i32, i32, i32),
+            elements: Vec<serde_json::Value>,
+        ) -> Vec<serde_json::Value> {
+            let delivered = (window.2 as u32, window.3 as u32);
+            let mut elements = elements;
+            project_x11(
+                &Projection {
+                    local_size: delivered,
+                    delivered,
+                },
+                (window.0, window.1),
+                &mut elements,
+                &[],
+            );
+            elements
+                .into_iter()
+                .map(|entry| entry["screenshot_frame"].clone())
+                .collect()
+        }
+
+        // #6935: Electron at device scale 2 on X11, its window at (1040,440)
+        // with a 1840x1360 native capture.
+        #[test]
+        fn dip_frames_map_onto_the_device_pixel_capture() {
+            let elements = vec![
+                json!({"role": "frame", "depth": 0, "frame": {"x": 520, "y": 220, "w": 920, "h": 680}}),
+                json!({"role": "push button", "depth": 1, "frame": {"x": 1390, "y": 220, "w": 50, "h": 30}}),
+            ];
+            assert_eq!(
+                frames((1040, 440, 1840, 1360), elements),
+                vec![
+                    json!({"x": 0, "y": 0, "w": 1840, "h": 1360}),
+                    json!({"x": 1740, "y": 0, "w": 100, "h": 60}),
+                ]
+            );
+        }
+
+        #[test]
+        fn pixel_frames_keep_the_window_origin() {
+            let elements = vec![
+                json!({"role": "frame", "depth": 0, "frame": {"x": 520, "y": 220, "w": 920, "h": 680}}),
+                json!({"role": "push button", "depth": 1, "frame": {"x": 1390, "y": 220, "w": 50, "h": 30}}),
+            ];
+            assert_eq!(
+                frames((520, 220, 920, 680), elements),
+                vec![
+                    json!({"x": 0, "y": 0, "w": 920, "h": 680}),
+                    json!({"x": 870, "y": 0, "w": 50, "h": 30}),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_smaller_frame_elsewhere_is_not_a_device_scale() {
+            // A dialog half the window's size that does not sit at half its
+            // origin belongs to another window, not a scaled copy of this one.
+            let elements = vec![
+                json!({"role": "dialog", "depth": 0, "frame": {"x": 700, "y": 400, "w": 460, "h": 340}}),
+                json!({"role": "push button", "depth": 1, "frame": {"x": 720, "y": 420, "w": 50, "h": 30}}),
+            ];
+            assert_eq!(
+                frames((520, 220, 920, 680), elements)[1],
+                json!({"x": 200, "y": 200, "w": 50, "h": 30})
+            );
+        }
+
+        #[test]
+        fn only_the_window_s_own_frame_shows_a_device_scale() {
+            // The window's frame matches its X11 rectangle; a half-size dialog
+            // at its origin is not this window's frame in DIPs.
+            let elements = vec![
+                json!({"role": "frame", "depth": 0, "frame": {"x": 0, "y": 0, "w": 1920, "h": 1080}}),
+                json!({"role": "dialog", "depth": 1, "frame": {"x": 0, "y": 0, "w": 960, "h": 540}}),
+            ];
+            assert_eq!(
+                frames((0, 0, 1920, 1080), elements.clone())[0],
+                json!({"x": 0, "y": 0, "w": 1920, "h": 1080})
+            );
+            // Element order does not pick the window frame.
+            let other_window_first = elements.into_iter().rev().collect();
+            assert_eq!(
+                frames((0, 0, 1920, 1080), other_window_first)[1],
+                json!({"x": 0, "y": 0, "w": 1920, "h": 1080})
+            );
+        }
+
+        #[test]
+        fn a_nested_dialog_is_not_a_window_frame() {
+            let elements = vec![
+                json!({"role": "frame", "depth": 0, "frame": {"x": 0, "y": 0, "w": 1280, "h": 720}}),
+                json!({"role": "dialog", "depth": 1, "frame": {"x": 0, "y": 0, "w": 1920, "h": 1080}}),
+            ];
+            assert_eq!(
+                frames((0, 0, 2560, 1440), elements)[0],
+                json!({"x": 0, "y": 0, "w": 2560, "h": 1440})
+            );
+        }
+
+        #[test]
+        fn the_dip_root_spans_the_capture_despite_rounding() {
+            let elements = vec![
+                json!({"role": "frame", "depth": 0, "frame": {"x": 520, "y": 220, "w": 920, "h": 680}}),
+            ];
+            assert_eq!(
+                frames((1040, 440, 1840, 1361), elements)[0],
+                json!({"x": 0, "y": 0, "w": 1840, "h": 1361})
+            );
+        }
+
+        #[test]
+        fn an_odd_dip_width_still_fits_a_far_origin() {
+            // 801 pixels are 400.5 DIPs, reported as 401.
+            let elements = vec![
+                json!({"role": "frame", "depth": 0, "frame": {"x": 960, "y": 220, "w": 401, "h": 300}}),
+            ];
+            assert_eq!(
+                frames((1920, 440, 801, 600), elements)[0],
+                json!({"x": 0, "y": 0, "w": 801, "h": 600})
+            );
+        }
+
+        #[test]
+        fn the_closest_dip_frame_is_the_window_s() {
+            let elements = vec![
+                json!({"role": "frame", "depth": 0, "frame": {"x": 961, "y": 220, "w": 401, "h": 300}}),
+                json!({"role": "frame", "depth": 0, "frame": {"x": 960, "y": 220, "w": 400, "h": 300}}),
+            ];
+            assert_eq!(
+                frames((1920, 440, 800, 600), elements)[1],
+                json!({"x": 0, "y": 0, "w": 800, "h": 600})
+            );
+        }
+
+        #[test]
+        fn identical_window_frames_both_span_the_capture() {
+            // Two maximized windows on an odd-height work area: 1055 pixels are
+            // 527.5 DIPs, reported as 528.
+            let root = json!({"x": 0, "y": 0, "w": 960, "h": 528});
+            let elements = vec![
+                json!({"role": "frame", "depth": 0, "frame": root}),
+                json!({"role": "frame", "depth": 0, "frame": root}),
+            ];
+            let capture = json!({"x": 0, "y": 0, "w": 1920, "h": 1055});
+            assert_eq!(
+                frames((0, 0, 1920, 1055), elements),
+                vec![capture.clone(), capture]
+            );
+        }
+
+        #[test]
+        fn an_application_wide_tree_finds_the_scaled_window_frame() {
+            // Two DPR-2 windows: the walk could not scope DIP extents to the
+            // X11 window, so it offers both frames.
+            let elements = vec![
+                json!({"role": "frame", "depth": 0, "frame": {"x": 0, "y": 0, "w": 400, "h": 300}}),
+                json!({"role": "frame", "depth": 0, "frame": {"x": 520, "y": 220, "w": 920, "h": 680}}),
+            ];
+            assert_eq!(
+                frames((1040, 440, 1840, 1360), elements)[1],
+                json!({"x": 0, "y": 0, "w": 1840, "h": 1360})
+            );
+        }
+
+        #[test]
+        fn an_odd_pixel_origin_maps_the_frame_to_the_capture_origin() {
+            let elements = vec![
+                json!({"role": "frame", "depth": 0, "frame": {"x": 520, "y": 220, "w": 920, "h": 680}}),
+            ];
+            assert_eq!(
+                frames((1041, 441, 1840, 1360), elements)[0],
+                json!({"x": 0, "y": 0, "w": 1840, "h": 1360})
+            );
+        }
     }
 }

@@ -379,7 +379,7 @@ const UNASKED: &str = "the Wayland output registry could not be read";
 pub(crate) fn layout(kind: Compositor) -> anyhow::Result<LayoutSnapshot> {
     let cap = std::time::Duration::from_secs(2);
     let deadline = crate::interaction::operation_deadline(cap);
-    let conn = super::compositor_peer::wayland_connection_with_timeout(
+    let conn = crate::session::wayland_connection_with_timeout(
         deadline.saturating_duration_since(std::time::Instant::now()),
     )?;
     let (observed, outputs) = query_on(&conn, deadline)?;

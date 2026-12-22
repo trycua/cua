@@ -135,7 +135,12 @@ impl Tool for MouseButtonDownTool {
 
         let xi = x as i32;
         let yi = y as i32;
-        let is_wl = crate::session::is_wayland();
+        let plan = crate::interaction::Planned::new(
+            crate::interaction::Gesture::Hold,
+            crate::input::delivery::DeliveryMode::from_args(&args),
+        )
+        .admit();
+        let is_wl = plan.is_native();
         // Native Wayland: route through the persistent virtual-pointer module
         // so the held button survives across tool calls; the X11 path keeps
         // the existing input::send_button_down behaviour.
@@ -154,9 +159,17 @@ impl Tool for MouseButtonDownTool {
                 y,
             };
             spawn_blocking_bounded("mouse_button_down", foreground_budget(0), move || {
-                crate::wayland::persistent_vptr::press(&cid, xid, aimed, button, || {
-                    state.mouse_hold.lock().unwrap().insert(cid.clone(), hold);
-                })
+                let press = || {
+                    crate::wayland::persistent_vptr::press(&cid, xid, aimed, button, || {
+                        state.mouse_hold.lock().unwrap().insert(cid.clone(), hold);
+                    })
+                };
+                if plan.delivery().is_foreground() {
+                    plan.foreground(pid, xid, press)
+                } else {
+                    aimed.holds()?;
+                    press()
+                }
             })
             .await
         } else {

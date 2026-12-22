@@ -297,7 +297,13 @@ pub fn focused(deadline: Instant) -> Result<Option<(u32, u64)>> {
 
 /// Focus exact container `id` of `pid` and read the focus back by
 /// `deadline`.
-pub fn focus(pid: u32, id: u64, deadline: Instant) -> Result<()> {
+pub(crate) fn focus(
+    permit: &crate::interaction::ForegroundPermit,
+    pid: u32,
+    id: u64,
+    deadline: Instant,
+) -> Result<()> {
+    permit.check()?;
     let command = format!("[con_id={id}] focus");
     request(RUN_COMMAND, command.as_bytes(), deadline)
         .and_then(|reply| command_outcome(&command, &reply))

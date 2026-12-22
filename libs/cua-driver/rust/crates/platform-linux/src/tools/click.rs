@@ -19,18 +19,15 @@ use super::impl_::{
     coordinate_frame_schema, desktop_click_awaits_cursor_arrival, desktop_frame_requested,
     desktop_frame_unmapped, desktop_input_space, desktop_to_window_local, element_is_menu_role,
     element_needs_real_click, element_screen_center, emit_cursor_hook, foreground_budget,
-    foreground_hyprland_action, foreground_hyprland_refusal, foreground_structured,
-    hyprland_foreground, input_error_result, isolated_hyprland_action,
-    isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, keys_refused_for_focused_app_while_action_runs,
-    keys_refused_while_action_runs, named_session_cursor_key, non_ax_escalation,
-    note_action_still_running, parse_mouse_button, prepare_desktop_click_cursor,
+    foreground_hyprland_refusal, foreground_structured, input_error_result,
+    isolated_hyprland_refusal, keys_refused_for_focused_app_while_action_runs,
+    keys_refused_while_action_runs, non_ax_escalation, note_action_still_running,
+    parse_mouse_button, plugin_action, plugin_refusal, prepare_desktop_click_cursor,
     prove_token_element, push_evidence, refuse_if_disabled, require_point_args, resolve_cursor_key,
     resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
-    screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
-    synthetic_pointer_is_dropped, unavailable_chromium_background,
-    unavailable_wayland_focused_input_background, window_local_to_screen,
-    window_scope_unproven_refusal, with_pixel_points, x11_background_click,
+    screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
+    unavailable_chromium_background, unavailable_wayland_focused_input_background,
+    window_local_to_screen, window_scope_unproven_refusal, with_pixel_points, x11_background_click,
     x11_pixel_click_no_focus_steal, CoordinateContext, PointerRoute, ToolState,
 };
 
@@ -655,6 +652,7 @@ impl ClickTool {
     #[allow(clippy::too_many_arguments)]
     async fn foreground_element_click(
         &self,
+        plan: crate::interaction::Admitted,
         cursor_id: &str,
         pid: u32,
         idx: usize,
@@ -747,20 +745,15 @@ impl ClickTool {
                     move || {
                         let modifier_refs: Vec<&str> =
                             modifier_owned.iter().map(String::as_str).collect();
-                        crate::interaction::with_x11_foreground(
-                            xid,
-                            crate::input::ForegroundOptions::pointer(),
-                            crate::interaction::session_policy().click,
-                            || {
-                                crate::input::send_click_xtest_desktop_with_modifiers(
-                                    sx.round() as i32,
-                                    sy.round() as i32,
-                                    button,
-                                    count,
-                                    &modifier_refs,
-                                )
-                            },
-                        )
+                        plan.x11(xid, crate::input::ForegroundOptions::pointer(), || {
+                            crate::input::send_click_xtest_desktop_with_modifiers(
+                                sx.round() as i32,
+                                sy.round() as i32,
+                                button,
+                                count,
+                                &modifier_refs,
+                            )
+                        })
                     },
                 )
                 .await;
@@ -843,12 +836,9 @@ impl ClickTool {
                     "foreground element action",
                     foreground_budget(0),
                     move || {
-                        crate::interaction::with_x11_foreground(
-                            xid,
-                            crate::input::ForegroundOptions::pointer(),
-                            crate::interaction::session_policy().click,
-                            || crate::atspi::perform_action_observed(&observed_for_ax),
-                        )
+                        plan.x11(xid, crate::input::ForegroundOptions::pointer(), || {
+                            crate::atspi::perform_action_observed(&observed_for_ax)
+                        })
                     },
                 )
                 .await;
@@ -1242,23 +1232,24 @@ impl Tool for ClickTool {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+        let count = click_train(args.u64_or("count", 1));
+        let button = match parse_window_click_button(&args) {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        let plan = crate::interaction::Planned::new(
+            crate::interaction::Gesture::Click { button, count },
+            crate::input::delivery::DeliveryMode::from_args(&args),
+        )
+        .admit();
+        let delivery = plan.delivery();
+        let isolated_background = plan.isolated();
         // A foreground click presses its modifiers as real keys.
         if delivery.is_foreground() && !modifiers.is_empty() {
             if let Some(refusal) = keys_refused_while_action_runs(pid, 0).await {
                 return refusal;
             }
         }
-        let count = click_train(args.u64_or("count", 1));
-        let isolated_background = isolated_hyprland_background(delivery);
-        let button = match parse_window_click_button(&args) {
-            Ok(button) => button,
-            Err(error) => return error,
-        };
-
-        // Surface 6: element_token / element_index precedence resolution.
-        // We resolve before the legacy `opt_u64("element_index")` branch
-        // so a token-only call (no integer arg) still takes the element path.
         let capture_id_arg = args.opt_str("capture_id");
         let window_id_arg = args.opt_u64("window_id");
         let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
@@ -1338,13 +1329,10 @@ impl Tool for ClickTool {
             // window and XTest-click the element's screen centre. No AT-SPI
             // action, no second tree walk. Element bounds come from the
             // (bounded) placement above.
-            if delivery.is_foreground()
-                && !crate::session::is_wayland()
-                && !hyprland_foreground(delivery)
-            {
+            if delivery.is_foreground() && !plan.is_native() {
                 return self
                     .foreground_element_click(
-                        &cursor_id, pid, idx, &observed, xid_hint, placement, button, count,
+                        plan, &cursor_id, pid, idx, &observed, xid_hint, placement, button, count,
                         &modifiers,
                     )
                     .await;
@@ -1371,7 +1359,7 @@ impl Tool for ClickTool {
             // that route before applying its background synthetic-input gate.
             // Plain Hyprland foreground clicks also retain semantic activation
             // for offscreen controls; other pointer gestures need raw input.
-            let foreground_hyprland = hyprland_foreground(delivery);
+            let foreground_hyprland = plan.plugin_foreground();
             if foreground_hyprland && window_id_resolved.is_none() {
                 return foreground_hyprland_refusal(
                     "an exact window_id or window-bound element token is required",
@@ -1394,7 +1382,7 @@ impl Tool for ClickTool {
             // same rule the foreground route applies), so those keep the
             // action route.
             let real_pointer = !delivery.is_foreground()
-                && !crate::session::is_wayland()
+                && !plan.is_native()
                 && crate::input::real_pointer_input_available();
             let menu_entry_on_screen = real_pointer && element_is_menu_role(&observed.role) && {
                 // A bounded D-Bus round-trip: off the runtime thread.
@@ -1410,7 +1398,7 @@ impl Tool for ClickTool {
             // background click that gives it focus: refuse instead of firing
             // an AT-SPI action whose effect is not a click.
             if !delivery.is_foreground()
-                && !crate::session::is_wayland()
+                && !plan.is_native()
                 && needs_real_click
                 && !crate::input::real_pointer_input_available()
             {
@@ -1509,12 +1497,13 @@ impl Tool for ClickTool {
                     }
                 }
             }
-            if foreground_hyprland {
+            if plan.plugin() {
                 if !modifiers.is_empty() {
-                    return foreground_hyprland_refusal("modified clicks are unsupported");
+                    return plugin_refusal(plan, "modified clicks are unsupported");
                 }
                 let Some(xid) = window_id_resolved else {
-                    return foreground_hyprland_refusal(
+                    return plugin_refusal(
+                        plan,
                         "an exact window_id or window-bound element token is required",
                     );
                 };
@@ -1525,12 +1514,11 @@ impl Tool for ClickTool {
                 let (x, y) = match point {
                     Ok(Ok((_, x, y))) => (x, y),
                     _ => {
-                        return foreground_hyprland_refusal(
-                            "could not resolve exact element coordinates",
-                        )
+                        return plugin_refusal(plan, "could not resolve exact element coordinates")
                     }
                 };
-                return foreground_hyprland_action(
+                return plugin_action(
+                    plan,
                     &args,
                     pid,
                     xid,
@@ -1543,47 +1531,10 @@ impl Tool for ClickTool {
                 )
                 .await;
             }
-            if isolated_background {
-                if !modifiers.is_empty() {
-                    return isolated_hyprland_refusal(
-                        "modified element clicks are unavailable on native Wayland: \
-                         isolated input does not carry pointer modifier state",
-                    );
-                }
-                let Some(exact_xid) = window_id_resolved else {
-                    return isolated_hyprland_refusal(
-                        "an exact window_id or window-bound element token is required",
-                    );
-                };
-                let owner = named_session_cursor_key(&args);
-                let (_cancellation, dispatch) =
-                    match spawn_isolated_hyprland(&args, move |cancellation| {
-                        let (_, x, y) = resolve_element_local_coords(pid, &token, Some(exact_xid))?;
-                        crate::wayland::hyprland_input::execute(
-                            owner,
-                            pid,
-                            exact_xid,
-                            crate::wayland::hyprland_input::Action::Click {
-                                x,
-                                y,
-                                button: u32::from(button),
-                                count,
-                            },
-                            cancellation,
-                        )
-                    }) {
-                        Ok(dispatch) => dispatch,
-                        Err(refusal) => return refusal,
-                    };
-                return match dispatch.await {
-                    Ok(result) => isolated_hyprland_result(result),
-                    Err(error) => isolated_hyprland_task_error(error, false),
-                };
-            }
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
             }
-            if crate::session::is_wayland() {
+            if plan.is_native() {
                 if !modifiers.is_empty() {
                     return input_error_result(anyhow::anyhow!(
                         "modified element clicks are unavailable on native Wayland: the pointer route cannot carry keyboard modifier state"
@@ -1617,20 +1568,15 @@ impl Tool for ClickTool {
                     if delivery.is_foreground() {
                         let (_, sx, sy) = placement
                             .ok_or_else(|| anyhow::anyhow!("element screen bounds unavailable"))?;
-                        crate::interaction::with_x11_foreground(
-                            xid2,
-                            crate::input::ForegroundOptions::pointer(),
-                            crate::interaction::session_policy().click,
-                            || {
-                                crate::input::send_click_xtest_desktop_with_modifiers(
-                                    sx.round() as i32,
-                                    sy.round() as i32,
-                                    button,
-                                    count,
-                                    &modifier_refs,
-                                )
-                            },
-                        )
+                        plan.x11(xid2, crate::input::ForegroundOptions::pointer(), || {
+                            crate::input::send_click_xtest_desktop_with_modifiers(
+                                sx.round() as i32,
+                                sy.round() as i32,
+                                button,
+                                count,
+                                &modifier_refs,
+                            )
+                        })
                         .map(|((), report)| PointerRoute::Foreground {
                             menu_open: report.menu_open,
                         })
@@ -1695,7 +1641,7 @@ impl Tool for ClickTool {
             .then(|| unavailable_chromium_background(pid, delivery))
             .flatten()
         {
-            Some(refusal) if crate::session::is_wayland() || !plain_left => return refusal,
+            Some(refusal) if plan.is_native() || !plain_left => return refusal,
             refusal => refusal.is_some(),
         };
 
@@ -1808,7 +1754,7 @@ impl Tool for ClickTool {
         // Resolve the screen point the cursor glides to. Tool coordinates are
         // always window-local screenshot pixels; native Wayland translates
         // through compositor/AT-SPI geometry while X11 uses XTranslateCoordinates.
-        let wayland_output_point = if crate::session::is_wayland() {
+        let wayland_output_point = if plan.is_native() {
             match crate::layout::space::Aimed::window(xid, x.round() as i32, y.round() as i32) {
                 Ok(point) => Some(point),
                 Err(error) => return input_error_result(error),
@@ -1832,33 +1778,14 @@ impl Tool for ClickTool {
         let (xi, yi) = (x as i32, y as i32);
         let pixel_screen_point =
             glide_target.map(|(sx, sy)| (sx.round() as i32, sy.round() as i32));
-        if hyprland_foreground(delivery) {
+        if plan.plugin() {
             if !modifiers.is_empty() {
-                return foreground_hyprland_refusal("modified clicks are unsupported");
+                return plugin_refusal(plan, "modified clicks are unsupported");
             }
             if window_id_resolved.is_none() {
-                return foreground_hyprland_refusal("an exact window_id is required");
+                return plugin_refusal(plan, "an exact window_id is required");
             }
-            return foreground_hyprland_action(
-                &args,
-                pid,
-                xid,
-                crate::wayland::hyprland_input::Action::Click {
-                    x,
-                    y,
-                    button: u32::from(button),
-                    count,
-                },
-            )
-            .await;
-        }
-        if isolated_background {
-            if !modifiers.is_empty() {
-                return isolated_hyprland_refusal(
-                    "modified clicks are unsupported by isolated input",
-                );
-            }
-            if button == 1 && count == 1 {
+            if isolated_background && button == 1 && count == 1 {
                 let Some(aimed) = wayland_output_point else {
                     return isolated_hyprland_refusal("missing exact placement");
                 };
@@ -1886,7 +1813,8 @@ impl Tool for ClickTool {
                     _ => {}
                 }
             }
-            return isolated_hyprland_action(
+            return plugin_action(
+                plan,
                 &args,
                 pid,
                 xid,
@@ -1934,7 +1862,7 @@ impl Tool for ClickTool {
                         _ => {}
                     }
                 }
-                if crate::wayland::is_inject_mode() {
+                if plan.injected() {
                     crate::wayland::inject_click(pid, xid, x, y, count as u32, button)?;
                     return Ok(("wayland_cua_compositor", None, None, None));
                 }
@@ -1944,7 +1872,7 @@ impl Tool for ClickTool {
                 // Native Wayland: focus+raise the target toplevel
                 // (foreign-toplevel `activate`), then drive `count` virtual-pointer
                 // button events. Wayland injection routes to the compositor focus.
-                crate::interaction::with_target_foreground(pid, xid, crate::interaction::session_policy().click, || {
+                plan.foreground(pid, xid, || {
                     crate::wayland::click_focused(aimed, count as u32, button)
                 })?;
                 return Ok(("wayland_activate", None, None, None));
@@ -2025,10 +1953,9 @@ impl Tool for ClickTool {
                 Ok(("x11_pixel", None))
             };
             if delivery.is_foreground() {
-                crate::interaction::with_x11_foreground(
+                plan.x11(
                     xid,
                     crate::input::ForegroundOptions::pointer(),
-                    crate::interaction::session_policy().click,
                     || inject(true),
                 )
                 .map(|((path, route), report)| (path, Some(report), route, None))

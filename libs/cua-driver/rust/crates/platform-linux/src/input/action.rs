@@ -181,7 +181,7 @@ pub fn admit<T>(send: impl FnOnce() -> T) -> Result<T> {
 
 /// Changing focus is subject to cancellation too, but does not count as
 /// native input or require the as-yet-unconfirmed target proof.
-pub(super) fn activate<T>(send: impl FnOnce() -> T) -> Result<T> {
+pub(crate) fn activate<T>(send: impl FnOnce() -> T) -> Result<T> {
     match current() {
         Some(action) => action.queue(send),
         None => {

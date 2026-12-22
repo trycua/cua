@@ -14,12 +14,11 @@ use std::sync::Arc;
 use super::impl_::{
     background_key_route, coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
     focus_hyprland_foreground, focus_nested_inject_target, foreground_budget,
-    foreground_hyprland_action, foreground_hyprland_key, foreground_hyprland_refusal,
-    hyprland_foreground, inject_terminal_input, input_error_result, invalid_pointer_arguments,
-    isolated_hyprland_action, isolated_hyprland_background, isolated_hyprland_refusal,
-    key_route_result, keys_refused_for_focused_app_while_action_runs,
-    keys_refused_while_action_runs, position_named_session_keyboard_cursor, prove_token_element,
-    resolve_cursor_key, spawn_blocking_bounded, split_key_combo, stale_observed_element,
+    foreground_hyprland_key, foreground_hyprland_refusal, inject_terminal_input,
+    input_error_result, invalid_pointer_arguments, isolated_hyprland_refusal, key_route_result,
+    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs, plugin_action,
+    position_named_session_keyboard_cursor, prove_token_element, resolve_cursor_key,
+    spawn_blocking_bounded, split_key_combo, stale_observed_element,
     unavailable_chromium_background, unavailable_gtk_keyboard_background,
     unavailable_qt_shortcut_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_keyboard_background, wm_chord_background, KeyRoute, ToolState,
@@ -237,8 +236,13 @@ impl Tool for PressKeyTool {
         // Reuses click's translation + delivery_mode; after it, deliver via the plain
         // background path (the focus-click already handled fronting when fg). Pass x,y
         // (no element_token) for Chromium/Electron surfaces the AX path can't focus.
-        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
-        if isolated_hyprland_background(delivery) {
+        let plan = crate::interaction::Planned::new(
+            crate::interaction::Gesture::Key,
+            crate::input::delivery::DeliveryMode::from_args(&args),
+        )
+        .admit();
+        let delivery = plan.delivery();
+        if plan.isolated() {
             if xid_opt.is_none() {
                 return isolated_hyprland_refusal(
                     "an exact window_id is required for isolated keys",
@@ -254,7 +258,8 @@ impl Tool for PressKeyTool {
             }
             position_named_session_keyboard_cursor(&self.state, &args, pid, xid, None, None, false)
                 .await;
-            return isolated_hyprland_action(
+            return plugin_action(
+                plan,
                 &args,
                 pid,
                 xid,
@@ -299,7 +304,7 @@ impl Tool for PressKeyTool {
             );
         }
 
-        if hyprland_foreground(delivery) {
+        if plan.plugin_foreground() {
             if xid_opt.is_none() {
                 return foreground_hyprland_refusal("an exact window_id is required");
             }
@@ -307,9 +312,16 @@ impl Tool for PressKeyTool {
                 Ok(action) => action,
                 Err(error) => return error,
             };
-            if let Err(error) =
-                focus_hyprland_foreground(&self.state, &args, pid, xid, token.clone(), px.zip(py))
-                    .await
+            if let Err(error) = focus_hyprland_foreground(
+                plan,
+                &self.state,
+                &args,
+                pid,
+                xid,
+                token.clone(),
+                px.zip(py),
+            )
+            .await
             {
                 return error;
             }
@@ -325,7 +337,7 @@ impl Tool for PressKeyTool {
                 )
                 .await;
             }
-            return foreground_hyprland_action(&args, pid, xid, action).await;
+            return plugin_action(plan, &args, pid, xid, action).await;
         }
 
         position_named_session_keyboard_cursor(
@@ -341,7 +353,7 @@ impl Tool for PressKeyTool {
 
         // Nested cua-compositor addresses the owning Wayland client directly.
         // Preserve legacy modifiers by promoting the request to a chord.
-        if crate::wayland::is_inject_mode() {
+        if plan.injected() {
             if let Err(error) =
                 focus_nested_inject_target(&self.state, &args, pid, xid, token.clone(), px.zip(py))
                     .await
@@ -398,30 +410,25 @@ impl Tool for PressKeyTool {
         // `wayland::press_key` carries no modifier list, so a modified request has
         // to become a chord here — otherwise the modifiers are dropped and the
         // bare key is typed as a character (Ctrl+S inserts a literal "s").
-        if crate::session::is_wayland() {
+        if plan.is_native() {
             let key_w = key.clone();
             let chord = press_key_chord(&mods, &key);
             let element = token.clone();
             let result = spawn_blocking_bounded("press_key", foreground_budget(1), move || {
-                crate::interaction::with_target_foreground(
-                    pid,
-                    xid,
-                    crate::interaction::session_policy().key,
-                    || {
-                        if let Some(element) = &element {
-                            if !crate::atspi::focus_token(pid, element)? {
-                                anyhow::bail!(
-                                    "AT-SPI Component.GrabFocus returned false for element {}",
-                                    element.index
-                                );
-                            }
+                plan.foreground(pid, xid, || {
+                    if let Some(element) = &element {
+                        if !crate::atspi::focus_token(pid, element)? {
+                            anyhow::bail!(
+                                "AT-SPI Component.GrabFocus returned false for element {}",
+                                element.index
+                            );
                         }
-                        match chord {
-                            Some(keys) => crate::wayland::hotkey_focused(&keys),
-                            None => crate::wayland::press_key_focused(&key_w),
-                        }
-                    },
-                )
+                    }
+                    match chord {
+                        Some(keys) => crate::wayland::hotkey_focused(&keys),
+                        None => crate::wayland::press_key_focused(&key_w),
+                    }
+                })
             })
             .await;
             return match result {
@@ -489,13 +496,11 @@ impl Tool for PressKeyTool {
                 // events through the XI2 virtual master keyboard (no focus steal),
                 // else direct XSendEvent for apps that accept it.
                 if deliver_fg {
-                    return crate::interaction::with_x11_foreground(
-                        xid,
-                        crate::input::ForegroundOptions::keyboard(),
-                        crate::interaction::session_policy().key,
-                        || crate::input::send_key_xtest(&key_for_task, &m),
-                    )
-                    .map(|((), report)| KeyRoute::Foreground(report));
+                    return plan
+                        .x11(xid, crate::input::ForegroundOptions::keyboard(), || {
+                            crate::input::send_key_xtest(&key_for_task, &m)
+                        })
+                        .map(|((), report)| KeyRoute::Foreground(report));
                 }
                 background_key_route(
                     &cursor_id,

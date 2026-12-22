@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::input::{FocusGuardReport, ForegroundOptions, ForegroundReport};
-use crate::session::{Backend, Compositor};
+use crate::session::Compositor;
 
 pub mod facts;
 pub mod policy;
@@ -22,6 +22,270 @@ pub mod policy;
 use cua_driver_core::action_record::{ActionExecutionRecord, ActionTransport, ActualDelivery};
 use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
+
+use cua_driver_core::delivery::DeliveryMode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gesture {
+    Click { button: u8, count: usize },
+    Drag,
+    Scroll,
+    Key,
+    Text,
+    SetValue,
+    InvokeMenu,
+    BringToFront,
+    Setup,
+    Hold,
+    Hover,
+}
+
+/// Plan with facts from a single runtime generation. The planner itself
+/// performs no I/O and never grants focus as an error-recovery step.
+#[derive(Clone, Copy)]
+struct InputFacts {
+    generation: u64,
+    native: Option<Compositor>,
+    proven: bool,
+    isolated: bool,
+    brief: bool,
+}
+
+impl InputFacts {
+    fn read() -> Self {
+        let session = crate::session::current();
+        Self {
+            generation: session.generation,
+            native: session.native(),
+            proven: session.unproven().is_none(),
+            isolated: session.native() == Some(Compositor::Hyprland)
+                && crate::wayland::hyprland_input::enabled(),
+            brief: cua_driver_core::delivery::brief_foreground_allowed(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowInputRoute {
+    Semantic,
+    X11Background,
+    X11Foreground,
+    HyprlandIsolated,
+    HyprlandForeground,
+    CuaInject,
+    SharedForeground,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ForegroundPermit {
+    generation: u64,
+    gesture: Gesture,
+}
+impl ForegroundPermit {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            generation: crate::session::current().generation,
+            gesture: Gesture::Key,
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        let runtime = crate::session::runtime();
+        anyhow::ensure!(
+            runtime.session.generation == self.generation,
+            "window_identity_stale: desktop changed before activation"
+        );
+        runtime.admit_input()
+    }
+    fn restore(&self) -> RestoreMode {
+        let policy = session_policy();
+        match self.gesture {
+            Gesture::Text => policy.typing,
+            Gesture::Key => policy.key,
+            Gesture::Click { button: 3, .. } | Gesture::SetValue => policy.menu,
+            Gesture::Click { count: 1, .. } => policy.click,
+            Gesture::Click { .. } | Gesture::Drag | Gesture::Scroll => policy.gesture,
+            Gesture::Setup => policy.setup,
+            Gesture::InvokeMenu => RestoreMode::RestorePrevious,
+            Gesture::BringToFront | Gesture::Hold | Gesture::Hover => RestoreMode::LeaveFocused,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Admission {
+    Background,
+    Foreground(ForegroundPermit),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Planned {
+    gesture: Gesture,
+    delivery: DeliveryMode,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Admitted {
+    pub(crate) route: WindowInputRoute,
+    requested: DeliveryMode,
+    admission: Admission,
+}
+
+impl Planned {
+    pub(crate) fn new(gesture: Gesture, delivery: DeliveryMode) -> Self {
+        Self { gesture, delivery }
+    }
+    pub(crate) fn admit(self) -> Admitted {
+        self.plan(InputFacts::read())
+    }
+
+    fn plan(self, facts: InputFacts) -> Admitted {
+        use Compositor::*;
+        use WindowInputRoute::*;
+        let Self { gesture, delivery } = self;
+        let native = facts.native;
+        let background = match native {
+            None => X11Background,
+            Some(_)
+                if !facts.proven || matches!(gesture, Gesture::InvokeMenu | Gesture::SetValue) =>
+            {
+                Semantic
+            }
+            Some(Injected) => CuaInject,
+            Some(Hyprland) if facts.isolated => HyprlandIsolated,
+            Some(_) => Semantic,
+        };
+        // Never escalate a menu path, including a call that omitted the
+        // mode. Opening a menu changes both keyboard and pointer focus.
+        let retry = delivery.allows_escalation()
+            && facts.brief
+            && background == Semantic
+            && matches!(gesture, Gesture::Key | Gesture::Drag);
+        let foreground = delivery.is_foreground() || retry;
+        let route = match native {
+            _ if !foreground => background,
+            None => X11Foreground,
+            Some(Generic) => Semantic,
+            Some(_) if !facts.proven => Semantic,
+            Some(Injected) => CuaInject,
+            Some(Hyprland) => HyprlandForeground,
+            Some(Mutter | KWin | Sway | Niri | Umbriel) => SharedForeground,
+        };
+        let admission = if foreground && route != Semantic {
+            Admission::Foreground(ForegroundPermit {
+                generation: facts.generation,
+                gesture,
+            })
+        } else {
+            Admission::Background
+        };
+        Admitted {
+            route,
+            requested: delivery,
+            admission,
+        }
+    }
+}
+
+impl Admitted {
+    pub(crate) fn setup() -> Self {
+        Planned::new(Gesture::Setup, DeliveryMode::Foreground).admit()
+    }
+
+    pub(crate) fn delivery(self) -> DeliveryMode {
+        match self.admission {
+            Admission::Background => self.requested,
+            Admission::Foreground(_) => DeliveryMode::Foreground,
+        }
+    }
+
+    pub(crate) fn is_native(self) -> bool {
+        !matches!(
+            self.route,
+            WindowInputRoute::X11Foreground | WindowInputRoute::X11Background
+        )
+    }
+    pub(crate) fn isolated(self) -> bool {
+        self.route == WindowInputRoute::HyprlandIsolated
+    }
+    pub(crate) fn plugin_foreground(self) -> bool {
+        self.route == WindowInputRoute::HyprlandForeground
+    }
+    pub(crate) fn plugin(self) -> bool {
+        matches!(
+            self.route,
+            WindowInputRoute::HyprlandIsolated | WindowInputRoute::HyprlandForeground
+        )
+    }
+    pub(crate) fn injected(self) -> bool {
+        self.route == WindowInputRoute::CuaInject
+    }
+
+    pub(crate) fn permit(self) -> Result<ForegroundPermit> {
+        let Admission::Foreground(permit) = self.admission else {
+            if self.requested.is_foreground() {
+                anyhow::bail!("foreground_unavailable: no attested foreground route")
+            }
+            anyhow::bail!("background_unavailable: this request does not allow activation")
+        };
+        permit.check()?;
+        Ok(permit)
+    }
+
+    pub(crate) fn bring_to_front(
+        self,
+        pid: u32,
+        id: u64,
+    ) -> Result<(ActionTransport, Option<u64>)> {
+        use ActionTransport::*;
+        let permit = self.permit()?;
+        anyhow::ensure!(
+            permit.gesture == Gesture::BringToFront,
+            "invalid activation purpose"
+        );
+        let window = crate::inventory::exact(pid, id)?;
+        if !self.is_native() {
+            let prior = crate::input::x11_activate_window_persistent(&permit, id)?;
+            return Ok((LinuxX11Activate, prior));
+        }
+        let route = ForegroundRoute::for_record(&window)?;
+        let transport = match route {
+            ForegroundRoute::Sway => LinuxSwayIpc,
+            ForegroundRoute::Umbriel => LinuxUmbrielIpc,
+            ForegroundRoute::Mutter => LinuxGnomeShell,
+            ForegroundRoute::Niri => LinuxNiriIpc,
+            ForegroundRoute::KWin => {
+                crate::input::action::activate(|| ())?;
+                kwin_capture::activate(&permit, id, Some(pid))?;
+                return Ok((LinuxKWin, None));
+            }
+            ForegroundRoute::Hyprland => LinuxHyprlandIpc,
+            ForegroundRoute::Injected => LinuxCuaCompositorInject,
+        };
+        route.activate(&permit, Window { pid, id }, &Previous::Window(None))?;
+        Ok((transport, None))
+    }
+
+    pub(crate) fn foreground<T>(
+        self,
+        pid: u32,
+        id: u64,
+        body: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let permit = self.permit()?;
+        with_target_foreground(&permit, pid, id, body)
+    }
+
+    pub(crate) fn x11<T>(
+        self,
+        id: u64,
+        options: ForegroundOptions,
+        body: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, ForegroundReport)> {
+        let permit = self.permit()?;
+        with_x11_foreground(&permit, id, options, body)
+    }
+}
 
 /// Only preparation may return Outcome::NotApplicable. There is no retry
 /// transition out of a dispatch, including on a lost or partial reply.
@@ -107,7 +371,7 @@ pub fn admit_lock(scope: policy::Scope, focused: facts::Fact<bool>) -> Result<()
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestoreMode {
     RestorePrevious,
-    /// The body activates the target itself and leaves it focused.
+    /// Confirm and activate the same way, then leave the target focused.
     LeaveFocused,
 }
 
@@ -173,152 +437,224 @@ pub fn session_policy() -> ForegroundPolicy {
     foreground_policy(crate::session::current().native())
 }
 
-/// Run `body` with the exact `pid`/`window_id` pair focused. On Wayland a
-/// compositor adapter confirms the pair and restores the prior focus
-/// afterwards; global input is refused when no adapter can confirm it. On
-/// X11 [`with_x11_foreground`] activates the window and restores the prior
-/// focus afterwards. [`RestoreMode::LeaveFocused`] runs `body` as it is: it
-/// activates the target itself and leaves it focused.
-pub fn with_target_foreground<T>(
+use crate::wayland::{kwin_capture, kwin_gate, niri, shell_helper, sway_ipc, umbriel_ipc};
+use cua_driver_core::desktop_state::{desktop, Coverage, Mode, Window, Worker};
+
+/// The inventory identifies the activation adapter. No probing a second
+/// compositor if the selected one cannot confirm the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForegroundRoute {
+    Sway,
+    Umbriel,
+    Mutter,
+    KWin,
+    Niri,
+    Hyprland,
+    Injected,
+}
+
+#[derive(Clone)]
+enum Previous {
+    AlreadyFocused,
+    Window(Option<Window>),
+    Niri(Box<niri::SavedFocus>),
+}
+
+impl Previous {
+    fn window(&self, target: Window) -> Window {
+        match self {
+            Self::AlreadyFocused => target,
+            Self::Window(prior) => prior.unwrap_or_default(),
+            Self::Niri(saved) => saved.previous(),
+        }
+    }
+}
+
+impl ForegroundRoute {
+    fn for_record(record: &crate::inventory::WindowRecord) -> Result<Self> {
+        use crate::inventory::Provider;
+        Ok(match record.provider {
+            Provider::Sway => Self::Sway,
+            Provider::Umbriel => Self::Umbriel,
+            Provider::Mutter => Self::Mutter,
+            Provider::KWin => Self::KWin,
+            Provider::Niri => Self::Niri,
+            Provider::Hyprland => Self::Hyprland,
+            Provider::Injected => Self::Injected,
+            Provider::KWinHelper => {
+                policy::delivery(&facts::Fact::Known(false))?;
+                unreachable!("a focus-only helper cannot bind global input")
+            }
+            _ => anyhow::bail!("foreground_unavailable: no attested focus adapter"),
+        })
+    }
+
+    fn focused(self, deadline: Instant) -> Result<Option<Window>> {
+        let pair = match self {
+            Self::Sway => sway_ipc::focused(deadline)?,
+            Self::Umbriel => umbriel_ipc::focused(deadline)?,
+            Self::Mutter => shell_helper::trusted_focus(deadline)?
+                .and_then(|(pid, id)| pid.map(|pid| (pid, id))),
+            Self::KWin => kwin_gate::active_window()?.map(|id| (0, id)),
+            Self::Niri => niri::keyboard_focus()?.map(|id| (0, id)),
+            Self::Hyprland | Self::Injected => return Ok(None),
+        };
+        Ok(pair.map(|(pid, id)| Window { pid, id }))
+    }
+
+    fn save(self, target: Window, mode: RestoreMode) -> Result<Previous> {
+        if self == Self::Niri {
+            return niri::save_focus(&mut niri::ipc(), target.pid, target.id).map(|prior| {
+                prior.map_or(Previous::AlreadyFocused, |p| Previous::Niri(Box::new(p)))
+            });
+        }
+        let mut prior = self.focused(operation_deadline(FOCUS_CONFIRM_CAP))?;
+        if prior.is_some_and(|p| p.id == target.id && (p.pid == 0 || p.pid == target.pid)) {
+            return Ok(Previous::AlreadyFocused);
+        }
+        if self == Self::Mutter && mode == RestoreMode::RestorePrevious {
+            prior = Some(policy::restore(facts::Fact::Known(prior))?);
+        }
+        if self == Self::KWin {
+            let owner = kwin_capture::popup_owner(target.id)
+                .and_then(|uuid| kwin_capture::known_id_for(&uuid));
+            prior = kwin_restore_target(target.id, prior.map(|p| p.id), owner)
+                .map(|id| Window { pid: 0, id });
+        }
+        Ok(Previous::Window(prior))
+    }
+
+    fn activate(self, permit: &ForegroundPermit, target: Window, prior: &Previous) -> Result<()> {
+        permit.check()?;
+        if matches!(prior, Previous::AlreadyFocused) {
+            return Ok(());
+        }
+        crate::input::action::activate(|| ())?;
+        let Window { pid, id } = target;
+        let deadline = operation_deadline(FOCUS_CONFIRM_CAP);
+        match self {
+            Self::Sway => sway_ipc::focus(permit, pid, id, deadline),
+            Self::Umbriel => umbriel_ipc::focus(permit, pid, id, deadline),
+            Self::Mutter => shell_helper::trusted_focus_window(permit, pid, id, deadline),
+            Self::KWin => kwin_gate::activate_for_input(permit, id, Some(pid)),
+            Self::Niri => match prior {
+                Previous::Niri(saved) => {
+                    niri::focus_saved(permit, &mut niri::ipc(), saved, niri::FOCUS_CONFIRM_TIMEOUT)
+                }
+                _ => niri::activate(permit, id, Some(pid)),
+            },
+            Self::Hyprland => {
+                anyhow::ensure!(
+                    crate::wayland::hyprland::target_is_active(id, Some(pid))?,
+                    "foreground_unavailable: target needs the Hyprland input plugin"
+                );
+                Ok(())
+            }
+            Self::Injected => crate::wayland::activate_injected(permit, pid, id),
+        }
+    }
+
+    fn restore(
+        self,
+        permit: &ForegroundPermit,
+        target: Window,
+        prior: Previous,
+        deadline: Instant,
+    ) -> Result<()> {
+        if permit.restore() == RestoreMode::LeaveFocused {
+            return Ok(());
+        }
+        permit.check()?;
+        let saved = match prior {
+            Previous::AlreadyFocused | Previous::Window(None) => return Ok(()),
+            Previous::Niri(saved) => {
+                return niri::restore_saved(permit, &mut niri::ipc(), *saved, deadline)
+            }
+            Previous::Window(Some(window)) => window,
+        };
+        // A newer user selection, including a menu opened by the action,
+        // supersedes the saved focus. Never restore an unrelated window.
+        if self
+            .focused(deadline)?
+            .is_some_and(|now| now.id != target.id)
+        {
+            return Ok(());
+        }
+        match self {
+            Self::Sway => sway_ipc::focus(permit, saved.pid, saved.id, deadline),
+            Self::Umbriel => umbriel_ipc::focus(permit, saved.pid, saved.id, deadline),
+            Self::Mutter => {
+                shell_helper::trusted_focus_window(permit, saved.pid, saved.id, deadline)
+            }
+            Self::KWin => kwin_capture::activate(permit, saved.id, None),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn with_target_foreground<T>(
+    permit: &ForegroundPermit,
     pid: u32,
     window_id: u64,
-    mode: RestoreMode,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    use crate::wayland::{
-        bind_foreground_target, kwin_helper, niri, shell_helper, sway_ipc, umbriel_ipc,
+    permit.check()?;
+    if !crate::session::is_wayland() {
+        return with_x11_foreground(permit, window_id, ForegroundOptions::pointer(), body)
+            .map(|(value, _)| value);
+    }
+    let window = crate::inventory::exact(pid, window_id)?;
+    let route = ForegroundRoute::for_record(&window)?;
+    let target = Window { pid, id: window_id };
+    let _target = crate::wayland::bind_foreground_target(pid, window_id);
+    let confirm = || {
+        let live = window.refresh()?;
+        if route == ForegroundRoute::Injected {
+            return admit_lock(policy::Scope::TargetBoundInput, facts::Fact::Known(true));
+        }
+        anyhow::ensure!(
+            live.has_focus()?,
+            "foreground_unavailable: target did not retain exact focus"
+        );
+        admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))
     };
-    if let RestoreMode::LeaveFocused = mode {
-        admit_lock(
-            policy::Scope::TargetBoundInput,
-            facts::Fact::Unknown("the body activates the target itself".into()),
-        )?;
-        return body();
-    }
-    if crate::session::backend() == Backend::X11 {
-        return with_x11_foreground(window_id, ForegroundOptions::pointer(), mode, body)
-            .map(|(value, _report)| value);
-    }
-    let body = || {
-        let focused = if crate::session::native_is(crate::session::Compositor::Niri) {
-            match niri::keyboard_focus() {
-                Ok(focused) => facts::Fact::Known(focused == Some(window_id)),
-                Err(error) => facts::Fact::Unknown(format!("{error:#}")),
+    let run = || {
+        if desktop().snapshot().coverage.contains(Coverage::FOCUS) {
+            let saved = route.save(target, permit.restore())?;
+            let prior = saved.window(target);
+            let mode = if prior.id != target.id && prior.id != 0 {
+                Mode::Borrowed
+            } else {
+                Mode::Active
+            };
+            let worker = Worker::begin(target, prior, mode, {
+                let permit = *permit;
+                let saved = saved.clone();
+                move |_| route.restore(&permit, target, saved, Instant::now() + CLEANUP_CAP)
+            })?;
+            if worker.first {
+                route.activate(permit, target, &saved)?;
             }
-        } else {
-            facts::Fact::Known(true)
-        };
-        admit_lock(policy::Scope::WindowInput, focused)?;
-        body()
-    };
-    let _target_guard = bind_foreground_target(pid, window_id);
-    let confirm = || operation_deadline(FOCUS_CONFIRM_CAP);
-    if crate::session::native_is(crate::session::Compositor::Niri) {
-        return transaction(
-            &mut niri::ipc(),
-            |ipc| niri::save_focus(ipc, pid, window_id),
-            |ipc, saved| niri::focus_saved(ipc, saved, niri::FOCUS_CONFIRM_TIMEOUT),
-            body,
-            niri::restore_saved,
-        );
-    }
-    if let Some(window) = sway_ipc::window_for_id(window_id) {
-        policy::identity(
-            &(pid, window_id),
-            &facts::Fact::Known(Some((window.pid, window.id))),
-        )?;
-        return transaction(
+            worker.validate(confirm)?;
+            return Completion::settle(worker.run(body), None).result();
+        }
+        transaction(
             &mut (),
-            |()| {
-                let prior = sway_ipc::focused(confirm())?;
-                if policy::focused(&(pid, window_id), &facts::Fact::Known(prior)) {
-                    return Ok(None);
-                }
-                Ok(Some(prior))
-            },
-            |(), _| sway_ipc::focus(pid, window_id, confirm()),
-            body,
-            |(), prior, cleanup| {
-                prior.map_or(Ok(()), |(pid, prior)| sway_ipc::focus(pid, prior, cleanup))
-            },
-        );
-    }
-    if let Some(window) = umbriel_ipc::window_for_id(window_id) {
-        policy::identity(
-            &(pid, window_id),
-            &facts::Fact::Known(Some((window.pid, window.id))),
-        )?;
-        return transaction(
-            &mut (),
-            |()| {
-                let prior = umbriel_ipc::focused(confirm())?;
-                if policy::focused(&(pid, window_id), &facts::Fact::Known(prior)) {
-                    return Ok(None);
-                }
-                Ok(Some(prior))
-            },
-            |(), _| umbriel_ipc::focus(pid, window_id, confirm()),
-            body,
-            |(), prior, cleanup| {
-                prior.map_or(Ok(()), |(pid, prior)| {
-                    umbriel_ipc::focus(pid, prior, cleanup)
-                })
-            },
-        );
-    }
-    if crate::wayland::is_kwin_window(window_id) {
-        use crate::wayland::{kwin_capture, kwin_gate};
-        crate::wayland::refuse_kwin_input(window_id)?;
-        let owner_id = kwin_capture::popup_owner(window_id)
-            .and_then(|owner_uuid| kwin_capture::known_id_for(&owner_uuid));
-        // Activation runs inside the input gate, so focus confirmed for the
-        // target stays bound to it: input that would reach another window if
-        // focus moves again is held back and fails the call.
-        return transaction(
-            &mut (),
-            |()| {
-                Ok(Some(kwin_restore_target(
-                    window_id,
-                    kwin_gate::active_window()?,
-                    owner_id,
-                )))
-            },
-            |(), _| Ok(()),
+            |_| route.save(target, permit.restore()).map(Some),
+            |_, prior| route.activate(permit, target, prior),
             || {
-                kwin_gate::gated(window_id, || {
-                    kwin_gate::activate_for_input(window_id, Some(pid))?;
-                    body()
-                })
+                confirm()?;
+                body()
             },
-            |(), prior, _cleanup| prior.map_or(Ok(()), |prior| kwin_capture::activate(prior, None)),
-        );
+            |_, prior, deadline| route.restore(permit, target, prior, deadline),
+        )
+    };
+    if route == ForegroundRoute::KWin {
+        crate::wayland::refuse_kwin_input(window_id)?;
+        kwin_gate::gated(window_id, run)
+    } else {
+        run()
     }
-    if kwin_helper::trusted_window_for_id(pid, window_id).is_some() {
-        // A helper token has no activation route; KWin input goes through the
-        // window handles of the KWin capture adapter above.
-        policy::delivery(&facts::Fact::Known(false))?;
-    }
-    if shell_helper::trusted_window_for_id(pid, window_id).is_some() {
-        return transaction(
-            &mut (),
-            |()| {
-                let prior = shell_helper::trusted_focus(confirm())?;
-                if policy::focused(&(Some(pid), window_id), &facts::Fact::Known(prior)) {
-                    return Ok(None);
-                }
-                policy::restore(facts::Fact::Known(
-                    prior.and_then(|(pid, id)| pid.map(|pid| (pid, id))),
-                ))
-                .map(Some)
-            },
-            |(), _| shell_helper::trusted_focus_window(pid, window_id, confirm()),
-            body,
-            |(), (pid, prior), cleanup| shell_helper::trusted_focus_window(pid, prior, cleanup),
-        );
-    }
-    anyhow::bail!(
-        "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact target window {window_id} for pid {pid}; no global keyboard input was sent"
-    )
 }
 
 /// Which previously active KWin window to re-activate after an action on
@@ -342,12 +678,18 @@ fn kwin_restore_target(
 /// unless the body opened a menu: the target then keeps the focus and the
 /// report names the menu ([`ForegroundReport::menu_open`]).
 /// [`RestoreMode::LeaveFocused`] leaves the target active.
-pub fn with_x11_foreground<T>(
+fn with_x11_foreground<T>(
+    permit: &ForegroundPermit,
     xid: u64,
     opts: ForegroundOptions,
-    mode: RestoreMode,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, ForegroundReport)> {
+    permit.check()?;
+    anyhow::ensure!(
+        !crate::session::is_wayland(),
+        "foreground_unavailable: native surface is not an X11 window"
+    );
+    let mode = permit.restore();
     use crate::input::{focus_guard::FocusSnapshot, foreground};
     use cua_driver_core::desktop_state::{Dispatch, Mode, Release, Window, Worker};
     let _transaction = (mode == RestoreMode::RestorePrevious)
@@ -407,10 +749,10 @@ pub fn with_x11_foreground<T>(
     )?;
     // Never re-activate after a loss, even between two SDK calls.
     let may_activate = worker.first && saved.id != xid;
-    let activated = foreground::activate(xid, opts, may_activate)?;
+    let activated = foreground::activate(permit, xid, opts, may_activate)?;
     admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
     activated.validate(&worker)?;
-    let value = worker.run(body)?;
+    let value = Completion::settle(worker.run(body), None).result()?;
     let mut report = activated.report();
     if borrowed {
         if let Some(prior) = prior.filter(|_| !batched) {
@@ -448,7 +790,39 @@ pub(crate) fn unrestored_reason(report: Option<&FocusGuardReport>) -> Option<Str
 /// How long a compositor may take to apply and report a focus change.
 const FOCUS_CONFIRM_CAP: Duration = Duration::from_millis(500);
 
-/// The one foreground transaction every adapter runs: save the prior focus,
+/// A completed native transaction has no edge back into transport selection.
+/// Readback and cleanup failures keep the source (including DeliveryUnknown).
+#[derive(Debug)]
+enum Completion<T> {
+    Settled(T),
+    Restored(T),
+    Refused(anyhow::Error),
+}
+impl<T> Completion<T> {
+    fn settle(body: Result<T>, cleanup: Option<Result<()>>) -> Self {
+        match (body, cleanup) {
+            (Ok(value), None) => Self::Settled(value),
+            (Ok(value), Some(Ok(()))) => Self::Restored(value),
+            (Err(error), None | Some(Ok(()))) => Self::Refused(error),
+            (Ok(_), Some(Err(error))) => Self::Refused(
+                error.context("the input was sent, but the prior focus could not be restored"),
+            ),
+            (Err(error), Some(Err(restore))) => {
+                let note =
+                    format!("{error}; the prior focus also could not be restored: {restore:#}");
+                Self::Refused(error.context(note))
+            }
+        }
+    }
+    fn result(self) -> Result<T> {
+        match self {
+            Self::Settled(value) | Self::Restored(value) => Ok(value),
+            Self::Refused(error) => Err(error),
+        }
+    }
+}
+
+/// Foreground transaction for adapters without focus events: save the prior focus,
 /// focus the target and read it back, run `body`, then restore the saved
 /// focus within [`CLEANUP_CAP`]. `save` returns `None` when the target
 /// already has focus, which runs `body` with nothing to restore. Once
@@ -466,33 +840,18 @@ pub(crate) fn transaction<A, S, T>(
 ) -> Result<T> {
     let _transaction = hold_transaction()?;
     let Some(saved) = save(adapter)? else {
-        return body();
+        return Completion::settle(body(), None).result();
     };
     let result = focus(adapter, &saved).and_then(|()| body());
-    let cleanup = Instant::now() + CLEANUP_CAP;
-    match (result, restore(adapter, saved, cleanup)) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), Ok(())) => Err(error),
-        // The body sent its input: say so, so the caller does not repeat it.
-        (Ok(_), Err(error)) => {
-            Err(error.context("the input was sent, but the prior focus could not be restored"))
-        }
-        (Err(error), Err(restore)) => {
-            let note = format!("{error}; the prior focus also could not be restored: {restore:#}");
-            Err(error.context(note))
-        }
-    }
+    let cleanup = restore(adapter, saved, Instant::now() + CLEANUP_CAP);
+    Completion::settle(result, Some(cleanup)).result()
 }
 
 /// One foreground transaction runs at a time across threads.
 static TRANSACTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 std::thread_local! {
-    /// Whether this thread already holds the transaction. A body that opens
-    /// another foreground transaction — the libei fallback of
-    /// [`crate::wayland::click_focused`] re-enters the guard after a blocking
-    /// portal readiness wait — runs inside the one it already holds, so it
-    /// must not wait for the mutex its own thread took.
+    /// Nested setup operations share the outer transaction.
     static HOLDS_TRANSACTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -513,7 +872,7 @@ fn hold_transaction() -> Result<HeldTransaction> {
             Ok(held) => break held,
             Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                crate::input::action::admit(|| ())?;
+                crate::input::action::activate(|| ())?;
                 pause(POLL);
             }
         }
@@ -738,9 +1097,58 @@ mod tests {
     }
 
     #[test]
-    fn leave_focused_runs_the_body_without_a_compositor_transaction() {
-        let ran = with_target_foreground(1, 2, RestoreMode::LeaveFocused, || Ok("sent"));
-        assert_eq!(ran.unwrap(), "sent");
+    fn no_background_menu_or_strict_request_can_acquire_a_permit() {
+        use Compositor::*;
+        use Gesture::*;
+        for native in [
+            None,
+            Some(Sway),
+            Some(Niri),
+            Some(Umbriel),
+            Some(Mutter),
+            Some(KWin),
+            Some(Hyprland),
+            Some(Injected),
+            Some(Generic),
+        ] {
+            for brief in [false, true] {
+                let facts = InputFacts {
+                    generation: 1,
+                    native,
+                    proven: true,
+                    isolated: true,
+                    brief,
+                };
+                for gesture in [
+                    Click {
+                        button: 1,
+                        count: 1,
+                    },
+                    Drag,
+                    Scroll,
+                    Key,
+                    Text,
+                    SetValue,
+                    InvokeMenu,
+                    Setup,
+                    Hold,
+                ] {
+                    let strict = Planned::new(gesture, DeliveryMode::BackgroundStrict).plan(facts);
+                    assert!(matches!(strict.admission, Admission::Background));
+                    assert!(strict.permit().is_err());
+                }
+                let menu = Planned::new(InvokeMenu, DeliveryMode::BackgroundPreferred).plan(facts);
+                assert!(menu.permit().is_err());
+                if native.is_some() {
+                    assert_eq!(menu.route, WindowInputRoute::Semantic)
+                }
+                let fg = Planned::new(InvokeMenu, DeliveryMode::Foreground).plan(facts);
+                assert_eq!(
+                    matches!(fg.admission, Admission::Foreground(_)),
+                    native != Some(Generic)
+                );
+            }
+        }
     }
 
     #[test]

@@ -1676,24 +1676,9 @@ fn select_virtual_pointer_space(
     (x, y, width.max(1), height.max(1))
 }
 
-/// Bind manager + seat + virtual-pointer + first output, optionally activate a
-/// foreign-toplevel by `window_id` so the synthesised events land on it, and
-/// return the live session that scroll / drag / click reuse. Wayland forbids a
-/// client from knowing another window's on-screen geometry, so we drive every
-/// pointer event in *output* coordinates and rely on the activated toplevel
-/// covering the centre.
-pub fn open_vptr_session(activate_window_id: Option<u64>) -> anyhow::Result<VptrSession> {
-    open_vptr_session_in(activate_window_id, None)
-}
-
-/// [`open_vptr_session`] sized from `snapshot` when a desktop action was
-/// addressed in one.
-fn open_vptr_session_in(
-    activate_window_id: Option<u64>,
-    snapshot: Option<&LayoutSnapshot>,
-) -> anyhow::Result<VptrSession> {
-    // A niri window is activated by the pointer gate, once the action is
-    // admitted; its id never reaches the foreign-toplevel match below.
+/// Binding a pointer never activates a window. The foreground transaction
+/// has already confirmed focus before a window-addressed pointer is used.
+fn open_vptr_session(snapshot: Option<&LayoutSnapshot>) -> anyhow::Result<VptrSession> {
     let niri = crate::session::native_is(crate::session::Compositor::Niri);
     let deadline = niri.then(|| {
         crate::input::action::current().map_or_else(
@@ -1750,11 +1735,6 @@ fn open_vptr_session_in(
         anyhow::anyhow!("compositor exposed no wl_seat for virtual-pointer input")
     })?;
 
-    if let Some(id) = activate_window_id.filter(|_| !niri) {
-        // Never activate a connection-local foreign-toplevel handle by title.
-        activate_window_for_input(id)?;
-    }
-
     let vptr = mgr.create_virtual_pointer(Some(&seat), &qh, ());
     let (origin_x, origin_y, output_w, output_h) = match snapshot {
         Some(snapshot) => {
@@ -1789,12 +1769,6 @@ pub(crate) fn refuse_kwin_input(window_id: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `window_id` is a KWin handle, which takes input only in the
-/// foreground and only through the input gate.
-pub(crate) fn is_kwin_window(window_id: u64) -> bool {
-    kwin_capture::knows_window(window_id)
-}
-
 /// Run `body`, the input for `window`, with KWin's input gate armed for it
 /// when it is a KWin handle: then the input reaches that window or nothing.
 fn kwin_bound<T>(
@@ -1809,88 +1783,19 @@ fn kwin_bound<T>(
     }
 }
 
-fn no_input_activation(window_id: u64) -> anyhow::Error {
-    anyhow::anyhow!(
-        "foreground_unavailable: this Wayland compositor does not expose a verified, \
-         target-addressable activation adapter for window {window_id}; refusing global \
-         input because it could affect the wrong application"
-    )
-}
-
-/// Bring one exact window forward for its own sake: `bring_to_front`, and a menu
-/// path fired through AT-SPI. No global input follows, so KWin's activation
-/// needs no input gate here, unlike [`activate_window_for_input_target`].
-pub fn activate_window(window_id: u64, target_pid: Option<u32>) -> anyhow::Result<()> {
-    if kwin_capture::knows_window(window_id) {
-        return kwin_capture::activate(window_id, target_pid);
-    }
-    activate_window_for_input_target(window_id, target_pid)
-}
-
-/// Focus and raise a specific native Wayland toplevel before focus-bound
-/// keyboard or portal/libei input. wlroots exposes an activation request on its
-/// foreign-toplevel protocol; GNOME uses the bundled compositor helper. Other
-/// compositors must refuse until they provide an equally target-addressable
-/// adapter, because global injection without this gate can affect the wrong app.
-pub fn activate_window_for_input(window_id: u64) -> anyhow::Result<()> {
-    let pid = crate::inventory::resolve(crate::inventory::WindowKey::current(window_id), None)?
-        .require_exact()?
-        .pid;
-    let pid = Some(pid);
-    activate_window_for_input_target(window_id, pid)
-}
-
-/// Activate a Wayland target with an explicit process identity when available.
-/// The bundled compositor does not depend on connection-local Wayland object
-/// ids: its control protocol resolves the one mapped toplevel owned by `pid`.
-pub fn activate_window_for_input_target(
-    window_id: u64,
-    target_pid: Option<u32>,
+pub(crate) fn activate_injected(
+    permit: &crate::interaction::ForegroundPermit,
+    pid: u32,
+    id: u64,
 ) -> anyhow::Result<()> {
-    if kwin_capture::knows_window(window_id) {
-        // Only under the window's own input gate, which holds back whatever
-        // would reach another window if focus moves again.
-        return kwin_gate::activate_for_input(window_id, target_pid);
-    }
-    if is_wayland() && crate::session::native_is(crate::session::Compositor::Hyprland) {
-        // A full compositor address must never enter the generic protocol-id
-        // or title-matching route. This observation-only adapter can attest an
-        // already-active target, but cannot switch focus to a different one.
-        if hyprland::target_is_active(window_id, target_pid)? {
-            return Ok(());
-        }
-        anyhow::bail!("foreground_unavailable: exact-address Hyprland activation is not implemented; refusing title-based activation");
-    }
-    if crate::session::native_is(crate::session::Compositor::Niri) {
-        // A niri id never enters the foreign-toplevel title route: focus the
-        // exact window and read the focus back.
-        return niri::activate(window_id, target_pid);
-    }
-    if crate::session::native_is(crate::session::Compositor::Umbriel) {
-        return umbriel_ipc::activate(window_id, target_pid);
-    }
-    if is_inject_mode() {
-        let pid = target_pid.ok_or_else(|| {
-            anyhow::anyhow!(
-                "foreground_unavailable: cua-compositor activation requires a verified target pid"
-            )
-        })?;
-        inject_send(&[format!("f {pid}")])?;
-        remember_inject_focused_target(pid, window_id);
-        crate::interaction::pause(std::time::Duration::from_millis(60));
-        return Ok(());
-    }
-
-    let deadline = crate::interaction::operation_deadline(std::time::Duration::from_secs(1));
-    if let Some(pid) = target_pid {
-        if crate::session::native_is(crate::session::Compositor::Sway) {
-            return sway_ipc::focus(pid, window_id, deadline);
-        }
-        if crate::session::native_is(crate::session::Compositor::Mutter) {
-            return shell_helper::trusted_focus_window(pid, window_id, deadline);
-        }
-    }
-    Err(no_input_activation(window_id))
+    permit.check()?;
+    anyhow::ensure!(
+        is_inject_mode(),
+        "foreground_unavailable: no attested injected socket"
+    );
+    inject_send(&[format!("f {pid}")])?;
+    remember_inject_focused_target(pid, id);
+    Ok(())
 }
 
 /// Map a cua/X11 pointer button (1=left / 2=middle / 3=right) to its evdev
@@ -1912,27 +1817,14 @@ fn event_time_ms() -> u32 {
         .clamp(1, u32::MAX as u128) as u32
 }
 
-/// Click through a foreground target already guarded by
-/// [`crate::interaction::with_target_foreground`]. wlroots keeps its native
-/// virtual-pointer path.
-/// If that path is unavailable and libei needs a potentially blocking portal
-/// readiness wait, re-enter the exact foreground guard *after* readiness so
-/// KWin/GNOME/Sway ownership and focus are freshly verified immediately before
-/// the actual libei dispatch.
+/// Called inside a foreground transaction. An EIS ticket revalidates
+/// focus and geometry after any readiness wait.
 #[cfg(feature = "portal-input")]
 pub(crate) fn click_focused(at: Aimed, count: u32, button: u8) -> anyhow::Result<()> {
     with_libei_fallback(
         || click_vptr(None, at, count, button, None),
         || {
             libei_wait_pointer_ready()?;
-            if let Some((pid, window_id)) = current_foreground_target() {
-                return crate::interaction::with_target_foreground(
-                    pid,
-                    window_id,
-                    crate::interaction::RestoreMode::RestorePrevious,
-                    || libei_click(at, count, button),
-                );
-            }
             libei_click(at, count, button)
         },
     )
@@ -2093,7 +1985,7 @@ fn click_vptr(
     button: u8,
     desktop: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(window_id, desktop)?;
+    let mut sess = open_vptr_session(desktop)?;
     crate::interaction::pause(std::time::Duration::from_millis(40));
     let (x, y) = at.xy();
     let (px, py) = sess.abs(x, y);
@@ -2167,7 +2059,6 @@ pub(crate) fn scroll_at(
             || scroll_vptr(Some(window_id), at, &direction, amount, None),
             || {
                 libei_wait_scroll_ready()?;
-                activate_window_for_input(window_id)?;
                 libei_scroll(at, &direction, amount)
             },
         )
@@ -2182,7 +2073,7 @@ fn scroll_vptr(
     amount: u32,
     desktop: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(window_id, desktop)?;
+    let mut sess = open_vptr_session(desktop)?;
     let (x, y) = at.xy();
     let (px, py) = sess.abs(x, y);
     let mut gate = pointer_gate(window_id, desktop, &sess, &[at])?;
@@ -2305,7 +2196,7 @@ fn x11_pointer_position() -> anyhow::Result<(i32, i32)> {
 }
 
 fn move_cursor_absolute_vptr(at: Aimed, desktop: &LayoutSnapshot) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(None, Some(desktop))?;
+    let mut sess = open_vptr_session(Some(desktop))?;
     let (x, y) = at.xy();
     let (px, py) = sess.abs(x, y);
     pointer_gate(None, Some(desktop), &sess, &[at])?;
@@ -2332,7 +2223,6 @@ pub(crate) fn drag(
             || drag_vptr(Some(window_id), from, to, steps, button, None),
             || {
                 libei_wait_pointer_ready()?;
-                activate_window_for_input(window_id)?;
                 libei_drag(from, to, steps, duration_ms, button)
             },
         )
@@ -2375,7 +2265,7 @@ fn drag_vptr(
     button: u8,
     desktop: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(window_id, desktop)?;
+    let mut sess = open_vptr_session(desktop)?;
     crate::interaction::pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let btn = evdev_pointer_button(button);

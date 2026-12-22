@@ -821,7 +821,13 @@ pub struct Activated {
 /// focus within `opts.settle`, capped by the action's deadline. Returns `foreground_unavailable` (no input
 /// sent) when the WM never confirms, and `foreground_timeout` when the X
 /// server stops answering.
-pub fn activate(xid: u64, opts: ForegroundOptions, may_activate: bool) -> Result<Activated> {
+pub(crate) fn activate(
+    permit: &crate::interaction::ForegroundPermit,
+    xid: u64,
+    opts: ForegroundOptions,
+    may_activate: bool,
+) -> Result<Activated> {
+    permit.check()?;
     let target = xid as Window;
     let started = Instant::now();
     let settle = operation_deadline(opts.settle);
@@ -1283,7 +1289,12 @@ mod tests {
     #[test]
     fn unavailable_display_is_structured() {
         let display = crate::test_env::unreachable_x11_display();
-        let result = activate(0x1234, ForegroundOptions::pointer(), true);
+        let result = activate(
+            &crate::interaction::ForegroundPermit::for_test(),
+            0x1234,
+            ForegroundOptions::pointer(),
+            true,
+        );
         drop(display);
         let Err(error) = result else {
             panic!("connect must fail")
@@ -1375,7 +1386,13 @@ mod grab_probe_tests {
 
     /// Whether the keys went through flagged as grabbed; `Err` is a refusal.
     fn keyboard_outcome(target: Window) -> Result<bool> {
-        activate(u64::from(target), ForegroundOptions::keyboard(), true).map(|a| a.keyboard_grabbed)
+        activate(
+            &crate::interaction::ForegroundPermit::for_test(),
+            u64::from(target),
+            ForegroundOptions::keyboard(),
+            true,
+        )
+        .map(|a| a.keyboard_grabbed)
     }
 
     #[test]
@@ -1432,7 +1449,13 @@ mod grab_probe_tests {
         );
         app.destroy_window(own_popup).unwrap().check().unwrap();
         // A pointer action is routed by stacking, not by the keyboard grab.
-        assert!(activate(u64::from(target), ForegroundOptions::pointer(), true).is_ok());
+        assert!(activate(
+            &crate::interaction::ForegroundPermit::for_test(),
+            u64::from(target),
+            ForegroundOptions::pointer(),
+            true
+        )
+        .is_ok());
         release(&other, popup);
 
         // The target's own open menu holds the grab: the keys go through,

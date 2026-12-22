@@ -121,7 +121,12 @@ impl Tool for SetValueTool {
         let idx = token.index;
         let value_for_task = value.clone();
         let xid_opt = Some(xid);
-        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+        let plan = crate::interaction::Planned::new(
+            crate::interaction::Gesture::SetValue,
+            crate::input::delivery::DeliveryMode::from_args(&args),
+        )
+        .admit();
+        let delivery = plan.delivery();
         let cursor_id = resolve_cursor_key(&args);
         position_named_session_keyboard_cursor(
             &self.state,
@@ -183,7 +188,7 @@ impl Tool for SetValueTool {
         //    typed like a user would: click the field (real pointer), select
         //    all, type, commit with Tab.
         let is_combo = token.observed.role.eq_ignore_ascii_case("combo box");
-        let wayland = crate::session::is_wayland();
+        let wayland = plan.is_native();
         let background_route = !delivery.is_foreground()
             && !wayland
             && crate::input::real_pointer_input_available()
@@ -227,28 +232,23 @@ impl Tool for SetValueTool {
                         &target,
                         (win, lx, ly),
                         &value_for_keys,
-                        foreground_route,
+                        plan,
                     );
                 }
                 if foreground_route {
                     let (sx, sy) = window_local_to_screen(win, lx, ly)?;
-                    crate::interaction::with_x11_foreground(
-                        win,
-                        crate::input::ForegroundOptions::pointer(),
-                        crate::interaction::session_policy().menu,
-                        || {
-                            crate::input::send_click_xtest_desktop(
-                                sx.round() as i32,
-                                sy.round() as i32,
-                                1,
-                                1,
-                            )?;
-                            std::thread::sleep(std::time::Duration::from_millis(80));
-                            crate::input::send_key_xtest("a", &["ctrl"])?;
-                            crate::input::send_type_text_xtest(&value_for_keys)?;
-                            crate::input::send_key_xtest("Tab", &[])
-                        },
-                    )?;
+                    plan.x11(win, crate::input::ForegroundOptions::pointer(), || {
+                        crate::input::send_click_xtest_desktop(
+                            sx.round() as i32,
+                            sy.round() as i32,
+                            1,
+                            1,
+                        )?;
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        crate::input::send_key_xtest("a", &["ctrl"])?;
+                        crate::input::send_type_text_xtest(&value_for_keys)?;
+                        crate::input::send_key_xtest("Tab", &[])
+                    })?;
                     return Ok((None, None));
                 }
                 let (_, guard) = crate::input::focus_guard::guarded(Some(pid), || {
@@ -341,8 +341,9 @@ fn pick_from_popup(
     token: &crate::atspi::TokenElement,
     (win, lx, ly): (u64, f64, f64),
     value: &str,
-    foreground: bool,
+    plan: crate::interaction::Admitted,
 ) -> anyhow::Result<(Option<crate::input::FocusGuardReport>, Option<String>)> {
+    let foreground = plan.delivery().is_foreground();
     let close_popup = || -> anyhow::Result<()> {
         if !crate::atspi::options_showing_token(token) {
             return Ok(());
@@ -364,15 +365,11 @@ fn pick_from_popup(
         // Open, pick and close in one transaction, so the restore runs once
         // the popup is gone instead of closing it before the pick.
         let (sx, sy) = window_local_to_screen(win, lx, ly)?;
-        let (warning, _report) = crate::interaction::with_x11_foreground(
-            win,
-            crate::input::ForegroundOptions::pointer(),
-            crate::interaction::session_policy().menu,
-            || {
+        let (warning, _report) =
+            plan.x11(win, crate::input::ForegroundOptions::pointer(), || {
                 crate::input::send_click_xtest_desktop(sx.round() as i32, sy.round() as i32, 1, 1)?;
                 open_and_pick()
-            },
-        )?;
+            })?;
         return Ok((None, warning));
     }
     let (warning, guard) = crate::input::focus_guard::guarded(Some(pid), || {

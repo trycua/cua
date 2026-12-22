@@ -120,7 +120,7 @@ impl Owner for Pointers {
         // Keep the (out_w, out_h) but drop the queue + state at end of scope; the
         // vptr itself remains alive (Wayland objects survive their original queue
         // as long as the Connection is alive).
-        let mut sess = open_vptr_session(Some(window_id))?;
+        let mut sess = open_vptr_session(None)?;
         let (w, h) = (sess.output_w, sess.output_h);
         let (px, py) = sess.abs(at.xy().0, at.xy().1);
         let mut gate = super::pointer_gate(Some(window_id), None, &sess, &[at])?;

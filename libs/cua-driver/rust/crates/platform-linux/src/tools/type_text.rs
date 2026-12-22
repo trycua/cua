@@ -16,16 +16,15 @@ use super::impl_::{
     attach_focus_guard, background_keyboard_refusal, background_virtual_text,
     coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
     focus_hyprland_foreground, focus_nested_inject_target, foreground_hyprland_refusal,
-    foreground_structured, hyprland_foreground, hyprland_input_result, inject_terminal_input,
-    input_error_result, invalid_pointer_arguments, is_chromium_embedder, is_popup_keyboard_grab,
-    is_terminal_process, is_webkitgtk_embedder, isolated_hyprland_background,
-    isolated_hyprland_refusal, isolated_hyprland_result, isolated_hyprland_task_error,
-    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
-    named_session_cursor_key, position_named_session_keyboard_cursor, prove_token_element,
-    refuse_if_disabled, resolve_cursor_key, spawn_blocking_bounded, spawn_isolated_hyprland,
-    stale_observed_element, text_typing_budget, unavailable_chromium_background,
-    unavailable_wayland_focused_input_background, unavailable_webkit_keyboard_background,
-    values_agree, with_cleanup_warning, KeyRoute, ToolState,
+    foreground_structured, inject_terminal_input, input_error_result, invalid_pointer_arguments,
+    is_chromium_embedder, is_popup_keyboard_grab, is_terminal_process, is_webkitgtk_embedder,
+    isolated_hyprland_refusal, keys_refused_for_focused_app_while_action_runs,
+    keys_refused_while_action_runs, named_session_cursor_key, plugin_action,
+    position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
+    resolve_cursor_key, spawn_blocking_bounded, stale_observed_element, text_typing_budget,
+    unavailable_chromium_background, unavailable_wayland_focused_input_background,
+    unavailable_webkit_keyboard_background, values_agree, with_cleanup_warning, KeyRoute,
+    ToolState,
 };
 
 /// What the Qt5 synthetic-focus workaround did: the AT-SPI write's own
@@ -305,30 +304,6 @@ fn is_qt5_process(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(test)]
-#[test]
-fn type_text_routes_isolated_background_before_generic_wayland_refusal() {
-    let source = include_str!("type_text.rs");
-    let invoke = source
-        .rsplit_once("impl Tool for TypeTextTool {")
-        .unwrap()
-        .1
-        .split_once("async fn invoke")
-        .unwrap()
-        .1;
-    let isolated = invoke
-        .find("isolated_hyprland_background(delivery)")
-        .expect("type_text must select isolated Hyprland background delivery");
-    let generic = invoke
-        .find("unavailable_wayland_focused_input_background")
-        .expect("type_text must retain the generic Wayland refusal");
-    assert!(
-        isolated < generic,
-        "the plugin route must run before the generic focused-input refusal"
-    );
-    assert!(invoke.contains("execute_background_text"));
-}
-
 // ── type_text ─────────────────────────────────────────────────────────────────
 
 pub struct TypeTextTool {
@@ -507,8 +482,13 @@ impl Tool for TypeTextTool {
         if let Some(refusal) = refuse_if_disabled(pid, &resolved, "type_text").await {
             return refusal;
         }
-        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
-        if isolated_hyprland_background(delivery)
+        let plan = crate::interaction::Planned::new(
+            crate::interaction::Gesture::Text,
+            crate::input::delivery::DeliveryMode::from_args(&args),
+        )
+        .admit();
+        let delivery = plan.delivery();
+        if plan.isolated()
             && resolved_elem_idx.is_none()
             && args.get("x").is_none()
             && args.get("y").is_none()
@@ -525,24 +505,14 @@ impl Tool for TypeTextTool {
             }
             position_named_session_keyboard_cursor(&self.state, &args, pid, xid, None, None, true)
                 .await;
-            let owner = named_session_cursor_key(&args);
-            let (_cancellation, dispatch) =
-                match spawn_isolated_hyprland(&args, move |cancellation| {
-                    crate::wayland::hyprland_input::execute_background_text(
-                        owner,
-                        pid,
-                        xid,
-                        &text,
-                        cancellation,
-                    )
-                }) {
-                    Ok(dispatch) => dispatch,
-                    Err(refusal) => return refusal,
-                };
-            return match dispatch.await {
-                Ok(result) => isolated_hyprland_result(result),
-                Err(error) => isolated_hyprland_task_error(error, false),
-            };
+            return plugin_action(
+                plan,
+                &args,
+                pid,
+                xid,
+                crate::wayland::hyprland_input::Command::Text(text),
+            )
+            .await;
         }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;
@@ -567,7 +537,7 @@ impl Tool for TypeTextTool {
             );
         }
 
-        if hyprland_foreground(delivery) {
+        if plan.plugin_foreground() {
             if xid_opt.is_none() {
                 return foreground_hyprland_refusal("an exact window_id is required");
             }
@@ -609,9 +579,16 @@ impl Tool for TypeTextTool {
                 Ok(_) => return foreground_hyprland_refusal("foreground text must not be empty"),
                 Err(error) => return foreground_hyprland_refusal(error.to_string()),
             }
-            if let Err(error) =
-                focus_hyprland_foreground(&self.state, &args, pid, xid, token.clone(), px.zip(py))
-                    .await
+            if let Err(error) = focus_hyprland_foreground(
+                plan,
+                &self.state,
+                &args,
+                pid,
+                xid,
+                token.clone(),
+                px.zip(py),
+            )
+            .await
             {
                 return error;
             }
@@ -631,34 +608,14 @@ impl Tool for TypeTextTool {
             } else {
                 announce_keyboard_target(&args, pid, xid, token.clone(), px.zip(py)).await;
             }
-            let owner = named_session_cursor_key(&args);
-            let (_cancellation, dispatch) =
-                match spawn_isolated_hyprland(&args, move |cancellation| {
-                    crate::wayland::hyprland_input::execute_foreground_text(
-                        owner,
-                        pid,
-                        xid,
-                        &text,
-                        cancellation,
-                    )
-                }) {
-                    Ok(dispatch) => dispatch,
-                    Err(_) => {
-                        return foreground_hyprland_refusal(
-                            "authenticated admitted lifecycle required",
-                        )
-                    }
-                };
-            return hyprland_input_result(
-                match dispatch.await {
-                    Ok(result) => result,
-                    Err(error) => Err(crate::wayland::hyprland_input::unknown_dispatch(
-                        error.into(),
-                        0,
-                    )),
-                },
-                true,
-            );
+            return plugin_action(
+                plan,
+                &args,
+                pid,
+                xid,
+                crate::wayland::hyprland_input::Command::Text(text),
+            )
+            .await;
         }
 
         position_named_session_keyboard_cursor(
@@ -678,9 +635,7 @@ impl Tool for TypeTextTool {
         // because their accessibility bridges may echo a write that never reaches
         // renderer-owned state.
         if let Some(element) = token.clone().filter(|_| {
-            crate::wayland::is_inject_mode()
-                && !is_chromium_embedder(pid)
-                && !is_webkitgtk_embedder(pid)
+            plan.injected() && !is_chromium_embedder(pid) && !is_webkitgtk_embedder(pid)
         }) {
             let text_at = text.clone();
             let target = element.clone();
@@ -702,7 +657,7 @@ impl Tool for TypeTextTool {
         // The private nested compositor can target the owning Wayland client
         // directly. Establish widget-local focus first, without changing the
         // compositor's focused toplevel, so keys reach the addressed control.
-        if crate::wayland::is_inject_mode() {
+        if plan.injected() {
             if let Err(error) =
                 focus_nested_inject_target(&self.state, &args, pid, xid, token.clone(), px.zip(py))
                     .await
@@ -767,7 +722,7 @@ impl Tool for TypeTextTool {
         // native Wayland, focus the named field and send real keyboard input so
         // Chromium/WebKit observe the same event sequence as a user.
         if delivery.is_foreground()
-            && crate::session::is_wayland()
+            && plan.is_native()
             && (is_chromium_embedder(pid) || is_webkitgtk_embedder(pid))
         {
             if let Some(element) = token.clone() {
@@ -777,19 +732,14 @@ impl Tool for TypeTextTool {
                     "type_text",
                     text_typing_budget(&text_w) + paced_extra(text_w.chars().count(), pacing),
                     move || {
-                        crate::interaction::with_target_foreground(
-                            pid,
-                            xid,
-                            crate::interaction::session_policy().typing,
-                            || {
-                                if !crate::atspi::focus_token(pid, &element)? {
-                                    anyhow::bail!(
+                        plan.foreground(pid, xid, || {
+                            if !crate::atspi::focus_token(pid, &element)? {
+                                anyhow::bail!(
                                     "AT-SPI Component.GrabFocus returned false for element {idx}"
                                 );
-                                }
-                                wayland_focused_paced(&text_w, pacing)
-                            },
-                        )
+                            }
+                            wayland_focused_paced(&text_w, pacing)
+                        })
                     },
                 )
                 .await;
@@ -847,7 +797,7 @@ impl Tool for TypeTextTool {
                 Err(error) if crate::atspi::input_may_have_landed(&error) => {
                     return atspi_text_outcome_unknown(delivery, &error);
                 }
-                Err(_) if !delivery.is_foreground() && crate::session::is_wayland() => {
+                Err(_) if !delivery.is_foreground() && plan.is_native() => {
                     return crate::input::delivery::background_unavailable_error(
                         crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                     );
@@ -859,7 +809,7 @@ impl Tool for TypeTextTool {
         // Native Wayland: keys go to the *focused* surface (no pid/window
         // targeting in the protocol). Type via the virtual-keyboard tool; pair
         // with a prior `click`/`activate` to focus the intended window.
-        if crate::session::is_wayland() {
+        if plan.is_native() {
             if !delivery.is_foreground() {
                 return crate::input::delivery::background_unavailable_error(
                     crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
@@ -871,22 +821,17 @@ impl Tool for TypeTextTool {
                 "type_text",
                 text_typing_budget(&text_w) + paced_extra(text_w.chars().count(), pacing),
                 move || {
-                    crate::interaction::with_target_foreground(
-                        pid,
-                        xid,
-                        crate::interaction::session_policy().typing,
-                        || {
-                            if let Some(element) = &element {
-                                if !crate::atspi::focus_token(pid, element)? {
-                                    anyhow::bail!(
-                                        "AT-SPI Component.GrabFocus returned false for element {}",
-                                        element.index
-                                    );
-                                }
+                    plan.foreground(pid, xid, || {
+                        if let Some(element) = &element {
+                            if !crate::atspi::focus_token(pid, element)? {
+                                anyhow::bail!(
+                                    "AT-SPI Component.GrabFocus returned false for element {}",
+                                    element.index
+                                );
                             }
-                            wayland_focused_paced(&text_w, pacing)
-                        },
-                    )
+                        }
+                        wayland_focused_paced(&text_w, pacing)
+                    })
                 },
             )
             .await;
@@ -935,10 +880,9 @@ impl Tool for TypeTextTool {
                     return Ok(("pty", None));
                 }
                 if foreground {
-                    crate::interaction::with_x11_foreground(
+                    plan.x11(
                         xid,
                         crate::input::ForegroundOptions::pointer(),
-                        crate::interaction::session_policy().typing,
                         || crate::input::send_type_text_xtest_paced(&text_t, pacing),
                     )
                     .map(|(value, _report)| value)?;
@@ -978,22 +922,17 @@ impl Tool for TypeTextTool {
                 "foreground type_text",
                 text_typing_budget(&text) + paced_extra(text_len, pacing),
                 move || {
-                    crate::interaction::with_x11_foreground(
-                        xid,
-                        crate::input::ForegroundOptions::keyboard(),
-                        crate::interaction::session_policy().typing,
-                        || {
-                            if let Some(element) = &element {
-                                if !crate::atspi::focus_token(pid, element)? {
-                                    anyhow::bail!(
-                                        "AT-SPI Component.GrabFocus returned false for element {}",
-                                        element.index
-                                    );
-                                }
+                    plan.x11(xid, crate::input::ForegroundOptions::keyboard(), || {
+                        if let Some(element) = &element {
+                            if !crate::atspi::focus_token(pid, element)? {
+                                anyhow::bail!(
+                                    "AT-SPI Component.GrabFocus returned false for element {}",
+                                    element.index
+                                );
                             }
-                            crate::input::send_type_text_xtest_paced(&text_f, pacing)
-                        },
-                    )
+                        }
+                        crate::input::send_type_text_xtest_paced(&text_f, pacing)
+                    })
                 },
             )
             .await;
@@ -1102,12 +1041,9 @@ impl Tool for TypeTextTool {
                     // drop synthetic key events, so a spreadsheet cell / canvas would
                     // stay empty. The click that gave this widget focus already put it
                     // under the X input focus, so XTest-to-focus lands correctly.
-                    crate::interaction::with_x11_foreground(
-                        xid,
-                        crate::input::ForegroundOptions::pointer(),
-                        crate::interaction::session_policy().typing,
-                        || crate::input::send_type_text_xtest_paced(&text_f, pacing),
-                    )
+                    plan.x11(xid, crate::input::ForegroundOptions::pointer(), || {
+                        crate::input::send_type_text_xtest_paced(&text_f, pacing)
+                    })
                     .map(|(value, _report)| value)
                 },
             )
@@ -1223,10 +1159,9 @@ impl Tool for TypeTextTool {
                 return Ok(("key_events", None));
             }
             if delivery.is_foreground() {
-                crate::interaction::with_x11_foreground(
+                plan.x11(
                     xid,
                     crate::input::ForegroundOptions::pointer(),
-                    crate::interaction::session_policy().typing,
                     || crate::input::send_type_text_xtest_paced(&text, pacing),
                 )
                 .map(|(value, _report)| value)?;

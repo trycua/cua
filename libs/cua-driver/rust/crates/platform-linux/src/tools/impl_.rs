@@ -3370,19 +3370,6 @@ pub(crate) fn linux_input_error(error: anyhow::Error) -> ToolResult {
     ToolResult::error(format!("{error:#}"))
 }
 
-pub(crate) fn isolated_hyprland_background(delivery: crate::input::delivery::DeliveryMode) -> bool {
-    !delivery.is_foreground() && crate::wayland::hyprland_input::enabled()
-}
-
-pub(crate) fn hyprland_foreground(delivery: crate::input::delivery::DeliveryMode) -> bool {
-    delivery.is_foreground()
-        && crate::session::is_wayland()
-        && crate::session::native_is(crate::session::Compositor::Hyprland)
-}
-
-/// AT-SPI roles whose `activate`/`press` action does not move the widget
-/// focus into them, so a following keystroke would land elsewhere; a real
-/// pointer click at their centre is what a user does.
 pub(crate) fn element_needs_real_click(role: &str) -> bool {
     crate::atspi::is_focus_taking_role(role)
 }
@@ -3626,7 +3613,8 @@ pub(crate) fn isolated_hyprland_refusal(detail: impl Into<String>) -> ToolResult
     }))
 }
 
-pub(crate) fn isolated_hyprland_result(result: anyhow::Result<Value>) -> ToolResult {
+#[cfg(test)]
+fn isolated_hyprland_result(result: anyhow::Result<Value>) -> ToolResult {
     hyprland_input_result(result, false)
 }
 
@@ -3801,14 +3789,29 @@ pub(crate) fn hyprland_input_result(result: anyhow::Result<Value>, foreground: b
     }
 }
 
-pub(crate) fn isolated_hyprland_task_error(
-    error: tokio::task::JoinError,
-    acknowledged: bool,
+pub(crate) fn plugin_outcome(
+    plan: crate::interaction::Admitted,
+    result: Result<anyhow::Result<Value>, tokio::task::JoinError>,
+    started: bool,
 ) -> ToolResult {
-    isolated_hyprland_result(Err(crate::wayland::hyprland_input::unknown_dispatch(
-        error.into(),
-        u32::from(acknowledged),
-    )))
+    let result = result.unwrap_or_else(|error| {
+        Err(crate::wayland::hyprland_input::unknown_dispatch(
+            error.into(),
+            u32::from(started),
+        ))
+    });
+    hyprland_input_result(result, plan.plugin_foreground())
+}
+
+pub(crate) fn plugin_refusal(
+    plan: crate::interaction::Admitted,
+    detail: impl Into<String>,
+) -> ToolResult {
+    if plan.plugin_foreground() {
+        foreground_hyprland_refusal(detail)
+    } else {
+        isolated_hyprland_refusal(detail)
+    }
 }
 
 pub(crate) fn spawn_isolated_hyprland(
@@ -3851,25 +3854,6 @@ pub(crate) fn spawn_isolated_hyprland(
     Ok((guard, dispatch))
 }
 
-pub(crate) async fn isolated_hyprland_action(
-    args: &Value,
-    pid: u32,
-    xid: u64,
-    action: crate::wayland::hyprland_input::Action,
-) -> ToolResult {
-    let owner = named_session_cursor_key(args);
-    let (_cancellation, dispatch) = match spawn_isolated_hyprland(args, move |cancellation| {
-        crate::wayland::hyprland_input::execute(owner, pid, xid, action, cancellation)
-    }) {
-        Ok(dispatch) => dispatch,
-        Err(refusal) => return refusal,
-    };
-    match dispatch.await {
-        Ok(result) => isolated_hyprland_result(result),
-        Err(error) => isolated_hyprland_task_error(error, false),
-    }
-}
-
 pub(crate) fn foreground_hyprland_refusal(detail: impl Into<String>) -> ToolResult {
     hyprland_input_result(
         Ok(json!({
@@ -3879,32 +3863,25 @@ pub(crate) fn foreground_hyprland_refusal(detail: impl Into<String>) -> ToolResu
     )
 }
 
-pub(crate) async fn foreground_hyprland_action(
+pub(crate) async fn plugin_action(
+    plan: crate::interaction::Admitted,
     args: &Value,
     pid: u32,
     xid: u64,
-    action: crate::wayland::hyprland_input::Action,
+    input: impl Into<crate::wayland::hyprland_input::Command>,
 ) -> ToolResult {
-    if !crate::wayland::hyprland_input::enabled() {
-        return foreground_hyprland_refusal("production Hyprland input plugin is unavailable");
+    if !plan.plugin() || !crate::wayland::hyprland_input::enabled() {
+        return plugin_refusal(plan, "Hyprland input plugin is unavailable");
     }
     let owner = named_session_cursor_key(args);
+    let input = input.into();
     let (_cancellation, dispatch) = match spawn_isolated_hyprland(args, move |cancellation| {
-        crate::wayland::hyprland_input::execute_foreground(owner, pid, xid, action, cancellation)
+        crate::wayland::hyprland_input::execute(plan, owner, (pid, xid), input, None, cancellation)
     }) {
         Ok(dispatch) => dispatch,
-        Err(_) => return foreground_hyprland_refusal("authenticated admitted lifecycle required"),
+        Err(_) => return plugin_refusal(plan, "authenticated admitted lifecycle required"),
     };
-    hyprland_input_result(
-        match dispatch.await {
-            Ok(result) => result,
-            Err(error) => Err(crate::wayland::hyprland_input::unknown_dispatch(
-                error.into(),
-                0,
-            )),
-        },
-        true,
-    )
+    plugin_outcome(plan, dispatch.await, false)
 }
 
 pub(crate) fn foreground_hyprland_key(
@@ -3933,6 +3910,7 @@ pub(crate) fn foreground_hyprland_key(
 }
 
 pub(crate) async fn focus_hyprland_foreground(
+    plan: crate::interaction::Admitted,
     state: &Arc<ToolState>,
     args: &Value,
     pid: u32,
@@ -3958,7 +3936,8 @@ pub(crate) async fn focus_hyprland_foreground(
         .await;
     }
     if let Some(element) = element {
-        let activation = foreground_hyprland_action(
+        let activation = plugin_action(
+            plan,
             args,
             pid,
             xid,

@@ -37,7 +37,6 @@ use std::time::{Duration, Instant};
 use crate::interaction::operation_deadline;
 use crate::x11::WindowInfo;
 
-const FOCUS_CONFIRM: Duration = Duration::from_millis(500);
 const CALL_CAP: Duration = Duration::from_millis(800);
 const CAPTURE_CAP: Duration = Duration::from_secs(5);
 
@@ -609,14 +608,6 @@ fn shell_sequence_id(window_id: u64) -> Option<u32> {
     u32::try_from(window_id).ok()
 }
 
-/// Fresh focus readback for one exact window ID.
-fn exact_window_focused(windows: &[ShellWindow], window_id: u32) -> bool {
-    let mut matches = windows
-        .iter()
-        .filter(|window| window.info.xid == u64::from(window_id));
-    matches.next().is_some_and(|window| window.focused) && matches.next().is_none()
-}
-
 /// Enumerate exact browser-window ids for one process through the verified
 /// GNOME Shell helper. `None` means no trusted helper is available; an empty
 /// vector means the trusted helper found no owned windows.
@@ -659,22 +650,6 @@ fn trusted_shell_windows(filter_pid: Option<u32>, deadline: Instant) -> Option<V
     parse_shell_windows(&raw, filter_pid)
 }
 
-/// Ask GNOME Shell to focus and raise one stable-sequence window.
-///
-/// Returns `false` when the helper is absent, the id is unknown, or Shell did
-/// not confirm focus. Callers must not inject global libei input unless this
-/// returns true: portal input is focus-bound and otherwise targets whichever
-/// application the user happened to be using.
-pub fn activate_window(window_id: u64) -> bool {
-    let Some(window_id) = shell_sequence_id(window_id) else {
-        return false;
-    };
-    let deadline = operation_deadline(FOCUS_CONFIRM);
-    let accepted = gdbus_call("Activate", &[window_id.to_string()], deadline)
-        .is_some_and(|output| output.trim_start().starts_with("(true,"));
-    accepted && focus_confirmed(deadline, |deadline| window_is_focused(window_id, deadline))
-}
-
 fn focus_confirmed(deadline: Instant, mut focused: impl FnMut(Instant) -> bool) -> bool {
     crate::interaction::confirm(deadline, |deadline| Ok::<_, ()>(focused(deadline)))
         .unwrap_or(false)
@@ -705,7 +680,13 @@ pub(crate) fn move_window(window_id: u64, x: i32, y: i32, deadline: Instant) -> 
 
 /// Activate exact window `window_id` of `pid` through the verified Shell
 /// owner and read the focus back by `deadline`.
-pub fn trusted_focus_window(pid: u32, window_id: u64, deadline: Instant) -> anyhow::Result<()> {
+pub(crate) fn trusted_focus_window(
+    permit: &crate::interaction::ForegroundPermit,
+    pid: u32,
+    window_id: u64,
+    deadline: Instant,
+) -> anyhow::Result<()> {
+    permit.check()?;
     let accepted = shell_sequence_id(window_id).is_some_and(|id| {
         trusted_gdbus_call("Activate", &[id.to_string()], deadline)
             .is_some_and(|output| output.trim_start().starts_with("(true,"))
@@ -722,13 +703,6 @@ pub fn trusted_focus_window(pid: u32, window_id: u64, deadline: Instant) -> anyh
         anyhow::bail!("GNOME Shell did not confirm activation of exact window {window_id}");
     }
     Ok(())
-}
-
-fn window_is_focused(window_id: u32, deadline: Instant) -> bool {
-    let Some(raw) = gdbus_call("GetRects", &[], deadline) else {
-        return false;
-    };
-    parse_shell_windows(&raw, None).is_some_and(|windows| exact_window_focused(&windows, window_id))
 }
 
 fn parse_windows(raw: &str, filter_pid: Option<u32>) -> Option<Vec<WindowInfo>> {
@@ -1315,34 +1289,18 @@ mod tests {
     }
 
     #[test]
-    fn focus_readback_requires_the_exact_window() {
-        let sibling_focused = [
-            shell_window(363, 6079, 0, true),
-            shell_window(438, 6079, 600, false),
-        ];
-        assert!(!exact_window_focused(&sibling_focused, 438));
-        assert!(exact_window_focused(&sibling_focused, 363));
-        let target_focused = [
-            shell_window(363, 6079, 0, false),
-            shell_window(438, 6079, 600, true),
-        ];
-        assert!(exact_window_focused(&target_focused, 438));
-        assert!(!exact_window_focused(&target_focused, 999));
-        let duplicate = [
-            shell_window(438, 6079, 0, true),
-            shell_window(438, 6079, 600, true),
-        ];
-        assert!(!exact_window_focused(&duplicate, 438));
-    }
-
-    #[test]
     fn accessibility_fallback_handles_are_not_shell_sequences() {
         // The AT-SPI window list hands out `pid << 16 | ordinal`.
         let handle = 3_592_163u64 << 16;
         assert_eq!(shell_sequence_id(handle), None);
-        assert!(!activate_window(handle));
         let deadline = Instant::now() + Duration::from_secs(1);
-        assert!(trusted_focus_window(3_592_163, handle, deadline).is_err());
+        assert!(trusted_focus_window(
+            &crate::interaction::ForegroundPermit::for_test(),
+            3_592_163,
+            handle,
+            deadline
+        )
+        .is_err());
         assert_eq!(shell_sequence_id(u64::from(u32::MAX)), Some(u32::MAX));
         assert_eq!(shell_sequence_id(33), Some(33));
     }

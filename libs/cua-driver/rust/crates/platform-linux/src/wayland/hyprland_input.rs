@@ -1038,215 +1038,57 @@ pub fn cleanup_runtime(prefix: &str) {
     }
 }
 
-/// Only same-lifecycle actions serialize. Independent authenticated sessions
-/// use independent sockets/seats and may overlap. Never retry unknown effects.
+pub(crate) enum Command {
+    Single(Action),
+    Text(String),
+    Wheel(Vec<Action>),
+}
+impl From<Action> for Command {
+    fn from(value: Action) -> Self {
+        Self::Single(value)
+    }
+}
+
+/// One lifecycle owns each lane. A primary-seat operation needs a foreground
+/// permit even when the same client previously handled an isolated action.
 pub(crate) fn execute(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    action: Action,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_with_started(owner, pid, address, action, None, cancellation)
-}
-
-pub(crate) fn execute_with_started(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    action: Action,
-    started: Option<tokio::sync::oneshot::Sender<()>>,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_routed(
-        owner,
-        pid,
-        address,
-        action,
-        started,
-        cancellation,
-        DeliveryRoute::Background,
-    )
-}
-
-pub(crate) fn execute_foreground(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    action: Action,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_foreground_with_started(owner, pid, address, action, None, cancellation)
-}
-
-pub(crate) fn execute_foreground_with_started(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    action: Action,
-    started: Option<tokio::sync::oneshot::Sender<()>>,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_routed(
-        owner,
-        pid,
-        address,
-        action,
-        started,
-        cancellation,
-        DeliveryRoute::Foreground,
-    )
-}
-
-fn execute_routed(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    action: Action,
-    started: Option<tokio::sync::oneshot::Sender<()>>,
-    cancellation: ActionCancellation,
-    route: DeliveryRoute,
-) -> Result<Value> {
-    execute_actions_routed(
-        owner,
-        (pid, address),
-        vec![action],
-        started,
-        cancellation,
-        route,
-        false,
-    )
-}
-
-pub(crate) fn execute_foreground_text(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    text: &str,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_text_routed(
-        owner,
-        pid,
-        address,
-        text,
-        cancellation,
-        DeliveryRoute::Foreground,
-    )
-}
-
-pub(crate) fn execute_background_text(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    text: &str,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_text_routed(
-        owner,
-        pid,
-        address,
-        text,
-        cancellation,
-        DeliveryRoute::Background,
-    )
-}
-
-pub(crate) fn execute_scroll(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    actions: Vec<Action>,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_scroll_routed(
-        owner,
-        pid,
-        address,
-        actions,
-        cancellation,
-        DeliveryRoute::Background,
-    )
-}
-
-pub(crate) fn execute_foreground_scroll(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    actions: Vec<Action>,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_scroll_routed(
-        owner,
-        pid,
-        address,
-        actions,
-        cancellation,
-        DeliveryRoute::Foreground,
-    )
-}
-
-/// One packet keeps the single-action reply; several run as a paced sequence
-/// whose `delivered_count` counts acknowledged wheel packets, not detents.
-fn execute_scroll_routed(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    actions: Vec<Action>,
-    cancellation: ActionCancellation,
-    route: DeliveryRoute,
-) -> Result<Value> {
-    ensure!(
-        !actions.is_empty() && actions.iter().all(|a| matches!(a, Action::Scroll { .. })),
-        "scroll requires wheel actions"
-    );
-    let sequence = actions.len() > 1;
-    execute_actions_routed(
-        owner,
-        (pid, address),
-        actions,
-        None,
-        cancellation,
-        route,
-        sequence,
-    )
-}
-
-fn execute_text_routed(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    text: &str,
-    cancellation: ActionCancellation,
-    route: DeliveryRoute,
-) -> Result<Value> {
-    let actions = text_actions(text)?;
-    ensure!(
-        !actions.is_empty(),
-        "{} text must not be empty",
-        route.mode()
-    );
-    execute_actions_routed(
-        owner,
-        (pid, address),
-        actions,
-        None,
-        cancellation,
-        route,
-        true,
-    )
-}
-
-/// `target` is the exact (pid, Hyprland window address) the actions go to.
-fn execute_actions_routed(
+    plan: crate::interaction::Admitted,
     owner: Option<String>,
     target: (u32, u64),
-    actions: Vec<Action>,
+    input: Command,
     started: Option<tokio::sync::oneshot::Sender<()>>,
     cancellation: ActionCancellation,
-    route: DeliveryRoute,
-    text: bool,
 ) -> Result<Value> {
+    ensure!(plan.plugin(), "no admitted Hyprland route");
+    let permit = plan
+        .plugin_foreground()
+        .then(|| plan.permit())
+        .transpose()?;
+    let route = if permit.is_some() {
+        DeliveryRoute::Foreground
+    } else {
+        DeliveryRoute::Background
+    };
+    let (actions, sequence) = match input {
+        Command::Single(action) => (vec![action], false),
+        Command::Text(text) => {
+            let actions = text_actions(&text)?;
+            ensure!(
+                !actions.is_empty(),
+                "{} text must not be empty",
+                route.mode()
+            );
+            (actions, true)
+        }
+        Command::Wheel(actions) => {
+            ensure!(
+                !actions.is_empty() && actions.iter().all(|a| matches!(a, Action::Scroll { .. })),
+                "scroll requires wheel actions"
+            );
+            let sequence = actions.len() > 1;
+            (actions, sequence)
+        }
+    };
     let (pid, address) = target;
     cancellation.check()?;
     ensure!(enabled(), "Hyprland isolated input is unavailable");
@@ -1297,8 +1139,11 @@ fn execute_actions_routed(
     slot.as_mut()
         .context("missing input connection")?
         .cancellation = cancellation;
+    if let Some(permit) = permit {
+        permit.check()?;
+    }
     let mut value =
-        dispatch_actions_in_slot(&mut slot, actions, started, route, text, Client::attest)?;
+        dispatch_actions_in_slot(&mut slot, actions, started, route, sequence, Client::attest)?;
     if admission == Admission::User {
         value["admission"] = json!("user");
     }

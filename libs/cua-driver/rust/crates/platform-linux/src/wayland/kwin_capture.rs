@@ -684,7 +684,12 @@ fn is_active(state: Option<u32>) -> bool {
 /// and confirm it from KWin's own state. Input sent afterwards still goes to
 /// whatever holds focus at that moment; the caller must not treat this as a
 /// binding between the window and later global input.
-pub fn activate(window_id: u64, pid: Option<u32>) -> anyhow::Result<()> {
+pub(crate) fn activate(
+    permit: &crate::interaction::ForegroundPermit,
+    window_id: u64,
+    pid: Option<u32>,
+) -> anyhow::Result<()> {
+    permit.check()?;
     let uuid = ids()
         .lock()
         .map_err(|_| anyhow::anyhow!("KWin id registry poisoned"))?

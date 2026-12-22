@@ -1756,7 +1756,15 @@ fn ewmh_activate_window(
 /// swap behind `bring_to_front`. Returns the window that was active before, so
 /// the caller can report/inspect it. Best-effort; returns `None` prior on a
 /// headless display.
-pub fn x11_activate_window_persistent(xid: u64) -> Result<Option<u64>> {
+pub(crate) fn x11_activate_window_persistent(
+    permit: &crate::interaction::ForegroundPermit,
+    xid: u64,
+) -> Result<Option<u64>> {
+    permit.check()?;
+    anyhow::ensure!(
+        !crate::session::is_wayland(),
+        "cannot activate a native window with X11"
+    );
     // Called directly from the tool layer (bring_to_front / foreground
     // activation), not through `send_virtual_pointer_*`/`deliver`, so without
     // this guard its `XSetErrorHandler` swap below can race theirs: whichever

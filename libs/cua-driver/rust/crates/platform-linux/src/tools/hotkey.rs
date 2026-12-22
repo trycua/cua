@@ -13,14 +13,12 @@ use std::sync::Arc;
 
 use super::impl_::{
     background_key_route, focus_by_pixel, focus_hyprland_foreground, focus_nested_inject_target,
-    foreground_budget, foreground_hyprland_action, foreground_hyprland_key,
-    foreground_hyprland_refusal, hyprland_foreground, input_error_result,
-    invalid_pointer_arguments, is_chromium_embedder, is_modifier, isolated_hyprland_action,
-    isolated_hyprland_background, isolated_hyprland_refusal, key_route_result,
-    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
-    position_named_session_keyboard_cursor, prove_token_element, resolve_cursor_key,
-    resolve_element_local_coords, spawn_blocking_bounded, stale_observed_element,
-    unavailable_chromium_background, unavailable_gtk_keyboard_background,
+    foreground_budget, foreground_hyprland_key, foreground_hyprland_refusal, input_error_result,
+    invalid_pointer_arguments, is_chromium_embedder, is_modifier, isolated_hyprland_refusal,
+    key_route_result, keys_refused_for_focused_app_while_action_runs,
+    keys_refused_while_action_runs, plugin_action, position_named_session_keyboard_cursor,
+    prove_token_element, resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
+    stale_observed_element, unavailable_chromium_background, unavailable_gtk_keyboard_background,
     unavailable_qt_shortcut_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_keyboard_background, wm_chord_background, KeyRoute, ToolState,
 };
@@ -238,9 +236,14 @@ impl Tool for HotkeyTool {
         let key_display = format!("{}+{}", mods.join("+"), key);
         let key_for_wayland = key.clone();
         let mods_for_wayland = mods.clone();
-        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+        let plan = crate::interaction::Planned::new(
+            crate::interaction::Gesture::Key,
+            crate::input::delivery::DeliveryMode::from_args(&args),
+        )
+        .admit();
+        let delivery = plan.delivery();
 
-        if isolated_hyprland_background(delivery) {
+        if plan.isolated() {
             if xid_opt.is_none() {
                 return isolated_hyprland_refusal(
                     "an exact window_id is required for isolated hotkeys",
@@ -267,7 +270,8 @@ impl Tool for HotkeyTool {
             }
             position_named_session_keyboard_cursor(&self.state, &args, pid, xid, None, None, false)
                 .await;
-            return isolated_hyprland_action(
+            return plugin_action(
+                plan,
                 &args,
                 pid,
                 xid,
@@ -311,7 +315,7 @@ impl Tool for HotkeyTool {
             );
         }
 
-        if hyprland_foreground(delivery) {
+        if plan.plugin_foreground() {
             if xid_opt.is_none() {
                 return foreground_hyprland_refusal("an exact window_id is required");
             }
@@ -332,9 +336,16 @@ impl Tool for HotkeyTool {
                 Ok(action) => action,
                 Err(error) => return error,
             };
-            if let Err(error) =
-                focus_hyprland_foreground(&self.state, &args, pid, xid, token.clone(), px.zip(py))
-                    .await
+            if let Err(error) = focus_hyprland_foreground(
+                plan,
+                &self.state,
+                &args,
+                pid,
+                xid,
+                token.clone(),
+                px.zip(py),
+            )
+            .await
             {
                 return error;
             }
@@ -350,7 +361,7 @@ impl Tool for HotkeyTool {
                 )
                 .await;
             }
-            return foreground_hyprland_action(&args, pid, xid, action).await;
+            return plugin_action(plan, &args, pid, xid, action).await;
         }
 
         position_named_session_keyboard_cursor(
@@ -364,7 +375,7 @@ impl Tool for HotkeyTool {
         )
         .await;
 
-        if crate::wayland::is_inject_mode() {
+        if plan.injected() {
             if let Err(error) =
                 focus_nested_inject_target(&self.state, &args, pid, xid, token.clone(), px.zip(py))
                     .await
@@ -389,7 +400,7 @@ impl Tool for HotkeyTool {
         // Chromium renderer shortcuts need DOM focus established by a real
         // pointer event. Component.GrabFocus alone can report success while
         // the renderer still drops the virtual-keyboard chord.
-        if delivery.is_foreground() && crate::session::is_wayland() && is_chromium_embedder(pid) {
+        if delivery.is_foreground() && plan.is_native() && is_chromium_embedder(pid) {
             if let Some(element) = token.clone() {
                 let coordinates = tokio::task::spawn_blocking(move || {
                     resolve_element_local_coords(pid, &element, Some(xid))
@@ -461,19 +472,15 @@ impl Tool for HotkeyTool {
             "hotkey",
             foreground_budget(1),
             move || -> anyhow::Result<KeyRoute> {
-                if crate::session::is_wayland() {
+                if plan.is_native() {
                     // Native Wayland: focus the exact target, send the chord to
                     // the focused surface, and give the focus back, as
                     // press_key does.
                     let mut combo: Vec<String> = mods_for_wayland.clone();
                     combo.push(key_for_wayland.clone());
-                    return crate::interaction::with_target_foreground(
-                        pid,
-                        xid,
-                        crate::interaction::session_policy().key,
-                        || crate::wayland::hotkey_focused(&combo),
-                    )
-                    .map(KeyRoute::Native);
+                    return plan
+                        .foreground(pid, xid, || crate::wayland::hotkey_focused(&combo))
+                        .map(KeyRoute::Native);
                 }
                 let m: Vec<&str> = mods.iter().map(String::as_str).collect();
                 // foreground: activate the target first, then inject the accelerator
@@ -481,13 +488,11 @@ impl Tool for HotkeyTool {
                 // (`send_key`) are dropped by GTK/Qt/Chromium/Firefox, so the
                 // foreground rung must use XTest, which reaches the focused window.
                 if deliver_fg {
-                    return crate::interaction::with_x11_foreground(
-                        xid,
-                        crate::input::ForegroundOptions::keyboard(),
-                        crate::interaction::session_policy().key,
-                        || crate::input::send_key_xtest(&key, &m),
-                    )
-                    .map(|((), report)| KeyRoute::Foreground(report));
+                    return plan
+                        .x11(xid, crate::input::ForegroundOptions::keyboard(), || {
+                            crate::input::send_key_xtest(&key, &m)
+                        })
+                        .map(|((), report)| KeyRoute::Foreground(report));
                 }
                 background_key_route(&cursor_id, pid, xid, px_target, &key, &m, token.as_ref())
             },

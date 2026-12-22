@@ -149,8 +149,6 @@ pub fn prepare_target(
         Target::Window(id) => {
             single_output_pointer(&scene)?;
             pointer_admission(&scene.window(id).map_err(input_unavailable)?, points)?;
-            activate_in(&mut gate.ipc, id, None, FOCUS_CONFIRM_TIMEOUT)
-                .map_err(input_unavailable)?;
             gate.window = Some(id);
         }
         Target::Desktop => desktop_admission(&scene, &gate.points)?,

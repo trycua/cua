@@ -11,7 +11,7 @@ use cua_driver_core::browser::{
 };
 
 use crate::atspi::AtspiNode;
-use crate::interaction::{session_policy, with_target_foreground};
+use crate::interaction::Admitted;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConsentButtonCandidate {
@@ -366,7 +366,7 @@ fn exact_button_center(
 }
 
 fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
-    with_target_foreground(pid, window_id, session_policy().setup, || {
+    Admitted::setup().foreground(pid, window_id, || {
         let tree = crate::atspi::walk_tree(pid, window_id, None);
         let index = exact_allow_button(&tree.nodes, &tree.bounds)
             .map_err(|error| anyhow::anyhow!(error.message))?

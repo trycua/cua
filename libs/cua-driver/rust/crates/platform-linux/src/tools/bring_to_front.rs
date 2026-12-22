@@ -8,7 +8,7 @@ use cua_driver_core::{
 };
 use serde_json::Value;
 
-use super::impl_::{foreground_hyprland_action, foreground_hyprland_refusal};
+use super::impl_::{foreground_hyprland_refusal, plugin_action};
 
 // ── bring_to_front (Linux) ───────────────────────────────────────────────────
 
@@ -51,78 +51,52 @@ impl Tool for BringToFrontTool {
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         let pid = args.u64_or("pid", 0) as u32;
-        if crate::session::is_wayland() {
-            let window_id = match args.opt_u64("window_id") {
-                Some(window_id) => window_id,
-                None => match crate::inventory::for_pid(pid) {
-                    Ok(record) => record.key.id,
-                    Err(error) => return ToolResult::error(format!("bring_to_front: {error:#}")),
-                },
-            };
-            if crate::session::is_wayland()
-                && crate::session::native_is(crate::session::Compositor::Hyprland)
-            {
-                if args.opt_u64("window_id").is_none() {
-                    return foreground_hyprland_refusal("an exact window_id is required");
-                }
-                return foreground_hyprland_action(
-                    &args,
-                    pid,
-                    window_id,
-                    crate::wayland::hyprland_input::Action::Activate,
-                )
-                .await;
+        use crate::interaction::{Gesture, Planned};
+        let plan = Planned::new(
+            Gesture::BringToFront,
+            crate::input::delivery::DeliveryMode::Foreground,
+        )
+        .admit();
+        let window_id = match args.opt_u64("window_id") {
+            Some(id) => id,
+            None if plan.plugin_foreground() => {
+                return foreground_hyprland_refusal("an exact window_id is required")
             }
-            let result = tokio::task::spawn_blocking(move || {
-                crate::wayland::activate_window(window_id, Some(pid))
-            })
-            .await;
-            return match result {
-                Ok(Ok(())) => {
-                    ToolResult::text(format!("Brought Wayland window {window_id} to front."))
-                        .with_structured(serde_json::json!({
-                            "window_id": window_id,
-                            "platform": "linux",
-                            "session": "wayland",
-                        }))
-                }
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
-                Err(error) => ToolResult::error(format!("Task error: {error}")),
-            };
-        }
-
-        // X11: resolve the target xid (window_id, else first window for pid).
-        let xid = match args.opt_u64("window_id") {
-            Some(x) => x,
-            None => {
-                let windows =
-                    tokio::task::spawn_blocking(move || crate::x11::list_windows(Some(pid)))
-                        .await
-                        .unwrap_or_default();
-                match windows.first() {
-                    Some(w) => w.xid,
-                    None => {
-                        return ToolResult::error(format!(
-                        "bring_to_front: no window_id given and no windows found for pid {pid}."
-                    ))
-                    }
-                }
-            }
+            None => match crate::inventory::for_pid(pid) {
+                Ok(record) => record.key.id,
+                Err(error) => return ToolResult::error(format!("bring_to_front: {error:#}")),
+            },
         };
-        let r =
-            tokio::task::spawn_blocking(move || crate::input::x11_activate_window_persistent(xid))
-                .await;
-        match r {
-            Ok(Ok(prior)) => ToolResult::text(format!(
-                "✅ Brought window {xid} to front (X11 _NET_ACTIVE_WINDOW)."
-            ))
-            .with_structured(serde_json::json!({
-                "window_id": xid,
-                "prior_active": prior,
-                "platform": "linux",
-            })),
-            Ok(Err(e)) => ToolResult::error(format!("bring_to_front failed: {e}")),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
+        if plan.plugin_foreground() {
+            return plugin_action(
+                plan,
+                &args,
+                pid,
+                window_id,
+                crate::wayland::hyprland_input::Action::Activate,
+            )
+            .await;
+        }
+        match super::impl_::spawn_blocking_bounded(
+            "bring_to_front",
+            super::impl_::foreground_budget(0),
+            move || plan.bring_to_front(pid, window_id),
+        )
+        .await
+        {
+            Ok(Ok((transport, prior))) => crate::interaction::recorded(
+                ToolResult::text(format!("Brought window {window_id} to front.")).with_structured(
+                    serde_json::json!({
+                        "window_id":window_id, "prior_active":prior, "platform":"linux"
+                    }),
+                ),
+                "bring_to_front",
+                &args,
+                transport,
+                cua_driver_core::action_record::ActualDelivery::Foreground,
+            ),
+            Ok(Err(error)) => ToolResult::error(format!("bring_to_front: {error:#}")),
+            Err(error) => ToolResult::error(format!("Task error: {error}")),
         }
     }
 }

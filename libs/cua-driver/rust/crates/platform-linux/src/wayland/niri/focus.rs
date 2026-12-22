@@ -167,7 +167,12 @@ fn timed_out(error: &anyhow::Error) -> bool {
 }
 
 /// Focus an exact niri window for input, confirmed by read-back.
-pub fn activate(id: u64, pid: Option<u32>) -> Result<()> {
+pub(crate) fn activate(
+    permit: &crate::interaction::ForegroundPermit,
+    id: u64,
+    pid: Option<u32>,
+) -> Result<()> {
+    permit.check()?;
     activate_in(&mut ipc(), id, pid, FOCUS_CONFIRM_TIMEOUT).map_err(input_unavailable)
 }
 
@@ -197,10 +202,26 @@ pub fn keyboard_layout() -> Result<u32> {
 /// window had focus, and each output's previously active workspace.
 /// Focusing a window on another workspace switches to it; the restore
 /// switches back, also after a focus niri did not confirm.
+#[derive(Clone)]
 pub(crate) struct SavedFocus {
     prior: Option<IpcWindow>,
     workspaces: Vec<IpcWorkspace>,
     target: IpcWindow,
+}
+
+impl SavedFocus {
+    pub(crate) fn previous(&self) -> cua_driver_core::desktop_state::Window {
+        self.prior
+            .as_ref()
+            .map(|window| cua_driver_core::desktop_state::Window {
+                pid: window
+                    .pid
+                    .and_then(|pid| pid.try_into().ok())
+                    .unwrap_or_default(),
+                id: window.id,
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Save the focus `id` would take for `pid`, or `None` when it already has
@@ -224,6 +245,7 @@ pub(crate) fn save_focus<C: FnMut(Instant) -> Result<UnixStream>>(
 
 /// Focus the saved target and read the focus back.
 pub(crate) fn focus_saved<C: FnMut(Instant) -> Result<UnixStream>>(
+    _permit: &crate::interaction::ForegroundPermit,
     ipc: &mut Ipc<C>,
     saved: &SavedFocus,
     confirm: Duration,
@@ -233,6 +255,7 @@ pub(crate) fn focus_saved<C: FnMut(Instant) -> Result<UnixStream>>(
 
 /// Give back what [`focus_saved`] changed, within the `cleanup` deadline.
 pub(crate) fn restore_saved<C: FnMut(Instant) -> Result<UnixStream>>(
+    _permit: &crate::interaction::ForegroundPermit,
     ipc: &mut Ipc<C>,
     saved: SavedFocus,
     cleanup: Instant,
@@ -386,9 +409,23 @@ mod tests {
         interaction::transaction(
             ipc,
             |ipc| save_focus(ipc, pid, id),
-            |ipc, saved| focus_saved(ipc, saved, confirm),
+            |ipc, saved| {
+                focus_saved(
+                    &crate::interaction::ForegroundPermit::for_test(),
+                    ipc,
+                    saved,
+                    confirm,
+                )
+            },
             body,
-            restore_saved,
+            |ipc, saved, deadline| {
+                restore_saved(
+                    &crate::interaction::ForegroundPermit::for_test(),
+                    ipc,
+                    saved,
+                    deadline,
+                )
+            },
         )
     }
 

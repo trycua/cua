@@ -15,9 +15,9 @@ use std::sync::Arc;
 use crate::routes::LinuxPointer as _;
 
 use super::impl_::{
-    foreground_budget, input_error_result, isolated_hyprland_background, named_session_cursor_key,
-    resolve_cursor_key, reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded,
-    spawn_isolated_hyprland, ToolState,
+    foreground_budget, input_error_result, named_session_cursor_key, resolve_cursor_key,
+    reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
+    ToolState,
 };
 
 // ── move_cursor ───────────────────────────────────────────────────────────────
@@ -174,20 +174,29 @@ impl MoveCursorTool {
             "Agent cursor '{cursor_id}' moved over window {xid} at ({shot_x:.0}, {shot_y:.0})"
         );
         let delivery = crate::input::delivery::DeliveryMode::from_args(args);
-        if !crate::session::is_wayland() {
+        let plan =
+            crate::interaction::Planned::new(crate::interaction::Gesture::Hover, delivery).admit();
+        if !plan.is_native() {
             if let Some((sx, sy)) = screen {
                 return self
                     .hover_x11(args, pid, xid, (shot_x, shot_y), (sx, sy), &moved)
                     .await;
             }
         }
-        if !isolated_hyprland_background(delivery) {
+        if !plan.isolated() {
             return window_hover_result(&moved, args, HoverOutcome::Unavailable);
         }
         let owner = named_session_cursor_key(args);
         let action = crate::wayland::hyprland_input::Action::Hover { x, y };
         let (_cancellation, dispatch) = match spawn_isolated_hyprland(args, move |cancellation| {
-            crate::wayland::hyprland_input::execute(owner, pid, xid, action, cancellation)
+            crate::wayland::hyprland_input::execute(
+                plan,
+                owner,
+                (pid, xid),
+                action.into(),
+                None,
+                cancellation,
+            )
         }) {
             Ok(dispatch) => dispatch,
             Err(_) => return window_hover_result(&moved, args, HoverOutcome::Unavailable),

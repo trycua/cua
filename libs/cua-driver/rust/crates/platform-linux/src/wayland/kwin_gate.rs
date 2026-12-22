@@ -93,13 +93,17 @@ pub(crate) fn gated<T>(
 /// Activate `window_id` and confirm KWin moved keyboard focus to it. Only
 /// inside [`gated`] for the same window: outside it, focus could move again
 /// before input lands, and the input would reach another window.
-pub(crate) fn activate_for_input(window_id: u64, pid: Option<u32>) -> anyhow::Result<()> {
+pub(crate) fn activate_for_input(
+    permit: &crate::interaction::ForegroundPermit,
+    window_id: u64,
+    pid: Option<u32>,
+) -> anyhow::Result<()> {
     if ARMED.with(Cell::get) != Some(window_id) {
         return Err(unavailable(window_id));
     }
     let uuid = kwin_capture::uuid_for(window_id).ok_or_else(|| unavailable(window_id))?;
     let owner = kwin_helper::gate_owner().ok_or_else(|| unavailable(window_id))?;
-    kwin_capture::activate(window_id, pid)?;
+    kwin_capture::activate(permit, window_id, pid)?;
     // A menu may leave keyboard focus on its verified owner. This preflight
     // never changes the armed target: the compositor still checks each event
     // against the popup itself, so input cannot reach the parent or a sibling.
@@ -234,7 +238,12 @@ mod tests {
     #[test]
     fn a_window_is_activated_for_input_only_under_its_own_gate() {
         let window = 0xE000_0001;
-        let error = activate_for_input(window, None).unwrap_err();
+        let error = activate_for_input(
+            &crate::interaction::ForegroundPermit::for_test(),
+            window,
+            None,
+        )
+        .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -243,7 +252,12 @@ mod tests {
         );
         let _armed = Armed::bind(window + 1);
         assert!(armed());
-        let error = activate_for_input(window, None).unwrap_err();
+        let error = activate_for_input(
+            &crate::interaction::ForegroundPermit::for_test(),
+            window,
+            None,
+        )
+        .unwrap_err();
         assert!(
             error
                 .to_string()

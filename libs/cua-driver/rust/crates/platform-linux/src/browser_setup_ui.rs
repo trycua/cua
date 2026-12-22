@@ -15,7 +15,7 @@ use cua_driver_core::browser::{
 };
 
 use crate::atspi::AtspiNode;
-use crate::interaction::{session_policy, with_target_foreground};
+use crate::interaction::Admitted;
 use crate::routes::LinuxPointer as _;
 
 fn field_equals(node: &AtspiNode, expected: &str) -> bool {
@@ -140,7 +140,7 @@ fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
 }
 
 fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
-    with_target_foreground(pid, window_id, session_policy().setup, || {
+    Admitted::setup().foreground(pid, window_id, || {
         crate::security_prompt::refuse_active_prompt()?;
         if crate::session::is_wayland() {
             crate::wayland::hotkey_focused(&["ctrl".to_owned(), "w".to_owned()]).map(drop)
@@ -253,7 +253,7 @@ fn trusted_setup_navigation(
     // `ctrl+l` then focuses the address field. Both are single letters, so
     // neither depends on the keyboard layout the way punctuation does.
     let focus_omnibox = || -> anyhow::Result<()> {
-        with_target_foreground(pid, window_id, session_policy().setup, || {
+        Admitted::setup().foreground(pid, window_id, || {
             crate::security_prompt::refuse_active_prompt()?;
             if wayland {
                 crate::wayland::hotkey_focused(&["ctrl".to_owned(), "l".to_owned()]).map(drop)
@@ -263,7 +263,7 @@ fn trusted_setup_navigation(
         })
     };
 
-    with_target_foreground(pid, window_id, session_policy().setup, || {
+    Admitted::setup().foreground(pid, window_id, || {
         crate::security_prompt::refuse_active_prompt()?;
         if wayland {
             crate::wayland::hotkey_focused(&["ctrl".to_owned(), "t".to_owned()]).map(drop)
@@ -300,7 +300,7 @@ fn trusted_setup_navigation(
         wayland && crate::session::native_is(crate::session::Compositor::Niri),
         clipboard,
         |inputs| {
-            with_target_foreground(pid, window_id, session_policy().setup, || {
+            Admitted::setup().foreground(pid, window_id, || {
                 for (index, input) in inputs.iter().enumerate() {
                     if index > 0 {
                         std::thread::sleep(Duration::from_millis(60));
@@ -326,7 +326,7 @@ fn trusted_setup_navigation(
 
     // Commit. Enter is the one synthesized keystroke left, and it carries no
     // layout dependency.
-    with_target_foreground(pid, window_id, session_policy().setup, || {
+    Admitted::setup().foreground(pid, window_id, || {
         crate::security_prompt::refuse_active_prompt()?;
         if wayland {
             crate::wayland::hotkey_focused(&["enter".to_owned()]).map(drop)
@@ -653,10 +653,7 @@ fn set_remote_debugging(
                     handle.trusted_checkbox_fallback_attempted = true;
                     handle.foregrounded_window = true;
                     let trusted_navigation = handle.trusted_setup_navigation;
-                    let clicked = with_target_foreground(
-                        pid,
-                        window_id,
-                        session_policy().setup,
+                    let clicked = Admitted::setup().foreground(pid, window_id,
                         || {
                             std::thread::sleep(Duration::from_millis(60));
                             let tree = crate::atspi::walk_tree(pid, window_id, None);

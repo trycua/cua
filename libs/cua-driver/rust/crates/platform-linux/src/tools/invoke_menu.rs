@@ -185,10 +185,18 @@ impl Tool for InvokeMenuTool {
         // under the focus guard). `delivery_mode:"foreground"` is the explicit
         // escalation that activates the window first, as every other tool.
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+        let plan =
+            crate::interaction::Planned::new(crate::interaction::Gesture::InvokeMenu, delivery)
+                .admit();
         let (pid, window_id, path) = match Self::parse_args(args) {
             Ok(parsed) => parsed,
             Err(result) => return result,
         };
+        if plan.is_native() && delivery.is_background() {
+            return crate::input::delivery::background_unavailable_error(
+                crate::input::delivery::BackgroundUnavailable::MenuOpenGrabsKeyboard,
+            );
+        }
         if crate::inventory::exact(pid, window_id).is_err() {
             return menu_refusal("invoke_menu: window_id does not belong to pid".into());
         }
@@ -204,11 +212,7 @@ impl Tool for InvokeMenuTool {
                     )
                     .and_then(require_menu_reply)
                 };
-                if crate::session::is_wayland() {
-                    invoke().map(|value| (value, None))
-                } else {
-                    crate::input::focus_guard::guarded(Some(pid), invoke)
-                }
+                crate::input::focus_guard::guarded(Some(pid), invoke)
             })
             .await;
             return match outcome {
@@ -245,55 +249,22 @@ impl Tool for InvokeMenuTool {
             };
         }
 
-        let activation = if crate::session::is_wayland() {
-            let result = tokio::task::spawn_blocking(move || {
-                crate::wayland::activate_window(window_id, Some(pid))
-            })
-            .await;
-            match result {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => {
-                    return menu_refusal(format!(
-                        "invoke_menu: target window could not be activated: {error}"
-                    ))
-                }
-                Err(error) => {
-                    return menu_refusal(format!("invoke_menu: activation task failed: {error}"))
-                }
-            }
-        } else {
-            match tokio::task::spawn_blocking(move || {
-                crate::input::x11_activate_window_persistent(window_id)
-            })
-            .await
-            {
-                Ok(Ok(prior)) => Some(prior),
-                Ok(Err(error)) => {
-                    return menu_refusal(format!(
-                        "invoke_menu: target window could not be activated: {error}"
-                    ))
-                }
-                Err(error) => {
-                    return menu_refusal(format!("invoke_menu: activation task failed: {error}"))
-                }
-            }
-        };
-
-        let outcome = tokio::task::spawn_blocking(move || {
-            let result = crate::atspi::native::invoke_menu_path_in(
-                pid,
-                window_id,
-                &path,
-                crate::atspi::native::MenuOpening::Allowed,
-            )
-            .and_then(require_menu_reply);
-            if let Some(Some(prior_window)) = activation {
-                let _ = crate::input::x11_activate_window_persistent(prior_window);
-            }
-            result
-        })
+        let outcome = super::impl_::spawn_blocking_bounded(
+            "invoke_menu",
+            super::impl_::foreground_budget(0),
+            move || {
+                plan.foreground(pid, window_id, || {
+                    crate::atspi::native::invoke_menu_path_in(
+                        pid,
+                        window_id,
+                        &path,
+                        crate::atspi::native::MenuOpening::Allowed,
+                    )
+                    .and_then(require_menu_reply)
+                })
+            },
+        )
         .await;
-
         match outcome {
             Ok(Ok(())) => note_action_still_running(ToolResult::text(
                 "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=foreground); verify the command's semantic effect from fresh state.",

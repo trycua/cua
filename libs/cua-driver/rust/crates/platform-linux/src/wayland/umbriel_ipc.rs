@@ -25,7 +25,6 @@ use serde_json::Value;
 use crate::session::{peer_pid, wayland_socket_with_timeout};
 
 const QUERY_CAP: Duration = Duration::from_secs(1);
-const FOCUS_CAP: Duration = Duration::from_secs(2);
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// Top 13 hex digits (52 bits) of Umbriel's 128-bit hex window id so the u64
 /// stays safely below JS `Number.MAX_SAFE_INTEGER` (2^53 - 1).
@@ -494,7 +493,13 @@ pub fn focused(deadline: Instant) -> Result<Option<(u32, u64)>> {
 }
 
 /// Focus exact Umbriel window `id` of `pid` and read the focus back by `deadline`.
-pub fn focus(pid: u32, id: u64, deadline: Instant) -> Result<()> {
+pub(crate) fn focus(
+    permit: &crate::interaction::ForegroundPermit,
+    pid: u32,
+    id: u64,
+    deadline: Instant,
+) -> Result<()> {
+    permit.check()?;
     let window = query_windows(deadline)?
         .into_iter()
         .find(|w| w.id == id)
@@ -528,23 +533,6 @@ pub fn focus(pid: u32, id: u64, deadline: Instant) -> Result<()> {
 }
 
 /// Activate an Umbriel window by exact `window_id` (optionally verifying `target_pid`).
-pub fn activate(window_id: u64, target_pid: Option<u32>) -> Result<()> {
-    let deadline = crate::interaction::operation_deadline(FOCUS_CAP);
-    let window = query_windows(deadline)?
-        .into_iter()
-        .find(|w| w.id == window_id)
-        .with_context(|| format!("Umbriel window {window_id} not found"))?;
-    if let Some(pid) = target_pid {
-        if window.pid != pid {
-            bail!(
-                "Umbriel window {window_id} is owned by pid {}, not pid {pid}",
-                window.pid
-            );
-        }
-    }
-    focus(window.pid, window_id, deadline)
-}
-
 pub fn window_origin_for_pid(pid: u32) -> Option<(i32, i32)> {
     window_for_pid(pid).map(|window| (window.x, window.y))
 }

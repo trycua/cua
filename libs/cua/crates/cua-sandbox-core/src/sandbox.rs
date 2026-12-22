@@ -1774,7 +1774,10 @@ impl Sandboxes {
                     continue;
                 };
                 match rt.status_on(s.name(), s.runtime_type()).await {
-                    Ok(live) => row.status = live.into(),
+                    Ok(live) => {
+                        row.status = live.clone().into();
+                        self.sync_live_status(s.name(), s.status(), &live);
+                    }
                     Err(crate::RuntimeError::NotFound(_)) => {
                         row.status = Status::Unknown(MISSING.into());
                     }
@@ -1838,17 +1841,25 @@ impl Sandboxes {
                 })
             }
             Some(SandboxState::Local(l)) if l.runtime_type != "direct" => {
-                let status: Status = match self.local()?.status_on(name, &l.runtime_type).await {
-                    Ok(s) => s.into(),
-                    Err(crate::RuntimeError::NotFound(_)) => Status::Unknown(MISSING.into()),
-                    Err(e) => return Err(e.into()),
-                };
+                let (live, status): (Option<InstanceStatus>, Status) =
+                    match self.local()?.status_on(name, &l.runtime_type).await {
+                        Ok(s) => (Some(s.clone()), s.into()),
+                        Err(crate::RuntimeError::NotFound(_)) => {
+                            (None, Status::Unknown(MISSING.into()))
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                 let stop_reason = match (&status, l.status.as_str()) {
                     // Recorded as running but stopped: it stopped on its own.
                     (Status::Stopped, "running") => self.note_stop(name, &l.runtime_type).await,
                     (Status::Stopped, _) => state.as_ref().and_then(SandboxState::stop_reason),
                     _ => None,
                 };
+                if stop_reason.is_none()
+                    && let Some(live) = live.as_ref()
+                {
+                    self.sync_live_status(name, &l.status, live);
+                }
                 Ok(SandboxInfo {
                     id: format!("local:{name}"),
                     name: name.into(),
@@ -2064,7 +2075,14 @@ impl Sandboxes {
     /// may publish its ports on new host ports (a microVM picks them on
     /// every boot), and connections must not go to the old ones.
     fn record_endpoints(&self, name: &str, inst: &LocalInstance) -> Result<()> {
-        let ep = &inst.endpoints;
+        self.record_endpoints_map(name, &inst.endpoints)
+    }
+
+    pub(super) fn record_endpoints_map(
+        &self,
+        name: &str,
+        ep: &crate::runtime::LocalEndpoints,
+    ) -> Result<()> {
         if ep.ports.is_empty() {
             return Ok(());
         }
@@ -2077,6 +2095,50 @@ impl Sandboxes {
             self.inner.state.save(&SandboxState::Local(l))?;
         }
         Ok(())
+    }
+
+    /// Persists a confirmed live power state when it disagrees with the state
+    /// file, so readers that consult only state files (such as `Spaces::list`
+    /// and CI pool capacity checks) stay in sync with the engine. Transient
+    /// recorded states (`creating`, `starting`) and transient engine states
+    /// (`provisioning`, `unknown`) are left untouched, and unchanged states
+    /// are not rewritten (preserving any recorded `stop_reason`).
+    pub(super) fn sync_live_status(&self, name: &str, recorded: &str, live: &InstanceStatus) {
+        let Some(prev) = crate::PowerState::parse(recorded) else {
+            return;
+        };
+        let next = match live {
+            InstanceStatus::Running => crate::PowerState::Running,
+            InstanceStatus::Stopped => crate::PowerState::Stopped,
+            InstanceStatus::Paused => crate::PowerState::Suspended,
+            InstanceStatus::Provisioning | InstanceStatus::Unknown(_) => return,
+        };
+        if prev != next
+            && let Err(e) = self.inner.state.set_status(name, next.as_str())
+        {
+            tracing::warn!(sandbox = %name, status = next.as_str(), "updating recorded status: {e}");
+        }
+    }
+
+    /// Reconciles the source sandbox's recorded status and endpoints after a
+    /// checkpoint attempt (whether it succeeded or failed).
+    pub(super) async fn reconcile_after_checkpoint(&self, name: &str, runtime_type: &str) {
+        let Ok(rt) = self.local() else {
+            return;
+        };
+        let Ok(live) = rt.status_on(name, runtime_type).await else {
+            return;
+        };
+        if let Some(s) = self.inner.state.load(name) {
+            self.sync_live_status(name, s.status(), &live);
+        }
+        if live == InstanceStatus::Running
+            && let Ok(ep) = rt.endpoints(name).await
+            && !ep.host.is_empty()
+            && let Err(e) = self.record_endpoints_map(name, &ep)
+        {
+            tracing::warn!(sandbox = %name, "recording endpoints after checkpoint: {e}");
+        }
     }
 
     /// Replaces sandbox `name`'s egress policy ([`cua_vmm::egress`]; empty

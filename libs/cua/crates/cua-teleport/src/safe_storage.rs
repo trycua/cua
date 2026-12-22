@@ -37,6 +37,9 @@ pub struct SafeStorageKeys<'a> {
     /// Storage", "Brave Safe Storage", …); see
     /// [`chromium_crypto::macos_safe_storage_service`].
     macos_service: &'static str,
+    /// The macOS Keychain secret both keys come from, read once so the user
+    /// sees one prompt.
+    macos_secret: Option<Zeroizing<Vec<u8>>>,
     v10: Option<Zeroizing<[u8; 16]>>,
     v11: Option<Zeroizing<[u8; 16]>>,
     /// Windows: the browser's `Local State` and the DPAPI that unwraps its
@@ -54,6 +57,7 @@ impl<'a> SafeStorageKeys<'a> {
             host,
             platform,
             macos_service,
+            macos_secret: None,
             v10: None,
             v11: None,
             local_state: None,
@@ -94,9 +98,25 @@ impl<'a> SafeStorageKeys<'a> {
         Ok(self.windows_key.as_deref().expect("set above"))
     }
 
-    /// The `v10` key: the macOS Keychain secret (prompting for
-    /// authorization the first time, like any other Keychain read) or
-    /// Linux's fixed `peanuts` password.
+    /// The macOS Keychain secret (prompting for authorization the first time,
+    /// like any other Keychain read).
+    fn macos_secret(&mut self) -> Result<&[u8], TeleportError> {
+        if self.macos_secret.is_none() {
+            let item = crate::keychain::read_generic(self.host, self.macos_service, None)
+                .ok_or_else(|| {
+                    TeleportError::Provider(format!(
+                        "the {} Keychain item could not be read, so this browser's \
+                         Safe-Storage-encrypted values cannot be decrypted",
+                        self.macos_service
+                    ))
+                })?;
+            self.macos_secret = Some(Zeroizing::new(item.secret));
+        }
+        Ok(self.macos_secret.as_deref().expect("set above"))
+    }
+
+    /// The `v10` key: from the macOS Keychain secret or Linux's fixed
+    /// `peanuts` password.
     pub fn v10(&mut self) -> Result<&[u8; 16], TeleportError> {
         if self.v10.is_none() {
             let key = match self.platform {
@@ -104,21 +124,10 @@ impl<'a> SafeStorageKeys<'a> {
                     chromium_crypto::LINUX_V10_PASSWORD,
                     chromium_crypto::LINUX_V10_PBKDF2_ROUNDS,
                 ),
-                Platform::MacOS => {
-                    let item = crate::keychain::read_generic(self.host, self.macos_service, None)
-                        .ok_or_else(|| {
-                        TeleportError::Provider(format!(
-                            "the {} Keychain item could not be read, so this browser's \
-                                 Safe-Storage-encrypted values cannot be decrypted",
-                            self.macos_service
-                        ))
-                    })?;
-                    let mut secret = item.secret.clone();
-                    let key =
-                        chromium_crypto::derive_key(&secret, chromium_crypto::MACOS_PBKDF2_ROUNDS);
-                    secret.zeroize();
-                    key
-                }
+                Platform::MacOS => chromium_crypto::derive_key(
+                    self.macos_secret()?,
+                    chromium_crypto::MACOS_PBKDF2_ROUNDS,
+                ),
                 Platform::Windows => {
                     return Err(TeleportError::Provider(
                         "Windows browsers use AES-GCM, not a v10 CBC key".into(),
@@ -130,41 +139,50 @@ impl<'a> SafeStorageKeys<'a> {
         Ok(self.v10.as_ref().expect("set above"))
     }
 
-    /// The `v11` key (Linux libsecret only).
+    /// The `v11` key: from the macOS Keychain secret (a profile under a
+    /// custom `--user-data-dir`) or Linux's libsecret secret.
     pub fn v11(&mut self) -> Result<&[u8; 16], TeleportError> {
-        if self.platform != Platform::Linux {
-            return Err(TeleportError::Provider(
-                "a v11 Safe-Storage-encrypted value outside Linux is not a Chromium format".into(),
-            ));
-        }
         if self.v11.is_none() {
-            // Chromium's libsecret schema stores one secret per application,
-            // labeled "chrome" regardless of the channel/brand.
-            let cmd = HostCommand::new(EffectKind::KeychainRead, "secret-tool")
-                .args(["lookup", "application", "chrome"])
-                .timeout(std::time::Duration::from_secs(20));
-            let out = self.host.run(&cmd).map_err(|e| {
-                TeleportError::Provider(format!(
-                    "reading the libsecret Safe Storage key failed: {e}"
-                ))
-            })?;
-            if !out.success || out.stdout.is_empty() {
-                return Err(TeleportError::Provider(
-                    "the libsecret Safe Storage key is not available, so v11 values cannot be \
-                     decrypted"
-                        .into(),
-                ));
-            }
-            let mut secret = out.stdout;
-            while secret.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-                secret.pop();
-            }
-            let key =
-                chromium_crypto::derive_key(&secret, chromium_crypto::LINUX_V11_PBKDF2_ROUNDS);
-            secret.zeroize();
+            let key = match self.platform {
+                Platform::Linux => self.linux_v11()?,
+                Platform::MacOS => chromium_crypto::derive_macos_v11_key(self.macos_secret()?),
+                Platform::Windows => {
+                    return Err(TeleportError::Provider(
+                        "a v11 Safe-Storage-encrypted value on Windows is not a Chromium format"
+                            .into(),
+                    ));
+                }
+            };
             self.v11 = Some(key);
         }
         Ok(self.v11.as_ref().expect("set above"))
+    }
+
+    fn linux_v11(&self) -> Result<Zeroizing<[u8; 16]>, TeleportError> {
+        // Chromium's libsecret schema stores one secret per application,
+        // labeled "chrome" regardless of the channel/brand.
+        let cmd = HostCommand::new(EffectKind::KeychainRead, "secret-tool")
+            .args(["lookup", "application", "chrome"])
+            .timeout(std::time::Duration::from_secs(20));
+        let out = self.host.run(&cmd).map_err(|e| {
+            TeleportError::Provider(format!(
+                "reading the libsecret Safe Storage key failed: {e}"
+            ))
+        })?;
+        if !out.success || out.stdout.is_empty() {
+            return Err(TeleportError::Provider(
+                "the libsecret Safe Storage key is not available, so v11 values cannot be \
+                 decrypted"
+                    .into(),
+            ));
+        }
+        let mut secret = out.stdout;
+        while secret.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+            secret.pop();
+        }
+        let key = chromium_crypto::derive_key(&secret, chromium_crypto::LINUX_V11_PBKDF2_ROUNDS);
+        secret.zeroize();
+        Ok(key)
     }
 
     /// Decrypts one `v10`/`v11`-prefixed value (`Login Data`'s
@@ -250,6 +268,38 @@ mod tests {
         } else {
             assert!(keys.v10().is_err());
         }
+    }
+
+    // Reads the macOS login Keychain through `security`: only meaningful there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_v10_and_v11_decrypt_with_one_keychain_read() {
+        let host = FakeHost::new().with_responder(|c| {
+            if c.args.iter().any(|a| a == "-w") {
+                Ok(HostOutput::ok(b"mock_password\n".to_vec()))
+            } else {
+                Ok(HostOutput::ok(b"    \"acct\"<blob>=\"Chrome\"\n".to_vec()))
+            }
+        });
+        let mut keys = SafeStorageKeys::new(&host, Platform::MacOS, "Chrome Safe Storage");
+        // Written by Chrome 159 with `--use-mock-keychain` and a custom
+        // `--user-data-dir`.
+        let v11 = hex::decode(
+            "763131abf1012a7addeef97683014a3529b1c85ebf54f45aeb0bd6b44dffa91138493e\
+             553c92edb89282ef849dc0350ad4a059ca9961a17ef560b0172c7b75d7a37f2c",
+        )
+        .unwrap();
+        assert_eq!(&keys.decrypt(&v11).unwrap()[32..], b"hello-cookie-value");
+        // The same profile still holds what an older Chrome wrote.
+        let old = chromium_crypto::derive_key(b"mock_password", 1003);
+        let v10 = chromium_crypto::encrypt_v10(&old, b"older-value");
+        assert_eq!(&*keys.decrypt(&v10).unwrap(), b"older-value");
+        let secret_reads = host
+            .calls()
+            .iter()
+            .filter(|c| c.args.iter().any(|a| a == "-w"))
+            .count();
+        assert_eq!(secret_reads, 1, "one Keychain prompt, not two");
     }
 
     #[test]

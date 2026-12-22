@@ -570,3 +570,64 @@ async fn a_read_already_running_when_the_caller_is_told_does_not_clear_the_stop(
     assert_ne!(sent.is_error, Some(true), "{sent:?}");
     preemption::disarm();
 }
+
+/// Browser input goes over DevTools, not through the native senders, so it
+/// is held back at the socket. Releases still reach the page.
+#[tokio::test]
+async fn a_double_escape_stops_browser_input_but_not_its_releases() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let _turn = TURN.lock().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/devtools", listener.local_addr().unwrap());
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let log = received.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            let call: Value = serde_json::from_str(&text).unwrap();
+            log.lock().unwrap().push(
+                call["params"]["type"]
+                    .as_str()
+                    .or(call["method"].as_str())
+                    .unwrap()
+                    .to_owned(),
+            );
+            let reply = json!({"id": call["id"], "result": {}}).to_string();
+            socket.send(Message::Text(reply)).await.unwrap();
+        }
+    });
+    let page = cua_driver_core::browser::cdp_ws::CdpConnection::connect(&url)
+        .await
+        .unwrap();
+    let controller = arm();
+    let send =
+        |method: &'static str, kind: &'static str| page.call(None, method, json!({"type": kind}));
+
+    send("Input.dispatchMouseEvent", "mousePressed")
+        .await
+        .unwrap();
+    double_escape(&controller);
+    for (method, kind) in [
+        ("Input.dispatchMouseEvent", "mouseMoved"),
+        ("Input.dispatchMouseEvent", "mousePressed"),
+        ("Input.dispatchKeyEvent", "keyDown"),
+        ("Input.insertText", "text"),
+    ] {
+        assert!(send(method, kind).await.is_err(), "{method} {kind}");
+    }
+    for (method, kind) in [
+        ("Input.dispatchMouseEvent", "mouseReleased"),
+        ("Input.dispatchKeyEvent", "keyUp"),
+        ("Page.getLayoutMetrics", "read"),
+    ] {
+        send(method, kind).await.unwrap();
+    }
+    assert_eq!(
+        *received.lock().unwrap(),
+        ["mousePressed", "mouseReleased", "keyUp", "read"]
+    );
+    preemption::disarm();
+}

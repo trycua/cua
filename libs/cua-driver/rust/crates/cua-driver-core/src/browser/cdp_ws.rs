@@ -41,6 +41,17 @@ const MAX_CDP_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// person-consent bound of `browser_prepare`, which cancels the dial first.
 const CONSENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(150);
 
+/// Whether a command is new page input, which a double Escape by the person
+/// holds back. A release, and the character of a key already down, only finish
+/// what was sent, so they always go through.
+fn starts_input(method: &str, params: &Value) -> bool {
+    let finishes = matches!(
+        params["type"].as_str(),
+        Some("keyUp" | "char" | "mouseReleased")
+    );
+    method.starts_with("Input.") && !finishes
+}
+
 /// Connection-scoped command policy. Grant-owned personal-profile sockets
 /// always use the reviewed set below; callers cannot opt out or relax it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -536,6 +547,9 @@ impl CdpConnection {
         }
         if self.is_closed() {
             anyhow::bail!("CDP socket closed before {method}");
+        }
+        if starts_input(method, &params) {
+            crate::desktop_state::Dispatch::current().check_abort()?;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();

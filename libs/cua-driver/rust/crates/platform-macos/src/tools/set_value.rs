@@ -2622,9 +2622,15 @@ fn select_popup_option(
                     popup,
                     POPUP_PRESS_TIMEOUT_SECONDS,
                 );
+                let press = core_foundation::string::CFString::new("AXPress");
                 if call.check_abort().is_ok() {
                     sent.store(true, std::sync::atomic::Ordering::Release);
-                    let _ = perform_action(popup, "AXPress");
+                    // Sent directly: a second check could refuse the press
+                    // that `sent` already vouches for.
+                    let _ = crate::ax::bindings::AXUIElementPerformAction(
+                        popup,
+                        core_foundation::base::TCFType::as_concrete_TypeRef(&press),
+                    );
                 }
                 crate::ax::bindings::AXUIElementSetMessagingTimeout(popup, 0.0);
             }));

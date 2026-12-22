@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::action_record::{ActionExecutionRecord, ActualDelivery};
+use crate::desktop_state::Dispatch;
 use crate::protocol::ToolResult;
 use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef};
 use crate::tool_args::ArgsExt;
@@ -731,11 +732,18 @@ impl BrowserPointerTool {
                 )
                 .await?;
                 call(json!({ "type": "mousePressed", "x": origin.0, "y": origin.1, "button": "left", "buttons": 1, "clickCount": 1 })).await?;
+                let mut held_at = origin;
                 for step in 1..=8 {
                     let progress = f64::from(step) / 8.0;
                     let x = origin.0 + (destination.0 - origin.0) * progress;
                     let y = origin.1 + (destination.1 - origin.1) * progress;
-                    call(json!({ "type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1 })).await?;
+                    let moved = call(json!({ "type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1 })).await;
+                    if moved.is_err() && Dispatch::current().check_abort().is_err() {
+                        // The person stopped the drag: let go where it stands.
+                        call(json!({ "type": "mouseReleased", "x": held_at.0, "y": held_at.1, "button": "left", "buttons": 0, "clickCount": 1 })).await?;
+                    }
+                    moved?;
+                    held_at = (x, y);
                 }
                 call(json!({ "type": "mouseReleased", "x": destination.0, "y": destination.1, "button": "left", "buttons": 0, "clickCount": 1 })).await?;
             }

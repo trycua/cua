@@ -12,7 +12,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::{ClickButton, DragInput};
-use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::desktop_state::{spawn_blocking, Dispatch};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -724,7 +724,11 @@ impl DragTool {
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::SetPressed(true),
         );
-        let reply = crate::browser::ElectronJs::execute_main(&electron_drag_js(&spec), pid).await;
+        // The whole gesture is one script, so this is the last chance to stop it.
+        let reply = match Dispatch::current().check_abort() {
+            Ok(()) => crate::browser::ElectronJs::execute_main(&electron_drag_js(&spec), pid).await,
+            Err(stopped) => Err(stopped),
+        };
         let outcome = match &reply {
             Ok(text) => parse_electron_drag_reply(text),
             Err(_) => None,

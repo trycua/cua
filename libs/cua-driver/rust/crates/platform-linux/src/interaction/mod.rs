@@ -56,12 +56,19 @@ struct InputFacts {
 impl InputFacts {
     fn read() -> Self {
         let session = crate::session::current();
+        Self::for_session(
+            &session,
+            session.native() == Some(Compositor::Hyprland)
+                && crate::wayland::hyprland_input::enabled(),
+        )
+    }
+
+    fn for_session(session: &crate::session::LinuxSession, isolated: bool) -> Self {
         Self {
             generation: session.generation,
             native: session.native(),
             proven: session.unproven().is_none(),
-            isolated: session.native() == Some(Compositor::Hyprland)
-                && crate::wayland::hyprland_input::enabled(),
+            isolated,
             brief: cua_driver_core::delivery::brief_foreground_allowed(),
         }
     }
@@ -142,6 +149,14 @@ impl Planned {
         self.plan(InputFacts::read())
     }
 
+    pub(crate) fn for_report(
+        self,
+        session: &crate::session::LinuxSession,
+        isolated: bool,
+    ) -> Admitted {
+        self.plan(InputFacts::for_session(session, isolated))
+    }
+
     fn plan(self, facts: InputFacts) -> Admitted {
         use Compositor::*;
         use WindowInputRoute::*;
@@ -210,19 +225,26 @@ impl Admitted {
         self.native.is_some()
     }
 
+    pub(crate) fn physical_refusal_code(self) -> Option<&'static str> {
+        if self.route != WindowInputRoute::Semantic {
+            return None;
+        }
+        Some(if self.requested.is_foreground() {
+            "foreground_unavailable"
+        } else {
+            "background_unavailable"
+        })
+    }
+
     /// An accessible operation may run without a foreground loan. A shared
     /// keyboard or pointer cannot. Resolve this before reading a screenshot
     /// token so a missing image never hides a strict-background refusal.
     pub(crate) fn physical_refusal(self) -> Option<ToolResult> {
-        if self.route != WindowInputRoute::Semantic {
-            return None;
-        }
+        let code = self.physical_refusal_code()?;
         if self.requested.is_foreground() {
             return Some(
                 ToolResult::error("No attested foreground input route for this window.")
-                    .with_structured(
-                        serde_json::json!({"code":"foreground_unavailable","effect":"refused"}),
-                    ),
+                    .with_structured(serde_json::json!({"code":code,"effect":"refused"})),
             );
         }
         Some(crate::input::delivery::background_unavailable_error(

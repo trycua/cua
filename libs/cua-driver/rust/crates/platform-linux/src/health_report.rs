@@ -1,26 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Linux `health_report` provider.
-//!
-//! Implements [`cua_driver_core::health_report::HealthCheckProvider`]
-//! for Linux. Reuses the same probes the Linux `check_permissions`
-//! tool runs — X11 connectivity for AX (driven via XSendEvent +
-//! AT-SPI) and X11 again for the screen capture path.
-//!
-//! The TCC / bundle checks emit `status: "skip"` with `message: "not
-//! applicable on Linux"`; Linux has no TCC.
+//! Passive Linux capability observations shared by diagnostics and tools.
 
 use async_trait::async_trait;
+use cua_driver_contract::{CapabilityReport, OperationStatus};
+#[cfg(target_os = "linux")]
+use cua_driver_contract::{HelperStatus, SessionSummary};
 use cua_driver_core::health_report::{
     CheckData, CheckEntry, HealthCheckProvider, NAME_AX_CAPABILITY, NAME_BINARY_VERSION,
     NAME_BUNDLE_IDENTITY, NAME_PLATFORM_SUPPORTED, NAME_SCREEN_CAPTURE_CAPABILITY,
     NAME_SESSION_ACTIVE, NAME_TCC_ACCESSIBILITY, NAME_TCC_SCREEN_RECORDING,
 };
 
-/// Doctor entry that surfaces which wlroots manager globals the running
-/// Wayland compositor advertises (foreign-toplevel / screencopy /
-/// virtual-pointer / wl_shm). Linux-specific; skipped when not on Wayland.
 pub const NAME_WAYLAND_BACKEND: &str = "wayland_backend";
 
 /// Linux canonical check names — same Swift-PR contract, with TCC /
@@ -41,37 +33,6 @@ pub const LINUX_CHECK_NAMES: &[&str] = &[
 
 pub struct LinuxHealthProvider;
 
-#[async_trait]
-impl HealthCheckProvider for LinuxHealthProvider {
-    fn platform(&self) -> &'static str {
-        "linux"
-    }
-
-    fn check_names(&self) -> &'static [&'static str] {
-        LINUX_CHECK_NAMES
-    }
-
-    async fn run_check(&self, name: &str) -> CheckEntry {
-        match name {
-            NAME_BINARY_VERSION => CheckEntry::binary_version(),
-            NAME_PLATFORM_SUPPORTED => check_platform_supported(),
-            NAME_SESSION_ACTIVE => CheckEntry::session_active(),
-            NAME_BUNDLE_IDENTITY => skip_not_applicable(NAME_BUNDLE_IDENTITY),
-            NAME_TCC_ACCESSIBILITY => skip_not_applicable(NAME_TCC_ACCESSIBILITY),
-            NAME_TCC_SCREEN_RECORDING => skip_not_applicable(NAME_TCC_SCREEN_RECORDING),
-            NAME_AX_CAPABILITY => check_ax_capability().await,
-            NAME_SCREEN_CAPTURE_CAPABILITY => check_screen_capture_capability().await,
-            NAME_WAYLAND_BACKEND => check_wayland_backend().await,
-            other => CheckEntry::skip(
-                other.to_owned(),
-                "Unknown check name (not implemented on this platform).",
-            ),
-        }
-    }
-}
-
-// ── Individual checks ────────────────────────────────────────────────────────
-
 pub(crate) fn check_platform_supported() -> CheckEntry {
     let arch = arch_label();
     let os_version = os_release_pretty_name().unwrap_or_else(|| "Linux".to_owned());
@@ -84,707 +45,6 @@ pub(crate) fn check_platform_supported() -> CheckEntry {
     )
 }
 
-fn skip_not_applicable(name: &str) -> CheckEntry {
-    CheckEntry::skip(name.to_owned(), "not applicable on Linux".to_owned())
-}
-
-async fn check_ax_capability() -> CheckEntry {
-    // Native Wayland: AT-SPI lives entirely on D-Bus, so the AX prereq is
-    // `org.a11y.Bus` being reachable on the session bus. Falls back to X11
-    // reachability for X / XWayland sessions.
-    if is_wayland_session() {
-        let bus_ok = tokio::task::spawn_blocking(probe_a11y_bus)
-            .await
-            .unwrap_or(false);
-        if bus_ok {
-            return CheckEntry::pass(
-                NAME_AX_CAPABILITY,
-                "Wayland session: org.a11y.Bus reachable on the session bus; \
-                 AT-SPI inspection will work.",
-            );
-        }
-        return CheckEntry::fail(
-            NAME_AX_CAPABILITY,
-            "Wayland session: org.a11y.Bus is not reachable on the session bus; \
-             AT-SPI inspection will fail.",
-            START_ATSPI_BUS_HINT,
-        );
-    }
-    // Mirror the existing `check_permissions` Linux probe: X11
-    // connectivity is the AX prerequisite (AT-SPI is over D-Bus, but
-    // input/readback need an X server). Cheap and side-effect-free.
-    let x11_ok = tokio::task::spawn_blocking(probe_x11_connect)
-        .await
-        .unwrap_or(false);
-    if x11_ok {
-        // X11 input works, but AT-SPI *inspection* (get_window_state) also needs
-        // org.a11y.Bus on the session bus. Probe it so we don't claim AX works
-        // when the tree would come back empty — the DBUS_SESSION_BUS_ADDRESS-
-        // unset / a11y-bridge-off case the daemon now auto-recovers at startup.
-        let a11y_ok = tokio::task::spawn_blocking(probe_a11y_bus)
-            .await
-            .unwrap_or(false);
-        if a11y_ok {
-            return CheckEntry::pass(
-                NAME_AX_CAPABILITY,
-                "X11 reachable and org.a11y.Bus is on the session bus; \
-                 AT-SPI inspection + XSendEvent input will work.",
-            );
-        }
-        let hint = if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
-            "DBUS_SESSION_BUS_ADDRESS is set but org.a11y.Bus has no owner — enable \
-             accessibility (`gsettings set org.gnome.desktop.interface \
-             toolkit-accessibility true`) and/or start the AT-SPI bus \
-             (`/usr/libexec/at-spi-bus-launcher`)."
-        } else {
-            "DBUS_SESSION_BUS_ADDRESS is unset and none was auto-discovered, so there \
-             is no session bus to reach AT-SPI on — start the daemon inside the desktop \
-             session, or ensure a /run/user/<uid>/bus socket exists (the daemon adopts \
-             it at startup)."
-        };
-        return CheckEntry::fail(
-            NAME_AX_CAPABILITY,
-            "X11 is reachable but AT-SPI (org.a11y.Bus) is not — UI inspection \
-             (get_window_state) will return empty trees; X11 input injection still works.",
-            hint,
-        );
-    }
-    let display_set = std::env::var_os("DISPLAY").is_some();
-    let xauth_unset = std::env::var_os("XAUTHORITY").is_none();
-    let hint = if display_set && xauth_unset {
-        // SSH-driven Wayland+Xwayland: DISPLAY inherited but no auth cookie (#1926).
-        "DISPLAY is set but XAUTHORITY is not (typical when driving a \
-         Wayland+Xwayland session over SSH): the X server's per-session auth \
-         cookie isn't discoverable, so X11 connects fail 'Authorization required'. \
-         Point XAUTHORITY at the Xwayland '-auth' cookie file, or restart the \
-         cua-driver daemon — it auto-discovers the cookie from /proc at startup."
-    } else if crate::session::backend() != crate::session::Backend::X11 {
-        "Pure Wayland session: opt into the experimental Wayland backend by \
-         setting CUA_DRIVER_RS_ENABLE_WAYLAND=1, or run the target under XWayland."
-    } else {
-        "Set DISPLAY (X11) — under Wayland, run via XWayland or expose XDG_SESSION_TYPE=x11."
-    };
-    CheckEntry::fail(
-        NAME_AX_CAPABILITY,
-        "X11 is not reachable; UI inspection and event injection will fail.",
-        hint,
-    )
-}
-
-async fn check_screen_capture_capability() -> CheckEntry {
-    // Native Wayland: capture flows through a cascade — wlroots screencopy
-    // (sway / labwc / kwin 5.27+ / hyprland / niri) →
-    // ext-image-copy-capture-v1 (sway 1.10+ / labwc 0.8+ / KDE 6.2+ / GNOME 47+) →
-    // xdg-desktop-portal Screenshot (GNOME / KDE / COSMIC + portal backend).
-    // Report which tier is reachable so users on mutter / kwin don't see a
-    // misleading "screen capture will fail" just because wlroots isn't
-    // present.
-    if is_wayland_session() {
-        // Tier order follows `routes::display_routes`: the KWin adapter,
-        // when the operator switched it on, comes before the native tiers.
-        let kwin = tokio::task::spawn_blocking(kwin_switch)
-            .await
-            .unwrap_or(KwinSwitch::Off);
-        if let Some(entry) = kwin_capture_first(&kwin) {
-            return entry;
-        }
-        let snap = tokio::task::spawn_blocking(probe_wayland_managers)
-            .await
-            .ok()
-            .and_then(|r| r.ok());
-        match &snap {
-            Some(m) if m.screencopy && m.wl_shm => {
-                return CheckEntry::pass(
-                    NAME_SCREEN_CAPTURE_CAPABILITY,
-                    "Wayland session: zwlr_screencopy_manager_v1 + wl_shm advertised; \
-                     native output capture is functional.",
-                );
-            }
-            Some(m) if m.ext_image_copy_capture && m.ext_output_image_capture_source => {
-                return CheckEntry::pass(
-                    NAME_SCREEN_CAPTURE_CAPABILITY,
-                    "Wayland session: ext-image-copy-capture-v1 + \
-                     ext-output-image-capture-source-v1 advertised; cross-DE \
-                     native output capture is functional.",
-                );
-            }
-            _ => {}
-        }
-        // No wlr screencopy AND no ext-image-copy-capture. Probe the
-        // portal as the last native tier. The probe is read-only — it
-        // checks for a name owner on the bus, does NOT take a screenshot.
-        let portal_ok = tokio::task::spawn_blocking(probe_portal_screenshot)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(false);
-        if portal_ok {
-            return CheckEntry::pass(
-                NAME_SCREEN_CAPTURE_CAPABILITY,
-                "Wayland session: no native screencopy globals, but \
-                 xdg-desktop-portal Screenshot is reachable; capture will go \
-                 through the portal (one consent prompt per session).",
-            );
-        }
-        // The cascade ends in the X11 root, as on WSLg's Weston (#7582).
-        let root = tokio::task::spawn_blocking(probe_x11_root_read)
-            .await
-            .unwrap_or(X11RootRead::Unreachable);
-        if let Some(entry) = wayland_x11_fallback_entry(root) {
-            return entry;
-        }
-        return CheckEntry::fail(
-            NAME_SCREEN_CAPTURE_CAPABILITY,
-            "Wayland session: no native screencopy globals, \
-             xdg-desktop-portal is not reachable on the session bus, and X11 \
-             is not reachable; screen capture will fail.",
-            "Use a wlroots-based compositor (sway, labwc, hyprland, kwin 5.27+) \
-             or install xdg-desktop-portal-gnome / xdg-desktop-portal-kde / \
-             xdg-desktop-portal-wlr.",
-        );
-    }
-    // On Linux the canonical capture path is X11 GetImage / xwd / scrot
-    // — all require an open X11 connection. The probe is the same one
-    // we use for ax_capability, but the consumer-facing message and
-    // hint differ so future drift between the two doesn't break either
-    // contract.
-    let root = tokio::task::spawn_blocking(probe_x11_root_read)
-        .await
-        .unwrap_or(X11RootRead::Unreachable);
-    if let Some(entry) = x11_capture_entry(root) {
-        return entry;
-    }
-    let hint = if crate::session::backend() != crate::session::Backend::X11 {
-        "Pure Wayland session: opt into the experimental Wayland backend by \
-         setting CUA_DRIVER_RS_ENABLE_WAYLAND=1, or run the target under XWayland."
-    } else {
-        "Set DISPLAY (X11). Pure Wayland sessions require an XWayland bridge for capture."
-    };
-    CheckEntry::fail(
-        NAME_SCREEN_CAPTURE_CAPABILITY,
-        "X11 is not reachable; screen capture will fail.",
-        hint,
-    )
-}
-
-/// What a one-pixel read of the X11 root window found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum X11RootRead {
-    Readable,
-    /// The server refused the read (rootless Xwayland).
-    Unreadable,
-    Unreachable,
-}
-
-/// The X11 capture verdict, or `None` when X11 is not reachable.
-fn x11_capture_entry(root: X11RootRead) -> Option<CheckEntry> {
-    match root {
-        X11RootRead::Readable => Some(CheckEntry::pass(
-            NAME_SCREEN_CAPTURE_CAPABILITY,
-            "X11 reachable and the root window is readable; screen capture path is functional.",
-        )),
-        X11RootRead::Unreadable => Some(CheckEntry::pass(
-            NAME_SCREEN_CAPTURE_CAPABILITY,
-            "X11 reachable, but the root window cannot be read (rootless Xwayland); \
-             desktop capture composes the X11 windows only. Native Wayland windows \
-             are missing from it, and X11 windows under them show through; set \
-             CUA_DRIVER_RS_ENABLE_WAYLAND=1 for compositor capture where the \
-             compositor offers it.",
-        )),
-        X11RootRead::Unreachable => None,
-    }
-}
-
-/// The verdict for a Wayland session whose compositor offers no capture
-/// route, so desktop capture ends in the X11 root; `None` without X11.
-fn wayland_x11_fallback_entry(root: X11RootRead) -> Option<CheckEntry> {
-    const NO_ROUTE: &str = "Wayland session: the compositor offers no wlroots \
-         screencopy, ext-image-copy-capture-v1 or xdg-desktop-portal Screenshot \
-         (WSLg's Weston offers none), so desktop capture falls back to X11";
-    match root {
-        X11RootRead::Readable => Some(CheckEntry::pass(
-            NAME_SCREEN_CAPTURE_CAPABILITY,
-            format!("{NO_ROUTE}, and the X11 root window is readable."),
-        )),
-        X11RootRead::Unreadable => Some(CheckEntry::pass(
-            NAME_SCREEN_CAPTURE_CAPABILITY,
-            format!(
-                "{NO_ROUTE}; each frame has {}.",
-                crate::capture_action_frame::X11_WINDOWS_ONLY_NOTE
-            ),
-        )),
-        X11RootRead::Unreachable => None,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn probe_x11_root_read() -> X11RootRead {
-    match crate::capture::x11_root_unreadable() {
-        Ok(false) => X11RootRead::Readable,
-        Ok(true) => X11RootRead::Unreadable,
-        Err(_) => X11RootRead::Unreachable,
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_x11_root_read() -> X11RootRead {
-    X11RootRead::Unreachable
-}
-
-/// The KWin adapter's switch, as the capture dispatch reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum KwinSwitch {
-    /// Off, kept off by a saved portal Deny, or not a KWin session: the native
-    /// tiers decide.
-    Off,
-    On(KwinEntry),
-}
-
-/// What the desktop entry KWin 6.7 and older grant from says about this executable.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum KwinEntry {
-    Current,
-    Missing,
-    Other(String),
-    Ungranted(String),
-}
-
-#[cfg(target_os = "linux")]
-fn kwin_switch() -> KwinSwitch {
-    use crate::wayland::{kwin_access, kwin_capture};
-    if !kwin_capture::may_be_session() {
-        return KwinSwitch::Off;
-    }
-    let status = kwin_access::status();
-    if !status.on() {
-        return KwinSwitch::Off;
-    }
-    KwinSwitch::On(kwin_entry(status.entry))
-}
-
-#[cfg(target_os = "linux")]
-fn kwin_entry(entry: crate::wayland::kwin_access::Entry) -> KwinEntry {
-    use crate::wayland::kwin_access::Entry;
-    match entry {
-        Entry::Current(_) => KwinEntry::Current,
-        Entry::None => KwinEntry::Missing,
-        Entry::Other(path) => KwinEntry::Other(path.display().to_string()),
-        Entry::Ungranted(path) => KwinEntry::Ungranted(path.display().to_string()),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn kwin_switch() -> KwinSwitch {
-    KwinSwitch::Off
-}
-
-/// With the KWin adapter on, desktop capture asks KWin's ScreenShot2 first.
-fn kwin_capture_first(kwin: &KwinSwitch) -> Option<CheckEntry> {
-    let KwinSwitch::On(entry) = kwin else {
-        return None;
-    };
-    let mut message = "KWin capture is on (`cua-driver kwin-capture on`): screenshots go \
-         through KWin ScreenShot2 first, with no portal request; the native tiers \
-         and the Screenshot portal are the fallback."
-        .to_owned();
-    let problem = match entry {
-        KwinEntry::Current => None,
-        KwinEntry::Missing => Some("There is no desktop entry for it".to_owned()),
-        KwinEntry::Other(path) => {
-            Some(format!("The desktop entry {path} names another executable"))
-        }
-        KwinEntry::Ungranted(path) => Some(format!(
-            "The desktop entry {path} doesn't grant window management and ScreenShot2"
-        )),
-    };
-    if let Some(problem) = problem {
-        message.push_str(&format!(
-            " {problem}, so KWin 6.7 and older refuse this executable and capture \
-             falls back; run `cua-driver kwin-capture on` again."
-        ));
-    }
-    Some(CheckEntry::pass(NAME_SCREEN_CAPTURE_CAPABILITY, message))
-}
-
-/// `wayland_backend` doctor entry — surfaces which wlroots manager globals
-/// the running compositor advertises. Skipped on non-Wayland sessions and
-/// when the experimental Wayland backend isn't opted into, so X11 users see
-/// a neutral skip rather than a confusing failure.
-async fn check_wayland_backend() -> CheckEntry {
-    if crate::session::backend() == crate::session::Backend::X11 {
-        return CheckEntry::skip(
-            NAME_WAYLAND_BACKEND.to_owned(),
-            "No WAYLAND_DISPLAY in the environment — not a Wayland session.",
-        );
-    }
-    if !wayland_opt_in_enabled() {
-        return CheckEntry::skip(
-            NAME_WAYLAND_BACKEND.to_owned(),
-            format!(
-                "Wayland session detected, but the experimental backend is opt-in. \
-                 Set {}=1 to enable native Wayland and re-run doctor.",
-                wayland_env_name()
-            ),
-        );
-    }
-    let snap = match tokio::task::spawn_blocking(probe_wayland_managers).await {
-        Ok(Ok(snap)) => snap,
-        Ok(Err(e)) => {
-            return CheckEntry::fail(
-                NAME_WAYLAND_BACKEND,
-                format!("Failed to connect to the Wayland compositor: {e}"),
-                "Verify WAYLAND_DISPLAY points at a running compositor socket.",
-            );
-        }
-        Err(e) => {
-            return CheckEntry::fail(
-                NAME_WAYLAND_BACKEND,
-                format!("Wayland probe task error: {e}"),
-                "Re-run the doctor; if it persists, file a bug with the doctor output.",
-            );
-        }
-    };
-    let remote_desktop_portal_reachable = if portal_input_enabled() {
-        tokio::task::spawn_blocking(probe_portal_remote_desktop)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(false)
-    } else {
-        false
-    };
-    let mut entry = classify_wayland_backend(
-        &snap,
-        portal_input_enabled(),
-        remote_desktop_portal_reachable,
-        target_activation_available(),
-    );
-    if let Some(note) = tokio::task::spawn_blocking(compositor_note)
-        .await
-        .ok()
-        .flatten()
-    {
-        entry.message = format!("{} {note}", entry.message);
-    }
-    entry
-}
-
-fn classify_wayland_backend(
-    snap: &WaylandManagers,
-    portal_libei_enabled: bool,
-    remote_desktop_portal_reachable: bool,
-    target_activation_available: bool,
-) -> CheckEntry {
-    let msg = format!(
-        "foreign-toplevel={ftl}, screencopy={cap}, ext-image-copy={ext_cap}, \
-         ext-output-source={ext_src}, virtual-pointer={vp}, wl_shm={shm}",
-        ftl = snap.foreign_toplevel,
-        cap = snap.screencopy,
-        ext_cap = snap.ext_image_copy_capture,
-        ext_src = snap.ext_output_image_capture_source,
-        vp = snap.virtual_pointer,
-        shm = snap.wl_shm,
-    );
-    if snap.foreign_toplevel && snap.screencopy && snap.virtual_pointer && snap.wl_shm {
-        return CheckEntry::pass(
-            NAME_WAYLAND_BACKEND,
-            format!("All wlroots manager globals advertised ({msg})."),
-        );
-    }
-    if !snap.virtual_pointer {
-        if remote_desktop_portal_reachable && target_activation_available {
-            return CheckEntry::pass(
-                NAME_WAYLAND_BACKEND,
-                format!(
-                    "No wlroots virtual-pointer advertised ({msg}), but this \
-                     portal/libei build can reach the RemoteDesktop portal \
-                     (proxy reachability only — the full create_session → \
-                     select_devices → start → connect_to_eis handshake is NOT \
-                     exercised here, to avoid a consent prompt on every doctor \
-                     run, so this is not a guarantee that injection succeeds). \
-                     The compositor helper also provides verified target \
-                     activation before focus-bound portal input."
-                ),
-            );
-        }
-        if remote_desktop_portal_reachable {
-            return CheckEntry::fail(
-                NAME_WAYLAND_BACKEND,
-                format!(
-                    "The RemoteDesktop portal is reachable, but this compositor \
-                     has no verified target-activation adapter ({msg}). Portal/libei \
-                     input is global and would otherwise affect whichever window is \
-                     focused, potentially the wrong application, so cua-driver \
-                     refuses foreground dispatch."
-                ),
-                "On GNOME, install and enable the bundled WinRects Shell helper, then \
-                 log out and back in. On KDE, foreground input needs the Cua KWin \
-                 helper (kwin-target-helper, protocol 2) installed and \
-                 `cua-driver kwin-capture on`, which loads it; AX actions and exact background \
-                 refusals remain usable.",
-            );
-        }
-        if portal_libei_enabled {
-            return CheckEntry::fail(
-                NAME_WAYLAND_BACKEND,
-                format!(
-                    "No wlroots virtual-pointer advertised ({msg}) and the \
-                     portal/libei RemoteDesktop backend is compiled in but not \
-                     reachable on this session; clicks and key presses have no \
-                     native Wayland input backend."
-                ),
-                "Ensure xdg-desktop-portal and a desktop backend such as \
-                 xdg-desktop-portal-gnome or xdg-desktop-portal-kde are running \
-                 on the session bus, or run under XWayland.",
-            );
-        }
-        return CheckEntry::fail(
-            NAME_WAYLAND_BACKEND,
-            format!(
-                "Input injection has no backend on this compositor ({msg}): it \
-                 advertises no zwlr_virtual_pointer and this build was compiled \
-                 without libei/portal support, so clicks and key presses will not \
-                 be delivered (the agent cursor still renders). list_windows and \
-                 screen capture are unaffected."
-            ),
-            "Use the portal-enabled Linux build (compiled with --features \
-             portal-input) for input on KDE Plasma / GNOME, or a wlroots \
-             compositor (sway, labwc, hyprland) where zwlr_virtual_pointer exists.",
-        );
-    }
-    // Partial-pass: list_windows + capture both work, but some optional
-    // wlroots globals are absent. Require `wl_shm` here too —
-    // `check_screen_capture_capability` gates on both `screencopy && wl_shm`,
-    // so excluding `wl_shm` from the partial-pass verdict would let the
-    // matrices disagree on degenerate compositors that omit it.
-    if snap.foreign_toplevel && snap.screencopy && snap.wl_shm {
-        return CheckEntry::pass(
-            NAME_WAYLAND_BACKEND,
-            format!(
-                "Core wlroots manager globals available; some optional globals missing ({msg})."
-            ),
-        );
-    }
-    CheckEntry::fail(
-        NAME_WAYLAND_BACKEND,
-        format!(
-            "Compositor does not advertise a complete native Wayland backend \
-             set ({msg})."
-        ),
-        "Use a wlroots-based compositor (sway, labwc, hyprland), a portal/libei \
-         build on GNOME/KDE, or run under XWayland.",
-    )
-}
-
-// ── Probes ───────────────────────────────────────────────────────────────────
-
-#[cfg(target_os = "linux")]
-fn probe_x11_connect() -> bool {
-    x11rb::rust_connection::RustConnection::connect(None).is_ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_x11_connect() -> bool {
-    false
-}
-
-pub(crate) const START_ATSPI_BUS_HINT: &str = "Start the AT-SPI bus \
-    (`/usr/libexec/at-spi-bus-launcher`) or enable accessibility in your desktop's settings.";
-
-/// Probe whether `org.a11y.Bus` is reachable on the session bus — the
-/// canonical AT-SPI prerequisite on Wayland, where there is no X server to
-/// stand in. Returns false on any error (no session bus, no a11y service,
-/// timeout, etc.) so the doctor message stays simple.
-#[cfg(target_os = "linux")]
-pub(crate) fn probe_a11y_bus() -> bool {
-    use atspi::zbus;
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(_) => return false,
-    };
-    rt.block_on(async {
-        let bus = match zbus::Connection::session().await {
-            Ok(b) => b,
-            Err(_) => return false,
-        };
-        let proxy = match zbus::fdo::DBusProxy::new(&bus).await {
-            Ok(p) => p,
-            Err(_) => return false,
-        };
-        // `name_has_owner` is the cheap direct existence check — avoids
-        // pulling the entire session-bus name registry just to look up one
-        // entry. Matches the pattern in `wayland::portal_screenshot::probe_portal`.
-        let bus_name = match "org.a11y.Bus".try_into() {
-            Ok(n) => n,
-            Err(_) => return false,
-        };
-        proxy.name_has_owner(bus_name).await.unwrap_or(false)
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn probe_a11y_bus() -> bool {
-    false
-}
-
-/// True when the Wayland backend is opted in and a Wayland session is
-/// active. Wrapper around `wayland::is_wayland()` so non-Linux builds of
-/// this file compile (the `wayland` module is gated on `target_os = linux`).
-#[cfg(target_os = "linux")]
-fn is_wayland_session() -> bool {
-    crate::session::is_wayland()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn is_wayland_session() -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn wayland_opt_in_enabled() -> bool {
-    crate::session::wayland_opted_in()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn wayland_opt_in_enabled() -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn wayland_env_name() -> &'static str {
-    crate::wayland::ENABLE_WAYLAND_ENV
-}
-
-#[cfg(not(target_os = "linux"))]
-fn wayland_env_name() -> &'static str {
-    "CUA_DRIVER_RS_ENABLE_WAYLAND"
-}
-
-#[cfg(target_os = "linux")]
-fn portal_input_enabled() -> bool {
-    crate::wayland::PORTAL_INPUT_ENABLED
-}
-
-#[cfg(not(target_os = "linux"))]
-fn portal_input_enabled() -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn target_activation_available() -> bool {
-    crate::wayland::kwin_helper::available()
-        || crate::wayland::shell_helper::list_windows(None).is_some()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn target_activation_available() -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn compositor_note() -> Option<String> {
-    crate::wayland::niri::health_note()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn compositor_note() -> Option<String> {
-    None
-}
-
-#[cfg(target_os = "linux")]
-type WaylandManagers = crate::wayland::WaylandManagers;
-
-/// Snapshot of wlroots manager globals. The non-Linux stub returns an empty
-/// snapshot so off-platform builds stay green; doctor short-circuits before
-/// reaching it via [`is_wayland_session`].
-#[cfg(target_os = "linux")]
-fn probe_wayland_managers() -> anyhow::Result<WaylandManagers> {
-    crate::wayland::probe_managers()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_wayland_managers() -> anyhow::Result<WaylandManagers> {
-    Ok(WaylandManagers::default())
-}
-
-#[cfg(target_os = "linux")]
-fn probe_portal_screenshot() -> anyhow::Result<bool> {
-    crate::wayland::portal_screenshot::probe_portal()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_portal_screenshot() -> anyhow::Result<bool> {
-    Ok(false)
-}
-
-#[cfg(target_os = "linux")]
-fn probe_portal_remote_desktop() -> anyhow::Result<bool> {
-    #[cfg(feature = "portal-input")]
-    {
-        use ashpd::desktop::remote_desktop::RemoteDesktop;
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| {
-                anyhow::anyhow!("failed to build tokio runtime for RemoteDesktop probe: {e}")
-            })?;
-
-        rt.block_on(async {
-            let probe = tokio::time::timeout(crate::wayland::portal::PROBE_TIMEOUT, async {
-                let connection = crate::wayland::portal::fresh_session_connection().await?;
-                RemoteDesktop::with_connection(connection)
-                    .await
-                    .map_err(anyhow::Error::from)
-            })
-            .await;
-
-            match probe {
-                Err(_) => Err(anyhow::anyhow!("portal RemoteDesktop probe timed out")),
-                Ok(Ok(_)) => Ok(true),
-                Ok(Err(e)) => {
-                    let msg = format!("{e}");
-                    if msg.contains("ServiceUnknown")
-                        || msg.contains("NameHasNoOwner")
-                        || msg.contains("NotFound")
-                    {
-                        Ok(false)
-                    } else {
-                        Err(anyhow::anyhow!("portal RemoteDesktop probe failed: {e}"))
-                    }
-                }
-            }
-        })
-    }
-    #[cfg(not(feature = "portal-input"))]
-    {
-        Ok(false)
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_portal_remote_desktop() -> anyhow::Result<bool> {
-    Ok(false)
-}
-
-/// Stub of `wayland::WaylandManagers` so off-Linux builds compile. Always
-/// reports nothing advertised — non-Linux code paths never call this.
-#[cfg(not(target_os = "linux"))]
-#[derive(Default, Clone, Debug)]
-struct WaylandManagers {
-    foreign_toplevel: bool,
-    screencopy: bool,
-    ext_image_copy_capture: bool,
-    ext_output_image_capture_source: bool,
-    virtual_pointer: bool,
-    wl_shm: bool,
-}
-
-/// `PRETTY_NAME=` out of `/etc/os-release`. Fails to "Linux" so the
-/// downstream message stays human-readable.
 fn os_release_pretty_name() -> Option<String> {
     let s = std::fs::read_to_string("/etc/os-release").ok()?;
     for line in s.lines() {
@@ -807,203 +67,1028 @@ fn arch_label() -> &'static str {
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
+// Typed availability is converted to the open wire vocabulary at one point.
+// "Available" refers to a route, never permission to act on a specific window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Availability {
+    Available(&'static str),
+    Limited(&'static str, &'static str, &'static str),
+    Consent(&'static str),
+    Unavailable(&'static str, &'static str),
+    Untested(&'static str),
+}
+
+impl Availability {
+    fn operation(self, operation: &str) -> OperationStatus {
+        use Availability::*;
+        let (state, provider, reason, remedy) = match self {
+            Available(p) => ("available", Some(p), None, None),
+            Limited(p, r, h) => ("limited", Some(p), Some(r), Some(h)),
+            Consent(p) => (
+                "consent_required",
+                Some(p),
+                Some("consent_required"),
+                Some("Approve the portal request when using this operation."),
+            ),
+            Unavailable(r, h) => ("unavailable", None, Some(r), Some(h)),
+            Untested(p) => ("untested", Some(p), None, None),
+        };
+        OperationStatus {
+            operation: operation.into(),
+            state: state.into(),
+            provider: provider.map(str::to_owned),
+            reason: reason.map(str::to_owned),
+            remedy: remedy.map(str::to_owned),
+        }
+    }
+}
+
+pub(crate) const START_ATSPI_BUS_HINT: &str =
+    "Enable desktop accessibility or start at-spi-bus-launcher in this session.";
+const NO_X11: &str = "Start the driver in the graphical session with access to the X display.";
+const OPT_IN: &str = "Set CUA_DRIVER_RS_ENABLE_WAYLAND=1 in the driver environment and restart it.";
+const REFRESH: &str = "Refresh the desktop session and list the windows again.";
+const NATIVE_HELPER: &str = "Check the compositor helper and its protocol version.";
+const INPUT: &str = "Check the compositor input protocol, helper and Remote Desktop portal.";
+const CROP: &str = "Keep the target unobscured on one output with matching scale.";
+
+#[cfg(target_os = "linux")]
+mod passive {
+    use super::*;
+    use crate::{
+        interaction::{Gesture, Planned, WindowInputRoute},
+        inventory::{self, manage::WindowManageRoute, Provider},
+        routes::{DesktopPointerRoute, DisplayRoute, KeyboardRoute, LinuxRoutes, WindowRoute},
+        session::{self, Attestation, Backend, Compositor, LinuxSession, Proof},
+        wayland::{self, kwin_access, kwin_helper, shell_helper},
+    };
+    use cua_driver_core::delivery::DeliveryMode;
+    use std::time::{Duration, Instant};
+    use Availability::*;
+
+    #[derive(Debug, Default, Clone, Copy)]
+    enum Root {
+        #[default]
+        Unreachable,
+        Readable,
+        CompositeOnly,
+    }
+
+    #[derive(Default)]
+    struct Facts {
+        root: Root,
+        inventory: Option<Provider>,
+        partial: bool,
+        empty: bool,
+        atspi: bool,
+        ffmpeg: bool,
+        wtype: bool,
+        grim: bool,
+        isolated: bool,
+        portal: Option<wayland::portal::Interfaces>,
+        xtest: bool,
+        libei: bool,
+        winrects: Option<Option<u32>>,
+        kwin: Option<kwin_access::Status>,
+        kwin_protocol: Option<u32>,
+        kwin_installed: Option<bool>,
+    }
+
+    // This uses the dispatch resolver, including the direct address. It
+    // neither registers the focus tracker nor reads accessible content.
+    pub(crate) fn atspi_available() -> bool {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return false;
+        };
+        rt.block_on(async {
+            matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    crate::atspi::native::connect_accessibility_bus()
+                )
+                .await,
+                Ok(Ok(_))
+            )
+        })
+    }
+
+    fn ffmpeg_available() -> bool {
+        let Some(path) = session::executable("ffmpeg") else {
+            return false;
+        };
+        wayland::command::read_command(
+            std::process::Command::new(path).arg("-version"),
+            Instant::now() + Duration::from_secs(2),
+            64 * 1024,
+        )
+        .is_ok_and(|bytes| bytes.starts_with(b"ffmpeg version"))
+    }
+
+    impl Facts {
+        fn read(session: &LinuxSession) -> Self {
+            let native = session.native();
+            let mut facts = Self::default();
+            if session.endpoints.path("DISPLAY").is_some() {
+                facts.root = match crate::capture::x11_root_unreadable() {
+                    Ok(false) => Root::Readable,
+                    Ok(true) => Root::CompositeOnly,
+                    Err(_) => Root::Unreachable,
+                };
+            }
+            if let Ok(listing) = inventory::list(None) {
+                facts.inventory = Some(listing.provider);
+                facts.partial = listing.partial_reason.is_some();
+                facts.empty = listing.windows.is_empty();
+            }
+            facts.atspi = atspi_available();
+            facts.ffmpeg = ffmpeg_available();
+            if native.is_none() {
+                use x11rb::protocol::xproto::ConnectionExt as _;
+                facts.xtest = !matches!(facts.root, Root::Unreachable)
+                    && x11rb::connect(None).ok().is_some_and(|(conn, _)| {
+                        conn.query_extension(b"XTEST")
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .is_some_and(|reply| reply.present)
+                    });
+                return facts;
+            }
+            facts.wtype = session::executable("wtype").is_some();
+            facts.grim = session::executable("grim").is_some();
+            if session.endpoints.text("CUA_WAYLAND_NEST").is_none()
+                && native != Some(Compositor::Injected)
+            {
+                facts.portal = wayland::portal::interfaces();
+            }
+            #[cfg(feature = "portal-input")]
+            {
+                facts.libei = wayland::libei::ready_for(session.generation);
+            }
+            match native {
+                Some(Compositor::Hyprland) => facts.isolated = wayland::hyprland_input::enabled(),
+                Some(Compositor::Mutter) => facts.winrects = shell_helper::protocol(),
+                Some(Compositor::KWin) => {
+                    facts.kwin = Some(kwin_access::status());
+                    facts.kwin_protocol = kwin_helper::loaded().map(|(_, v)| v);
+                    facts.kwin_installed = kwin_helper::installed();
+                }
+                _ => {}
+            }
+            facts
+        }
+
+        fn helpers(&self, session: &LinuxSession) -> Vec<HelperStatus> {
+            let helper =
+                |name: &str, installed, running, protocol: Option<u32>, required: Option<u32>| {
+                    HelperStatus {
+                        name: name.into(),
+                        installed,
+                        running,
+                        protocol: protocol.map(|v| v.to_string()),
+                        required: required.map(|v| v.to_string()),
+                    }
+                };
+            let mut helpers = vec![helper("ffmpeg", Some(self.ffmpeg), None, None, None)];
+            if session.native().is_some() {
+                helpers.push(helper("wtype", Some(self.wtype), None, None, None));
+                helpers.push(helper("grim", Some(self.grim), None, None, None));
+                helpers.push(helper(
+                    "xdg-desktop-portal",
+                    None,
+                    Some(self.portal.is_some()),
+                    None,
+                    None,
+                ));
+                if let Some(portal) = &self.portal {
+                    for (name, version, required) in [
+                        ("Screenshot", portal.screenshot, 1),
+                        ("RemoteDesktop", portal.remote_desktop, 2),
+                        ("ScreenCast", portal.screencast, 1),
+                    ] {
+                        helpers.push(helper(
+                            name,
+                            None,
+                            Some(version.is_some()),
+                            version,
+                            Some(required),
+                        ));
+                    }
+                }
+            }
+            match session.native() {
+                Some(Compositor::KWin) => helpers.push(helper(
+                    "kwin",
+                    self.kwin_installed,
+                    Some(self.kwin_protocol.is_some()),
+                    self.kwin_protocol,
+                    Some(kwin_helper::GATE_PROTOCOL_VERSION),
+                )),
+                Some(Compositor::Mutter) => helpers.push(helper(
+                    "winrects",
+                    self.winrects.map(|_| true),
+                    Some(self.winrects.is_some()),
+                    self.winrects.flatten(),
+                    Some(shell_helper::WINDOW_CAPTURE_API_VERSION),
+                )),
+                Some(Compositor::Hyprland) => helpers.push(helper(
+                    "hyprland_input",
+                    None,
+                    Some(self.isolated),
+                    None,
+                    None,
+                )),
+                _ => {}
+            }
+            helpers
+        }
+
+        fn kwin_capture(&self) -> Availability {
+            use kwin_access::Entry;
+            match &self.kwin {
+                Some(status) if status.kept_off => Unavailable(
+                    "portal_denied",
+                    "Review the saved screenshot permission in the desktop portal.",
+                ),
+                Some(status) if status.on() => match &status.entry {
+                    Entry::Current(_) => Available("kwin_screenshot2"),
+                    Entry::None => Unavailable(
+                        "kwin_grant_missing",
+                        "Enable KWin capture again to install its desktop entry.",
+                    ),
+                    Entry::Other(_) => Unavailable(
+                        "kwin_grant_mismatch",
+                        "Enable KWin capture again for this executable.",
+                    ),
+                    Entry::Ungranted(_) => Unavailable(
+                        "kwin_grant_missing",
+                        "Enable KWin capture again to restore its window and screenshot grants.",
+                    ),
+                },
+                _ => Unavailable(
+                    "kwin_capture_disabled",
+                    "Check cua-driver kwin-capture status.",
+                ),
+            }
+        }
+
+        fn x11(&self, session: &LinuxSession) -> Availability {
+            match self.root {
+                Root::Unreachable if session.backend==Backend::XWayland=>Unavailable("xwayland_unavailable",OPT_IN),
+                Root::Unreachable=>Unavailable("display_unavailable",NO_X11),
+                Root::CompositeOnly=>Limited("x11_composite","root_unreadable","Desktop capture composes X11 windows only. A native Wayland window can hide their pixels on screen."),
+                Root::Readable if session.backend==Backend::XWayland=>Limited("x11","xwayland_only",inventory::XWAYLAND_NOTE),
+                Root::Readable=>Available("x11"),
+            }
+        }
+
+        fn listing(&self, session: &LinuxSession) -> Availability {
+            match self.inventory {
+                None => Unavailable(
+                    "inventory_unavailable",
+                    if session.backend == Backend::XWayland {
+                        OPT_IN
+                    } else {
+                        REFRESH
+                    },
+                ),
+                Some(p) if session.backend == Backend::XWayland => {
+                    Limited(p.name(), "xwayland_only", inventory::XWAYLAND_NOTE)
+                }
+                Some(p) if self.empty && session.native().is_some()=>Limited(p.name(),"no_windows","No windows are currently listed. Open a window and check the compositor inventory."),
+                Some(p) if self.partial => Limited(
+                    p.name(),
+                    "inventory_partial",
+                    "Only some windows or their owners could be identified.",
+                ),
+                Some(p) => Available(p.name()),
+            }
+        }
+
+        fn display(&self, session: &LinuxSession, routes: &LinuxRoutes) -> Availability {
+            let mut missing = Unavailable(
+                "capture_unavailable",
+                "Check the compositor capture protocols or the screenshot portal.",
+            );
+            for route in &routes.display_capture {
+                use DisplayRoute::*;
+                return match route {
+                    X11Root => self.x11(session),
+                    Niri if wlr(session) => Available("niri_screencopy"),
+                    HyprlandOutputs if self.grim && wlr(session) => Available("hyprland_grim"),
+                    KWinWorkspace => match self.kwin_capture() {
+                        ok @ Available(_) => ok,
+                        other => {
+                            missing = other;
+                            continue;
+                        }
+                    },
+                    GnomeHelper if self.winrects.is_some() => Available("winrects"),
+                    WlrScreencopy if wlr(session) => Available("wlr_screencopy"),
+                    ExtImageCopy if ext(session, "ext_output_image_capture_source_manager_v1") => {
+                        Available("ext_image_copy")
+                    }
+                    Portal if self.portal.as_ref().and_then(|p| p.screenshot).is_some() => {
+                        Consent("portal_screenshot")
+                    }
+                    _ => continue,
+                };
+            }
+            missing
+        }
+
+        fn window(&self, session: &LinuxSession, routes: &LinuxRoutes) -> Availability {
+            let Some(provider) = self.inventory else {
+                return Unavailable("inventory_unavailable", REFRESH);
+            };
+            for route in routes
+                .window_capture
+                .iter()
+                .filter(|route| route.supports_inventory(provider))
+            {
+                use WindowRoute::*;
+                return match route {
+                    X11 => self.x11(session),
+                    KWin => self.kwin_capture(),
+                    Niri if wlr(session) => {
+                        Limited("niri_screencopy", "verified_crop_required", CROP)
+                    }
+                    Hyprland if session.supports("hyprland_toplevel_export_manager_v1") => {
+                        Available("hyprland_toplevel_export")
+                    }
+                    GnomeHelper
+                        if self.winrects.flatten()
+                            >= Some(shell_helper::WINDOW_CAPTURE_API_VERSION) =>
+                    {
+                        Available("winrects")
+                    }
+                    GnomeHelper => Unavailable("helper_unavailable", "WinRects needs GNOME Shell 45–49. On Shell 50 or later, use a supported portal route."),
+                    CuaCompositor => Available("cua_compositor"),
+                    ExtToplevel
+                        if ext(
+                            session,
+                            "ext_foreign_toplevel_image_capture_source_manager_v1",
+                        ) =>
+                    {
+                        Limited(
+                            "ext_image_copy",
+                            "surface_identity_unproven",
+                            "Use an exact, live toplevel handle.",
+                        )
+                    }
+                    OutputCrop if wlr(session) => {
+                        Limited("wlr_screencopy", "verified_crop_required", CROP)
+                    }
+                    _ => continue,
+                };
+            }
+            Unavailable("surface_identity_unproven","Use a compositor with exact window capture or a verified crop. The accessibility tree may still be available.")
+        }
+
+        fn manage(&self) -> Availability {
+            let Some(provider) = self.inventory else {
+                return Unavailable("inventory_unavailable", REFRESH);
+            };
+            match WindowManageRoute::for_provider(provider) {
+                Ok(WindowManageRoute::X11) => Available("x11"),
+                Ok(WindowManageRoute::WinRects)
+                    if self.winrects.flatten() >= Some(shell_helper::MOVE_API_VERSION) =>
+                {
+                    Limited(
+                        "winrects",
+                        "move_only",
+                        "Keep the original size when moving the window.",
+                    )
+                }
+                Ok(WindowManageRoute::WinRects) => Unavailable(
+                    "unsupported_operation",
+                    "Use a WinRects helper with the Move method.",
+                ),
+                Ok(_) => Limited(
+                    provider.name(),
+                    "floating_only",
+                    "Only floating windows can be moved or resized.",
+                ),
+                Err(_) => Unavailable(
+                    "unsupported_operation",
+                    "This compositor does not support verified window moves.",
+                ),
+            }
+        }
+
+        fn eis(&self, session: &LinuxSession) -> Availability {
+            if self.libei {
+                return Available("libei");
+            }
+            if session.endpoints.text("LIBEI_SOCKET").is_some() {
+                return Untested("libei_socket");
+            }
+            if self.portal.as_ref().and_then(|p| p.remote_desktop) >= Some(2) {
+                Consent("portal_libei")
+            } else {
+                Unavailable("foreground_unavailable", INPUT)
+            }
+        }
+
+        fn input(
+            &self,
+            session: &LinuxSession,
+            routes: &LinuxRoutes,
+            gesture: Gesture,
+            delivery: DeliveryMode,
+        ) -> Availability {
+            let plan = Planned::new(gesture, delivery).for_report(session, self.isolated);
+            if let Some(code) = plan.physical_refusal_code() {
+                return Unavailable(
+                    code,
+                    if delivery.is_background() {
+                        "Use an accessible control or request foreground delivery with permission."
+                    } else {
+                        INPUT
+                    },
+                );
+            }
+            let Some(provider) = self.inventory else {
+                return Unavailable("inventory_unavailable", REFRESH);
+            };
+            match plan.route {
+                WindowInputRoute::X11Background => {
+                    return Limited(
+                        "x11",
+                        "toolkit_dependent",
+                        "Background delivery depends on toolkit support.",
+                    )
+                }
+                WindowInputRoute::X11Foreground if self.xtest => return Available("xtest"),
+                WindowInputRoute::X11Foreground => {
+                    return Unavailable(
+                        "xtest_unavailable",
+                        "Use an X server with the XTEST extension enabled.",
+                    )
+                }
+                WindowInputRoute::CuaInject => return Available("cua_inject"),
+                WindowInputRoute::HyprlandIsolated | WindowInputRoute::HyprlandForeground => {
+                    return if self.isolated {
+                        Untested("hyprland_input")
+                    } else {
+                        Unavailable("foreground_unavailable", NATIVE_HELPER)
+                    }
+                }
+                WindowInputRoute::Semantic => {
+                    unreachable!("semantic routes have no physical dispatch")
+                }
+                WindowInputRoute::SharedForeground => {}
+            }
+            if matches!(
+                provider,
+                Provider::Accessibility | Provider::Ext | Provider::Wlr | Provider::KWinHelper
+            ) {
+                return Unavailable("foreground_unavailable", NATIVE_HELPER);
+            }
+            if provider == Provider::Mutter
+                && self.winrects.flatten() < Some(shell_helper::BROWSER_HELPER_API_VERSION)
+            {
+                return Unavailable("foreground_unavailable", NATIVE_HELPER);
+            }
+            if provider == Provider::KWin {
+                if self.kwin_protocol.is_none_or(|p| {
+                    !(kwin_helper::GATE_PROTOCOL_VERSION..=kwin_helper::PROTOCOL_VERSION)
+                        .contains(&p)
+                }) || !routes.keyboard.contains(&KeyboardRoute::Libei)
+                {
+                    return Unavailable("foreground_unavailable","Window input needs the KWin input gate and a driver built with portal-input.");
+                }
+                return self.eis(session);
+            }
+            if matches!(
+                gesture,
+                Gesture::Click { .. } | Gesture::Drag | Gesture::Scroll
+            ) {
+                for route in &routes.desktop_pointer {
+                    match route {
+                        DesktopPointerRoute::VirtualPointer => {
+                            return Available("wayland_virtual_pointer")
+                        }
+                        DesktopPointerRoute::Libei => return self.eis(session),
+                        _ => {}
+                    }
+                }
+            } else {
+                for route in &routes.keyboard {
+                    match route {
+                        KeyboardRoute::Niri
+                            if session.supports("zwp_virtual_keyboard_manager_v1") =>
+                        {
+                            return Available("wayland_virtual_keyboard")
+                        }
+                        KeyboardRoute::Wtype if self.wtype => return Available("wtype"),
+                        KeyboardRoute::Libei => return self.eis(session),
+                        _ => {}
+                    }
+                }
+            }
+            Unavailable("foreground_unavailable", INPUT)
+        }
+
+        fn report(&self, session: &LinuxSession, routes: &LinuxRoutes) -> CapabilityReport {
+            let display = self.display(session, routes);
+            let window = self.window(session, routes);
+            let mut operations = vec![
+                self.listing(session).operation("list_windows"),
+                display.operation("display_capture"),
+                window.operation("window_capture"),
+                self.manage().operation("set_window_frame"),
+                (if self.atspi {
+                    Available("at_spi")
+                } else {
+                    Unavailable("atspi_unavailable", START_ATSPI_BUS_HINT)
+                })
+                .operation("accessibility"),
+                (if self.ffmpeg {
+                    Available("ffmpeg")
+                } else {
+                    Unavailable(
+                        "ffmpeg_unavailable",
+                        "Install FFmpeg and make it available on PATH to enable video recording.",
+                    )
+                })
+                .operation("video_encoder"),
+                (if matches!(self.root, Root::Unreachable) {
+                    Unavailable("display_unavailable", NO_X11)
+                } else {
+                    Available("x11")
+                })
+                .operation("x11"),
+            ];
+            let click = Gesture::Click {
+                button: 1,
+                count: 1,
+            };
+            for (name, gesture, mode) in [
+                ("background_click", click, DeliveryMode::BackgroundStrict),
+                (
+                    "background_text",
+                    Gesture::Text,
+                    DeliveryMode::BackgroundStrict,
+                ),
+                (
+                    "background_menu",
+                    Gesture::InvokeMenu,
+                    DeliveryMode::BackgroundStrict,
+                ),
+                ("foreground_click", click, DeliveryMode::Foreground),
+                ("foreground_text", Gesture::Text, DeliveryMode::Foreground),
+            ] {
+                operations.push(self.input(session, routes, gesture, mode).operation(name));
+            }
+            if session.native() == Some(Compositor::KWin) {
+                operations.push(self.kwin_capture().operation("kwin_capture"));
+            }
+            let (attestation, reason) = match session.attestation {
+                Attestation::Proven { by, .. } => (
+                    match by {
+                        Proof::Ipc => "ipc",
+                        Proof::BusOwner => "bus_owner",
+                        Proof::KWinWrapper => "kwin_wrapper",
+                    },
+                    None,
+                ),
+                Attestation::Unproven { reason, .. } => ("unproven", Some(reason.into())),
+                Attestation::Unclaimed => ("unclaimed", None),
+            };
+            CapabilityReport {
+                session: SessionSummary {
+                    backend: match session.backend {
+                        Backend::X11 => "x11",
+                        Backend::XWayland => "xwayland",
+                        Backend::Wayland => "wayland",
+                    }
+                    .into(),
+                    compositor: session.compositor.map(|c| c.name().into()),
+                    attestation: attestation.into(),
+                    reason: if session.backend == Backend::XWayland {
+                        Some("xwayland_only".into())
+                    } else {
+                        reason
+                    },
+                },
+                operations,
+                build_features: features().into_iter().map(str::to_owned).collect(),
+                helpers: self.helpers(session),
+            }
+        }
+    }
+
+    fn wlr(s: &LinuxSession) -> bool {
+        s.supports("zwlr_screencopy_manager_v1") && s.supports("wl_shm")
+    }
+    fn ext(s: &LinuxSession, source: &str) -> bool {
+        s.supports("ext_image_copy_capture_manager_v1")
+            && s.supports(source)
+            && s.supports("wl_shm")
+    }
+
+    fn features() -> Vec<&'static str> {
+        let mut features = vec!["x11", "wayland"];
+        if wayland::PORTAL_INPUT_ENABLED {
+            features.push("portal-input");
+        }
+        if wayland::PORTAL_CAPTURE_ENABLED {
+            features.push("portal-capture");
+        }
+        features
+    }
+
+    /// A build can have portal routes without a running native session.
+    pub fn manifest_features() -> (bool, bool, bool) {
+        let session = session::current();
+        (
+            session.native().is_some()
+                && session.display_peer.is_some()
+                && session.unproven().is_none(),
+            wayland::PORTAL_INPUT_ENABLED,
+            wayland::PORTAL_CAPTURE_ENABLED,
+        )
+    }
+
+    /// The caller supplies a blocking context. Do not write access switches,
+    /// open a consent request, or initiate a portal input session here.
+    pub fn capabilities() -> CapabilityReport {
+        let runtime = session::runtime();
+        Facts::read(&runtime.session).report(&runtime.session, &runtime.routes)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn report_op(report: &CapabilityReport, name: &str) -> OperationStatus {
+            operation(report, name).unwrap().clone()
+        }
+
+        #[test]
+        fn refusal_reasons_follow_the_same_planner_on_every_desktop() {
+            use Compositor::*;
+            for (kind, provider) in [
+                (Mutter, Provider::Mutter),
+                (KWin, Provider::KWin),
+                (Hyprland, Provider::Hyprland),
+                (Sway, Provider::Sway),
+                (Niri, Provider::Niri),
+                (Umbriel, Provider::Umbriel),
+                (Injected, Provider::Injected),
+                (Generic, Provider::Accessibility),
+            ] {
+                let session = LinuxSession::fixture(Backend::Wayland, kind);
+                let routes = LinuxRoutes::new(&session);
+                for isolated in [false, true] {
+                    let facts = Facts {
+                        inventory: Some(provider),
+                        isolated,
+                        ..Facts::default()
+                    };
+                    let report = facts.report(&session, &routes);
+                    for (op, g) in [
+                        (
+                            "background_click",
+                            Gesture::Click {
+                                button: 1,
+                                count: 1,
+                            },
+                        ),
+                        ("background_text", Gesture::Text),
+                        ("background_menu", Gesture::InvokeMenu),
+                    ] {
+                        let decision = Planned::new(g, DeliveryMode::BackgroundStrict)
+                            .for_report(&session, isolated);
+                        let refusal = decision
+                            .physical_refusal()
+                            .and_then(|result| result.structured_content);
+                        let code = refusal.as_ref().and_then(|v| v["code"].as_str());
+                        let observed = report_op(&report, op);
+                        assert_eq!(observed.reason.as_deref(), code, "{kind:?} {op}");
+                        assert_eq!(observed.state == "unavailable", code.is_some());
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn xwayland_and_missing_or_denied_kwin_grants_keep_their_remedies() {
+            let x = LinuxSession::fixture(Backend::XWayland, Compositor::Sway);
+            let facts = Facts {
+                inventory: Some(Provider::X11),
+                root: Root::CompositeOnly,
+                ..Default::default()
+            };
+            let report = facts.report(&x, &LinuxRoutes::new(&x));
+            assert_eq!(report.session.reason.as_deref(), Some("xwayland_only"));
+            assert_eq!(
+                report_op(&report, "foreground_click").reason.as_deref(),
+                Some("xtest_unavailable")
+            );
+            assert_eq!(
+                report_op(&report, "display_capture").reason.as_deref(),
+                Some("root_unreadable")
+            );
+            assert_eq!(
+                report_op(&report, "list_windows").remedy.as_deref(),
+                Some(inventory::XWAYLAND_NOTE)
+            );
+            let session = LinuxSession::fixture(Backend::Wayland, Compositor::KWin);
+            use kwin_access::{Entry, Setting, Status};
+            for (entry, denied, reason) in [
+                (Entry::None, false, Some("kwin_grant_missing")),
+                (
+                    Entry::Ungranted("/secret/desktop".into()),
+                    false,
+                    Some("kwin_grant_missing"),
+                ),
+                (
+                    Entry::Other("/secret/driver".into()),
+                    false,
+                    Some("kwin_grant_mismatch"),
+                ),
+                (Entry::Current("/secret/current".into()), false, None),
+                (
+                    Entry::Current("/secret/current".into()),
+                    true,
+                    Some("portal_denied"),
+                ),
+            ] {
+                let facts = Facts {
+                    inventory: Some(Provider::KWin),
+                    kwin: Some(Status {
+                        setting: Setting::On,
+                        kept_off: denied,
+                        entry,
+                    }),
+                    ..Default::default()
+                };
+                let report = facts.report(&session, &LinuxRoutes::new(&session));
+                assert_eq!(report_op(&report, "kwin_capture").reason.as_deref(), reason);
+                assert!(!serde_json::to_string(&report).unwrap().contains("/secret"));
+                assert_eq!(report_op(&report, "foreground_text").state, "unavailable");
+            }
+        }
+
+        #[test]
+        fn passive_report_distinguishes_compiled_consent_live_and_verified_crop_routes() {
+            let mut session = LinuxSession::fixture(Backend::Wayland, Compositor::Sway);
+            let mut facts = Facts {
+                inventory: Some(Provider::Sway),
+                portal: Some(wayland::portal::Interfaces {
+                    screenshot: Some(1),
+                    remote_desktop: Some(2),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let get = |session: &LinuxSession, facts: &Facts| {
+                facts.report(session, &LinuxRoutes::new(session))
+            };
+            let report = get(&session, &facts);
+            assert_eq!(
+                report_op(&report, "display_capture").state,
+                "consent_required"
+            );
+            assert_eq!(report_op(&report, "window_capture").state, "unavailable");
+            assert_eq!(
+                report_op(&report, "foreground_click").state,
+                if wayland::PORTAL_INPUT_ENABLED {
+                    "consent_required"
+                } else {
+                    "unavailable"
+                }
+            );
+            assert_eq!(
+                report.build_features.iter().any(|f| f == "portal-capture"),
+                wayland::PORTAL_CAPTURE_ENABLED
+            );
+            // A screenshot chooser and pre-EIS RemoteDesktop do not authorize input.
+            facts.portal.as_mut().unwrap().remote_desktop = Some(1);
+            assert_eq!(
+                report_op(&get(&session, &facts), "foreground_click").state,
+                "unavailable"
+            );
+            facts.libei = true;
+            if wayland::PORTAL_INPUT_ENABLED {
+                assert_eq!(
+                    report_op(&get(&session, &facts), "foreground_click").state,
+                    "available"
+                );
+            }
+            session.protocols.extend([
+                "zwlr_screencopy_manager_v1".into(),
+                "wl_shm".into(),
+                "zwlr_virtual_pointer_manager_v1".into(),
+            ]);
+            let report = get(&session, &facts);
+            assert_eq!(
+                report_op(&report, "display_capture").provider.as_deref(),
+                Some("wlr_screencopy")
+            );
+            assert_eq!(
+                report_op(&report, "window_capture").reason.as_deref(),
+                Some("verified_crop_required")
+            );
+            assert_eq!(
+                report_op(&report, "foreground_click").provider.as_deref(),
+                Some("wayland_virtual_pointer")
+            );
+            assert_eq!(
+                report_op(&report, "video_encoder").reason.as_deref(),
+                Some("ffmpeg_unavailable")
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use passive::atspi_available as probe_a11y_bus;
+#[cfg(target_os = "linux")]
+pub use passive::{capabilities, manifest_features};
+
+pub fn operation<'a>(report: &'a CapabilityReport, name: &str) -> Option<&'a OperationStatus> {
+    report.operations.iter().find(|op| op.operation == name)
+}
+
+pub fn describe(status: &OperationStatus) -> String {
+    let mut text = status.state.replace('_', " ");
+    if let Some(provider) = &status.provider {
+        text.push_str(" via ");
+        text.push_str(provider);
+    }
+    if let Some(reason) = &status.reason {
+        if reason != &status.state {
+            text.push_str(&format!(" ({reason})"));
+        }
+    }
+    text
+}
+
+async fn snapshot(names: &[&str]) -> Option<CapabilityReport> {
+    if !names.iter().any(|name| {
+        matches!(
+            *name,
+            NAME_AX_CAPABILITY | NAME_SCREEN_CAPTURE_CAPABILITY | NAME_WAYLAND_BACKEND
+        )
+    }) {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(capabilities).await.ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn check(name: &str, report: Option<&CapabilityReport>) -> CheckEntry {
+    let operation_check = |operation_name: &str, label: &str| {
+        let Some(status) = report.and_then(|report| operation(report, operation_name)) else {
+            return CheckEntry::fail(name, "No Linux capability snapshot.", REFRESH);
+        };
+        let mut message = format!("{label} is {}", describe(status));
+        if status.state == "unavailable" {
+            return CheckEntry::fail(name, message, status.remedy.as_deref().unwrap_or(REFRESH));
+        }
+        if let Some(remedy) = &status.remedy {
+            message.push_str(". ");
+            message.push_str(remedy);
+        }
+        if matches!(status.state.as_str(), "untested" | "consent_required") {
+            CheckEntry::skip(name, message)
+        } else {
+            CheckEntry::pass(name, message)
+        }
+    };
+    match name {
+        NAME_BINARY_VERSION => CheckEntry::binary_version(),
+        NAME_PLATFORM_SUPPORTED => check_platform_supported(),
+        NAME_SESSION_ACTIVE => CheckEntry::session_active(),
+        NAME_BUNDLE_IDENTITY | NAME_TCC_ACCESSIBILITY | NAME_TCC_SCREEN_RECORDING => {
+            CheckEntry::skip(name, "not applicable on Linux")
+        }
+        NAME_AX_CAPABILITY => operation_check("accessibility", "AT-SPI"),
+        NAME_SCREEN_CAPTURE_CAPABILITY => operation_check("display_capture", "Display capture"),
+        NAME_WAYLAND_BACKEND => match report {
+            Some(r) if r.session.backend == "x11" => CheckEntry::skip(name, "X11 session"),
+            Some(r) if r.session.backend == "xwayland" => {
+                operation_check("list_windows", "XWayland inventory")
+            }
+            Some(r) if r.session.reason.is_some() => CheckEntry::fail(
+                name,
+                "Wayland compositor identity could not be verified.",
+                REFRESH,
+            ),
+            _ => operation_check("foreground_click", "Wayland window input"),
+        },
+        _ => CheckEntry::skip(
+            name,
+            "Unknown check name (not implemented on this platform).",
+        ),
+    }
+}
+
+#[async_trait]
+impl HealthCheckProvider for LinuxHealthProvider {
+    fn platform(&self) -> &'static str {
+        "linux"
+    }
+    fn check_names(&self) -> &'static [&'static str] {
+        LINUX_CHECK_NAMES
+    }
+    async fn run_check(&self, name: &str) -> CheckEntry {
+        check(name, snapshot(&[name]).await.as_ref())
+    }
+    async fn run_selected(
+        &self,
+        names: &[&'static str],
+    ) -> (Vec<CheckEntry>, Option<CapabilityReport>) {
+        let report = snapshot(names).await;
+        let entries = names
+            .iter()
+            .map(|name| check(name, report.as_ref()))
+            .collect();
+        (entries, report)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct CheckPermissionsTool;
+
+#[cfg(target_os = "linux")]
+#[async_trait]
+impl cua_driver_core::tool::Tool for CheckPermissionsTool {
+    fn def(&self) -> &cua_driver_core::tool::ToolDef {
+        use cua_driver_core::tool::ToolDef;
+        static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+        DEF.get_or_init(|| ToolDef{
+            name:"check_permissions".into(),
+            description:"Check required permissions for cua-driver-rs on Linux.".into(),
+            input_schema:serde_json::json!({"type":"object","properties":{"prompt":{"type":"boolean","description":"Accepted and ignored. This check never opens a consent dialog."}},"additionalProperties":false}),
+            read_only:true,destructive:false,idempotent:true,open_world:false,
+        })
+    }
+
+    async fn invoke(&self, _args: serde_json::Value) -> cua_driver_core::protocol::ToolResult {
+        use cua_driver_core::protocol::ToolResult;
+        let Some(report) = snapshot(&[NAME_WAYLAND_BACKEND]).await else {
+            return ToolResult::error("Linux capability snapshot failed.");
+        };
+        let available = |name| operation(&report, name).is_some_and(|s| s.state == "available");
+        let x11 = available("x11");
+        let mut lines = vec![format!("Desktop {}", report.session.backend)];
+        for status in &report.operations {
+            let mut line = format!(
+                "{} is {}",
+                status.operation.replace('_', " "),
+                describe(status)
+            );
+            if let Some(remedy) = &status.remedy {
+                line.push_str(". ");
+                line.push_str(remedy);
+            }
+            lines.push(line);
+        }
+        ToolResult::text(lines.join("\n")).with_structured(serde_json::json!({
+            "x11":x11,"wayland":report.session.backend!="x11",
+            "wayland_enabled":report.session.backend=="wayland",
+            "atspi":available("accessibility"),
+            "dbus_session_bus_address":std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
+            "xsend_event":x11,
+            "capabilities":report,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::health_report::{CheckStatus, HealthReportTool};
-    use cua_driver_core::tool::Tool;
+    use cua_driver_core::{health_report::HealthReportTool, tool::Tool};
     use std::sync::Arc;
-
-    fn kwin_message(entry: KwinEntry) -> String {
-        let entry = kwin_capture_first(&KwinSwitch::On(entry)).unwrap();
-        assert_eq!(entry.status, CheckStatus::Pass);
-        assert!(
-            entry.message.contains("KWin ScreenShot2 first"),
-            "{}",
-            entry.message
-        );
-        entry.message
-    }
-
-    const TURN_ON_AGAIN: &str = "KWin 6.7 and older refuse this executable and capture \
-         falls back; run `cua-driver kwin-capture on` again.";
-
-    #[test]
-    fn an_unreadable_x11_root_is_named_instead_of_reported_as_plain_functional() {
-        let readable = x11_capture_entry(X11RootRead::Readable).unwrap();
-        assert_eq!(readable.status, CheckStatus::Pass);
-        assert!(
-            readable.message.contains("root window is readable"),
-            "{}",
-            readable.message
-        );
-
-        let unreadable = x11_capture_entry(X11RootRead::Unreadable).unwrap();
-        assert_eq!(unreadable.status, CheckStatus::Pass);
-        assert!(
-            unreadable.message.contains("root window cannot be read")
-                && unreadable.message.contains("composes the X11 windows"),
-            "{}",
-            unreadable.message
-        );
-
-        assert!(x11_capture_entry(X11RootRead::Unreachable).is_none());
-    }
-
-    #[test]
-    fn a_wayland_session_without_compositor_capture_names_the_x11_fallback() {
-        let readable = wayland_x11_fallback_entry(X11RootRead::Readable).unwrap();
-        assert_eq!(readable.status, CheckStatus::Pass);
-        assert!(
-            readable.message.contains("falls back to X11")
-                && readable.message.contains("root window is readable"),
-            "{}",
-            readable.message
-        );
-
-        let unreadable = wayland_x11_fallback_entry(X11RootRead::Unreadable).unwrap();
-        assert_eq!(unreadable.status, CheckStatus::Pass);
-        assert!(
-            unreadable.message.contains("WSLg")
-                && unreadable
-                    .message
-                    .contains("each frame has X11 windows only")
-                && unreadable
-                    .message
-                    .contains("native Wayland windows are missing"),
-            "{}",
-            unreadable.message
-        );
-
-        assert!(wayland_x11_fallback_entry(X11RootRead::Unreachable).is_none());
-    }
-
-    #[test]
-    fn kwin_capture_on_is_reported_as_the_first_capture_tier() {
-        let message = kwin_message(KwinEntry::Current);
-        assert!(!message.contains("6.7 and older"), "{message}");
-    }
-
-    #[test]
-    fn kwin_capture_on_with_another_executables_entry_says_to_turn_it_on_again() {
-        let path = "/home/u/.local/share/applications/ai.cua.driver.desktop";
-        let message = kwin_message(KwinEntry::Other(path.into()));
-        assert!(
-            message.ends_with(&format!(
-                " The desktop entry {path} names another executable, so {TURN_ON_AGAIN}"
-            )),
-            "{message}"
+    #[tokio::test]
+    async fn filtered_report_does_not_start_desktop_probes() {
+        let result = HealthReportTool::new(Arc::new(LinuxHealthProvider))
+            .invoke(serde_json::json!({"include":[NAME_PLATFORM_SUPPORTED]}))
+            .await;
+        let value = result.structured_content.unwrap();
+        assert!(value.get("capabilities").is_none());
+        assert_eq!(
+            value["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["status"] != "skip")
+                .count(),
+            1
         );
     }
-
-    #[test]
-    fn kwin_capture_on_without_a_desktop_entry_says_to_turn_it_on_again() {
-        let message = kwin_message(KwinEntry::Missing);
-        assert!(
-            message.ends_with(&format!(
-                " There is no desktop entry for it, so {TURN_ON_AGAIN}"
-            )),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn kwin_capture_on_with_an_entry_missing_the_grants_says_to_turn_it_on_again() {
-        let path = "/home/u/.local/share/applications/ai.cua.driver.desktop";
-        let message = kwin_message(KwinEntry::Ungranted(path.into()));
-        assert!(
-            message.ends_with(&format!(
-                " The desktop entry {path} doesn't grant window management \
-                 and ScreenShot2, so {TURN_ON_AGAIN}"
-            )),
-            "{message}"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn kwin_capture_on_with_an_edited_but_granting_entry_reports_no_problem() {
-        use crate::wayland::kwin_access::{classify, desktop_entry};
-        let exe = std::path::Path::new("/opt/cua/cua-driver");
-        let edited = desktop_entry(exe)
-            .unwrap()
-            .replace("Name=Cua Driver", "Name=My Driver\nComment=mine");
-        let path = std::path::PathBuf::from("/home/u/ai.cua.driver.desktop");
-        let message = kwin_message(kwin_entry(classify(path, &edited, exe)));
-        assert!(!message.contains("6.7 and older"), "{message}");
-    }
-
-    #[test]
-    fn kwin_capture_off_leaves_capture_to_the_native_tiers() {
-        assert!(kwin_capture_first(&KwinSwitch::Off).is_none());
-    }
-
-    #[test]
-    fn wayland_backend_passes_on_non_wlroots_when_portal_libei_backend_is_reachable() {
-        let snap = WaylandManagers {
-            foreign_toplevel: false,
-            screencopy: false,
-            ext_image_copy_capture: false,
-            ext_output_image_capture_source: false,
-            virtual_pointer: false,
-            wl_shm: true,
-        };
-
-        let entry = classify_wayland_backend(&snap, true, true, true);
-
-        assert_eq!(entry.status, CheckStatus::Pass);
-        assert!(entry.message.contains("portal/libei"), "{}", entry.message);
-        assert!(entry.message.contains("RemoteDesktop"), "{}", entry.message);
-    }
-
-    #[test]
-    fn wayland_backend_fails_on_non_wlroots_when_portal_libei_backend_is_unreachable() {
-        let snap = WaylandManagers {
-            foreign_toplevel: false,
-            screencopy: false,
-            ext_image_copy_capture: false,
-            ext_output_image_capture_source: false,
-            virtual_pointer: false,
-            wl_shm: true,
-        };
-
-        let entry = classify_wayland_backend(&snap, true, false, false);
-
-        assert_eq!(entry.status, CheckStatus::Fail);
-        assert!(entry.message.contains("portal/libei"), "{}", entry.message);
-        assert!(entry
-            .hint
-            .as_deref()
-            .unwrap_or("")
-            .contains("xdg-desktop-portal"));
-    }
-
-    #[test]
-    fn wayland_backend_fails_closed_when_portal_input_cannot_target_a_window() {
-        let snap = WaylandManagers {
-            foreign_toplevel: false,
-            screencopy: false,
-            ext_image_copy_capture: false,
-            ext_output_image_capture_source: false,
-            virtual_pointer: false,
-            wl_shm: true,
-        };
-
-        let entry = classify_wayland_backend(&snap, true, true, false);
-
-        assert_eq!(entry.status, CheckStatus::Fail);
-        assert!(
-            entry.message.contains("target-activation"),
-            "{}",
-            entry.message
-        );
-        assert!(
-            entry.message.contains("wrong application"),
-            "{}",
-            entry.message
-        );
-    }
-
     #[tokio::test]
     async fn invoke_full_run_produces_linux_check_set() {
         let provider = Arc::new(LinuxHealthProvider);
@@ -1015,6 +1100,8 @@ mod tests {
         );
         let structured = result.structured_content.expect("structured payload");
         assert_eq!(structured["platform"], "linux");
+        #[cfg(target_os = "linux")]
+        assert!(structured["capabilities"]["operations"].is_array());
         assert_eq!(structured["schema_version"], "1");
         let names: Vec<&str> = structured["checks"]
             .as_array()

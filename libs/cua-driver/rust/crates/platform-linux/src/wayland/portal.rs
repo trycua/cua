@@ -21,6 +21,56 @@ pub(crate) async fn fresh_session_connection() -> anyhow::Result<zbus::Connectio
         .map_err(|e| anyhow::anyhow!("xdg-desktop-portal session bus unreachable: {e}"))
 }
 
+/// Inspect the current owner only. Querying the well-known name directly can
+/// start the portal. No session, chooser or consent request belongs in a probe.
+#[derive(Default)]
+pub(crate) struct Interfaces {
+    pub(crate) screenshot: Option<u32>,
+    pub(crate) remote_desktop: Option<u32>,
+    pub(crate) screencast: Option<u32>,
+}
+
+pub(crate) fn interfaces() -> Option<Interfaces> {
+    async fn version(conn: &zbus::Connection, owner: &str, interface: &str) -> Option<u32> {
+        zbus::Proxy::new(conn, owner, "/org/freedesktop/portal/desktop", interface)
+            .await
+            .ok()?
+            .get_property::<u32>("version")
+            .await
+            .ok()
+            .filter(|v| *v > 0)
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(async {
+        tokio::time::timeout(PROBE_TIMEOUT, async {
+            let conn = fresh_session_connection().await.ok()?;
+            let dbus = zbus::fdo::DBusProxy::new(&conn).await.ok()?;
+            let name = "org.freedesktop.portal.Desktop".try_into().ok()?;
+            let owner = dbus.get_name_owner(name).await.ok()?;
+            let (screenshot, remote_desktop, screencast) = tokio::join!(
+                version(&conn, owner.as_str(), "org.freedesktop.portal.Screenshot"),
+                version(
+                    &conn,
+                    owner.as_str(),
+                    "org.freedesktop.portal.RemoteDesktop"
+                ),
+                version(&conn, owner.as_str(), "org.freedesktop.portal.ScreenCast"),
+            );
+            Some(Interfaces {
+                screenshot,
+                remote_desktop,
+                screencast,
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+    })
+}
+
 /// Per-install portal `restore_token` files. A token lets a portal session
 /// with `PersistMode::ExplicitlyRevoked` reuse the user's earlier consent, so
 /// the desktop shows the consent dialog once per install rather than once per

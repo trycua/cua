@@ -31,9 +31,9 @@ pub struct WaylandVideoBackendFactory;
 impl VideoBackendFactory for WaylandVideoBackendFactory {
     fn start(&self, output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
         let first_frame = crate::wayland::shell_helper::trusted_screenshot_display();
-        let wlr_screencopy = crate::wayland::probe_managers()
-            .ok()
-            .map(|managers| managers.screencopy);
+        let session = crate::session::current();
+        let wlr_screencopy =
+            (!session.protocols.is_empty()).then(|| session.supports("zwlr_screencopy_manager_v1"));
         match select_route(first_frame.is_some(), wlr_screencopy) {
             WaylandVideoRoute::GnomeShell => GnomeShellVideoBackend::start(
                 output_path,

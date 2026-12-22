@@ -12,8 +12,6 @@ use cua_driver_core::tool::ToolRegistry;
 #[cfg(target_os = "linux")]
 mod bring_to_front;
 #[cfg(target_os = "linux")]
-mod check_permissions;
-#[cfg(target_os = "linux")]
 mod click;
 #[cfg(target_os = "linux")]
 mod cursor_tools;

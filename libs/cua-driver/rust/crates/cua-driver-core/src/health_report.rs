@@ -232,6 +232,9 @@ pub struct Report {
     /// `schema_version="1"`; absent from older drivers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<crate::build_info::BuildInfo>,
+    /// The same passive observation used to render the platform checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<cua_driver_contract::CapabilityReport>,
 }
 
 // ── Provider trait ───────────────────────────────────────────────────────────
@@ -266,6 +269,21 @@ pub trait HealthCheckProvider: Send + Sync {
     /// and moving a blocking probe onto a worker thread is a per-probe
     /// decision that requires knowing the native call is thread-safe.
     async fn run_check(&self, name: &str) -> CheckEntry;
+
+    /// Platforms with shared probes can collect one snapshot and render
+    /// every selected check from it. The others can run independently.
+    async fn run_selected(
+        &self,
+        names: &[&'static str],
+    ) -> (
+        Vec<CheckEntry>,
+        Option<cua_driver_contract::CapabilityReport>,
+    ) {
+        (
+            futures_util::future::join_all(names.iter().map(|name| self.run_check(name))).await,
+            None,
+        )
+    }
 }
 
 // ── Filter / rollup logic ────────────────────────────────────────────────────
@@ -482,22 +500,36 @@ impl Tool for HealthReportTool {
         // whose run_check bodies are synchronous still runs them back
         // to back; migrating such probes to worker threads is per-probe
         // work gated on native thread-safety and is tracked separately.
-        let checks: Vec<CheckEntry> =
-            futures_util::future::join_all(all.iter().map(|name| async {
-                if !to_run.contains(*name) {
-                    CheckEntry::skip(*name, "Skipped by include/skip filter.")
+        let selected: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|name| to_run.contains(*name))
+            .collect();
+        let (entries, capabilities) = self.provider.run_selected(&selected).await;
+        let mut entries = entries.into_iter();
+        let checks: Vec<_> = all
+            .iter()
+            .map(|name| {
+                if to_run.contains(*name) {
+                    entries.next().unwrap_or_else(|| {
+                        CheckEntry::fail(
+                            *name,
+                            "Platform check missing.",
+                            "Retry the health check.",
+                        )
+                    })
                 } else {
-                    self.provider.run_check(name).await
+                    CheckEntry::skip(*name, "Skipped by include/skip filter.")
                 }
-            }))
-            .await;
-
+            })
+            .collect();
         let report = Report {
             schema_version: "1".to_owned(),
             platform: self.provider.platform().to_owned(),
             driver_version: env!("CARGO_PKG_VERSION").to_owned(),
             overall: compute_overall(&checks),
             checks,
+            capabilities,
             build: Some(crate::build_info::current()),
         };
 

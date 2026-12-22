@@ -47,7 +47,7 @@ const IFACE: &str = "org.cua.WinRects";
 const DBUS_DEST: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_IFACE: &str = "org.freedesktop.DBus";
-const BROWSER_HELPER_API_VERSION: u32 = 4;
+pub(crate) const BROWSER_HELPER_API_VERSION: u32 = 4;
 const SEMANTIC_CURSOR_API_VERSION: u32 = 8;
 /// `CaptureWindow(id, pid)`: per-window actor capture.
 pub const WINDOW_CAPTURE_API_VERSION: u32 = 9;
@@ -61,6 +61,16 @@ pub const POSE_CURSOR_API_VERSION: u32 = 11;
 struct ShellWindow {
     info: WindowInfo,
     focused: bool,
+}
+
+/// Observe the same attested owner and API used at dispatch. A helper
+/// without a version can list windows, but cannot promise newer operations.
+pub(crate) fn protocol() -> Option<Option<u32>> {
+    let probe = SessionShellProbe {
+        deadline: operation_deadline(CALL_CAP),
+        recheck_after_version_timeout: false,
+    };
+    attest_shell_owner(&probe, true).map(|(_, version)| version)
 }
 
 pub fn available() -> bool {
@@ -655,7 +665,7 @@ fn focus_confirmed(deadline: Instant, mut focused: impl FnMut(Instant) -> bool) 
         .unwrap_or(false)
 }
 
-const MOVE_API_VERSION: u32 = 13;
+pub(crate) const MOVE_API_VERSION: u32 = 13;
 pub(crate) fn can_move(deadline: Instant) -> bool {
     shell_owner_with_min_version(Some(MOVE_API_VERSION), deadline).is_some()
 }

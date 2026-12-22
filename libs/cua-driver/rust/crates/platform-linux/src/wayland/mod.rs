@@ -115,6 +115,7 @@ impl IpcLines {
 
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
+pub const PORTAL_CAPTURE_ENABLED: bool = cfg!(feature = "portal-capture");
 
 use crate::capture::DisplayCoverage;
 use crate::capture::{CaptureRefusal, DisplayFrame, WindowPixels};
@@ -1031,17 +1032,12 @@ fn ext_toplevel_window(xid: u64, capture: Option<anyhow::Result<Vec<u8>>>) -> Ou
 }
 
 impl WindowRoute {
-    pub(crate) fn run(
-        self,
-        target: &crate::inventory::WindowRecord,
-        layout: &LayoutSnapshot,
-        preview: Option<u32>,
-    ) -> Outcome<WindowPixels> {
+    pub(crate) fn supports_inventory(self, provider: crate::inventory::Provider) -> bool {
         use crate::inventory::Provider;
         // Public identifiers can coincide across protocols. A matching number
         // in an old ext or KWin list does not attest an IPC window.
-        if !matches!(
-            (self, target.provider),
+        matches!(
+            (self, provider),
             (Self::KWin, Provider::KWin)
                 | (Self::Hyprland, Provider::Hyprland)
                 | (Self::Niri, Provider::Niri)
@@ -1050,7 +1046,16 @@ impl WindowRoute {
                 | (Self::ExtToplevel, Provider::Ext | Provider::Umbriel)
                 | (Self::OutputCrop, Provider::Sway | Provider::Umbriel)
                 | (Self::X11, Provider::X11)
-        ) {
+        )
+    }
+
+    pub(crate) fn run(
+        self,
+        target: &crate::inventory::WindowRecord,
+        layout: &LayoutSnapshot,
+        preview: Option<u32>,
+    ) -> Outcome<WindowPixels> {
+        if !self.supports_inventory(target.provider) {
             return Outcome::NotApplicable;
         }
         let xid = target.key.id;
@@ -1756,7 +1761,7 @@ pub fn evdev_pointer_button(button: u8) -> u32 {
     match button {
         2 => 0x112, // BTN_MIDDLE
         3 => 0x111, // BTN_RIGHT
-        _ => 0x110, // BTN_LEFT
+        _ => BTN_LEFT,
     }
 }
 
@@ -2298,7 +2303,7 @@ impl<'a> Pointer<'a> {
                             at, count, button, ..
                         } => {
                             let (x, y) = at.xy();
-                            let btn = evdev_button(u32::from(button));
+                            let btn = evdev_pointer_button(button);
                             inject_send(&[format!("d {x} {y} {} {btn}", count.max(1))])
                         }
                         Self::Scroll {
@@ -2322,7 +2327,7 @@ impl<'a> Pointer<'a> {
                             to.xy(),
                             steps,
                             duration_ms,
-                            evdev_button(u32::from(button)),
+                            evdev_pointer_button(button),
                         ),
                         Self::Move(_) => unreachable!(),
                     })
@@ -3427,15 +3432,6 @@ fn to_hex(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Map a cua/X11 mouse-button number to its evdev (wl_pointer) button code.
-fn evdev_button(x_button: u32) -> u32 {
-    match x_button {
-        3 => 0x111, // BTN_RIGHT
-        2 => 0x112, // BTN_MIDDLE
-        _ => 0x110, // BTN_LEFT
-    }
-}
-
 /// The private compositor accepts only a unique, live client for this PID.
 pub fn inject_target_for_window(window_id: u64) -> anyhow::Result<String> {
     inject_target_for_window_with_pid(window_id, None)
@@ -3510,7 +3506,7 @@ pub fn inject_click(
     button: u8,
 ) -> anyhow::Result<()> {
     let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    let btn = evdev_button(button as u32);
+    let btn = evdev_pointer_button(button);
     let n = count.max(1);
     let mut lines = Vec::with_capacity((n as usize) * 4);
     for i in 0..n {
@@ -3591,7 +3587,7 @@ pub fn inject_parallel_drags(drags: &[InjectDrag]) -> anyhow::Result<()> {
             "b {} {} {} 1",
             d.app_id,
             d.idx,
-            evdev_button(d.x_button)
+            evdev_pointer_button(d.x_button.try_into()?)
         ));
     }
     // Glide all cursors together, one interleaved step at a time.
@@ -3607,7 +3603,7 @@ pub fn inject_parallel_drags(drags: &[InjectDrag]) -> anyhow::Result<()> {
             "b {} {} {} 0",
             d.app_id,
             d.idx,
-            evdev_button(d.x_button)
+            evdev_pointer_button(d.x_button.try_into()?)
         ));
     }
     inject_send(&lines)
@@ -3761,104 +3757,6 @@ fn undecorated_native_title(window: &WindowInfo) -> &str {
     let suffix = format!(" [{}]", window.app_name);
     window.title.strip_suffix(&suffix).unwrap_or(&window.title)
 }
-
-/// Snapshot of which wlroots manager globals the running compositor advertises.
-/// Used by the `health_report` Wayland backend probe to distinguish a working
-/// session from one missing screencopy or virtual-pointer support.
-#[derive(Default, Clone, Debug)]
-pub struct WaylandManagers {
-    pub foreign_toplevel: bool,
-    pub screencopy: bool,
-    pub virtual_pointer: bool,
-    pub wl_shm: bool,
-    /// Staging `ext-image-copy-capture-v1` manager — sway 1.10+, labwc
-    /// 0.8+, KDE 6.2+, GNOME mutter 47+.
-    pub ext_image_copy_capture: bool,
-    /// Companion `ext-output-image-capture-source-v1` source manager —
-    /// required to capture a `wl_output` via the staging protocol.
-    pub ext_output_image_capture_source: bool,
-}
-
-/// Perform a single registry roundtrip and report which of the manager
-/// interfaces the doctor cares about advertise themselves. Returns `Err` only
-/// when we can't even open a Wayland connection — a successful connect with
-/// no managers still resolves to an all-false snapshot.
-pub fn probe_managers() -> anyhow::Result<WaylandManagers> {
-    let deadline = crate::interaction::operation_deadline(ROUNDTRIP_TIMEOUT);
-    let conn = connection_until(deadline)?;
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-    let mut state = State::default();
-    bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
-    // Reuse the existing State for wlroots managers, then do a parallel
-    // probe for staging ext-image-copy-capture interfaces by walking the
-    // raw registry events (no binding required — we only need presence).
-    let ext_probe = probe_ext_interfaces().unwrap_or_default();
-    Ok(WaylandManagers {
-        foreign_toplevel: state.manager.is_some(),
-        screencopy: state.scrcopy_manager.is_some(),
-        virtual_pointer: state.vptr_manager.is_some(),
-        wl_shm: state.shm.is_some(),
-        ext_image_copy_capture: ext_probe.image_copy_capture,
-        ext_output_image_capture_source: ext_probe.output_image_capture_source,
-    })
-}
-
-#[derive(Default, Clone, Copy, Debug)]
-struct ExtInterfaceProbe {
-    image_copy_capture: bool,
-    output_image_capture_source: bool,
-}
-
-/// Probe registry for `ext-image-copy-capture-v1` + companion source manager
-/// presence without binding them. Cheap (one roundtrip) and side-effect
-/// free.
-fn probe_ext_interfaces() -> anyhow::Result<ExtInterfaceProbe> {
-    let deadline = crate::interaction::operation_deadline(ROUNDTRIP_TIMEOUT);
-    let conn = connection_until(deadline)?;
-    let mut queue = conn.new_event_queue::<ExtProbeState>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-    let mut state = ExtProbeState::default();
-    bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
-    Ok(state.probe)
-}
-
-wayland_client::delegate_dispatch!(ExtProbeState: [WlCallback: Answered] => Answered);
-
-#[derive(Default)]
-struct ExtProbeState {
-    probe: ExtInterfaceProbe,
-}
-
-impl Dispatch<wl_registry::WlRegistry, ()> for ExtProbeState {
-    fn event(
-        state: &mut Self,
-        _: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global { interface, .. } = event {
-            match interface.as_str() {
-                "ext_image_copy_capture_manager_v1" => {
-                    state.probe.image_copy_capture = true;
-                }
-                "ext_output_image_capture_source_manager_v1" => {
-                    state.probe.output_image_capture_source = true;
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-// Suppress dead-code warning for the unused BTN_LEFT alias kept for backward
-// compatibility with earlier slice constants.
-#[allow(dead_code)]
-const _BTN_LEFT_ALIAS: u32 = BTN_LEFT;
 
 #[cfg(test)]
 mod output_transform_tests {
@@ -4885,7 +4783,7 @@ mod seat_tests {
     }
 }
 
-mod command {
+pub(crate) mod command {
     //! The png stream and process exit are both part of the capture deadline.
     //! Never block on a full pipe or orphan a screenshot process after timeout.
 
@@ -4906,12 +4804,16 @@ mod command {
         read_command(&mut command, deadline, 256 * 1024 * 1024)
     }
 
-    fn read_command(command: &mut Command, deadline: Instant, limit: usize) -> Result<Vec<u8>> {
+    pub(crate) fn read_command(
+        command: &mut Command,
+        deadline: Instant,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
         let remaining = || {
             deadline
                 .checked_duration_since(Instant::now())
                 .filter(|left| !left.is_zero())
-                .context("capture_timeout: screenshot helper deadline expired")
+                .context("capture_timeout: helper deadline expired")
         };
         remaining()?;
         let (mut reader, writer) = UnixStream::pair()?;
@@ -4919,7 +4821,7 @@ mod command {
             .stdin(Stdio::null())
             .stdout(OwnedFd::from(writer))
             .stderr(Stdio::null());
-        let mut child = command.spawn().context("unable to run screenshot helper")?;
+        let mut child = command.spawn().context("unable to run helper")?;
         // Command retains a copy of the writer. Close it so EOF means child EOF.
         command.stdout(Stdio::null());
         let result = (|| {
@@ -4932,7 +4834,7 @@ mod command {
                     Ok(count) => {
                         ensure!(
                             out.len().saturating_add(count) <= limit,
-                            "screenshot helper output too large"
+                            "helper output too large"
                         );
                         out.extend_from_slice(&chunk[..count]);
                     }
@@ -4943,7 +4845,7 @@ mod command {
                             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                         ) =>
                     {
-                        bail!("capture_timeout: screenshot helper stalled")
+                        bail!("capture_timeout: helper stalled")
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -4953,7 +4855,7 @@ mod command {
                 if let Some(status) = child.try_wait()? {
                     ensure!(
                         status.success() && !out.is_empty(),
-                        "screenshot helper failed ({status}) or returned no pixels"
+                        "helper failed ({status}) or returned no output"
                     );
                     return Ok(out);
                 }

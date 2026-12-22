@@ -347,8 +347,8 @@ pub(crate) fn cursor_readout_routes(session: &LinuxSession) -> Vec<CursorReadout
 /// Every capability's routes for one desktop.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LinuxRoutes {
-    display_capture: Vec<DisplayRoute>,
-    window_capture: Vec<WindowRoute>,
+    pub(crate) display_capture: Vec<DisplayRoute>,
+    pub(crate) window_capture: Vec<WindowRoute>,
     pub(crate) keyboard: Vec<KeyboardRoute>,
     pub(crate) desktop_pointer: Vec<DesktopPointerRoute>,
     overlay: Vec<OverlayRoute>,

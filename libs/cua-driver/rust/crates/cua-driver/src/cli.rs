@@ -140,6 +140,7 @@ pub enum Command {
         json: bool,
         /// macOS: make LaunchServices forget every other copy of the app.
         fix: bool,
+        strict: bool,
     },
     Diagnose,
     /// `cua-driver test [--json]` - check a new install end to end.
@@ -869,6 +870,7 @@ pub fn parse_command() -> Command {
         println!("                          Exit 0 when Cua Driver works, 1 when something needs fixing.");
         println!();
         println!("doctor options:");
+        println!("  --strict                Exit nonzero on warnings as well as errors.");
         println!("  --json                  Emit the probe report as JSON for scripting.");
         std::process::exit(0);
     }
@@ -1076,7 +1078,8 @@ pub fn parse_command() -> Command {
             // Bare flag — no value, position-independent.
             let json = args.iter().any(|a| a == "--json");
             let fix = args.iter().any(|a| a == "--fix");
-            Command::Doctor { json, fix }
+            let strict = args.iter().any(|a| a == "--strict");
+            Command::Doctor { json, fix, strict }
         }
         Some("diagnose") => Command::Diagnose,
         Some("test") => Command::Test {
@@ -2191,21 +2194,17 @@ pub fn run_manifest(pretty: bool) {
     println!("{out}");
 }
 
-fn manifest_feature_flags(
-    target_is_linux: bool,
-    portal_input_enabled: bool,
-    portal_capture_enabled: bool,
-) -> (bool, bool, bool) {
-    (
-        target_is_linux,
-        target_is_linux && portal_input_enabled,
-        target_is_linux && portal_capture_enabled,
-    )
+fn manifest_feature_flags() -> (bool, bool, bool) {
+    #[cfg(target_os = "linux")]
+    {
+        platform_linux::health_report::manifest_features()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (false, false, false)
+    }
 }
 
-/// Build the JSON manifest document. Pure function — surfaced separately
-/// from `run_manifest` so tests can introspect the shape without going
-/// through stdout.
 pub fn build_manifest() -> serde_json::Value {
     // Resolve the binary path the way `run_mcp_config` already does so the
     // emitted `mcp_invocation.command` is the actually-runnable path, not
@@ -2215,11 +2214,7 @@ pub fn build_manifest() -> serde_json::Value {
         .and_then(|p| p.to_str().map(str::to_owned))
         .unwrap_or_else(|| "cua-driver".to_owned());
 
-    let (wayland_native, portal_input, portal_capture) = manifest_feature_flags(
-        cfg!(target_os = "linux"),
-        cfg!(feature = "portal-input"),
-        cfg!(feature = "portal-capture"),
-    );
+    let (wayland_native, portal_input, portal_capture) = manifest_feature_flags();
 
     serde_json::json!({
         // `schema_version` is bumped only on a breaking change to the
@@ -2368,6 +2363,7 @@ pub fn build_manifest() -> serde_json::Value {
               "description": "Self-diagnose probes for runtime prerequisites (permissions, accessibility, capture, etc.).",
               "args": [
                   { "name": "--json", "type": "flag", "description": "Machine-readable doctor report." },
+                  { "name": "--strict", "type": "flag", "description": "Exit nonzero on warnings as well as errors." },
                   { "name": "--fix", "type": "flag", "description": "macOS: make LaunchServices forget every other copy of CuaDriver.app (no files are deleted)." }
               ] },
             { "name": "test",
@@ -5090,7 +5086,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "discussion": "Exit code is non-zero when any probe is an error. On macOS it warns about other copies of CuaDriver.app that macOS can launch instead of the installed one, and about permission rows tied to a different path or version.",
                 "arguments": no_args,
                 "options": no_options,
-                "flags": [{"name":"json","short_name":null,"help":"Emit the probe report as JSON.","default_value":false},{"name":"fix","short_name":null,"help":"macOS: make LaunchServices forget every other copy of CuaDriver.app. No files are deleted.","default_value":false}],
+                "flags": [{"name":"json","short_name":null,"help":"Emit the probe report as JSON.","default_value":false},{"name":"strict","short_name":null,"help":"Exit nonzero on warnings as well as errors.","default_value":false},{"name":"fix","short_name":null,"help":"macOS: make LaunchServices forget every other copy of CuaDriver.app. No files are deleted.","default_value":false}],
                 "subcommands": no_subcommands
             },
             {
@@ -5320,6 +5316,7 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ("doctor", &[
         ("cua-driver doctor", "Run the diagnostic probes"),
         ("cua-driver doctor --json", "Emit the probe report as JSON"),
+        ("cua-driver doctor --strict", "Exit nonzero on warnings and errors"),
         ("cua-driver doctor --fix", "macOS: make macOS forget extra copies of the app (deletes no files)"),
     ]),
     ("test", &[
@@ -5933,21 +5930,19 @@ pub fn run_config_cmd(
 /// default; `--json` switches to a machine-readable shape for scripting.
 /// `--fix` (macOS) also makes LaunchServices forget every other copy of the
 /// app; it never deletes a file.
-/// Exit code is `0` when every probe is `[ok]` or `[warn]`, non-zero when
-/// at least one `[err]` probe failed (e.g. the binary cannot resolve its
-/// own install dir).
-pub fn run_doctor_cmd(json: bool, fix: bool) {
+/// Strict mode includes warnings in the exit status and the JSON verdict.
+pub fn run_doctor_cmd(json: bool, fix: bool, strict: bool) {
     let report = crate::doctor::run(fix);
 
     if json {
-        let val = report.to_json();
+        let val = report.to_json(strict);
         let out = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
         println!("{out}");
     } else {
         print!("{}", report.to_text());
     }
 
-    if report.has_errors() {
+    if report.failed(strict) {
         process::exit(1);
     }
 }
@@ -7478,20 +7473,11 @@ mod tests {
                 "features.{key} must be a boolean"
             );
         }
-        assert_eq!(
-            features.get("wayland_native").and_then(|v| v.as_bool()),
-            Some(cfg!(target_os = "linux"))
-        );
-        assert_eq!(
-            features.get("portal_input").and_then(|v| v.as_bool()),
-            Some(cfg!(all(target_os = "linux", feature = "portal-input")))
-        );
-        assert_eq!(
-            features.get("portal_capture").and_then(|v| v.as_bool()),
-            Some(cfg!(all(target_os = "linux", feature = "portal-capture")))
-        );
+        let (native, input, capture) = manifest_feature_flags();
+        assert_eq!(features["wayland_native"], native);
+        assert_eq!(features["portal_input"], input);
+        assert_eq!(features["portal_capture"], capture);
 
-        // mcp_invocation — { command: <bin path>, args: ["mcp", "--legacy-mcp"] }
         let inv = obj
             .get("mcp_invocation")
             .and_then(|v| v.as_object())
@@ -7510,14 +7496,18 @@ mod tests {
     }
 
     #[test]
-    fn manifest_never_advertises_linux_portal_features_on_non_linux_targets() {
-        // Simulate a non-Linux build with both Cargo features enabled. This
-        // runs on every CI host, so the exact cross-target regression is
-        // covered even when Windows only compiles the broader test suite.
-        assert_eq!(
-            manifest_feature_flags(false, true, true),
-            (false, false, false)
-        );
+    fn manifest_reflects_the_linked_platform_features_even_through_portal_libei() {
+        let flags = manifest_feature_flags();
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(flags.1, platform_linux::wayland::PORTAL_INPUT_ENABLED);
+            assert_eq!(flags.2, platform_linux::wayland::PORTAL_CAPTURE_ENABLED);
+            if cfg!(feature = "portal-libei") {
+                assert!(flags.1 && flags.2);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(flags, (false, false, false));
     }
 
     /// Every subcommand entry has the same JSON shape — name + description

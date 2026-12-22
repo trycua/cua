@@ -295,7 +295,7 @@ async fn shared_connection() -> Result<&'static AccessibilityConnection> {
 /// `GetAddress` joined a bus without the applications' registry whenever the
 /// two disagreed, so listener startup stalled and every walk timed out
 /// (#4874).
-async fn connect_accessibility_bus(
+pub(crate) async fn connect_accessibility_bus(
 ) -> std::result::Result<AccessibilityConnection, atspi::AtspiError> {
     if let Some(address) = session_accessibility_bus(std::env::var("AT_SPI_BUS_ADDRESS").ok()) {
         match address.parse() {

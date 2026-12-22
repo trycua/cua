@@ -140,7 +140,7 @@ fn helper_owner_from(oldest: u32) -> Option<String> {
 }
 
 /// The bus name and protocol of the helper KWin itself has loaded.
-fn loaded() -> Option<(String, u32)> {
+pub(crate) fn loaded() -> Option<(String, u32)> {
     let session = crate::session::current();
     if session.compositor != Some(crate::session::Compositor::KWin) {
         return None;
@@ -293,7 +293,7 @@ fn describe(installed: bool, protocol: Option<u32>, autostarts: bool) -> String 
 
 /// Whether KWin has the helper among the effects it can load, or `None` when
 /// KWin doesn't answer.
-fn installed() -> Option<bool> {
+pub(crate) fn installed() -> Option<bool> {
     let effects = gdbus_call_to(
         KWIN_DEST,
         EFFECTS_PATH,

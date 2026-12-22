@@ -20,7 +20,6 @@ use cursor_overlay::CursorRegistry;
 
 use super::{
     bring_to_front::BringToFrontTool,
-    check_permissions::CheckPermissionsTool,
     click::{ClickAlias, ClickAliasTool, ClickTool},
     cursor_tools::{
         GetAgentCursorStateV2Tool, SetAgentCursorBadgeTool, SetAgentCursorEnabledV2Tool,
@@ -2046,8 +2045,9 @@ pub(crate) fn background_keyboard_refusal(atspi_ok: bool) -> ToolResult {
 }
 
 pub(crate) fn atspi_up() -> bool {
-    let probe = std::thread::spawn(crate::health_report::probe_a11y_bus);
-    crate::session::is_wayland() || probe.join().unwrap_or(false)
+    std::thread::spawn(crate::health_report::probe_a11y_bus)
+        .join()
+        .unwrap_or(false)
 }
 
 pub(crate) fn unavailable_gtk_keyboard_background(
@@ -5440,7 +5440,7 @@ pub fn build_registry_with_provider(
         state: state.clone(),
     }));
     r.register(Box::new(SetAgentCursorBadgeTool));
-    r.register(Box::new(CheckPermissionsTool));
+    r.register(Box::new(crate::health_report::CheckPermissionsTool));
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Linux skips
     // tcc_* and bundle_identity with "not applicable on Linux".

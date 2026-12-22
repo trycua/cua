@@ -716,7 +716,7 @@ fn dispatch() -> i32 {
         } => {
             cli::run_channel_cmd(&subcommand, value.as_deref(), json);
         }
-        cli::Command::Doctor { json, fix } => {
+        cli::Command::Doctor { json, fix, strict } => {
             // Long-running interactive entry point — kick off the
             // background "new version available?" check so the banner
             // can land on stderr if the user is on an outdated install.
@@ -724,7 +724,7 @@ fn dispatch() -> i32 {
             if !json {
                 version_check::maybe_announce_update();
             }
-            cli::run_doctor_cmd(json, fix);
+            cli::run_doctor_cmd(json, fix, strict);
         }
         cli::Command::Diagnose => {
             cli::run_diagnose_cmd();

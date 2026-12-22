@@ -8,11 +8,7 @@
 //! produces one line tagged `[ok]`, `[warn]`, or `[err]` so the output is
 //! grep-friendly without losing detail.
 //!
-//! Exit code: `0` when every probe is `[ok]` or `[warn]`. Non-zero only when
-//! at least one `[err]` probe failed — e.g. the binary cannot read its own
-//! install dir. Warnings (e.g. running outside an interactive desktop on
-//! Windows) do not fail because they are sometimes the expected state (CI
-//! invocations of `doctor` to render the report).
+//! Errors fail the command. In strict mode a warning also fails it.
 //!
 //! ## Probe categories
 //!
@@ -22,7 +18,7 @@
 //!   UI Automation COM availability, top-level window enumeration count.
 //! - **Linux**: the session as the driver routes it (X11, Wayland through
 //!   XWayland, or the opted-in native Wayland backend), top-level window
-//!   enumeration over that route, AT-SPI bus availability hint.
+//!   inventory, AT-SPI, capture, input, helper grants and video encoder.
 //! - **macOS**: existing legacy-cleanup steps (LaunchAgent plist + update
 //!   script), plus a hint to run `cua-driver diagnose` for a full
 //!   TCC / cdhash / install layout dump.
@@ -97,6 +93,7 @@ impl Probe {
 #[derive(Debug, Clone, Default)]
 pub struct Report {
     pub probes: Vec<Probe>,
+    pub capabilities: Option<cua_driver_contract::CapabilityReport>,
 }
 
 impl Report {
@@ -104,10 +101,11 @@ impl Report {
         self.probes.push(probe);
     }
 
-    /// True iff at least one probe is `Status::Err`. Drives the process
-    /// exit code — warnings never fail the run.
-    pub fn has_errors(&self) -> bool {
-        self.probes.iter().any(|p| p.status == Status::Err)
+    /// Include warnings in strict mode for both the exit code and JSON.
+    pub fn failed(&self, strict: bool) -> bool {
+        self.probes
+            .iter()
+            .any(|p| p.status == Status::Err || (strict && p.status == Status::Warn))
     }
 
     /// Plain-text rendering. Each probe is one summary line; multi-line
@@ -134,7 +132,7 @@ impl Report {
 
     /// JSON rendering: `{ "probes": [...], "ok": bool }`. Each probe is
     /// `{ "label", "status", "message", "detail" }`.
-    pub fn to_json(&self) -> serde_json::Value {
+    pub fn to_json(&self, strict: bool) -> serde_json::Value {
         let probes: Vec<serde_json::Value> = self
             .probes
             .iter()
@@ -155,13 +153,17 @@ impl Report {
                 serde_json::Value::Object(obj)
             })
             .collect();
-        serde_json::json!({
-            "ok": !self.has_errors(),
+        let mut result = serde_json::json!({
+            "ok": !self.failed(strict),
             "probes": probes,
             // The running binary's identity (source revision, sha256 of the
             // executable): what `cua doctor --expect cua-driver=...` checks.
             "build": cua_driver_core::build_info::current(),
-        })
+        });
+        if let Some(report) = &self.capabilities {
+            result["capabilities"] = serde_json::json!(report);
+        }
+        result
     }
 }
 
@@ -404,202 +406,77 @@ fn ui_automation_probe_from(result: Result<(), String>, degraded: bool) -> Probe
     }
 }
 
-/// Run `gdbus introspect` against the AT-SPI accessibility bus and report
-/// whether it returned success within `timeout`. Any of: spawn failure,
-/// timeout elapsed, non-zero exit — all collapse to `false` (the caller
-/// only cares about reachability, not the failure mode).
-///
-/// Kept separate from `append_platform_probes` so it's straightforward to
-/// unit-test the timeout path without invoking the full doctor run.
-#[cfg(target_os = "linux")]
-fn probe_at_spi_bus_via_gdbus(timeout: std::time::Duration) -> bool {
-    use std::process::{Command, Stdio};
-
-    let mut child = match Command::new("gdbus")
-        .args([
-            "introspect",
-            "--session",
-            "--dest",
-            "org.a11y.Bus",
-            "--object-path",
-            "/org/a11y/bus",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    match wait_for_child(&mut child, timeout) {
-        Ok(Some(status)) => status.success(),
-        Ok(None) | Err(_) => {
-            // Timed out or failed — kill the stuck child so we don't leave a
-            // gdbus process hanging around after `doctor` exits.
-            let _ = child.kill();
-            let _ = child.wait();
-            false
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn wait_for_child(
-    child: &mut std::process::Child,
-    timeout: std::time::Duration,
-) -> std::io::Result<Option<std::process::ExitStatus>> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
-        }
-
-        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-            return Ok(None);
-        };
-        if remaining.is_zero() {
-            return Ok(None);
-        }
-        std::thread::sleep(remaining.min(std::time::Duration::from_millis(15)));
-    }
-}
-
 #[cfg(target_os = "linux")]
 fn append_platform_probes(report: &mut Report) {
-    // Classify the session the way the driver routes it, not from the raw
-    // variables alone: a Wayland session takes the X11 routes through
-    // XWayland unless the native backend is opted in.
-    let desktop = platform_linux::session::backend();
-    let display = std::env::var("DISPLAY").ok().filter(|v| !v.is_empty());
-    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
-    report.push(display_server_probe(
-        desktop,
-        display.as_deref(),
-        wayland.as_deref(),
-    ));
-
-    match platform_linux::inventory::list(None) {
-        Err(error) => report.push(Probe::err("Window inventory", format!("{error:#}"))),
-        Ok(listing) if listing.partial_reason == Some("xwayland_only") => report.push(Probe::warn(
-            "XWayland",
-            platform_linux::inventory::XWAYLAND_NOTE,
+    // This synchronous entry can also run inside the CLI's Tokio runtime.
+    // Keep the blocking desktop probes and their bus runtimes on one worker.
+    match std::thread::spawn(platform_linux::health_report::capabilities).join() {
+        Ok(capabilities) => append_linux_probes(report, capabilities),
+        Err(_) => report.push(Probe::err(
+            "Desktop capabilities",
+            "The Linux diagnostic worker stopped.",
         )),
-        Ok(listing) if matches!(desktop, platform_linux::session::Backend::Wayland) => {
-            report.push(native_wayland_windows_probe(listing.windows.len()))
-        }
-        Ok(listing) => report.push(Probe::ok(
-            "X11 connection",
-            format!("connected, {} top-level windows", listing.windows.len()),
-        )),
-    }
-
-    // AT-SPI bus probe. We don't link D-Bus directly — instead, check for
-    // the AT_SPI_BUS env var which the at-spi daemon advertises when
-    // running, and fall back to checking gdbus's view of the
-    // org.a11y.Bus name.
-    let at_spi_env = std::env::var("AT_SPI_BUS").ok().filter(|v| !v.is_empty());
-    match at_spi_env {
-        Some(addr) => report.push(Probe::ok(
-            "AT-SPI",
-            format!("bus address present (AT_SPI_BUS={addr})"),
-        )),
-        None => {
-            // Bounded wait — a hung session bus daemon would otherwise
-            // block `doctor` indefinitely. 3s is enough for a healthy
-            // gdbus introspect to complete (single round-trip on the
-            // session bus) and short enough that a stuck bus surfaces
-            // as a warning instead of looking like the binary froze.
-            let bus_ok = probe_at_spi_bus_via_gdbus(std::time::Duration::from_secs(3));
-            if bus_ok {
-                report.push(Probe::ok(
-                    "AT-SPI",
-                    "org.a11y.Bus reachable via session bus",
-                ));
-            } else {
-                report.push(
-                    Probe::warn("AT-SPI", "accessibility bus not reachable")
-                        .with_detail(
-                            "install at-spi2-core and ensure the user session has D-Bus running for get_window_state to work.",
-                        ),
-                );
-            }
-        }
     }
 }
 
-/// The display-server probe for a session the driver classified as
-/// `desktop`. `display` is a non-empty `DISPLAY`; `wayland` is
-/// `WAYLAND_DISPLAY` as set.
 #[cfg(target_os = "linux")]
-fn display_server_probe(
-    desktop: platform_linux::session::Backend,
-    display: Option<&str>,
-    wayland: Option<&str>,
-) -> Probe {
-    use platform_linux::session::{Backend, ENABLE_WAYLAND_ENV};
-    let w = wayland.unwrap_or_default();
-    match (desktop, display) {
-        (Backend::X11, None) => Probe::warn(
-            "display server",
-            "neither DISPLAY nor WAYLAND_DISPLAY set — window-driving tools will fail",
-        )
-        .with_detail(format!(
-            "run from an interactive desktop session (X11, or Wayland with XWayland or \
-             {ENABLE_WAYLAND_ENV}=1) or set DISPLAY explicitly."
-        )),
-        (Backend::X11, Some(d)) => Probe::ok("display server", format!("X11 (DISPLAY={d})")),
-        (Backend::XWayland, Some(d)) => Probe::ok(
-            "display server",
-            format!("Wayland+XWayland (WAYLAND_DISPLAY={w}, DISPLAY={d})"),
-        )
-        .with_detail(format!(
-            "Window discovery, capture and input take the X11 routes through XWayland \
-             and reach only X11 clients. Set {ENABLE_WAYLAND_ENV}=1 for the experimental \
-             native Wayland backend."
-        )),
-        (Backend::XWayland, None) => Probe::warn(
-            "display server",
-            format!("Wayland only (WAYLAND_DISPLAY={w}, DISPLAY unset)"),
-        )
-        .with_detail(format!(
-            "Without the native backend, window discovery, capture and input take the X11 \
-             routes, which need XWayland. Start your session with XWayland enabled, or set \
-             {ENABLE_WAYLAND_ENV}=1 for the experimental native Wayland backend."
-        )),
-        (Backend::Wayland, display) => Probe::ok(
-            "display server",
-            match display {
-                Some(d) => format!(
-                    "native Wayland (WAYLAND_DISPLAY={w}, {ENABLE_WAYLAND_ENV} set; DISPLAY={d})"
-                ),
-                None => format!("native Wayland (WAYLAND_DISPLAY={w}, {ENABLE_WAYLAND_ENV} set)"),
-            },
-        )
-        .with_detail(
-            "The health_report tool's wayland_backend check lists the compositor \
-             protocols the native backend can use.",
-        ),
-    }
-}
-
-/// The window probe for the native Wayland backend, from the number of
-/// top-level windows `list_windows` would return.
-#[cfg(target_os = "linux")]
-fn native_wayland_windows_probe(count: usize) -> Probe {
-    if count == 0 {
-        return Probe::warn(
-            "Wayland windows",
-            "no top-level windows returned (no app window open, or the compositor offers no \
-             window listing the native backend can read)",
+fn append_linux_probes(report: &mut Report, capabilities: cua_driver_contract::CapabilityReport) {
+    use platform_linux::health_report::{describe, operation};
+    let session = &capabilities.session;
+    let desktop = format!(
+        "{} ({}, {})",
+        session.backend,
+        session.compositor.as_deref().unwrap_or("X server"),
+        session.attestation
+    );
+    report.push(match session.backend.as_str() {
+        "xwayland" => Probe::warn("display server", desktop)
+            .with_detail(platform_linux::inventory::XWAYLAND_NOTE),
+        _ if session.attestation == "unproven" => Probe::warn("display server", desktop)
+            .with_detail(
+                session
+                    .reason
+                    .as_deref()
+                    .unwrap_or("Compositor identity unverified."),
+            ),
+        _ => Probe::ok("display server", desktop),
+    });
+    for (name, label) in [
+        ("list_windows", "Window inventory"),
+        ("accessibility", "AT-SPI"),
+        ("display_capture", "Display capture"),
+        ("window_capture", "Window capture"),
+        ("foreground_click", "Window pointer input"),
+        ("foreground_text", "Window text input"),
+        ("kwin_capture", "KWin capture grant"),
+        ("video_encoder", "FFmpeg"),
+    ] {
+        let Some(status) = operation(&capabilities, name) else {
+            continue;
+        };
+        let message = describe(status);
+        let warn = matches!(
+            status.state.as_str(),
+            "unavailable" | "consent_required" | "untested"
+        ) || matches!(
+            status.reason.as_deref(),
+            Some("inventory_partial" | "root_unreadable" | "no_windows")
         );
+        let mut probe = if warn {
+            Probe::warn(label, message)
+        } else {
+            Probe::ok(label, message)
+        };
+        if let Some(detail) = status
+            .remedy
+            .as_deref()
+            .filter(|_| status.reason.as_deref() != Some("xwayland_only"))
+        {
+            probe = probe.with_detail(detail);
+        }
+        report.push(probe);
     }
-    Probe::ok(
-        "Wayland windows",
-        format!(
-            "{count} top-level window{}",
-            if count == 1 { "" } else { "s" }
-        ),
-    )
+    report.capabilities = Some(capabilities);
 }
 
 #[cfg(target_os = "macos")]
@@ -783,113 +660,54 @@ mod tests {
         let mut r = Report::default();
         r.push(Probe::ok("a", "alpha"));
         r.push(Probe::err("b", "bravo"));
-        let json = r.to_json();
+        let json = r.to_json(false);
         assert_eq!(json["ok"], serde_json::Value::Bool(false));
         assert_eq!(json["probes"].as_array().unwrap().len(), 2);
         assert_eq!(json["probes"][1]["status"], "err");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn wait_for_child_reports_exit() {
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let status = wait_for_child(&mut child, std::time::Duration::from_secs(1))
-            .unwrap()
-            .unwrap();
-        assert!(status.success());
+    fn warnings_are_fatal_only_in_strict_mode() {
+        let mut report = Report::default();
+        report.push(Probe::warn("example", "partial desktop"));
+        assert!(!report.failed(false));
+        assert!(report.failed(true));
+        assert_eq!(report.to_json(false)["ok"], true);
+        assert_eq!(report.to_json(true)["ok"], false);
+        report.push(Probe::err("other", "broken"));
+        assert!(report.failed(false));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn wait_for_child_times_out() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("5")
-            .spawn()
-            .unwrap();
-        let status = wait_for_child(&mut child, std::time::Duration::from_millis(10)).unwrap();
-        assert!(status.is_none());
-        child.kill().unwrap();
-        child.wait().unwrap();
-    }
-
-    /// Every session kind `doctor` can classify, as the driver routes it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn display_server_probe_follows_the_driver_route() {
-        use platform_linux::session::{Backend, ENABLE_WAYLAND_ENV};
-        let opt_in = format!("{ENABLE_WAYLAND_ENV}=1");
-        let detail = |probe: &Probe| probe.detail.clone().unwrap_or_default();
-
-        let none = display_server_probe(Backend::X11, None, None);
-        assert_eq!(none.status, Status::Warn);
-        assert!(none
-            .message
-            .starts_with("neither DISPLAY nor WAYLAND_DISPLAY"));
-
-        let x11 = display_server_probe(Backend::X11, Some(":0"), None);
+    fn xwayland_and_missing_encoders_explain_strict_failures_without_session_paths() {
+        use cua_driver_contract::{CapabilityReport, OperationStatus, SessionSummary};
+        let mut report = Report::default();
+        let capabilities = CapabilityReport {
+            session: SessionSummary {
+                backend: "xwayland".into(),
+                compositor: Some("Sway".into()),
+                attestation: "ipc".into(),
+                reason: Some("xwayland_only".into()),
+            },
+            operations: vec![OperationStatus {
+                operation: "video_encoder".into(),
+                state: "unavailable".into(),
+                provider: None,
+                reason: Some("ffmpeg_unavailable".into()),
+                remedy: Some("Install FFmpeg.".into()),
+            }],
+            helpers: vec![],
+            build_features: vec![],
+        };
+        append_linux_probes(&mut report, capabilities.clone());
+        assert!(report.to_text().contains("CUA_DRIVER_RS_ENABLE_WAYLAND=1"));
+        assert!(report.to_text().contains("Install FFmpeg."));
+        assert!(report.failed(true));
+        assert!(!report.failed(false));
         assert_eq!(
-            (x11.status, x11.message.as_str()),
-            (Status::Ok, "X11 (DISPLAY=:0)")
-        );
-
-        let xwayland = display_server_probe(Backend::XWayland, Some(":1"), Some("wayland-0"));
-        assert_eq!(xwayland.status, Status::Ok);
-        assert_eq!(
-            xwayland.message,
-            "Wayland+XWayland (WAYLAND_DISPLAY=wayland-0, DISPLAY=:1)"
-        );
-        assert!(detail(&xwayland).contains(&opt_in), "{xwayland:?}");
-
-        // Without the opt-in, a Wayland-only session has no route: it needs
-        // XWayland or the native backend, and the warning names both.
-        let wayland_only = display_server_probe(Backend::XWayland, None, Some("wayland-0"));
-        assert_eq!(wayland_only.status, Status::Warn);
-        assert_eq!(
-            wayland_only.message,
-            "Wayland only (WAYLAND_DISPLAY=wayland-0, DISPLAY unset)"
-        );
-        assert!(
-            detail(&wayland_only).contains("XWayland"),
-            "{wayland_only:?}"
-        );
-        assert!(detail(&wayland_only).contains(&opt_in), "{wayland_only:?}");
-
-        // With the opt-in, the native backend is the route: no XWayland
-        // needed, with or without a DISPLAY beside it.
-        let native = display_server_probe(Backend::Wayland, None, Some("wayland-1"));
-        assert_eq!(native.status, Status::Ok);
-        assert_eq!(
-            native.message,
-            format!("native Wayland (WAYLAND_DISPLAY=wayland-1, {ENABLE_WAYLAND_ENV} set)")
-        );
-        assert!(!detail(&native).contains("XWayland"), "{native:?}");
-        let hybrid = display_server_probe(Backend::Wayland, Some(":1"), Some("wayland-1"));
-        assert_eq!(hybrid.status, Status::Ok);
-        assert_eq!(
-            hybrid.message,
-            format!(
-                "native Wayland (WAYLAND_DISPLAY=wayland-1, {ENABLE_WAYLAND_ENV} set; DISPLAY=:1)"
-            )
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn native_wayland_window_probe_counts_what_list_windows_would_return() {
-        let empty = native_wayland_windows_probe(0);
-        assert_eq!(
-            (empty.label.as_str(), empty.status),
-            ("Wayland windows", Status::Warn)
-        );
-        let one = native_wayland_windows_probe(1);
-        assert_eq!(
-            (one.status, one.message.as_str()),
-            (Status::Ok, "1 top-level window")
-        );
-        let two = native_wayland_windows_probe(2);
-        assert_eq!(
-            (two.status, two.message.as_str()),
-            (Status::Ok, "2 top-level windows")
+            report.to_json(false)["capabilities"],
+            serde_json::to_value(&capabilities).unwrap()
         );
     }
 
@@ -960,8 +778,8 @@ mod tests {
             assert_eq!(probe.message, error);
             report.push(probe);
         }
-        assert!(!report.has_errors());
-        assert_eq!(report.to_json()["ok"], serde_json::Value::Bool(true));
+        assert!(!report.failed(false));
+        assert_eq!(report.to_json(false)["ok"], serde_json::Value::Bool(true));
     }
 
     #[test]

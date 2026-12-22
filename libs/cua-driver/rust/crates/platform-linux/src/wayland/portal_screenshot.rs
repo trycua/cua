@@ -190,51 +190,6 @@ fn uri_to_path(uri_str: &str) -> Option<PathBuf> {
     url.to_file_path().ok()
 }
 
-/// Probe whether the portal *service* is reachable on the session bus.
-/// Returns Ok(true) when the `org.freedesktop.portal.Desktop` name has an
-/// owner, Ok(false) otherwise, and Err(...) for transport failures
-/// (no session bus, etc.).
-///
-/// Read-only and side-effect free — does NOT actually invoke the
-/// Screenshot interface, so it doesn't cache a consent grant on GNOME /
-/// KDE backends that gate Screenshot on user prompts. The doctor uses
-/// this to surface portal availability without burning an interactive
-/// dialog every time `hermes computer-use doctor` runs.
-///
-/// Note: a true return here means the portal *service* is present. The
-/// Screenshot *interface* on that service may still be missing or
-/// disabled — for that, an actual `Screenshot::request().send().await`
-/// is needed. We accept the false-positive risk in exchange for the
-/// no-consent, no-burn-dialog property.
-pub fn probe_portal() -> anyhow::Result<bool> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| anyhow::anyhow!("failed to build tokio runtime for ashpd probe: {e}"))?;
-    rt.block_on(async {
-        tokio::time::timeout(super::portal::PROBE_TIMEOUT, async {
-            // Cheapest possible probe: open a session bus and check that the
-            // portal name has an owner. We avoid Screenshot::request() because
-            // that would cache a (potentially undesired) consent grant.
-            let conn = super::portal::fresh_session_connection().await?;
-            let proxy = zbus::fdo::DBusProxy::new(&conn)
-                .await
-                .map_err(|e| anyhow::anyhow!("dbus proxy creation failed: {e}"))?;
-            let has_owner = proxy
-                .name_has_owner(
-                    "org.freedesktop.portal.Desktop"
-                        .try_into()
-                        .map_err(|e| anyhow::anyhow!("bus name parse failed: {e}"))?,
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!("name_has_owner failed: {e}"))?;
-            Ok(has_owner)
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("xdg-desktop-portal availability probe timed out"))?
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

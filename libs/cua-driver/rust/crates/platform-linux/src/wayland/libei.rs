@@ -172,6 +172,14 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 static SUPERVISOR: Supervisor = Supervisor::new();
 
+/// A saved portal token is not a grant. Inspect only this generation's
+/// active channel, without starting a worker or a consent request.
+pub(crate) fn ready_for(generation: u64) -> bool {
+    let slot = lock(&SUPERVISOR.0);
+    matches!(&*slot, SupervisorState::Running(attempt)
+        if attempt.generation==generation && matches!(*lock(&attempt.phase),Phase::Ready(_)))
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

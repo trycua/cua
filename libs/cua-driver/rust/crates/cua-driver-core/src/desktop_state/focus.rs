@@ -273,6 +273,9 @@ tokio::task_local! {
 #[derive(Clone, Default)]
 pub struct Dispatch {
     owner: Option<Arc<Owner>>,
+    /// The latest double Escape when this work began. A newer one stops it
+    /// for good, whatever other sessions do meanwhile.
+    aborts_seen: Option<u64>,
     call: Option<DesktopLease>,
     target: Window,
     pub(crate) step: Option<crate::step_pacing::StepPacing>,
@@ -417,6 +420,7 @@ impl Dispatch {
     /// Check cancellation without extending the native input idle deadline.
     /// An activation can race the deadline worker while still Acquiring.
     pub fn check(&self) -> Result<()> {
+        self.check_abort()?;
         let Some(owner) = &self.owner else {
             return Ok(());
         };
@@ -452,10 +456,25 @@ impl Dispatch {
             .map_or(deadline, |end| end.min(deadline))
     }
 
+    /// Whether the person stopped the agent since this work began. This is
+    /// the whole check for a send that holds no focus loan.
+    pub fn check_abort(&self) -> Result<()> {
+        crate::preemption::admit_send_since(self.aborts_seen)
+    }
+
+    /// The refusal for a further action of a request the person stopped.
+    pub(crate) fn check_request(
+        &self,
+        preemption: &crate::preemption::PreemptionController,
+    ) -> Result<(), crate::preemption::PreemptionNack> {
+        self.aborts_seen
+            .map_or(Ok(()), |seen| preemption.check_not_stopped_since(seen))
+    }
+
     /// Admission of a native send, immediately before handing it to the OS.
     /// A release of a key or button already down must bypass this veto.
     pub fn admit(&self) -> Result<()> {
-        crate::preemption::admit_send()?;
+        self.check_abort()?;
         self.permit(true)
     }
 
@@ -525,6 +544,18 @@ pub fn spawn_blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || context.run(work))
 }
 
+/// Like spawn_blocking for a worker that sends without a focus loan. It
+/// carries only what stops it, so its sends never touch the request's loan.
+pub fn spawn_blocking_unleased<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let context = Dispatch {
+        aborts_seen: Dispatch::current().aborts_seen,
+        ..Dispatch::default()
+    };
+    tokio::task::spawn_blocking(move || context.run(work))
+}
+
 struct Cancel(Dispatch);
 impl Drop for Cancel {
     fn drop(&mut self) {
@@ -541,6 +572,7 @@ pub async fn request<F: Future>(future: F) -> Result<F::Output> {
     let owner = Arc::new(Owner::default());
     let context = Dispatch {
         owner: Some(owner.clone()),
+        aborts_seen: Some(crate::preemption::aborts_seen()),
         ..Dispatch::current()
     };
     let _cancel = Cancel(context.clone());
@@ -592,6 +624,7 @@ impl DesktopState {
 /// Only an exact target proof can move Acquiring to Holding.
 pub struct Worker {
     owner: Arc<Owner>,
+    aborts_seen: u64,
     single: bool,
     pub first: bool,
 }
@@ -617,6 +650,10 @@ impl Worker {
         restore: impl FnOnce(Release) -> Result<Option<OnDialog>> + Send + 'static,
     ) -> Result<Self> {
         let context = Dispatch::current();
+        context.check_abort()?;
+        let aborts_seen = context
+            .aborts_seen
+            .unwrap_or_else(crate::preemption::aborts_seen);
         let single = context.owner.is_none();
         let owner = context.owner.unwrap_or_default();
         let hub = desktop();
@@ -665,6 +702,7 @@ impl Worker {
         }
         Ok(Self {
             owner,
+            aborts_seen,
             single,
             first,
         })
@@ -675,9 +713,11 @@ impl Worker {
     pub fn run<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
         let context = Dispatch {
             owner: Some(self.owner.clone()),
+            aborts_seen: Some(self.aborts_seen),
             ..Dispatch::current()
         };
         context.run(|| {
+            context.check_abort()?;
             // Starting work, resolving an element and reading state do
             // not count as input for the idle deadline.
             context.permit(false)?;

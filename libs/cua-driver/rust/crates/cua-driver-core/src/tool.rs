@@ -2629,11 +2629,13 @@ impl ToolRegistry {
         // is taken, so a refusal holds nothing.
         let preemption = crate::preemption::armed();
         let preemption_session = public_args.get("session").and_then(Value::as_str);
+        let dispatch = crate::desktop_state::Dispatch::current();
         if let Some(preemption) = preemption
             .as_ref()
             .filter(|_| is_physical_desktop_action(name))
         {
-            if let Err(nack) = preemption.check_action(&public_args, preemption_session) {
+            let action = preemption.check_action(&public_args, preemption_session);
+            if let Err(nack) = dispatch.check_request(preemption).and(action) {
                 return nack.to_tool_result();
             }
         }
@@ -2689,7 +2691,6 @@ impl ToolRegistry {
                     | "end_session"
             );
         let private_consent_turn = is_existing_profile_prepare(name, &args);
-        let dispatch = crate::desktop_state::Dispatch::current();
         let target = crate::desktop_state::Window {
             pid: args["pid"]
                 .as_u64()

@@ -7,6 +7,7 @@
 //! test binary and its tests take turns.
 
 use cua_driver_core::authorization::PermissionMode;
+use cua_driver_core::desktop_state::Dispatch;
 use cua_driver_core::preemption::{
     self, monotonic_now_ms, PhysicalEventKind, PhysicalInputEvent, PreemptionConfig,
     PreemptionController, AGENT_EVENT_SOURCE_USER_DATA, MACOS_KEYCODE_ESCAPE,
@@ -348,5 +349,84 @@ async fn a_double_escape_stops_the_batch_and_holds_until_the_session_reads_again
     let sent = call(&h, "click", pixel("stop")).await;
     assert_ne!(sent.is_error, Some(true), "{sent:?}");
     assert_eq!(h.clicks.load(Ordering::SeqCst), 2);
+    preemption::disarm();
+}
+
+/// Be refused for the stop, then read the window: what clears it for a caller.
+async fn told_then_read(h: &Harness, args: Value) {
+    let refused = call(h, "click", args.clone()).await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    let read = call(h, "get_window_state", args).await;
+    assert_ne!(read.is_error, Some(true), "{read:?}");
+}
+
+#[tokio::test]
+async fn another_session_reading_does_not_resume_input_the_person_stopped() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let (person, other) = (controller.clone(), h.clone());
+    let sends = Arc::new(Mutex::new(Vec::new()));
+    let seen = sends.clone();
+    set(&h.during_click, async move {
+        let admit = || {
+            seen.lock()
+                .unwrap()
+                .push(Dispatch::current().admit().is_ok())
+        };
+        admit();
+        double_escape(&person);
+        admit();
+        quiet().await;
+        // A different request, from a different session.
+        tokio::spawn(async move { told_then_read(&other, window("other")).await })
+            .await
+            .unwrap();
+        assert!(!person.kill_switch_engaged());
+        admit();
+    });
+    call(&h, "click", window("dragging")).await;
+    assert_eq!(*sends.lock().unwrap(), [true, false, false]);
+
+    // The next request of a session that was cleared sends again.
+    let seen = sends.clone();
+    set(&h.during_click, async move {
+        seen.lock()
+            .unwrap()
+            .push(Dispatch::current().admit().is_ok());
+    });
+    call(&h, "click", window("other")).await;
+    assert_eq!(*sends.lock().unwrap(), [true, false, false, true]);
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn a_stopped_request_dispatches_no_further_action() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let (person, script) = (controller.clone(), h.clone());
+    let codes = Arc::new(Mutex::new(Vec::new()));
+    let seen = codes.clone();
+    set(&h.during_script, async move {
+        double_escape(&person);
+        quiet().await;
+        // The same session is cleared through another request.
+        let session = script.clone();
+        tokio::spawn(async move { told_then_read(&session, window("script")).await })
+            .await
+            .unwrap();
+        let nested = script.registry.invoke("click", window("script")).await;
+        seen.lock().unwrap().push(code(&nested));
+    });
+    call(&h, "run_script", json!({"session": "script"})).await;
+    assert_eq!(
+        *codes.lock().unwrap(),
+        [Some("double_escape_abort".to_owned())]
+    );
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 0);
+
+    let sent = call(&h, "click", window("script")).await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
     preemption::disarm();
 }

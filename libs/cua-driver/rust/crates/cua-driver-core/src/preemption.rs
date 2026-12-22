@@ -18,7 +18,8 @@
 //! - **The kill switch.** Two physical Escape presses inside the double-Escape
 //!   window stop every native send that is in flight, release what the driver
 //!   was holding down, and refuse further actions. A session is let through
-//!   again once it has been told and has then read the window again.
+//!   again once it has been told and has then read the window again. A request
+//!   that was running stays stopped, whatever other sessions do meanwhile.
 //!
 //! Nothing here is on unless an adapter calls [`arm`]. A process that never
 //! arms it (no permission to listen, a headless host, any platform without an
@@ -337,6 +338,8 @@ pub struct PreemptionController {
     /// Set by a double Escape; cleared when a session that was told reads the
     /// window again. While set, no native send is admitted.
     kill_switch: AtomicBool,
+    /// Mirrors [`State::abort_revision`] for the check before each send.
+    abort_revision: AtomicU64,
     on_kill_switch: Option<KillSwitchHook>,
 }
 
@@ -353,6 +356,7 @@ impl PreemptionController {
             state: Mutex::default(),
             revision: AtomicU64::new(0),
             kill_switch: AtomicBool::new(false),
+            abort_revision: AtomicU64::new(0),
             on_kill_switch,
         }
     }
@@ -373,6 +377,19 @@ impl PreemptionController {
 
     pub fn kill_switch_engaged(&self) -> bool {
         self.kill_switch.load(Ordering::Acquire)
+    }
+
+    /// The refusal for work that began when `aborts_seen` was the latest
+    /// double Escape, once there has been a newer one.
+    pub fn check_not_stopped_since(&self, aborts_seen: u64) -> Result<(), PreemptionNack> {
+        if self.abort_revision.load(Ordering::Acquire) <= aborts_seen {
+            return Ok(());
+        }
+        Err(self.lock().nack(
+            PreemptionReason::DoubleEscapeAbort,
+            InterruptionKind::DoubleEscape,
+            0,
+        ))
     }
 
     /// Feed one input event. The driver's own events change nothing.
@@ -433,6 +450,8 @@ impl PreemptionController {
                 .store(interruption_revision, Ordering::Release);
             if kill_switch {
                 state.abort_revision = interruption_revision;
+                self.abort_revision
+                    .store(interruption_revision, Ordering::Release);
                 self.kill_switch.store(true, Ordering::Release);
             }
             InputOutcome::HumanInterrupted {
@@ -559,12 +578,30 @@ pub fn armed() -> Option<Arc<PreemptionController>> {
         .clone()
 }
 
+/// The latest double Escape, for work that starts now to be checked against;
+/// 0 when there was none.
+pub(crate) fn aborts_seen() -> u64 {
+    armed().map_or(0, |controller| {
+        controller.abort_revision.load(Ordering::Acquire)
+    })
+}
+
 /// Checked immediately before each native send. A gesture in flight when the
 /// kill switch engages stops at its next event; the release of a key or button
 /// already down is not a send and is never vetoed here.
 pub fn admit_send() -> anyhow::Result<()> {
+    admit_send_since(None)
+}
+
+/// [`admit_send`] for work that knows the latest double Escape from when it
+/// began: a newer one stops it for good, also once the kill switch is cleared.
+pub(crate) fn admit_send_since(aborts_seen: Option<u64>) -> anyhow::Result<()> {
     match armed() {
-        Some(controller) if controller.kill_switch_engaged() => {
+        Some(controller)
+            if controller.kill_switch_engaged()
+                || aborts_seen
+                    .is_some_and(|seen| controller.check_not_stopped_since(seen).is_err()) =>
+        {
             anyhow::bail!("input interrupted: the person pressed Escape twice to stop the agent")
         }
         _ => Ok(()),

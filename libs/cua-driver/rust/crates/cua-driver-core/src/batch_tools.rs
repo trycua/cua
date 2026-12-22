@@ -643,6 +643,7 @@ impl Plan {
         // The rest of a plan was made for the desktop as it was when the batch
         // began. Once the person touches it, no later step runs.
         let preemption = crate::preemption::armed();
+        let dispatch = Dispatch::current();
         let batch_start_revision = preemption
             .as_ref()
             .map_or(0, |preemption| preemption.interruption_revision());
@@ -652,9 +653,9 @@ impl Plan {
                 tokio::time::sleep(self.delay).await;
             }
             let preempted = preemption.as_ref().and_then(|preemption| {
-                preemption
-                    .check_batch_step(self.session.as_deref(), batch_start_revision)
-                    .err()
+                let step =
+                    preemption.check_batch_step(self.session.as_deref(), batch_start_revision);
+                dispatch.check_request(preemption).and(step).err()
             });
             let outcome = if let Some(nack) = preempted {
                 failure(

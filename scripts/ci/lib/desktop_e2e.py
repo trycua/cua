@@ -29,7 +29,7 @@ tk_pointer_click_macos_test java_awt_click_macos_test
 """
 WINDOWS_NATIVE = """
 protocol_tools_call_test harness_wpf_test harness_winui3_test harness_web_test
-launch_windows_test agent_cursor_windows_test
+menu_hotkey_windows_test launch_windows_test agent_cursor_windows_test
 """
 
 

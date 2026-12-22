@@ -2307,6 +2307,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "bitflags 2.13.2",
  "cua-driver-contract",
  "fs2",
  "futures-util",

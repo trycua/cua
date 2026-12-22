@@ -60,6 +60,8 @@ pub struct Probe {
     /// Optional multi-line detail (continuation lines indented under the
     /// summary in text mode, separate JSON field in `--json` mode).
     pub detail: Option<String>,
+    /// Machine-readable probe values, when available.
+    pub data: Option<serde_json::Value>,
 }
 
 impl Probe {
@@ -69,6 +71,7 @@ impl Probe {
             status: Status::Ok,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn warn(label: impl Into<String>, message: impl Into<String>) -> Self {
@@ -77,6 +80,7 @@ impl Probe {
             status: Status::Warn,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn err(label: impl Into<String>, message: impl Into<String>) -> Self {
@@ -85,6 +89,7 @@ impl Probe {
             status: Status::Err,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
@@ -133,7 +138,7 @@ impl Report {
     }
 
     /// JSON rendering: `{ "probes": [...], "ok": bool }`. Each probe is
-    /// `{ "label", "status", "message", "detail" }`.
+    /// `{ "label", "status", "message" }` with optional `detail` and `data`.
     pub fn to_json(&self) -> serde_json::Value {
         let probes: Vec<serde_json::Value> = self
             .probes
@@ -151,6 +156,9 @@ impl Report {
                 );
                 if let Some(d) = &p.detail {
                     obj.insert("detail".into(), serde_json::Value::String(d.clone()));
+                }
+                if let Some(data) = &p.data {
+                    obj.insert("data".into(), data.clone());
                 }
                 serde_json::Value::Object(obj)
             })
@@ -626,6 +634,39 @@ fn append_platform_probes(report: &mut Report) {
         &legacy_plist,
         Path::new("/usr/local/bin/cua-driver-update"),
     );
+    append_input_probes(
+        report,
+        platform_macos::permissions::status::input_monitoring_granted(),
+        platform_macos::input::diagnostics::secure_event_input_enabled(),
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn append_input_probes(report: &mut Report, monitoring: bool, secure: Option<bool>) {
+    let mut access = if monitoring {
+        Probe::ok("input monitoring", "granted")
+    } else {
+        Probe::warn(
+            "input monitoring",
+            "not granted (optional for input delivery)",
+        )
+    };
+    access.data = Some(serde_json::json!({ "input_monitoring": monitoring }));
+    report.push(access);
+
+    let mut input = match secure {
+        Some(false) => Probe::ok("secure event input", "inactive"),
+        Some(true) => Probe::warn(
+            "secure event input",
+            "active; wait for secure entry to finish before sending keystrokes",
+        ),
+        None => Probe::warn(
+            "secure event input",
+            "unknown; cannot send synthetic keystrokes",
+        ),
+    };
+    input.data = Some(serde_json::json!({ "secure_event_input_enabled": secure }));
+    report.push(input);
 }
 
 /// Remove a stale legacy updater LaunchAgent and script, reporting each.
@@ -913,6 +954,21 @@ mod tests {
         assert_eq!(
             (two.status, two.message.as_str()),
             (Status::Ok, "2 top-level windows")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn input_warnings_are_structured_and_nonfatal() {
+        let mut report = Report::default();
+        append_input_probes(&mut report, false, Some(true));
+        let json = report.to_json();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["probes"][0]["data"]["input_monitoring"], false);
+        assert_eq!(json["probes"][1]["status"], "warn");
+        assert_eq!(
+            json["probes"][1]["data"]["secure_event_input_enabled"],
+            true
         );
     }
 

@@ -12,7 +12,8 @@ use std::{future::Future, path::Path, sync::Arc, time::Duration};
 use super::ToolState;
 use crate::permission_observation::{DirectCaptureEvidenceStore, DirectCaptureVerification};
 use crate::permissions::status::{
-    accessibility_granted, current_status, request_next_missing, screen_recording_granted,
+    accessibility_granted, current_status, input_monitoring_granted, request_next_missing,
+    screen_recording_granted,
 };
 
 /// Private argv sentinel shared by the trusted CLI launcher and the public
@@ -421,15 +422,12 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
-        // Matches Swift `CheckPermissionsTool.swift` description verbatim.
         name: "check_permissions".into(),
-        description: "Report TCC permission status for Accessibility and Screen Recording. \
-            By default also raises the system permission dialogs for any missing grants — \
-            Apple's request APIs are no-ops when the grant is already active, so this is \
-            safe to call repeatedly. Pass {\"prompt\": false} for a purely read-only \
-            status check.\n\n\
-            Returns: `accessibility` + `screen_recording` (booleans from the TCC \
-            preflight APIs), `screen_recording_capturable` (a live ScreenCaptureKit \
+        description: "Report TCC permission status and keyboard diagnostics. Read-only by default. \
+            Only a trusted setup route can request Accessibility and Screen Recording.\n\n\
+            Returns: `accessibility`, `screen_recording` and optional `input_monitoring` \
+            (TCC preflights; Input Monitoring is never requested), `secure_event_input_enabled` \
+            (session-wide; null if unavailable), `screen_recording_capturable` (a live ScreenCaptureKit \
             probe when `prompt` is true; null on read-only calls), \
             `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, \
             `blocked_by_screen_recording`, or `not_checked`), `direct_capture_error` (a structured \
@@ -548,8 +546,8 @@ impl Tool for CheckPermissionsTool {
             };
         let is_caller = source.get("attribution").and_then(|v| v.as_str()) == Some("caller");
 
-        // Text format mirrors Swift 1:1:
-        //   "✅ Accessibility: granted.\n✅ Screen Recording: granted."
+        let input_monitoring = input_monitoring_granted();
+        let secure_event_input_enabled = crate::input::diagnostics::secure_event_input_enabled();
         let ax_prefix = if accessibility { "✅" } else { "❌" };
         let sr_prefix = if screen_recording { "✅" } else { "❌" };
         let ax_state = if accessibility {
@@ -565,6 +563,16 @@ impl Tool for CheckPermissionsTool {
         let mut summary = format!(
             "{ax_prefix} Accessibility: {ax_state}.\n{sr_prefix} Screen Recording: {sr_state}."
         );
+        summary.push_str(if input_monitoring {
+            "\n✅ Input Monitoring: granted."
+        } else {
+            "\nℹ️  Input Monitoring: not granted (optional)."
+        });
+        summary.push_str(match secure_event_input_enabled {
+            Some(false) => "\nSecure Event Input: inactive.",
+            Some(true) => "\n⚠️  Secure Event Input: active. Synthetic keystrokes are blocked.",
+            None => "\n⚠️  Secure Event Input: unknown. Synthetic keystrokes are blocked.",
+        });
         // Flag a preflight/probe disagreement (the false-positive tell).
         if direct_capture_verification_error.is_some() {
             summary.push_str("\n⚠️  Direct-capture verification evidence could not be updated.");
@@ -610,6 +618,8 @@ impl Tool for CheckPermissionsTool {
         let mut structured = serde_json::json!({
             "accessibility":               accessibility,
             "screen_recording":            screen_recording,
+            "input_monitoring":            input_monitoring,
+            "secure_event_input_enabled":  secure_event_input_enabled,
             "screen_recording_capturable": screen_recording_capturable,
             "direct_capture_status":        direct_capture_status,
             "direct_capture_error":         direct_capture_error,

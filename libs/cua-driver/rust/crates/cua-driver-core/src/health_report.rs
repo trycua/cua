@@ -53,6 +53,8 @@ pub const NAME_TCC_SCREEN_RECORDING: &str = "tcc_screen_recording";
 pub const NAME_AX_CAPABILITY: &str = "ax_capability";
 pub const NAME_SCREEN_CAPTURE_CAPABILITY: &str = "screen_capture_capability";
 pub const NAME_WINDOWSERVER_CONNECTION: &str = "windowserver_connection";
+pub const NAME_TCC_INPUT_MONITORING: &str = "tcc_input_monitoring";
+pub const NAME_SECURE_EVENT_INPUT: &str = "secure_event_input";
 
 /// Checks whose failure marks the whole report as `failed` (vs
 /// `degraded`). Binary, platform, and the MCP session itself are
@@ -113,6 +115,10 @@ pub struct CheckData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_count: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_monitoring: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secure_event_input_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<String>,
 }
 
@@ -129,6 +135,8 @@ impl CheckData {
             && self.os_version.is_none()
             && self.architecture.is_none()
             && self.display_count.is_none()
+            && self.input_monitoring.is_none()
+            && self.secure_event_input_enabled.is_none()
             && self.error_detail.is_none()
     }
 }
@@ -398,7 +406,8 @@ If both are given, `include` wins.
 Canonical check names:
   macOS  : binary_version, platform_supported, session_active,
            bundle_identity, tcc_accessibility, tcc_screen_recording,
-           ax_capability, screen_capture_capability, windowserver_connection
+           ax_capability, screen_capture_capability, windowserver_connection,
+           tcc_input_monitoring, secure_event_input
   Windows: binary_version, platform_supported, session_active,
            ax_capability (via UIA), screen_capture_capability (via DXGI)
   Linux  : binary_version, platform_supported, session_active,

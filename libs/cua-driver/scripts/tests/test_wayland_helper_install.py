@@ -12,9 +12,12 @@ INSTALL = HELPER_DIR / "install.sh"
 BUNDLED_VERSION = json.loads((HELPER_DIR / "winrects@cua/metadata.json").read_text())["version"]
 
 
-def _run(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _run(tmp_path: Path, *args: str, shell_version: str = "49.1") -> subprocess.CompletedProcess[str]:
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir(exist_ok=True)
+    shell = fake_bin / "gnome-shell"
+    shell.write_text(f"#!/bin/sh\necho 'GNOME Shell {shell_version}'\n")
+    shell.chmod(0o755)
     gsettings = fake_bin / "gsettings"
     gsettings.write_text("#!/bin/sh\n[ \"$1\" = get ] && echo \"@as []\"\nexit 0\n")
     gsettings.chmod(0o755)
@@ -71,3 +74,30 @@ def test_newer_helper_from_another_app_is_kept(tmp_path: Path) -> None:
     assert forced.returncode == 0, forced.stdout
     installed = json.loads((_installed(tmp_path) / "metadata.json").read_text())
     assert installed["version"] == BUNDLED_VERSION
+
+
+@pytest.mark.parametrize("version", ["44.1", "50", "50.1", "51.beta", "unknown"])
+def test_force_cannot_enable_an_unsupported_shell(tmp_path: Path, version: str) -> None:
+    result = _run(tmp_path, "--force", shell_version=version)
+    assert result.returncode != 0
+    assert "45–49" in result.stdout
+    assert not _installed(tmp_path).exists()
+
+
+@pytest.mark.parametrize("modified", [False, True])
+def test_uninstall_only_removes_unchanged_owned_helper(release_install, tmp_path, modified):
+    assert _run(tmp_path).returncode == 0
+    release_install.executable(release_install.bin / "gnome-extensions")
+    helper = _installed(tmp_path) / "extension.js"
+    if modified:
+        helper.write_text("// newer copy")
+    config = tmp_path / "config"
+    release_install.env["XDG_CONFIG_HOME"] = str(config)
+    tokens = config / "cua-driver"
+    tokens.mkdir(parents=True)
+    for name in ("libei-persistent.token", "screencast-video.token", "other"):
+        (tokens / name).touch()
+    result = release_install.run()
+    assert result.returncode == 0, result.stderr
+    assert helper.exists() == modified
+    assert list(tokens.iterdir()) == [tokens / "other"]

@@ -1624,7 +1624,10 @@ else
         cp -R "$SRC_WAYLAND_HELPER/." "$VERSIONED_DIR/wayland-helper/"
 
         INSTALLED_WAYLAND_HELPER="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/winrects@cua"
-        if [[ -d "$INSTALLED_WAYLAND_HELPER" ]]; then
+        SHELL_MAJOR=$(LC_ALL=C gnome-shell --version 2>/dev/null | sed -n 's/^GNOME Shell \([0-9][0-9]*\).*/\1/p' || true)
+        if [[ -n "$SHELL_MAJOR" && ! "$SHELL_MAJOR" =~ ^4[5-9]$ ]]; then
+            log "WinRects supports GNOME Shell 45–49. Leave it disabled on Shell $SHELL_MAJOR."
+        elif [[ -d "$INSTALLED_WAYLAND_HELPER" ]]; then
             # The helper's API is additive and shared with other apps that
             # bundle it, so never replace a newer installed helper.
             BUNDLED_HELPER_VERSION=$(helper_metadata_version "$SRC_WAYLAND_HELPER/winrects@cua/metadata.json")
@@ -1635,6 +1638,9 @@ else
                 cp "$SRC_WAYLAND_HELPER/winrects@cua/metadata.json" \
                     "$SRC_WAYLAND_HELPER/winrects@cua/extension.js" \
                     "$INSTALLED_WAYLAND_HELPER/"
+                if [[ -f "$INSTALLED_WAYLAND_HELPER/.cua-driver-installed" && ! -L "$INSTALLED_WAYLAND_HELPER/.cua-driver-installed" ]]; then
+                    (cd "$INSTALLED_WAYLAND_HELPER" && sha256sum metadata.json extension.js > .cua-driver-installed)
+                fi
                 log "updated installed GNOME helper; reload the GNOME session to activate it"
             fi
         fi

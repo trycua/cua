@@ -121,6 +121,7 @@ pub mod security_prompt;
 pub mod server;
 pub mod session;
 pub mod session_authorization;
+pub mod session_env;
 pub mod session_manifest;
 pub mod session_tools;
 pub mod single_flight;

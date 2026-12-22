@@ -885,6 +885,44 @@ uninstall_driver() {
         esac
     fi
 
+    # WinRects is also bundled by other apps. Only a fresh driver install
+    # leaves an ownership marker. Do not disable a newer or edited copy.
+    if [[ "$OS" == Linux && "$RUST_INSTALL_PRESENT" == 1 ]]; then
+        WINRECTS="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/winrects@cua"
+        if [[ -d "$WINRECTS" ]]; then
+            if [[ ! -L "$WINRECTS" && -f "$WINRECTS/.cua-driver-installed" && ! -L "$WINRECTS/.cua-driver-installed" ]] &&
+               (cd "$WINRECTS" && sha256sum metadata.json extension.js | cmp -s - .cua-driver-installed); then
+                gnome-extensions disable winrects@cua 2>/dev/null || log "Log out to unload WinRects."
+                rm -f -- "$WINRECTS/metadata.json" "$WINRECTS/extension.js" "$WINRECTS/.cua-driver-installed"
+                rmdir "$WINRECTS" 2>/dev/null || true
+                log "removed driver-installed WinRects"
+            else
+                log "kept shared or modified WinRects at $WINRECTS"
+            fi
+        fi
+        CONFIG_ROOT="${XDG_CONFIG_HOME:-$HOME/.config}"
+        if [[ -f "$CONFIG_ROOT/systemd/user/plasma-kwin_wayland.service.d/cua-kwin-target.conf" ]]; then
+            log "SteamOS KWin effect installed separately. Run kwin-target-helper/steamos.sh --uninstall after disabling it."
+        fi
+        for PLUGIN in /usr/lib/*/qt6/plugins /usr/lib/qt6/plugins /usr/lib64/qt6/plugins; do
+            if [[ -f "$PLUGIN/kwin/effects/plugins/cua_kwin_target_helper.so" ]]; then
+                log "System KWin effect installed separately. Use kwin-target-helper/install.sh --uninstall to remove it."
+            fi
+        done
+        if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+            log "Remove any separately installed Cua input plugin from the Hyprland startup configuration."
+        fi
+        if [[ "$CONFIG_ROOT" == /* && ! -L "$CONFIG_ROOT/cua-driver" ]]; then
+            for TOKEN in libei-persistent.token screencast-video.token; do
+                if [[ -f "$CONFIG_ROOT/cua-driver/$TOKEN" ]]; then
+                    rm -f -- "$CONFIG_ROOT/cua-driver/$TOKEN"
+                    log "removed $TOKEN. Revoke any remaining Remote Desktop and ScreenCast permissions in desktop settings."
+                fi
+            done
+        fi
+        rm -f -- "$HOME_DIR/kwin-window-capture"
+    fi
+
     release_supervisor remove
 
     # --- Revoke TCC grants BEFORE removing the app ---

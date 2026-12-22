@@ -1113,7 +1113,11 @@ fn merge_safe_environment(
 ) -> Vec<EmbeddedEnvironmentVariable> {
     let mut values = BTreeMap::new();
     for (name, value) in inherited {
-        if allowed_environment_name(&name) || inherited_managed_environment_name(&name) {
+        if allowed_environment_name(&name)
+            || inherited_managed_environment_name(&name)
+            || (cfg!(target_os = "linux")
+                && cua_driver_core::session_env::LINUX_SESSION_ENV.contains(&name.as_str()))
+        {
             let canonical_name = if inherited_managed_environment_name(&name) {
                 name.to_ascii_uppercase()
             } else {
@@ -1597,6 +1601,43 @@ mod tests {
         assert!(!values
             .iter()
             .any(|variable| variable.value == "forged-lock"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_session_endpoints_are_inherited_but_cannot_be_redirected_by_options() {
+        use cua_driver_core::session_env::LINUX_SESSION_ENV;
+        let inherited = LINUX_SESSION_ENV
+            .iter()
+            .map(|&key| (key.to_owned(), "host".into()));
+        let overrides: Vec<_> = [
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            "NIRI_SOCKET",
+            "SWAYSOCK",
+            "UMBRIEL_SOCKET",
+            "CUA_INJECT_SOCKET",
+            "LIBEI_SOCKET",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "CUA_WAYLAND_NEST_COMPOSITOR",
+            "AT_SPI_BUS_ADDRESS",
+        ]
+        .into_iter()
+        .map(|key| {
+            assert!(!allowed_environment_name(key));
+            EmbeddedEnvironmentVariable {
+                name: key.to_owned(),
+                value: "override".into(),
+            }
+        })
+        .collect();
+        let values = merge_safe_environment(inherited, &overrides);
+        for &key in LINUX_SESSION_ENV {
+            assert!(
+                values.iter().any(|v| v.name == key && v.value == "host"),
+                "{key}"
+            );
+        }
     }
 
     #[test]

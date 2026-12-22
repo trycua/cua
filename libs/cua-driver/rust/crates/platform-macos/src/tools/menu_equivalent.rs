@@ -508,25 +508,46 @@ where
             Ok(lease) => lease,
             Err(refusal) => return BackgroundMenuDispatch::Handled(refusal),
         };
-        match super::focus_by_pixel(
-            target.state,
-            pid,
-            Some(wid),
-            x,
-            y,
-            false,
-            target.args.opt_str("session"),
-            target.args.opt_str("_session_id"),
-            target
-                .args
-                .get("from_zoom")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            native_pixels,
-            Some(&lease),
-        )
-        .await
-        {
+        let from_zoom = target
+            .args
+            .get("from_zoom")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let focus_result = match target.element_guard.as_ref().filter(|_| native_pixels) {
+            Some(element) => super::focus_element_with_pixel_fallback(
+                target.state,
+                pid,
+                Some(wid),
+                element,
+                x,
+                y,
+                false,
+                target.args.opt_str("session"),
+                target.args.opt_str("_session_id"),
+                from_zoom,
+                true,
+                Some(&lease),
+            )
+            .await
+            .map(super::PixelFocusOutcome::acted),
+            None => {
+                super::focus_by_pixel(
+                    target.state,
+                    pid,
+                    Some(wid),
+                    x,
+                    y,
+                    false,
+                    target.args.opt_str("session"),
+                    target.args.opt_str("_session_id"),
+                    from_zoom,
+                    native_pixels,
+                    Some(&lease),
+                )
+                .await
+            }
+        };
+        match focus_result {
             Ok(true) => {}
             Ok(false) => focused = None,
             Err(error) => return BackgroundMenuDispatch::Handled(error),

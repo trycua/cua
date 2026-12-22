@@ -5,6 +5,7 @@
 //! The only command source is the requested window's live menu bar.
 
 use crate::win32::windows::window_owner_pid;
+use cua_driver_core::desktop_state::Dispatch;
 use std::mem::size_of;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -150,6 +151,7 @@ fn window_menu(pid: u32, hwnd: HWND) -> Option<HMENU> {
 /// Only notify the matching path. Each of at most eight sends is bounded.
 fn refresh(pid: u32, hwnd: HWND, bar: HMENU, command: &Command) -> Option<()> {
     let notify = |msg, menu: HMENU, position| {
+        Dispatch::current().check().ok()?;
         let result = unsafe {
             SendMessageTimeoutW(
                 hwnd,
@@ -202,6 +204,8 @@ pub(crate) fn try_post(pid: u32, hwnd: u64, keys: &[String]) -> Option<()> {
     if Search::resolve(menu, shortcut)? != command || window_menu(pid, target)? != menu {
         return None;
     }
+    // The request may have ended while the target processed a menu callback.
+    Dispatch::current().admit().ok()?;
     unsafe {
         PostMessageW(
             Some(target),

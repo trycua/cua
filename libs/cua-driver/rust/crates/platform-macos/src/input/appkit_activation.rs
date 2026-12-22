@@ -140,6 +140,9 @@ impl ActivationLease {
     pub fn acquire(pid: i32, window_id: u32) -> Result<Self, String> {
         let deadline = Instant::now() + ACQUIRE_WAIT;
         let previous = loop {
+            Dispatch::current()
+                .check_abort()
+                .map_err(|stopped| stopped.to_string())?;
             let mut t = lock();
             match decide(t.pid, t.phase, t.holders, pid) {
                 Decision::Join => {
@@ -274,6 +277,7 @@ fn post_appkit_event(pid: i32, window_id: u32, subtype: i16) {
             }
             let cg: *mut std::ffi::c_void = msg_send![event, CGEvent];
             if !cg.is_null() {
+                super::source::tag_outgoing_raw(cg);
                 CGEventPostToPid(pid, cg);
             }
         });
@@ -374,9 +378,29 @@ pub fn click(
     window_height: f64,
     count: usize,
 ) -> anyhow::Result<()> {
-    for event in click_plan(local, window_height, count) {
-        post_ns_mouse_event(pid, window_id, screen, event)?;
-        std::thread::sleep(EVENT_GAP);
+    let dispatch = Dispatch::current();
+    play_click(
+        click_plan(local, window_height, count),
+        || dispatch.check_abort(),
+        |event| {
+            post_ns_mouse_event(pid, window_id, screen, event)?;
+            std::thread::sleep(EVENT_GAP);
+            Ok(())
+        },
+    )
+}
+
+/// Post `plan`, asking `may_post` before every event but a release.
+fn play_click(
+    plan: Vec<PlannedMouseEvent>,
+    mut may_post: impl FnMut() -> anyhow::Result<()>,
+    mut post: impl FnMut(PlannedMouseEvent) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for event in plan {
+        if event.kind != MouseKind::LeftUp {
+            may_post()?;
+        }
+        post(event)?;
     }
     Ok(())
 }
@@ -416,6 +440,7 @@ fn post_ns_mouse_event(
             crate::input::skylight::set_window_location(cg, event.local.0, event.local.1);
             CGEventSetIntegerValueField(cg, WINDOW_UNDER_POINTER, window_id as i64);
             CGEventSetIntegerValueField(cg, WINDOW_UNDER_POINTER_THAT_CAN_HANDLE, window_id as i64);
+            super::source::tag_outgoing_raw(cg);
             CGEventPostToPid(pid, cg);
             true
         })
@@ -442,6 +467,33 @@ extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_click_still_releases_the_button_it_pressed() {
+        use MouseKind::*;
+        for (allowed, expected) in [
+            (0, vec![]),
+            (1, vec![Moved]),
+            (2, vec![Moved, LeftDown, LeftUp]),
+        ] {
+            let mut asked = 0;
+            let mut posted = Vec::new();
+            let result = play_click(
+                click_plan((1.0, 2.0), 10.0, 2),
+                || {
+                    asked += 1;
+                    anyhow::ensure!(asked <= allowed, "stopped");
+                    Ok(())
+                },
+                |event| {
+                    posted.push(event.kind);
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(posted, expected);
+        }
+    }
 
     #[test]
     fn acquirers_join_a_confirmed_activation_and_wait_out_an_unconfirmed_one() {

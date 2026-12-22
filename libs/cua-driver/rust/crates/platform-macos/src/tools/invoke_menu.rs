@@ -9,6 +9,7 @@ use cua_driver_core::{
         ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
         EvidenceKind, RequestedDelivery,
     },
+    desktop_state::{spawn_blocking, Dispatch},
     protocol::ToolResult,
     tool::{Tool, ToolDef},
 };
@@ -328,6 +329,10 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
                     return Err(error);
                 }
             };
+            if let Err(stopped) = not_stopped() {
+                CFRelease(target as CFTypeRef);
+                return Err(stopped);
+            }
             pressed = true;
             let error = perform_action(target, action);
             CFRelease(target as CFTypeRef);
@@ -648,6 +653,13 @@ fn make_menu_window_key(
     }
 }
 
+/// Refuse once the person pressed Escape twice during this call.
+fn not_stopped() -> Result<(), String> {
+    Dispatch::current()
+        .check_abort()
+        .map_err(|stopped| format!("invoke_menu: {stopped}"))
+}
+
 /// Whether the background worker may still act for its call. The worker
 /// keeps running on the blocking pool after the caller's future is dropped,
 /// so it checks this before each mutation of the target app.
@@ -668,13 +680,14 @@ impl PressAdmission {
         self.0.load(Ordering::Acquire)
     }
 
-    /// Run `press` unless the call was cancelled.
+    /// Run `press` unless the call was cancelled or the person stopped it.
     fn admit<T>(&self, press: impl FnOnce() -> T) -> Result<T, BackgroundPressError> {
         if self.is_cancelled() {
             return Err(BackgroundPressError::Other(
                 "invoke_menu: the call was cancelled, so the menu item was not pressed".into(),
             ));
         }
+        not_stopped().map_err(BackgroundPressError::Other)?;
         Ok(press())
     }
 }
@@ -691,7 +704,7 @@ async fn run_admitted<T: Send + 'static>(
     let admission = PressAdmission::default();
     let _cancel = CancelOnDrop(admission.clone());
     let lane = cua_driver_core::tool::DesktopLease::current();
-    tokio::task::spawn_blocking(move || {
+    spawn_blocking(move || {
         let _held = (mutation, lane);
         work(&admission)
     })
@@ -1462,14 +1475,15 @@ impl Tool for InvokeMenuTool {
             return run_in_background(pid, window_id, path, MenuRequest::Path, !app_in_front).await;
         }
 
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = spawn_blocking(move || {
             let prior_frontmost = live_frontmost_app().or_else(crate::apps::frontmost_pid);
             let prior_frontmost_window = prior_frontmost.and_then(|prior| {
                 crate::ax::bindings::focused_window_id_of_pid(prior).map(|window| window.own)
             });
             let needs_activation = prior_frontmost != Some(pid);
 
-            let result = focus_exact_window(pid, window_id)
+            let result = not_stopped()
+                .and_then(|()| focus_exact_window(pid, window_id))
                 .and_then(|()| unsafe { invoke_path(pid, &path) });
 
             // Restore the exact prior key window when one was observable,

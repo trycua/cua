@@ -42,6 +42,7 @@ mod type_text;
 mod zoom;
 
 use cua_driver_core::{
+    desktop_state::spawn_blocking_unleased,
     tool::{Tool, ToolRegistry},
     window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
 };
@@ -706,7 +707,7 @@ pub(crate) async fn acquire_key_scope(
     let Some(wid) = window_id.filter(|_| !foreground) else {
         return Ok(None);
     };
-    match tokio::task::spawn_blocking(move || key_scope_or_refusal(pid, wid)).await {
+    match spawn_blocking_unleased(move || key_scope_or_refusal(pid, wid)).await {
         Ok(scope) => scope,
         Err(error) => Err(cua_driver_core::protocol::ToolResult::error(format!(
             "Could not prepare the key window for pid {pid}: {error}"

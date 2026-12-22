@@ -25,6 +25,7 @@
 use async_trait::async_trait;
 use cua_driver_contract::ActionCommit;
 use cua_driver_core::{
+    desktop_state::spawn_blocking_unleased,
     protocol::ToolResult,
     tool::{Tool, ToolDef},
 };
@@ -303,7 +304,7 @@ impl Tool for SetValueTool {
             prior_front,
             "set_value.AXValue",
             || async move {
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking_unleased(move || {
                     let lease = worker_lease;
                     let key_scope = take_key_window(pid, window_id, &plan)?;
                     let outcome = set_value_blocking(
@@ -475,7 +476,7 @@ async fn calc_set_value(
         prior_front,
         "set_value.calc_cell",
         || async move {
-            tokio::task::spawn_blocking(move || {
+            spawn_blocking_unleased(move || {
                 super::calc_cell::go_to_and_type(pid, &typed_address, text.as_deref())?;
                 Ok::<_, anyhow::Error>(text.map(|text| unsafe {
                     super::calc_cell::read_back(element_guard.as_ptr() as AXUIElementRef, &text)

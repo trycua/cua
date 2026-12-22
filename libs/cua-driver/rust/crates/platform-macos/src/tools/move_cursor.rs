@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use cua_driver_contract::MoveCursorInput;
 use cua_driver_core::{
     action_record::{ActionExecutionRecord, ActionTransport},
+    desktop_state::{spawn_blocking, Dispatch},
     protocol::ToolResult,
     tool::{Tool, ToolDef},
     tool_args::parse_typed_projection,
@@ -80,9 +81,8 @@ impl Tool for MoveCursorTool {
                 return refusal;
             }
             let result =
-                tokio::task::spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y))
-                    .await;
-            let note = tokio::task::spawn_blocking(move || inactive_app_under_point(x, y))
+                spawn_blocking(move || crate::input::mouse::move_cursor_desktop(x, y)).await;
+            let note = spawn_blocking(move || inactive_app_under_point(x, y))
                 .await
                 .ok()
                 .flatten()
@@ -198,14 +198,14 @@ impl MoveCursorTool {
             ));
         }
         // Background app: try the hover routes that leave the real pointer alone.
-        let chromium = tokio::task::spawn_blocking(move || {
+        let chromium = spawn_blocking(move || {
             super::type_text::is_chromium_identity(
                 &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
             )
         })
         .await
         .unwrap_or(false);
-        let ax = tokio::task::spawn_blocking(move || {
+        let ax = spawn_blocking(move || {
             crate::input::hover::reveal_alternate_ui(pid, wid, screen_x, screen_y)
         })
         .await
@@ -245,11 +245,14 @@ impl MoveCursorTool {
                 args,
             ));
         }
-        if tokio::task::spawn_blocking(move || crate::browser::ElectronJs::is_electron(pid))
+        if spawn_blocking(move || crate::browser::ElectronJs::is_electron(pid))
             .await
             .unwrap_or(false)
         {
             let js = crate::input::hover::electron_hover_js(wid, local_x, local_y);
+            if let Err(stopped) = Dispatch::current().check_abort() {
+                return ToolResult::error(format!("move_cursor: {stopped}"));
+            }
             if let Ok(reply) = crate::browser::ElectronJs::execute_main(&js, pid).await {
                 if crate::input::hover::electron_hover_delivered(&reply) {
                     return ToolResult::text(format!(

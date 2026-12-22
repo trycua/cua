@@ -21,7 +21,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::ClickButton;
-use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::desktop_state::{spawn_blocking, Dispatch};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -2325,6 +2325,7 @@ fn prime_key_window_for_background_press(pid: i32, window_id: u32, action: &str)
     let native = !super::type_text::is_browser_pid(pid)
         && !crate::browser::electron_js::ElectronJs::is_electron(pid);
     if press_needs_key_window(action, apps::frontmost_pid(), pid, native)
+        && Dispatch::current().check_abort().is_ok()
         && crate::input::skylight::activate_without_raise_with(pid, window_id, false)
     {
         std::thread::sleep(std::time::Duration::from_millis(80));
@@ -2804,6 +2805,7 @@ fn perform_ax_click(
     unsafe { ensure_sheet_clear(element) }?;
     let window_open_before_press =
         !window_closed(crate::windows::describe_window(window_id).as_ref());
+    Dispatch::current().check_abort()?;
     let pressed_at = std::time::Instant::now();
     let err = unsafe { crate::ax::bindings::perform_action(element, ax_action) };
     if err != crate::ax::bindings::kAXErrorSuccess {

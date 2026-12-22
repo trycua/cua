@@ -21,6 +21,7 @@ use std::sync::Mutex;
 
 use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
 use cua_driver_core::damage_settle;
+use cua_driver_core::desktop_state::Dispatch;
 
 use crate::ax::bindings::{
     ax_get_window_id, copy_action_names, copy_bool_attr, copy_children, copy_element_attr,
@@ -87,7 +88,9 @@ pub fn reveal_alternate_ui(pid: i32, window_id: u32, x: f64, y: f64) -> Option<A
             crate::windows::uncovered_bounds(window_id)
                 .and_then(|bounds| crate::damage_watch::arm_for_window(&bounds))
         };
-        if perform_action(target, SHOW_ALTERNATE) != kAXErrorSuccess {
+        if Dispatch::current().check_abort().is_err()
+            || perform_action(target, SHOW_ALTERNATE) != kAXErrorSuccess
+        {
             CFRelease(target as CFTypeRef);
             return None;
         }

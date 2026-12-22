@@ -389,6 +389,9 @@ fn dismiss_first_run_blocker(pid: pid_t, blocker: u32) -> bool {
 /// is closed first and the confirmation retried once, rather than refusing:
 /// the app has nothing waiting on it and every later key would be refused.
 pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
+    Dispatch::current()
+        .check_abort()
+        .map_err(|stopped| stopped.to_string())?;
     match enter_exact_window_key_once(pid, target_wid) {
         Err(_)
             if first_run_blocker(pid, target_wid)
@@ -1709,6 +1712,9 @@ pub fn sibling_window_focused(pid: libc::pid_t, target_wid: u32) -> bool {
 /// and ask once more for a slow app. Returns whether the focus was observed.
 pub fn focus_exact_window(pid: libc::pid_t, target_wid: u32) -> bool {
     for _ in 0..2 {
+        if Dispatch::current().check_abort().is_err() {
+            return false;
+        }
         make_exact_window_key(pid, target_wid);
         crate::ax::bindings::raise_exact_window_of_pid(pid, target_wid);
         if await_window_focused(pid, target_wid) {
@@ -1908,6 +1914,7 @@ fn with_activation(
         make_exact_window_key(pid, key_wid);
         crate::ax::bindings::raise_exact_window_of_pid(pid, key_wid);
         if !await_front_and_window_focused(pid, psn, wid) {
+            context.check_abort()?;
             let _ = unsafe { set(psn.as_ptr().cast(), key_wid, 0x400) };
             make_exact_window_key(pid, key_wid);
             crate::ax::bindings::raise_exact_window_of_pid(pid, key_wid);

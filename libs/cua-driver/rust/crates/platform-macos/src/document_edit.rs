@@ -20,6 +20,8 @@
 
 use std::time::Duration;
 
+use cua_driver_core::desktop_state::Dispatch;
+
 use crate::ax::bindings::{
     copy_element_attr, copy_string_attr, kAXValueCFRangeType, AXUIElementRef,
     AXUIElementSetAttributeValue, AXValueCreate,
@@ -142,7 +144,9 @@ pub unsafe fn ensure_marked_after_ax_write(
         Some(false) => {}
     }
     let previous = crate::ax::bindings::focused_window_id_of_pid(pid).map(|w| w.own);
-    if !crate::input::skylight::activate_without_raise_with(pid, own, false) {
+    if Dispatch::current().check_abort().is_err()
+        || !crate::input::skylight::activate_without_raise_with(pid, own, false)
+    {
         return DocumentEdited::NotMarked;
     }
     std::thread::sleep(Duration::from_millis(120));

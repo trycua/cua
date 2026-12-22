@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use core_graphics::display::CGDisplay;
 use cua_driver_core::{
+    desktop_state::Dispatch,
     protocol::ToolResult,
     tool::{DesktopLease, Tool, ToolDef},
 };
@@ -393,6 +394,9 @@ fn wait_for_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
 /// make the app active for AppKit, so a window the typing opens (Chrome's
 /// omnibox suggestions) hands the front back to the previous app mid-string.
 pub(crate) fn activate_exact_window_blocking(pid: i32, window_id: u32) -> bool {
+    if Dispatch::current().check_abort().is_err() {
+        return false;
+    }
     let Ok(app) = running_application(pid) else {
         return false;
     };

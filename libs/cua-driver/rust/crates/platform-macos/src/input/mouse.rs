@@ -347,8 +347,16 @@ fn cursor_at(location: CGPoint, target: CGPoint) -> bool {
 /// hover-revealed controls stay hidden. Follow the warp with a `MouseMoved`
 /// at the same point through the HID tap, as a physical mouse would.
 pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
-    let point = CGPoint::new(x, y);
-    Dispatch::current().admit()?;
+    let dispatch = Dispatch::current();
+    dispatch.admit()?;
+    move_cursor_desktop_while(CGPoint::new(x, y), || dispatch.check_abort())
+}
+
+/// [`move_cursor_desktop`] once admitted, asking `may_post` before each event.
+fn move_cursor_desktop_while(
+    point: CGPoint,
+    mut may_post: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     warp_cursor(point)
         .map_err(|error| anyhow::anyhow!("CGWarpMouseCursorPosition failed: {error:?}"))?;
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
@@ -357,6 +365,7 @@ pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
     // move a moment later is harmless when the first one landed.
     for _ in 0..2 {
         std::thread::sleep(std::time::Duration::from_millis(15));
+        may_post()?;
         post_pointer_moved(point)?;
     }
     Ok(())
@@ -669,6 +678,10 @@ fn click_at_xy_inner_if(
 /// Returns whether the private focus-without-raise recipe succeeded. Event
 /// posting remains best-effort when the private APIs are unavailable.
 pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
+    // The click or drag that follows reports the stop.
+    if Dispatch::current().check_abort().is_err() {
+        return false;
+    }
     // Post only the focus record to the target. The defocus record to the
     // current front process made the user's key window resign key, and
     // re-activating that process afterwards did not make the window key
@@ -1265,8 +1278,47 @@ pub fn drag_at_xy_background<F, G>(
     steps: usize,
     modifiers: &[&str],
     button: DragButton,
+    observe: F,
+    session_open: G,
+) -> anyhow::Result<BackgroundDragOutcome>
+where
+    F: FnMut(f64, f64),
+    G: FnMut() -> bool,
+{
+    let dispatch = Dispatch::current();
+    drag_at_xy_background_while(
+        pid,
+        from,
+        to,
+        window_origin,
+        wid,
+        duration_ms,
+        steps,
+        modifiers,
+        button,
+        observe,
+        session_open,
+        || dispatch.check_abort(),
+    )
+}
+
+/// [`drag_at_xy_background`] asking `may_post` before every event but a
+/// release. Stopped with the button down, it releases at the last point the
+/// target was sent, never at the requested drop point.
+#[allow(clippy::too_many_arguments)]
+fn drag_at_xy_background_while<F, G>(
+    pid: i32,
+    from: (f64, f64),
+    to: (f64, f64),
+    window_origin: (f64, f64),
+    wid: u32,
+    duration_ms: u64,
+    steps: usize,
+    modifiers: &[&str],
+    button: DragButton,
     mut observe: F,
     mut session_open: G,
+    mut may_post: impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<BackgroundDragOutcome>
 where
     F: FnMut(f64, f64),
@@ -1313,11 +1365,8 @@ where
     } else {
         (0.0, 0.0)
     };
-    let mut session: Option<bool> = None;
-    for step in background_drag_plan(from, to, steps, duration_ms) {
-        if session.is_some() && step.kind == Dragged {
-            continue;
-        }
+    // Posts `step` as it stands, at its own point.
+    let post = |step: BackgroundDragStep| -> anyhow::Result<()> {
         // (type, button, button number, subtype). Primers keep the click
         // recipe's left button and touch subtype; the gesture itself is a
         // plain mouse drag (subtype 0), like the foreground drag.
@@ -1329,37 +1378,52 @@ where
             Dragged => (dragged_type, cg_button, button_number, 0),
             Up => (up_type, cg_button, button_number, 0),
         };
-        let post = |point: (f64, f64)| -> anyhow::Result<()> {
-            let event = CGEvent::new_mouse_event(
-                source.clone(),
-                event_type,
-                CGPoint::new(point.0, point.1),
-                event_button,
-            )
-            .map_err(|_| {
-                anyhow::anyhow!("background drag {:?} event creation failed", step.kind)
-            })?;
-            let ptr = event.as_ptr() as *mut std::ffi::c_void;
-            let set = |field: u32, value: i64| {
-                crate::input::skylight::set_integer_field(ptr, field, value)
-            };
-            set(0, step.phase);
-            set(1, step.click_state);
-            set(3, event_button_number);
-            set(7, subtype);
-            set(40, pid as i64);
-            set(51, window_id);
-            set(91, window_id);
-            set(92, window_id);
-            set(58, gesture_id);
-            let stamped = BackgroundDragStep { point, ..step };
-            let (stamp_x, stamp_y) = stamped.window_location(stamp_origin);
-            crate::input::skylight::set_window_location(ptr, stamp_x, stamp_y);
-            set_explicit_flags(&event, flags);
-            dispatch_mouse_event(route, pid, &event);
-            Ok(())
-        };
-        post(step.point)?;
+        let event = CGEvent::new_mouse_event(
+            source.clone(),
+            event_type,
+            CGPoint::new(step.point.0, step.point.1),
+            event_button,
+        )
+        .map_err(|_| anyhow::anyhow!("background drag {:?} event creation failed", step.kind))?;
+        let ptr = event.as_ptr() as *mut std::ffi::c_void;
+        let set =
+            |field: u32, value: i64| crate::input::skylight::set_integer_field(ptr, field, value);
+        set(0, step.phase);
+        set(1, step.click_state);
+        set(3, event_button_number);
+        set(7, subtype);
+        set(40, pid as i64);
+        set(51, window_id);
+        set(91, window_id);
+        set(92, window_id);
+        set(58, gesture_id);
+        let (stamp_x, stamp_y) = step.window_location(stamp_origin);
+        crate::input::skylight::set_window_location(ptr, stamp_x, stamp_y);
+        set_explicit_flags(&event, flags);
+        dispatch_mouse_event(route, pid, &event);
+        Ok(())
+    };
+    // The last button-down event the target was sent, while the button is down.
+    let mut held: Option<BackgroundDragStep> = None;
+    let mut send = |step: BackgroundDragStep| -> anyhow::Result<()> {
+        if !matches!(step.kind, PrimerUp | Up) {
+            if let Err(stopped) = may_post() {
+                if let Some(last) = held.take() {
+                    post(BackgroundDragStep { kind: Up, ..last })?;
+                }
+                return Err(stopped);
+            }
+        }
+        post(step)?;
+        held = matches!(step.kind, Down | Dragged).then_some(step);
+        Ok(())
+    };
+    let mut session: Option<bool> = None;
+    for step in background_drag_plan(from, to, steps, duration_ms) {
+        if session.is_some() && step.kind == Dragged {
+            continue;
+        }
+        send(step)?;
         if matches!(step.kind, Down | Dragged) {
             observe(step.point.0, step.point.1);
         }
@@ -1385,7 +1449,7 @@ where
             let deadline = std::time::Instant::now() + DRAG_SESSION_HOLD;
             let mut ended = false;
             while std::time::Instant::now() < deadline {
-                post(to)?;
+                send(BackgroundDragStep { point: to, ..step })?;
                 std::thread::sleep(std::time::Duration::from_millis(DRAG_SESSION_TICK_MS));
                 if !session_open() {
                     ended = true;
@@ -2419,6 +2483,90 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(sent, [(Move, 1.), (Down, 1.), (Dragged, 3.), (Up, 3.)]);
+    }
+
+    /// The person can stop a background drag at any event. It posts nothing
+    /// more but the release it owes, at the last point it was at.
+    #[test]
+    fn a_stopped_background_drag_releases_where_it_stands() {
+        // Admitted events, whether a drag session is open, what was posted.
+        let primer = ["MouseMoved", "LeftMouseDown", "LeftMouseUp"];
+        for (allowed, session, gesture) in [
+            (0, false, vec![]),
+            (1, false, vec![]),
+            (2, false, vec![]),
+            (3, false, vec![("LeftMouseDown", 0.), ("LeftMouseUp", 0.)]),
+            (
+                4,
+                false,
+                vec![
+                    ("LeftMouseDown", 0.),
+                    ("LeftMouseDragged", 25.),
+                    ("LeftMouseUp", 25.),
+                ],
+            ),
+            (
+                5,
+                true,
+                vec![
+                    ("LeftMouseDown", 0.),
+                    ("LeftMouseDragged", 25.),
+                    ("LeftMouseDragged", 100.),
+                    ("LeftMouseUp", 100.),
+                ],
+            ),
+        ] {
+            let capture = Capture::start(true);
+            let mut admitted = 0;
+            let result = drag_at_xy_background_while(
+                42,
+                (0.0, 0.0),
+                (100.0, 0.0),
+                (0.0, 0.0),
+                7,
+                0,
+                4,
+                &[],
+                DragButton::Left,
+                |_, _| {},
+                || session,
+                || {
+                    admitted += 1;
+                    anyhow::ensure!(admitted <= allowed, "stopped");
+                    Ok(())
+                },
+            );
+            assert!(result.is_err(), "{allowed}");
+            let posted: Vec<_> = capture
+                .posted()
+                .into_iter()
+                .map(|posted| posted.event)
+                .zip(capture.locations().into_iter().map(|(x, _)| x))
+                .collect();
+            let primers = [0, 1, 3][allowed.min(2)];
+            let events: Vec<_> = posted.iter().map(|(event, _)| event.as_str()).collect();
+            assert_eq!(events[..primers], primer[..primers], "{allowed}");
+            let expected: Vec<_> = gesture
+                .into_iter()
+                .map(|(event, x)| (event.to_owned(), x))
+                .collect();
+            assert_eq!(posted[primers..], expected, "{allowed}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_desktop_pointer_move_posts_nothing_more() {
+        for allowed in 0..=2 {
+            let capture = Capture::start(true);
+            let mut asked = 0;
+            let result = move_cursor_desktop_while(CGPoint::new(5.0, 6.0), || {
+                asked += 1;
+                anyhow::ensure!(asked <= allowed, "stopped");
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), allowed == 2);
+            assert_eq!(capture.posted().len(), allowed);
+        }
     }
 
     #[test]

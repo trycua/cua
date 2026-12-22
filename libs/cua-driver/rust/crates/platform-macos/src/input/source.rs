@@ -14,7 +14,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use std::mem::ManuallyDrop;
+
 use core_graphics::event::{CGEvent, CGEventTapLocation, EventField};
+use foreign_types::ForeignType;
 
 pub use cua_driver_core::preemption::AGENT_EVENT_SOURCE_USER_DATA;
 
@@ -49,6 +52,14 @@ fn tag_when(tagging: bool, event: &CGEvent) {
 /// Every post path calls this as its last step before the OS.
 pub(crate) fn tag_outgoing(event: &CGEvent) {
     tag_when(TAGGING.load(Ordering::Acquire), event);
+}
+
+/// [`tag_outgoing`] for a `CGEventRef` the caller keeps.
+///
+/// # Safety
+/// `event` must be a live `CGEventRef`.
+pub(crate) unsafe fn tag_outgoing_raw(event: *mut std::ffi::c_void) {
+    tag_outgoing(&ManuallyDrop::new(CGEvent::from_ptr(event.cast())));
 }
 
 /// Post `event` to the global HID queue, tagged as the driver's.

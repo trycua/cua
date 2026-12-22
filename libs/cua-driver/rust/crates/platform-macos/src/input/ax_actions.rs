@@ -5,6 +5,7 @@
 
 use crate::ax::bindings::*;
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
+use cua_driver_core::desktop_state::Dispatch;
 
 const MAX_SELECTION_ANCESTORS: usize = 8;
 
@@ -256,6 +257,7 @@ pub fn perform_ax_action(element_ptr: usize, action: &str) -> anyhow::Result<()>
     let advertised = unsafe { copy_action_names(element_ptr as AXUIElementRef) };
     let ax_action = crate::ax::actions::wire_name(&advertised, action)?;
     ensure_ax_action_enabled(element_ptr, ax_action)?;
+    Dispatch::current().check_abort()?;
     let err = unsafe { perform_action(element_ptr as AXUIElementRef, ax_action) };
 
     if err == kAXErrorSuccess {

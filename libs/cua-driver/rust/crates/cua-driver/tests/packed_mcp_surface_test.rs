@@ -155,7 +155,7 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         let schema = jsonschema::validator_for(&browser["inputSchema"]).unwrap();
         for valid in [
             json!({}),
-            json!({"steps":[{"cdp":"Page.reload"},{"tab":"t2"},{"eval":"document.title"},{"sleep_ms":1}]}),
+            json!({"steps":[{"cdp":"Page.reload"},{"tab":"t2"},{"eval":"document.title"}]}),
             json!({"steps":[{"cdp":"Page.navigate","params":{"url":"https://example.org/"}}],"tab":"t2","query":"Contact|Team"}),
             json!({"image":true,"format":"jpeg","quality":60,"max_width":600}),
         ] {
@@ -166,9 +166,9 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
             json!({"script":"return 1"}),
             json!({"steps":null}),
             json!({"steps":[]}),
-            json!({"steps":vec![json!({"sleep_ms":1});21]}),
+            json!({"steps":vec![json!({"eval":"1"});21]}),
             json!({"steps":[{"eval":""}]}),
-            json!({"steps":[{"sleep_ms":0}]}),
+            json!({"steps":[{"sleep_ms":100}]}),
             json!({"steps":[{"cdp":"Page.reload","params":42}]}),
             json!({"steps":[{"eval":"x", "tab":"t2"}]}),
             json!({"steps":[{"eval":"1"}],"session":"other"}),
@@ -258,7 +258,7 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         if uri == "skill://cua-driver/BROWSER.md" {
             assert!(
                 content.contains("Page.navigate")
-                    && content.contains("sleep_ms")
+                    && !content.contains("sleep_ms")
                     && content.contains("V8")
             );
             assert!(!content.contains("QuickJS") && !content.contains("\"script\""));
@@ -336,7 +336,7 @@ fn browser_steps_are_validated_before_window_discovery_and_separate_from_legacy_
     for bad in [
         json!({"eval":" "}),
         json!({"cdp":"invalid"}),
-        json!({"sleep_ms":10001}),
+        json!({"sleep_ms":100}),
         json!({"tab":null}),
         json!({"eval":"1","params":{}}),
     ] {

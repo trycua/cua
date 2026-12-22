@@ -288,7 +288,7 @@ async fn browser_batches_respect_the_daemons_filtered_inventory() {
         (3, "browser", json!({"script":"return 42"})),
         (4, "browser_cdp", json!({"method":"Page.reload"})),
         (5, "get_browser_state", json!({})),
-        (6, "browser", json!({"steps":[{"sleep_ms":0}]})),
+        (6, "browser", json!({"steps":[{"sleep_ms":100}]})),
     ] {
         let mut command = request(id, "tools/call");
         command["params"] = json!({"name":name,"arguments":args});

@@ -151,8 +151,7 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
             {"eval":"[typeof process, typeof cua, typeof window]"},
             {"eval":"window.tests=(window.tests||0)+1; await Promise.resolve(); [window.tests,42]"},
             {"eval":"Promise.resolve('resolved')"},
-            {"eval":"await Promise.resolve(); return 7"},
-            {"sleep_ms":1}
+            {"eval":"await Promise.resolve(); return 7"}
         ]),
     );
     assert!(
@@ -295,7 +294,7 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     );
     let opened = steps(
         &mut client,
-        json!([{"eval":"window.second=window.open('about:blank','_blank'); !!second"},{"sleep_ms":300}]),
+        json!([{"eval":"window.second=window.open('about:blank','_blank'); await new Promise(r => setTimeout(r, 300)); !!second"}]),
     );
     assert!(opened.contains("t2"), "{opened}");
     let switch = steps(
@@ -308,14 +307,19 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     );
     // Let the selected popup close itself on its next message. A timer in
     // the background opener can be throttled, racing selection and refresh.
-    let closed = steps(
+    let mut closed = steps(
         &mut client,
         json!([
             {"tab":"t2"},
-            {"eval":"window.addEventListener('message', () => window.close(), {once:true}); window.postMessage('close', '*')"},
-            {"sleep_ms":300}
+            {"eval":"window.addEventListener('message', () => window.close(), {once:true}); window.postMessage('close', '*')"}
         ]),
     );
+    if !closed.contains("Selected tab closed. Switched to t1.") {
+        std::thread::sleep(Duration::from_millis(300));
+        let follow_up = client.call("browser", json!({}));
+        assert_eq!(follow_up["result"]["isError"], false, "{follow_up}");
+        closed = all_text(&follow_up);
+    }
     assert!(
         closed.contains("Selected tab closed. Switched to t1.") && closed.contains("Tabs: *t1"),
         "{closed}"

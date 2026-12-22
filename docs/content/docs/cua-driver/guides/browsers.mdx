@@ -16,8 +16,8 @@ on the same page can show just the changes.
 Batch up to 20 steps. For example,
 `{"steps":[{"cdp":"Page.navigate","params":{"url":"https://example.org/"}},{"eval":"document.title"}]}`
 opens a page and returns its title. `eval` runs in the selected page with
-that page's privileges. Use `Input.*` CDP commands for trusted input,
-`{"sleep_ms":250}` to wait or `{"tab":"t2"}` to change the selected tab.
+that page's privileges. Use `Input.*` CDP commands for trusted input, or
+`{"tab":"t2"}` to change the selected tab.
 A failure stops the batch. Check the completed steps and current view before
 retrying any action.
 

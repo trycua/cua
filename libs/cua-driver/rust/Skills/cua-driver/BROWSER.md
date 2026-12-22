@@ -34,16 +34,16 @@ untrusted. Check earlier effects before retrying a failed action.
 - A `>>` between selectors marks a same-origin iframe. Coordinates
   already include the frame offset.
 - `steps` accepts 1 to 20 operations. Run `eval` in the selected page's V8
-  context, call a permitted `cdp` method with optional `params`, pause with
-  `sleep_ms` (1 to 10000), or change tabs with `tab`. The first error stops
-  the batch. Check the completed steps and the fresh view before retrying.
+  context, call a permitted `cdp` method with optional `params`, or change
+  tabs with `tab`. The first error stops the batch. Check the completed steps
+  and the fresh view before retrying.
 
 ```json
 {"steps":[{"cdp":"Page.navigate","params":{"url":"https://example.org/"}}]}
 ```
 
 ```json
-{"steps":[{"eval":"document.querySelector('h1')?.innerText"},{"sleep_ms":200}]}
+{"steps":[{"eval":"document.querySelector('h1')?.innerText"}]}
 ```
 
 ```json

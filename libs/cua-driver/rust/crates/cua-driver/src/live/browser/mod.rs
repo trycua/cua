@@ -18,7 +18,7 @@ use request::Step;
 pub(super) use request::{tool, Request};
 use serde_json::{json, Value};
 use std::time::Duration;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 
 #[derive(Default)]
 pub(super) struct Session {
@@ -118,10 +118,6 @@ impl Host<'_> {
         }
         self.dirty_tabs |= !matches!(step, Step::Tab { .. });
         match step {
-            Step::Sleep { sleep_ms } => {
-                sleep(Duration::from_millis(sleep_ms)).await;
-                Ok(json!("ok"))
-            }
             Step::Tab { tab } => {
                 self.select_tab(&tab).await?;
                 Ok(Value::String(tab))

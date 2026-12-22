@@ -19,7 +19,7 @@ The default `browser` accepts `{}` to observe the selected or front browser.
 Each call returns tabs and a condensed view or changes. Use `query` to
 search the whole rendered page, `tab` to choose a tab, and `image` to add
 a screenshot. Batch up to 20 `steps` using `eval` in Chrome's V8 renderer,
-`cdp` with optional `params`, `tab` or `sleep_ms`. Each step uses the live
+`cdp` with optional `params`, or `tab`. Each step uses the live
 actor's permissions and journal. A failure stops the remaining steps and
 reports earlier effects. See [Browser](../rust/Skills/cua-driver/BROWSER.md)
 for examples.

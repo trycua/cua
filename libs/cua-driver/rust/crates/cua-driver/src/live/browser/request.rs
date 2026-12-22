@@ -8,7 +8,6 @@ use serde::Deserialize;
 use serde_json::Map;
 
 const MAX_STEPS: usize = 20;
-const MAX_SLEEP_MS: u64 = 10_000;
 const MAX_CODE: usize = 65_536;
 const MAX_WIDTH: u32 = 1920;
 
@@ -23,9 +22,6 @@ pub(super) enum Step {
     Eval {
         eval: String,
     },
-    Sleep {
-        sleep_ms: u64,
-    },
     Tab {
         tab: String,
     },
@@ -36,14 +32,13 @@ impl Step {
         match self {
             Self::Cdp { .. } => "cdp",
             Self::Eval { .. } => "eval",
-            Self::Sleep { .. } => "sleep_ms",
             Self::Tab { .. } => "tab",
         }
     }
 
     fn parse(value: &Value) -> Result<Self> {
         let step: Self = serde_json::from_value(value.clone())
-            .context("expected one of {cdp, params?}, {eval}, {sleep_ms}, {tab}")?;
+            .context("expected one of {cdp, params?}, {eval}, {tab}")?;
         match &step {
             Self::Cdp { cdp, .. } => ensure!(
                 cdp.split_once('.')
@@ -53,10 +48,6 @@ impl Step {
             Self::Eval { eval } => ensure!(
                 !eval.trim().is_empty() && eval.len() <= MAX_CODE,
                 "eval requires 1 to {MAX_CODE} bytes of JavaScript"
-            ),
-            Self::Sleep { sleep_ms } => ensure!(
-                (1..=MAX_SLEEP_MS).contains(sleep_ms),
-                "sleep_ms must be 1 to {MAX_SLEEP_MS}"
             ),
             Self::Tab { tab } => ensure!(!tab.trim().is_empty(), "expected a tab id"),
         }
@@ -143,13 +134,12 @@ pub(in crate::live) fn tool() -> Value {
     let step = |key: &str, properties: Value| json!({"type":"object","properties":properties,"required":[key],"additionalProperties":false});
     json!({
         "name":"browser",
-        "description":"{} attaches to the selected or front browser and shows tabs, CSS controls @(x,y), text and changes. query searches the full page (a|b). image:true adds a screenshot. steps run in order until error: eval JS in page V8 (awaited), cdp e.g. Page.navigate with params.url or trusted Input.*, sleep_ms, tab by id.",
+        "description":"{} attaches to the selected or front browser and shows tabs, CSS controls @(x,y), text and changes. query searches the full page (a|b). image:true adds a screenshot. steps run in order until error: eval JS in page V8 (awaited), cdp e.g. Page.navigate with params.url or trusted Input.*, tab by id.",
         "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true},
         "inputSchema":{"type":"object","additionalProperties":false,"properties":{
             "steps":{"type":"array","minItems":1,"maxItems":MAX_STEPS,"items":{"oneOf":[
                 step("cdp", json!({"cdp":{"type":"string","minLength":3},"params":{"type":"object"}})),
                 step("eval", json!({"eval":{"type":"string","minLength":1,"maxLength":MAX_CODE}})),
-                step("sleep_ms", json!({"sleep_ms":{"type":"integer","minimum":1,"maximum":MAX_SLEEP_MS}})),
                 step("tab", json!({"tab":tab}))
             ]}},
             "tab":tab,
@@ -170,8 +160,8 @@ mod tests {
     fn browser_request_validates_the_whole_batch_before_setup() {
         for args in [
             json!({}),
-            json!({"steps":[{"eval":"1"},{"cdp":"Page.reload"},{"tab":"t1"},{"sleep_ms":1}], "tab":"t1", "query":"Save | Next"}),
-            json!({"steps":vec![json!({"sleep_ms":10_000});20]}),
+            json!({"steps":[{"eval":"1"},{"cdp":"Page.reload"},{"tab":"t1"}], "tab":"t1", "query":"Save | Next"}),
+            json!({"steps":vec![json!({"eval":"1"});20]}),
             json!({"image":true, "format":"jpeg", "quality":95, "max_width":800}),
         ] {
             assert!(Request::parse(&args).is_ok(), "{args}");
@@ -202,9 +192,7 @@ mod tests {
             json!({"eval":"é".repeat(MAX_CODE/2+1)}),
             json!({"eval":"x","tab":"y"}),
             json!({"tab":""}),
-            json!({"sleep_ms":0}),
-            json!({"sleep_ms":10_001}),
-            json!({"sleep_ms":1.5}),
+            json!({"sleep_ms":100}),
             json!({"eval":"x","params":{}}),
         ] {
             let args = json!({"steps":[{"eval":"1"},bad]});

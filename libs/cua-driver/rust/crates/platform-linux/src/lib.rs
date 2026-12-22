@@ -132,6 +132,11 @@ mod at_point_policy;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod screen_lock;
 
+// Pure X11 foreground keyboard focus-readiness policy and state machine;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_focus_ready;
+
 #[cfg(target_os = "linux")]
 pub mod xauth;
 

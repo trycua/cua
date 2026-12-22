@@ -931,7 +931,7 @@ impl Tool for TypeTextTool {
                 if foreground {
                     crate::interaction::with_x11_foreground(
                         xid,
-                        crate::input::ForegroundOptions::pointer(),
+                        crate::input::ForegroundOptions::keyboard(),
                         crate::interaction::session_policy().typing,
                         || crate::input::send_type_text_xtest_paced(&text_t, pacing),
                     )
@@ -1098,7 +1098,7 @@ impl Tool for TypeTextTool {
                     // under the X input focus, so XTest-to-focus lands correctly.
                     crate::interaction::with_x11_foreground(
                         xid,
-                        crate::input::ForegroundOptions::pointer(),
+                        crate::input::ForegroundOptions::keyboard(),
                         crate::interaction::session_policy().typing,
                         || crate::input::send_type_text_xtest_paced(&text_f, pacing),
                     )
@@ -1219,7 +1219,7 @@ impl Tool for TypeTextTool {
             if delivery.is_foreground() {
                 crate::interaction::with_x11_foreground(
                     xid,
-                    crate::input::ForegroundOptions::pointer(),
+                    crate::input::ForegroundOptions::keyboard(),
                     crate::interaction::session_policy().typing,
                     || crate::input::send_type_text_xtest_paced(&text, pacing),
                 )

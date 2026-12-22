@@ -858,22 +858,42 @@ pub unsafe fn element_destroyed(element: AXUIElementRef) -> bool {
     err == kAXErrorInvalidUIElement
 }
 
-/// Perform an AX action using a string attribute name.
+fn stopped() -> bool {
+    cua_driver_core::desktop_state::Dispatch::current()
+        .check_abort()
+        .is_err()
+}
+
+/// Closing a menu, ending a hover and handing focus back only undo what the
+/// driver did, so a double Escape does not hold them back.
+fn is_cleanup_action(action_name: &str) -> bool {
+    matches!(action_name, "AXCancel" | "AXShowDefaultUI" | "AXRaise")
+}
+
+/// Perform an AX action using a string attribute name. Fails without sending
+/// once the person stopped the agent, except for [`is_cleanup_action`].
 ///
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn perform_action(element: AXUIElementRef, action_name: &str) -> AXError {
+    if !is_cleanup_action(action_name) && stopped() {
+        return kAXErrorFailure;
+    }
     let action = CFStr::new(action_name);
     AXUIElementPerformAction(element, action.as_concrete_TypeRef())
 }
 
-/// Set an AX attribute to a CFString value.
+/// Set an AX attribute to a CFString value. Fails without writing once the person
+/// stopped the agent, as do the other value writes below.
 ///
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn set_string_attr(element: AXUIElementRef, attr_name: &str, value: &str) -> AXError {
+    if stopped() {
+        return kAXErrorFailure;
+    }
     let attr = CFStr::new(attr_name);
     let cf_value = CFStr::new(value);
     AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), cf_value.as_CFTypeRef())
@@ -889,6 +909,9 @@ pub unsafe fn set_string_attr(element: AXUIElementRef, attr_name: &str, value: &
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn set_number_attr(element: AXUIElementRef, attr_name: &str, value: f64) -> AXError {
+    if stopped() {
+        return kAXErrorFailure;
+    }
     use core_foundation::number::CFNumber;
     let attr = CFStr::new(attr_name);
     let cf_value = CFNumber::from(value);
@@ -953,6 +976,9 @@ pub unsafe fn set_range_attr(
     location: isize,
     length: isize,
 ) -> AXError {
+    if stopped() {
+        return kAXErrorFailure;
+    }
     let attr = CFStr::new(attr_name);
     let range = CFRangeValue { location, length };
     let value = AXValueCreate(
@@ -1657,6 +1683,16 @@ mod tests {
 
     use crate::windows::WindowSpaceView;
     use core_foundation::{boolean::CFBoolean, number::CFNumber};
+
+    #[test]
+    fn only_cleanup_actions_outlive_a_stop() {
+        for action in ["AXCancel", "AXShowDefaultUI", "AXRaise"] {
+            assert!(is_cleanup_action(action), "{action}");
+        }
+        for action in ["AXPress", "AXConfirm", "AXOpen", "AXShowMenu"] {
+            assert!(!is_cleanup_action(action), "{action}");
+        }
+    }
 
     /// A fake AX element: (AXRole, `_AXUIElementGetWindow`).
     type Fake = (&'static str, Option<u32>);

@@ -157,6 +157,15 @@ impl LocalRuntime for FakeRuntime {
             endpoints: self.endpoints(name).await?,
         })
     }
+    async fn fork(&self, source: &str, new_name: &str) -> Result<(), RuntimeError> {
+        let known = self.checkpoints.lock().unwrap().contains(source)
+            || self.running.lock().unwrap().contains_key(source);
+        if !known {
+            return Err(RuntimeError::NotFound(source.into()));
+        }
+        self.running.lock().unwrap().insert(new_name.into(), false);
+        Ok(())
+    }
     async fn checkpoint(&self, name: &str, checkpoint: &str) -> Result<(), RuntimeError> {
         if !self.running.lock().unwrap().contains_key(name) {
             return Err(RuntimeError::NotFound(name.into()));
@@ -2889,6 +2898,7 @@ async fn a_space_from_a_checkpoint_refuses_what_cannot_apply() {
             command: Some(vec!["true".into()]),
             env: [("A".to_string(), "1".to_string())].into(),
             gpu: Some("auto".into()),
+            labels: [("cua-ci".to_string(), "mac".to_string())].into(),
             ..Default::default()
         })
         .await
@@ -2896,9 +2906,29 @@ async fn a_space_from_a_checkpoint_refuses_what_cannot_apply() {
     assert_eq!(e.tag(), "invalid_argument", "{e}");
     assert!(
         e.to_string()
-            .contains("so it takes no command, environment variables, GPU"),
+            .ends_with("so it takes no command, environment variables, GPU"),
         "{e}"
     );
+    assert!(!e.to_string().contains("labels"), "{e}");
+
+    // Invalid labels are still refused (via `create` and directly).
+    for opts in [
+        cua_spaces::SpaceCreate {
+            image: Some("checkpoint:world".into()),
+            labels: [("".to_string(), "v".to_string())].into(),
+            ..Default::default()
+        },
+        cua_spaces::SpaceCreate {
+            image: Some("checkpoint:world".into()),
+            labels: [("k".to_string(), "".to_string())].into(),
+            ..Default::default()
+        },
+    ] {
+        let e = spaces.create(opts.clone()).await.unwrap_err();
+        assert_eq!(e.tag(), "invalid_argument", "{e}");
+        let e = spaces.create_from_checkpoint(opts).await.unwrap_err();
+        assert_eq!(e.tag(), "invalid_argument", "{e}");
+    }
 
     let e = spaces
         .create(cua_spaces::SpaceCreate {
@@ -2909,6 +2939,79 @@ async fn a_space_from_a_checkpoint_refuses_what_cannot_apply() {
         .await
         .unwrap_err();
     assert_eq!(e.tag(), "invalid_argument", "{e}");
+}
+
+/// Host-side labels (such as CI pool ownership labels) are accepted on a
+/// `checkpoint:<name>` create, persisted in `space-meta.json`, returned on the
+/// created Space, and visible on subsequent listings, including `cua.relay=off`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_from_a_checkpoint_keeps_host_side_labels() {
+    let f = fixture(HostProfile::Spare).await;
+    f.rt.running.lock().unwrap().insert("src".into(), true);
+    f.spaces
+        .sandboxes()
+        .state()
+        .save(&cua_sandbox_core::SandboxState::Local(
+            cua_sandbox_core::LocalState {
+                name: "src".into(),
+                runtime_type: "fake".into(),
+                host: "127.0.0.1".into(),
+                api_port: f.env.addr.port(),
+                status: "running".into(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    f.spaces
+        .sandboxes()
+        .checkpoint("src", "gold")
+        .await
+        .unwrap();
+
+    // Even if a Space happens to share the checkpoint name, explicit labels on
+    // the fork create are the ones persisted on the new Space.
+    f.spaces
+        .registry()
+        .update_meta("local:gold", |m| {
+            m.labels.insert("stale".into(), "yes".into());
+        })
+        .unwrap();
+
+    let want: std::collections::BTreeMap<String, String> = [
+        ("cua-ci", "mac-pool"),
+        ("cua-ci-slot", "slot-1"),
+        ("cua.relay", "off"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+
+    let info = f
+        .spaces
+        .create(cua_spaces::SpaceCreate {
+            image: Some("checkpoint:gold".into()),
+            name: Some("cua-mac-pool-slot1".into()),
+            on: Some(cua_sandbox_core::placement::On::Local),
+            labels: want.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .ready()
+        .unwrap();
+    assert_eq!(info.labels, want);
+
+    let listed = f
+        .spaces
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == info.id)
+        .expect("fork listed");
+    assert_eq!(listed.labels, want);
+    let meta = f.spaces.registry().meta(&info.id).expect("meta saved");
+    assert_eq!(meta.labels, want);
+    assert_eq!(meta.relay, cua_spaces::registry::RelaySetting::Off);
 }
 
 /// `on_host` with no outbound network, the Space's driver brought online on

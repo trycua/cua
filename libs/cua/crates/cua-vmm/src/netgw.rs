@@ -358,23 +358,71 @@ fn gateway_pid(dir: &Path) -> Option<i32> {
     (pid > 1).then_some(pid)
 }
 
-/// Whether process `pid` is a `cua-netgw` (a stale pid file must never make
-/// us signal a process that reused the number).
+/// Whether `args` is a `cua-netgw` invocation whose `-config` points at `config`
+/// (as a whole token, so prefix/suffix collisions cannot match).
+#[cfg(any(unix, test))]
+fn args_match_config(args: &str, config: &str) -> bool {
+    if config.is_empty() || !args.contains("cua-netgw") {
+        return false;
+    }
+    let bytes = args.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = args[start..].find(config) {
+        let idx = start + rel;
+        let end = idx + config.len();
+        let left_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace() || bytes[idx - 1] == b'=';
+        let right_ok = end == bytes.len() || bytes[end].is_ascii_whitespace();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Whether process `pid` is a live (non-zombie) `cua-netgw` started with the
+/// [`CONFIG_FILE`] in `dir` (a stale pid file or recycled pid must never
+/// signal an unrelated process or another VM's gateway).
 #[cfg(unix)]
-fn is_gateway_pid(pid: i32) -> bool {
-    std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
+fn is_gateway_pid_for(pid: i32, dir: &Path) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "stat=,args="])
+        .stderr(std::process::Stdio::null())
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("cua-netgw"))
-        .unwrap_or(false)
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let line = line.trim_start();
+    let Some(split) = line.find(char::is_whitespace) else {
+        return false;
+    };
+    let (stat, rest) = line.split_at(split);
+    if stat.starts_with('Z') {
+        return false;
+    }
+    let args = rest.trim();
+    let cfg = dir.join(CONFIG_FILE);
+    args_match_config(args, &cfg.to_string_lossy())
+        || dir
+            .canonicalize()
+            .ok()
+            .is_some_and(|c| args_match_config(args, &c.join(CONFIG_FILE).to_string_lossy()))
 }
 
 /// Whether the gateway of the VM in `dir` is running: its pid file names a
-/// live `cua-netgw`. Always true where gateways are not signalled (Windows).
+/// live `cua-netgw` for `dir`'s config. Always true where gateways are not
+/// signalled (Windows).
 pub fn gateway_running(dir: &Path) -> bool {
     #[cfg(unix)]
     {
-        gateway_pid(dir).is_some_and(is_gateway_pid)
+        gateway_pid(dir).is_some_and(|pid| is_gateway_pid_for(pid, dir))
     }
     #[cfg(not(unix))]
     {
@@ -383,11 +431,58 @@ pub fn gateway_running(dir: &Path) -> bool {
     }
 }
 
+/// Stops the gateway of the VM in `dir`, if one runs, and waits (up to 2 s
+/// after SIGTERM, then SIGKILL) until it has exited before removing
+/// [`PID_FILE`]. Only the verified `cua-netgw` for `dir`'s [`CONFIG_FILE`]
+/// (never pid `<= 1` or a process group) is signalled.
+pub async fn stop(dir: &Path) {
+    #[cfg(unix)]
+    {
+        let pid_file = dir.join(PID_FILE);
+        let Some(pid) = gateway_pid(dir) else {
+            let _ = std::fs::remove_file(&pid_file);
+            return;
+        };
+        if !is_gateway_pid_for(pid, dir) {
+            let _ = std::fs::remove_file(&pid_file);
+            return;
+        }
+        // SAFETY: kill(2) targets one verified positive pid (> 1) with SIGTERM.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        for _ in 0..100 {
+            if !is_gateway_pid_for(pid, dir) {
+                let _ = std::fs::remove_file(&pid_file);
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if is_gateway_pid_for(pid, dir) {
+            // SAFETY: kill(2) targets the same re-verified positive pid (> 1).
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            for _ in 0..25 {
+                if !is_gateway_pid_for(pid, dir) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
 /// Asks the gateway of the VM in `dir` to read its rules now (SIGHUP). Best
 /// effort: no gateway, or one already gone, is fine.
 fn reload(dir: &Path) {
     #[cfg(unix)]
-    if let Some(pid) = gateway_pid(dir).filter(|p| is_gateway_pid(*p)) {
+    if let Some(pid) = gateway_pid(dir).filter(|p| is_gateway_pid_for(*p, dir)) {
         // SAFETY: kill(2) with a pid and SIGHUP touches no memory of ours.
         unsafe {
             libc::kill(pid, libc::SIGHUP);
@@ -629,5 +724,108 @@ mod tests {
                 home.join("bin").join(BIN),
             ]
         );
+    }
+
+    #[test]
+    fn args_match_config_requires_gateway_and_exact_config_token() {
+        let cfg = "/tmp/vm-a/netgw.json";
+        assert!(args_match_config(
+            "/usr/bin/cua-netgw -config /tmp/vm-a/netgw.json",
+            cfg
+        ));
+        assert!(args_match_config(
+            "/usr/bin/cua-netgw -config=/tmp/vm-a/netgw.json",
+            cfg
+        ));
+        assert!(args_match_config(
+            "/usr/bin/cua-netgw -config /tmp/vm-a/netgw.json -v",
+            cfg
+        ));
+        assert!(args_match_config(
+            "/usr/bin/cua-netgw -config /tmp/my vm/netgw.json",
+            "/tmp/my vm/netgw.json"
+        ));
+        assert!(!args_match_config("/bin/sleep 30", cfg));
+        assert!(!args_match_config(
+            "/usr/bin/cua-netgw -config /tmp/vm-ab/netgw.json",
+            cfg
+        ));
+        assert!(!args_match_config(
+            "/usr/bin/cua-netgw -config /tmp/vm-a/netgw.json.bak",
+            cfg
+        ));
+        assert!(!args_match_config(
+            "/usr/bin/cua-netgw -config /tmp/vm-a/netgw.json",
+            ""
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_ends_only_the_gateway_for_its_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("cua-netgw");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\ntrap 'exit 0' TERM INT\necho $$ > netgw.pid\ni=0\nwhile [ \"$i\" -lt 600 ]; do i=$((i + 1)); sleep 0.05; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir_a = root.path().join("vm-a");
+        let dir_b = root.path().join("vm-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join(CONFIG_FILE), "{}").unwrap();
+        std::fs::write(dir_b.join(CONFIG_FILE), "{}").unwrap();
+
+        let pid_a = start(&bin, &dir_a, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        let pid_b = start(&bin, &dir_b, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_ne!(pid_a, pid_b);
+        assert!(gateway_running(&dir_a));
+        assert!(gateway_running(&dir_b));
+
+        // Pointing a third dir's pid file at vm-b's gateway must not stop vm-b.
+        let dir_c = root.path().join("vm-c");
+        std::fs::create_dir_all(&dir_c).unwrap();
+        std::fs::write(dir_c.join(PID_FILE), format!("{pid_b}\n")).unwrap();
+        stop(&dir_c).await;
+        assert!(!dir_c.join(PID_FILE).exists());
+        assert!(gateway_running(&dir_b));
+
+        // Invalid / protected pids are cleared without signalling.
+        for bad in ["0", "1", "-1", "bogus"] {
+            std::fs::write(dir_c.join(PID_FILE), bad).unwrap();
+            stop(&dir_c).await;
+            assert!(!dir_c.join(PID_FILE).exists());
+        }
+
+        // Unrelated process in pid file is never signalled.
+        let mut unrelated = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::fs::write(dir_c.join(PID_FILE), format!("{}\n", unrelated.id())).unwrap();
+        stop(&dir_c).await;
+        assert!(!dir_c.join(PID_FILE).exists());
+        assert!(unrelated.try_wait().unwrap().is_none());
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+
+        // Stopping vm-a terminates only vm-a's gateway and removes its pid file.
+        stop(&dir_a).await;
+        assert!(!gateway_running(&dir_a));
+        assert!(!dir_a.join(PID_FILE).exists());
+        assert!(gateway_running(&dir_b));
+
+        stop(&dir_b).await;
+        assert!(!gateway_running(&dir_b));
+        assert!(!dir_b.join(PID_FILE).exists());
     }
 }

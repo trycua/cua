@@ -1246,11 +1246,23 @@ impl Runtime {
                 "checkpoints are for local sandboxes ({key} is not one)"
             )));
         }
-        Ok(self
+        let state_name = Self::state_name(&key);
+        let snap = || match self.inner.sandboxes.state().load(&state_name)? {
+            cua_sandbox_core::SandboxState::Local(l) => {
+                Some((l.status, l.host, l.api_port, l.exposed_ports))
+            }
+            _ => None,
+        };
+        let before = snap();
+        let res = self
             .inner
             .sandboxes
-            .checkpoint_with(&Self::state_name(&key), checkpoint, pin)
-            .await?)
+            .checkpoint_with(&state_name, checkpoint, pin)
+            .await;
+        if snap() != before {
+            self.refresh_handle(&key).await;
+        }
+        Ok(res?)
     }
 
     /// Creates and starts `new_name` from a local sandbox or a checkpoint.

@@ -592,6 +592,8 @@ impl Drop for CloneGuard {
                     _ => tokio::time::sleep(Duration::from_millis(250)).await,
                 }
             }
+            crate::netgw::stop(&dir).await;
+            let _ = std::fs::remove_dir_all(gateway_run_dir(&dir));
             OwnedVms::default().forget(&name);
             let _ = std::fs::remove_dir_all(dir);
         });
@@ -1285,15 +1287,26 @@ impl LumeRuntime {
         guest
     }
 
+    /// Stops any running network gateway for VM `name` and removes its
+    /// per-run `gateway.json` and socket directory.
+    async fn stop_gateway(&self, name: &str) {
+        let dir = self.cfg.root.join(name);
+        crate::netgw::stop(&dir).await;
+        let _ = std::fs::remove_file(self.gateway_file(name));
+        let _ = std::fs::remove_dir_all(gateway_run_dir(&dir));
+    }
+
     /// Starts the gateway of VM `name` for one run and returns its
     /// `gateway:<socket>` network, when the VM's network is protected
     /// ([`Self::keep_network`]); `None` for a VM on Apple's NAT. The gateway
     /// enforces the VM's compiled settings, hands the guest a fixed address
     /// by DHCP, and forwards the VM's published ports (and SSH) from the
-    /// host's loopback; it ends when the VM disconnects.
+    /// host's loopback. Because `vfkit` uses a connectionless `unixgram`
+    /// socket, any previous gateway for `name` is stopped before starting a
+    /// new one so a duplicate process cannot remain behind.
     async fn gateway_network(&self, name: &str) -> Result<Option<String>> {
         let Some(settings) = self.kept_network(name) else {
-            let _ = std::fs::remove_file(self.gateway_file(name));
+            self.stop_gateway(name).await;
             return Ok(None);
         };
         let vm = self
@@ -1315,6 +1328,9 @@ impl LumeRuntime {
         let bin = crate::netgw::bin().ok_or_else(crate::netgw::missing)?;
         let dir = self.cfg.root.join(name);
         std::fs::create_dir_all(&dir)?;
+        // Stop any gateway left from an earlier run and wait for it to exit
+        // before replacing its socket directory, config, and pid file.
+        self.stop_gateway(name).await;
         let (rules, domains) = crate::network::compile_named(
             &settings,
             &gateway_context(),
@@ -1378,7 +1394,10 @@ impl LumeRuntime {
             network: format!("gateway:{}", sock.display()),
             ports,
         };
-        std::fs::write(self.gateway_file(name), serde_json::to_vec_pretty(&gw)?)?;
+        if let Err(e) = std::fs::write(self.gateway_file(name), serde_json::to_vec_pretty(&gw)?) {
+            self.stop_gateway(name).await;
+            return Err(e.into());
+        }
         Ok(Some(gw.network))
     }
 
@@ -1470,7 +1489,11 @@ impl LumeRuntime {
             args.push("--network".into());
             args.push(network);
         }
-        cli_run(&lume, &args).await
+        if let Err(e) = cli_run(&lume, &args).await {
+            self.stop_gateway(name).await;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// The macOS setup share: a read-only host directory mounted in the guest
@@ -2377,9 +2400,7 @@ impl LumeRuntime {
                             .await?
                     }
                     None => {
-                        let run = self.protected_run(&spec.name, Some(spec)).await?;
-                        self.before_macos_boot(&spec.name).await?;
-                        self.client.run(&spec.name, &run).await?;
+                        self.launch_macos(&spec.name, Some(spec), true).await?;
                         if resumes_state {
                             self.wait_restored(&spec.name).await;
                         }
@@ -2424,10 +2445,11 @@ impl LumeRuntime {
                     crate::progress::report(crate::progress::Progress::phase(
                         crate::progress::Phase::Booting,
                     ));
-                    self.client
-                        .run(&spec.name, &run)
-                        .await
-                        .inspect_err(|_| made.done())?;
+                    if let Err(e) = self.client.run(&spec.name, &run).await {
+                        self.stop_gateway(&spec.name).await;
+                        made.done();
+                        return Err(e);
+                    }
                     made.done();
                     self.wait_restored(&spec.name).await;
                     tracing::info!(vm = %spec.name, warm = %warm, "resumed a new Space from the image's warm state");
@@ -2464,6 +2486,9 @@ impl LumeRuntime {
                 if spec.gpu.is_some() {
                     self.gpu().enable(&spec.name).inspect_err(|_| made.done())?;
                 }
+                self.before_macos_boot(&spec.name)
+                    .await
+                    .inspect_err(|_| made.done())?;
                 let run = self
                     .protected_run(&spec.name, Some(spec))
                     .await
@@ -2471,13 +2496,11 @@ impl LumeRuntime {
                 crate::progress::report(crate::progress::Progress::phase(
                     crate::progress::Phase::Booting,
                 ));
-                self.before_macos_boot(&spec.name)
-                    .await
-                    .inspect_err(|_| made.done())?;
-                self.client
-                    .run(&spec.name, &run)
-                    .await
-                    .inspect_err(|_| made.done())?;
+                if let Err(e) = self.client.run(&spec.name, &run).await {
+                    self.stop_gateway(&spec.name).await;
+                    made.done();
+                    return Err(e);
+                }
                 made.done();
                 macos_booted = true;
             }
@@ -2664,11 +2687,15 @@ impl LumeRuntime {
 
     async fn stop_vm(&self, name: &str) -> Result<()> {
         self.ensure_serving().await?;
-        match self.client.get(name).await? {
-            None => Err(VmmError::NotFound(name.into())),
+        let res = match self.client.get(name).await? {
+            None => return Err(VmmError::NotFound(name.into())),
             Some(vm) if vm.status == "stopped" => Ok(()),
             Some(_) => self.client.stop(name).await,
+        };
+        if res.is_ok() {
+            self.stop_gateway(name).await;
         }
+        res
     }
 
     /// Deletes `name`, which this start created and failed to bring up
@@ -2830,15 +2857,165 @@ impl LumeRuntime {
         Ok(())
     }
 
+    /// Checks boot preconditions (when `check_boot`), starts the VM's network
+    /// gateway (stopping any prior one first), and asks Lume to run `name`.
+    /// A failed `run` request stops the newly started gateway before returning.
+    async fn launch_macos(
+        &self,
+        name: &str,
+        spec: Option<&StartSpec>,
+        check_boot: bool,
+    ) -> Result<()> {
+        if check_boot {
+            self.before_macos_boot(name).await?;
+        }
+        let run = self.protected_run(name, spec).await?;
+        if let Err(e) = self.client.run(name, &run).await {
+            self.stop_gateway(name).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Waits (bounded) until Lume reports `name` as `stopped` (for example,
+    /// after `suspend` while the previous `VM.run` task finishes releasing its
+    /// config lock).
+    async fn wait_stopped(&self, name: &str, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            match self.client.get(name).await {
+                Ok(Some(vm)) if vm.status != "stopped" => {}
+                _ => return,
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// After `POST /lume/vms/:name/run` (which `lume serve` accepts with HTTP
+    /// 202 and executes asynchronously), waits until Lume reports `name` as
+    /// `running` (and, when `expect_restore`, until its saved state has been
+    /// consumed). Fails if the VM stops while starting or stays `stopped` past
+    /// `never_ran_after`.
+    async fn wait_started(
+        &self,
+        name: &str,
+        expect_restore: bool,
+        never_ran_after: Duration,
+        timeout: Duration,
+    ) -> Result<VmDetails> {
+        let start = tokio::time::Instant::now();
+        let deadline = start + timeout;
+        let mut saw_active = false;
+        loop {
+            match self.client.get(name).await? {
+                Some(vm) => match vm.status.as_str() {
+                    "running" => {
+                        saw_active = true;
+                        if !expect_restore || !vm.saved_state {
+                            return Ok(vm);
+                        }
+                    }
+                    "starting" | "provisioning" => {
+                        saw_active = true;
+                    }
+                    "stopped" => {
+                        if saw_active {
+                            return Err(VmmError::other(format!(
+                                "lume VM '{name}' stopped while resuming{}",
+                                self.run_log_tail(name)
+                            )));
+                        }
+                        if start.elapsed() >= never_ran_after {
+                            return Err(VmmError::other(format!(
+                                "lume VM '{name}' did not resume ({}s after `lume run`){}",
+                                never_ran_after.as_secs(),
+                                self.run_log_tail(name)
+                            )));
+                        }
+                    }
+                    _ => {}
+                },
+                None => return Err(VmmError::NotFound(name.into())),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(VmmError::Timeout {
+                    name: name.into(),
+                    secs: timeout.as_secs(),
+                    detail: format!(
+                        "lume VM '{name}' did not finish resuming{}",
+                        self.run_log_tail(name)
+                    ),
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Restarts (or resumes from saved state) `name` after a checkpoint clone
+    /// and verifies Lume actually brought it back to `running`. When restoring
+    /// a saved state and the first async `run` leaves the VM `stopped` with its
+    /// saved state intact (the previous `VM.run` task had not yet released its
+    /// `config.json` lock when `suspend` returned), retries once after stopping
+    /// the gateway.
+    async fn restart_macos_after_checkpoint(&self, name: &str, expect_restore: bool) -> Result<()> {
+        let attempts = if expect_restore { 2 } else { 1 };
+        let timeout = self.cfg.ip_timeout.min(Duration::from_secs(180));
+        for attempt in 0..attempts {
+            self.launch_macos(name, None, true).await?;
+            let grace = if expect_restore && attempt == 0 {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(45)
+            };
+            let never_ran_after = self.cfg.ip_timeout.min(grace);
+            match self
+                .wait_started(name, expect_restore, never_ran_after, timeout)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    self.stop_gateway(name).await;
+                    let can_retry = attempt + 1 < attempts
+                        && expect_restore
+                        && self
+                            .client
+                            .get(name)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|vm| vm.status == "stopped" && vm.saved_state);
+                    if can_retry {
+                        tracing::debug!(
+                            vm = name,
+                            error = %e,
+                            "retrying resume after checkpoint while saved state is still present"
+                        );
+                        tokio::time::sleep(Duration::from_millis(500).min(self.cfg.ip_timeout / 4))
+                            .await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        unreachable!("attempts is always 1 or 2")
+    }
+
     /// After `lume run` of a VM with a saved state: waits (bounded) until
     /// Lume has restored it, which it reports by dropping the state (or
     /// booting instead, when the state did not restore). Until then the
     /// guest is paused, so probes against it would only time out.
     async fn wait_restored(&self, name: &str) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(180);
+        let start_grace = self.cfg.ip_timeout.min(Duration::from_secs(5));
+        let mut saw_active = false;
         while tokio::time::Instant::now() < deadline {
             match self.client.get(name).await {
-                Ok(Some(vm)) if vm.saved_state && vm.status != "stopped" => {}
+                Ok(Some(vm)) if vm.saved_state && vm.status != "stopped" => {
+                    saw_active = true;
+                }
+                Ok(Some(vm)) if vm.saved_state && !saw_active && start.elapsed() < start_grace => {}
                 _ => return,
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2849,24 +3026,39 @@ impl LumeRuntime {
     /// memory: Lume saves its state and stops it (`suspend`), the state is
     /// cloned with the disk (copy-on-write) into `checkpoint`, and `name`
     /// resumes from its own state. `name` keeps running whatever happens
-    /// after the save: it is resumed even when the clone fails.
-    /// [`VmmError::Unsupported`] (nothing done) from a Lume without saved
-    /// states.
+    /// after the save: it is resumed even when the clone fails. If the resume
+    /// itself fails, the new gateway is stopped and the unrecorded clone is
+    /// removed. [`VmmError::Unsupported`] (nothing done) from a Lume without
+    /// saved states.
     async fn checkpoint_running(&self, name: &str, checkpoint: &str) -> Result<CheckpointInfo> {
         if self.client.get(checkpoint).await?.is_some() {
             return Err(VmmError::AlreadyExists(checkpoint.into()));
         }
         let started = std::time::Instant::now();
         self.client.suspend(name).await?;
+        self.stop_gateway(name).await;
+        self.wait_stopped(name, self.cfg.ip_timeout.min(Duration::from_secs(15)))
+            .await;
         let saved = started.elapsed();
         let cloned = self.client.clone_vm_with_state(name, checkpoint).await;
         if cloned.is_ok() {
             OwnedVms::default().mark(checkpoint, OwnedKind::Checkpoint, Some(name));
         }
-        let run = self.protected_run(name, None).await?;
-        self.before_macos_boot(name).await?;
-        self.client.run(name, &run).await?;
+        let resumed = self.restart_macos_after_checkpoint(name, true).await;
+        if let Err(ref e) = resumed {
+            if cloned.is_ok() {
+                let _ = self.delete_checkpoint(checkpoint).await;
+            } else {
+                tracing::warn!(
+                    vm = name,
+                    checkpoint,
+                    error = %e,
+                    "could not resume VM after failed checkpoint clone"
+                );
+            }
+        }
         cloned?;
+        resumed?;
         tracing::info!(
             vm = name,
             checkpoint,
@@ -2956,7 +3148,11 @@ impl Runtime for LumeRuntime {
         if vm.status == "running" && self.linux_state(name).is_none() {
             match self.client.suspend(name).await {
                 Err(VmmError::Unsupported { .. }) => {}
-                other => return other,
+                Ok(()) => {
+                    self.stop_gateway(name).await;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
         }
         self.stop(name).await
@@ -2981,9 +3177,7 @@ impl Runtime for LumeRuntime {
                         .await?
                 }
                 None => {
-                    let run = self.protected_run(name, None).await?;
-                    self.before_macos_boot(name).await?;
-                    self.client.run(name, &run).await?;
+                    self.launch_macos(name, None, true).await?;
                     if vm.saved_state {
                         self.wait_restored(name).await;
                     }
@@ -3123,22 +3317,33 @@ impl Runtime for LumeRuntime {
         }
         if was_running {
             self.client.stop(name).await?;
+            self.stop_gateway(name).await;
+            self.wait_stopped(name, self.cfg.ip_timeout.min(Duration::from_secs(15)))
+                .await;
         }
         let res = self.fork(name, checkpoint).await;
         if was_running {
-            match self.linux_state(name) {
-                Some((disk, seed)) => {
-                    self.run_linux_detached(name, &disk, seed.as_deref())
-                        .await?
-                }
-                None => {
-                    let run = self.protected_run(name, None).await?;
-                    self.before_macos_boot(name).await?;
-                    self.client.run(name, &run).await?
+            let restarted = match self.linux_state(name) {
+                Some((disk, seed)) => self.run_linux_detached(name, &disk, seed.as_deref()).await,
+                None => self.restart_macos_after_checkpoint(name, false).await,
+            };
+            if let Err(ref e) = restarted {
+                if res.is_ok() {
+                    let _ = self.delete_checkpoint(checkpoint).await;
+                } else {
+                    tracing::warn!(
+                        vm = name,
+                        checkpoint,
+                        error = %e,
+                        "could not restart VM after failed checkpoint clone"
+                    );
                 }
             }
+            res?;
+            restarted?;
+        } else {
+            res?;
         }
-        res?;
         Ok(CheckpointInfo::now(
             checkpoint,
             BackendKind::Lume,
@@ -3192,6 +3397,7 @@ impl Runtime for LumeRuntime {
         let Some(vm) = self.client.get(name).await? else {
             // A create cut off before Lume had the VM may have left cua's
             // own state for it.
+            self.stop_gateway(name).await;
             if dir.exists() {
                 std::fs::remove_dir_all(&dir)?;
                 self.forget_gpu(name);
@@ -3201,6 +3407,7 @@ impl Runtime for LumeRuntime {
         if vm.status == "running" {
             let _ = self.client.stop_for_delete(name).await;
         }
+        self.stop_gateway(name).await;
         self.client.delete(name).await?;
         OwnedVms::default().forget(name);
         if dir.exists() {

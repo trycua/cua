@@ -50,6 +50,9 @@ struct FakeRuntime {
     egress: Mutex<BTreeMap<String, cua_vmm::egress::EgressPolicy>>,
     /// Checkpoints taken.
     checkpoints: Mutex<std::collections::BTreeSet<String>>,
+    /// Run `cua_vmm::cloudinit::check_guest_support` before accepting a start,
+    /// mirroring QEMU's preboot guard.
+    check_guest_support: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -60,6 +63,30 @@ impl LocalRuntime for FakeRuntime {
     async fn start(&self, spec: &LocalStartSpec) -> Result<LocalInstance, RuntimeError> {
         if let Some(e) = self.fail.lock().unwrap().clone() {
             return Err(RuntimeError::Other(e));
+        }
+        if self
+            .check_guest_support
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let os = match spec.os.to_ascii_lowercase().as_str() {
+                "windows" => cua_vmm::types::GuestOs::Windows,
+                "macos" | "darwin" => cua_vmm::types::GuestOs::Macos,
+                _ => cua_vmm::types::GuestOs::Linux,
+            };
+            let mut vmm =
+                cua_vmm::types::StartSpec::new(&spec.name, cua_vmm::types::ImageSource::Existing)
+                    .os(os);
+            vmm.env = spec.env.clone();
+            vmm.command = spec.command.clone();
+            if let Err(e) = cua_vmm::cloudinit::check_guest_support(&vmm) {
+                return Err(match e {
+                    cua_vmm::VmmError::Unsupported { backend, op } => RuntimeError::Unsupported {
+                        backend: backend.to_string(),
+                        op: op.to_string(),
+                    },
+                    other => RuntimeError::Other(other.to_string()),
+                });
+            }
         }
         let pull = *self.pull_bytes.lock().unwrap();
         if let Some(total) = pull {
@@ -273,6 +300,7 @@ async fn runtime_fixture(
         pull_bytes: Mutex::default(),
         egress: Mutex::default(),
         checkpoints: Mutex::default(),
+        check_guest_support: Default::default(),
     });
     let spaces = Spaces::builder()
         .home(&home)
@@ -3060,6 +3088,103 @@ async fn the_host_applies_the_requested_env() {
     assert_ne!(
         started.env.get(cua_mesh::policy::ENV).map(String::as_str),
         Some("hijack")
+    );
+}
+
+/// Relay-backed host creates inject `CUA_MESH` via `provided_space_env()`.
+/// QEMU's preboot guard must accept a Windows VM create with no caller env
+/// vars (both alias and full OCI ref, under `qemu` and `auto`) while still
+/// refusing explicit caller workload env vars before boot.
+#[tokio::test]
+async fn relay_windows_vm_create_allows_mesh_env_and_refuses_user_env() {
+    // Directly compose `provided_space_env()` with a `windows:2022` QEMU spec
+    // so this path runs on every host OS and architecture.
+    let mut direct_spec = cua_vmm::types::StartSpec::new(
+        "win-2022",
+        cua_vmm::types::ImageSource::oci("ghcr.io/trycua/windows:2022"),
+    )
+    .os(cua_vmm::types::GuestOs::Windows);
+    direct_spec
+        .env
+        .insert(cua_vmm::cloudinit::ENV_TOKEN_VAR.into(), "tok".into());
+    direct_spec
+        .env
+        .extend(cua_spaces::mesh::provided_space_env());
+    assert!(
+        cua_vmm::cloudinit::seed_for_spec("win-2022", &direct_spec)
+            .unwrap()
+            .is_none()
+    );
+    direct_spec.env.insert("API_KEY".into(), "s3cret".into());
+    let err = cua_vmm::cloudinit::check_guest_support(&direct_spec).unwrap_err();
+    assert!(
+        matches!(err, cua_vmm::VmmError::Unsupported { backend: "vm", op } if op.contains("environment variables")),
+        "{err}"
+    );
+
+    let f = fixture(HostProfile::Spare).await;
+    f.rt.check_guest_support
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // macOS refuses local x64-only `windows:2022` before reaching the runtime;
+    // use `windows:11` there and `windows:2022` everywhere else.
+    let (alias, full_ref) = if cfg!(target_os = "macos") {
+        ("windows:11", "ghcr.io/trycua/windows:11")
+    } else {
+        ("windows:2022", "ghcr.io/trycua/windows:2022")
+    };
+    for (idx, (image, runtime)) in [(alias, "qemu"), (alias, "auto"), (full_ref, "qemu")]
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("space-win0000{idx}");
+        let attach = f.register("ada-token", &id).await;
+        let space = f
+            .server
+            .create(
+                &ada(),
+                pb::CreateHostSpaceRequest {
+                    image: image.into(),
+                    kind: "vm".into(),
+                    runtime: runtime.into(),
+                    attach: Some(attach),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{image} ({runtime}) failed: {e}"));
+        let started = f.rt.started.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(started.os, "windows", "{image} ({runtime})");
+        assert!(started.env.contains_key(cua_vmm::cloudinit::ENV_TOKEN_VAR));
+        assert!(started.env.contains_key(cua_mesh::policy::ENV));
+        f.server.delete(&ada(), &space.relay_machine).await.unwrap();
+    }
+
+    let started_before = f.rt.started.lock().unwrap().len();
+    let attach = f.register("ada-token", "space-win00099").await;
+    let err = f
+        .server
+        .create(
+            &ada(),
+            pb::CreateHostSpaceRequest {
+                image: alias.into(),
+                kind: "vm".into(),
+                runtime: "qemu".into(),
+                attach: Some(attach),
+                env: [("API_KEY".to_string(), "s3cret".to_string())].into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("environment variables on a non-Linux VM guest"),
+        "{err}"
+    );
+    assert_eq!(
+        f.rt.started.lock().unwrap().len(),
+        started_before,
+        "explicit user env must be refused before start"
     );
 }
 

@@ -677,18 +677,27 @@ mod tests {
         let runtime = dir.path();
         let _display = UnixListener::bind(runtime.join("wayland-7")).unwrap();
         let _decoy = UnixListener::bind(runtime.join("niri.wayland-7.0.sock")).unwrap();
-        let run = |expected: &str, explicit: Option<&str>| {
+        let run = |expected: &str, explicit: Option<&str>, extra: &[(&str, &str)]| {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
-                .args(["--exact", std::thread::current().name().unwrap()])
+                .args([
+                    "--exact",
+                    "wayland::niri::ipc::tests::niri_socket_discovery_and_window_enumeration",
+                ])
                 .env_clear()
                 .env("HOME", runtime)
                 .env("CUA_TEST_NIRI_EXPECTED", expected)
                 .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
                 .env("WAYLAND_DISPLAY", "wayland-7")
                 .env("XDG_RUNTIME_DIR", runtime);
+            if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
+                child.env("LD_LIBRARY_PATH", ld_library_path);
+            }
             if let Some(name) = explicit {
                 child.env("NIRI_SOCKET", runtime.join(name));
+            }
+            for (key, value) in extra {
+                child.env(key, value);
             }
             let result = child.output().unwrap();
             assert!(result.status.success(), "{result:?}");
@@ -697,29 +706,45 @@ mod tests {
                 "{result:?}"
             );
         };
-        run("other", None);
+        run("other", None, &[]);
         let ipc =
             UnixListener::bind(runtime.join(format!("niri.wayland-7.{}.sock", std::process::id())))
                 .unwrap();
-        run("other", Some("missing.sock"));
+        run("other", Some("missing.sock"), &[]);
 
-        // Let the discovered compositor report an empty scene, then refuse.
+        // Let the discovered compositor report an empty scene, then refuse,
+        // including when a stale Hyprland signature and desktop name are set.
         let server = std::thread::spawn(move || {
-            let mut fake = Fake::default();
-            for stream in ipc.incoming() {
-                let stream = stream.unwrap();
-                // Peer checks connect without sending a request.
-                for request in BufReader::new(&stream).lines() {
-                    let request = request.unwrap();
-                    if fake.requests.contains(&request) {
-                        writeln!(&stream, "{}", json!({"Err":"unavailable"})).unwrap();
-                        return;
+            for _ in 0..2 {
+                let mut fake = Fake::default();
+                for stream in ipc.incoming() {
+                    let stream = stream.unwrap();
+                    let mut refused = false;
+                    // Peer checks connect without sending a request.
+                    for request in BufReader::new(&stream).lines() {
+                        let request = request.unwrap();
+                        if fake.requests.contains(&request) {
+                            writeln!(&stream, "{}", json!({"Err":"unavailable"})).unwrap();
+                            refused = true;
+                            break;
+                        }
+                        writeln!(&stream, "{}", fake.reply(&request)).unwrap();
                     }
-                    writeln!(&stream, "{}", fake.reply(&request)).unwrap();
+                    if refused {
+                        break;
+                    }
                 }
             }
         });
-        run("niri", None);
+        run("niri", None, &[]);
+        run(
+            "niri",
+            None,
+            &[
+                ("HYPRLAND_INSTANCE_SIGNATURE", "stale_sig"),
+                ("XDG_CURRENT_DESKTOP", "Hyprland"),
+            ],
+        );
         server.join().unwrap();
     }
 

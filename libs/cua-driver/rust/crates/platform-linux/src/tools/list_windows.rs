@@ -184,4 +184,42 @@ mod tests {
         ];
         assert_eq!(listed(windows, false, None), vec![(1, None), (2, None)]);
     }
+
+    #[tokio::test]
+    async fn reports_error_when_no_display_is_configured() {
+        const CHILD: &str = "CUA_TEST_LIST_WINDOWS_NO_DISPLAY";
+        if std::env::var_os(CHILD).is_some() {
+            let result = ListWindowsTool.invoke(json!({})).await;
+            assert_eq!(result.is_error, Some(true), "{result:?}");
+            assert!(result.structured_content.is_none());
+            let text = serde_json::to_value(result).unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                text.contains("X11 window enumeration unavailable"),
+                "{text}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "tools::list_windows::tests::reports_error_when_no_display_is_configured",
+            ])
+            .env_clear()
+            .env("HOME", dir.path())
+            .env(CHILD, "1");
+        if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
+            child.env("LD_LIBRARY_PATH", ld_library_path);
+        }
+        let result = child.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+    }
 }

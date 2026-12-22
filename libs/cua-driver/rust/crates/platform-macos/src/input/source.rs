@@ -19,19 +19,24 @@ extern "C" {
     fn CGEventSourceSetUserData(source: CGEventSourceRef, data: i64);
 }
 
+/// Tagged source for posted events. It also turns off the default suppression of
+/// local input after each post, but only for events created from it: routes that
+/// need a NULL source get the tag alone, from [`stamp_agent_event`].
 pub(crate) fn agent_event_source() -> anyhow::Result<CGEventSource> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     // SAFETY: the freshly created source is live and confined to this thread.
     unsafe {
-        // Don't suppress local input for the default 250 ms after each post.
+        // The default is 250 ms.
         CGEventSourceSetLocalEventsSuppressionInterval(source.as_ptr(), 0.0);
         CGEventSourceSetUserData(source.as_ptr(), AGENT_EVENT_SOURCE_USER_DATA);
     }
     Ok(source)
 }
 
-/// Preserve the default combined-session state on paths that require a NULL source.
+/// Tag an event created from a NULL source, which some routes need for its
+/// combined-session state. This sets only the tag: the suppression interval
+/// belongs to the source, so these events keep the system default.
 pub(super) fn stamp_agent_event(event: &CGEvent) {
     event.set_integer_value_field(
         EventField::EVENT_SOURCE_USER_DATA,

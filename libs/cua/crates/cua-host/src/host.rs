@@ -4166,7 +4166,6 @@ mod tests {
 
     #[test]
     fn share_edges_go_into_the_policy_with_owner_only_token_files() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let host = Host::new(dir.path());
         // No host policy: nothing to join with.
@@ -4190,10 +4189,14 @@ mod tests {
         assert!(valid_machine_id(&p.edges[0].machine_id));
         let tf = &p.edges[0].token_file;
         assert_eq!(std::fs::read_to_string(tf).unwrap().trim(), "secret");
-        assert_eq!(
-            std::fs::metadata(tf).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(tf).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         // The token is never in the policy itself.
         assert!(
             !std::fs::read_to_string(host.paths.policy())

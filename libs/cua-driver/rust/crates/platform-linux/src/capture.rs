@@ -3053,7 +3053,6 @@ mod tests {
     }
 }
 
-/// The only path from output pixels to a scoped window observation.
 pub(crate) mod crop {
     //! The only generic path from output pixels to a window. Both observations
     //! must agree, including layout, identity and absence of an obstruction.

@@ -594,7 +594,7 @@ pub(crate) fn compose_frame(
                 image::imageops::FilterType::Lanczos3,
             );
         }
-        let (left, top) = frame.from_layout(output.x, output.y);
+        let (left, top) = frame.layout_to_frame(output.x, output.y);
         image::imageops::replace(&mut canvas, &image, i64::from(left), i64::from(top));
     }
     Ok(canvas)
@@ -1520,7 +1520,7 @@ mod tests {
             (-1920, 0, 3840, 1080)
         );
         assert_eq!(frame.to_layout(1920, 10), (0, 10));
-        assert_eq!(frame.from_layout(-1920, 0), (0, 0));
+        assert_eq!(frame.layout_to_frame(-1920, 0), (0, 0));
         assert_eq!(
             screen_size_from_monitors(vec![monitor_at("A", 0, 0), monitor_at("B", 1920, 0)])
                 .unwrap(),
@@ -1564,8 +1564,8 @@ mod tests {
             (frame.x, frame.y, frame.width, frame.height, frame.scale),
             (0, -1080, 1920, 2160, 1.0)
         );
-        assert_eq!(frame.from_layout(0, -1080), (0, 0));
-        assert_eq!(frame.from_layout(0, 0), (0, 1080));
+        assert_eq!(frame.layout_to_frame(0, -1080), (0, 0));
+        assert_eq!(frame.layout_to_frame(0, 0), (0, 1080));
         assert_eq!(frame.to_layout(960, 540), (960, -540));
         assert_eq!(
             pointer_layout_from_monitors(stacked_outputs()).unwrap(),

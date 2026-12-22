@@ -1867,7 +1867,7 @@ impl Tool for ClickTool {
         // delivery_mode: background (default) = no-focus-steal injection;
         enum PixelClick {
             Direct(ActionTransport),
-            X11(PointerRoute),
+            X11(Box<PointerRoute>),
             NeedsFocus,
             Chromium,
             NoControl,
@@ -1929,7 +1929,7 @@ impl Tool for ClickTool {
                     match crate::atspi::perform_action_at_point_in(
                         pid, xid, xi, yi, real_click_for_focus_roles,
                     ) {
-                        Ok(Some(hit)) => return Ok(PixelClick::X11(PointerRoute::Atspi(hit))),
+                        Ok(Some(hit)) => return Ok(PixelClick::X11(Box::new(PointerRoute::Atspi(hit)))),
                         // A pointer fallback could click twice after a send.
                         Err(error) if crate::atspi::input_may_have_landed(&error) => return Err(error),
                         _ => {}
@@ -1966,7 +1966,7 @@ impl Tool for ClickTool {
                         count,
                         &modifier_refs,
                     )?;
-                    return Ok(PixelClick::X11(PointerRoute::Foreground{menu_open:None}));
+                    return Ok(PixelClick::X11(Box::new(PointerRoute::Foreground{menu_open:None})));
                 }
                 if modifiers_for_task.is_empty() {
                     let route = x11_pixel_click_no_focus_steal(
@@ -1977,11 +1977,11 @@ impl Tool for ClickTool {
                         button,
                         count,
                     )?;
-                    return Ok(PixelClick::X11(route));
+                    return Ok(PixelClick::X11(Box::new(route)));
                 }
                 let modifiers: Vec<_> = modifiers_for_task.iter().map(String::as_str).collect();
                 crate::input::send_click_with_modifiers(xid, xi, yi, count, button, &modifiers)?;
-                Ok(PixelClick::X11(PointerRoute::Synthetic))
+                Ok(PixelClick::X11(Box::new(PointerRoute::Synthetic)))
             };
             if delivery.is_foreground() {
                 plan.x11(

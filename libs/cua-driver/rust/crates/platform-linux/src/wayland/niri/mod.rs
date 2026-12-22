@@ -266,13 +266,7 @@ pub fn output_transforms() -> Result<HashMap<String, u32>> {
 /// Doctor note: `None` without `NIRI_SOCKET`, otherwise whether this process
 /// drives niri, its version and the single-output limit.
 pub fn health_note() -> Option<String> {
-    if crate::session::current()
-        .endpoints
-        .path("NIRI_SOCKET")
-        .is_none()
-    {
-        return None;
-    }
+    crate::session::current().endpoints.path("NIRI_SOCKET")?;
     if !crate::session::native_is(crate::session::Compositor::Niri) {
         return Some(inactive_health(
             probe(None, crate::interaction::operation_deadline(QUERY_TIMEOUT)).0,

@@ -2001,7 +2001,8 @@ impl CursorReadoutRoute {
             // not the desktop frame, so a failed compositor query is an error.
             CursorReadoutRoute::Hyprland => {
                 let position = hyprland::cursor_position().and_then(|(x, y)| {
-                    Ok(hyprland::desktop_frame()?.from_layout(x.round() as i32, y.round() as i32))
+                    Ok(hyprland::desktop_frame()?
+                        .layout_to_frame(x.round() as i32, y.round() as i32))
                 });
                 match position {
                     Ok((x, y)) => Outcome::Done(CursorReadout::Compositor(x, y)),
@@ -2025,7 +2026,7 @@ impl CursorReadoutRoute {
                         ))
                     }
                 };
-                let in_frame = |(x, y): (i32, i32)| frame.from_layout(x, y);
+                let in_frame = |(x, y): (i32, i32)| frame.layout_to_frame(x, y);
                 Outcome::Done(CursorReadout::Unsupported {
                     last_synthetic: last_synth_cursor_pos().map(in_frame),
                 })

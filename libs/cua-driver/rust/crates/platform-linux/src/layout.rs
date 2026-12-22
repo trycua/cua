@@ -375,7 +375,7 @@ mod native {
             (self.x.saturating_add(x), self.y.saturating_add(y))
         }
 
-        pub fn from_layout(&self, x: i32, y: i32) -> (i32, i32) {
+        pub fn layout_to_frame(&self, x: i32, y: i32) -> (i32, i32) {
             (x.saturating_sub(self.x), y.saturating_sub(self.y))
         }
 
@@ -392,7 +392,7 @@ mod native {
         /// geometry (the compositor did not report one) has nothing to move.
         pub fn rebase_windows(&self, windows: &mut [crate::x11::WindowInfo]) {
             for window in windows.iter_mut().filter(|w| w.width > 0 && w.height > 0) {
-                (window.x, window.y) = self.from_layout(window.x, window.y);
+                (window.x, window.y) = self.layout_to_frame(window.x, window.y);
             }
         }
     }
@@ -636,7 +636,7 @@ mod native {
         pub(crate) fn monitors(&self) -> Value {
             Value::Array(self.outputs.iter().map(|output|{
             let rect=&output.rect;
-            let (x,y)=self.frame.from_layout(rect.x,rect.y);
+            let (x,y)=self.frame.layout_to_frame(rect.x,rect.y);
             json!({"name":rect.name, "width":rect.width, "height":rect.height, "scale":output.scale,
                 "powered":output.powered, "frame_x":output.powered.then_some(x), "frame_y":output.powered.then_some(y)})
         }).collect())
@@ -825,7 +825,7 @@ mod native {
                         || ((200..300).contains(&x) && (25..125).contains(&y));
                     assert_eq!(point.is_ok(), visible);
                     if let Ok((lx, ly)) = point {
-                        assert_eq!(snapshot.frame.from_layout(lx, ly), (x, y));
+                        assert_eq!(snapshot.frame.layout_to_frame(lx, ly), (x, y));
                     }
                 }
             }

@@ -806,37 +806,19 @@ impl Tool for LaunchAppTool {
         let mut resolved_pid: u32 = pid;
         let mut app_pid: Option<u32> = None;
 
-        // UWP / packaged-app host-window resolution. `launch_uwp` returns the
-        // real packaged-app pid (e.g. CalculatorApp.exe), but a UWP app's
-        // top-level window — the HWND a caller must actually drive — is owned
-        // by `ApplicationFrameHost.exe`, not by that process. The app process
-        // only owns a `CoreWindow` reparented as a child of the AFH frame, so
-        // `list_windows(Some(app_pid))` is empty and the generic retry loop
-        // below would either spin out to a stub-fallback miss or return no
-        // windows at all (the original "launch_app of a UWP app returns empty
-        // windows[] / a pid you can't drive" bug). Map app_pid → its AFH host
-        // frame and report `(frame_hwnd, afh_pid)` so the returned handles
-        // resolve in `get_window_state` and element actions land. Retry: the
-        // frame can lag the activation by a few hundred ms.
-        if aumid_for_uwp.is_some() {
+        // Check both kinds of packaged window on each retry. Store apps
+        // that own their HWND should not pay the full frame timeout (#9740).
+        if aumid_for_uwp.is_some() && pid != 0 {
             for _ in 0..10 {
-                let host =
-                    tokio::task::spawn_blocking(move || crate::win32::resolve_uwp_host_window(pid))
-                        .await
-                        .unwrap_or(None);
-                if let Some(w) = host {
-                    windows_json = vec![json!({
-                        "window_id": w.hwnd, "title": w.title,
-                        "bounds": { "x": w.x, "y": w.y, "width": w.width, "height": w.height },
-                        "layer": 0,
-                        "z_index": 0,
-                        "is_on_screen": true,
-                    })];
-                    // Report the AFH pid: that's the pid that owns the frame
-                    // HWND, so `get_window_state(resolved_pid, window_id)`
-                    // validates and `list_windows(Some(resolved_pid))` lists it.
-                    // One AFH pid hosts every framed app, so also report the
-                    // launched app's own pid as `app_pid`.
+                let wins = tokio::task::spawn_blocking(move || {
+                    crate::win32::windows::find_packaged_launch_windows(pid)
+                })
+                .await
+                .unwrap_or_default();
+                if let Some(w) = wins.first() {
+                    windows_json = windows_to_json(&wins);
+                    // Window tools require the frame owner's pid. A shared
+                    // ApplicationFrameHost also needs the app's own identity.
                     app_pid = (w.pid != pid).then_some(pid);
                     resolved_pid = w.pid;
                     break;

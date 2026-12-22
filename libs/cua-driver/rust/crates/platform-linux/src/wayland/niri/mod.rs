@@ -125,7 +125,7 @@ pub(crate) fn set_frame(
             live.floating && Instant::now() < deadline,
             "niri floating window is no longer available"
         );
-        connection.action(value)
+        connection.manage(value)
     };
     if before.width != frame.width {
         action(json!({"SetWindowWidth":{"id":id,"change":{"SetFixed":frame.width}}}))?;

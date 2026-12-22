@@ -114,6 +114,14 @@ pub(crate) struct Ipc<C> {
     pub(super) lines: Option<IpcLines>,
 }
 
+/// Acquiring focus precedes target validation. Neither this step nor
+/// restoring focus is a user-input event on an already validated loan.
+enum Change<'a> {
+    Focus(&'a crate::interaction::ForegroundPermit),
+    Manage,
+    Restore(Instant),
+}
+
 impl<C: FnMut(Instant) -> Result<UnixStream>> Ipc<C> {
     fn connection(&mut self, deadline: Instant) -> Result<IpcLines> {
         match self.lines.take() {
@@ -148,33 +156,45 @@ impl<C: FnMut(Instant) -> Result<UnixStream>> Ipc<C> {
         serde_json::from_value(value).with_context(|| format!("invalid niri {name} reply"))
     }
 
-    /// One compositor action. Never retried: after a timeout niri may have
-    /// applied it. Like input, it is not sent once the tool call bound to
-    /// this thread ran out of time (see [`crate::input::action`]): focus
-    /// must not move after the caller stopped waiting.
-    pub(super) fn action(&mut self, action: serde_json::Value) -> Result<()> {
-        self.send_action(action, None)
+    pub(super) fn focus(
+        &mut self,
+        permit: &crate::interaction::ForegroundPermit,
+        id: u64,
+    ) -> Result<()> {
+        self.send_action(focus_window_action(id), Change::Focus(permit))
     }
 
-    /// An action that gives back focus the call took. It is cleanup, like
-    /// a button release, so it goes out also once the call ran out of time,
-    /// within the transaction's one `cleanup` deadline.
+    pub(super) fn manage(&mut self, action: serde_json::Value) -> Result<()> {
+        self.send_action(action, Change::Manage)
+    }
+
     pub(super) fn restore_action(
         &mut self,
         action: serde_json::Value,
         cleanup: Instant,
     ) -> Result<()> {
-        self.send_action(action, Some(cleanup))
+        self.send_action(action, Change::Restore(cleanup))
     }
 
-    fn send_action(&mut self, action: serde_json::Value, cleanup: Option<Instant>) -> Result<()> {
-        let deadline = cleanup.unwrap_or_else(|| interaction::operation_deadline(self.timeout));
+    /// Never retry a timed out action. The compositor may have applied it.
+    fn send_action(&mut self, action: serde_json::Value, change: Change<'_>) -> Result<()> {
+        let deadline = match change {
+            Change::Restore(cleanup) => cleanup,
+            _ => interaction::operation_deadline(self.timeout),
+        };
         let request = serde_json::json!({ "Action": action }).to_string();
         let mut lines = self.connection(deadline)?;
-        if cleanup.is_some() {
-            lines.send(&request, deadline)?;
-        } else {
-            crate::input::action::admit(|| lines.send(&request, deadline))??;
+        let send = || {
+            time_remaining(deadline)?;
+            crate::wayland::queue_line(&lines.stream, &request)
+        };
+        match change {
+            Change::Focus(permit) => {
+                permit.check()?;
+                crate::input::action::activate(send)??;
+            }
+            Change::Manage => crate::input::action::admit(send)??,
+            Change::Restore(..) => send()?,
         }
         let reply = lines
             .reply(deadline)
@@ -399,7 +419,14 @@ mod tests {
         let fake = focus_fixture();
         let mut ipc = fake_ipc(&fake);
         ipc.focused_window().unwrap();
-        activate_in(&mut ipc, 7, Some(107), Duration::from_millis(200)).unwrap();
+        activate_in(
+            &crate::interaction::ForegroundPermit::for_test(),
+            &mut ipc,
+            7,
+            Some(107),
+            Duration::from_millis(200),
+        )
+        .unwrap();
         let fake = fake.lock().unwrap();
         assert_eq!(fake.requests.len(), 5, "{:?}", fake.requests);
         assert_eq!(fake.connections, 1);
@@ -418,7 +445,7 @@ mod tests {
             },
             Duration::from_millis(40),
         )
-        .action(focus_window_action(7))
+        .focus(&crate::interaction::ForegroundPermit::for_test(), 7)
         .unwrap_err();
         assert_eq!(attempts, 1);
         assert_eq!(error.to_string(), "niri action outcome is unknown");
@@ -475,7 +502,9 @@ mod tests {
                 Duration::from_secs(5),
             );
             assert!(ipc.query::<Value>(Request::Windows).is_err());
-            assert!(ipc.action(focus_window_action(7)).is_err());
+            assert!(ipc
+                .focus(&crate::interaction::ForegroundPermit::for_test(), 7)
+                .is_err());
             assert!(ipc.scene().is_err());
             action.abandon();
             assert!(ipc.restore_action(focus_window_action(5), cleanup).is_err());
@@ -516,7 +545,7 @@ mod tests {
             |_| Ok(replying(b"{\"Err\":\"error parsing request\"}\n".to_vec())),
             QUERY_TIMEOUT,
         )
-        .action(focus_window_action(7))
+        .focus(&crate::interaction::ForegroundPermit::for_test(), 7)
         .unwrap_err();
         assert!(error.to_string().ends_with(
             "niri refused {\"Action\":{\"FocusWindow\":{\"id\":7}}}: error parsing request"

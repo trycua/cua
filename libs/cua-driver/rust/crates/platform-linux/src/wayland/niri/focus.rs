@@ -89,6 +89,7 @@ fn focus_target<C: FnMut(Instant) -> Result<UnixStream>>(
 /// layer-shell surface or the lock screen holds focus, so the read-back is
 /// the guarantee.
 pub(super) fn activate_in<C: FnMut(Instant) -> Result<UnixStream>>(
+    permit: &crate::interaction::ForegroundPermit,
     ipc: &mut Ipc<C>,
     id: u64,
     pid: Option<u32>,
@@ -96,17 +97,18 @@ pub(super) fn activate_in<C: FnMut(Instant) -> Result<UnixStream>>(
 ) -> Result<()> {
     match focus_target(ipc, id, pid)? {
         None => Ok(()),
-        Some(target) => focus_window(ipc, id, target.pid, confirm),
+        Some(target) => focus_window(permit, ipc, id, target.pid, confirm),
     }
 }
 
 fn focus_window<C: FnMut(Instant) -> Result<UnixStream>>(
+    permit: &crate::interaction::ForegroundPermit,
     ipc: &mut Ipc<C>,
     id: u64,
     pid: Option<i32>,
     confirm: Duration,
 ) -> Result<()> {
-    ipc.action(focus_window_action(id))?;
+    ipc.focus(permit, id)?;
     confirm_focus(ipc, id, pid, interaction::operation_deadline(confirm))
 }
 
@@ -173,7 +175,7 @@ pub(crate) fn activate(
     pid: Option<u32>,
 ) -> Result<()> {
     permit.check()?;
-    activate_in(&mut ipc(), id, pid, FOCUS_CONFIRM_TIMEOUT).map_err(input_unavailable)
+    activate_in(permit, &mut ipc(), id, pid, FOCUS_CONFIRM_TIMEOUT).map_err(input_unavailable)
 }
 
 /// The window niri sends keyboard input to, or `None` when no window has it.
@@ -259,12 +261,12 @@ pub(crate) fn save_focus<C: FnMut(Instant) -> Result<UnixStream>>(
 
 /// Focus the saved target and read the focus back.
 pub(crate) fn focus_saved<C: FnMut(Instant) -> Result<UnixStream>>(
-    _permit: &crate::interaction::ForegroundPermit,
+    permit: &crate::interaction::ForegroundPermit,
     ipc: &mut Ipc<C>,
     saved: &SavedFocus,
     confirm: Duration,
 ) -> Result<()> {
-    focus_window(ipc, saved.target.id, saved.target.pid, confirm).map_err(input_unavailable)
+    focus_window(permit, ipc, saved.target.id, saved.target.pid, confirm).map_err(input_unavailable)
 }
 
 /// Give back what [`focus_saved`] changed, within the `cleanup` deadline.
@@ -461,6 +463,45 @@ mod tests {
             refusal_suggestion("foreground_unavailable: no window"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn niri_focus_can_be_acquired_before_the_worker_validates_its_first_key() {
+        use cua_driver_core::desktop_state::{request, Mode, Window, Worker};
+
+        request(async {
+            let _session = crate::test_env::stable_session();
+            let fake = focus_fixture();
+            let mut ipc = fake_ipc(&fake);
+            let saved = save_focus(&mut ipc, 107, 7).unwrap().unwrap();
+            let action = crate::input::action::Action::new(Duration::from_secs(2));
+            let _bound = crate::input::action::bind(action);
+            let prior = saved.previous();
+            let worker =
+                Worker::begin(
+                    Window { pid: 107, id: 7 },
+                    prior,
+                    Mode::Borrowed,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            focus_saved(
+                &crate::interaction::ForegroundPermit::for_test(),
+                &mut ipc,
+                &saved,
+                Duration::from_millis(500),
+            )
+            .unwrap();
+            worker
+                .validate(|| {
+                    assert_eq!(fake.lock().unwrap().focused(), Some(7));
+                    Ok(())
+                })
+                .unwrap();
+            worker.run(|| crate::input::action::admit(|| ())).unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -1061,8 +1102,14 @@ mod tests {
     fn an_unknown_window_refuses_instead_of_trusting_handled() {
         // niri answers FocusWindow on an unknown id with Handled.
         let fake = focus_fixture();
-        let error =
-            activate_in(&mut fake_ipc(&fake), 999, None, Duration::from_millis(50)).unwrap_err();
+        let error = activate_in(
+            &crate::interaction::ForegroundPermit::for_test(),
+            &mut fake_ipc(&fake),
+            999,
+            None,
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
         assert_eq!(
             error.to_string(),
             "foreground_unavailable: niri window 999 no longer exists"

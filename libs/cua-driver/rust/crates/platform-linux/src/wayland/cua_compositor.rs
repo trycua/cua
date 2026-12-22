@@ -187,11 +187,7 @@ impl Control {
             line.len() + 1 < 16384 && !line.contains(['\r', '\n']),
             "invalid compositor command length or delimiter"
         );
-        let message = format!("{line}\n");
-        let sent = socket2::SockRef::from(&self.stream)
-            .send_with_flags(message.as_bytes(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT)?;
-        anyhow::ensure!(sent == message.len(), "incomplete compositor command");
-        Ok(())
+        super::queue_line(&self.stream, line)
     }
 
     fn reply(&self) -> Result<String> {

@@ -61,6 +61,16 @@ pub(crate) struct IpcLines {
     scanned: usize,
 }
 
+/// Queue one complete command without blocking while an action holds the
+/// cancellation lock. A partial line is never retried on this connection.
+fn queue_line(stream: &std::os::unix::net::UnixStream, line: &str) -> anyhow::Result<()> {
+    let message = format!("{line}\n");
+    let sent = socket2::SockRef::from(stream)
+        .send_with_flags(message.as_bytes(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT)?;
+    anyhow::ensure!(sent == message.len(), "incomplete compositor command");
+    Ok(())
+}
+
 impl IpcLines {
     pub(crate) const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
     pub(crate) fn new(stream: std::os::unix::net::UnixStream) -> Self {

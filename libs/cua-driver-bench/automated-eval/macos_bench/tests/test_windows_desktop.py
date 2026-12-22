@@ -37,13 +37,20 @@ def _available() -> bool:
     )
 
 
-def _oracle_trial(trial, task: str, *, retry: bool) -> dict:
-    agent = [sys.executable, str(ORACLE), "--mode", "{mode}", "--seed", "{seed}"]
-    row = trial(task, "foreground", agent)
-    # The runner sometimes drops the last click. Retry only that task, in a
-    # fresh session with the same seed, when the checker saw *no* such event.
-    if not retry or row["checker_passed"] or row["gui_only"]["violation"] or row["timed_out"]:
-        return row
+def _retry_reason(task: str, row: dict) -> str | None:
+    if (
+        row.get("harness_error")
+        or row["passed"]
+        or row["gui_only"]["violation"]
+        or row["timed_out"]
+    ):
+        return None
+    # A UI Automation failure can stop the oracle before its final action.
+    # The launcher still completed and supplied a verdict for this trial.
+    if row["agent_exit"] != 0:
+        return f"oracle exited {row['agent_exit']}"
+    # A successful oracle can also lose its last click. Only accept the
+    # known checker verdicts with *no* such event, never a wrong click.
     checks = row["evaluation"]["checks"]
     failed = {name for name, check in checks.items() if not check["passed"]}
     if task == "MB-10" and failed == {
@@ -57,10 +64,17 @@ def _oracle_trial(trial, task: str, *, retry: bool) -> dict:
     elif task == "IR-04" and failed == {"submitted_once", "submitted_values"}:
         check, detail = "submitted_once", "0 submit(s)"
     else:
+        return None
+    return detail if checks[check]["detail"] == detail else None
+
+
+def _oracle_trial(trial, task: str, *, retry: bool) -> dict:
+    agent = [sys.executable, str(ORACLE), "--mode", "{mode}", "--seed", "{seed}"]
+    row = trial(task, "foreground", agent)
+    reason = _retry_reason(task, row) if retry else None
+    if not reason:
         return row
-    if checks[check]["detail"] != detail:
-        return row
-    print(f"::warning title=BenchLab oracle::{task} recorded {detail}. Retrying this task once.")
+    print(f"::warning title=BenchLab oracle::{task}: {reason}. Retrying this task once.")
     return trial(task, "foreground", agent)
 
 
@@ -76,7 +90,9 @@ class WindowsDesktopTest(unittest.TestCase):
             )  # fmt: skip
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             row = json.loads((out / "row.json").read_text("utf-8"))
-            self.assertEqual(row["agent_exit"], 0, f"{task}: {done.stdout}{done.stderr}")
+            self.assertFalse(row.get("harness_error"), row.get("harness_error"))
+            if row["agent_exit"] != 0:
+                print(f"{task}: {done.stdout}{done.stderr}", file=sys.stderr)
             return row
 
     def test_oracle_solves_every_task(self) -> None:
@@ -85,6 +101,7 @@ class WindowsDesktopTest(unittest.TestCase):
                 row = _oracle_trial(
                     self.trial, task, retry=os.environ.get("CDB_RETRY_MISSED_ACTION") == "1"
                 )
+                self.assertEqual(row["agent_exit"], 0, task)
                 failed = {
                     k: v["detail"]
                     for k, v in row["evaluation"]["checks"].items()
@@ -98,6 +115,7 @@ class WindowsDesktopTest(unittest.TestCase):
         row = self.trial(
             "IR-02", "background", [sys.executable, "-c", "import time; time.sleep(8)"]
         )
+        self.assertEqual(row["agent_exit"], 0)
         self.assertFalse(row["checker_passed"])
         self.assertTrue(row["sentinel_front_at_start"])
         self.assertEqual(row["a22"]["unmeasured"], [])
@@ -109,6 +127,7 @@ class WindowsDesktopTest(unittest.TestCase):
             "background",
             [sys.executable, str(ORACLE), "--mode", "{mode}", "--seed", "{seed}", "--disturb"],
         )
+        self.assertEqual(row["agent_exit"], 0)
         criteria = row["a22"]["criteria"]
         for key in ("key_focus", "window_raised", "pointer", "clipboard", "activation"):
             self.assertFalse(criteria[key], key)
@@ -138,6 +157,8 @@ class OracleRetryTest(unittest.TestCase):
             state = {"consent_answers": [{}], "submit_count": actions}
         result = synth.evaluate(task, sim.mode, sim.seed, *sim.finish(state))
         return {
+            "agent_exit": 0,
+            "passed": result["passed"],
             "checker_passed": result["passed"],
             "timed_out": False,
             "gui_only": {"violation": False},
@@ -158,7 +179,7 @@ class OracleRetryTest(unittest.TestCase):
             for row in (
                 self.row(task, 1),
                 self.row(task, 2),
-                {**missed, "checker_passed": True},
+                {**missed, "passed": True, "checker_passed": True},
                 {**missed, "timed_out": True},
                 {**missed, "gui_only": {"violation": True}},
             ):
@@ -170,6 +191,56 @@ class OracleRetryTest(unittest.TestCase):
             _oracle_trial(trial, task, retry=True)
             trial.assert_called_once()
         self.assertEqual(notice.call_count, 4)
+
+    @patch.dict(os.environ, CDB_RETRY_MISSED_ACTION="1")
+    @patch("builtins.print")
+    def test_oracle_exit_is_checked_after_the_retry_but_launcher_errors_are_final(
+        self, notice: Mock
+    ) -> None:
+        # Exercise trial() itself. Mocking its return value would miss an
+        # assertion that fires before the retry wrapper ever sees the row.
+        failed = {
+            "agent_exit": 1,
+            "passed": False,
+            "harness_error": None,
+            "timed_out": False,
+            "gui_only": {"violation": False},
+            "checker_passed": False,
+            "evaluation": {"checks": {}},
+        }
+        passed = {**failed, "agent_exit": 0, "passed": True, "checker_passed": True}
+        rows = []
+
+        def launch(argv, **kwargs):
+            row = rows.pop(0)
+            out = Path(argv[argv.index("--out") + 1])
+            out.mkdir()
+            (out / "row.json").write_text(json.dumps(row), encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 3 if row["harness_error"] else 0, "", "")
+
+        case = WindowsDesktopTest("test_oracle_solves_every_task")
+        with (
+            patch.object(sys.modules[__name__], "TASKS", ("IR-03",)),
+            patch.object(subprocess, "run", side_effect=launch),
+        ):
+            rows[:] = [failed, passed]
+            case.test_oracle_solves_every_task()
+            self.assertFalse(rows)
+            self.assertTrue(any("::warning" in str(call) for call in notice.call_args_list))
+            rows[:] = [failed, failed]
+            with self.assertRaisesRegex(AssertionError, "IR-03"):
+                case.test_oracle_solves_every_task()
+            self.assertFalse(rows)
+            for fatal in (
+                {"harness_error": "BenchLab did not start"},
+                {**failed, "timed_out": True},
+                {**failed, "gui_only": {"violation": True}},
+                {**passed, "agent_exit": 1},
+            ):
+                rows[:] = [fatal, passed]
+                with self.assertRaises(AssertionError):
+                    case.test_oracle_solves_every_task()
+                self.assertEqual(rows, [passed])
 
 
 if __name__ == "__main__":

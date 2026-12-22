@@ -115,7 +115,7 @@ jobs:
       - name: BenchLab, sentinel, guard and launcher on the Windows desktop
         working-directory: libs/cua-driver-bench/automated-eval/macos_bench
         env:
-          # Allow one fresh trial only for a missed MB-10 or IR-04 click.
+          # One fresh trial for a failed oracle process or a missed MB-10 / IR-04 click.
           CDB_RETRY_MISSED_ACTION: "1"
         run: >-
           uv run --no-project --python 3.12 --with pytest==8.4.2 --with wxPython==4.3.2 --with pywinauto==0.6.9

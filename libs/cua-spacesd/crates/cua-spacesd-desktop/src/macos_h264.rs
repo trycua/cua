@@ -904,15 +904,21 @@ mod tests {
         assert!(nal_types.contains(&7), "keyframe omitted SPS");
         assert!(nal_types.contains(&8), "keyframe omitted PPS");
         assert!(nal_types.contains(&5), "keyframe omitted IDR");
-        // The SPS carries a VUI saying no frame is reordered, so decoders
-        // that follow the spec output each frame at once.
-        for nal in cua_media_codec::bitstream::annex_b_nals(&encoded.bytes) {
-            assert!(
-                matches!(
-                    cua_media_codec::bitstream::h264_low_latency_sps(nal),
-                    std::borrow::Cow::Borrowed(_)
-                ),
-                "keyframe SPS has no VUI"
+        // The SPS carries VUI bitstream_restriction saying no frame is
+        // reordered, so decoders that follow the spec output each frame at once.
+        let sps_nals: Vec<&[u8]> = cua_media_codec::bitstream::annex_b_nals(&encoded.bytes)
+            .into_iter()
+            .filter(|nal| {
+                cua_media_codec::bitstream::nal_type(cua_media_codec::VideoCodec::H264, nal)
+                    == Some(7)
+            })
+            .collect();
+        assert!(!sps_nals.is_empty(), "keyframe omitted SPS");
+        for nal in sps_nals {
+            assert_eq!(
+                cua_media_codec::bitstream::h264_sps_max_num_reorder_frames(nal),
+                Some(0),
+                "keyframe SPS does not declare max_num_reorder_frames = 0"
             );
         }
 

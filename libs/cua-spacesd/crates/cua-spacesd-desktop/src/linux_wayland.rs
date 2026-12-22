@@ -1140,7 +1140,7 @@ impl crate::grpc::tool_backend::TextClipboard for WlClipboard {
         }
     }
 
-    fn set_text(&self, text: &str) -> Result<(), String> {
+    fn set_text(&self, text: &str) -> Result<Option<String>, String> {
         use std::io::Write;
         use std::process::Stdio;
         let mut child = if text.is_empty() {
@@ -1168,7 +1168,8 @@ impl crate::grpc::tool_backend::TextClipboard for WlClipboard {
         }
         let status = child.wait().map_err(|error| format!("wl-copy: {error}"))?;
         if status.success() {
-            Ok(())
+            // `wl-copy --clear` clears the selection, so `wl-paste` returns `None`.
+            Ok((!text.is_empty()).then(|| text.to_owned()))
         } else {
             Err(format!("wl-copy exited {status}"))
         }

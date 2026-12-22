@@ -199,7 +199,10 @@ pub trait WindowManager: Send + Sync {
 pub trait TextClipboard: Send + Sync {
     /// The current text, or None when the clipboard holds no text.
     fn get_text(&self) -> Result<Option<String>, String>;
-    fn set_text(&self, text: &str) -> Result<(), String>;
+    /// Replaces the clipboard text and returns the canonical value that
+    /// [`Self::get_text`] will read back (for example `None` when empty text
+    /// clears the selection).
+    fn set_text(&self, text: &str) -> Result<Option<String>, String>;
 }
 
 fn unsupported(message: impl Into<String>) -> ProviderError {
@@ -761,7 +764,7 @@ impl DesktopBackend for ToolBackend {
         })
     }
 
-    fn clipboard_set(&self, data: ClipboardData) -> Result<(), ProviderError> {
+    fn clipboard_set(&self, data: ClipboardData) -> Result<ClipboardData, ProviderError> {
         let Some(clipboard) = &self.clipboard else {
             return Err(unsupported(format!(
                 "the {} backend does not expose the clipboard yet",
@@ -774,9 +777,13 @@ impl DesktopBackend for ToolBackend {
                 self.platform
             )));
         }
-        clipboard
+        let text = clipboard
             .set_text(data.text.as_deref().unwrap_or_default())
-            .map_err(failed)
+            .map_err(failed)?;
+        Ok(ClipboardData {
+            text,
+            ..ClipboardData::default()
+        })
     }
 
     fn window_action(

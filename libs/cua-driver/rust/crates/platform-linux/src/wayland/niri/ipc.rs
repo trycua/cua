@@ -4,6 +4,7 @@
 //! The niri IPC transport: socket attestation, requests and the serde subset of
 //! niri's replies.
 
+use super::super::compositor_peer::wayland_socket_with_timeout;
 use super::*;
 
 pub(super) const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -63,11 +64,14 @@ fn attest(
     }
 }
 
-/// A service may inherit the display but no NIRI_SOCKET. niri names its
-/// socket after the display and its own pid. Derive just that path from
-/// the Wayland peer. The usual probe still attests every IPC connection.
-fn discover_socket(deadline: Instant) -> Option<PathBuf> {
+/// Prefer the configured socket. Otherwise derive niri's socket name from
+/// the display and its peer PID. The probe still attests every connection.
+fn socket_path(deadline: Instant) -> Option<PathBuf> {
     use std::os::unix::fs::FileTypeExt;
+
+    if let Some(path) = std::env::var_os("NIRI_SOCKET").filter(|s| !s.is_empty()) {
+        return Some(path.into());
+    }
 
     // A failed Wayland connection can be transient. Cache the lookup only
     // once we know the peer, so other desktops pay for one probe.
@@ -81,36 +85,22 @@ fn discover_socket(deadline: Instant) -> Option<PathBuf> {
     }
     let display = PathBuf::from(std::env::var_os("WAYLAND_DISPLAY")?);
     let name = display.file_name()?.to_string_lossy();
-    let socket =
-        super::super::compositor_peer::wayland_socket_with_timeout(time_remaining(deadline).ok()?)
-            .ok()?;
+    let socket = wayland_socket_with_timeout(time_remaining(deadline).ok()?).ok()?;
     let pid = peer_pid(socket.as_raw_fd()).ok()?;
     DISCOVERED
         .get_or_init(|| {
             let path = runtime.join(format!("niri.{name}.{pid}.sock"));
-            path.symlink_metadata()
-                .ok()?
-                .file_type()
-                .is_socket()
-                .then_some(path)
+            let metadata = path.symlink_metadata().ok()?;
+            metadata.file_type().is_socket().then_some(path)
         })
         .clone()
 }
 
-fn socket_path(deadline: Instant) -> Result<PathBuf> {
-    let path = std::env::var_os("NIRI_SOCKET")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| discover_socket(deadline))
-        .context("missing NIRI_SOCKET")?;
+fn connect(deadline: Instant) -> Result<UnixStream> {
+    let path = socket_path(deadline).context("missing NIRI_SOCKET")?;
     if !path.is_absolute() {
         bail!("NIRI_SOCKET must be an absolute path");
     }
-    Ok(path)
-}
-
-fn connect(deadline: Instant) -> Result<UnixStream> {
-    let path = socket_path(deadline)?;
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
     socket.connect_timeout(&socket2::SockAddr::unix(path)?, time_remaining(deadline)?)?;
     Ok(socket.into())
@@ -163,9 +153,7 @@ pub fn is_session() -> bool {
     if let Some(known) = session_check(
         adapter_on,
         RECOGNIZED.get().is_some(),
-        adapter_on
-            && (std::env::var_os("NIRI_SOCKET").is_some_and(|s| !s.is_empty())
-                || discover_socket(deadline).is_some()),
+        adapter_on && socket_path(deadline).is_some(),
     ) {
         return known;
     }
@@ -246,7 +234,7 @@ pub(super) fn attested_connection(deadline: Instant) -> Result<UnixStream> {
 /// a keyboard helper that must not rediscover the display on its own.
 pub(in crate::wayland) fn attested_wayland_socket() -> Result<UnixStream> {
     let pinned = recognised()?;
-    let socket = super::super::compositor_peer::wayland_socket_with_timeout(time_remaining(
+    let socket = wayland_socket_with_timeout(time_remaining(
         crate::interaction::operation_deadline(QUERY_TIMEOUT),
     )?)?;
     let peer = peer_pid(socket.as_raw_fd())?;
@@ -658,29 +646,43 @@ mod tests {
 
     // ── Session attestation ─────────────────────────────────────────────────
 
-    #[test]
-    fn discovers_only_the_display_peers_niri_socket() {
+    #[tokio::test]
+    async fn niri_socket_discovery_and_window_enumeration() {
+        use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
-        use std::process::Command;
 
-        // Each child has its own environment and session pin. Both socket
-        // listeners belong to this process, just as they would to niri.
+        // Run each case with a fresh desktop classification and compositor pin.
         if let Ok(expected) = std::env::var("CUA_TEST_NIRI_EXPECTED") {
             assert_eq!(is_session(), expected == "niri");
             if expected == "niri" {
-                attested_connection(Instant::now() + QUERY_TIMEOUT).unwrap();
+                let tools = crate::tools::build_registry();
+                let empty = tools.invoke("list_windows", json!({})).await;
+                assert_ne!(empty.is_error, Some(true), "{empty:?}");
+                assert_eq!(
+                    empty.structured_content,
+                    Some(json!({"windows":[]})),
+                    "{empty:?}"
+                );
+                let failed = tools.invoke("list_windows", json!({})).await;
+                assert_eq!(failed.is_error, Some(true), "{failed:?}");
+                assert!(failed.structured_content.is_none());
+                assert_eq!(
+                    serde_json::to_value(failed).unwrap()["content"][0]["text"],
+                    "niri window enumeration unavailable: niri refused Windows: unavailable"
+                );
             }
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path();
         let _display = UnixListener::bind(runtime.join("wayland-7")).unwrap();
-        let _other = UnixListener::bind(runtime.join("niri.wayland-7.0.sock")).unwrap();
+        let _decoy = UnixListener::bind(runtime.join("niri.wayland-7.0.sock")).unwrap();
         let run = |expected: &str, explicit: Option<&str>| {
-            let mut child = Command::new(std::env::current_exe().unwrap());
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
                 .args(["--exact", std::thread::current().name().unwrap()])
                 .env_clear()
+                .env("HOME", runtime)
                 .env("CUA_TEST_NIRI_EXPECTED", expected)
                 .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
                 .env("WAYLAND_DISPLAY", "wayland-7")
@@ -696,11 +698,29 @@ mod tests {
             );
         };
         run("other", None);
-        let _ipc =
+        let ipc =
             UnixListener::bind(runtime.join(format!("niri.wayland-7.{}.sock", std::process::id())))
                 .unwrap();
-        run("niri", None);
         run("other", Some("missing.sock"));
+
+        // Let the discovered compositor report an empty scene, then refuse.
+        let server = std::thread::spawn(move || {
+            let mut fake = Fake::default();
+            for stream in ipc.incoming() {
+                let stream = stream.unwrap();
+                // Peer checks connect without sending a request.
+                for request in BufReader::new(&stream).lines() {
+                    let request = request.unwrap();
+                    if fake.requests.contains(&request) {
+                        writeln!(&stream, "{}", json!({"Err":"unavailable"})).unwrap();
+                        return;
+                    }
+                    writeln!(&stream, "{}", fake.reply(&request)).unwrap();
+                }
+            }
+        });
+        run("niri", None);
+        server.join().unwrap();
     }
 
     #[test]

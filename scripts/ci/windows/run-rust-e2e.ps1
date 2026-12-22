@@ -397,6 +397,10 @@ if ($suite -in @("native", "all")) {
         "test", "-p", "cua-driver-e2e", "--test", "harness_wpf_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"
     )
+    Invoke-CargoTest "Windows classic menu shortcuts" @(
+        "test", "-p", "cua-driver-e2e", "--test", "menu_hotkey_windows_test", "--",
+        "--ignored", "--nocapture", "--test-threads=1"
+    )
     Invoke-CargoTest "WinUI3 harnesses" @(
         "test", "-p", "cua-driver-e2e", "--test", "harness_winui3_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"

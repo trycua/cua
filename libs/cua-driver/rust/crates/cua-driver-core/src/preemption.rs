@@ -243,6 +243,14 @@ struct SessionMark {
     abort_cleared: u64,
 }
 
+/// What a session knew when a read of the window began. Input that arrives,
+/// and a stop it is told about, while the read runs are not seen by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Observation {
+    revision: u64,
+    abort_told: u64,
+}
+
 #[derive(Debug, Default)]
 struct State {
     interruption_revision: u64,
@@ -515,17 +523,24 @@ impl PreemptionController {
         self.check_batch_step_at(session, batch_start_revision, monotonic_now_ms())
     }
 
-    /// A read of the window succeeded for `session`. `observed_revision` is
-    /// the interruption revision from before the read began, so input that
-    /// arrived while it ran is not counted as seen.
-    pub fn record_observation(&self, session: Option<&str>, observed_revision: u64) {
+    /// A read of the window begins for `session`.
+    pub fn begin_observation(&self, session: Option<&str>) -> Observation {
+        let state = self.lock();
+        Observation {
+            revision: state.interruption_revision,
+            abort_told: state.mark(session).abort_told,
+        }
+    }
+
+    /// The read that began as `observation` succeeded for `session`.
+    pub fn record_observation(&self, session: Option<&str>, observation: Observation) {
         let mut state = self.lock();
         let abort_revision = state.abort_revision;
         let mark = state.mark_mut(session);
-        mark.observed = mark.observed.max(observed_revision);
+        mark.observed = mark.observed.max(observation.revision);
         if abort_revision > 0
-            && mark.abort_told >= abort_revision
-            && observed_revision >= abort_revision
+            && observation.abort_told >= abort_revision
+            && observation.revision >= abort_revision
             && mark.abort_cleared < abort_revision
         {
             mark.abort_cleared = abort_revision;
@@ -657,6 +672,13 @@ mod tests {
         json!({"element_token": "s1:7"})
     }
 
+    fn read(revision: u64, abort_told: u64) -> Observation {
+        Observation {
+            revision,
+            abort_told,
+        }
+    }
+
     #[test]
     fn the_drivers_own_tagged_events_never_preempt() {
         let controller = PreemptionController::default();
@@ -784,12 +806,12 @@ mod tests {
         );
 
         // A read taken before the interruption shows the old picture.
-        controller.record_observation(Some("a"), revision - 1);
+        controller.record_observation(Some("a"), read(revision - 1, 0));
         assert!(controller
             .check_action_at(&pixel(), Some("a"), 5_000)
             .is_err());
 
-        controller.record_observation(Some("a"), revision);
+        controller.record_observation(Some("a"), controller.begin_observation(Some("a")));
         assert_eq!(
             controller.check_action_at(&pixel(), Some("a"), 5_000),
             Ok(())
@@ -882,20 +904,24 @@ mod tests {
 
         // A read by a session that was never refused does not clear it: the
         // stop has to reach the agent first.
-        controller.record_observation(Some("a"), revision);
+        let untold = controller.begin_observation(Some("a"));
+        controller.record_observation(Some("a"), untold);
         assert!(controller.kill_switch_engaged());
         let nack = controller
             .check_action_at(&element(), Some("a"), 9_000)
             .unwrap_err();
         assert_eq!(nack.reason, PreemptionReason::DoubleEscapeAbort);
 
-        // Told, but a stale read is not a fresh one.
-        controller.record_observation(Some("a"), revision - 1);
-        assert!(controller
-            .check_action_at(&element(), Some("a"), 9_000)
-            .is_err());
+        // Told, but neither a read of the desktop before the stop nor one that
+        // began before the session was told is a fresh one.
+        for stale in [read(revision - 1, revision), untold] {
+            controller.record_observation(Some("a"), stale);
+            assert!(controller
+                .check_action_at(&element(), Some("a"), 9_000)
+                .is_err());
+        }
 
-        controller.record_observation(Some("a"), revision);
+        controller.record_observation(Some("a"), controller.begin_observation(Some("a")));
         assert!(!controller.kill_switch_engaged());
         assert_eq!(
             controller.check_action_at(&pixel(), Some("a"), 9_000),
@@ -935,9 +961,8 @@ mod tests {
         // right after starts a new pair.
         controller.record_physical_event(escape(1_950, false));
         assert!(controller.kill_switch_engaged());
-        let revision = controller.interruption_revision();
         let _ = controller.check_action_at(&element(), None, 9_000);
-        controller.record_observation(None, revision);
+        controller.record_observation(None, controller.begin_observation(None));
         controller.record_physical_event(escape(2_000, false));
         assert!(!controller.kill_switch_engaged());
     }
@@ -964,9 +989,9 @@ mod tests {
     fn remembered_sessions_are_bounded_and_forgetting_one_only_asks_for_a_read() {
         let controller = PreemptionController::default();
         controller.record_physical_event(event(PhysicalEventKind::PointerMove, 1_000));
-        controller.record_observation(Some("first"), 1);
+        controller.record_observation(Some("first"), read(1, 0));
         for index in 0..MAX_TRACKED_SESSIONS {
-            controller.record_observation(Some(&format!("s{index}")), 1);
+            controller.record_observation(Some(&format!("s{index}")), read(1, 0));
         }
         assert!(controller.lock().sessions.len() <= MAX_TRACKED_SESSIONS);
         let nack = controller

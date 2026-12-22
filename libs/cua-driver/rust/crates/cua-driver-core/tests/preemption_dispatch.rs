@@ -432,6 +432,26 @@ async fn a_stopped_request_dispatches_no_further_action() {
 }
 
 #[tokio::test]
+async fn a_stopped_request_cannot_clear_the_stop_with_its_own_read() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let (person, script) = (controller.clone(), h.clone());
+    set(&h.during_script, async move {
+        double_escape(&person);
+        quiet().await;
+        for tool in ["click", "get_window_state"] {
+            script.registry.invoke(tool, window("script")).await;
+        }
+    });
+    call(&h, "run_script", json!({"session": "script"})).await;
+    let refused = call(&h, "click", window("script")).await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 0);
+    preemption::disarm();
+}
+
+#[tokio::test]
 async fn an_action_that_waited_for_its_lane_yields_to_the_person() {
     let _turn = TURN.lock().await;
     let controller = arm_with_quiet_period(30_000);
@@ -503,5 +523,29 @@ async fn a_session_started_again_under_an_old_label_knows_nothing() {
     }
     let refused = call(&h, "click", window("again")).await;
     assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn a_read_already_running_when_the_caller_is_told_does_not_clear_the_stop() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    double_escape(&controller);
+    quiet().await;
+    let session = h.clone();
+    set(&h.during_read, async move {
+        tokio::spawn(async move {
+            let refused = call(&session, "click", window("racing")).await;
+            assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+        })
+        .await
+        .unwrap();
+    });
+    call(&h, "get_window_state", window("racing")).await;
+    assert!(controller.kill_switch_engaged());
+    told_then_read(&h, window("racing")).await;
+    let sent = call(&h, "click", window("racing")).await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
     preemption::disarm();
 }

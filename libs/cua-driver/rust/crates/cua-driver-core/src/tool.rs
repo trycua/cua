@@ -2644,12 +2644,10 @@ impl ToolRegistry {
         if let Some(refusal) = yield_to_person() {
             return refusal;
         }
-        // Read before the observation runs: input that arrives while it is
-        // being taken must not count as seen.
-        let observed_interruption = preemption
+        let observation = preemption
             .as_ref()
             .filter(|_| crate::preemption::is_observation_tool(name))
-            .map(|preemption| preemption.interruption_revision());
+            .map(|preemption| preemption.begin_observation(dispatch.preemption_caller()));
 
         // A queued text mutation can become stale while another agent is
         // typing into the same process. Refuse that overlap before cursor,
@@ -2810,9 +2808,10 @@ impl ToolRegistry {
                 }
             })
             .await;
-        if let (Some(preemption), Some(revision)) = (preemption.as_ref(), observed_interruption) {
-            if result.is_error != Some(true) {
-                preemption.record_observation(dispatch.preemption_caller(), revision);
+        if let (Some(preemption), Some(observation)) = (preemption.as_ref(), observation) {
+            // A request the person stopped cannot clear the stop itself.
+            if result.is_error != Some(true) && dispatch.check_request(preemption).is_ok() {
+                preemption.record_observation(dispatch.preemption_caller(), observation);
             }
         }
         match name {

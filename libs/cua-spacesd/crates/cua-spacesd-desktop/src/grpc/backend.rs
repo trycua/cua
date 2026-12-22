@@ -279,8 +279,10 @@ pub trait DesktopBackend: Send + Sync + 'static {
 
     fn clipboard_get(&self) -> Result<ClipboardData, ProviderError>;
 
-    /// Replaces every flavor with `data` (all empty clears the clipboard).
-    fn clipboard_set(&self, data: ClipboardData) -> Result<(), ProviderError>;
+    /// Replaces every flavor with `data` (all empty clears the clipboard) and
+    /// returns the canonical content that [`Self::clipboard_get`] will read
+    /// back without an extra read roundtrip.
+    fn clipboard_set(&self, data: ClipboardData) -> Result<ClipboardData, ProviderError>;
 
     fn window_action(
         &self,

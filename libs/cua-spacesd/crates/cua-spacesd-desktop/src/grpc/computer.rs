@@ -5,7 +5,7 @@
 //! cursor position and displays.
 
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use cua_proto::env::v1::{
     computer_service_server::ComputerService, keyboard_request, pointer_request,
@@ -49,7 +49,7 @@ fn viewer_clipboard_allowed<T>(
 
 /// Content and generation belong to one desktop backend. The enclosing mutex
 /// also serializes backend reads/writes with their generation updates.
-pub(super) struct ClipboardState {
+pub(crate) struct ClipboardState {
     generation: u64,
     hash: Option<u64>,
 }
@@ -63,17 +63,30 @@ impl Default for ClipboardState {
     }
 }
 
+fn next_generation(generation: u64) -> u64 {
+    generation.wrapping_add(1).max(1)
+}
+
+fn lock_clipboard(mutex: &Mutex<ClipboardState>) -> MutexGuard<'_, ClipboardState> {
+    mutex.lock().unwrap_or_else(|e| {
+        let mut g = e.into_inner();
+        g.hash = None;
+        mutex.clear_poison();
+        g
+    })
+}
+
 impl ClipboardState {
     fn observe(&mut self, hash: u64) -> u64 {
         if self.hash.is_some_and(|previous| previous != hash) {
-            self.generation += 1;
+            self.generation = next_generation(self.generation);
         }
         self.hash = Some(hash);
         self.generation
     }
 
     fn written(&mut self, hash: u64) -> u64 {
-        self.generation += 1;
+        self.generation = next_generation(self.generation);
         self.hash = Some(hash);
         self.generation
     }
@@ -702,7 +715,7 @@ impl ComputerService for Computer {
         viewer_clipboard_allowed(&request)?;
         let state = self.0.clone();
         let (data, generation) = blocking(move || {
-            let mut clipboard = state.clipboard.lock().unwrap();
+            let mut clipboard = lock_clipboard(&state.clipboard);
             let data = state.backend.clipboard_get().map_err(provider)?;
             let generation = clipboard.observe(clipboard_hash(&data));
             Ok((data, generation))
@@ -760,11 +773,10 @@ impl ComputerService for Computer {
             files: content.file_paths,
             image_png: content.image_png,
         };
-        let hash = clipboard_hash(&data);
         let generation = blocking(move || {
-            let mut clipboard = state.clipboard.lock().unwrap();
-            state.backend.clipboard_set(data).map_err(provider)?;
-            Ok(clipboard.written(hash))
+            let mut clipboard = lock_clipboard(&state.clipboard);
+            let canonical = state.backend.clipboard_set(data).map_err(provider)?;
+            Ok(clipboard.written(clipboard_hash(&canonical)))
         })
         .await?;
         Ok(Response::new(SetClipboardResponse { generation }))
@@ -811,5 +823,24 @@ impl ComputerService for Computer {
         Ok(Response::new(ListDisplaysResponse {
             displays: displays.into_iter().map(proto_display).collect(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_generation_wraps_past_zero() {
+        let mut state = ClipboardState {
+            generation: u64::MAX,
+            hash: Some(1),
+        };
+        assert_eq!(state.observe(2), 1);
+        assert_eq!(state.observe(2), 1);
+
+        state.generation = u64::MAX;
+        assert_eq!(state.written(3), 1);
+        assert_eq!(state.written(3), 2);
     }
 }

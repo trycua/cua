@@ -10108,6 +10108,95 @@ fn rebase_renderer_window_offset(
     offset
 }
 
+/// The display scale at which a page is reported larger than the `view` that
+/// shows it. Chromium on Wayland gives its window and controls in logical
+/// pixels but web content in physical ones, and a page's `document` fills its
+/// view. `None` when the page isn't larger than its view by one of Wayland's
+/// scales, which are multiples of 1/120.
+fn web_content_scale(view: (i32, i32, i32, i32), document: (i32, i32, i32, i32)) -> Option<f64> {
+    if view.2 <= 0 || view.3 <= 0 || document.2 <= 0 || document.3 <= 0 {
+        return None;
+    }
+    let rounding = [
+        (view.0, document.0),
+        (view.1, document.1),
+        (view.2, document.2),
+        (view.3, document.3),
+    ]
+    .iter()
+    .all(|(logical, physical)| logical.abs_diff(*physical) <= 1);
+    if rounding {
+        return None;
+    }
+    // The longer side has the least rounding in it.
+    let (logical, physical) = if view.2 >= view.3 {
+        (view.2, document.2)
+    } else {
+        (view.3, document.3)
+    };
+    let scale = (f64::from(physical) / f64::from(logical) * 120.0).round() / 120.0;
+    let fits = |logical: i32, physical: i32| {
+        (f64::from(physical) / scale - f64::from(logical)).abs() <= 1.0
+    };
+    (scale > 1.0
+        && fits(view.0, document.0)
+        && fits(view.1, document.1)
+        && fits(view.2, document.2)
+        && fits(view.3, document.3))
+    .then_some(scale)
+}
+
+fn unscale_extents((x, y, w, h): (i32, i32, i32, i32), scale: f64) -> (i32, i32, i32, i32) {
+    let logical = |value: i32| (f64::from(value) / scale).round() as i32;
+    (logical(x), logical(y), logical(w), logical(h))
+}
+
+/// [`web_content_scale`] of the scoped window's pages. Only for native Wayland
+/// windows on KWin: an XWayland one is measured in X11 pixels, which its pages
+/// already use.
+async fn web_content_scale_for_visited(
+    visited: &[Visited<'_>],
+    xid: u64,
+    scoped_frame: Option<usize>,
+) -> Option<f64> {
+    if !crate::wayland::kwin_capture::is_native_wayland(xid) {
+        return None;
+    }
+    // One surface has one scale, and its largest page has the least rounding.
+    let mut largest = None;
+    for node in visited.iter().filter(|node| {
+        scoped_frame.is_none_or(|scope| node.frame_ordinal == scope)
+            && node.has_component
+            && !node.in_web_doc
+            && is_web_document_role(&node.role)
+    }) {
+        let Some(extents) = window_extents(&node.acc).await else {
+            continue;
+        };
+        if extents.2 <= 0 || extents.3 <= 0 {
+            continue;
+        }
+        let size = i64::from(extents.2) * i64::from(extents.3);
+        if largest.is_none_or(|(_, _, most)| size > most) {
+            largest = Some((node, extents, size));
+        }
+    }
+    let (document, extents, _) = largest?;
+    let view = RawObjectRef::from_atspi(&call(document.acc.parent()).await?.ok()?)?;
+    let conn = shared_connection().await.ok()?;
+    let view = call(accessible_for(conn, &view)).await?.ok()?;
+    let scale = web_content_scale(window_extents(&view).await?, extents)?;
+    dlog!("element bounds: web content is reported at {scale} times its size");
+    Some(scale)
+}
+
+async fn window_extents(acc: &AccessibleProxy<'_>) -> Option<(i32, i32, i32, i32)> {
+    let component = call(call(acc.proxies()).await?.ok()?.component())
+        .await?
+        .ok()?;
+    call(component.get_extents(CoordType::Window)).await?.ok()
+}
+
 fn project_screen_extents(
     (x, y, w, h): (i32, i32, i32, i32),
     (offset_x, offset_y): (i32, i32),
@@ -10754,29 +10843,34 @@ async fn element_and_display_bounds(
         || bounded_blocking(move || native_wayland_origin_attested(pid, xid))
             .await
             .unwrap_or(false);
+    let web_scale = within_half_budget(web_content_scale_for_visited(visited, xid, scoped_frame))
+        .await
+        .flatten();
     let queries = scoped_component_nodes(&action_nodes, scoped_frame, |node| {
         (node.frame_ordinal, node.has_component)
     })
     .map(|(idx, node)| async move {
+        let scale = web_scale.filter(|_| node.in_web_doc || is_web_document_role(&node.role));
         let proxies = call(node.acc.proxies()).await?.ok()?;
         let comp = call(proxies.component()).await?.ok()?;
         // A trustworthy Screen answer wins over the Window reconstruction
         // (see `screen_extents_trusted`); web content keeps its document
         // origin path.
-        if coord == CoordType::Window && !node.in_web_doc {
+        if coord == CoordType::Window && !node.in_web_doc && scale.is_none() {
             if let Some(Ok(raw)) = call(comp.get_extents(CoordType::Screen)).await {
                 if screen_answer_overrides_window(raw, display, origin_attested) {
                     return project_screen_extents(raw, (0, 0), None).map(|bounds| (idx, bounds));
                 }
             }
         }
-        if let Some(Ok((x, y, w, h))) = call(comp.get_extents(coord)).await {
+        if let Some(Ok(raw)) = call(comp.get_extents(coord)).await {
             let document_origin = if node.in_web_doc {
                 web_document_origin
             } else {
                 None
             };
-            return project_screen_extents((x, y, w, h), (offset_x, offset_y), document_origin)
+            let raw = scale.map_or(raw, |scale| unscale_extents(raw, scale));
+            return project_screen_extents(raw, (offset_x, offset_y), document_origin)
                 .map(|bounds| (idx, bounds));
         }
         None
@@ -10798,6 +10892,64 @@ async fn element_and_display_bounds(
         }
     }
     (actions, display, complete, None)
+}
+
+#[cfg(test)]
+mod web_content_scale_tests {
+    use super::{unscale_extents, web_content_scale};
+
+    #[test]
+    fn a_page_reported_in_physical_pixels_gives_the_display_scale() {
+        // Chromium 159 and Electron 39 at 125%.
+        assert_eq!(
+            web_content_scale((16, 97, 668, 371), (20, 121, 835, 464)),
+            Some(1.25)
+        );
+        assert_eq!(
+            web_content_scale((0, 29, 600, 371), (0, 36, 750, 464)),
+            Some(1.25)
+        );
+        // 1.1 is 132/120; the sizes alone would give 1.1002.
+        assert_eq!(
+            web_content_scale((0, 0, 1897, 900), (0, 0, 2087, 990)),
+            Some(1.1)
+        );
+        assert_eq!(
+            web_content_scale((0, 0, 300, 700), (0, 0, 600, 1400)),
+            Some(2.0)
+        );
+        assert_eq!(unscale_extents((50, 86, 250, 75), 1.25), (40, 69, 200, 60));
+    }
+
+    #[test]
+    fn a_page_that_does_not_fill_its_view_at_one_scale_is_left_alone() {
+        let view = (16, 97, 668, 371);
+        for document in [
+            view,
+            // Within rounding of the same size.
+            (16, 97, 669, 372),
+            // A page as tall as its content.
+            (16, 97, 668, 2400),
+            // The right size in the wrong place, and the reverse.
+            (16, 97, 835, 464),
+            (20, 121, 835, 480),
+            (20, 121, 0, 0),
+            // Smaller than its view.
+            (8, 49, 334, 186),
+        ] {
+            assert_eq!(web_content_scale(view, document), None, "{document:?}");
+        }
+        // A pixel of rounding is most of 1% in a small view.
+        assert_eq!(
+            web_content_scale((16, 97, 100, 80), (16, 97, 101, 81)),
+            None
+        );
+        assert_eq!(
+            web_content_scale((16, 97, 371, 668), (16, 97, 371, 2400)),
+            None
+        );
+        assert_eq!(web_content_scale((0, 0, 0, 0), (0, 0, 835, 464)), None);
+    }
 }
 
 #[cfg(test)]

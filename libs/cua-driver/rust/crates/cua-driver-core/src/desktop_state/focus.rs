@@ -5,7 +5,7 @@
 //! deadline worker owns restoration, including on cancellation and unwind.
 //! No focus token comes from arguments, session labels or a preview frame.
 
-use super::{desktop, DesktopState, Event, Window};
+use super::{desktop, Coverage, DesktopState, Event, Window};
 use crate::tool::DesktopLease;
 use anyhow::{bail, ensure, Result};
 use std::future::Future;
@@ -176,6 +176,7 @@ impl Loan {
                     .iter()
                     .any(|id| id.matches_notice(w)),
                 Event::Disconnected | Event::Menu(_, true) => true,
+                Event::Connected(c) if !c.contains(Coverage::FOCUS) => true,
                 _ => false,
             };
             if retire {
@@ -214,6 +215,9 @@ impl Loan {
                     self.phase = Phase::Watching(now);
                 }
                 Event::Disconnected => self.phase = Phase::Watching(now),
+                Event::Connected(c) if !c.contains(Coverage::FOCUS) => {
+                    self.phase = Phase::Watching(now)
+                }
                 _ => {}
             }
             return;
@@ -224,6 +228,11 @@ impl Loan {
         let unchanged = self.ticket + 1 == epoch;
         match event {
             Event::Disconnected => self.revoke("desktop event stream disconnected"),
+            Event::Connected(coverage) if !coverage.contains(Coverage::FOCUS) => {
+                self.revoke("desktop focus coverage changed")
+            }
+            // A new baseline never repairs the proof of a previous source.
+            Event::Connected(_) => {}
             Event::Modal(w) if affects_target(w) => self.revoke("target opened a modal window"),
             Event::Menu(w, true) if affects_target(w) => self.revoke("target opened a menu"),
             Event::Close(w) if w.id == target.id => self.revoke("target closed"),

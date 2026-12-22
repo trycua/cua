@@ -3,7 +3,7 @@
 
 //! Out-of-context WinEvents are delivered on the installing thread.
 
-use std::collections::{HashMap, HashSet};
+use cua_driver_core::desktop_state::filter::WindowFilter;
 #[cfg(target_os = "windows")]
 use std::sync::{mpsc, Mutex, OnceLock};
 
@@ -18,67 +18,10 @@ use windows::Win32::{
     },
 };
 
+#[cfg(target_os = "windows")]
 type RectBounds = (i32, i32, i32, i32);
 
-#[derive(Default)]
-struct FilterState {
-    bounds: HashMap<u64, RectBounds>,
-    known_visible: HashSet<u64>,
-}
-
-impl FilterState {
-    fn seed(&mut self, initial: impl IntoIterator<Item = (u64, Option<RectBounds>)>) {
-        self.bounds.clear();
-        self.known_visible.clear();
-        for (id, rect) in initial {
-            if id != 0 {
-                self.known_visible.insert(id);
-                if let Some(rect) = rect {
-                    self.bounds.insert(id, rect);
-                }
-            }
-        }
-    }
-
-    /// Return `true` only when a newly visible top-level window was not already
-    /// tracked as visible. Filters hidden IME/XAML/message-only helper HWNDs
-    /// (`CreateWindowEx` without `WS_VISIBLE`), zero/1px helper windows,
-    /// DWM-cloaked windows, and duplicate `CREATE`+`SHOW` notifications.
-    fn record_open(&mut self, id: u64, rect: Option<RectBounds>) -> bool {
-        if id == 0 {
-            return false;
-        }
-        let Some(rect) = rect else {
-            return false;
-        };
-        if rect.2 < 2 || rect.3 < 2 {
-            return false;
-        }
-        if !self.known_visible.insert(id) {
-            return false;
-        }
-        self.bounds.insert(id, rect);
-        true
-    }
-
-    fn record_hide(&mut self, id: u64) {
-        self.known_visible.remove(&id);
-        self.bounds.remove(&id);
-    }
-
-    /// Return `true` only when a visible window's bounding rectangle changed
-    /// since the last observation (filtering non-geometric `LOCATIONCHANGE`
-    /// notifications fired during focus or text-layout updates).
-    fn record_geometry(&mut self, id: u64, current: Option<RectBounds>) -> bool {
-        let Some(rect) = current else {
-            return true;
-        };
-        match self.bounds.insert(id, rect) {
-            Some(prev) => prev != rect,
-            None => true,
-        }
-    }
-}
+type FilterState = WindowFilter<u64>;
 
 #[cfg(target_os = "windows")]
 fn filter_state() -> &'static Mutex<FilterState> {
@@ -245,7 +188,9 @@ pub(crate) fn watch(_: Window) {
                     .unwrap_or_else(|p| p.into_inner())
                     .seed(initial);
                 if hooks.iter().all(|hook| !hook.0.is_null()) && ready.send(()).is_ok() {
-                    desktop().publish(Event::Connected);
+                    desktop().publish(Event::Connected(
+                        cua_driver_core::desktop_state::Coverage::STRUCTURE,
+                    ));
                     let mut message = MSG::default();
                     while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                         let _ = DispatchMessageW(&message);

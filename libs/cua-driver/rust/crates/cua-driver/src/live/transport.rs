@@ -552,7 +552,7 @@ async fn requests(
             _ = async {
                 if let Some((_, camera)) = live.ready() {
                     tokio::select! {
-                        _ = guard.structure_changed(std::time::Duration::from_millis(80)) => {}
+                        _ = guard.structure_changed(cua_driver_core::desktop_state::Coverage::STRUCTURE, std::time::Duration::from_millis(80)) => {}
                         _ = camera.wait_for_end() => {}
                     }
                 }

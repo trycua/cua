@@ -7,7 +7,7 @@
 
 use super::X;
 use anyhow::Result;
-use cua_driver_core::desktop_state::{desktop, Event, Window};
+use cua_driver_core::desktop_state::{desktop, Coverage, Event, Window};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use x11rb::connection::Connection;
@@ -45,6 +45,7 @@ struct Source {
     wm_state: u32,
     modal: u32,
     damage: bool,
+    coverage: Coverage,
 }
 
 impl Source {
@@ -57,9 +58,15 @@ impl Source {
                 .event_mask(EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY),
         )?
         .check()?;
+        let mut coverage = if crate::session::backend() == crate::session::Backend::X11 {
+            Coverage::STRUCTURE
+        } else {
+            Coverage::WINDOWS
+        };
         if c.xfixes_query_version(2, 0)
             .is_ok_and(|cookie| cookie.reply().is_ok())
         {
+            coverage |= Coverage::CURSOR;
             c.xfixes_select_cursor_input(x.root, CursorNotifyMask::DISPLAY_CURSOR)?
                 .check()?;
         }
@@ -72,8 +79,12 @@ impl Source {
                 .damage_query_version(1, 1)
                 .is_ok_and(|cookie| cookie.reply().is_ok()),
             x,
+            coverage,
             clients: HashMap::new(),
         };
+        if source.damage {
+            source.coverage |= Coverage::PAINT;
+        }
         source.refresh()?;
         source.focus();
         Ok(source)
@@ -90,6 +101,9 @@ impl Source {
     }
 
     fn focus(&self) {
+        if !self.coverage.contains(Coverage::FOCUS) {
+            return;
+        }
         let focus = self.x.active_window().map(|id| self.window(id));
         desktop().publish(Event::Focus(focus.unwrap_or_default()));
     }
@@ -162,7 +176,7 @@ impl Source {
     }
 
     fn run(mut self) -> Result<()> {
-        desktop().publish(Event::Connected);
+        desktop().publish(Event::Connected(self.coverage));
         loop {
             let event = match self.x.conn.wait_for_event()? {
                 XEvent::PropertyNotify(e) if e.window == self.x.root => {
@@ -177,7 +191,9 @@ impl Source {
                     continue;
                 }
                 XEvent::FocusIn(e)
-                    if e.mode == NotifyMode::NORMAL && self.clients.contains_key(&e.event) =>
+                    if self.coverage.contains(Coverage::FOCUS)
+                        && e.mode == NotifyMode::NORMAL
+                        && self.clients.contains_key(&e.event) =>
                 {
                     Event::Focus(self.window(e.event))
                 }

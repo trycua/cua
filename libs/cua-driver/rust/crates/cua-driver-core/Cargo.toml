@@ -16,6 +16,7 @@ rego = ["dep:regorus"]
 script = ["dep:rquickjs"]
 
 [dependencies]
+bitflags = "2"
 cua-driver-contract = { path = "../cua-driver-contract" }
 tokio = { workspace = true }
 serde = { workspace = true }

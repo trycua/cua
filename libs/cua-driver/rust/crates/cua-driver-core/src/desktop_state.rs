@@ -5,6 +5,7 @@
 //! is a reason to re-read the native fact, never proof of input delivery.
 //! See cua-driver/models/desktop_state.tla for the admission/cleanup boundary.
 
+pub mod filter;
 mod focus;
 mod watch;
 use focus::Loan;
@@ -37,6 +38,25 @@ impl Window {
     }
 }
 
+bitflags::bitflags! {
+    /// Which changes the current source promises to deliver. A hint may
+    /// still arrive for an uncovered class. Only coverage may suppress a
+    /// fallback timer, and even a covered class never grants send authority.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct Coverage: u16 {
+        const FOCUS = 1;
+        const LIFETIME = 2;
+        const GEOMETRY = 4;
+        const STACKING = 8;
+        const MODAL = 16;
+        const MENU = 32;
+        const PAINT = 64;
+        const CURSOR = 128;
+        const WINDOWS = Self::LIFETIME.bits() | Self::GEOMETRY.bits() | Self::STACKING.bits();
+        const STRUCTURE = Self::FOCUS.bits() | Self::WINDOWS.bits() | Self::MODAL.bits() | Self::MENU.bits();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     Focus(Window),
@@ -49,7 +69,7 @@ pub enum Event {
     Menu(Window, bool),
     Paint(u64),
     Cursor,
-    Connected,
+    Connected(Coverage),
     Disconnected,
 }
 
@@ -57,9 +77,7 @@ pub enum Event {
 /// repaint and cursor wakes. Only the former can invalidate a native proof.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DesktopSnapshot {
-    /// Native structural notifications are available. Without them an
-    /// explicit wait still needs its bounded native readback.
-    pub connected: bool,
+    pub coverage: Coverage,
     pub epoch: u64,
     pub sequence: u64,
     pub focus: Option<Window>,
@@ -168,9 +186,21 @@ impl DesktopState {
                             view.paint = view.paint.filter(|&(id, _)| id != window.id);
                         }
                     }
-                    Event::Connected => view.connected = true,
+                    Event::Connected(coverage) => {
+                        view.coverage = coverage;
+                        if !coverage.contains(Coverage::FOCUS) {
+                            view.focus = None;
+                            view.focus_epoch = epoch;
+                        }
+                        if !coverage.contains(Coverage::MENU) {
+                            view.menu = None;
+                        }
+                        if !coverage.contains(Coverage::PAINT) {
+                            view.paint = None;
+                        }
+                    }
                     Event::Disconnected => {
-                        view.connected = false;
+                        view.coverage = Coverage::empty();
                         view.focus_epoch = epoch;
                         view.focus = None;
                         view.menu = None;

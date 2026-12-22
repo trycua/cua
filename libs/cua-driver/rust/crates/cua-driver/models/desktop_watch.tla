@@ -6,14 +6,16 @@
 \* Two authorized producers can refer to the same native window id.
 EXTENDS Naturals, Sequences
 CONSTANT Mutation
-VARIABLES log, ring, a, b, frames, anchor, hint, epoch,
+VARIABLES coverage, timed, log, ring, a, b, frames, anchor, hint, epoch,
           cursor, seen, phase, notified, delivered, expected
 publisher == <<log, ring, a, b, frames, anchor, hint, epoch>>
 reader == <<cursor, seen, phase, notified, delivered, expected>>
-vars == <<publisher, reader>>
+vars == <<coverage, timed, publisher, reader>>
 seq == Len(log) + a + b
 AppendBounded(r, e) == Append(IF Len(r) = 2 THEN Tail(r) ELSE r, e)
 Init ==
+    /\ coverage \in {{"focus"},{"focus","geometry","menu"}}
+    /\ timed = FALSE
     /\ hint = 0 /\ log = <<>> /\ ring = <<>> /\ epoch = 0
     /\ a = 0 /\ b = 0 /\ frames = 0 /\ anchor = 0
     /\ cursor = 0 /\ seen = 0 /\ phase = "idle" /\ notified = FALSE
@@ -77,10 +79,18 @@ Read ==
     /\ UNCHANGED <<publisher, notified>>
 \* A parked, caught-up subscriber with exhausted producers may idle.
 Done == /\ phase = "parked" /\ ~notified /\ seq = 5 /\ UNCHANGED vars
-Next == (\E e \in 1..6: Structure(e)) \/ Repaint(TRUE) \/ Repaint(FALSE)
+Progress == (\E e \in 1..6: Structure(e)) \/ Repaint(TRUE) \/ Repaint(FALSE)
         \/ Arm \/ Check \/ Park \/ Wake \/ Read \/ Done
+Next == /\ UNCHANGED coverage
+        /\ Progress
+        /\ timed' = IF phase = "checked" /\ phase' = "parked"
+                    THEN Mutation # "uncovered" /\ ~({"focus","geometry","menu"} \subseteq coverage)
+                    ELSE timed
 Spec == Init /\ [][Next]_vars
 
+\* An uncovered geometry or menu change produces no wake. Parking
+\* without a timeout is safe only if all requested classes arrive.
+CoveredOrTimed == phase = "parked" /\ ~timed => {"focus","geometry","menu"} \subseteq coverage
 NoLostWake == phase = "parked" /\ cursor # seq => notified
 OrderedOrRefresh == delivered = expected
 ScopedFrames == frames = a

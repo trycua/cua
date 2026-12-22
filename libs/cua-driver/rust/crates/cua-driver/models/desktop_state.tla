@@ -8,7 +8,7 @@
 \* runs. Expiry revokes permission immediately. Physical cleanup must drain.
 EXTENDS Naturals
 CONSTANT Mutation
-VARIABLES mode, phase, worker, sends, age, idle, reaction, cause,
+VARIABLES coverage, read, mode, phase, worker, sends, age, idle, reaction, cause,
           published, epoch, ticket, valid, focus, menu, priorSafe, painted,
           used, delivered, request, result
 clock == <<age, idle, reaction>>
@@ -16,7 +16,7 @@ lane == <<mode, phase, worker, sends, clock, cause>>
 desktop == <<published, epoch, focus, menu, priorSafe, painted>>
 audit == <<used, delivered, request, result>>
 proof == <<ticket, valid>>
-vars == <<lane, desktop, proof, audit>>
+vars == <<coverage, read, lane, desktop, proof, audit>>
 Busy == worker # "none"
 Open == phase \in {"Ready", "Checked", "Sent"}
 Prior == IF mode = "active" THEN "target" ELSE "prior"
@@ -34,6 +34,8 @@ Transit == 3
 Mapping == 4
 GuardEnd == IF reaction = "mapping" THEN Mapping ELSE Transit
 Init ==
+    /\ coverage \in {{"focus"},{"focus","geometry","menu"}}
+    /\ read = FALSE
     /\ mode \in {"active", "borrowed", "background"}
     /\ phase = "Ready" /\ worker = "none" /\ sends = 0
     /\ age = 0 /\ idle = 0 /\ reaction = "none" /\ cause = ""
@@ -190,13 +192,21 @@ Acknowledge ==
     /\ result' = "stopped"
     /\ UNCHANGED <<lane, desktop, proof, used, delivered, request>>
 Done == phase = "Done" /\ UNCHANGED vars
-Next == Check \/ React("queued") \/ React("mapping") \/ WatchTick \/ Retire \/ Send \/ Refuse \/ Handoff \/ Drain \/ Damage \/ Tick
+Progress == Check \/ React("queued") \/ React("mapping") \/ WatchTick \/ Retire \/ Send \/ Refuse \/ Handoff \/ Drain \/ Damage \/ Tick
         \/ Stop("cancel") \/ Stop("error") \/ Stop("end")
         \/ (\E e \in {"steal","user","redirect","target","modal","menu","dismiss","closed","structure","clear","unrelated","disconnect"} : Publish(e, FALSE))
         \/ Publish("modal", TRUE) \/ Publish("menu", TRUE)
         \/ Cleanup \/ Reply(Prior) \/ Reply("other") \/ Timeout \/ Acknowledge \/ Done
+Next == /\ UNCHANGED coverage
+        /\ Progress
+        /\ read' = IF phase = "Ready" /\ phase' = "Checked"
+                   THEN ~(Mutation = "partial_read" /\ coverage = {"focus"})
+                   ELSE IF phase' = "Ready" THEN FALSE ELSE read
 Spec == Init /\ [][Next]_vars
 
+\* A source covering focus alone cannot certify that geometry or a
+\* menu stayed put. Every new worker needs a fresh native observation.
+PartialNeedsRead == phase = "Sent" /\ "geometry" \notin coverage => read
 MonotoneEpoch == epoch = published
 FreshAtSend == used # "stale"
 DamageIsNotDelivery == delivered # "paint"

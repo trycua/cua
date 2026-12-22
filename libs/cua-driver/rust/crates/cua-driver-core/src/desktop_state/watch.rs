@@ -4,7 +4,7 @@
 //! Transport-independent subscriptions. The desktop journal carries only
 //! metadata. A frame travels exclusively on its authorized producer's feed.
 
-use super::{DesktopSnapshot, DesktopState, Event};
+use super::{Coverage, DesktopSnapshot, DesktopState, Event};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -69,13 +69,16 @@ impl DesktopWatch<'_> {
         self.cursor
     }
 
-    /// A structural wait ignores cursor and paint traffic. On a desktop
-    /// without native notifications, the caller supplies its fallback
-    /// interval. The deadline is fixed before waiting, even under repaint.
-    pub async fn structure_changed(&mut self, fallback: Duration) {
+    /// A structural wait ignores cursor and paint traffic. If the source
+    /// cannot report every requested structural change, also wake after
+    /// the supplied fallback interval. The deadline is fixed before waiting, even under repaint.
+    pub async fn structure_changed(&mut self, needs: Coverage, fallback: Duration) {
         let before = self.cursor;
         let change = async { while self.changed().await.snapshot.epoch == before.epoch {} };
-        if before.connected {
+        if !needs.is_empty()
+            && before.coverage.contains(needs)
+            && Coverage::STRUCTURE.contains(needs)
+        {
             change.await;
         } else {
             let _ = tokio::time::timeout(fallback, change).await;
@@ -161,11 +164,11 @@ mod tests {
     #[tokio::test]
     async fn a_structural_wait_ignores_damage_and_observes_disconnect() {
         let state = DesktopState::default();
-        state.publish(Event::Connected);
+        state.publish(Event::Connected(Coverage::STRUCTURE));
         let mut watch = state.subscribe();
         state.publish(Event::Paint(7));
         state.publish(Event::Cursor);
-        let wait = watch.structure_changed(Duration::ZERO);
+        let wait = watch.structure_changed(Coverage::STRUCTURE, Duration::ZERO);
         tokio::pin!(wait);
         tokio::select! {
             biased;
@@ -174,9 +177,61 @@ mod tests {
         }
         state.publish(Event::Disconnected);
         wait.await;
-        assert!(!state.snapshot().connected);
+        assert!(state.snapshot().coverage.is_empty());
         let mut offline = state.subscribe();
-        offline.structure_changed(Duration::ZERO).await;
+        offline
+            .structure_changed(Coverage::STRUCTURE, Duration::ZERO)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn partial_stream_keeps_the_deadline_and_still_wakes_immediately_on_events() {
+        for (available, needed) in [
+            (Coverage::FOCUS, Coverage::WINDOWS),
+            (
+                Coverage::WINDOWS | Coverage::PAINT,
+                Coverage::FOCUS | Coverage::WINDOWS,
+            ),
+            (Coverage::STRUCTURE - Coverage::MENU, Coverage::STRUCTURE),
+            (Coverage::all(), Coverage::PAINT),
+        ] {
+            let state = DesktopState::default();
+            state.publish(Event::Connected(available));
+            let mut watch = state.subscribe();
+            state.publish(Event::Paint(1));
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                watch.structure_changed(needed, Duration::ZERO),
+            )
+            .await
+            .expect("uncovered events require a fallback");
+            state.publish(Event::WindowList);
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                watch.structure_changed(needed, Duration::from_secs(60)),
+            )
+            .await
+            .expect("events should still wake a fallback wait");
+        }
+    }
+
+    #[tokio::test]
+    async fn losing_coverage_retires_old_hints_and_wakes_a_covered_waiter() {
+        let state = DesktopState::default();
+        state.publish(Event::Connected(Coverage::STRUCTURE));
+        let target = Window { id: 1, pid: 2 };
+        state.publish(Event::Focus(target));
+        state.publish(Event::Menu(target, true));
+        let mut watch = state.subscribe();
+        state.publish(Event::Connected(Coverage::LIFETIME));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            watch.structure_changed(Coverage::FOCUS, Duration::from_secs(60)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(watch.snapshot().focus, None);
+        assert_eq!(watch.snapshot().menu, None);
     }
 
     #[tokio::test]

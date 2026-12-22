@@ -875,7 +875,7 @@ impl Live {
                 return Ok(now);
             }
             let ready = tokio::select! {
-                _ = events.structure_changed(Duration::from_millis(120)) => false,
+                _ = events.structure_changed(cua_driver_core::desktop_state::Coverage::STRUCTURE, Duration::from_millis(120)) => false,
                 _ = tokio::time::sleep_until(end) => true,
                 _ = async {
                     match until {

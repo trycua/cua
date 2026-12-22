@@ -64,6 +64,7 @@ cua-driver/observation.tla	observation_no_guard.cfg	TargetGuarded
 cua-driver/observation.tla	observation_skip_focus.cfg	FocusChecked
 cua-driver/observation.tla	observation_trust_damage.cfg	DamageIsNotEvidence
 cua-driver/desktop_state.tla	desktop_state.cfg	pass
+cua-driver/desktop_state.tla	desktop_state_partial_read.cfg	PartialNeedsRead
 cua-driver/desktop_state.tla	desktop_state_skip_event.cfg	MonotoneEpoch
 cua-driver/desktop_state.tla	desktop_state_skip_recheck.cfg	FreshAtSend
 cua-driver/desktop_state.tla	desktop_state_launder.cfg	FreshAtSend
@@ -114,6 +115,7 @@ cua-driver/desktop_handback.tla	desktop_handback_drop_clear.cfg	PromptModal
 cua-driver/desktop_handback.tla	desktop_handback_guess_clear.cfg	FreshReadback
 cua-driver/desktop_handback.tla	desktop_handback_follow_return.cfg	SwitchLatched
 cua-driver/desktop_watch.tla	desktop_watch.cfg	pass
+cua-driver/desktop_watch.tla	desktop_watch_uncovered.cfg	CoveredOrTimed
 cua-driver/desktop_watch.tla	desktop_watch_late_arm.cfg	NoLostWake
 cua-driver/desktop_watch.tla	desktop_watch_drop_wake.cfg	NoLostWake
 cua-driver/desktop_watch.tla	desktop_watch_partial.cfg	OrderedOrRefresh

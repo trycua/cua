@@ -14,9 +14,13 @@ use core_foundation::{
     runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopSource, CFRunLoopSourceRef},
     string::{CFString, CFStringRef},
 };
-use cua_driver_core::desktop_state::{desktop, Event, Window};
+use cua_driver_core::desktop_state::{
+    desktop,
+    filter::{is_visible_size, WindowFilter},
+    Coverage, Event, Window,
+};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     ffi::c_void,
     sync::{mpsc, Mutex, OnceLock},
     time::Duration,
@@ -31,69 +35,36 @@ const AX_READ_TIMEOUT_SECONDS: f32 = 0.2;
 
 #[derive(Default)]
 struct FilterState {
-    bounds: HashMap<u32, RoundedBounds>,
-    known_windows: HashSet<u32>,
+    windows: WindowFilter<u32>,
     ignored_popups: HashSet<u32>,
 }
 
 impl FilterState {
     fn reset(&mut self, initial: impl IntoIterator<Item = (u32, Option<RoundedBounds>)>) {
-        self.bounds.clear();
-        self.known_windows.clear();
+        self.windows.seed(initial);
         self.ignored_popups.clear();
-        for (id, rect) in initial {
-            if id != 0 {
-                self.known_windows.insert(id);
-                if let Some(rect) = rect {
-                    self.bounds.insert(id, rect);
-                }
-            }
-        }
     }
 
-    /// Return `true` only when a window's WindowServer bounds actually changed
-    /// since the last observation (filtering spurious AXMoved/AXResized fired by
-    /// Chromium/Electron during DOM text reflow or focus changes).
     fn record_geometry(&mut self, id: u32, current: Option<RoundedBounds>) -> bool {
-        let Some(rect) = current else {
-            return true;
-        };
-        match self.bounds.insert(id, rect) {
-            Some(prev) => prev != rect,
-            None => true,
-        }
+        self.windows.record_geometry(id, current)
     }
 
-    /// Return `true` only when a newly reported visible window was not already
-    /// open for this process (filtering lazy AXWindowCreated emitted for an
-    /// existing main window or offscreen/zero-size helper windows).
     fn record_open(&mut self, id: u32, rect: Option<RoundedBounds>) -> bool {
-        if id == 0 {
-            return false;
+        if is_visible_size(rect) {
+            self.ignored_popups.remove(&id);
         }
-        let Some(rect) = rect else {
-            return false;
-        };
-        if rect.2 < 2 || rect.3 < 2 {
-            return false;
-        }
-        self.ignored_popups.remove(&id);
-        if !self.known_windows.insert(id) {
-            return false;
-        }
-        self.bounds.insert(id, rect);
-        true
+        self.windows.record_open(id, rect)
     }
 
     fn is_known(&self, id: u32) -> bool {
-        self.known_windows.contains(&id)
+        self.windows.is_known(id)
     }
 
     /// Track a newly created passive auxiliary popup whose `Event::Open` was
     /// suppressed, so its matching `AXUIElementDestroyed` does not emit an
     /// orphan `Event::Close`.
     fn record_ignored_popup(&mut self, id: u32) {
-        if id != 0 && !self.known_windows.contains(&id) {
+        if id != 0 && !self.windows.is_known(id) {
             self.ignored_popups.insert(id);
         }
     }
@@ -111,8 +82,7 @@ impl FilterState {
     /// Record that `id` closed. Returns `false` when `id` was an ignored
     /// passive popup (dropping its orphan `Event::Close`), and `true` otherwise.
     fn record_close(&mut self, id: u32) -> bool {
-        self.known_windows.remove(&id);
-        self.bounds.remove(&id);
+        self.windows.record_hide(id);
         !self.ignored_popups.remove(&id)
     }
 }
@@ -612,10 +582,7 @@ pub(crate) fn watch(target: Window) {
             let rect = rounded_window_bounds(target.id as u32);
             let mut filter = filter_state().lock().unwrap_or_else(|p| p.into_inner());
             filter.ignored_popups.remove(&(target.id as u32));
-            filter.known_windows.insert(target.id as u32);
-            if let Some(rect) = rect {
-                filter.bounds.entry(target.id as u32).or_insert(rect);
-            }
+            filter.windows.remember(target.id as u32, rect);
         }
         return;
     }
@@ -700,9 +667,9 @@ pub(crate) fn watch(target: Window) {
     let source = started.recv_timeout(Duration::from_millis(250)).ok();
     let subscribed = source.as_ref().is_some_and(|(_, ready)| *ready);
     *current = source.map(|(rl, _)| (pid, rl));
-    if subscribed != desktop().snapshot().connected {
+    if subscribed != desktop().snapshot().coverage.contains(Coverage::STRUCTURE) {
         desktop().publish(if subscribed {
-            Event::Connected
+            Event::Connected(Coverage::STRUCTURE)
         } else {
             Event::Disconnected
         });

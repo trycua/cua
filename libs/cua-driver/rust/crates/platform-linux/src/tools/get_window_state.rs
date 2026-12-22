@@ -1669,7 +1669,10 @@ mod get_window_state_actions_tests {
         let entry = build_element_entry(&unproven, Some(7), None).unwrap();
         assert_eq!(entry["element_index"], 1);
         assert!(entry.get("element_token").is_none());
-        assert!(crate::atspi::snapshot::AtspiSnapshot::from_nodes(&[unproven.clone()]).is_empty());
+        assert!(
+            crate::atspi::snapshot::AtspiSnapshot::from_nodes(std::slice::from_ref(&unproven))
+                .is_empty()
+        );
 
         let mut proven = unproven;
         proven.identity = Some(crate::atspi::AtspiIdentity {

@@ -18,7 +18,9 @@
 #include <src/devices/IKeyboard.hpp>
 #include <src/event/EventBus.hpp>
 #include <src/output/Monitor.hpp>
+#include <src/protocols/PointerConstraints.hpp>
 #include <src/protocols/core/Compositor.hpp>
+#include <src/protocols/core/Subcompositor.hpp>
 #include <src/state/MonitorState.hpp>
 #include <src/desktop/state/FocusState.hpp>
 #include <src/pointer/PointerManager.hpp>
@@ -197,6 +199,33 @@ ExternalPointerMotion::Point cursor_position() {
 void warp_pointer(const Vector2D& logical) {
     ::Pointer::mgr()->warpTo(logical);
     pointer_motion().rebase(cursor_position());
+}
+bool surface_within_root(SP<CWLSurfaceResource> surface, const SP<CWLSurfaceResource>& root) {
+    if (!root) return false;
+    // Bounded walk so a malformed or cyclic subsurface chain fails closed.
+    for (unsigned depth = 0; surface && depth < 64; ++depth) {
+        if (surface == root) return true;
+        if (!surface->m_role || surface->m_role->role() != SURFACE_ROLE_SUBSURFACE) return false;
+        const auto sub = static_cast<CSubsurfaceRole*>(surface->m_role.get())->m_subsurface.lock();
+        surface = sub ? sub->m_parent.lock() : nullptr;
+    }
+    return false;
+}
+bool surface_has_active_constraint(const SP<CWLSurfaceResource>& surface) {
+    const auto hl = Desktop::View::CWLSurface::fromResource(surface);
+    const auto active = hl ? hl->constraint() : nullptr;
+    return active && active->isActive() && active->owner() == hl;
+}
+// Hyprland 0.57+ activates pointer constraints on pointerFocus (including child
+// subsurfaces of the focused window); 0.56.2 activates them on the focused
+// window's root surface. Fail closed whenever the active constraint owner
+// cannot be confirmed as the target window's root surface or a subsurface of it.
+bool target_owns_constraint(const SP<CWLSurfaceResource>& root, const SP<CWLSurfaceResource>& pointer_focus) {
+    if (!root) return false;
+    if (pointer_focus)
+        return surface_within_root(pointer_focus, root) &&
+            (surface_has_active_constraint(pointer_focus) || surface_has_active_constraint(root));
+    return surface_has_active_constraint(root);
 }
 constexpr auto kDelivered = R"({"ok":true,"effect":"unverifiable","route":"synthetic_events"})";
 constexpr auto kForegroundDelivered = R"({"ok":true,"effect":"unverifiable","route":"primary_foreground"})";
@@ -607,7 +636,9 @@ struct InputExperiment::Impl {
     }
     bool primary_conflict(const Client& c) const {
         if (c.route == InputRoute::primary_foreground)
-            return foreground_started && !foreground_activating && !foreground_guard(c).can_dispatch(foreground_needs_pointer);
+            return foreground_started && !foreground_activating &&
+                !foreground_guard(c).can_dispatch(foreground_needs_pointer,
+                    foreground_needs_keyboard && !foreground_needs_pointer);
         return primary_conflict(c.surface.lock());
     }
     bool primary_conflict(const SP<CWLSurfaceResource>& surface) const {
@@ -904,14 +935,19 @@ struct InputExperiment::Impl {
             foreground_resources_match(seat->m_keyboards, foreground_keyboards);
     }
     ForegroundGuard foreground_guard(const Client& c) const {
+        const auto window = c.window.lock();
         const auto root = c.surface.lock();
-        const auto geometry = target_geometry(c.window.lock(), root);
+        const auto geometry = target_geometry(window, root);
         bool pressed = !input_manager()->getKeysFromAllKBs().empty();
         for (const auto& kb : input_manager()->m_keyboards) {
             if (!kb->m_enabled || kb->isVirtual()) continue;
             for (std::uint32_t code = 0; code <= KEY_MAX && !pressed; ++code) pressed = kb->getPressed(code);
         }
         const bool exact_root = geometry && *geometry == c.geometry;
+        const bool constrained = input_manager()->isConstrained();
+        const bool exact_keyboard_focus = root && seat_manager()->m_state.keyboardFocus == root &&
+            Desktop::focusState()->window() == window && Desktop::focusState()->surface() == root;
+        const auto pointer_focus = seat_manager()->m_state.pointerFocus.lock();
         return {
             .exact_root = exact_root,
             .primary_binding = !exact_root || unique_primary_seat(root->client()),
@@ -921,10 +957,11 @@ struct InputExperiment::Impl {
             .grab = bool(seat_manager()->m_seatGrab) || bool(layout_manager()->dragController()->target()) ||
                 !exclusive_layer_surfaces().empty(),
             .dnd = PROTO::data && PROTO::data->dndActive(),
-            .constraint = input_manager()->isConstrained(),
-            .exact_keyboard_focus = root && seat_manager()->m_state.keyboardFocus == root &&
-                Desktop::focusState()->window() == c.window.lock() && Desktop::focusState()->surface() == root,
-            .exact_pointer_focus = root && seat_manager()->m_state.pointerFocus == root,
+            .constraint = constrained,
+            .own_constraint = constrained && exact_root && exact_keyboard_focus &&
+                target_owns_constraint(root, pointer_focus),
+            .exact_keyboard_focus = exact_keyboard_focus,
+            .exact_pointer_focus = root && pointer_focus == root,
         };
     }
     // Hyprland reports each keyboard's raw masks in that keyboard's own keymap
@@ -970,7 +1007,8 @@ struct InputExperiment::Impl {
         // activation, changes what the remaining events mean.
         if (foreground_needs_keyboard && capture_foreground_modifiers(true) != foreground_modifiers)
             throw ForegroundFailure{ForegroundFailureReason::keyboard_state};
-        const auto failure = foreground_guard(c).dispatch_failure(foreground_needs_pointer);
+        const auto failure = foreground_guard(c).dispatch_failure(foreground_needs_pointer,
+            foreground_needs_keyboard && !foreground_needs_pointer);
         if (failure != ForegroundFailureReason::none) throw ForegroundFailure{failure};
     }
     void finish_foreground() {
@@ -1002,12 +1040,14 @@ struct InputExperiment::Impl {
         foreground_started = false;
         foreground_keyboard_used = false;
         foreground_needs_keyboard = false;
+        foreground_needs_pointer = false;
     }
     void start_foreground(Client& c, double x, double y, bool needs_pointer, bool needs_keyboard,
                           const std::array<std::uint32_t, 4>& modifiers) {
         const auto root = c.surface.lock();
         const auto physical = seat_manager()->m_keyboard.lock();
-        const auto failure = foreground_guard(c).activation_failure();
+        const bool allow_own_constraint = needs_keyboard && !needs_pointer;
+        const auto failure = foreground_guard(c).activation_failure(allow_own_constraint);
         if (failure != ForegroundFailureReason::none) throw ForegroundFailure{failure};
         if (needs_keyboard && !physical) throw ForegroundFailure{ForegroundFailureReason::physical_keyboard};
         if (needs_keyboard && !physical_keyboard_state) throw ForegroundFailure{ForegroundFailureReason::keyboard_state};
@@ -1043,7 +1083,7 @@ struct InputExperiment::Impl {
             Desktop::focusState()->fullWindowFocus(c.window.lock(), Desktop::FOCUS_REASON_OTHER, root);
         foreground_activating = false;
         if (lease != &c) throw ForegroundFailure{ForegroundFailureReason::lease};
-        const auto focus_failure = foreground_guard(c).dispatch_failure(false);
+        const auto focus_failure = foreground_guard(c).dispatch_failure(false, allow_own_constraint);
         if (focus_failure != ForegroundFailureReason::none) throw ForegroundFailure{focus_failure};
         if (!needs_pointer) { require_foreground(c); return; }
         foreground_activating = true;
@@ -1250,7 +1290,7 @@ struct InputExperiment::Impl {
                 if (primary_conflict(c)) { invalidate(c); send(c, refusal("primary_target_busy")); return; }
                 if (agent_conflict(c)) { invalidate(c); send(c, refusal("agent_target_busy")); return; }
                 if (route == InputRoute::primary_foreground) {
-                    const auto failure = foreground_guard(c).activation_failure();
+                    const auto failure = foreground_guard(c).activation_failure(requested_cap == 2);
                     if (failure != ForegroundFailureReason::none) {
                         invalidate(c); send(c, refusal("primary_target_busy", ForegroundFailure{failure})); return;
                     }

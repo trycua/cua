@@ -71,7 +71,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE
 use windows::Win32::UI::Shell::{
     FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowRect, GA_ROOT};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 #[derive(Clone, Default)]
 pub struct WindowsBrowserPlatform;
@@ -1206,22 +1206,6 @@ fn physical_window_to_chromium_dip(
         f64::from(physical.2) / scale,
         f64::from(physical.3) / scale,
     ))
-}
-
-fn overlay_window_and_scale(window_id: u64) -> Option<(u64, f64)> {
-    let hwnd = HWND(window_id as *mut _);
-    if hwnd.0.is_null() {
-        return None;
-    }
-    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    let overlay_window = if root.0.is_null() {
-        window_id
-    } else {
-        root.0 as u64
-    };
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
-    Some((overlay_window, scale))
 }
 
 /// Rows come from the listener-only table, so neither `dwState` nor the remote

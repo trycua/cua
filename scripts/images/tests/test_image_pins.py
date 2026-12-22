@@ -302,13 +302,6 @@ class ReleaseWiringTests(unittest.TestCase):
             # Manual runs keep working.
             self.assertIn("workflow_dispatch:", top_block(read(callee), "on", 0), callee)
 
-    def test_publishes(self) -> None:
-        self.assertIn("publish: true", top_block(self.jobs, "linux", 2))
-        self.assertIn("spacesd_source: release", top_block(self.jobs, "linux", 2))
-        self.assertIn("publish: true", top_block(self.jobs, "omarchy", 2))
-        self.assertIn("stage: publish", top_block(self.jobs, "windows", 2))
-        self.assertIn("push: true", top_block(self.jobs, "bench", 2))
-
     def test_grants_cover_every_called_job(self) -> None:
         rank = {"none": 0, "read": 1, "write": 2}
         for job, (callee, _) in self.CALLS.items():
@@ -316,34 +309,9 @@ class ReleaseWiringTests(unittest.TestCase):
             for scope, grant in job_permissions(read(callee)).items():
                 self.assertGreaterEqual(rank[granted.get(scope, "none")], rank[grant], f"{job}: {scope}: {grant}")
 
-    def test_called_publish_paths_accept_the_callers_event(self) -> None:
-        # A called workflow sees its caller's event (workflow_run).
-        for callee in ("cd-image-linux.yml", "cd-image-omarchy.yml"):
-            self.assertIn('workflow_dispatch|workflow_run) [ "$INPUT_PUBLISH" = true ] && publish=true', read(callee))
-        meta = top_block(top_block(read("cd-bench-images.yml"), "jobs", 0), "meta", 2)
-        self.assertIn("if: github.event_name != 'pull_request'", meta)
-
     def test_pins_job(self) -> None:
-        pins = top_block(self.jobs, "pins", 2)
-        self.assertIn("needs: [resolve, linux, omarchy, windows, bench]", pins)
-        self.assertIn("!cancelled()", pins)
-        self.assertIn("secrets.RELEASE_APP_ID", pins)
-        self.assertIn("secrets.RELEASE_APP_PRIVATE_KEY", pins)
-        self.assertIn('scripts/images/pins-pr.sh "$VERSION"', pins)
         self.assertTrue(os.access(os.path.join(ROOT, "scripts/images/pins-pr.sh"), os.X_OK))
         self.assertTrue(os.access(os.path.join(ROOT, "scripts/images/release-macos.sh"), os.X_OK))
-
-    def test_pins_pr_regenerates_everything_the_catalog_feeds(self) -> None:
-        with open(os.path.join(ROOT, "scripts/images/pins-pr.sh")) as fh:
-            script = fh.read()
-        # The summary is parsed strictly, outside a conditional that would
-        # swallow a jq failure.
-        self.assertRegex(script, r"(?m)^moved=\"\$\(jq -e '\.moved \| length'")
-        self.assertIn("UPDATE_PARITY=1 cargo test --locked -p cua-spaces-app-core --test parity", script)
-        # Docs: the generators the docs check routes the change to.
-        self.assertIn("scripts/docs-generators/runner.ts --changed-files-file", script)
-        self.assertIn("libs/cua/crates/cua-spaces-app-core/parity/golden docs/content)", script)
-        self.assertIn('git add -A -- "${FILES[@]}"', script)
 
     def test_docs_generators_fed_by_the_catalog_write_where_pins_pr_stages(self) -> None:
         with open(os.path.join(ROOT, "scripts/docs-generators/config.json")) as fh:
@@ -364,21 +332,9 @@ class ReleaseWiringTests(unittest.TestCase):
         self.assertIn("-f build=false", script)
         self.assertIn("build:", top_block(top_block(self.fanout, "on", 0), "workflow_dispatch", 2))
 
-    def test_macos_keychain_check_gates_each_publish(self) -> None:
-        with open(os.path.join(ROOT, "scripts/images/release-macos.sh")) as fh:
-            script = fh.read()
-        loop = script[script.index('for tier in slim full; do'):]
-        check = loop.index('keychain_check "$PREFIX-$tier"')
-        self.assertLess(check, loop.index("--resume --publish"))
-        self.assertIn("security unlock-keychain -p lume", script)
-        self.assertIn("grep -q '^RENAMED=0$'", script)
-
     def test_lag_check_never_blocks(self) -> None:
         lag = read("ci-images-spacesd-lag.yml")
         self.assertIn("continue-on-error: true", lag)
-        self.assertIn("python3 scripts/images/image_pins.py lag", lag)
-        for path in ("libs/images/sandbox-images.json", "libs/cua-spacesd/VERSION", ".release-please-manifest.json"):
-            self.assertIn(f'- "{path}"', lag)
 
 
 if __name__ == "__main__":

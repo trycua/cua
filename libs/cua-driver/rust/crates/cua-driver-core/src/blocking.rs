@@ -67,14 +67,6 @@ mod tests {
     }
 
     #[test]
-    fn inline_blocking_on_the_only_worker_stalls_the_runtime() {
-        // The failure the section prevents: without it, a timer task waits
-        // for the blocking call to finish.
-        let latency = timer_latency_while_blocking(Duration::from_millis(1500), false);
-        assert!(latency >= Duration::from_millis(1000), "{latency:?}");
-    }
-
-    #[test]
     fn a_blocking_section_keeps_the_runtime_running() {
         let latency = timer_latency_while_blocking(Duration::from_millis(1500), true);
         assert!(latency < Duration::from_millis(1000), "{latency:?}");

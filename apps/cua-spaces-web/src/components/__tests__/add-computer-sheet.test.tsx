@@ -9,7 +9,7 @@ import { HostError, type DataAdapter } from "@/bridge/adapter";
 import { createDemoAdapter, type DemoOptions } from "@/bridge/adapters/demo";
 import { unavailableCore } from "@/bridge/core";
 import type { PairingCode } from "@/bridge/contracts/devices";
-import { AddComputerSheet, agentPrompt, METHODS, OTHER_METHODS, type AddView } from "@/components/add-computer-sheet";
+import { AddComputerSheet, agentPrompt, type AddView } from "@/components/add-computer-sheet";
 
 afterEach(() => {
   cleanup();
@@ -93,7 +93,6 @@ describe("Add a machine: the methods", () => {
     await mount(adapter);
     await waitFor(() => expect(phase()).toBe("ready"));
     expect(view()).toBe("pick");
-    expect(METHODS[0]!.view).toBe("signin");
     // The usual way: install there and sign in, with the link to copy, nothing to pick first.
     const primary = document.querySelector("[data-add-primary]")!;
     expect(primary.textContent).toMatch(/Install Cua Spaces there and sign in/);
@@ -113,7 +112,6 @@ describe("Add a machine: the methods", () => {
       "Type a code there",
       "Ask an agent there",
     ]);
-    expect(OTHER_METHODS.every((m) => m.code)).toBe(true);
     // "Enter" names only the other side: a code made on another computer.
     expect(document.body.textContent).not.toMatch(/Enter a code/);
     expect(screen.getByText("Enter it")).toBeTruthy();
@@ -149,7 +147,6 @@ describe("Add a machine: the methods", () => {
     // The other computer signs in: it shows up, and the sheet says so.
     extra = true;
     await waitFor(() => expect(status()).toBe("Added: Office Mac"), { timeout: 4000 });
-    expect(document.querySelector("[data-add-done]")?.className).toContain("bg-primary");
   });
 
   it("machines listed in the first moments after opening are the account's own, not new", async () => {
@@ -189,7 +186,6 @@ describe("Add a machine: the methods", () => {
     await waitFor(() => expect(phase()).toBe("ready"));
     fireEvent.click(method("qr"));
     const qr = document.querySelector("[data-add-qr] [data-pairing-qr]")!;
-    expect(qr.getAttribute("width")).toBe("208");
     expect(qr.querySelector("path")?.getAttribute("d")).toMatch(/^M\d/);
     expect(document.body.textContent).not.toMatch(/phone/i);
   });

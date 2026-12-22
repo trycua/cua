@@ -28,7 +28,8 @@ class MockVM: VM {
         networkMode: NetworkMode? = nil, clipboard: Bool = false,
         vncPolicy: VNCPolicy = .enabled, forwards: [UInt16] = [],
         hostDevices: HostDeviceOptions = .all,
-        guestTimePort: UInt32? = nil
+        guestTimePort: UInt32? = nil,
+        vsockUnixForwards: [VsockUnixForward] = []
     ) async throws {
         mockIsRunning = true
         try await super.run(
@@ -39,7 +40,8 @@ class MockVM: VM {
             networkMode: networkMode, clipboard: clipboard,
             vncPolicy: vncPolicy, forwards: forwards,
             hostDevices: hostDevices,
-            guestTimePort: guestTimePort
+            guestTimePort: guestTimePort,
+            vsockUnixForwards: vsockUnixForwards
         )
     }
 

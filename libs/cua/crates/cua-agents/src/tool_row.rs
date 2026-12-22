@@ -523,7 +523,6 @@ fn is_computer(server: Option<&str>, key: &str) -> bool {
                 | "move_cursor"
                 | "launch_app"
                 | "get_window_state"
-                | "get_accessibility_tree"
                 | "list_windows"
                 | "get_screen_size"
                 | "get_desktop_state"
@@ -531,8 +530,11 @@ fn is_computer(server: Option<&str>, key: &str) -> bool {
 }
 
 fn computer_row(key: &str, input: &Value) -> ToolRow {
-    let k = key.strip_prefix("computer_").unwrap_or(key);
     let c = Cat::Computer;
+    if key == "computer_get_accessibility_tree" {
+        return row(c, "Looked at the screen", "");
+    }
+    let k = key.strip_prefix("computer_").unwrap_or(key);
     match k {
         "click" | "browser_click" => row(c, "Clicked", ""),
         "double_click" => row(c, "Double-clicked", ""),
@@ -567,15 +569,10 @@ fn computer_row(key: &str, input: &Value) -> ToolRow {
         "kill_app" | "window_close" => {
             row(c, "Closed", str_of(input, &["name", "app"]).unwrap_or(""))
         }
-        "get_window_state"
-        | "get_accessibility_tree"
-        | "list_windows"
-        | "get_screen_size"
-        | "get_desktop_state"
-        | "get_current_window"
-        | "window_list"
-        | "get_browser_state"
-        | "list_apps" => row(c, "Looked at the screen", ""),
+        "get_window_state" | "list_windows" | "get_screen_size" | "get_desktop_state"
+        | "get_current_window" | "window_list" | "get_browser_state" | "list_apps" => {
+            row(c, "Looked at the screen", "")
+        }
         "browser_navigate" => row(
             c,
             "Opened",

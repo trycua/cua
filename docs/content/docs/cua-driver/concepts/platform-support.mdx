@@ -48,6 +48,12 @@ DirectColor images. DirectColor capture reads the window's current colormap for
 each frame, including palette changes that do not repaint the window. Other
 indexed visual classes remain outside the native capture path.
 
+Live mode (`cua-driver mcp`) on Linux X11 watches the target window with
+`XDamage` and automatic `Composite` redirection. It needs the `Composite`,
+`DAMAGE` and `XFixes` extensions, which Xorg, Xvfb and TigerVNC enable by
+default. If one of them is disabled, the first `computer` observation returns
+an error instead of falling back to sampled capture.
+
 Distribution names (Ubuntu, Arch) do not matter much; what matters is the
 display session and the app's backend. A portal grant belongs to the runtime
 that received it and may prompt again after a restart.

@@ -196,6 +196,14 @@ function normalizeTypeScript(name, source) {
     }
     output = output.replace(needle, 'import lib from "./node-runtime.js";')
   }
+  if (name === "cua_driver_sdk.ts") {
+    // UBRN also emits an Interface synonym for each Like type. Publish only
+    // the Like types used by the SDK and its generated implementations.
+    output = output.replace(
+      /\/\*\*\n \* @deprecated Use `(\w+)Like` instead\.\n \*\/\nexport type \1Interface = \1Like;\n/g,
+      "",
+    )
+  }
   if (name === "cua_driver_contract.ts") output = normalizeTypeScriptCursorEffects(output)
   if (name === "cua_driver_contract-ffi.ts") {
     const needle = 'crateName: "cua_driver_contract"'

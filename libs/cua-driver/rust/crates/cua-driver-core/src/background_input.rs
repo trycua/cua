@@ -12,8 +12,7 @@
 //! action.
 //!
 //! This module owns no platform objects and performs no I/O, so the complete
-//! state-policy matrix is testable in ordinary CI. See
-//! `docs/macos-background-input-v1-plan.md` for the design contract.
+//! state-policy matrix is testable in ordinary CI.
 
 use serde_json::{json, Value};
 
@@ -64,9 +63,11 @@ pub enum ElementAncestry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundTargetFacts {
     pub window_server: WindowServerOwnership,
-    /// The requested CGWindowID is claimed by one of the application's fresh
-    /// `AXWindows` (mapped through `_AXUIElementGetWindow`). Absent means
-    /// off-Space or AX-unresolved: observation-only.
+    /// The requested CGWindowID is claimed, through `_AXUIElementGetWindow`, by
+    /// one of the application's fresh `AXWindows`, or by an `AXWindow` the app
+    /// exposes as `AXChildren`, `AXFocusedWindow` or `AXMainWindow` while
+    /// leaving it out of `AXWindows`. Only an exact id match counts. Absent
+    /// means off-Space or AX-unresolved: observation-only.
     pub ax_window_present: bool,
     /// `AXMinimized` on the exact target window. `None` means the attribute
     /// could not be read — an unproven fact, which fails closed for pointer

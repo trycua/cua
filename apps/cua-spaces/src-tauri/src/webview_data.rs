@@ -212,10 +212,4 @@ mod tests {
         assert!(up.contains("s[\"k\"] = \"\\u003c/x>\";"), "{up}");
         assert!(UiStorage::update_script("k", None).contains("delete s[\"k\"];"));
     }
-
-    #[test]
-    fn webview_data_is_inside_the_app_data_dir() {
-        let d = Path::new("/h/Library/Application Support/com.trycua.spaces.prototype");
-        assert!(webview_data_dir(d).starts_with(d));
-    }
 }

@@ -46,6 +46,30 @@ pub fn list_processes() -> Vec<ProcessInfo> {
     result
 }
 
+/// Query the full image path, including paths longer than MAX_PATH.
+pub(crate) fn process_executable_path(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut buffer = vec![0u16; 32_768];
+    let mut len = buffer.len() as u32;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let result = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        result.ok()?;
+    }
+    (len > 0).then(|| String::from_utf16_lossy(&buffer[..len as usize]))
+}
+
 /// Package identity Windows attests for a running process. Both fields are
 /// `None` for an unpackaged (classic Win32) process.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -124,6 +148,15 @@ pub fn related_processes(root_pid: u32, _exe_basename: &str) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_image_matches_the_running_executable() {
+        let image = process_executable_path(std::process::id()).expect("query own executable");
+        assert_eq!(
+            std::fs::canonicalize(image).unwrap(),
+            std::env::current_exe().unwrap().canonicalize().unwrap()
+        );
+    }
 
     #[test]
     fn unpackaged_test_process_has_no_package_identity() {

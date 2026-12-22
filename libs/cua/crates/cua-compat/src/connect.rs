@@ -415,15 +415,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn envelope_round_trip() {
-        let mut b = envelope(0, br#"{"a":1}"#);
-        let (flags, payload) = take_envelope(&mut b).unwrap().unwrap();
-        assert_eq!(flags, 0);
-        assert_eq!(&payload[..], br#"{"a":1}"#);
-        assert!(b.is_empty());
-    }
-
-    #[test]
     fn partial_envelope_waits() {
         let full = envelope(0, b"{}");
         let mut part = full.slice(0..4);

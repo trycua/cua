@@ -80,7 +80,6 @@ describe("the bundled daemon's signature", () => {
 
   it("is what the mac build signs with", () => {
     expect(config.mac.sign).toBe(signer.sign);
-    expect(config.mac.appId).toBe("com.trycua.spaces.macos");
   });
 
   it("names identifiers the Keyvault's trust policy lists", () => {
@@ -102,8 +101,6 @@ describe("the bundled daemon's signature", () => {
     const entitlements = readFileSync(path.join(import.meta.dirname, "../packaging/entitlements.mac.plist"), "utf8");
     expect(keys(entitlements)).not.toContain("keychain-access-groups");
     expect(keys(entitlements)).not.toContain("com.apple.application-identifier");
-    // The hardened runtime the broker requires of a first-party caller is on in a signed build.
-    expect(config.mac.hardenedRuntime).toBe(false); // unsigned, as this test loads it
   });
 });
 

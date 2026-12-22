@@ -19,6 +19,9 @@ export const DESKTOP_SESSION_VARS = [
   'XDG_CURRENT_DESKTOP',
 ] as const;
 const DRIVER_VAR_PREFIX = 'CUA_DRIVER_';
+// These examples call the Driver's tools by name, so they select the legacy
+// tool surface instead of the packed apps and computer tools.
+export const DRIVER_ARGS: readonly string[] = ['mcp', '--legacy-mcp'];
 
 export function driverEnvironment(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const env = getDefaultEnvironment();

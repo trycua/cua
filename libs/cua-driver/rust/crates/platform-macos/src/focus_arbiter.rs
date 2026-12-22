@@ -58,36 +58,23 @@ pub fn note_intentional() {
     end_detached();
 }
 
-/// The lease an action keeps after its result returned, and its id.
-static DETACHED: Mutex<Option<(u64, Option<SuppressionLease>)>> = Mutex::new(None);
-static NEXT_DETACHED: AtomicU64 = AtomicU64::new(1);
+// The native dispatcher checks this deadline before acting. No tail
+// thread reads windows, retains the desktop lane or delivers reports.
+type Pending = (std::time::Instant, Option<SuppressionLease>);
+static DETACHED: Mutex<Option<Pending>> = Mutex::new(None);
 
-fn detached() -> std::sync::MutexGuard<'static, Option<(u64, Option<SuppressionLease>)>> {
+fn detached() -> std::sync::MutexGuard<'static, Option<Pending>> {
     DETACHED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Keep `lease` armed after its action returned, replacing any earlier one.
-/// Returns the id [`holds_detached`] and [`release_detached`] take.
-pub fn detach(lease: Option<SuppressionLease>) -> u64 {
-    let id = NEXT_DETACHED.fetch_add(1, Ordering::Relaxed);
-    let previous = detached().replace((id, lease));
-    drop(previous);
-    id
-}
-
-/// Whether the lease detached as `id` is still held.
-pub fn holds_detached(id: u64) -> bool {
-    detached().as_ref().is_some_and(|(held, _)| *held == id)
-}
-
-/// Release the lease detached as `id`, if it is still the one held.
-pub fn release_detached(id: u64) {
-    let mut slot = detached();
-    let released = slot.take_if(|(held, _)| *held == id);
-    drop(slot);
-    drop(released);
+pub(crate) fn detach(lease: Option<SuppressionLease>, until: std::time::Instant) {
+    if let Some(l) = &lease {
+        l.limit(until);
+    }
+    let prior = detached().replace((until, lease));
+    drop(prior);
 }
 
 /// Release the detached lease. The driver's next action supersedes the
@@ -99,7 +86,9 @@ pub fn end_detached() {
 
 #[cfg(test)]
 pub(crate) fn has_detached() -> bool {
-    detached().is_some()
+    detached()
+        .as_ref()
+        .is_some_and(|(end, _)| *end > std::time::Instant::now())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

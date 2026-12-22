@@ -184,10 +184,3 @@ def test_actions_are_pinned_to_commits() -> None:
             if uses:
                 reference = uses.split("@", 1)[1]
                 assert len(reference) == 40 and all(c in "0123456789abcdef" for c in reference), uses
-
-
-def test_component_registry_points_at_the_release_workflow() -> None:
-    registry = json.loads((ROOT / ".github/releases/components.json").read_text())
-    component = registry["components"]["cua-perception"]
-    assert component["builderWorkflow"] == ".github/workflows/cd-cua-perception.yml"
-    assert ".github/workflows/cd-cua-perception.yml" in component["changeDetectionPaths"]

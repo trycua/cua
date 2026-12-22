@@ -39,8 +39,8 @@ require initialization:
 
 The response reports the supported modern version, tools, resources, and the
 `io.modelcontextprotocol/skills` extension. Every modern result includes
-`resultType: "complete"`. Discovery and list/read responses include conservative
-cache hints. Capabilities are per request; successful discovery does not excuse
+`resultType: "complete"`. Discovery, list, read, and `skills/get` responses
+include conservative cache hints: `ttlMs: 0` and `cacheScope: "private"`. Capabilities are per request; successful discovery does not excuse
 missing metadata on subsequent requests.
 
 Legacy clients negotiate `2025-06-18` through
@@ -105,10 +105,13 @@ Both clients completed a background Calculator action while another app stayed
 active. Those runs verify client interoperability and resource access. They do
 not change the host-owned activation, consent, or action-approval boundaries.
 
-The Skills extension follows accepted SEP-2640 at
-`d6b31a03504c15677d49b922b6b6ace0ef65728d`; its upstream publication is still
-pending. In particular, cache metadata for `skills/get` is unresolved upstream,
-so Driver does not add cache hints to that method.
+Modern `skills/list` and `skills/get` results conform to `ListSkillsResult`
+and `GetSkillResult` in the
+[Skills extension schema](https://github.com/modelcontextprotocol/ext-skills/blob/c040fe23ec084fbb540390f994a50c8c75e72f7b/schema/beta/schema.json)
+at `c040fe23ec084fbb540390f994a50c8c75e72f7b`. Both require `resultType`,
+`ttlMs`, and `cacheScope`. Legacy `2025-06-18` results carry none of these
+fields, and the skill entry, manifest, and digests are identical in both
+protocols.
 
 ## HTTP limitation
 

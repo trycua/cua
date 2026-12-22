@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import { absolutize } from "../scripts/feed-urls.mjs";
 
 vi.mock("electron", () => ({ app: { getVersion: () => "0.0.0", isPackaged: false }, BrowserWindow: { getAllWindows: () => [] } }));
-const { bakedFeedUrl, buildChannel, channelServed, feedChannel, feedUrlFor, STABLE_FEED } = await import("../src/updater");
+const { bakedFeedUrl, buildChannel, channelServed, feedChannel, feedUrlFor } = await import("../src/updater");
 
 const require = createRequire(import.meta.url);
 const configPath = require.resolve("../electron-builder.config.cjs");
@@ -109,7 +109,6 @@ describe("updater channels", () => {
   });
 
   it("serves both channels on Windows and Linux; on macOS only Stable, after the cutover", () => {
-    expect(STABLE_FEED).toBe(false);
     for (const platform of ["win32", "linux"] as const) expect(channelServed("nightly", false, platform)).toBe(true);
     expect(channelServed("nightly", false, "darwin")).toBe(false);
     expect(channelServed("nightly", true, "darwin")).toBe(false);

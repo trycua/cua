@@ -12,7 +12,6 @@ import * as path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createBridge, type Bridge } from "../src/bridge";
 import { dropOnSpace, feedNotch, notchThumbnail, openSpaceFromNotch, teleportFromNotch, type NotchFeedUi } from "../src/notch-feed";
-import { spaceStreams } from "../src/bridge/space-detail";
 import { AppModel } from "../src/model/app-model";
 import { CloudModel } from "../src/model/cloud";
 import { DevicesModel } from "../src/model/devices";
@@ -151,7 +150,6 @@ describe.skipIf(!built)("a Space's detail, files, sharing and clouds on the app 
       backend.windowsError = new Error("guest gone");
       const again = (await call("spaces.windows", { spaceId: aurora })) as { windows: unknown[] };
       expect(again.windows).toHaveLength(2);
-      expect(spaceStreams).toBeTypeOf("function");
       const saved = StreamRows.windowsTimeout;
       StreamRows.windowsTimeout = 0.01;
       try {

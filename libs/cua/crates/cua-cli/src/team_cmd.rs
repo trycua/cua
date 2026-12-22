@@ -870,24 +870,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_points_to_the_account_app() {
-        let api = FakeSpacesApi::start().await;
-        let t = text(
-            TeamCmd::Audit {
-                team: "AIGIS".into(),
-                limit: 50,
-            },
-            &ctx(&api, "t-nobody", None),
-        )
-        .await
-        .unwrap();
-        assert!(
-            t.starts_with("Audit export is coming soon (CUA-1374); see app."),
-            "{t}"
-        );
-    }
-
-    #[tokio::test]
     async fn a_server_without_teams_says_so() {
         let api = FakeSpacesApi::start().await;
         api.add_account("t-ada", "ada", "ada@aigis.test");

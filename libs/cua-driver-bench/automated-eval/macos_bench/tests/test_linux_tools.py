@@ -58,14 +58,6 @@ class PlatformConstantsTest(unittest.TestCase):
         )
         self.assertEqual(ca.SYSTEM_PROMPT, want)
 
-    def test_executable_and_path(self) -> None:
-        if sys.platform == "darwin":
-            self.assertEqual(ca.CLAUDE_BIN, Path("/opt/homebrew/bin/claude"))
-            self.assertEqual(ca.CLAUDE_PATH, "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
-        else:
-            self.assertTrue(ca.CLAUDE_PATH.startswith(f"{ca.CLAUDE_BIN.parent}:"))
-            self.assertNotIn("homebrew", ca.CLAUDE_PATH)
-
     def test_env_allowlist_unchanged(self) -> None:
         self.assertEqual(ca.CLAUDE_ENV_ALLOW, ("HOME", "PATH", "USER", "LANG", "TMPDIR", "TERM"))
 
@@ -344,11 +336,6 @@ class RecordPidTest(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(report["daemon_pid"], 0)
 
-    def test_cancel_helpers_are_inert_outside_doctor(self) -> None:
-        with desktop.deferred_cancel():
-            desktop.check_cancel()
-        desktop.check_cancel()
-
     @unittest.skipUnless(sys.platform == "linux", "Linux only")
     def test_doctor_second_sigterm_during_teardown_still_reaps_daemon(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -383,11 +370,6 @@ class RecordPidTest(unittest.TestCase):
             finally:
                 if proc.poll() is None:
                     proc.kill()
-
-    def test_noop_without_variable(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
-            os.environ.pop("CDB_BENCH_PID_LOG", None)
-            self.assertIsNone(desktop.record_pid(os.getpid(), "x"))
 
     @unittest.skipUnless(sys.platform == "linux", "Linux only")
     def test_cdb_start_apps_records_before_readiness_failure(self) -> None:

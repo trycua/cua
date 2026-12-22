@@ -89,9 +89,6 @@ pub struct GetWindowStateInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "positive_integer_schema")]
     pub max_depth: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "positive_integer_schema")]
-    pub max_dimension: Option<u32>,
     /// Optional per-call long-edge ceiling. Zero requests native resolution;
     /// omit it to preserve the configured session or global behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,7 +148,7 @@ impl ToolInput for GetWindowStateInput {
         if self.pid == 0 || self.window_id == 0 {
             return Err("window observation requires positive process and window IDs".into());
         }
-        if [self.max_elements, self.max_depth, self.max_dimension].contains(&Some(0)) {
+        if [self.max_elements, self.max_depth].contains(&Some(0)) {
             return Err("window observation limits must be positive".into());
         }
         if self
@@ -279,6 +276,10 @@ pub struct WindowElement {
     pub depth: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_token: Option<String>,
+    /// The platform's stable control id: UIA `AutomationId` on Windows,
+    /// `AXIdentifier` on macOS. Linux omits this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,8 +310,8 @@ pub struct WindowElement {
     pub min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
-    /// macOS only: a link's navigation target, from `AXURL`. Windows and
-    /// Linux omit this.
+    /// macOS only, from `AXURL`: a link's navigation target, or a web
+    /// area's document URL. Windows and Linux omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -323,6 +324,10 @@ pub struct WindowElement {
 pub struct WindowObservation {
     pub role: String,
     pub depth: u32,
+    /// The platform's stable control id: UIA `AutomationId` on Windows,
+    /// `AXIdentifier` on macOS. Linux omits this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -539,10 +544,6 @@ mod tests {
         assert_eq!(
             GetWindowStateInput::input_schema()["properties"]["max_image_dimension"]["minimum"],
             0
-        );
-        assert_eq!(
-            GetWindowStateInput::input_schema()["properties"]["max_dimension"]["minimum"],
-            1
         );
         let native_resolution: GetWindowStateInput = serde_json::from_value(json!({
             "pid": 7,

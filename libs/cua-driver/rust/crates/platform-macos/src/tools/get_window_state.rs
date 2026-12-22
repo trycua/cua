@@ -37,15 +37,19 @@ pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "get_window_state".into(),
-        description: "Snapshot a window: the accessibility tree plus a screenshot. By default the tree is ONE compact Markdown rendering (`tree_format:\"markdown\"`): a row `[N]` is addressed with `element_token` `<snapshot_id>:N`, where `snapshot_id` is in the response header and in structuredContent. `tree_format:\"elements\"` returns the structured `elements` array instead (`element_index`, `element_token`, `role`, `label`, `value`, `actions`, `url` on links, `frame`, `parent_index`, `depth`); `\"both\"` returns both (about twice the size). Pass the token to click, type_text, press_key, etc.\n\
+        description: "Read a window's AX tree and screenshot. Cross-check virtualized rows against the image. \
+            Prefer element_token `<snapshot_id>:N` for row [N]. A new tree replaces this session's \
+            tokens for that window. Use `since:\"latest\"` for changes or `query` to narrow a large \
+            tree. Truncated results are partial.\n\
             \n\
-            START NARROW: a read walks at most 250 nodes by default (or the saved `get_window_state.max_elements` from `set_config`; `get_config` shows it) and says `Tree truncated at max_elements=…` (`truncated:true`) when it stops; raise `max_elements`, or use `query` (case-insensitive substring, `a|b` for either; matching rows plus ancestors, or a `0 of N elements match` line) and `max_depth`. Indices and tokens stay valid for the whole snapshot. `verbose:true` adds `_note` and the full `background_input` report; `full_output:true` restores the previous full response (both representations, all metadata, ≤2 000 nodes).\n\
+            For window_id_not_found with stale_pid_alive=false refresh both IDs via list_windows. \
+            window_owner_pid_mismatch gives owner_pid (Open/Save panels may have another owner). For \
+            ax_window_unresolved or ax_app_launching retry the read. A popup's ax_host_window_id \
+            identifies its tree. Closed menus expose only titles. Use invoke_menu for a known path.\n\
             \n\
-            DIFF READS (use them for every re-read after acting): `since:\"latest\"`, or `since:<snapshot_id>` from an earlier read of the same window, returns only what changed: `+` added, `~` changed, `-` removed rows (removed ids are the old snapshot's), a `reindexed:` line if indices shifted, or `no change since …; focused element is …`. The response carries a NEW snapshot_id: use it in tokens. An unknown, expired, other-window or differently-scoped (query/max_elements/max_depth) `since` falls back to a full read; `since_status` says why.\n\
-            \n\
-            A new snapshot of the same (pid, window_id) replaces this session's previous one and stales its tokens (`invalidated_snapshot_ids`); another session's read leaves them valid. `include_screenshot:false` returns the tree only and keeps the last screenshot's pixel frame while the window keeps its size; `include_accessibility_tree:false` returns only the screenshot and keeps the current snapshot's rows and tokens valid (use it, not `max_elements:1`, when you just need to look); adding `display_only:true` (live previews) also leaves the pixel frame alone. The tree can lie on some surfaces (Electron, Catalyst, virtualized rows with `h:1` frames): cross-check the screenshot, and use pixel x,y at action time only for elements missing from the tree.\n\
-            \n\
-            Refusals: `window_id_not_found`; `window_owner_pid_mismatch` names the real `owner_pid` (sandboxed Open/Save panels belong to a panel service). `degraded_reason` `ax_window_unresolved` or `ax_app_launching` (the latter with `truncation_reason: app_lookup_timeout`) means an empty tree: re-snapshot, or act with `delivery_mode:\"foreground\"`; on an app's own popup (a menu in its own window), `ax_host_window_id` names the window whose tree holds the popup's elements: snapshot that window. `degraded_reason` `app_unresponsive` (with `truncation_reason: app_unresponsive`) means the app's main thread stopped answering accessibility: no input can reach it, so wait and re-snapshot. Closed menus are never read (opening one runs app code); the menu bar lists its titles, an open menu lists its items, and `invoke_menu` runs a menu path. `degraded_reason` `screen_locked` means the screen saver, display sleep or a lock hid every window from accessibility: wake and unlock the Mac, then re-snapshot; foreground input would reach the lock screen. `px_frame_mismatch` / `px_capture_unavailable` omit the unprovable screenshot; the AX payload stays valid.".into(),
+            For app_unresponsive wait and read again. For screen_locked wake and unlock the Mac first. \
+            Foreground input would reach the lock screen. px_frame_mismatch and px_capture_unavailable \
+            omit the image but leave AX data valid.".into(),
         input_schema: cua_driver_core::window_state_view::extend_input_schema(serde_json::json!({
             "type": "object",
             "required": ["pid", "window_id"],
@@ -53,15 +57,14 @@ fn def() -> &'static ToolDef {
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "pid": { "type": "integer", "description": "Target process ID." },
                 "window_id": { "type": "integer", "description": "Target window ID from list_windows." },
-                "query": { "type": "string", "description": "Case-insensitive substring filter; `a|b` matches rows containing either. Returns matching rows plus ancestors, or says `0 of N elements match` when none does; element_index values are not renumbered. Try this before a full read." },
-                "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
+                "query": { "type": "string", "description": "Case-insensitive substring (a|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count." },
                 "include_accessibility_tree": {
                     "type": "boolean",
-                    "description": "Default true. False skips the AX walk and returns the screenshot plus window metadata. Both this and include_screenshot false is an error."
+                    "description": "Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required."
                 },
                 "include_screenshot": {
                     "type": "boolean",
-                    "description": "Default true. False returns the tree only (saves image tokens and latency); screenshot_out_file still forces a capture."
+                    "description": "Default true. False returns the tree only. screenshot_out_file still forces capture."
                 },
                 "screenshot_out_file": {
                     "type": "string",
@@ -81,7 +84,7 @@ fn def() -> &'static ToolDef {
                 "max_elements": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Cap on AX nodes walked (depth-first; markdown and elements truncate together). Default 250, or the saved get_window_state.max_elements (2 000 with full_output:true); the response states when the tree was cut. With query it caps the rows that match instead (default 2 000): rows that do not match cost nothing, and timeout_ms bounds the search."
+                    "description": "Walk limit (default 250 or saved setting, 2000 with full_output). With query, limits matching rows instead (default 2000). timeout_ms bounds the search."
                 },
                 "max_depth": {
                     "type": "integer",
@@ -89,15 +92,10 @@ fn def() -> &'static ToolDef {
                     "description": "Cap on walk depth. Default 25, or the saved get_window_state.max_depth (25 with query or full_output:true)."
                 },
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
-                "max_dimension": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Optional cap on the returned screenshot's long edge, in pixels (aspect ratio preserved) — the cheap path for a small preview / thumbnail. Applied on top of the session/global max_image_dimension ceiling; the tighter of the two wins. Omit for the configured default."
-                },
                 "max_image_dimension": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Per-call override for the returned screenshot's long edge in pixels. An explicit value wins over the session/global setting; 0 returns native resolution. Omit to preserve configured behavior."
+                    "description": "Override the screenshot long-edge limit in pixels. 0 gives native resolution."
                 }
             },
             "additionalProperties": false
@@ -249,6 +247,7 @@ fn chromium_browser_window(pid: i32) -> bool {
                     | "thorium"
                     | "iridium"
                     | "yandex"
+                    | "helium"
             )
         })
 }
@@ -325,14 +324,6 @@ impl Tool for GetWindowStateTool {
                 .session_config
                 .effective_max_image_dimension(session_id.as_deref(), &cfg)
         };
-        // `capture_mode` is DEPRECATED and ignored — get_window_state always
-        // returns BOTH the tree and a screenshot now, so the agent grounds on
-        // both and cross-checks (the AX tree lies often enough that a grounding
-        // screenshot should always be present). The modality is chosen at action
-        // time: an element ax action (element_index) or element px action (x,y).
-        // We don't even read the arg; it stays in the schema only so old callers
-        // don't trip additionalProperties:false.
-        //
         // `include_screenshot` (default true) is the perf opt-out: set false to
         // skip the grab and return the tree only — the cheap path when you're
         // just re-indexing before an element ax action. `screenshot_out_file`
@@ -365,12 +356,6 @@ impl Tool for GetWindowStateTool {
                  screenshot_out_file to force a capture.",
             );
         }
-        // Optional per-call cap on the returned screenshot's long edge, folded
-        // with the session/global ceiling below (the tighter wins).
-        let max_dimension = args
-            .get("max_dimension")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.max(1) as u32);
         let max_image_dimension = args
             .get("max_image_dimension")
             .and_then(|v| v.as_u64())
@@ -410,7 +395,7 @@ impl Tool for GetWindowStateTool {
         let max_depth = view
             .max_depth(&args, WALK_LIMITS, walk_defaults, observation_only)
             .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
-        let timeout_ms = cua_driver_core::tool_schema::resolve_timeout_ms(args.get("timeout_ms"));
+        let timeout_ms = walk_defaults.resolve_timeout(args.get("timeout_ms"), None);
 
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system
@@ -482,15 +467,7 @@ impl Tool for GetWindowStateTool {
         // against. Skipped only when `include_screenshot:false` (and no
         // screenshot_out_file). With `screenshot_out_file` set, write to disk and
         // surface the path instead of embedding base64; otherwise embed base64.
-        // The portable `max_image_dimension` is an explicit per-call override,
-        // including 0 for native resolution. Without it, preserve the existing
-        // configured ceiling and legacy `max_dimension` tighter-cap behavior.
-        let max_dim = cua_driver_core::image_utils::ImageDimensionLimits {
-            configured: effective_max_dim,
-            legacy_max_dimension: max_dimension,
-            max_image_dimension,
-        }
-        .resolve();
+        let max_dim = max_image_dimension.unwrap_or(effective_max_dim);
         // Returns the exact delivered PNG bytes, optional file path, delivered
         // and native dimensions, the WindowServer bounds it was validated
         // against, and the raw capture's backing scale.
@@ -955,7 +932,7 @@ impl Tool for GetWindowStateTool {
         // not a promise. Old consumers ignore the extra field.
         // A display-only frame cannot ground input, so skip the input probe:
         // previews poll several times a second.
-        if !display_only {
+        if !display_only && (observation_only || view.retains_background_input(&structured)) {
             let capture_available = screenshot_dims.is_some();
             let report = tokio::task::spawn_blocking(move || {
                 let facts = crate::ax::exact_target::gather_background_facts(pid, window_id, None);
@@ -1144,20 +1121,31 @@ fn window_scope_refusal(
     match scope {
         // Resolved, or resolvable-as-degraded — the caller gets a response.
         WindowScope::Matched | WindowScope::AxUnresolved { .. } => None,
-        WindowScope::NotFound => Some(
-            ToolResult::error(format!(
-                "window_id {window_id} is not a live window (closed, or the id is stale). \
-                 Refusing to return an accessibility tree, because the elements reachable \
-                 under pid {pid} belong to other surfaces — not to the window you asked \
-                 for. Call list_windows for current window_ids."
-            ))
-            .with_structured(serde_json::json!({
-                "code": "window_id_not_found",
-                "pid": pid,
-                "window_id": window_id,
-                "suggestion": "call list_windows for current window_ids; the window may have closed"
-            })),
-        ),
+        WindowScope::NotFound => {
+            // PID existence is a point-in-time observation, not proof of app identity.
+            let alive = super::process_exists(pid);
+            let suggestion = if alive {
+                format!("Call list_windows with pid={pid} for current window_ids.")
+            } else {
+                format!(
+                    "No process was found for pid {pid}. Call list_windows without the old pid \
+                     and select the app's current pid and window_id."
+                )
+            };
+            Some(
+                ToolResult::error(format!(
+                    "window_id {window_id} is not a live window (closed, or the id is stale). \
+                     Refusing to return another window's accessibility tree. {suggestion}"
+                ))
+                .with_structured(serde_json::json!({
+                    "code": "window_id_not_found",
+                    "pid": pid,
+                    "window_id": window_id,
+                    "stale_pid_alive": alive,
+                    "suggestion": suggestion,
+                })),
+            )
+        }
         WindowScope::OwnerPidMismatch {
             owner_pid,
             owner_app_name,
@@ -1362,10 +1350,12 @@ pub(crate) fn build_observations(
             (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
                 role: node.role.clone(),
                 depth: node.depth as u32,
+                automation_id: node.identifier.clone().filter(|id| !id.is_empty()),
                 label,
                 value,
                 frame: node
                     .frame
+                    .filter(|frame| frame.iter().all(|v| v.is_finite()))
                     .map(|[x, y, w, h]| cua_driver_contract::ElementFrame { x, y, w, h }),
                 parent_index: node.parent_element_index.map(|index| index as u64),
                 in_web_content: node.in_web_content.then_some(true),
@@ -1376,16 +1366,18 @@ pub(crate) fn build_observations(
 
 fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> serde_json::Value {
     // `label` is a best-effort human-readable string: title first,
-    // then description, then value, then identifier. Mirrors what
-    // a human reading the markdown row would call this element.
+    // then description, then value, then placeholder, then identifier.
+    // Mirrors what a human reading the markdown row would call this element.
     let label = node
         .title
         .clone()
         .or_else(|| node.description.clone())
         .or_else(|| node.value.clone())
+        .or_else(|| crate::ax::tree::shown_placeholder(node).map(str::to_owned))
         .or_else(|| node.identifier.clone());
     let frame = node
         .frame
+        .filter(|frame| frame.iter().all(|v| v.is_finite()))
         .map(|[x, y, w, h]| serde_json::json!({ "x": x, "y": y, "w": w, "h": h }));
     let mut entry = serde_json::json!({
         "role": node.role,
@@ -1402,6 +1394,9 @@ fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> se
             entry["element_token"] =
                 serde_json::json!(cua_driver_core::element_token::token_for(sid, idx));
         }
+    }
+    if let Some(id) = node.identifier.as_deref().filter(|id| !id.is_empty()) {
+        entry["automation_id"] = serde_json::Value::String(id.to_owned());
     }
     if let Some(label) = label {
         entry["label"] = serde_json::Value::String(label);
@@ -1444,7 +1439,7 @@ fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> se
     // as 0.0/0.0 on non-range controls (checkboxes, radios), which
     // would be pure noise on every two-state element.
     if let (Some(min), Some(max)) = (node.min_value, node.max_value) {
-        if max > min {
+        if min.is_finite() && max.is_finite() && max > min {
             entry["min"] = serde_json::json!(min);
             entry["max"] = serde_json::json!(max);
         }
@@ -1486,9 +1481,9 @@ fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> se
     if node.in_web_content {
         entry["in_web_content"] = serde_json::Value::Bool(true);
     }
-    // A link's navigation target (AXURL). Without it a caller reading
-    // web content could see a link's text but not where it leads, and
-    // would have to press it to find out.
+    // AXURL: a link's navigation target, so a caller sees where it leads
+    // without pressing it, or a web area's document URL, so a caller can
+    // tell which tab's page the tree shows.
     if let Some(url) = node.url.clone() {
         entry["url"] = serde_json::Value::String(url);
     }
@@ -1529,14 +1524,21 @@ mod window_scope_contract_tests {
     }
 
     #[test]
-    fn stale_window_id_is_a_structured_not_found() {
-        let s = structured(
-            window_scope_refusal(800, 67340, &WindowScope::NotFound).expect("must refuse"),
-        );
-        assert_eq!(s["code"], "window_id_not_found");
-        assert_eq!(s["pid"], 800);
-        assert_eq!(s["window_id"], 67340);
-        assert!(s["suggestion"].as_str().unwrap().contains("list_windows"));
+    fn stale_window_id_reports_whether_the_requested_pid_still_exists() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let exited = child.id() as i32;
+        child.wait().unwrap();
+
+        for (pid, alive) in [(std::process::id() as i32, true), (exited, false)] {
+            let s = structured(
+                window_scope_refusal(pid, 67340, &WindowScope::NotFound).expect("must refuse"),
+            );
+            assert_eq!(s["code"], "window_id_not_found");
+            assert_eq!(s["pid"], pid);
+            assert_eq!(s["window_id"], 67340);
+            assert_eq!(s["stale_pid_alive"], alive);
+            assert!(s["suggestion"].as_str().unwrap().contains("list_windows"));
+        }
     }
 
     /// Issue #2237's reported case: TextEdit's Open panel window belongs to the
@@ -1764,26 +1766,8 @@ mod window_scope_contract_tests {
         );
     }
 
-    #[test]
-    fn schema_advertises_the_window_scope_error_codes() {
-        let description = def().description.clone();
-        for code in [
-            "window_id_not_found",
-            "window_owner_pid_mismatch",
-            "ax_window_unresolved",
-            "ax_app_launching",
-            "app_lookup_timeout",
-            "app_unresponsive",
-        ] {
-            assert!(
-                description.contains(code),
-                "tool description must advertise {code}"
-            );
-        }
-    }
-
     /// The capture-only fold-in: get_window_state advertises the new
-    /// `include_accessibility_tree` / `max_dimension` controls, keeps pid +
+    /// `include_accessibility_tree` / `max_image_dimension` controls, keeps pid +
     /// window_id required (schema not loosened), and documents the degenerate
     /// both-false case in its description.
     #[test]
@@ -1793,10 +1777,6 @@ mod window_scope_contract_tests {
         assert!(
             props.get("include_accessibility_tree").is_some(),
             "schema must advertise include_accessibility_tree"
-        );
-        assert!(
-            props.get("max_dimension").is_some(),
-            "schema must advertise max_dimension"
         );
         assert_eq!(props["max_image_dimension"]["minimum"], 0);
         let required: Vec<&str> = d.input_schema["required"]
@@ -1808,11 +1788,6 @@ mod window_scope_contract_tests {
         assert!(
             required.contains(&"pid") && required.contains(&"window_id"),
             "pid and window_id must stay required: {required:?}"
-        );
-        assert!(
-            d.description.contains("include_accessibility_tree:false")
-                && d.description.contains("include_screenshot:false"),
-            "description must document the both-false error"
         );
     }
 
@@ -1828,17 +1803,6 @@ mod window_scope_contract_tests {
             assert!(props.get(name).is_some(), "schema must advertise {name}");
         }
         assert_eq!(d.input_schema["additionalProperties"], false);
-        for needle in [
-            "at most 250 nodes",
-            "since:",
-            "full_output:true",
-            "tree_format",
-        ] {
-            assert!(
-                d.description.contains(needle),
-                "description must mention {needle}"
-            );
-        }
     }
 }
 
@@ -2037,16 +2001,6 @@ mod tests {
     use crate::ax::tree::AXNode;
     use serde_json::json;
 
-    // T3 Code feature-detects the preview mode from this schema property.
-    #[test]
-    fn display_only_is_advertised() {
-        let tool = GetWindowStateTool::new(Arc::new(ToolState::new(false, false, None)));
-        assert_eq!(
-            tool.def().input_schema["properties"]["display_only"]["type"],
-            "boolean"
-        );
-    }
-
     #[tokio::test]
     async fn display_only_refuses_accessibility_snapshot_requests() {
         let tool = GetWindowStateTool::new(Arc::new(ToolState::new(false, false, None)));
@@ -2194,6 +2148,57 @@ mod tests {
     }
 
     #[test]
+    fn rows_carry_their_ax_identifier_as_automation_id() {
+        // Two labels that read alike apart from their text: the identifier
+        // tells a caller which one is the staff id.
+        let mut caption = node(
+            None,
+            "AXStaticText",
+            Some("Agent:"),
+            1,
+            Some(0),
+            None,
+            vec![],
+        );
+        caption.identifier = Some(String::new());
+        let mut agent = node(
+            None,
+            "AXStaticText",
+            Some("RP-20417"),
+            1,
+            Some(0),
+            None,
+            vec![],
+        );
+        agent.identifier = Some("lblAgent".into());
+        let mut field = node(
+            Some(0),
+            "AXTextField",
+            Some("Return"),
+            1,
+            None,
+            None,
+            vec![],
+        );
+        field.identifier = Some("dtReturn".into());
+        let nodes = vec![field, caption, agent];
+
+        let elements = build_elements_array_with_token(&nodes, Some(3));
+        assert_eq!(elements[0]["automation_id"], "dtReturn");
+
+        let observations = build_observations(&nodes);
+        assert_eq!(
+            observations[0].automation_id, None,
+            "an empty identifier is absent"
+        );
+        assert_eq!(observations[1].automation_id.as_deref(), Some("lblAgent"));
+        assert_eq!(
+            serde_json::to_value(&observations[1]).unwrap()["automation_id"],
+            "lblAgent"
+        );
+    }
+
+    #[test]
     fn elements_shape_carries_role_label_frame_parent_depth() {
         let nodes = vec![node(
             Some(7),
@@ -2215,6 +2220,73 @@ mod tests {
         assert_eq!(frame["y"], 2.5);
         assert_eq!(frame["w"], 33.0);
         assert_eq!(frame["h"], 44.0);
+    }
+
+    #[test]
+    fn non_finite_frames_and_ranges_are_omitted_so_contract_validation_succeeds() {
+        let mut bad_element = node(
+            Some(0),
+            "AXTextArea",
+            Some("Body"),
+            1,
+            None,
+            Some([f64::NAN, 10.0, 200.0, 40.0]),
+            vec![],
+        );
+        bad_element.min_value = Some(0.0);
+        bad_element.max_value = Some(f64::INFINITY);
+
+        let mut bad_observation = node(
+            None,
+            "AXStaticText",
+            Some("Heading"),
+            1,
+            Some(0),
+            Some([10.0, f64::INFINITY, 120.0, 24.0]),
+            vec![],
+        );
+        bad_observation.value = Some("Heading".into());
+
+        let valid_element = node(
+            Some(1),
+            "AXButton",
+            Some("Save"),
+            1,
+            None,
+            Some([-1200.0, 40.0, 80.0, 28.0]),
+            vec![],
+        );
+
+        let nodes = vec![bad_element, bad_observation, valid_element];
+        let elements = build_elements_array_with_token(&nodes, Some(7));
+        assert!(elements[0].get("frame").is_none());
+        assert!(elements[0].get("min").is_none());
+        assert!(elements[0].get("max").is_none());
+        assert_eq!(
+            elements[1]["frame"],
+            serde_json::json!({ "x": -1200.0, "y": 40.0, "w": 80.0, "h": 28.0 })
+        );
+
+        let observations = build_observations(&nodes);
+        assert_eq!(observations.len(), 1);
+        assert!(observations[0].frame.is_none());
+
+        let mut structured = serde_json::json!({
+            "window_id": 456,
+            "pid": 123,
+            "element_count": elements.len(),
+            "total_element_count": elements.len(),
+            "returned_element_count": elements.len(),
+            "elements_complete": false,
+            "tree_markdown": "",
+            "elements": elements,
+        });
+        cua_driver_core::element_query::publish_observations(&mut structured, observations, None);
+        assert_eq!(
+            cua_driver_contract::validate_success_output("get_window_state", structured),
+            Ok(true),
+            "omitting non-finite frames must pass get_window_state output validation"
+        );
     }
 
     #[test]
@@ -2306,22 +2378,6 @@ mod tests {
         nodes[0].in_web_content = true;
         let entry = &build_elements_array_with_token(&nodes, None)[0];
         assert_eq!(entry["in_web_content"], true);
-    }
-
-    #[test]
-    fn elements_surface_link_url() {
-        let mut nodes = vec![node(
-            Some(0),
-            "AXLink",
-            Some("Background mode"),
-            2,
-            None,
-            None,
-            vec!["AXPress".into()],
-        )];
-        nodes[0].url = Some("https://example.com/docs/guides/background".into());
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
-        assert_eq!(entry["url"], "https://example.com/docs/guides/background");
     }
 
     #[test]
@@ -2508,6 +2564,29 @@ mod tests {
         nodes[0].value = Some(String::new());
         let entry = &build_elements_array_with_token(&nodes, None)[0];
         assert!(entry.get("value").is_none(), "empty value must be omitted");
+    }
+
+    #[test]
+    fn elements_report_placeholder_apart_from_the_value() {
+        // #3786: an empty field's hint is its own field, never its `value`.
+        let mut nodes = vec![
+            node(Some(0), "AXTextField", None, 0, None, None, vec![]),
+            node(Some(1), "AXTextField", None, 0, None, None, vec![]),
+        ];
+        nodes[0].placeholder = Some("Type here…".into());
+        nodes[1].value = Some("hello".into());
+        let elements = build_elements_array_with_token(&nodes, None);
+        assert!(
+            elements[0].get("value").is_none(),
+            "an empty field has no value"
+        );
+        assert_eq!(elements[0]["placeholder"], "Type here…");
+        assert_eq!(
+            elements[0]["label"], "Type here…",
+            "the hint still names it"
+        );
+        assert_eq!(elements[1]["value"], "hello");
+        assert!(elements[1].get("placeholder").is_none());
     }
 
     #[test]

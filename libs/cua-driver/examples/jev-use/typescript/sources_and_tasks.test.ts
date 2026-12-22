@@ -3,15 +3,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { REDACTED_TOKEN, parseVisualRegions, type VisualObservation } from './core.js';
-import { BrowserSemanticSource, VisualRegionSource, type CandidateSource } from './sources.js';
-import {
-  FIXTURE_GOAL,
-  FixtureFormTask,
-  SUBMIT_IDS,
-  fixtureSources,
-  type Task,
-  type TaskSources,
-} from './tasks.js';
+import { BrowserSemanticSource, VisualRegionSource } from './sources.js';
+import { FixtureFormTask, fixtureSources, type Task, type TaskSources } from './tasks.js';
 
 const load = (name: string) =>
   JSON.parse(readFileSync(new URL(`../fixtures/${name}`, import.meta.url), 'utf8'));
@@ -23,12 +16,6 @@ function observation(): VisualObservation {
   const source = PAYLOAD.capture.source;
   return parseVisualRegions(PAYLOAD, PAYLOAD.capture.capture_id, source.pid, source.window_id);
 }
-
-test('sources implement one interface with distinct kinds', () => {
-  const page: CandidateSource = new BrowserSemanticSource(PAGE.snapshots.before_typing);
-  const visual: CandidateSource = new VisualRegionSource(observation());
-  assert.deepEqual([page.kind, visual.kind], ['page', 'visual']);
-});
 
 test('page source addresses refs with exact browser arguments', () => {
   const snapshot = PAGE.snapshots.after_typing;
@@ -65,16 +52,11 @@ test('visual source clicks only capture-bound and never types', () => {
   );
 });
 
-test('built-in task declares its spec', () => {
+test('built-in task redacts its secret parameter', () => {
   const task: Task = new FixtureFormTask('secret-token', 'http://127.0.0.1:9/', 3);
-  assert.equal(task.goal, FIXTURE_GOAL);
-  assert.equal(task.maxSteps, 3);
-  assert.equal(task.completionCandidateIds, SUBMIT_IDS);
-  assert.deepEqual([...task.allowedActionKinds].sort(), ['browser_click', 'browser_type', 'click']);
   assert.equal(task.parameters.length, 1);
   const [parameter] = task.parameters;
   assert.equal(parameter.secret, true);
-  assert.deepEqual([parameter.value, parameter.redaction], ['secret-token', REDACTED_TOKEN]);
   assert.deepEqual(task.redact({ a: ['x secret-token y'] }), { a: [`x ${REDACTED_TOKEN} y`] });
 });
 

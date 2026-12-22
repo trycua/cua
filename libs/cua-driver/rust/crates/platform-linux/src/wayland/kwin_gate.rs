@@ -100,9 +100,13 @@ pub(crate) fn activate_for_input(window_id: u64, pid: Option<u32>) -> anyhow::Re
     let uuid = kwin_capture::uuid_for(window_id).ok_or_else(|| unavailable(window_id))?;
     let owner = kwin_helper::gate_owner().ok_or_else(|| unavailable(window_id))?;
     kwin_capture::activate(window_id, pid)?;
+    // A menu may leave keyboard focus on its verified owner. This preflight
+    // never changes the armed target: the compositor still checks each event
+    // against the popup itself, so input cannot reach the parent or a sibling.
+    let focus_target = kwin_capture::popup_owner(window_id).unwrap_or(uuid);
     let deadline = crate::interaction::operation_deadline(FOCUS_CONFIRM);
     let focused = crate::interaction::confirm(deadline, |_| {
-        kwin_helper::focus(&owner, &uuid).map(|focus| focus.keyboard)
+        kwin_helper::focus(&owner, &focus_target).map(|focus| focus.keyboard)
     })?;
     anyhow::ensure!(
         focused,

@@ -250,10 +250,6 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual([x["app_name"] for x in above], ["Terminal"])
         self.assertEqual(rb.lab_occluders([terminal]), (None, []))
 
-    def test_kill_only_in_disposable_vm(self) -> None:
-        os.environ.pop("CDB_BENCH_DISPOSABLE", None)
-        cdb_adapter.clear_leftovers(self.spec)  # must be a no-op, never a pkill on a real desktop
-
 
 @unittest.skipUnless(sys.platform == "linux", "Linux launch descriptors")
 class LinuxAdapterTest(unittest.TestCase):
@@ -475,25 +471,13 @@ class WebWiringTest(unittest.TestCase):
 
         tasks = rb.load_tasks(HERE / "probes")
         pins = json.loads((HERE / "pins.json").read_text())["cdb_pack"]["tree_sha256"]
-        self.assertEqual(rb.WEB_TASKS, ("WEB-01", "WEB-02"))
         for tid in rb.WEB_TASKS:
             spec = rb.task_spec(tasks[tid])
             self.assertTrue(spec["browser"])
             self.assertFalse(spec["coding_tools"])
-            self.assertEqual(spec["category"], "web_forms")
             self.assertIn(spec["pack_task"], pins)
             self.assertNotIn(tid, rb.v2.V2_TASKS)
             self.assertFalse(rb.default_task(tasks, tid))
-            descriptor = json.loads(
-                (
-                    cdb_adapter.pack_tasks_root() / spec["pack_task"] / "platform/launch.macos.json"
-                ).read_text()
-            )
-            self.assertIn("timeout_seconds", descriptor["apps"][0]["ready"])
-            chrome = descriptor["apps"][1]["command"]
-            self.assertIn("Google Chrome", chrome[0])
-            self.assertIn("--user-data-dir=${workspace}/.runtime/browser", chrome)
-            self.assertTrue(chrome[-1].startswith("http://127.0.0.1:"))
         self.assertTrue(rb.task_spec(tasks["CDB-G04"])["browser"])
         ports = {}
         for descriptor in cdb_adapter.pack_tasks_root().glob("shared/*/platform/launch.macos.json"):

@@ -84,19 +84,19 @@ pub fn schema_properties() -> Value {
         "tree_format": {
             "type": "string",
             "enum": ["markdown", "elements", "both"],
-            "description": "Which tree representation to return. Default \"markdown\": the compact `tree_markdown` only, where a row `[N]` is addressed with element_token `<snapshot_id>:N`. \"elements\": the structured `elements` array only (per-element element_token, frame, parent_index, value), plus `observations`: display-only rows such as static text, with role, label, value and frame but no element_token, for reading and verify_state only. \"both\": the two together, as before; roughly doubles the size."
+            "description": "Default \"markdown\" lists rows [N] in tree_markdown. \"elements\" returns structured rows with tokens, frames, parents and values, plus display-only observations (no tokens). \"both\" returns both formats."
         },
         "since": {
             "type": "string",
-            "description": "A `snapshot_id` from an earlier get_window_state of the same window, or \"latest\" for this window's most recent read with the same query/max_elements/max_depth. Use it on every re-read after acting. Returns only what changed against that snapshot: `+` added rows, `~` changed rows, `-` removed rows (removed ids are the old snapshot's), or `no change`. Falls back to a full read when the snapshot is unknown, expired, belongs to another window, or was read with a different query/max_elements/max_depth; `since_status` says which. The response still carries a NEW snapshot_id and its element_tokens; rows not listed keep their previous [N] unless a `reindexed:` line says otherwise. Every tree read also returns the window's `ui_tree_revision`: it stays the same while reads of the same view see the same rows, and grows when they change. Pass it as `ui_tree_revision` on an action to have the action refused with `stale_revision`, before any input, when a later read saw the tree change."
+            "description": "Diff against a snapshot_id or \"latest\" for the same window, query and limits. + added, ~ changed, - removed (old indices). Use the new snapshot_id even for unchanged rows. Indices persist unless reindexed. since_status explains a full read if the baseline is unavailable or incompatible. Pass ui_tree_revision on actions to refuse stale_revision before input if a later read saw changes."
         },
         "verbose": {
             "type": "boolean",
-            "description": "Default false. Set true to include the `_note` string and the full `background_input` capability report (macOS), which are omitted by default to save context."
+            "description": "Include _note and the full macOS background_input report. Default false."
         },
         "full_output": {
             "type": "boolean",
-            "description": "Default false. Set true to restore the previous full response: both `elements` and `tree_markdown`, all metadata, and the platform's own walk limits unless max_elements / max_depth are passed. Does not combine with `since`."
+            "description": "Both trees, all metadata and platform walk limits unless overridden. Incompatible with since. Default false."
         },
         "display_only": {
             "type": "boolean",
@@ -159,6 +159,13 @@ pub fn extend_input_schema(mut schema: Value) -> Value {
 }
 
 impl ViewOptions {
+    /// Whether the public response keeps the advisory background input report.
+    pub fn retains_background_input(&self, structured: &Value) -> bool {
+        self.full_output
+            || self.verbose
+            || structured.get("degraded").and_then(Value::as_bool) == Some(true)
+    }
+
     pub fn from_args(args: &Value) -> Result<Self, ToolResult> {
         let full_output = args.get("full_output").and_then(Value::as_bool) == Some(true);
         let tree_format = match args.get("tree_format") {
@@ -645,14 +652,14 @@ fn trim_metadata(opts: &ViewOptions, structured: &mut Value) {
     if opts.verbose {
         return;
     }
-    let degraded = structured.get("degraded").and_then(Value::as_bool) == Some(true);
+    let keep_report = opts.retains_background_input(structured);
     if let Some(obj) = structured.as_object_mut() {
         obj.remove("_note");
         // Linux restates the pixel-coordinate convention on every read; the
         // tool description already carries it.
         obj.remove("frame_note");
 
-        if !degraded {
+        if !keep_report {
             obj.remove("background_input");
         }
     }
@@ -1248,9 +1255,13 @@ mod tests {
     }
 
     #[test]
-    fn display_only_is_advertised_in_every_backend_schema() {
-        let schema = extend_input_schema(json!({"type": "object", "properties": {}}));
-        assert_eq!(schema["properties"]["display_only"]["type"], "boolean");
+    fn background_input_is_only_needed_when_retained() {
+        let normal = opts(json!({}));
+        assert!(!normal.retains_background_input(&json!({})));
+        assert!(!normal.retains_background_input(&json!({"degraded": false})));
+        assert!(normal.retains_background_input(&json!({"degraded": true})));
+        assert!(opts(json!({"verbose": true})).retains_background_input(&json!({})));
+        assert!(opts(json!({"full_output": true})).retains_background_input(&json!({})));
     }
 
     #[test]
@@ -1412,10 +1423,12 @@ mod tests {
         max_depth: None,
     };
     const NONE_SAVED: WalkDefaults = WalkDefaults {
+        timeout_ms: None,
         max_elements: None,
         max_depth: None,
     };
     const SAVED: WalkDefaults = WalkDefaults {
+        timeout_ms: None,
         max_elements: Some(800),
         max_depth: Some(10),
     };

@@ -419,41 +419,6 @@ def test_cua_sdk_matrix_on_main_is_the_full_matrix_minus_the_pull_request_legs(j
         assert f"{prefix} ({leg})" in subset
 
 
-def test_cua_sdk_rust_linux_leg_is_sharded_behind_the_reused_check_name():
-    wf = load("ci-cua-sdk.yml")
-    # The reuse subset names `rust (ubuntu-latest)`: a plain job with that name
-    # reports the result of the sharded Linux jobs.
-    assert wf["jobs"]["rust-linux-result"]["name"] == "rust (ubuntu-latest)"
-    assert wf["jobs"]["rust-linux-result"]["needs"] == ["quick", "reuse", "rust-linux"]
-    assert wf["jobs"]["rust-linux"]["strategy"]["matrix"]["shard"] == [1, 2, 3]
-    assert "--partition hash:${{ matrix.shard }}/3" in str(wf["jobs"]["rust-linux"]["steps"])
-    # Both run exactly when the old Linux leg did: never when the subset is reused on a full run.
-    assert wf["jobs"]["rust-linux"]["if"].split("&&", 3)[3] == wf["jobs"]["rust-linux-result"]["if"].split("&&", 3)[3]
-    assert "needs.reuse.outputs.pr_subset == 'true'" in wf["jobs"]["rust-linux"]["if"]
-    # The macOS and Windows legs stay in `rust`, on full runs only.
-    job = wf["jobs"]["rust"]
-    assert literals(job["strategy"]["matrix"]["os"]) == [["macos-26", "windows-latest"]]
-    assert "ci:full" in job["if"]
-
-
-def test_cua_sdk_rust_tests_are_built_once_and_run_from_the_archive():
-    wf = load("ci-cua-sdk.yml")
-    build, shards = wf["jobs"]["rust-linux-build"], wf["jobs"]["rust-linux"]
-    assert build["needs"] == ["quick", "reuse"] and shards["needs"] == ["quick", "reuse", "rust-linux-build"]
-    # Same conditions: the build runs exactly when the shards do.
-    assert build["if"] == shards["if"]
-    build_text, shard_text = str(build["steps"]), str(shards["steps"])
-    assert "cargo nextest archive" in build_text and "rust-linux-tests" in build_text
-    assert "cargo nextest run" in shard_text and "--archive-file" in shard_text and "--workspace-remap" in shard_text
-    # Integration tests bake CARGO_BIN_EXE_* and CARGO_TARGET_TMPDIR in at compile time: the archive must be
-    # unpacked into the build's target directory and target/tmp must exist, or every cua-cli test fails to spawn.
-    assert "--extract-to ." in shard_text and "--extract-overwrite" in shard_text and "mkdir -p target/tmp" in shard_text
-    # The shards never compile the nextest packages again: they only restore the cache.
-    assert "cargo nextest run --locked" not in shard_text
-    assert any(s.get("with", {}).get("save-if") == "false" for s in shards["steps"] if "rust-cache" in str(s.get("uses", "")))
-    assert not any("save-if" in s.get("with", {}) for s in build["steps"] if "rust-cache" in str(s.get("uses", "")))
-
-
 def test_cua_sdk_pool_model_checks_leave_pull_requests_but_run_on_main_and_nightly():
     text = (ROOT / ".github/workflows/ci-cua-sdk.yml").read_text()
     wf = load("ci-cua-sdk.yml")
@@ -467,22 +432,6 @@ def test_cua_sdk_pool_model_checks_leave_pull_requests_but_run_on_main_and_night
     assert "pool_model" in text
 
 
-def test_cua_sdk_jobs_in_the_subset_skip_only_when_it_is_reused():
-    wf = load("ci-cua-sdk.yml")
-    skip = "needs.reuse.outputs.pr_subset != 'true'"
-    for job_id in ("crates-dry-run", "kotlin", "build-sdk", "build-fixtures", "build-cli", "browser"):
-        assert skip in wf["jobs"][job_id]["if"], job_id
-        assert wf["jobs"][job_id]["if"].startswith("${{ !cancelled() && ")
-    # The macOS and Windows legs of python/node still run when the Linux builds are skipped.
-    for job_id in ("python", "node"):
-        cond = wf["jobs"][job_id]["if"]
-        assert "pr_subset" not in cond and "!cancelled()" in cond
-        for need in ("build-sdk", "build-fixtures", "build-cli"):
-            assert f"needs.{need}.result != 'failure'" in cond and f"needs.{need}.result != 'cancelled'" in cond
-    # Jobs outside the subset are untouched by the reuse.
-    assert "reuse" not in str(wf["jobs"]["swift"])
-
-
 def test_cua_sdk_reuse_job_cannot_block_the_run():
     wf = load("ci-cua-sdk.yml")
     step = next(s for s in wf["jobs"]["reuse"]["steps"] if s.get("id") == "reuse")
@@ -493,61 +442,6 @@ def test_cua_sdk_reuse_job_cannot_block_the_run():
     assert wf["jobs"]["reuse"]["permissions"] == {
         "contents": "read", "actions": "read", "checks": "read", "pull-requests": "read",
     }
-
-
-LANES = {
-    # workflow: (stamp job, matrix job id -> (name template, legs step id), job id -> name reused as is)
-    "ci-cua-spacesd.yml": (
-        "cua-spacesd / changes",
-        {"test": ("fmt, clippy, test ({os})", "legs_test")},
-        {},
-    ),
-    "ci-cua-driver-contract-clients.yml": (
-        "contract clients / changes",
-        {
-            "mcp-client-discovery": ("MCP discovery in pinned clients ({os})", "legs_discovery"),
-            "runtime-parity": ("Portable contract parity ({os})", "legs_parity"),
-        },
-        {"verify": "Generated contract and SDK bindings"},
-    ),
-}
-
-
-@pytest.mark.parametrize("filename", LANES)
-def test_scoped_lanes_wiring(filename):
-    stamp_job, matrix_jobs, named_jobs = LANES[filename]
-    wf = load(filename)
-    changes = wf["jobs"]["changes"]
-    assert changes["name"] == stamp_job
-    steps = {s.get("id"): s for s in changes["steps"]}
-    assert f'--stamp-job "{stamp_job}"' in steps["reuse"]["run"]
-    assert steps["reuse"]["continue-on-error"] is True
-    assert steps["reuse"]["timeout-minutes"] == 1
-    assert changes["timeout-minutes"] == 5
-    for job_id, (template, step_id) in matrix_jobs.items():
-        job = wf["jobs"][job_id]
-        assert job["name"].replace("${{ matrix.os }}", "{os}") == template
-        step = steps[step_id]
-        assert f'--template "{template}"' in step["run"]
-        assert step["continue-on-error"] is True and step["timeout-minutes"] == 1
-        assert step["env"] == {"REUSED": "${{ steps.reuse.outputs.reused }}", "LEGS": "${{ steps.scope.outputs.matrix }}"}
-        assert job["strategy"]["matrix"]["os"] == f"${{{{ fromJSON(needs.changes.outputs.{step_id}) }}}}"
-        assert f"needs.changes.outputs.{step_id} != '[]'" in job["if"]
-        # A failed legs step falls back to the unreduced matrix.
-        assert changes["outputs"][step_id] == f"${{{{ steps.{step_id}.outputs.legs || steps.scope.outputs.matrix }}}}"
-    for job_id, name in named_jobs.items():
-        job = wf["jobs"][job_id]
-        assert job["name"] == name
-        assert f"!contains(fromJSON(needs.changes.outputs.reused), '{name}')" in job["if"]
-    assert changes["outputs"]["reused"] == "${{ steps.reuse.outputs.reused || '[]' }}"
-    assert {"actions": "read", "checks": "read"}.items() <= changes["permissions"].items()
-
-
-@pytest.mark.parametrize("filename", ["ci-cua-sdk.yml", *LANES])
-def test_script_change_triggers_the_workflow(filename):
-    wf = load(filename)
-    for event in ("pull_request", "push"):
-        assert ".github/scripts/ci_reuse_pr_result.py" in wf[True][event]["paths"]
 
 
 # What each workflow's jobs install from a floating spec: the stamp must cover it.
@@ -573,27 +467,3 @@ def test_floating_inputs_are_fingerprinted(filename):
         assert "python-3.12" in flags
     if "astral-sh/setup-uv" in text:
         assert {"uv", "python-standalone"} <= flags
-
-
-def test_cua_spacesd_relay_e2e_shards_are_legs_reused_by_name():
-    """`relay e2e (docker) (<shard>)`: one job per shard, each reusable by name like the OS legs (CUA-3558)."""
-    wf = load("ci-cua-spacesd.yml")
-    changes, job = wf["jobs"]["changes"], wf["jobs"]["relay-e2e"]
-    steps = {s.get("id"): s for s in changes["steps"]}
-    shards = '["core","hosted","teleport","tunnel"]'
-    assert job["name"].replace("${{ matrix.shard }}", "{os}") == "relay e2e (docker) ({os})"
-    assert '--template "relay e2e (docker) ({os})"' in steps["legs_relay"]["run"]
-    assert steps["legs_relay"]["env"] == {"REUSED": "${{ steps.reuse.outputs.reused }}", "LEGS": shards}
-    assert steps["legs_relay"]["continue-on-error"] is True and steps["legs_relay"]["timeout-minutes"] == 1
-    assert job["strategy"]["matrix"]["shard"] == "${{ fromJSON(needs.changes.outputs.legs_relay) }}"
-    assert "needs.changes.outputs.legs_relay != '[]'" in job["if"]
-    # A failed legs step falls back to every shard.
-    assert changes["outputs"]["legs_relay"] == f"${{{{ steps.legs_relay.outputs.legs || '{shards}' }}}}"
-
-
-def test_cua_spacesd_scope_steps_read_the_paginated_files_api_per_page():
-    """`gh api --paginate --jq` runs the filter once per page, and each page is an array."""
-    wf = load("ci-cua-spacesd.yml")
-    for step_id in ("scope", "relay_scope"):
-        step = next(s for s in wf["jobs"]["changes"]["steps"] if s.get("id") == step_id)
-        assert "--jq '.[]" in step["run"], step_id

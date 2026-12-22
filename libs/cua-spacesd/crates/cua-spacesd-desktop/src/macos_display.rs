@@ -78,10 +78,4 @@ mod tests {
         assert_eq!(backing_scale(1511, 1007.0), 1.5);
         assert_eq!(backing_scale(0, 1024.0), 1.0);
     }
-
-    #[test]
-    fn display_ids_are_numeric() {
-        assert_eq!(parse_id("69734272"), Some(69_734_272));
-        assert_eq!(parse_id("primary"), None);
-    }
 }

@@ -300,7 +300,10 @@ async fn status_and_whoami_say_logged_in_to_cua_not_run_cua_ai() {
 async fn removed_cloud_commands_fail_with_the_ended_message() {
     let h = Home::new();
     // The error as every command prints it (exit 4, "not supported").
-    let ended = format!("cua: unsupported: {}\n", cua_sandbox_core::CLOUD_ENDED);
+    let ended = format!(
+        "cua-spaces: unsupported: {}\n",
+        cua_sandbox_core::CLOUD_ENDED
+    );
     let families: [(&str, &[&[&str]]); 6] = [
         (
             "fleet",

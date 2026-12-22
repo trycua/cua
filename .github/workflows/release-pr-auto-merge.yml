@@ -1,20 +1,14 @@
 name: "Release: Auto-merge release PRs"
 
-# CUA-3559. Release-please PRs wait for a human to merge them (median 8 h, p90 36 h; the
-# driver and SDK PRs waited 15 days and 2 days). This turns on auto-merge (squash) for each
-# one as it is opened or updated. It still merges only behind the required checks (ci-gate and
-# the rest of the main-safety-gates ruleset). The `release-hold` label (or the older `hold`)
-# stops it: a held PR gets auto-merge switched off, and ci-gate fails while the label is on.
-#
-# HOLD A RELEASE: add the `release-hold` label. Turning auto-merge off by hand is NOT a hold;
-# this workflow turns it back on at the next run (every PR update and every 30 minutes).
-# RELEASE: remove the label. See docs/release-hold.md.
+# CUA-3559. Enable squash auto-merge behind the required checks. Only the
+# cua-driver-rs PR waits for 16:00 UTC. Label it release-ready for an immediate
+# attempt. The release-hold and hold labels always win. See docs/release-hold.md.
 #
 # A merge made with the release App token starts the release pipeline (release-on-merge.yml);
 # one made with GITHUB_TOKEN would not. Same App as release-please.yml.
 #
 # The sweep also posts a ReleasePRStuck alert (Alertmanager, same path as
-# workflow-failure-alerts.yml) when a release PR has been green for more than 6 h and is
+# workflow-failure-alerts.yml) when a release PR has been eligible and green for more than 6 h and is
 # still open and not on hold.
 #
 # Runs on pull_request (same-repo release-please branches only: the job is skipped for forks),
@@ -27,14 +21,21 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "17,47 * * * *"
+    # Retain 48 sweeps/day. Every invocation checks the full 16:00–16:59 UTC
+    # window. Leave time for a missing full gate requested at 16:00 to finish
+    # before the second sweep. No runner waits for the desktop jobs.
+    - cron: "17,47 0-15,17-23 * * *"
+    - cron: "0,50 16 * * *"
   workflow_dispatch: {}
 
 permissions:
+  actions: write # read full gate attempts and dispatch the missing main run
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: release-pr-auto-merge-${{ github.event.pull_request.number || 'sweep' }}
+  # A driver label event and a sweep must not both dispatch the same gate.
+  group: release-pr-auto-merge-${{ github.event.pull_request.head.ref != 'release-please--branches--main--components--cua-driver-rs' && github.event.pull_request.number || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
@@ -80,6 +81,7 @@ jobs:
       - name: Enable or disable auto-merge, and alert on stale green release PRs
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GATE_TOKEN: ${{ github.token }}
           ALERTMANAGER_INTAKE_TOKEN: ${{ secrets.ALERTMANAGER_INTAKE_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |

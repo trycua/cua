@@ -377,6 +377,7 @@ fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
                 anyhow::anyhow!("the exact Chromium remote-debugging consent action became stale")
             })?;
         let (center_x, center_y) = exact_button_center(&tree.bounds, index)?;
+        crate::security_prompt::refuse_active_prompt()?;
         if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
             crate::wayland::click_focused((center_x, center_y).into(), 1, 1)
         } else {
@@ -407,6 +408,12 @@ pub fn dismiss(pid: u32, window_id: u64) -> Result<bool, BrowserRefusal> {
     loop {
         prove_window_owner(pid, window_id)?;
         let tree = crate::atspi::walk_tree(pid, window_id, None);
+        if let Some(reason) = tree.withheld() {
+            return Err(BrowserRefusal::new(
+                BrowserRefusalCode::BrowserRouteUnavailable,
+                format!("could not inspect the browser consent UI: {reason}"),
+            ));
+        }
         let prompt_present = native_prompt_surface_present(&tree.nodes);
         if !prompt_present {
             return Ok(dismissed);
@@ -523,6 +530,11 @@ pub async fn handle(
             return Err(refusal.with_detail(serde_json::json!({
                 "redacted_native_nodes": last_snapshot,
             })));
+        }
+        if tree.withheld().is_some() {
+            // Not evidence that the prompt closed: look again until the deadline.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
         }
         let prompt_present = native_prompt_surface_present(&tree.nodes);
         saw_prompt |= prompt_present;

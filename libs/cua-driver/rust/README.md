@@ -21,6 +21,14 @@ implementations, testkit, and helper crates.
 Platform crates are selected with `cfg(target_os)` from the main driver crate.
 Keep platform-specific behavior inside the matching `platform-<os>` crate.
 
+## Local daemon sessions
+
+The [internal protocol](scripts/daemon-lanes/protocol.md) pairs one ordered
+JSON command and event stream with a read-only local frame ring. See the
+[TLA+ model](crates/cua-driver/models/daemon_lanes.md) for the concurrency
+properties and the [Linux replay](scripts/daemon-lanes/README.md) for the
+performance comparison and reproduction steps.
+
 ## Build
 
 ```bash
@@ -71,10 +79,6 @@ See `crates/cua-driver-e2e/tests/README.md` for the desktop E2E suites and
 `crates/cua-driver/tests/README.md` for the hermetic driver tests.
 
 Testkit-owned daemons use a temporary `CUA_DRIVER_RS_HOME` on every platform.
-A nonempty override also places Computer History data and its `admission.json`
-under `<CUA_DRIVER_RS_HOME>/computer-history`. Without an override (or with an
-empty value), History keeps its platform-specific default location. Existing
-data is not migrated, and installed-product admission checks still apply.
 On Windows this isolates driver state without redirecting `LOCALAPPDATA`,
 `APPDATA`, or `USERPROFILE`, which Windows app discovery needs. Explicit caller
 environment values take precedence; `SHARE_HOST_STATE` opts a testkit spawn out

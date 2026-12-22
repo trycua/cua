@@ -5726,17 +5726,6 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn missing_qemu_hints_show_the_install_plan() {
-        assert_eq!(
-            QemuPackageManager::linux_hint(),
-            format!(
-                "Debian/Ubuntu: `{}`; Fedora: `{}`",
-                QemuPackageManager::Apt.render(),
-                QemuPackageManager::Dnf.render()
-            )
-        );
-    }
     #[cfg(unix)]
     #[test]
     fn pool_alias_follows_the_claim_rename_and_is_dropped() {

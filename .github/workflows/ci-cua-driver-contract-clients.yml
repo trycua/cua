@@ -215,6 +215,12 @@ jobs:
           CUA_DRIVER_BINARY: ${{ github.workspace }}/libs/cua-driver/rust/target/release/cua-driver${{ runner.os == 'Windows' && '.exe' || '' }}
         run: node .github/scripts/cua-driver-mcp-compat/verify-modern.mjs
 
+      - name: Verify modern MCP on the packed surface
+        env:
+          CUA_DRIVER_BINARY: ${{ github.workspace }}/libs/cua-driver/rust/target/release/cua-driver${{ runner.os == 'Windows' && '.exe' || '' }}
+          CUA_DRIVER_MCP_ARGS: '["mcp","--direct"]'
+        run: node .github/scripts/cua-driver-mcp-compat/verify-modern.mjs
+
   runtime-parity:
     name: Portable contract parity (${{ matrix.os }})
     needs: [quick, changes]

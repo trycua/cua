@@ -94,11 +94,33 @@ pub trait DockerApi: Send + Sync {
 /// CLI, or the built-in Linux runtime while it runs), when it answers within
 /// a few seconds. Never starts an engine.
 pub async fn connect() -> Option<Arc<dyn DockerApi>> {
+    connect_runtime()
+        .await
+        .map(|rt| Arc::new(Engine(rt.docker().clone())) as Arc<dyn DockerApi>)
+}
+
+pub(crate) async fn connect_runtime() -> Option<cua_vmm::container::ContainerRuntime> {
     let fut = cua_vmm::managed::connect_if_up(cua_vmm::container::ContainerConfig::default());
-    match tokio::time::timeout(Duration::from_secs(5), fut).await {
-        Ok(Some(rt)) => Some(Arc::new(Engine(rt.docker().clone()))),
-        _ => None,
-    }
+    tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Only the local Desktop socket. Discovery could select a remote daemon
+/// or the built-in runtime again.
+pub(crate) async fn desktop() -> Option<Arc<dyn DockerApi>> {
+    use cua_vmm::container::{ContainerConfig, ContainerRuntime};
+    let socket = cua_vmm::host::home_dir().join(".docker/run/docker.sock");
+    let fut = ContainerRuntime::connect(ContainerConfig {
+        endpoint: Some(format!("unix://{}", socket.display())),
+        ..Default::default()
+    });
+    let rt = tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .ok()?
+        .ok()?;
+    Some(Arc::new(Engine(rt.docker().clone())))
 }
 
 /// [`DockerApi`] over the Docker Engine API.

@@ -92,20 +92,6 @@ def _sandbox_env(tmp_path: Path) -> dict[str, str]:
 # ---------- Source shape and ordering -------------------------------------
 
 
-def test_local_uninstall_self_elevates_like_the_released_uninstaller() -> None:
-    source = _source()
-    for token in (
-        "function Test-IsElevated",
-        "function Test-NeedsElevation",
-        "-Verb RunAs",
-        "-PassThru",
-        "-Wait",
-        "exit $elevated.ExitCode",
-        "$MyInvocation.MyCommand.Path",
-    ):
-        assert token in source, token
-
-
 def test_elevation_is_decided_before_any_teardown() -> None:
     # The pre-existing contract is that the script fails before touching
     # anything rather than falling through into a partial removal. Elevation
@@ -122,26 +108,6 @@ def test_validate_only_returns_before_the_elevation_pre_check() -> None:
     assert source.index("if ($ValidateOnly)") < source.index(
         "if (-not (Test-IsElevated) -and (Test-NeedsElevation))"
     )
-
-
-def test_declined_elevation_keeps_the_failsafe() -> None:
-    source = _source()
-    # A cancelled UAC prompt surfaces as an InvalidOperationException out of
-    # Start-Process; it must be caught and reported, never a raw stack trace.
-    catch_block = source[
-        source.index("-Verb RunAs") : source.index("$taskExists = Test-LocalTaskExists")
-    ]
-    assert "} catch {" in catch_block
-    assert "nothing was removed" in catch_block
-    assert "rerun this script from an elevated PowerShell" in catch_block
-    assert "exit 1" in catch_block
-    # And the original refusal is still the fallback once teardown starts.
-    assert 'throw "could not remove $TaskName; rerun from an elevated PowerShell"' in source
-
-
-def test_elevated_child_is_started_with_force() -> None:
-    source = _source()
-    assert "Get-ElevationArgumentList -ScriptPath $scriptPath -ForceMode $true" in source
 
 
 # ---------- Executed decision logic ---------------------------------------

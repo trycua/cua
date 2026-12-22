@@ -1216,7 +1216,7 @@ jobs:
         uses: ./.github/actions/setup-protoc
       - name: Restore wasm-bindgen
         id: wasm-bindgen
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/bin/wasm-bindgen
@@ -1239,7 +1239,7 @@ jobs:
           # deleted before the artifact, so they never ship in the app.
           CUA_SOURCEMAPS: "1"
         run: |
-          pnpm install --ignore-workspace --frozen-lockfile
+          pnpm install --frozen-lockfile
           pnpm build
       - name: Resolve version
         id: version
@@ -1405,7 +1405,7 @@ jobs:
       # dependencies are installed here; only dist/ comes from electron-web.
       - name: Install the web UI dependencies
         working-directory: apps/cua-spaces-web
-        run: pnpm install --ignore-workspace --frozen-lockfile
+        run: pnpm install --frozen-lockfile
       # Both architectures are built in parallel by electron-native-mac (or
       # restored from the cache); the notch helper is quick.
       - name: Install dependencies and build the notch helper

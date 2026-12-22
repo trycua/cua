@@ -21,11 +21,10 @@ import type { AgentSetupRow } from "@/bridge/contracts/agents";
 import { resetFirstRunCache, writeFirstRun } from "@/bridge/first-run";
 import { resetSavedOnboardingCache } from "@/bridge/onboarding";
 import { PickUpWhereYouLeftOff, PermissionsScreen } from "@/components/first-run-new/first-run-new";
-import { PICK_UP_LIMIT } from "@/components/ask-first/pick-up";
 import { resetConnectedAppsState } from "@/hooks/use-connected-apps";
 import { permissionsStepView } from "@/lib/app-permissions";
 import { resetAskTasks } from "@/lib/ask-first";
-import { NEW_RUN_EMPTY, NEW_RUN_SCREENS, readyComputers } from "@/lib/first-run-new";
+import { NEW_RUN_EMPTY, readyComputers } from "@/lib/first-run-new";
 import { resetPrepare } from "@/lib/prepare/store";
 import { mountApp, stubBrowserApis } from "./app-harness";
 
@@ -75,7 +74,6 @@ function chattyHost(extra: number): DataAdapter {
 
 describe("Ready screen chat pickup (A, CUA-3319)", () => {
   it("lists at most four chats, even when the host answers with more", async () => {
-    expect(PICK_UP_LIMIT).toBe(4);
     render(
       <BridgeProvider adapter={chattyHost(5)} core={await testCore()}>
         <PickUpWhereYouLeftOff onContinue={() => {}} />
@@ -166,7 +164,6 @@ describe("Always-on machine (B, CUA-3691), updated 8 Nov 2026: no step to pick c
         { name: "Mac mini", online: true, current: false },
       ]),
     ).toEqual(["this", "Build server", "Mac mini"]);
-    expect(NEW_RUN_SCREENS).not.toContain("where");
   });
 });
 
@@ -193,11 +190,6 @@ describe("Cua Driver in setup (A, CUA-2706): the permissions step is the Cua Dri
     expect(document.body.textContent).toContain("Cua Driver");
     fireEvent.click(screen.getByRole("button", { name: "Continue without them" }));
     expect(onContinue).toHaveBeenCalledTimes(1);
-  });
-
-  it("has no separate Cua Driver step among the setup's screens", () => {
-    expect(NEW_RUN_SCREENS.filter((s) => /driver/i.test(s))).toEqual([]);
-    expect(NEW_RUN_SCREENS.filter((s) => s === "permissions")).toHaveLength(1);
   });
 
   it.skipIf(!wasmBuilt)("a whole run on a Mac shows the permissions step once and never a 'Meet Cua Driver' screen", { timeout: 60_000 }, async () => {

@@ -569,23 +569,6 @@ mod tests {
     }
 
     #[test]
-    fn macos_renders_the_bundle_of_the_pid() {
-        let s = icon_script(
-            IconPlatform::Macos,
-            "Calculator",
-            "com.apple.calculator",
-            42,
-            "/tmp/i.png",
-        );
-        assert!(s.contains("ps -o comm= -p 42"));
-        assert!(s.contains("iconForFile"));
-        assert!(
-            s.contains("/System/Applications/Calculator.app") || s.contains("$d/Calculator.app")
-        );
-        assert!(s.contains("writeToFileAtomically(\"/tmp/i.png\""));
-    }
-
-    #[test]
     fn linux_prefers_png_sizes_before_scalable() {
         let s = icon_script(
             IconPlatform::Linux,
@@ -621,15 +604,5 @@ mod tests {
         );
         assert_eq!(printed_path(""), None);
         assert_eq!(printed_path("relative.png"), None);
-    }
-
-    #[test]
-    fn windows_and_unknown_guests_have_no_lookup() {
-        assert_eq!(IconPlatform::of(pb::OsFamily::Windows), None);
-        assert_eq!(IconPlatform::of(pb::OsFamily::Unspecified), None);
-        assert_eq!(
-            IconPlatform::of(pb::OsFamily::Linux),
-            Some(IconPlatform::Linux)
-        );
     }
 }

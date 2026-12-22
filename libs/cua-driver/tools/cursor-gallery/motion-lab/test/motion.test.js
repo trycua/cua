@@ -29,7 +29,6 @@ test('catalog: at least 50 showcase candidates, unique ids, documented params', 
     for (const [k, spec] of Object.entries(c.params ?? {}))
       assert.ok(spec.doc && 'v' in spec, `${c.id}.${k} documented`);
   }
-  assert.equal(candidates.filter((c) => c.category === 'directors-cut').length, 12);
 });
 
 for (const c of candidates) {

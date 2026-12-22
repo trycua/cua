@@ -1,8 +1,8 @@
 name: "CD: Cua Driver (cross-platform)"
 
 # Rust implementation release workflow — cross-platform (Windows/Linux/macOS):
-#   - macOS: ONE universal binary tarball + bare universal binary
-#     (lipo arm64 + x86_64 in a single job, no separate per-arch matrix)
+#   - macOS: compile arm64 + x86_64 in parallel, then combine with lipo,
+#     sign and package the universal binaries
 #   - Windows: cua-driver.exe bare + .zip
 #   - Linux:   cua-driver bare + .tar.gz
 #
@@ -12,9 +12,9 @@ name: "CD: Cua Driver (cross-platform)"
 #
 # Stable releases follow Release Please with no manual publish step. Merging
 # the release pull request creates the `cua-driver-rs-v*` tag and a draft
-# release. That tag push runs this workflow, which builds every artifact, runs
-# the canonical desktop E2E suites against the exact tag SHA, and publishes the
-# draft only when the builds, release checks, and E2E gates all pass.
+# release. This workflow builds every artifact and verifies the full main
+# certification for a metadata-only Release Please merge. Anything else runs
+# every desktop suite at the tag SHA before the draft can be published.
 # Nightly workflow_call runs build candidates and run the same E2E suites
 # against their exact source; the nightly caller publishes only when this
 # whole workflow succeeds. Manual dispatches build candidates only.
@@ -62,8 +62,6 @@ on:
       DEVELOPER_NAME:
         required: false
       TEAM_ID:
-        required: false
-      CUA_DRIVER_PROVISIONING_PROFILE_BASE64:
         required: false
       RELEASE_APP_ID:
         required: false
@@ -123,7 +121,13 @@ jobs:
   release-attribution-preflight:
     name: release attribution preflight
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write # the rebuild guard must see unpublished drafts
+      issues: read
+      pull-requests: read
     outputs:
+      certified: ${{ steps.certification.outputs.certified }}
       version: ${{ steps.candidate.outputs.version }}
     steps:
       # Release safety (#4109): a run that can publish must produce notarized
@@ -241,6 +245,17 @@ jobs:
             --changelog-addenda release-control/.github/releases/changelog-addenda.json \
             --output "$RUNNER_TEMP/cua-driver-release-manifest.json"
 
+      - name: Verify full main certification for the tagged release
+        id: certification
+        if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != ''))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! timeout 90s python3 release-control/.github/scripts/cua_driver_certification.py tag; then
+            echo "certified=false" >> "$GITHUB_OUTPUT"
+            echo "No verified main certification. Running all desktop lanes at $CERTIFIED_SHA." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   # ── Linux (x86_64 + arm64) ───────────────────────────────────────────────────
   # One matrixed job per Linux target. x86_64 builds on the standard
   # ubuntu-latest host; arm64 builds NATIVELY on GitHub's hosted ARM runner
@@ -343,6 +358,7 @@ jobs:
             echo "apt mirror used: archive.debian.org (snapshot fallback)"
           fi
       - uses: actions/checkout@v4
+        id: source
         with:
           ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}
       - name: Stage nightly artifact version
@@ -368,7 +384,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           targets: ${{ matrix.target }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -387,6 +403,17 @@ jobs:
           node scripts/build-node-runtime.mjs \
             --target "${{ matrix.target }}" \
             --output "rust/target/${{ matrix.target }}/release/cua_driver_node_runtime.node"
+      # Publish only the x86_64 driver to the browser jobs. Bind the
+      # transfer to the actual checkout (including nightly and rebuild SHAs).
+      - name: Share browser driver
+        if: matrix.arch == 'x86_64' && ((((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly')
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: browser-driver-linux-${{ steps.source.outputs.commit }}
+          path: libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-driver
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Package
         working-directory: libs/cua-driver/rust
         run: |
@@ -408,7 +435,11 @@ jobs:
           # Python and Node imported-SDK packages.
           tar -czf "release/${STAGE}-binary.tar.gz" -C "release/${STAGE}" \
             cua-driver cua-cursor-theme libcua_driver_sdk.so cua_driver_node_runtime.node cua_driver_abi.h wayland-helper
-          ls -lh "release/${STAGE}.tar.gz" "release/${STAGE}-binary.tar.gz"
+          # Slim CLI tarball: standalone executables, Wayland helper, and
+          # notices for install.sh (omits the SDK library, Node addon, and ABI header).
+          tar -czf "release/${STAGE}-cli.tar.gz" -C "release/${STAGE}" \
+            cua-driver cua-cursor-theme wayland-helper LICENSE THIRD_PARTY_NOTICES.md
+          ls -lh "release/${STAGE}.tar.gz" "release/${STAGE}-binary.tar.gz" "release/${STAGE}-cli.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
           name: cua-driver-rs-linux-${{ matrix.arch }}
@@ -435,6 +466,7 @@ jobs:
             target: aarch64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
+        id: source
         with:
           ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}
       - name: Stage nightly artifact version
@@ -471,7 +503,7 @@ jobs:
         run: |
           rustup target add "${{ matrix.target }}"
           rustup target list --installed | grep -Fx "${{ matrix.target }}"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -567,6 +599,17 @@ jobs:
               throw "Unexpected Authenticode signer for ${file}: $($signature.SignerCertificate.Subject)"
             }
           }
+      # Publish only the x86_64 driver to the browser jobs. Bind the
+      # transfer to the actual checkout (including nightly and rebuild SHAs).
+      - name: Share browser driver
+        if: matrix.arch == 'x86_64' && ((((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly')
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: browser-driver-windows-${{ steps.source.outputs.commit }}
+          path: libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-driver.exe
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Package
         working-directory: libs/cua-driver/rust
         shell: pwsh
@@ -593,6 +636,16 @@ jobs:
           Compress-Archive -Path "release/$stage" -DestinationPath "release/$stage.zip" -Force
           # Bare-binaries zip: all runtime binaries side-by-side (no wrapper dir).
           Compress-Archive -Path "release/$stage/cua-driver.exe","release/$stage/cua-cursor-theme.exe","release/$stage/cua-driver-uia.exe","release/$stage/cua_driver_sdk.dll","release/$stage/cua_driver_node_runtime.node","release/$stage/cua_driver_abi.h" -DestinationPath "release/$stage-binary.zip" -Force
+          # Slim CLI zip: signed executables and notices inside "$stage-cli"
+          # for install.ps1 (omits the SDK DLL, Node addon, and C ABI header).
+          $cliStage = "$stage-cli"
+          New-Item -ItemType Directory -Force -Path "release/$cliStage" | Out-Null
+          Copy-Item "release/$stage/cua-driver.exe" "release/$cliStage/"
+          Copy-Item "release/$stage/cua-cursor-theme.exe" "release/$cliStage/"
+          Copy-Item "release/$stage/cua-driver-uia.exe" "release/$cliStage/"
+          Copy-Item "release/$stage/LICENSE" "release/$cliStage/" -ErrorAction Stop
+          Copy-Item "release/$stage/THIRD_PARTY_NOTICES.md" "release/$cliStage/" -ErrorAction Stop
+          Compress-Archive -Path "release/$cliStage" -DestinationPath "release/$cliStage.zip" -Force
           Get-ChildItem "release/$stage*.zip"
       - uses: actions/upload-artifact@v4
         with:
@@ -663,8 +716,6 @@ jobs:
             "if (process.arch !== '${{ matrix.node_arch }}') throw new Error('unexpected Node architecture ' + process.arch); const sdk = await import('./libs/cua-driver/typescript/dist/index.js'); const driver = sdk.CuaDriver.connect(undefined); console.log(process.platform, process.arch, driver.socketPath()); driver.uniffiDestroy();"
 
   # ── macOS universal (arm64 + x86_64 → lipo) ─────────────────────────────────
-  # Mirrors cd-swift-cua-driver.yml's approach: build both arches in one job
-  # on macos-26, then combine into a universal binary via `lipo -create`.
   # The same universal binary is used in BOTH the arm64 and x86_64 named
   # tarballs (so callers that download by arch still get the universal
   # binary), plus a third `darwin-universal` tarball and a bare binary.
@@ -675,9 +726,80 @@ jobs:
   # symbols (`MTLSamplerReductionMode`, `MTLSamplerDescriptor.reductionMode`,
   # `.lodBias`). The macos-15 runner ships a macOS 15 SDK that doesn't
   # expose those symbols, so the transitive Swift bridge fails to compile.
+  build-macos-arch:
+    name: darwin-${{ matrix.arch }}
+    needs: release-attribution-preflight
+    runs-on: macos-26
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}
+      - name: Stage nightly artifact version
+        if: inputs.channel == 'nightly'
+        run: python3 .github/scripts/release_channels.py apply-version --component cua-driver-rs --version "${{ inputs.version }}"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: libs/cua-driver/typescript/package-lock.json
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        with:
+          targets: ${{ matrix.target }}
+      # rustup can drop non-host std components while updating an existing
+      # stable toolchain. Install the requested cross target explicitly and
+      # fail here instead of surfacing a misleading `can't find crate core`
+      # error during the release build.
+      - name: Ensure Rust target is installed
+        working-directory: libs/cua-driver/rust
+        run: |
+          rustup target add "${{ matrix.target }}"
+          rustup target list --installed | grep -Fx "${{ matrix.target }}"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            libs/cua-driver/rust/target
+          key: rust-cua-driver-rs-darwin-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml') }}
+          restore-keys: |
+            rust-cua-driver-rs-darwin-${{ matrix.arch }}-
+      - name: Build (release)
+        working-directory: libs/cua-driver/rust
+        run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-sdk --release --target ${{ matrix.target }}
+      - name: Build Electron-compatible Node runtime
+        working-directory: libs/cua-driver
+        run: |
+          npm --prefix typescript ci --ignore-scripts
+          node scripts/build-node-runtime.mjs \
+            --target "${{ matrix.target }}" \
+            --output "rust/target/${{ matrix.target }}/release/cua_driver_node_runtime.node"
+      # Keep intermediate files out of the cua-driver-rs-* release downloads.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cua-driver-macos-arch-${{ matrix.arch }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-driver
+            libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-cursor-theme
+            libs/cua-driver/rust/target/${{ matrix.target }}/release/libcua_driver_sdk.dylib
+            libs/cua-driver/rust/target/${{ matrix.target }}/release/cua_driver_node_runtime.node
+
   build-macos-universal:
     name: darwin-universal
-    needs: release-attribution-preflight
+    needs: [release-attribution-preflight, build-macos-arch]
     runs-on: macos-26
     # Notarize on tag push (real release); on workflow_dispatch honor the
     # `notarize` input so we can iterate on the build pipeline without
@@ -702,58 +824,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}
-      - name: Preflight Computer History provisioning profile
+      - name: Verify the macOS signing team
         if: env.DO_NOTARIZE == 'true'
         env:
-          CUA_DRIVER_PROVISIONING_PROFILE_BASE64: ${{ secrets.CUA_DRIVER_PROVISIONING_PROFILE_BASE64 }}
           TEAM_ID: ${{ secrets.TEAM_ID }}
         run: |
           test "$TEAM_ID" = 'YCK386LBJ7' || {
             echo "Cua Driver releases must use the pinned YCK386LBJ7 signing team" >&2
             exit 1
           }
-          test -n "$CUA_DRIVER_PROVISIONING_PROFILE_BASE64" || {
-            echo "Missing CUA_DRIVER_PROVISIONING_PROFILE_BASE64; restricted Keychain entitlement cannot be released" >&2
-            exit 1
-          }
-          printf '%s' "$CUA_DRIVER_PROVISIONING_PROFILE_BASE64" | base64 --decode \
-            > "$RUNNER_TEMP/CuaDriver.provisionprofile"
-          security cms -D -i "$RUNNER_TEMP/CuaDriver.provisionprofile" \
-            > "$RUNNER_TEMP/CuaDriver.provisioning-profile.plist"
-          python3 - <<'PY'
-          import datetime
-          import os
-          import plistlib
-
-          path = os.path.join(os.environ["RUNNER_TEMP"], "CuaDriver.provisioning-profile.plist")
-          with open(path, "rb") as handle:
-              profile = plistlib.load(handle)
-          team_id = "YCK386LBJ7"
-          expected = f"{team_id}.com.trycua.driver"
-          if team_id not in profile.get("TeamIdentifier", []):
-              raise SystemExit("Cua Driver provisioning profile does not match the pinned release team")
-          entitlements = profile.get("Entitlements", {})
-          if entitlements.get("com.apple.application-identifier") != expected:
-              raise SystemExit("Cua Driver provisioning profile does not match the release application identifier")
-          profile_groups = entitlements.get("keychain-access-groups")
-          if profile_groups not in ([expected], [f"{team_id}.*"]):
-              raise SystemExit("Cua Driver provisioning profile does not authorize the release keychain group")
-          expiry = profile.get("ExpirationDate")
-          now = datetime.datetime.now(datetime.timezone.utc)
-          if expiry is None or expiry.replace(tzinfo=datetime.timezone.utc) <= now:
-              raise SystemExit("Cua Driver provisioning profile is missing an active expiration date")
-          remaining = expiry.replace(tzinfo=datetime.timezone.utc) - now
-          if remaining < datetime.timedelta(days=30):
-              print(f"::warning::Cua Driver provisioning profile expires in {remaining.days} day(s)")
-          PY
       - name: Stage nightly artifact version
         if: inputs.channel == 'nightly'
         run: python3 .github/scripts/release_channels.py apply-version --component cua-driver-rs --version "${{ inputs.version }}"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: libs/cua-driver/typescript/package-lock.json
       - name: Determine version
         id: version
         shell: bash
@@ -793,45 +875,14 @@ jobs:
             exit 1
           fi
           echo "Imported $CERT_COUNT Developer ID Application certificate(s)"
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: actions/download-artifact@v4
         with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - name: Ensure Rust targets are installed
-        working-directory: libs/cua-driver/rust
-        run: |
-          rustup target add \
-            aarch64-apple-darwin x86_64-apple-darwin
-          rustup target list --installed | grep -Fx aarch64-apple-darwin
-          rustup target list --installed | grep -Fx x86_64-apple-darwin
-      - uses: actions/cache@v4
+          name: cua-driver-macos-arch-arm64
+          path: libs/cua-driver/rust/target/aarch64-apple-darwin/release
+      - uses: actions/download-artifact@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            libs/cua-driver/rust/target
-          key: rust-cua-driver-rs-darwin-universal-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml') }}
-          restore-keys: |
-            rust-cua-driver-rs-darwin-universal-
-      - name: Build arm64
-        working-directory: libs/cua-driver/rust
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-        run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-sdk --release --target aarch64-apple-darwin
-      - name: Build x86_64
-        working-directory: libs/cua-driver/rust
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-        run: cargo build --locked -p cua-driver -p cursor-theme-cli -p cua-driver-sdk --release --target x86_64-apple-darwin
-      - name: Build Electron-compatible Node runtimes
-        working-directory: libs/cua-driver
-        run: |
-          npm --prefix typescript ci --ignore-scripts
-          node scripts/build-node-runtime.mjs \
-            --target aarch64-apple-darwin \
-            --output rust/target/aarch64-apple-darwin/release/cua_driver_node_runtime.node
-          node scripts/build-node-runtime.mjs \
-            --target x86_64-apple-darwin \
-            --output rust/target/x86_64-apple-darwin/release/cua_driver_node_runtime.node
+          name: cua-driver-macos-arch-x86_64
+          path: libs/cua-driver/rust/target/x86_64-apple-darwin/release
       - name: Create universal binary (lipo)
         working-directory: libs/cua-driver/rust
         run: |
@@ -843,23 +894,42 @@ jobs:
           SDK_X86="target/x86_64-apple-darwin/release/libcua_driver_sdk.dylib"
           NODE_ARM64="target/aarch64-apple-darwin/release/cua_driver_node_runtime.node"
           NODE_X86="target/x86_64-apple-darwin/release/cua_driver_node_runtime.node"
-          mkdir -p release/universal
+          # Artifact downloads lose execute bits. Restore them before lipo
+          # copies the input modes to the universal binaries.
+          chmod +x "$ARM64" "$X86" "$THEME_ARM64" "$THEME_X86"
+          mkdir -p release/universal release/arm64 release/x86_64
+          cp "$ARM64" release/arm64/cua-driver
+          cp "$THEME_ARM64" release/arm64/cua-cursor-theme
+          cp "$SDK_ARM64" release/arm64/libcua_driver_sdk.dylib
+          cp "$NODE_ARM64" release/arm64/cua_driver_node_runtime.node
+          cp "$X86" release/x86_64/cua-driver
+          cp "$THEME_X86" release/x86_64/cua-cursor-theme
+          cp "$SDK_X86" release/x86_64/libcua_driver_sdk.dylib
+          cp "$NODE_X86" release/x86_64/cua_driver_node_runtime.node
+          chmod +x release/arm64/cua-driver release/arm64/cua-cursor-theme \
+            release/x86_64/cua-driver release/x86_64/cua-cursor-theme
           lipo -create "$ARM64" "$X86" -output release/universal/cua-driver
           lipo -create "$THEME_ARM64" "$THEME_X86" -output release/universal/cua-cursor-theme
           lipo -create "$SDK_ARM64" "$SDK_X86" -output release/universal/libcua_driver_sdk.dylib
           lipo -create "$NODE_ARM64" "$NODE_X86" -output release/universal/cua_driver_node_runtime.node
-          lipo -info release/universal/cua-driver
-          lipo -info release/universal/cua-cursor-theme
-          lipo -info release/universal/libcua_driver_sdk.dylib
-          lipo -info release/universal/cua_driver_node_runtime.node
-          test "$(otool -D release/universal/libcua_driver_sdk.dylib | tail -n 1)" = \
-            '@rpath/libcua_driver_sdk.dylib'
-          otool -l release/universal/libcua_driver_sdk.dylib | \
-            grep -A2 LC_RPATH | grep -Fq 'path /usr/lib/swift'
-          otool -l release/universal/libcua_driver_sdk.dylib | \
-            grep -A2 LC_RPATH | grep -Fq 'path @loader_path'
-          test "$(otool -l release/universal/libcua_driver_sdk.dylib | \
-            awk '/LC_BUILD_VERSION/{seen=1} seen && $1 == "minos" {print $2; exit}')" = '13.0'
+          for VARIANT in universal arm64 x86_64; do
+            lipo -info "release/${VARIANT}/cua-driver"
+            lipo -info "release/${VARIANT}/cua-cursor-theme"
+            lipo -info "release/${VARIANT}/libcua_driver_sdk.dylib"
+            lipo -info "release/${VARIANT}/cua_driver_node_runtime.node"
+            test "$(otool -D "release/${VARIANT}/libcua_driver_sdk.dylib" | tail -n 1)" = \
+              '@rpath/libcua_driver_sdk.dylib'
+            otool -l "release/${VARIANT}/libcua_driver_sdk.dylib" | \
+              grep -A2 LC_RPATH | grep -Fq 'path /usr/lib/swift'
+            otool -l "release/${VARIANT}/libcua_driver_sdk.dylib" | \
+              grep -A2 LC_RPATH | grep -Fq 'path @loader_path'
+            test "$(otool -l "release/${VARIANT}/libcua_driver_sdk.dylib" | \
+              awk '/LC_BUILD_VERSION/{seen=1} seen && $1 == "minos" {print $2; exit}')" = '13.0'
+          done
+          lipo -archs release/arm64/cua-driver | grep -Fx 'arm64'
+          lipo -archs release/x86_64/cua-driver | grep -Fx 'x86_64'
+          lipo -archs release/arm64/libcua_driver_sdk.dylib | grep -Fx 'arm64'
+          lipo -archs release/x86_64/libcua_driver_sdk.dylib | grep -Fx 'x86_64'
       - name: Codesign bare universal binary (hardened runtime)
         if: env.DO_NOTARIZE == 'true'
         working-directory: libs/cua-driver/rust
@@ -867,49 +937,37 @@ jobs:
           DEVELOPER_NAME: ${{ secrets.DEVELOPER_NAME }}
           TEAM_ID: ${{ secrets.TEAM_ID }}
         run: |
-          python3 - <<'PY'
-          import os
-          import plistlib
-
-          source = "scripts/CuaDriver.entitlements"
-          output = "release/CuaDriver.release.entitlements"
-          with open(source, "rb") as handle:
-              entitlements = plistlib.load(handle)
-          application_identifier = f"{os.environ['TEAM_ID']}.com.trycua.driver"
-          entitlements["com.apple.application-identifier"] = application_identifier
-          entitlements["keychain-access-groups"] = [application_identifier]
-          with open(output, "wb") as handle:
-              plistlib.dump(entitlements, handle, sort_keys=True)
-          PY
           IDENTITY="Developer ID Application: ${DEVELOPER_NAME} (${TEAM_ID})"
-          codesign --force --timestamp --options runtime \
-            --entitlements scripts/CuaDriver.entitlements \
-            --sign "$IDENTITY" release/universal/cua-driver
-          codesign --force --timestamp --options runtime \
-            --sign "$IDENTITY" release/universal/cua-cursor-theme
-          codesign --force --timestamp --options runtime \
-            --sign "$IDENTITY" release/universal/libcua_driver_sdk.dylib
-          # Node loads this addon; every archive ships it next to the SDK
-          # dylib, so it carries the same identity (#4168).
-          codesign --force --timestamp --options runtime \
-            --sign "$IDENTITY" release/universal/cua_driver_node_runtime.node
-          codesign --verify --strict --verbose=2 release/universal/cua-driver
-          codesign -d --entitlements - --xml release/universal/cua-driver \
-            > release/actual-cua-driver-entitlements.plist
-          python3 - <<'PY'
-          import os
+          for VARIANT in universal arm64 x86_64; do
+            codesign --force --timestamp --options runtime \
+              --entitlements scripts/CuaDriver.entitlements \
+              --sign "$IDENTITY" "release/${VARIANT}/cua-driver"
+            codesign --force --timestamp --options runtime \
+              --sign "$IDENTITY" "release/${VARIANT}/cua-cursor-theme"
+            codesign --force --timestamp --options runtime \
+              --sign "$IDENTITY" "release/${VARIANT}/libcua_driver_sdk.dylib"
+            # Node loads this addon; every archive ships it next to the SDK
+            # dylib, so it carries the same identity (#4168).
+            codesign --force --timestamp --options runtime \
+              --sign "$IDENTITY" "release/${VARIANT}/cua_driver_node_runtime.node"
+            codesign --verify --strict --verbose=2 "release/${VARIANT}/cua-driver"
+            codesign -d --entitlements - --xml "release/${VARIANT}/cua-driver" \
+              > "release/actual-cua-driver-entitlements-${VARIANT}.plist"
+            python3 - "release/actual-cua-driver-entitlements-${VARIANT}.plist" <<'PY'
           import plistlib
+          import sys
 
-          with open("release/actual-cua-driver-entitlements.plist", "rb") as handle:
+          with open(sys.argv[1], "rb") as handle:
               actual = plistlib.load(handle)
           assert "com.apple.application-identifier" not in actual
           assert "keychain-access-groups" not in actual
           assert actual.get("com.apple.security.automation.apple-events") is True
           assert actual.get("com.apple.security.device.screen-capture") is True
           PY
-          codesign --verify --strict --verbose=2 release/universal/cua-cursor-theme
-          codesign --verify --strict --verbose=2 release/universal/libcua_driver_sdk.dylib
-          codesign --verify --strict --verbose=2 release/universal/cua_driver_node_runtime.node
+            codesign --verify --strict --verbose=2 "release/${VARIANT}/cua-cursor-theme"
+            codesign --verify --strict --verbose=2 "release/${VARIANT}/libcua_driver_sdk.dylib"
+            codesign --verify --strict --verbose=2 "release/${VARIANT}/cua_driver_node_runtime.node"
+          done
       - name: Assemble CuaDriver.app bundle
         working-directory: libs/cua-driver/rust
         run: |
@@ -927,27 +985,31 @@ jobs:
           # The bundle ships unsigned (notarization happens in the next step).
           # TCC keys grants on the bundle identity (com.trycua.driver).
           VERSION="${{ steps.version.outputs.version }}"
-          mkdir -p release/CuaDriver.app
-          cp -R scripts/CuaDriverBundle/Contents release/CuaDriver.app/Contents
-          cp release/universal/cua-driver \
-             release/CuaDriver.app/Contents/MacOS/cua-driver
-          cp release/universal/cua-cursor-theme \
-             release/CuaDriver.app/Contents/MacOS/cua-cursor-theme
-          chmod +x release/CuaDriver.app/Contents/MacOS/cua-driver
-          chmod +x release/CuaDriver.app/Contents/MacOS/cua-cursor-theme
-          # Stamp the release version into Info.plist so the bundle
-          # version tracks the tag instead of whatever was last
-          # checked in. Without this the in-tree Info.plist's
-          # CFBundleShortVersionString drifts from the release tag on
-          # every cut. CodeRabbit #4.
           BUNDLE_VERSION="${VERSION%%-*}"
-          plutil -replace CFBundleShortVersionString -string "$BUNDLE_VERSION" \
-            release/CuaDriver.app/Contents/Info.plist
-          plutil -replace CFBundleVersion -string "$BUNDLE_VERSION" \
-            release/CuaDriver.app/Contents/Info.plist
-          # Remove the .gitkeep we use in source control — it's not
-          # part of the runtime bundle.
-          rm -f release/CuaDriver.app/Contents/MacOS/.gitkeep
+          assemble_app() {
+            local src_dir="$1"
+            local app_dir="$2"
+            mkdir -p "$app_dir"
+            cp -R scripts/CuaDriverBundle/Contents "$app_dir/Contents"
+            cp "$src_dir/cua-driver" "$app_dir/Contents/MacOS/cua-driver"
+            cp "$src_dir/cua-cursor-theme" "$app_dir/Contents/MacOS/cua-cursor-theme"
+            chmod +x "$app_dir/Contents/MacOS/cua-driver" "$app_dir/Contents/MacOS/cua-cursor-theme"
+            # Stamp the release version into Info.plist so the bundle
+            # version tracks the tag instead of whatever was last
+            # checked in. Without this the in-tree Info.plist's
+            # CFBundleShortVersionString drifts from the release tag on
+            # every cut. CodeRabbit #4.
+            plutil -replace CFBundleShortVersionString -string "$BUNDLE_VERSION" \
+              "$app_dir/Contents/Info.plist"
+            plutil -replace CFBundleVersion -string "$BUNDLE_VERSION" \
+              "$app_dir/Contents/Info.plist"
+            # Remove the .gitkeep we use in source control — it's not
+            # part of the runtime bundle.
+            rm -f "$app_dir/Contents/MacOS/.gitkeep"
+          }
+          assemble_app release/universal release/CuaDriver.app
+          assemble_app release/arm64 release/app-arm64/CuaDriver.app
+          assemble_app release/x86_64 release/app-x86_64/CuaDriver.app
           ls -la release/CuaDriver.app/Contents/MacOS
           plutil -p release/CuaDriver.app/Contents/Info.plist | grep -E 'CFBundle(Short)?Version'
       - name: Codesign + notarize + staple CuaDriver.app
@@ -958,72 +1020,40 @@ jobs:
           TEAM_ID: ${{ secrets.TEAM_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APP_SPECIFIC_PASSWORD: ${{ secrets.APP_SPECIFIC_PASSWORD }}
-          CUA_DRIVER_PROVISIONING_PROFILE_BASE64: ${{ secrets.CUA_DRIVER_PROVISIONING_PROFILE_BASE64 }}
         run: |
           IDENTITY="Developer ID Application: ${DEVELOPER_NAME} (${TEAM_ID})"
 
-          test -n "$CUA_DRIVER_PROVISIONING_PROFILE_BASE64" || {
-            echo "Missing CUA_DRIVER_PROVISIONING_PROFILE_BASE64; restricted Keychain entitlement cannot be released" >&2
-            exit 1
-          }
-          printf '%s' "$CUA_DRIVER_PROVISIONING_PROFILE_BASE64" | base64 --decode \
-            > release/CuaDriver.app/Contents/embedded.provisionprofile
-          security cms -D -i release/CuaDriver.app/Contents/embedded.provisionprofile \
-            > release/CuaDriver.provisioning-profile.plist
-          python3 - <<'PY'
-          import datetime
-          import os
+          sign_and_stage_app() {
+            local variant="$1"
+            local app_dir="$2"
+            # Sign the main executable without changing the nested code signatures.
+            codesign --force --timestamp --options runtime \
+              --entitlements scripts/CuaDriver.entitlements \
+              --sign "$IDENTITY" "$app_dir"
+            codesign --verify --strict --verbose=2 "$app_dir"
+            codesign -d --entitlements - --xml \
+              "$app_dir/Contents/MacOS/cua-driver" \
+              > "release/actual-packaged-cua-driver-entitlements-${variant}.plist"
+            python3 - "release/actual-packaged-cua-driver-entitlements-${variant}.plist" <<'PY'
           import plistlib
+          import sys
 
-          with open("release/CuaDriver.provisioning-profile.plist", "rb") as handle:
-              profile = plistlib.load(handle)
-          expected = f"{os.environ['TEAM_ID']}.com.trycua.driver"
-          entitlements = profile.get("Entitlements", {})
-          assert os.environ["TEAM_ID"] in profile.get("TeamIdentifier", [])
-          assert entitlements.get("com.apple.application-identifier") == expected
-          assert entitlements.get("keychain-access-groups") in (
-              [expected],
-              [f"{os.environ['TEAM_ID']}.*"],
-          )
-          expiry = profile.get("ExpirationDate")
-          assert expiry is not None and expiry.replace(tzinfo=datetime.timezone.utc) > datetime.datetime.now(datetime.timezone.utc)
-          PY
-
-          # Sign the bundle/main executable without --deep. Nested code was
-          # pre-signed above and must not inherit the main executable's
-          # restricted application/keychain entitlements.
-          codesign --force --timestamp --options runtime \
-            --entitlements release/CuaDriver.release.entitlements \
-            --sign "$IDENTITY" release/CuaDriver.app
-          codesign --verify --strict --verbose=2 release/CuaDriver.app
-          codesign -d --entitlements - --xml \
-            release/CuaDriver.app/Contents/MacOS/cua-driver \
-            > release/actual-packaged-cua-driver-entitlements.plist
-          python3 - <<'PY'
-          import os
-          import plistlib
-
-          with open("release/actual-packaged-cua-driver-entitlements.plist", "rb") as handle:
+          with open(sys.argv[1], "rb") as handle:
               actual = plistlib.load(handle)
-          expected = f"{os.environ['TEAM_ID']}.com.trycua.driver"
-          assert actual.get("com.apple.application-identifier") == expected
-          assert actual.get("keychain-access-groups") == [expected]
-          with open("release/CuaDriver.provisioning-profile.plist", "rb") as handle:
-              profile_entitlements = plistlib.load(handle).get("Entitlements", {})
-          assert actual.get("com.apple.application-identifier") == profile_entitlements.get("com.apple.application-identifier")
-          assert profile_entitlements.get("keychain-access-groups") in (
-              [expected],
-              [f"{os.environ['TEAM_ID']}.*"],
-          )
+          assert "com.apple.application-identifier" not in actual
+          assert "keychain-access-groups" not in actual
+          assert actual.get("com.apple.security.automation.apple-events") is True
+          assert actual.get("com.apple.security.device.screen-capture") is True
           PY
-          codesign -d --entitlements - --xml \
-            release/CuaDriver.app/Contents/MacOS/cua-cursor-theme \
-            > release/actual-packaged-cursor-entitlements.plist
-          python3 - <<'PY'
+            codesign -d --entitlements - --xml \
+              "$app_dir/Contents/MacOS/cua-cursor-theme" \
+              > "release/actual-packaged-cursor-entitlements-${variant}.plist"
+            python3 - "release/actual-packaged-cursor-entitlements-${variant}.plist" <<'PY'
           import os
           import plistlib
+          import sys
 
-          path = "release/actual-packaged-cursor-entitlements.plist"
+          path = sys.argv[1]
           if os.path.getsize(path) == 0:
               actual = {}
           else:
@@ -1032,25 +1062,53 @@ jobs:
           assert "com.apple.application-identifier" not in actual
           assert "keychain-access-groups" not in actual
           PY
-          codesign --verify --strict --verbose=2 release/CuaDriver.app
+            codesign --verify --strict --verbose=2 "$app_dir"
 
-          # notarytool wants a zip (or .dmg / .pkg). Build one next to
-          # the .app, submit, wait, then staple the bundle in place.
-          /usr/bin/ditto -c -k --keepParent release/CuaDriver.app \
-            release/CuaDriver.app.zip
+            # notarytool wants a zip (or .dmg / .pkg). Build one per bundle.
+            /usr/bin/ditto -c -k --keepParent "$app_dir" \
+              "release/CuaDriver-${variant}.app.zip"
+          }
 
-          xcrun notarytool submit release/CuaDriver.app.zip \
-            --apple-id "$APPLE_ID" \
-            --team-id "$TEAM_ID" \
-            --password "$APP_SPECIFIC_PASSWORD" \
-            --wait --timeout 20m
+          sign_and_stage_app universal release/CuaDriver.app
+          sign_and_stage_app arm64 release/app-arm64/CuaDriver.app
+          sign_and_stage_app x86_64 release/app-x86_64/CuaDriver.app
 
-          xcrun stapler staple release/CuaDriver.app
-          spctl -a -vv -t exec release/CuaDriver.app
+          # Submit all three bundles concurrently so single-arch notarization
+          # adds minimal wall time to the release job.
+          NOTARY_PIDS=()
+          for VARIANT in universal arm64 x86_64; do
+            (
+              xcrun notarytool submit "release/CuaDriver-${VARIANT}.app.zip" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$TEAM_ID" \
+                --password "$APP_SPECIFIC_PASSWORD" \
+                --wait --timeout 20m
+            ) > "release/notary-${VARIANT}.log" 2>&1 &
+            NOTARY_PIDS+=("$!")
+          done
 
-          # The zip we used to submit is throwaway; the packaging step
-          # below builds the final tarballs from the stapled .app.
-          rm -f release/CuaDriver.app.zip
+          NOTARY_FAILED=0
+          VARIANTS=(universal arm64 x86_64)
+          for IDX in "${!VARIANTS[@]}"; do
+            VARIANT="${VARIANTS[$IDX]}"
+            if ! wait "${NOTARY_PIDS[$IDX]}"; then
+              NOTARY_FAILED=1
+            fi
+            echo "=== notarytool (${VARIANT}) ==="
+            cat "release/notary-${VARIANT}.log"
+          done
+          if [ "$NOTARY_FAILED" -ne 0 ]; then
+            exit 1
+          fi
+
+          for APP_DIR in release/CuaDriver.app release/app-arm64/CuaDriver.app release/app-x86_64/CuaDriver.app; do
+            xcrun stapler staple "$APP_DIR"
+            spctl -a -vv -t exec "$APP_DIR"
+          done
+
+          # The zips we used to submit are throwaway; the packaging step
+          # below builds the final tarballs from the stapled .app bundles.
+          rm -f release/CuaDriver-*.app.zip
       - name: Package
         working-directory: libs/cua-driver/rust
         run: |
@@ -1075,11 +1133,24 @@ jobs:
             cp THIRD_PARTY_NOTICES.md "release/${STAGE}/THIRD_PARTY_NOTICES.md"
             (cd release && tar -czf "${STAGE}.tar.gz" "${STAGE}")
           done
-          # Bare runtime tarball: universal CLI plus universal UniFFI library.
-          # No app bundle: callers of this asset deliberately skip that flow.
-          tar -czf "release/cua-driver-rs-${VERSION}-darwin-universal-binary.tar.gz" \
-            -C release/universal cua-driver cua-cursor-theme libcua_driver_sdk.dylib cua_driver_node_runtime.node \
-            -C ../../include cua_driver_abi.h
+          # Bare runtime tarballs: universal (for Spaces and legacy callers) plus
+          # single-architecture slices for Python wheels and npm native packages.
+          for VARIANT in universal arm64 x86_64; do
+            tar -czf "release/cua-driver-rs-${VERSION}-darwin-${VARIANT}-binary.tar.gz" \
+              -C "release/${VARIANT}" cua-driver cua-cursor-theme libcua_driver_sdk.dylib cua_driver_node_runtime.node \
+              -C ../../include cua_driver_abi.h
+          done
+          # Slim single-architecture CLI tarballs for install.sh: ship only the
+          # signed/notarized single-arch CuaDriver.app plus notices (no SDK dylib,
+          # Node addon, or duplicate bare CLI binary).
+          for ARCH in arm64 x86_64; do
+            CLI_STAGE="cua-driver-rs-${VERSION}-darwin-${ARCH}-cli"
+            mkdir -p "release/${CLI_STAGE}"
+            cp -R "release/app-${ARCH}/CuaDriver.app" "release/${CLI_STAGE}/CuaDriver.app"
+            cp ../../../LICENSE.md "release/${CLI_STAGE}/LICENSE"
+            cp THIRD_PARTY_NOTICES.md "release/${CLI_STAGE}/THIRD_PARTY_NOTICES.md"
+            (cd release && tar -czf "${CLI_STAGE}.tar.gz" "${CLI_STAGE}")
+          done
           ls -lh release/*.tar.gz
       - uses: actions/upload-artifact@v4
         with:
@@ -1148,9 +1219,35 @@ jobs:
   # would miss an incomplete upload or archive member list.
   verify-release-artifacts:
     name: release artifact contract
-    needs: [build-linux, build-windows, build-macos-universal]
+    # Join both E2E paths in an existing required job. This is the only
+    # place a skipped desktop job can satisfy a release prerequisite.
+    needs: [release-attribution-preflight, build-linux, build-windows, build-macos-universal,
+            e2e-linux, e2e-windows, e2e-macos, build-browser-tests, e2e-standalone-browsers]
+    if: >-
+      !cancelled() && !failure() && needs.release-attribution-preflight.result == 'success' &&
+      needs.build-linux.result == 'success' && needs.build-windows.result == 'success' &&
+      needs.build-macos-universal.result == 'success'
     runs-on: ubuntu-latest
     steps:
+      - name: Require complete desktop evidence
+        env:
+          CAN_PUBLISH: ${{ ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) }}
+          CHANNEL: ${{ inputs.channel }}
+          CERTIFIED: ${{ needs.release-attribution-preflight.outputs.certified }}
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          [[ "$CAN_PUBLISH" == true || "$CAN_PUBLISH" == false ]] || exit 1
+          expected=success
+          if [[ "$CHANNEL" != nightly && ( "$CAN_PUBLISH" == false || "$CERTIFIED" == true ) ]]; then
+            expected=skipped
+          fi
+          jq -e --arg expected "$expected" '
+            [."e2e-linux", ."e2e-windows", ."e2e-macos", ."build-browser-tests", ."e2e-standalone-browsers"]
+            | all(.result == $expected)' <<< "$JOBS" >/dev/null || {
+              echo "::error::Expected every desktop job to be $expected (main certification: ${CERTIFIED:-none})"
+              exit 1
+            }
       - uses: actions/checkout@v4
         with:
           # Candidate artifacts come from the exact source; the verifier comes
@@ -1245,20 +1342,13 @@ jobs:
         run: npm run verify
 
   # ── Automatic desktop E2E release gate ─────────────────────────────────────
-  # The stable tag push certifies the exact tag SHA with the canonical hosted
-  # desktop suites before `release` may publish. These jobs call the same
-  # workflows maintainers dispatch for pull request evidence. They start after
-  # the attribution preflight and run in parallel with the artifact builds.
-  # Under a tag push, github.sha is the tagged commit; `release` re-verifies
-  # that the published tag resolves to that same SHA. Nightly workflow_call
-  # runs certify their exact source_ref with the same suites. A failed suite
-  # fails this reusable workflow, so the nightly caller's publish job, which
-  # needs this build to succeed, never runs. Manual build-only dispatches have
-  # no channel input and still skip the gate.
+  # Only a positive preflight verdict reuses full E2E on main. Otherwise
+  # certify the actual release SHA alongside packaging. Nightlies always run
+  # every lane on their own source. Build-only dispatches skip desktop E2E.
   e2e-linux:
     name: release gate / Linux E2E
     needs: release-attribution-preflight
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly'
+    if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly'
     permissions:
       actions: read
       contents: read
@@ -1269,7 +1359,7 @@ jobs:
   e2e-windows:
     name: release gate / Windows E2E
     needs: release-attribution-preflight
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly'
+    if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly'
     permissions:
       actions: read
       contents: read
@@ -1280,7 +1370,7 @@ jobs:
   e2e-macos:
     name: release gate / macOS hosted E2E
     needs: release-attribution-preflight
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly'
+    if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly'
     permissions:
       actions: read
       contents: read
@@ -1290,16 +1380,36 @@ jobs:
       source_sha: ${{ inputs.channel == 'nightly' && inputs.source_ref || inputs.rebuild_sha || github.sha }}
       rebuild_of_released_source: ${{ inputs.channel != 'nightly' && inputs.rebuild_sha != '' }}
 
+  # Compile the test and report binaries in parallel with packaging. Linux
+  # needs the shipping portal-input feature, absent from the installer smoke.
+  build-browser-tests:
+    name: release gate / standalone browser tests
+    needs: release-attribution-preflight
+    if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly'
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux, windows]
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/e2e-rust-standalone-browser-build.yml
+    with:
+      ref: ${{ inputs.channel == 'nightly' && inputs.source_ref || inputs.rebuild_sha || github.sha }}
+      platform: ${{ matrix.platform }}
+      driver_from_cd: true
+
   e2e-standalone-browsers:
     name: release gate / standalone browser E2E
-    needs: release-attribution-preflight
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) || inputs.channel == 'nightly'
+    needs: [release-attribution-preflight, build-linux, build-windows, build-browser-tests]
+    if: (((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) && needs.release-attribution-preflight.outputs.certified != 'true') || inputs.channel == 'nightly'
     permissions:
       actions: read
       contents: read
     uses: ./.github/workflows/e2e-rust-standalone-browsers.yml
     with:
       ref: ${{ inputs.channel == 'nightly' && inputs.source_ref || inputs.rebuild_sha || github.sha }}
+      from_cd: true
 
   # ── Release signature gate ──────────────────────────────────────────────────
   # Release safety (#4109): verify the exact uploaded archives the way the
@@ -1330,12 +1440,9 @@ jobs:
       verify_windows: true
 
   # ── Release ──────────────────────────────────────────────────────────────────
-  # The stable tag push that Release Please creates publishes its own draft
-  # release. No manual dispatch is involved: `release` runs only on that tag
-  # push and only after every build, release check, and E2E gate succeeds, so
-  # the GitHub release (and therefore the PyPI/npm SDK packages) never becomes
-  # public before that evidence exists. Nightly and manual build-only runs skip
-  # it.
+  # A stable tag or verified rebuild publishes its draft only after every
+  # build, release check and desktop evidence check succeeds. Nightly and
+  # manual build-only runs skip publication.
   # Start the staging smoke for this tag (CUA-1993): trycua/cloud's
   # spaces-staging-smoke workflow runs it and posts the commit status that
   # `staging-gate` waits for. Needs the release app installed on trycua/cloud
@@ -1400,11 +1507,21 @@ jobs:
       - build-hyprland-plugin-source
       - verify-macos-release-signatures
       - verify-windows-release-signatures
-      - e2e-linux
-      - e2e-windows
-      - e2e-macos
-      - e2e-standalone-browsers
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != ''))
+    # A deliberate desktop skip propagates through the needs chain. Check
+    # every direct prerequisite positively here and through installer promotion.
+    if: >-
+      !cancelled() && !failure() &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) &&
+      needs.staging-gate.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      needs.build-macos-universal.result == 'success' &&
+      needs.verify-windows-node-runtime.result == 'success' &&
+      needs.verify-release-artifacts.result == 'success' &&
+      needs.verify-mcp-client-discovery.result == 'success' &&
+      needs.build-hyprland-plugin-source.result == 'success' &&
+      needs.verify-macos-release-signatures.result == 'success' &&
+      needs.verify-windows-release-signatures.result == 'success'
     runs-on: ubuntu-latest
     # id-token: keyless Sigstore bundles for every release asset. The
     # attribution collector reads pull requests and issues.
@@ -1457,7 +1574,7 @@ jobs:
             echo "Checked-out source $SHA does not match $TAG ($TAG_SHA)" >&2
             exit 1
           fi
-          # The E2E gates certified CERTIFIED_SHA (github.sha or rebuild_sha); publish only that exact commit.
+          # Publish only the exact commit covered by the desktop evidence.
           if [[ "$SHA" != "$CERTIFIED_SHA" ]]; then
             echo "$TAG ($SHA) is not the E2E-certified commit ($CERTIFIED_SHA)" >&2
             exit 1
@@ -1723,6 +1840,8 @@ jobs:
   verify-published-signatures:
     name: published release signatures
     needs: release
+    if: >-
+      !cancelled() && !failure() && needs.release.result == 'success'
     uses: ./.github/workflows/cua-driver-release-signatures.yml
     with:
       version: ${{ needs.release.outputs.version }}
@@ -1731,6 +1850,8 @@ jobs:
   verify-published-installers:
     name: published release installers
     needs: release
+    if: >-
+      !cancelled() && !failure() && needs.release.result == 'success'
     uses: ./.github/workflows/ci-cua-driver-installer-compat.yml
     with:
       versions: ${{ needs.release.outputs.version }}
@@ -1738,6 +1859,10 @@ jobs:
   advance-installer-version:
     name: advance public installer version
     needs: [release, verify-published-signatures, verify-published-installers]
+    if: >-
+      !cancelled() && !failure() && needs.release.result == 'success' &&
+      needs.verify-published-signatures.result == 'success' &&
+      needs.verify-published-installers.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:

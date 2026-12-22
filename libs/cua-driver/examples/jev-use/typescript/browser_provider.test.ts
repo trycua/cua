@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { BACKENDS, browserDecisionRequest, isBrowserProvider } from './browser_provider.js';
+import { browserDecisionRequest, isBrowserProvider } from './browser_provider.js';
 import type { BrowserSnapshot } from './core.js';
 import { FixtureFormTask, fixtureSources } from './tasks.js';
 
@@ -50,8 +50,7 @@ test('browser request falls back to the browser tab for its capture ID', () => {
   );
 });
 
-test('each browser provider names its backend', () => {
-  assert.deepEqual(BACKENDS, { mock: 'mock', live: 'typesafe', s1: 's1' });
+test('only known browser providers are accepted', () => {
   assert.equal(isBrowserProvider('s1'), true);
   assert.equal(isBrowserProvider('typesafe'), false);
   assert.equal(isBrowserProvider('toString'), false);

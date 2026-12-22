@@ -50,6 +50,10 @@ pub struct NativeWindow {
 /// The window catalog shared with the media providers.
 pub trait NativeCatalog: Send + Sync + 'static {
     fn windows(&self) -> Result<Vec<NativeWindow>, ProviderError>;
+
+    fn focused_window_id(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// [`DriverTools`] over the in-process cua-driver registry.
@@ -121,6 +125,14 @@ where
 pub struct BundleCatalog(pub Arc<crate::CuaProviderBundle>);
 
 impl NativeCatalog for BundleCatalog {
+    #[cfg(target_os = "macos")]
+    fn focused_window_id(&self) -> Option<u64> {
+        // Background apps also retain an AXFocusedWindow.
+        let pid = platform_macos::apps::frontmost_pid()?;
+        let window = platform_macos::ax::bindings::focused_window_id_of_pid(pid)?;
+        Some(u64::from(window.root))
+    }
+
     fn windows(&self) -> Result<Vec<NativeWindow>, ProviderError> {
         use cua_spacesd_provider_api::{TargetProvider as _, TargetQuery};
         let targets = self.0.targets.enumerate(&TargetQuery {
@@ -265,13 +277,14 @@ impl ToolBackend {
         }
     }
 
-    /// The native id of the focused window: the window manager's answer, or
-    /// on Windows the foreground HWND (the driver's `window_id` is the HWND,
-    /// and its `list_windows` reports no focus). None when neither knows,
-    /// and the driver's per-window `focused` fact is used instead.
+    /// Prefer native keyboard focus when available. Otherwise use the
+    /// driver's per-window `focused` fact.
     fn foreground_window_id(&self) -> Option<u64> {
         if let Some(wm) = &self.window_manager {
             return wm.focused_window_id();
+        }
+        if self.platform == "macOS" {
+            return self.catalog.focused_window_id();
         }
         #[cfg(target_os = "windows")]
         if self.platform == "Windows" {
@@ -1263,6 +1276,10 @@ mod tests {
     struct FakeCatalog;
 
     impl NativeCatalog for FakeCatalog {
+        fn focused_window_id(&self) -> Option<u64> {
+            Some(11)
+        }
+
         fn windows(&self) -> Result<Vec<NativeWindow>, ProviderError> {
             Ok([(11u64, "w11"), (12, "w12")]
                 .into_iter()
@@ -1293,6 +1310,40 @@ mod tests {
 
     fn last_call(tools: &FakeTools) -> (String, Value) {
         tools.calls.lock().unwrap().last().cloned().unwrap()
+    }
+
+    #[tokio::test]
+    async fn macos_accessibility_uses_native_focus_when_list_windows_omits_it() {
+        use super::super::{accessibility::Accessibility, DesktopServiceProvider};
+        use cua_proto::env::v1::{
+            accessibility_service_server::AccessibilityService, FindRequest, GetTreeRequest,
+        };
+        use cua_spacesd_server::{ServerConfig, ServerContext};
+        use tonic::Request;
+
+        let (mut backend, tools) = backend();
+        backend.platform = "macOS";
+        let windows = backend.windows().unwrap();
+        assert!(windows[0].focused);
+        assert!(!windows[1].focused);
+
+        let ctx = ServerContext::new(ServerConfig::default(), None);
+        let provider = DesktopServiceProvider::new(Arc::new(backend), ctx);
+        let service = Accessibility(provider.state);
+        let tree = service
+            .get_tree(Request::new(GetTreeRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(tree.window.unwrap().id, "w11");
+
+        let found = service
+            .find(Request::new(FindRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(found.nodes, tree.nodes);
+        assert_eq!(last_call(&tools).1["window_id"], json!(11));
     }
 
     #[test]

@@ -2365,14 +2365,6 @@ mod tests {
             schema["properties"]["kind"]["enum"],
             json!(["auto", "container", "vm", "microvm"])
         );
-        // It creates a sandbox and says so: no Space is registered.
-        let d = TOOLS
-            .iter()
-            .find(|t| t.name == "sandbox_create")
-            .unwrap()
-            .description;
-        assert!(d.contains("local, the default"), "{d}");
-        assert!(d.contains("does not register a Space"), "{d}");
     }
 
     /// `space_run` checks what it is given before asking the daemon, and

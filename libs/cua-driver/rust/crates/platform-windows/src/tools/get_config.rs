@@ -32,12 +32,9 @@ impl Tool for GetConfigTool {
                 Current schema (Windows):\n\n  \
                 {\n    \"schema_version\": 1,\n    \"version\": \"<crate version>\",\n    \
                 \"source_sha\": \"<maintainer build commit or null>\",\n    \"platform\": \"windows\",\n    \
-                \"capture_mode\": \"ax\" | \"vision\" (DEPRECATED, ignored),\n    \
                 \"max_image_dimension\": 0,\n    \
                 \"get_window_state\": {\"max_elements\": 250, \"max_depth\": 25, \
-                \"saved\": {\"max_elements\": null, \"max_depth\": null}}\n  }\n\n\
-                `capture_mode` is deprecated and no longer affects behavior — \
-                `get_window_state` always returns both the UIA tree and a screenshot.".into(),
+                \"saved\": {\"max_elements\": null, \"max_depth\": null}}\n  }".into(),
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             read_only: true, destructive: false, idempotent: true, open_world: false,
         })
@@ -56,7 +53,6 @@ impl Tool for GetConfigTool {
             "version":             env!("CARGO_PKG_VERSION"),
             "source_sha":          option_env!("CUA_DRIVER_SOURCE_SHA"),
             "platform":            "windows",
-            "capture_mode":        cfg.capture_mode,
             "max_image_dimension": cfg.max_image_dimension,
             "agent_cursor":        { "enabled": cursor_enabled },
             "cursor":              cursor_overlay::cursor_options::saved_config_json(),

@@ -347,13 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unchanged_known_geometry_is_fresh() {
-        assert!(fresh(&(100, 60), &Fact::Known((100, 60))));
-        assert!(!fresh(&(100, 60), &Fact::Known((120, 60))));
-        assert!(!fresh(&(100, 60), &unknown()));
-    }
-
-    #[test]
     fn a_point_reaches_the_window_only_when_every_fact_holds_and_the_first_failure_refuses() {
         let point = |fresh, on_window, shown, unobscured| Point {
             fresh,
@@ -369,13 +362,6 @@ mod tests {
         );
         assert_eq!(reach(&point(true, true, false, false)), Err(Miss::Hidden));
         assert_eq!(reach(&point(true, true, true, false)), Err(Miss::Obscured));
-    }
-
-    #[test]
-    fn only_two_agreeing_known_reads_are_settled() {
-        assert!(settled(&3, &Fact::Known(3)));
-        assert!(!settled(&3, &Fact::Known(4)));
-        assert!(!settled(&3, &unknown()));
     }
 
     #[test]

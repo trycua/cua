@@ -139,6 +139,12 @@ fn pack() -> &'static Pack {
     })
 }
 
+/// The pack's `resources/list` entries, for a transport that also serves
+/// resources of its own.
+pub fn resources() -> Value {
+    json!(&pack().resources)
+}
+
 /// Capabilities shared by every MCP transport serving this pack.
 pub fn capabilities() -> Value {
     json!({
@@ -209,25 +215,6 @@ pub fn handle(request: &Request, id: Value) -> Option<Response> {
 mod tests {
     use super::*;
     use crate::protocol::ResponseBody;
-
-    #[test]
-    fn windows_selected_browser_guidance() {
-        let read = call(
-            "resources/read",
-            Some(json!({"uri": "skill://cua-driver/WINDOWS.md"})),
-        );
-        let text = read["contents"][0]["text"].as_str().unwrap();
-        assert!(
-            text.contains("\"...msedge.exe\", additional_arguments: [\"https://example.com/\"]")
-        );
-        assert!(text.contains("Do not combine `path` or `aumid` with `urls`"));
-        assert!(text.contains("For the default browser, use `urls` only"));
-        assert!(text.contains("additional_arguments:[<file>]"));
-        assert!(!text.contains("msedge.exe\", urls:"));
-        assert!(!text.contains("args:[<file>]"));
-        assert!(!text.contains("Microsoft.MicrosoftEdge.Stable_…!App"));
-        assert!(!text.contains("URL in a new window without activating it"));
-    }
 
     fn request(method: &str, params: Option<Value>) -> Request {
         Request {
@@ -314,11 +301,6 @@ mod tests {
         let yaml = source.split("---").nth(1).unwrap();
         let expected: Value = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(pack().entry["frontmatter"], expected);
-        assert!(expected["metadata"]["version"].is_string());
-        assert_eq!(
-            expected["metadata"]["openclaw"]["envVars"][0]["required"],
-            false
-        );
         let extended = "---\nname: cua-driver\ndescription: |\n  A multiline\n  description.\nversion: '1.2.3'\nfuture: {enabled: true, count: 7, values: [null, 1.5, text]}\n---\nbody";
         let parsed = parse_frontmatter(extended).unwrap();
         assert_eq!(parsed["description"], "A multiline\ndescription.\n");

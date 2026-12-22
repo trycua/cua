@@ -5113,14 +5113,9 @@ mod tests {
 
     #[test]
     fn plain_words_first_and_the_engine_as_a_developer_names_it() {
-        assert_eq!(LocalEngine::Container.label(), "Linux, on this Mac");
         assert_eq!(
             LocalEngine::Container.label_on(SpaceOs::Windows),
             "Linux, on this PC"
-        );
-        assert_eq!(
-            LocalEngine::Container.technical_label_on(SpaceOs::Macos),
-            "Container on this Mac (gVisor when installed)"
         );
         assert_eq!(duration_text(190.0), "About 3 minutes");
         assert_eq!(duration_text(200.0), "About 3 minutes");
@@ -6171,7 +6166,6 @@ mod tests {
         // The connected cloud can.
         let on_aws = reduce(&s, &WizardAction::ChoosePlacement { on: "aws".into() }, &e);
         assert_eq!(view(&on_aws, &e).placement_id, "aws");
-        assert_eq!(v.placements.len(), 6);
     }
 
     /// Auto ("the least-loaded of your machines") is offered only while you

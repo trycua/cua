@@ -456,7 +456,7 @@ fn is_semantic_document_timeout_error(error: &anyhow::Error) -> bool {
 }
 
 const SEMANTIC_DOM_FALLBACK_DEPTHS: &[i64] = &[256, 128, 64, 32, 16, 8, 4, 2, 1];
-const SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTHS: &[i64] = &[8, 4, 2, 1];
+const SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTH: i64 = 8;
 const SEMANTIC_DOM_HYDRATION_DEPTH: i64 = 8;
 const MAX_SEMANTIC_DOM_HYDRATION_CALLS: usize = 64;
 const MAX_SEMANTIC_DOM_SCAN_NODES: usize = 50_000;
@@ -465,11 +465,16 @@ const MAX_SEMANTIC_DOM_SCAN_NODES: usize = 50_000;
 struct DomCoverageScan {
     truncated: Vec<i64>,
     visited_nodes: usize,
-    budget_exhausted: bool,
+}
+
+impl DomCoverageScan {
+    fn budget_exhausted(&self) -> bool {
+        self.visited_nodes > MAX_SEMANTIC_DOM_SCAN_NODES
+    }
 }
 
 fn scan_dom_coverage(value: &Value, scan: &mut DomCoverageScan) {
-    if scan.budget_exhausted {
+    if scan.budget_exhausted() {
         return;
     }
     match value {
@@ -481,8 +486,7 @@ fn scan_dom_coverage(value: &Value, scan: &mut DomCoverageScan) {
         Value::Object(object) => {
             if object.contains_key("nodeType") {
                 scan.visited_nodes += 1;
-                if scan.visited_nodes > MAX_SEMANTIC_DOM_SCAN_NODES {
-                    scan.budget_exhausted = true;
+                if scan.budget_exhausted() {
                     return;
                 }
                 let expected = object
@@ -1735,7 +1739,12 @@ impl BrowserEngine {
                     .platform
                     .is_only_exact_native_window(pid, window_id)
                     .await?;
-                match cardinality_exact_candidate(&native.title, &candidates, only_native_window) {
+                match cardinality_exact_candidate(
+                    &native.title,
+                    native.title_shape,
+                    &candidates,
+                    only_native_window,
+                ) {
                     Some(exact) => (exact, BindingQuality::Exact),
                     None => (candidate, BindingQuality::Heuristic),
                 }
@@ -1761,7 +1770,12 @@ impl BrowserEngine {
                     .platform
                     .is_only_exact_native_window(pid, window_id)
                     .await?;
-                match cardinality_exact_candidate(&native.title, &candidates, only_native_window) {
+                match cardinality_exact_candidate(
+                    &native.title,
+                    native.title_shape,
+                    &candidates,
+                    only_native_window,
+                ) {
                     Some(exact) => (exact, BindingQuality::Exact),
                     None => {
                         let message = format!(
@@ -1798,14 +1812,18 @@ impl BrowserEngine {
         // its title (an exact bind that no title tie-break chose), since asking attaches to that window's selected tab.
         let window_proven = quality == BindingQuality::Exact
             && !title_broke_a_bounds_tie(&native, &candidates, BOUNDS_TOLERANCE_PX);
-        let selected_cdp_target_id =
-            match selected_tab_target_id(&native.title, &candidates, candidate.cdp_window_id) {
-                Some(selected) => Some(selected.to_owned()),
-                None if window_proven => {
-                    tab_strip_selected_page(&conn, &candidates, candidate.cdp_window_id).await
-                }
-                None => None,
-            };
+        let selected_cdp_target_id = match selected_tab_target_id(
+            &native.title,
+            native.title_shape,
+            &candidates,
+            candidate.cdp_window_id,
+        ) {
+            Some(selected) => Some(selected.to_owned()),
+            None if window_proven => {
+                tab_strip_selected_page(&conn, &candidates, candidate.cdp_window_id).await
+            }
+            None => None,
+        };
         let mut tabs = IndexMap::new();
         for c in candidates.iter().filter(|c| match candidate.cdp_window_id {
             Some(window_id) => c.cdp_window_id == Some(window_id),
@@ -2055,8 +2073,13 @@ impl BrowserEngine {
                     .platform
                     .is_only_exact_native_window(record.pid, record.window_id)
                     .await?;
-                cardinality_exact_candidate(&native.title, &candidates, only_native_window)
-                    .is_some_and(|candidate| candidate.cdp_window_id == Some(bound_window_id))
+                cardinality_exact_candidate(
+                    &native.title,
+                    native.title_shape,
+                    &candidates,
+                    only_native_window,
+                )
+                .is_some_and(|candidate| candidate.cdp_window_id == Some(bound_window_id))
             };
             if !correlation_still_exact {
                 let loss = diagnose_correlation_loss(
@@ -2817,7 +2840,7 @@ impl BrowserEngine {
         )
         .map_err(|error| route_err("semantic layout collection failed", error))?;
         let dom = build_dom_index(&root);
-        let layout = build_layout_index(&layout);
+        let layout = build_layout_index(&layout, &metrics);
         let viewport = parse_viewport(&metrics);
 
         let identities = tree.map(LocalFrameTree::identities).unwrap_or_default();
@@ -2886,12 +2909,15 @@ impl BrowserEngine {
         {
             Ok(document) => Ok((document, true)),
             Err(error) if is_semantic_document_fallback_error(&error) => {
-                let mut last_size_error = error.to_string();
-                let fallback_depths = if is_semantic_document_timeout_error(&error) {
-                    SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTHS
+                // Size refusals come back at once, so a shallower read is cheap to try.
+                // A timeout means the renderer is not answering, and every further read
+                // would wait out the same call deadline, so the walk ends there.
+                let fallback_depths: &[i64] = if is_semantic_document_timeout_error(&error) {
+                    &[SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTH]
                 } else {
                     SEMANTIC_DOM_FALLBACK_DEPTHS
                 };
+                let mut last_error = error.to_string();
                 for depth in fallback_depths {
                     match conn
                         .call(
@@ -2907,17 +2933,20 @@ impl BrowserEngine {
                                 .await?;
                             return Ok((document, false));
                         }
-                        Err(error) if is_semantic_document_fallback_error(&error) => {
-                            last_size_error = error.to_string();
+                        Err(fallback) if is_semantic_document_size_error(&fallback) => {
+                            last_error = fallback.to_string();
                         }
-                        Err(error) => {
-                            return Err(route_err("bounded DOM.getDocument fallback failed", error))
+                        Err(fallback) => {
+                            return Err(route_err(
+                                "bounded DOM.getDocument fallback failed",
+                                format!("{fallback} (after full-depth: {error})"),
+                            ))
                         }
                     }
                 }
                 Err(route_err(
                     "bounded DOM.getDocument fallback exhausted every accepted depth",
-                    last_size_error,
+                    last_error,
                 ))
             }
             Err(error) => Err(route_err("DOM.getDocument failed", error)),
@@ -2935,7 +2964,7 @@ impl BrowserEngine {
         for _ in 0..MAX_SEMANTIC_DOM_HYDRATION_CALLS {
             let mut scan = DomCoverageScan::default();
             scan_dom_coverage(&document, &mut scan);
-            if scan.budget_exhausted {
+            if scan.budget_exhausted() {
                 break;
             }
             let Some(backend_node_id) = scan
@@ -2995,6 +3024,7 @@ impl BrowserEngine {
         let mut stored_refs = HashMap::new();
         let mut refs = Vec::new();
         let mut content_refs = Vec::new();
+        let selected_nodes = page.selected.len();
         for (position, node) in page.selected.iter().enumerate() {
             let Some(entry) = node.to_ref_entry() else {
                 continue;
@@ -3023,7 +3053,7 @@ impl BrowserEngine {
                 content_refs,
                 complete,
                 scope,
-                selected_nodes: page.selected_nodes,
+                selected_nodes,
                 total_nodes: page.total_nodes,
                 omissions: page.omissions,
                 continuation: page.next_offset.map(|_| format!("bc-{}", Uuid::new_v4())),
@@ -3687,6 +3717,29 @@ async fn live_title(conn: &Arc<CdpConnection>, cdp_target_id: &str, fallback: &s
 mod tests {
     use super::*;
 
+    #[test]
+    fn dom_coverage_scan_collects_at_the_budget_and_stops_past_it() {
+        let truncated = |backend_node_id: i64| {
+            json!({
+                "nodeType": 1,
+                "backendNodeId": backend_node_id,
+                "childNodeCount": 1,
+                "children": [],
+            })
+        };
+        let siblings = json!([truncated(101), truncated(102), truncated(103)]);
+        let mut scan = DomCoverageScan {
+            visited_nodes: MAX_SEMANTIC_DOM_SCAN_NODES - 1,
+            ..DomCoverageScan::default()
+        };
+
+        scan_dom_coverage(&siblings, &mut scan);
+
+        assert_eq!(scan.truncated, vec![101]);
+        assert_eq!(scan.visited_nodes, MAX_SEMANTIC_DOM_SCAN_NODES + 1);
+        assert!(scan.budget_exhausted());
+    }
+
     /// A platform whose remote-debugging cleanup blocks the calling thread
     /// for `delay` and then fails, as a stuck browser UI would.
     struct SlowCleanupPlatform {
@@ -3768,6 +3821,57 @@ mod tests {
         );
         assert!(grant.setup_cleanup().is_some());
         (engine, platform)
+    }
+
+    #[test]
+    fn semantic_outcome_counts_selected_nodes_not_emitted_refs() {
+        use super::super::semantic::{compose_accessibility_tree, LayoutIndex, Viewport};
+        use crate::browser::store::FrameRef;
+
+        let engine = BrowserEngine::new(Arc::new(SlowCleanupPlatform {
+            delay: std::time::Duration::ZERO,
+            started: Default::default(),
+        }));
+        let document = compose_accessibility_tree(
+            &serde_json::json!({"nodes": [
+                {"nodeId": "1", "role": {"value": "group"},
+                 "name": {"value": "Container"}, "backendDOMNodeId": 101,
+                 "childIds": ["2"]},
+                {"nodeId": "2", "parentId": "1", "role": {"value": "button"},
+                 "name": {"value": "Unreferenced"}}
+            ]}),
+            &Default::default(),
+            &LayoutIndex::default(),
+            &Viewport::default(),
+            FrameRef::main_unproven(),
+        );
+        let outcome = |page| {
+            engine
+                .semantic_outcome(
+                    1,
+                    String::new(),
+                    String::new(),
+                    page,
+                    true,
+                    "page",
+                    OopifStatus::Unsupported,
+                    0,
+                )
+                .0
+        };
+
+        let matched = outcome(document.page(0, 300, Some("Unreferenced"), None));
+        assert_eq!(matched.selected_nodes, 1);
+        assert!(matched.refs.is_empty() && matched.content_refs.is_empty());
+        assert_eq!(
+            matched.outline,
+            "- group \"Container\"\n  - button \"Unreferenced\""
+        );
+
+        let past_end = outcome(document.page(2, 300, None, None));
+        assert_eq!(past_end.selected_nodes, 0);
+        assert_eq!(past_end.total_nodes, 2);
+        assert!(past_end.complete);
     }
 
     /// How long a 10 ms timer task takes to fire while a grant's cleanup

@@ -57,6 +57,22 @@ impl RetainedElement {
         result.map_err(|e| anyhow::anyhow!("UIA SetFocus failed: {e}"))
     }
 
+    /// The native control associated with the snapshot's rectangle. Looking
+    /// it up by point now could silently substitute a newly covering sibling.
+    pub(crate) fn cached_native_window_handle(&self) -> Option<u64> {
+        if !self.is_uia() || self.ptr == 0 {
+            return None;
+        }
+        // SAFETY: this retained reference owns the interface for the call.
+        let element = std::mem::ManuallyDrop::new(unsafe {
+            IUIAutomationElement::from_raw(self.ptr as *mut _)
+        });
+        unsafe { element.CachedNativeWindowHandle() }
+            .ok()
+            .filter(|handle| !handle.0.is_null())
+            .map(|handle| handle.0 as u64)
+    }
+
     /// Read the admitted element's own HWND without asking its provider to focus.
     /// Windowless UIA elements have no native keyboard message target.
     pub fn native_window_handle(&self) -> Option<u64> {

@@ -7,32 +7,10 @@
 //! before IPC identity or geometry is applied to Wayland input or pixels.
 
 use anyhow::{bail, Context, Result};
-use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Process id of a same-user socket peer.
-pub(super) fn peer_pid(fd: RawFd) -> Result<libc::pid_t> {
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if result != 0
-        || len as usize != std::mem::size_of::<libc::ucred>()
-        || cred.pid <= 0
-        || cred.uid != unsafe { libc::geteuid() }
-    {
-        bail!("could not verify same-user compositor peer");
-    }
-    Ok(cred.pid)
-}
+pub(super) use crate::proc_fs::peer_pid;
 
 /// Bound the socket connection as well as protocol dispatch. Inherited
 /// WAYLAND_SOCKET descriptors are deliberately unsupported here: adapters

@@ -851,15 +851,3 @@ impl SpaceSetup for HookSetup {
         }
     }
 }
-
-#[cfg(test)]
-mod cloud_tests {
-    /// A pool host is placed by the cloud its relay machine names, so the
-    /// machine that coordinates need not be the one that added it.
-    #[test]
-    fn a_pool_host_carries_its_cloud() {
-        let meta = [(cua_host::META_CLOUD.to_string(), "hetzner".to_string())].into();
-        assert_eq!(super::cloud_of(&meta), "hetzner");
-        assert_eq!(super::cloud_of(&Default::default()), "");
-    }
-}

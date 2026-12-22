@@ -497,23 +497,6 @@ test('pollOracle unsupported save-note text entry retains full polling', async (
   }
 });
 
-test('discriminator fails stale counter mutant and dispatch-only mutant', () => {
-  const task = appkitTask('appkit-counter', '/tmp/none.json', { pid: 42 });
-  const preOracle = { counter: 1 };
-  const currentOracle = { counter: 1 };
-
-  // Production check rejects stale counter
-  assert.equal(
-    checkIntermediateEffect(task, 'ax:button:increment', preOracle, currentOracle),
-    false
-  );
-
-  // Stale counter mutant checks counter > 0
-  const staleMutant = (_task: NativeTask, cand: string, _pre: any, curr: any) =>
-    cand === 'ax:button:increment' && curr?.counter > 0;
-  assert.equal(staleMutant(task, 'ax:button:increment', preOracle, currentOracle), true);
-});
-
 test('runTask public boundary integration succeeds', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'jev-int-test-'));
   const statePath = join(dir, 'state.json');

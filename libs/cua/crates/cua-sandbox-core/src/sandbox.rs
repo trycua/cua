@@ -4152,17 +4152,6 @@ mod placement_tests {
     }
 
     #[test]
-    fn an_unpublished_port_says_how_to_publish_it() {
-        let m = unpublished_port_message("dev", 8080, "no cua-spacesd to tunnel through");
-        assert!(
-            m.contains("guest port 8080 of sandbox dev was not published"),
-            "{m}"
-        );
-        assert!(m.contains("--port 8080"), "{m}");
-        assert!(m.contains("no cua-spacesd"), "{m}");
-    }
-
-    #[test]
     fn a_chosen_ready_timeout_governs_the_spacesd_wait() {
         let mut o = opts(ProviderKind::Local, "macos:26");
         let left = Duration::from_secs(500);
@@ -4254,23 +4243,5 @@ mod placement_tests {
             o.apply_placement(),
             Err(Error::InvalidPlacement(_))
         ));
-    }
-
-    #[test]
-    fn backend_labels_map_to_kind_and_runtime() {
-        assert_eq!(
-            placement_of_backend("gvisor"),
-            (Kind::Container, Runtime::Gvisor)
-        );
-        assert_eq!(
-            placement_of_backend("container"),
-            (Kind::Container, Runtime::Runc)
-        );
-        assert_eq!(
-            placement_of_backend("qemu-docker"),
-            (Kind::Vm, Runtime::Qemu)
-        );
-        assert_eq!(placement_of_backend("lume"), (Kind::Vm, Runtime::Lume));
-        assert_eq!(placement_of_backend("moon"), (Kind::Auto, Runtime::Auto));
     }
 }

@@ -57,7 +57,7 @@ description: "Create, reach and delete sandboxes; local runtimes, disk cleanup a
 | [`cua sandbox mcp prompt`](#cua-sandbox-mcp-prompt) | Render a prompt with a JSON object of string arguments. |
 | [`cua sandbox mcp request`](#cua-sandbox-mcp-request) | Any other method (for example `skills/list`), printing the result. |
 | [`cua sandbox view`](#cua-sandbox-view) | Open the sandbox desktop in the browser (the cua-spacesd HTML5 viewer). |
-| [`cua runtime`](#cua-runtime) | Local runtimes (cua-vmm). |
+| [`cua runtime`](#cua-runtime) | Local sandbox runtimes. |
 | [`cua runtime doctor`](#cua-runtime-doctor) | Inspect local runtimes (read-only). |
 | [`cua runtime setup`](#cua-runtime-setup) | Provision local runtimes. |
 | [`cua cache`](#cua-cache) | Disk used by images, sandboxes, builds and logs, and its cleanup. |
@@ -1200,7 +1200,7 @@ cua sb view old-box --service web
 
 ## `cua runtime`
 
-Local runtimes (cua-vmm).
+Local sandbox runtimes.
 
 ```text output
 cua runtime [OPTIONS] <COMMAND>

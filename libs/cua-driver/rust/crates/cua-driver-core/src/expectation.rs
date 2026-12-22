@@ -27,7 +27,8 @@ const DEFAULT_STABLE_SAMPLES: u64 = 2;
 const MAX_STABLE_SAMPLES: u64 = 5;
 const MAX_PREDICATES: usize = 8;
 /// Interval between reads while a check waits for an element or a state:
-/// `expect` here, and `find`, `wait_for` and `expect` in batches.
+/// `expect` here, and `find`, `wait_for` and `expect` in batches, which
+/// retry a few times sooner before settling on it.
 pub(crate) const STATE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Default)]

@@ -23,7 +23,8 @@ use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeOwnershipMethod,
-    NativeOwnershipProof, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
+    Rect,
 };
 use cua_driver_core::browser::{
     existing_profile_setup_descriptor, fetch_json_version_ws_url, is_electron_app_layout,
@@ -675,7 +676,7 @@ fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
     )
 }
 
-fn parse_windows_command_line(command_line: &str) -> Vec<String> {
+pub(crate) fn parse_windows_command_line(command_line: &str) -> Vec<String> {
     let chars = command_line.chars().collect::<Vec<_>>();
     let mut args = Vec::new();
     let mut index = 0;
@@ -766,6 +767,21 @@ fn system_powershell_path() -> Result<PathBuf, BrowserRefusal> {
 }
 
 async fn browser_command_line(pid: u32) -> Result<String, BrowserRefusal> {
+    let fallback = browser_command_line_via_cim(pid);
+    #[cfg(target_arch = "x86_64")]
+    {
+        command_line::lookup(pid, fallback).await
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        fallback.await
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod command_line;
+
+async fn browser_command_line_via_cim(pid: u32) -> Result<String, BrowserRefusal> {
     let powershell = system_powershell_path()?;
     let script = format!(
         "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction Stop).CommandLine"
@@ -2234,6 +2250,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                 owner_pid: pid,
                 detail: Some("GetWindowThreadProcessId".to_owned()),
             },
+            title_shape: NativeTitleShape::Full,
         })
     }
 

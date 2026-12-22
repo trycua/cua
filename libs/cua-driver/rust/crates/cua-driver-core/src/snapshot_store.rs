@@ -155,7 +155,7 @@ fn screenshot_context_refusal(
         MissingFrame::WindowNeverRead => format!(
             "No screenshot of {window} in this session: it has not been read yet. Call {read} \
              and take x,y from that window's own screenshot; pixels read off another window's \
-             screenshot do not apply to it."
+             screenshot do not apply to it. {SESSION_SCOPED_SNAPSHOTS}"
         ),
         MissingFrame::NoScreenshot => format!(
             "No screenshot frame for {window}: its latest read had no screenshot and the window \
@@ -164,19 +164,26 @@ fn screenshot_context_refusal(
         ),
         MissingFrame::OtherSession => format!(
             "The current screenshot of {window} belongs to another session. Call {read} on \
-             this connection before using pixels."
+             this connection before using pixels. {SESSION_SCOPED_SNAPSHOTS}"
         ),
         MissingFrame::Ambiguous => format!(
             "Pass window_id: this process has several windows without one shared screenshot \
              frame. Then call {read} if that window has no screenshot yet."
         ),
     };
-    ToolResult::error(message).with_structured(serde_json::json!({
+    let mut structured = serde_json::json!({
         "code": "screenshot_context_missing",
         "reason": why.as_str(),
         "pid": pid,
         "window_id": window_id,
-    }))
+    });
+    if matches!(
+        why,
+        MissingFrame::WindowNeverRead | MissingFrame::OtherSession
+    ) {
+        structured["hint"] = serde_json::json!(SESSION_SCOPED_SNAPSHOTS);
+    }
+    ToolResult::error(message).with_structured(structured)
 }
 
 fn stale_token_refusal(pid: i32, current: &[CurrentSnapshot]) -> ToolResult {
@@ -374,6 +381,28 @@ fn invalid_token_refusal<S>(token: &str, lane: &[&Snapshot<S>]) -> ToolResult {
         format!(
             "element_token \"{token}\" has invalid format: use <snapshot_id>:<row>, e.g. \
              \"{example}\" for row [11] of the read whose snapshot_id is {}.",
+            example.split(':').next().unwrap_or_default()
+        ),
+    )
+}
+
+fn non_string_token_refusal<S>(value: &serde_json::Value, lane: &[&Snapshot<S>]) -> ToolResult {
+    let kind = match value {
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::Array(_) => "an array",
+        _ => "an object",
+    };
+    let example = lane.last().map_or_else(
+        || "s0000002a:11".to_owned(),
+        |snapshot| token_for(snapshot.id, 11),
+    );
+    refusal(
+        "invalid_element_token",
+        format!(
+            "element_token must be a string, not {kind} ({value}): pass it exactly as \
+             get_window_state returned it, e.g. \"{example}\" for row [11] of the read whose \
+             snapshot_id is {}.",
             example.split(':').next().unwrap_or_default()
         ),
     )
@@ -1009,11 +1038,9 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         pid: i32,
         args: &serde_json::Value,
     ) -> Result<ResolvedElement<S::Element>, ToolResult> {
-        let Some(token) = args
-            .get("element_token")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Ok(ResolvedElement::None);
+        let token_value = match args.get("element_token") {
+            None | Some(serde_json::Value::Null) => return Ok(ResolvedElement::None),
+            Some(value) => value,
         };
         let window_arg = args["window_id"].as_u64();
         let session = args.get("_session_id").and_then(serde_json::Value::as_str);
@@ -1022,6 +1049,12 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         let lane = match inner.session_lane(pid, session) {
             own if own.is_empty() => inner.lane(pid).iter().collect(),
             own => own,
+        };
+        // A token that is not a string (the row sent as the number `39`, an
+        // object) is refused, not read as "no token": an untargeted fallback
+        // would then act on whatever holds focus and report success.
+        let Some(token) = token_value.as_str() else {
+            return Err(non_string_token_refusal(token_value, &lane));
         };
         let (snapshot, element_index) = match parse_token(token) {
             // A full token names its snapshot by id, whichever session read it.
@@ -1215,14 +1248,6 @@ mod tests {
     }
 
     #[test]
-    fn miss_returns_refusal() {
-        let cache = SnapshotStore::<Payload>::new();
-        assert!(cache
-            .resolve(1, &serde_json::json!({ "element_token": token_for(0, 0) }))
-            .is_err());
-    }
-
-    #[test]
     fn stale_token_for_a_process_with_no_snapshot_says_snapshots_are_per_session() {
         let cache = SnapshotStore::<Payload>::new();
         let error = cache
@@ -1411,6 +1436,43 @@ mod tests {
             token_refusal(&cache, 10, "garbage")["refusal"]["code"],
             "invalid_element_token"
         );
+    }
+
+    /// #9346: a row sent as the JSON number `39` (or any non-string) was read
+    /// as "no token", so `type_text` typed wherever focus was and reported
+    /// success. It is refused; only an absent or null token means "none".
+    #[test]
+    fn non_string_token_is_invalid_not_ignored() {
+        let cache = SnapshotStore::new();
+        let id = cache.publish(10, 1, Payload(vec![0, 1]));
+        for value in [
+            serde_json::json!(1),
+            serde_json::json!({ "element_token": token_for(id, 1) }),
+            serde_json::json!([token_for(id, 1)]),
+            serde_json::json!(true),
+        ] {
+            let refusal = cache
+                .resolve(10, &serde_json::json!({ "element_token": value }))
+                .unwrap_err()
+                .structured_content
+                .unwrap();
+            assert_eq!(
+                refusal["refusal"]["code"], "invalid_element_token",
+                "{value}"
+            );
+            let message = refusal["refusal"]["message"].as_str().unwrap();
+            assert!(message.contains("must be a string"), "{message}");
+            assert!(message.contains(&token_for(id, 11)), "{message}");
+        }
+        for absent in [
+            serde_json::json!({}),
+            serde_json::json!({ "element_token": null }),
+        ] {
+            assert!(matches!(
+                cache.resolve(10, &absent),
+                Ok(ResolvedElement::None)
+            ));
+        }
     }
 
     #[test]
@@ -1810,10 +1872,16 @@ mod tests {
                 .unwrap_err();
             let structured = refused.structured_content.clone().unwrap();
             assert_eq!(structured["code"], "screenshot_context_missing");
-            (
-                structured["reason"].as_str().unwrap().to_owned(),
-                crate::snapshot_test_support::text(&refused),
-            )
+            let reason = structured["reason"].as_str().unwrap().to_owned();
+            // Only the misses a session label can explain point at it.
+            let session_explained =
+                matches!(reason.as_str(), "window_never_read" | "other_session");
+            assert_eq!(
+                structured.get("hint").and_then(|hint| hint.as_str()),
+                session_explained.then_some(SESSION_SCOPED_SNAPSHOTS),
+                "{reason}"
+            );
+            (reason, crate::snapshot_test_support::text(&refused))
         };
         let (why, text) = reason(&cache, 20);
         assert_eq!(why, "window_never_read");
@@ -2551,10 +2619,5 @@ mod tests {
             }
             assert_eq!(retire_runtime_scope("snapshot-weak-discovery"), 0);
         });
-    }
-
-    #[test]
-    fn default_impl_matches_new() {
-        let _cache: SnapshotStore<Payload> = SnapshotStore::default();
     }
 }

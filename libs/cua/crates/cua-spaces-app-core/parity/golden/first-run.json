@@ -92,7 +92,7 @@
         "agents": [],
         "alternatives": [
           "install: Install an agent — Hermes, Claude Code, OpenAI Codex or Cursor, then come back here. <https://cua.ai/docs/spaces/guides/connect-your-agent>",
-          "cli: Use the Terminal — Make a Space on this Mac from the command line. `cua spaces create linux --on local`"
+          "cli: Use the Terminal — Make a Space on this Mac from the command line. `cua-spaces spaces create linux --on local`"
         ],
         "credentials": null,
         "error": null,

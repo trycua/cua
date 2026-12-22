@@ -61,9 +61,17 @@ jobs:
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     uses: ./.github/workflows/ci-quick.yml
 
-  scope:
+  driver-release:
     needs: quick
-    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && github.event_name == 'pull_request' && needs.quick.outputs.skip != 'true' }}
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-driver-release-pr.yml
+
+  scope:
+    needs: [quick, driver-release]
+    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' && needs.driver-release.outputs.metadata_only != 'true' }}
     name: Select affected generators
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -252,8 +260,8 @@ jobs:
 
   check-docs-sync:
     name: Check Documentation Sync
-    if: ${{ always() && needs.quick.outputs.skip != 'true' }}
-    needs: [quick, scope, native-reference]
+    if: ${{ always() && needs.quick.outputs.skip != 'true' && needs.driver-release.outputs.metadata_only != 'true' }}
+    needs: [quick, driver-release, scope, native-reference]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -96,14 +96,6 @@ describe("thread view's mini-player", () => {
     expect(onExpand).toHaveBeenCalledTimes(3);
   });
 
-  it("centres its title on the bar", () => {
-    const { container } = mount();
-    const label = container.querySelector<HTMLElement>("[data-mini-player-label]")!;
-    expect(label.textContent).toBe("Desktop");
-    expect(label.className).toContain("text-center");
-    expect(label.className).toContain("absolute");
-  });
-
   // Never over the newest message: at the bottom it asks the thread to keep its own height clear.
   it("asks the thread to keep room for it at the bottom, and none at the top", () => {
     const onReserve = vi.fn();

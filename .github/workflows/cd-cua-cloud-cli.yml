@@ -1,0 +1,528 @@
+name: "CD: Cua Cloud CLI"
+
+# Builds and publishes the standalone Cua Cloud CLI (`libs/cua-cloud-cli`) for
+# tags matching `cua-cloud-v<version>` as a GitHub prerelease (never GitHub
+# "Latest") and updates the rolling `cua-cloud-preview-latest` prerelease with
+# `cloud-cli-manifest.json` and stamped installer scripts.
+#
+# Signing (required whenever a publishing run targets trycua/cua):
+#   - macOS `cua`: Developer ID Application with hardened runtime, notarized
+#     via `xcrun notarytool` (secrets APPLICATION_CERT_BASE64, CERT_PASSWORD,
+#     DEVELOPER_NAME, TEAM_ID, APPLE_ID, APP_SPECIFIC_PASSWORD).
+#   - Windows `cua.exe`: Authenticode via Azure Artifact Signing (environment
+#     `cua-driver-release-signing`, repository/environment vars AZURE_*).
+#   - Every release archive, SHA256SUMS, and cloud-cli-manifest.json gets a
+#     keyless Sigstore (cosign) bundle verified by cloud-install.sh / .ps1.
+
+on:
+  push:
+    tags:
+      - "cua-cloud-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (for example cua-cloud-v1.0.0-preview.1; empty uses libs/cua-cloud-cli/Cargo.toml)"
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: "Publish the GitHub prerelease and update cua-cloud-preview-latest (requires running from the matching tag)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-cua-cloud-cli-${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_TERM_COLOR: always
+  CUA_TELEMETRY: "0"
+  DO_NOT_TRACK: "1"
+  CANONICAL: ${{ github.repository == 'trycua/cua' }}
+
+jobs:
+  version:
+    name: resolve version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      publish: ${{ steps.v.outputs.publish }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            libs/cua-cloud-cli/Cargo.toml
+      - name: Validate release tag and version
+        id: v
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ ! -f libs/cua-cloud-cli/Cargo.toml ]; then
+            echo "::error::libs/cua-cloud-cli/Cargo.toml not found at $GITHUB_REF"
+            exit 1
+          fi
+          CARGO_VERSION="$(python3 - <<'PY'
+          import tomllib
+          with open("libs/cua-cloud-cli/Cargo.toml", "rb") as fh:
+              print(tomllib.load(fh)["package"]["version"])
+          PY
+          )"
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/cua-cloud-v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            PUBLISH=true
+          else
+            if [ -n "$INPUT_TAG" ]; then
+              TAG="$INPUT_TAG"
+            elif [[ "$GITHUB_REF" == refs/tags/cua-cloud-v* ]]; then
+              TAG="${GITHUB_REF#refs/tags/}"
+            else
+              TAG="cua-cloud-v${CARGO_VERSION}"
+            fi
+            PUBLISH="$INPUT_PUBLISH"
+          fi
+          if ! [[ "$TAG" =~ ^cua-cloud-v([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::invalid release tag '$TAG' (expected cua-cloud-v<semver>)"
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          # Signed artifacts carry the workflow ref in their Sigstore identity,
+          # and the installers accept only a matching tag ref.
+          if [ "$PUBLISH" = true ] && [ "$GITHUB_REF" != "refs/tags/$TAG" ]; then
+            echo "::error::publishing requires running from refs/tags/$TAG (got $GITHUB_REF)"
+            exit 1
+          fi
+          if [ "$PUBLISH" = true ] && [ "$CARGO_VERSION" != "$VERSION" ]; then
+            echo "::error::Cargo.toml version ($CARGO_VERSION) does not match tag version ($VERSION)"
+            exit 1
+          fi
+          {
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build ${{ matrix.platform }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    container: ${{ matrix.container }}
+    environment: cua-driver-release-signing
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PUBLISH: ${{ needs.version.outputs.publish }}
+      VERSION: ${{ needs.version.outputs.version }}
+      REQUIRE_SIGNING: ${{ needs.version.outputs.publish == 'true' && github.repository == 'trycua/cua' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, container: "debian:11", exe: cua }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, container: "debian:11", exe: cua }
+          - { platform: darwin-arm64, runner: macos-26, target: aarch64-apple-darwin, container: "", exe: cua }
+          - { platform: darwin-x64, runner: macos-26, target: x86_64-apple-darwin, container: "", exe: cua }
+          - { platform: windows-x64, runner: windows-latest, target: x86_64-pc-windows-msvc, container: "", exe: cua.exe }
+          - { platform: windows-arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc, container: "", exe: cua.exe }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install base tooling (debian:11 is bare)
+        if: matrix.container != ''
+        run: |
+          set -euo pipefail
+          mkdir -p /etc/apt/apt.conf.d
+          cat > /etc/apt/apt.conf.d/80-cua-retries <<'EOF'
+          Acquire::Retries "5";
+          Acquire::http::Timeout "30";
+          Acquire::https::Timeout "30";
+          EOF
+          PACKAGES="git ca-certificates curl build-essential pkg-config"
+          apt_retry() {
+            n=0
+            until "$@"; do
+              n=$((n + 1))
+              if [ "$n" -ge 3 ]; then return 1; fi
+              echo "apt step failed (attempt $n of 3); retrying in $((n * 20))s" >&2
+              sleep $((n * 20))
+            done
+          }
+          apt_bootstrap() {
+            apt_retry apt-get -o Dir::Etc::sourceparts=- "$@" update &&
+              apt_retry apt-get -o Dir::Etc::sourceparts=- "$@" install -y --no-install-recommends $PACKAGES
+          }
+          rm -f /etc/apt/sources.list.d/debian.sources
+          cat > /etc/apt/sources.list <<'EOF'
+          deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/20260901T000000Z/ bullseye main
+          deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian/20260901T000000Z/ bullseye-updates main
+          deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://snapshot.debian.org/archive/debian-security/20260901T000000Z/ bullseye-security main
+          EOF
+          if apt_bootstrap; then
+            echo "apt mirror used: snapshot.debian.org 20260901T000000Z"
+          else
+            echo "::warning::snapshot.debian.org failed after retries; falling back to archive.debian.org"
+            rm -rf /var/lib/apt/lists/*
+            cat > /etc/apt/sources.list <<'EOF'
+          deb [check-valid-until=no] http://archive.debian.org/debian bullseye main
+          deb [check-valid-until=no] http://archive.debian.org/debian bullseye-updates main
+          deb [check-valid-until=no] http://archive.debian.org/debian-security bullseye-security main
+          EOF
+            apt_bootstrap
+            echo "apt mirror used: archive.debian.org (snapshot fallback)"
+          fi
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        with:
+          targets: ${{ matrix.target }}
+      - name: Ensure Rust target is installed
+        run: |
+          set -euo pipefail
+          rustup target add --toolchain 1.97.1 "${{ matrix.target }}"
+          rustup target list --toolchain 1.97.1 --installed | grep -Fx "${{ matrix.target }}"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            libs/cua-cloud-cli/target
+          key: rust-cua-cloud-cli-${{ matrix.platform }}-${{ hashFiles('libs/cua-cloud-cli/Cargo.lock', 'libs/cua-cloud-cli/Cargo.toml') }}
+          restore-keys: |
+            rust-cua-cloud-cli-${{ matrix.platform }}-
+      - name: Check the Artifact Signing module (Windows)
+        if: runner.os == 'Windows' && vars.AZURE_CLIENT_ID != ''
+        uses: ./.github/actions/artifact-signing-module
+      - name: Build cua (release)
+        working-directory: libs/cua-cloud-cli
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bin cua --target "${{ matrix.target }}"
+          mkdir -p "dist/${{ matrix.platform }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "dist/${{ matrix.platform }}/"
+      - name: Smoke-check binary version
+        if: matrix.platform != 'darwin-x64'
+        working-directory: libs/cua-cloud-cli
+        run: |
+          set -euo pipefail
+          got="$("dist/${{ matrix.platform }}/${{ matrix.exe }}" --version | tr -d '\r')"
+          echo "reported version: $got"
+          if [ "$PUBLISH" = true ] && [ "$got" != "cua $VERSION" ]; then
+            echo "::error::expected 'cua $VERSION', got '$got'"
+            exit 1
+          fi
+      - name: Developer ID sign and notarize (macOS)
+        if: runner.os == 'macOS'
+        working-directory: libs/cua-cloud-cli/dist/${{ matrix.platform }}
+        env:
+          APPLICATION_CERT_BASE64: ${{ secrets.APPLICATION_CERT_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
+          DEVELOPER_NAME: ${{ secrets.DEVELOPER_NAME }}
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APP_SPECIFIC_PASSWORD: ${{ secrets.APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APPLICATION_CERT_BASE64" ] || [ -z "$CERT_PASSWORD" ] || [ -z "$DEVELOPER_NAME" ] || [ -z "$TEAM_ID" ] || [ -z "$APPLE_ID" ] || [ -z "$APP_SPECIFIC_PASSWORD" ]; then
+            if [ "$REQUIRE_SIGNING" = true ]; then
+              echo "::error::refusing to publish unsigned macOS binary (Developer ID secrets missing)"
+              exit 1
+            fi
+            echo "${{ matrix.platform }}: UNSIGNED (no Developer ID signature, not notarized)" > "$RUNNER_TEMP/signing.txt"
+            echo "::warning::Developer ID secrets are not set; the macOS binary stays unsigned."
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kc_password="$(openssl rand -hex 16)"
+          cleanup_kc() {
+            rm -f "$RUNNER_TEMP/application.p12"
+            if [ -f "$kc" ]; then
+              security delete-keychain "$kc" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_kc EXIT
+          security create-keychain -p "$kc_password" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kc_password" "$kc"
+          printf '%s' "$APPLICATION_CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/application.p12"
+          security import "$RUNNER_TEMP/application.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/application.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_password" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" login.keychain-db
+          identity="Developer ID Application: $DEVELOPER_NAME ($TEAM_ID)"
+          codesign --force --timestamp --options runtime --sign "$identity" --keychain "$kc" \
+            --identifier ai.cua.cloud.cli cua
+          codesign --verify --strict --verbose=2 cua
+          /usr/bin/ditto -c -k cua "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APP_SPECIFIC_PASSWORD" \
+            --wait --timeout 20m | tee "$RUNNER_TEMP/notarize.log"
+          grep -q "status: Accepted" "$RUNNER_TEMP/notarize.log"
+          echo "${{ matrix.platform }}: Developer ID signed and notarized" > "$RUNNER_TEMP/signing.txt"
+      - name: Azure login for Artifact Signing (Windows)
+        if: runner.os == 'Windows' && vars.AZURE_CLIENT_ID != ''
+        uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3.0.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Authenticode-sign the Windows binary
+        if: runner.os == 'Windows' && vars.AZURE_CLIENT_ID != ''
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          # Install the module on every run so a cached copy from another arch cannot skip it.
+          cache-dependencies: 'false'
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          files: |
+            ${{ github.workspace }}\libs\cua-cloud-cli\dist\${{ matrix.platform }}\cua.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Cua Cloud CLI
+          description-url: https://cua.ai
+      - name: Verify Authenticode signature (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: libs/cua-cloud-cli/dist/${{ matrix.platform }}
+        run: |
+          $signature = Get-AuthenticodeSignature -FilePath 'cua.exe'
+          Write-Host "cua.exe: $($signature.Status)"
+          if ($signature.Status -eq 'Valid') {
+            if ($signature.SignerCertificate.Subject -notmatch 'CN="?Cua AI, Inc\."?') {
+              throw "Unexpected Authenticode signer for cua.exe: $($signature.SignerCertificate.Subject)"
+            }
+            $status = '${{ matrix.platform }}: Authenticode signed (Azure Artifact Signing)'
+          } else {
+            if ($env:REQUIRE_SIGNING -eq 'true') {
+              throw "refusing to publish: cua.exe is not Authenticode-signed ($($signature.Status))"
+            }
+            $status = '${{ matrix.platform }}: UNSIGNED (no Authenticode; Azure Artifact Signing vars are not set)'
+          }
+          Set-Content -Path "$env:RUNNER_TEMP/signing.txt" -Value $status
+      - name: Record signing status
+        run: |
+          set -euo pipefail
+          [ -f "$RUNNER_TEMP/signing.txt" ] || echo "${{ matrix.platform }}: no OS code signing on Linux (Sigstore bundle only)" > "$RUNNER_TEMP/signing.txt"
+          mkdir -p "$RUNNER_TEMP/signing"
+          cp "$RUNNER_TEMP/signing.txt" "$RUNNER_TEMP/signing/${{ matrix.platform }}.txt"
+          cat "$RUNNER_TEMP/signing.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: binary-${{ matrix.platform }}
+          path: libs/cua-cloud-cli/dist/${{ matrix.platform }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signing-${{ matrix.platform }}
+          path: ${{ runner.temp }}/signing/${{ matrix.platform }}.txt
+          if-no-files-found: error
+
+  publish:
+    name: publish prerelease
+    needs: [version, build]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+      - uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
+      - name: Package, checksum, sign, and build manifest
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          for platform in darwin-arm64 darwin-x64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
+            dir="dist/binary-$platform"
+            if [[ "$platform" == windows-* ]]; then
+              test -f "$dir/cua.exe"
+              (cd "$dir" && zip -q "$OLDPWD/release/cua-cloud-$VERSION-$platform.zip" cua.exe)
+            else
+              test -f "$dir/cua"
+              chmod 0755 "$dir/cua"
+              tar -czf "release/cua-cloud-$VERSION-$platform.tar.gz" -C "$dir" cua
+            fi
+          done
+          (cd release && sha256sum -- "cua-cloud-$VERSION-"*.tar.gz "cua-cloud-$VERSION-"*.zip | sort -k2 > SHA256SUMS)
+          for f in "release/cua-cloud-$VERSION-"*.tar.gz "release/cua-cloud-$VERSION-"*.zip release/SHA256SUMS; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" >/dev/null
+          done
+          BASE_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          BASE_URL="$BASE_URL" python3 - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts/install")
+          import release_manifest as rm
+
+          version = os.environ["VERSION"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base_url = os.environ["BASE_URL"]
+          release_dir = Path("release")
+
+          artifacts = []
+          for platform in rm.PLATFORMS:
+              if platform.startswith("windows-"):
+                  kind = "zip"
+                  name = f"cua-cloud-{version}-{platform}.zip"
+              else:
+                  kind = "tar.gz"
+                  name = f"cua-cloud-{version}-{platform}.tar.gz"
+              path = release_dir / name
+              if not path.is_file():
+                  raise SystemExit(f"missing release archive: {path}")
+              bundle = release_dir / f"{name}.sigstore.json"
+              if not bundle.is_file():
+                  raise SystemExit(f"missing cosign bundle: {bundle}")
+              artifacts.append(
+                  {
+                      "component": "cloud-cli",
+                      "platform": platform,
+                      "kind": kind,
+                      "version": version,
+                      "name": name,
+                      "url": rm.url_for(base_url, name),
+                      "sha256": rm.sha256(path),
+                      "size": path.stat().st_size,
+                      "cosign_bundle": rm.url_for(base_url, bundle.name),
+                  }
+              )
+
+          artifacts.sort(key=lambda a: (a["component"], a["platform"], a["kind"]))
+          manifest = {
+              "schema": rm.SCHEMA,
+              "repo": repo,
+              "versions": {"cloud-cli": version},
+              "artifacts": artifacts,
+          }
+          (release_dir / "cloud-cli-manifest.json").write_text(
+              rm.render(manifest), encoding="utf-8"
+          )
+          PY
+          cosign sign-blob --yes --bundle release/cloud-cli-manifest.json.sigstore.json \
+            release/cloud-cli-manifest.json >/dev/null
+          ls -la release
+      - name: Publish GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          title="Cua Cloud CLI $VERSION"
+          if [ "$CANONICAL" != true ] || grep -q UNSIGNED dist/signing-*/*.txt; then
+            label="staging"
+            [ "$CANONICAL" = true ] && label="unsigned"
+            unsigned="$(grep -h UNSIGNED dist/signing-*/*.txt | cut -d: -f1 | sort | paste -sd, - | sed 's/,/, /g')"
+            [ -n "$unsigned" ] && label="$label, UNSIGNED: $unsigned"
+            title="Cua Cloud CLI $VERSION ($label)"
+          fi
+          {
+            echo "Preview prerelease of the standalone Cua Cloud CLI for Dedicated macOS environments."
+            echo
+            echo "Signing:"
+            cat dist/signing-*/*.txt | sort | sed 's/^/- /'
+            echo
+            echo "Every archive, SHA256SUMS, and cloud-cli-manifest.json includes a keyless Sigstore bundle (identity: https://github.com/$GITHUB_REPOSITORY/.github/workflows/cd-cua-cloud-cli.yml@$GITHUB_REF)."
+          } > notes.md
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag \
+              --title "$title" --notes-file notes.md
+          fi
+          gh release upload "$TAG" release/* --clobber --repo "$GITHUB_REPOSITORY"
+          flags=(--draft=false --prerelease --latest=false --title "$title" --notes-file notes.md)
+          gh release edit "$TAG" "${flags[@]}" --repo "$GITHUB_REPOSITORY"
+      - name: Update rolling preview feed (cua-cloud-preview-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rolling_tag="cua-cloud-preview-latest"
+          if ! gh release view "$rolling_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$rolling_tag" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false --verify-tag \
+              --title "Cua Cloud CLI preview feed (rolling)" \
+              --notes "Rolling preview manifest (cloud-cli-manifest.json) and installers for the Cua Cloud CLI." || {
+              echo "::error::could not create the rolling $rolling_tag release; push the $rolling_tag tag once, then re-run this job"
+              exit 1
+            }
+          fi
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}", repo):
+              raise SystemExit(f"invalid repository: {repo!r}")
+
+          out_dir = Path("stamped")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          replacements = {
+              "cloud-install.sh": (
+                  'REPO="${CUA_CLOUD_INSTALL_REPO:-trycua/cua}"',
+                  'REPO="${CUA_CLOUD_INSTALL_REPO:-' + repo + '}"',
+              ),
+              "cloud-install.ps1": (
+                  "$Repo = if ($env:CUA_CLOUD_INSTALL_REPO) { $env:CUA_CLOUD_INSTALL_REPO } else { 'trycua/cua' }",
+                  "$Repo = if ($env:CUA_CLOUD_INSTALL_REPO) { $env:CUA_CLOUD_INSTALL_REPO } else { '" + repo + "' }",
+              ),
+          }
+          for name, (old, new) in replacements.items():
+              src = Path("scripts/install") / name
+              text = src.read_text(encoding="utf-8")
+              if text.count(old) != 1:
+                  raise SystemExit(f"{src}: expected exactly one default repository line")
+              dest = out_dir / name
+              with open(dest, "w", encoding="utf-8", newline="") as fh:
+                  fh.write(text.replace(old, new))
+              dest.chmod(src.stat().st_mode)
+          PY
+          gh release upload "$rolling_tag" \
+            release/cloud-cli-manifest.json \
+            release/cloud-cli-manifest.json.sigstore.json \
+            stamped/cloud-install.sh \
+            stamped/cloud-install.ps1 \
+            --clobber --repo "$GITHUB_REPOSITORY"
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        if: always() && github.repository == 'trycua/cua'
+        with:
+          path: latest-guard
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Keep Latest on Cua Spaces
+        if: always() && github.repository == 'trycua/cua'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 latest-guard/.github/scripts/pin_latest_release.py

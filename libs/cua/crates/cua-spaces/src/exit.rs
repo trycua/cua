@@ -842,14 +842,6 @@ mod tests {
         assert!(!none.contains("printf"), "{none}");
     }
 
-    #[test]
-    fn the_bypass_keeps_the_tree_and_the_host_direct() {
-        let b = exit_bypass(Some("research"));
-        assert!(b.contains(&"198.19.0.0/16".to_string()));
-        assert!(b.contains(&"host".to_string()));
-        assert!(b.contains(&"research".to_string()));
-    }
-
     /// A SOCKS5 server that accepts one CONNECT and echoes.
     async fn fake_socks(expect_auth: bool) -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

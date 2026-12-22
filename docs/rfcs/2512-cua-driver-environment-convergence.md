@@ -325,7 +325,7 @@ Cua Driver owns:
 - desktop and window capture semantics;
 - accessibility and browser targeting where supported;
 - mouse, keyboard, text, scroll, hotkey, and related actions;
-- sessions and capture-scope policy;
+- sessions and per-call capture targets;
 - permission diagnostics;
 - error normalization;
 - operation cancellation and deadlines;
@@ -800,7 +800,7 @@ make an old Driver handle silently control a new environment.
 Driver sessions retain the semantics established by the typed Driver contract:
 
 - explicit start and end;
-- capture scope selected per session;
+- window or desktop targets selected per call;
 - recordings and session resources cleaned on end;
 - idempotent end;
 - automatic best-effort end when a Driver closes; and
@@ -845,7 +845,7 @@ The connection handshake reports:
 - Driver SDK and native runtime versions;
 - platform and interactive-session state;
 - supported typed operations;
-- supported capture scopes and delivery modes;
+- supported action targets and delivery modes;
 - optional features such as accessibility or browser targeting;
 - maximum request and response sizes; and
 - relevant non-sensitive permission readiness.
@@ -1228,7 +1228,7 @@ The scenario must verify:
 
 - connection and capability negotiation;
 - session start and end;
-- capture scope;
+- per-call window and desktop targeting;
 - desktop state and screenshot;
 - click and pointer movement;
 - text entry;

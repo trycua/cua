@@ -54,13 +54,17 @@ const driver = process.env.CUA_DRIVER_BINARY && resolve(process.env.CUA_DRIVER_B
 assert(driver, 'CUA_DRIVER_BINARY must name the source-built candidate');
 const args = process.env.CUA_DRIVER_MCP_ARGS
   ? JSON.parse(process.env.CUA_DRIVER_MCP_ARGS)
-  : ['mcp', '--direct'];
+  : ['mcp', '--direct', '--legacy-mcp'];
 assert(Array.isArray(args) && args.every((arg) => typeof arg === 'string'));
 // An externally managed proxy must name its isolated socket explicitly.
 assert(
   args.includes('--direct') || args.includes('--socket'),
   'use --direct or an explicit isolated --socket'
 );
+// A direct runtime packs the registry into apps, computer and routers
+// unless --legacy-mcp selects the registry itself.
+const packed = args.includes('--direct') && !args.includes('--legacy-mcp');
+const PREVIEW = 'cua://live/preview';
 const state = await mkdtemp(join(tmpdir(), 'cua-modern-mcp-'));
 const env = {};
 for (const name of [
@@ -197,10 +201,21 @@ try {
   assert(discovery.supportedVersions.includes(VERSION));
   assert.deepEqual(discovery.capabilities.extensions['io.modelcontextprotocol/skills'], {});
   const { tools } = await client.listTools();
-  assert(tools.some((tool) => tool.name === 'get_config'));
-  const config = await client.callTool({ name: 'get_config', arguments: {} });
-  assert.notEqual(config.isError, true, 'read-only get_config failed');
-  assert(config.content.length > 0);
+  if (packed) {
+    assert.deepEqual(
+      tools.slice(0, 2).map((tool) => tool.name),
+      ['apps', 'computer']
+    );
+    // Nothing is selected, so computer refuses without touching the desktop.
+    const unselected = await client.callTool({ name: 'computer', arguments: {} });
+    assert.equal(unselected.isError, true);
+    assert.equal(unselected.content[0].text, 'No app selected. Use apps to select an app.');
+  } else {
+    assert(tools.some((tool) => tool.name === 'get_config'));
+    const config = await client.callTool({ name: 'get_config', arguments: {} });
+    assert.notEqual(config.isError, true, 'read-only get_config failed');
+    assert(config.content.length > 0);
+  }
 
   const catalog = await client.request({ method: 'skills/list', params: {} }, ResultSchema);
   assert.equal(catalog.skills.length, 1);
@@ -214,8 +229,13 @@ try {
   assert.deepEqual(fetched.skill, skill);
   const resources = await client.listResources();
   assert.deepEqual(
-    resources.resources.map((item) => item.uri).sort(),
+    resources.resources.map((item) => item.uri).filter((uri) => uri !== PREVIEW).sort(),
     expectedFiles.map((name) => `skill://cua-driver/${name}`)
+  );
+  assert.equal(
+    resources.resources.some((item) => item.uri === PREVIEW),
+    packed,
+    'only the packed surface lists the live preview'
   );
   assert.deepEqual(
     skill.resources.map((item) => item.uri).sort(),

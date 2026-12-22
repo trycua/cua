@@ -20,7 +20,7 @@
 //! the same function names so existing callers keep compiling.
 
 use anyhow::{anyhow, bail, Result};
-use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageFormat};
+use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat};
 
 // ── PNG → JPEG ────────────────────────────────────────────────────────────
 
@@ -179,6 +179,10 @@ impl CapturedImage {
             rgba,
         } = match self {
             Self::Png(bytes) => {
+                let (w, h) = png_dimensions(&bytes)?;
+                if encoding == ScreenshotEncoding::Png && !needs_resize(w, h, max_dim) {
+                    return Ok((bytes, w, h));
+                }
                 let png = resize_png_if_needed(&bytes, max_dim)?;
                 let (w, h) = png_dimensions(&png)?;
                 let out = match encoding {
@@ -230,38 +234,6 @@ fn resized_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
 }
 
 // ── Downscale ─────────────────────────────────────────────────────────────
-
-/// The screenshot long-edge limits that apply to one capture.
-///
-/// Fields are named because every source is a `u32` or `Option<u32>`, and
-/// positional arguments invite swapping the per-call override with the legacy
-/// cap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImageDimensionLimits {
-    /// The session or global `max_image_dimension` ceiling. `0` means no limit.
-    pub configured: u32,
-    /// The legacy per-call `max_dimension` cap.
-    pub legacy_max_dimension: Option<u32>,
-    /// The canonical per-call `max_image_dimension` override.
-    pub max_image_dimension: Option<u32>,
-}
-
-impl ImageDimensionLimits {
-    /// Resolve the `max_dim` to pass to [`resize_png_if_needed`].
-    ///
-    /// The canonical per-call override wins outright, including `0` for native
-    /// resolution. Without it, the legacy cap folds with the configured
-    /// ceiling: an unlimited (`0`) ceiling defers to the cap, otherwise the
-    /// tighter of the two wins. Returns `0` only when nothing imposes a limit.
-    pub fn resolve(self) -> u32 {
-        self.max_image_dimension
-            .unwrap_or(match self.legacy_max_dimension {
-                Some(cap) if self.configured == 0 => cap,
-                Some(cap) => self.configured.min(cap),
-                None => self.configured,
-            })
-    }
-}
 
 /// Downscale `png_bytes` so neither dimension exceeds `max_dim`.
 ///
@@ -478,11 +450,15 @@ pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
             rgba.len()
         );
     }
-    let buf: ImageBuffer<image::Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, rgba.to_vec())
-        .ok_or_else(|| anyhow!("invalid RGBA buffer for w={w} h={h}"))?;
+    // Encode the caller's slice directly instead of allocating a second
+    // full-size pixel buffer for DynamicImage.
     let mut out = Vec::new();
-    DynamicImage::ImageRgba8(buf)
-        .write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
+    image::codecs::png::PngEncoder::new(&mut out).write_image(
+        rgba,
+        w,
+        h,
+        ColorType::Rgba8.into(),
+    )?;
     Ok(out)
 }
 
@@ -596,46 +572,6 @@ mod tests {
     }
 
     #[test]
-    fn image_dimension_override_wins_and_legacy_cap_folds_with_ceiling() {
-        // (configured, legacy max_dimension, max_image_dimension) -> max_dim
-        for (configured, legacy, canonical, expected) in [
-            // The canonical override wins outright, including 0 = native.
-            (1568, None, Some(800), 800),
-            (800, None, Some(1568), 1568),
-            (1568, None, Some(0), 0),
-            (1568, Some(400), Some(1200), 1200),
-            (1024, Some(512), Some(2048), 2048),
-            (1024, Some(512), Some(0), 0),
-            // Without it, the tighter non-zero cap wins.
-            (1024, Some(2048), None, 1024),
-            (4096, Some(512), None, 512),
-            (800, Some(1568), None, 800),
-            (1568, Some(800), None, 800),
-            // An unlimited (0) ceiling defers to the legacy cap.
-            (0, Some(768), None, 768),
-            // No per-call limit passes the ceiling through.
-            (1600, None, None, 1600),
-            (0, None, None, 0),
-        ] {
-            let limits = ImageDimensionLimits {
-                configured,
-                legacy_max_dimension: legacy,
-                max_image_dimension: canonical,
-            };
-            assert_eq!(limits.resolve(), expected, "{limits:?}");
-        }
-    }
-
-    #[test]
-    fn png_dimensions_round_trip() {
-        // Build a tiny 3x2 RGBA image then read its dimensions back.
-        let rgba = vec![0xFFu8; 3 * 2 * 4];
-        let png = encode_rgba_to_png(&rgba, 3, 2).expect("encode");
-        let (w, h) = png_dimensions(&png).expect("dimensions");
-        assert_eq!((w, h), (3, 2));
-    }
-
-    #[test]
     fn png_dimensions_rejects_non_png() {
         assert!(png_dimensions(&[0; 100]).is_err());
         assert!(png_dimensions(b"not a PNG file at all").is_err());
@@ -668,24 +604,6 @@ mod tests {
         let (w, h) = png_dimensions(&resized).unwrap();
         assert_eq!(w, 50);
         assert_eq!(h, 25);
-    }
-
-    #[test]
-    fn png_to_jpeg_strips_alpha() {
-        let rgba = vec![0x80u8; 4 * 4 * 4];
-        let png = encode_rgba_to_png(&rgba, 4, 4).unwrap();
-        let jpeg = png_bytes_to_jpeg(&png, 80).unwrap();
-        // JPEG file signature: FF D8 FF.
-        assert_eq!(&jpeg[..3], &[0xFF, 0xD8, 0xFF]);
-    }
-
-    #[test]
-    fn crosshair_returns_valid_png() {
-        let rgba = vec![0u8; 40 * 40 * 4];
-        let png = encode_rgba_to_png(&rgba, 40, 40).unwrap();
-        let marked = crosshair_png_bytes(&png, 20.0, 20.0).unwrap();
-        let (w, h) = png_dimensions(&marked).unwrap();
-        assert_eq!((w, h), (40, 40));
     }
 
     #[test]

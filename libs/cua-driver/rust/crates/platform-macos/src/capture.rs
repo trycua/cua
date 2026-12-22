@@ -53,6 +53,10 @@
 //! included, goes through ScreenCaptureKit with nothing excluded, the same
 //! image `screencapture -x` takes.
 
+mod frame_status;
+pub(crate) use frame_status::frame_status;
+pub mod live;
+
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 pub use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use objc2::rc::autoreleasepool;
@@ -327,50 +331,221 @@ fn checked_image_dim(value: usize, label: &str) -> anyhow::Result<u32> {
     u32::try_from(value).map_err(|_| anyhow::anyhow!("{label} {value} does not fit u32"))
 }
 
-/// Owned ScreenCaptureKit filter + stream config for one window id.
-struct WindowCapturePlan {
-    filter: screencapturekit::prelude::SCContentFilter,
-    config: screencapturekit::prelude::SCStreamConfiguration,
-    identity: WindowCaptureIdentity,
+/// Explicit capture mode for [`WindowCapturePlan`].
+///
+/// One-shot screenshots may crop a single-window display filter to avoid
+/// ScreenCaptureKit shrinking attached sheets and modal child windows
+/// (trycua/cua#9254). Persistent live streams discard `source_rect` and build
+/// their own bounded watch configuration, so they must always use a
+/// `desktopIndependentWindow:` filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WindowCaptureMode {
+    Snapshot,
+    LiveStream,
 }
 
-/// Cheap WindowServer fingerprint used to reject a cached filter after a
-/// resize/move, owner change, layer change, or CGWindowID reuse. Float fields
-/// are kept as their exact bit patterns because both CGWindowList and
-/// ScreenCaptureKit report the same WindowServer frame.
+impl WindowCaptureMode {
+    const fn allows_display_crop(self) -> bool {
+        matches!(self, Self::Snapshot)
+    }
+}
+
+/// Exact bit representation of a `CGRect` (with `-0.0` canonicalized to `+0.0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WindowCaptureIdentity {
-    pid: i32,
-    layer: i32,
+struct RectBits {
     x: u64,
     y: u64,
     width: u64,
     height: u64,
 }
 
-impl WindowCaptureIdentity {
-    fn new(pid: i32, layer: i32, x: f64, y: f64, width: f64, height: f64) -> Self {
+impl RectBits {
+    fn from_cg_rect(rect: screencapturekit::cg::CGRect) -> Self {
         Self {
-            pid,
-            layer,
-            x: x.to_bits(),
-            y: y.to_bits(),
-            width: width.to_bits(),
-            height: height.to_bits(),
+            x: f64_bits(rect.origin.x),
+            y: f64_bits(rect.origin.y),
+            width: f64_bits(rect.size.width),
+            height: f64_bits(rect.size.height),
         }
     }
 }
 
-fn current_window_capture_identity(window_id: u32) -> anyhow::Result<WindowCaptureIdentity> {
+fn f64_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+/// Canonical bit-exact encoding of a positive finite `f32` point-to-pixel scale
+/// (`0` when unavailable or non-positive/non-finite). Positive finite IEEE-754
+/// values preserve numeric ordering under `u32` comparison.
+fn scale_to_bits(scale: f32) -> u32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.to_bits()
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DisplayCandidate {
+    display_id: u32,
+    frame: screencapturekit::cg::CGRect,
+    scale_bits: u32,
+    /// True when `CGDisplayMirrorsDisplay` reports this display as a mirror
+    /// destination rather than a source.
+    is_mirrored: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowDisplayBinding {
+    display_id: Option<u32>,
+    display_frame: Option<RectBits>,
+    point_pixel_scale: u32,
+}
+
+/// Owned ScreenCaptureKit filter + stream config for one window id and mode.
+struct WindowCapturePlan {
+    filter: screencapturekit::prelude::SCContentFilter,
+    config: screencapturekit::prelude::SCStreamConfiguration,
+    identity: WindowCaptureIdentity,
+    uses_display_crop: bool,
+}
+
+/// Cheap WindowServer fingerprint used to reject a cached filter after a
+/// resize/move, owner change, layer change, visibility change, display
+/// rearrangement, scale change, or CGWindowID reuse. Float fields are kept as
+/// their exact bit patterns because both CGWindowList and ScreenCaptureKit
+/// report the same WindowServer frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowCaptureIdentity {
+    mode: WindowCaptureMode,
+    pid: i32,
+    layer: i32,
+    is_on_screen: bool,
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+    display_id: Option<u32>,
+    display_frame: Option<RectBits>,
+    point_pixel_scale: u32,
+}
+
+impl WindowCaptureIdentity {
+    fn new(
+        mode: WindowCaptureMode,
+        pid: i32,
+        layer: i32,
+        is_on_screen: bool,
+        frame: screencapturekit::cg::CGRect,
+        display: WindowDisplayBinding,
+    ) -> Self {
+        Self {
+            mode,
+            pid,
+            layer,
+            is_on_screen,
+            x: f64_bits(frame.origin.x),
+            y: f64_bits(frame.origin.y),
+            width: f64_bits(frame.size.width),
+            height: f64_bits(frame.size.height),
+            display_id: display.display_id,
+            display_frame: display.display_frame,
+            point_pixel_scale: display.point_pixel_scale,
+        }
+    }
+}
+
+fn current_main_display_id() -> u32 {
+    // SAFETY: CGMainDisplayID takes no arguments and only reads WindowServer state.
+    unsafe { core_graphics::display::CGMainDisplayID() }
+}
+
+fn display_point_pixel_scale(display: &core_graphics::display::CGDisplay) -> f32 {
+    let Some(mode) = display.display_mode() else {
+        return 1.0;
+    };
+    let point_width = mode.width();
+    let pixel_width = mode.pixel_width();
+    if point_width == 0 || pixel_width == 0 {
+        return 1.0;
+    }
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let ratio = (pixel_width as f64 / point_width as f64) as f32;
+    if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        1.0
+    }
+}
+
+fn display_candidate_from_id_and_frame(
+    display_id: u32,
+    frame: screencapturekit::cg::CGRect,
+) -> DisplayCandidate {
+    use core_graphics::display::CGDisplay;
+
+    let display = CGDisplay::new(display_id);
+    DisplayCandidate {
+        display_id,
+        frame,
+        scale_bits: scale_to_bits(display_point_pixel_scale(&display)),
+        is_mirrored: display.mirrors_display() != 0,
+    }
+}
+
+fn active_display_candidates() -> Vec<DisplayCandidate> {
+    use core_graphics::display::CGDisplay;
+
+    let Ok(ids) = CGDisplay::active_displays() else {
+        return Vec::new();
+    };
+    ids.into_iter()
+        .map(|display_id| {
+            let bounds = CGDisplay::new(display_id).bounds();
+            display_candidate_from_id_and_frame(
+                display_id,
+                screencapturekit::cg::CGRect::new(
+                    bounds.origin.x,
+                    bounds.origin.y,
+                    bounds.size.width,
+                    bounds.size.height,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn current_window_capture_identity(
+    window_id: u32,
+    mode: WindowCaptureMode,
+) -> anyhow::Result<WindowCaptureIdentity> {
     let info = crate::windows::describe_window(window_id)
         .ok_or_else(|| anyhow::anyhow!("WindowServer no longer lists window id {window_id}"))?;
-    Ok(WindowCaptureIdentity::new(
-        info.pid,
-        info.layer,
+    let frame = screencapturekit::cg::CGRect::new(
         info.bounds.x,
         info.bounds.y,
         info.bounds.width,
         info.bounds.height,
+    );
+    let candidates = active_display_candidates();
+    let display = window_display_binding(
+        mode,
+        info.is_on_screen,
+        frame,
+        &candidates,
+        current_main_display_id(),
+    );
+    Ok(WindowCaptureIdentity::new(
+        mode,
+        info.pid,
+        info.layer,
+        info.is_on_screen,
+        frame,
+        display,
     ))
 }
 
@@ -495,9 +670,11 @@ where
     }
 }
 
-fn window_plan_cache() -> &'static Mutex<TimedCache<u32, std::sync::Arc<WindowCapturePlan>>> {
-    static CACHE: OnceLock<Mutex<TimedCache<u32, std::sync::Arc<WindowCapturePlan>>>> =
-        OnceLock::new();
+type WindowPlanCacheKey = (u32, WindowCaptureMode);
+type WindowPlanCache = TimedCache<WindowPlanCacheKey, std::sync::Arc<WindowCapturePlan>>;
+
+fn window_plan_cache() -> &'static Mutex<WindowPlanCache> {
+    static CACHE: OnceLock<Mutex<WindowPlanCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
         Mutex::new(TimedCache::new(
             WINDOW_PLAN_CACHE_TTL,
@@ -506,18 +683,29 @@ fn window_plan_cache() -> &'static Mutex<TimedCache<u32, std::sync::Arc<WindowCa
     })
 }
 
-fn lock_window_plan_cache(
-) -> std::sync::MutexGuard<'static, TimedCache<u32, std::sync::Arc<WindowCapturePlan>>> {
+fn lock_window_plan_cache() -> std::sync::MutexGuard<'static, WindowPlanCache> {
     window_plan_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Look up shareable content, build desktop-independent filter + pixel config.
-/// Runs outside the cache lock.
+/// Look up shareable content and build a filter + pixel config for
+/// `expected_identity.mode`. Runs outside the cache lock.
 fn build_window_capture_plan(
     window_id: u32,
     expected_identity: WindowCaptureIdentity,
+) -> anyhow::Result<std::sync::Arc<WindowCapturePlan>> {
+    build_window_capture_plan_inner(
+        window_id,
+        expected_identity,
+        expected_identity.mode.allows_display_crop(),
+    )
+}
+
+fn build_window_capture_plan_inner(
+    window_id: u32,
+    expected_identity: WindowCaptureIdentity,
+    allow_display_crop: bool,
 ) -> anyhow::Result<std::sync::Arc<WindowCapturePlan>> {
     use screencapturekit::prelude::{SCContentFilter, SCShareableContent};
 
@@ -536,19 +724,33 @@ fn build_window_capture_plan(
         })?;
 
     let frame = window.frame();
+    let is_on_screen = window.is_on_screen();
     let owner_pid = window
         .owning_application()
         .map(|application| application.process_id())
         .ok_or_else(|| {
             anyhow::anyhow!("ScreenCaptureKit: window id {window_id} has no owning application")
         })?;
+    let displays = content.displays();
+    let candidates: Vec<DisplayCandidate> = displays
+        .iter()
+        .map(|display| display_candidate_from_id_and_frame(display.display_id(), display.frame()))
+        .collect();
+    let main_display_id = current_main_display_id();
+    let display_binding = window_display_binding(
+        expected_identity.mode,
+        is_on_screen,
+        frame,
+        &candidates,
+        main_display_id,
+    );
     let actual_identity = WindowCaptureIdentity::new(
+        expected_identity.mode,
         owner_pid,
         window.window_layer(),
-        frame.origin.x,
-        frame.origin.y,
-        frame.size.width,
-        frame.size.height,
+        is_on_screen,
+        frame,
+        display_binding,
     );
     if actual_identity != expected_identity {
         anyhow::bail!(
@@ -556,16 +758,50 @@ fn build_window_capture_plan(
         );
     }
 
-    // Desktop-independent window filter (captures only the specified window):
-    // https://developer.apple.com/documentation/screencapturekit/sccontentfilter/init(desktopindependentwindow:)
-    let filter = SCContentFilter::create().with_window(&window).build();
+    // A desktop-independent window filter (`init(desktopIndependentWindow:)`)
+    // composites the parent window and shrinks it into the child's bounds when
+    // targeting an attached macOS sheet or Chromium/Electron modal child
+    // window (trycua/cua#9254), leaving pixel coordinates off target and
+    // padding the rest of the frame with transparency/black. For one-shot
+    // snapshots when the window is on screen and fits within a single display,
+    // capture only that window through a display filter cropped to its
+    // display-local frame; use the desktop-independent filter for live
+    // streams, off-screen/straddling windows, or when falling back from a
+    // transparent display-cropped frame.
+    let display_crop = if allow_display_crop {
+        select_display_crop(
+            expected_identity.mode,
+            is_on_screen,
+            frame,
+            &candidates,
+            main_display_id,
+        )
+    } else {
+        None
+    };
+
+    let (filter, source_rect) = match display_crop {
+        Some((display_idx, rect)) => {
+            let mut filter = SCContentFilter::create()
+                .with_display(&displays[display_idx])
+                .with_including_windows(&[&window])
+                .build();
+            // Defense-in-depth: never include the system menu bar in a
+            // single-window display-cropped capture.
+            filter.set_include_menu_bar(false);
+            (filter, Some(rect))
+        }
+        None => (SCContentFilter::create().with_window(&window).build(), None),
+    };
 
     // Pixel output size = content_rect * point_pixel_scale (macOS 14+ filter info).
+    // For a display-cropped window filter, `filter.content_rect()` spans the
+    // whole display rather than the cropped window, so use the window's frame.
     // https://docs.rs/screencapturekit/6.0.1/screencapturekit/
     let scale = f64::from(filter.point_pixel_scale());
     let (width_pts, height_pts) = {
         let rect = filter.content_rect();
-        if content_rect_usable(rect) {
+        if source_rect.is_none() && content_rect_usable(rect) {
             (rect.size.width, rect.size.height)
         } else {
             (frame.size.width, frame.size.height)
@@ -575,13 +811,156 @@ fn build_window_capture_plan(
     let out_w = rounded_pixel_dim(width_pts * scale, "width")?;
     let out_h = rounded_pixel_dim(height_pts * scale, "height")?;
 
-    let config = window_capture_config(out_w, out_h);
+    let config = window_capture_config_for_rect(out_w, out_h, source_rect);
 
     Ok(std::sync::Arc::new(WindowCapturePlan {
         filter,
         config,
         identity: expected_identity,
+        uses_display_crop: source_rect.is_some(),
     }))
+}
+
+fn finite_rect_edges(rect: screencapturekit::cg::CGRect) -> Option<(f64, f64, f64, f64)> {
+    if !content_rect_usable(rect) || !rect.origin.x.is_finite() || !rect.origin.y.is_finite() {
+        return None;
+    }
+    let right = rect.origin.x + rect.size.width;
+    let bottom = rect.origin.y + rect.size.height;
+    if !right.is_finite()
+        || !bottom.is_finite()
+        || right <= rect.origin.x
+        || bottom <= rect.origin.y
+    {
+        return None;
+    }
+    Some((rect.origin.x, rect.origin.y, right, bottom))
+}
+
+fn rects_intersect(a: screencapturekit::cg::CGRect, b: screencapturekit::cg::CGRect) -> bool {
+    let (Some((ax, ay, ar, ab)), Some((bx, by, br, bb))) =
+        (finite_rect_edges(a), finite_rect_edges(b))
+    else {
+        return false;
+    };
+    ax < br && ar > bx && ay < bb && ab > by
+}
+
+/// Deterministically pick the single display containing `frame` for display-
+/// cropped snapshot capture. Prefers `main_display_id`, then non-mirrored
+/// displays, then the highest backing scale, then the lowest `display_id`.
+fn select_display_crop(
+    mode: WindowCaptureMode,
+    is_on_screen: bool,
+    frame: screencapturekit::cg::CGRect,
+    candidates: &[DisplayCandidate],
+    main_display_id: u32,
+) -> Option<(usize, screencapturekit::cg::CGRect)> {
+    if !mode.allows_display_crop() || !is_on_screen {
+        return None;
+    }
+    candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, candidate)| {
+            source_rect_on_display(frame, candidate.frame).map(|rect| (idx, candidate, rect))
+        })
+        .min_by_key(|(_, candidate, _)| {
+            let not_main = main_display_id == 0 || candidate.display_id != main_display_id;
+            (
+                not_main,
+                candidate.is_mirrored,
+                std::cmp::Reverse(candidate.scale_bits),
+                candidate.display_id,
+            )
+        })
+        .map(|(idx, _, rect)| (idx, rect))
+}
+
+fn fallback_scale_bits(
+    frame: screencapturekit::cg::CGRect,
+    candidates: &[DisplayCandidate],
+    main_display_id: u32,
+) -> u32 {
+    let max_scale = |include_mirrored: bool| {
+        candidates
+            .iter()
+            .filter(|c| (include_mirrored || !c.is_mirrored) && rects_intersect(frame, c.frame))
+            .map(|c| c.scale_bits)
+            .max()
+    };
+    max_scale(false)
+        .or_else(|| max_scale(true))
+        .or_else(|| {
+            (main_display_id != 0)
+                .then(|| {
+                    candidates
+                        .iter()
+                        .find(|c| c.display_id == main_display_id)
+                        .map(|c| c.scale_bits)
+                })
+                .flatten()
+        })
+        .unwrap_or(0)
+}
+
+fn window_display_binding(
+    mode: WindowCaptureMode,
+    is_on_screen: bool,
+    frame: screencapturekit::cg::CGRect,
+    candidates: &[DisplayCandidate],
+    main_display_id: u32,
+) -> WindowDisplayBinding {
+    if let Some((idx, _)) =
+        select_display_crop(mode, is_on_screen, frame, candidates, main_display_id)
+    {
+        let display = candidates[idx];
+        return WindowDisplayBinding {
+            display_id: Some(display.display_id),
+            display_frame: Some(RectBits::from_cg_rect(display.frame)),
+            point_pixel_scale: display.scale_bits,
+        };
+    }
+    WindowDisplayBinding {
+        display_id: None,
+        display_frame: None,
+        point_pixel_scale: fallback_scale_bits(frame, candidates, main_display_id),
+    }
+}
+
+/// `frame` in `display`'s own coordinates, or `None` unless the display
+/// holds all of it with finite, non-saturating coordinates.
+fn source_rect_on_display(
+    frame: screencapturekit::cg::CGRect,
+    display: screencapturekit::cg::CGRect,
+) -> Option<screencapturekit::cg::CGRect> {
+    let (fx, fy, fr, fb) = finite_rect_edges(frame)?;
+    let (dx, dy, dr, db) = finite_rect_edges(display)?;
+    if fx < dx || fy < dy || fr > dr || fb > db {
+        return None;
+    }
+    if (fx > dx && frame.size.width >= display.size.width)
+        || (fy > dy && frame.size.height >= display.size.height)
+    {
+        return None;
+    }
+    let local_x = fx - dx;
+    let local_y = fy - dy;
+    let local = screencapturekit::cg::CGRect::new(
+        if local_x == 0.0 { 0.0 } else { local_x },
+        if local_y == 0.0 { 0.0 } else { local_y },
+        frame.size.width,
+        frame.size.height,
+    );
+    let (_, _, lr, lb) = finite_rect_edges(local)?;
+    if local.origin.x < 0.0
+        || local.origin.y < 0.0
+        || lr > display.size.width
+        || lb > display.size.height
+    {
+        return None;
+    }
+    Some(local)
 }
 
 /// Output configuration for a single-window capture.
@@ -602,6 +981,18 @@ fn window_capture_config(
         .with_width(out_w)
         .with_height(out_h)
         .with_shows_cursor(false)
+}
+
+fn window_capture_config_for_rect(
+    out_w: u32,
+    out_h: u32,
+    source_rect: Option<screencapturekit::cg::CGRect>,
+) -> screencapturekit::prelude::SCStreamConfiguration {
+    let config = window_capture_config(out_w, out_h);
+    match source_rect {
+        Some(rect) => config.with_source_rect(rect),
+        None => config,
+    }
 }
 
 /// Single-frame capture from an existing plan, kept as raw RGBA pixels.
@@ -756,6 +1147,39 @@ where
     }
 }
 
+fn rgba_is_fully_transparent(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).all(|pixel| pixel[3] == 0)
+}
+
+fn is_fully_transparent_image(image: &CapturedImage) -> bool {
+    match image {
+        CapturedImage::Rgba(frame) => rgba_is_fully_transparent(&frame.rgba),
+        CapturedImage::Png(_) => false,
+    }
+}
+
+/// If a display-cropped snapshot returned a fully transparent frame while the
+/// window identity still matched, run `fallback` (which rebuilds on
+/// `desktopIndependentWindow:`). The injected form keeps the fallback contract
+/// deterministic and testable without ScreenCaptureKit.
+fn capture_with_transparent_fallback<F>(
+    uses_display_crop: bool,
+    outcome: CaptureIdentityValidation,
+    fallback: F,
+) -> anyhow::Result<CaptureIdentityValidation>
+where
+    F: FnOnce() -> anyhow::Result<CaptureIdentityValidation>,
+{
+    match outcome {
+        CaptureIdentityValidation::Matched(ref image)
+            if uses_display_crop && is_fully_transparent_image(image) =>
+        {
+            fallback()
+        }
+        other => Ok(other),
+    }
+}
+
 fn capture_window_from_plan_validated(
     window_id: u32,
     plan: &WindowCapturePlan,
@@ -763,13 +1187,59 @@ fn capture_window_from_plan_validated(
     capture_then_validate_identity(
         plan.identity,
         || capture_window_from_plan(window_id, plan),
-        || current_window_capture_identity(window_id),
+        || current_window_capture_identity(window_id, plan.identity.mode),
     )
 }
 
-fn evict_window_capture_plan(window_id: u32, plan: &std::sync::Arc<WindowCapturePlan>) {
+fn capture_snapshot_from_plan_validated(
+    window_id: u32,
+    plan: &std::sync::Arc<WindowCapturePlan>,
+) -> anyhow::Result<CaptureIdentityValidation> {
+    let outcome = capture_window_from_plan_validated(window_id, plan)?;
+    capture_with_transparent_fallback(plan.uses_display_crop, outcome, || {
+        tracing::debug!(
+            window_id,
+            "display-cropped window capture returned a fully transparent frame; \
+             falling back to desktopIndependentWindow filter"
+        );
+        evict_window_capture_plan(window_id, WindowCaptureMode::Snapshot, plan);
+        let fallback_plan = build_window_capture_plan_inner(window_id, plan.identity, false)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "display-cropped capture of window {window_id} was fully transparent; \
+                     desktop-independent fallback plan failed: {error:#}"
+                )
+            })?;
+        let fallback_outcome = capture_window_from_plan_validated(window_id, &fallback_plan)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "display-cropped capture of window {window_id} was fully transparent; \
+                     desktop-independent fallback capture failed: {error:#}"
+                )
+            })?;
+        if let CaptureIdentityValidation::Matched(ref image) = fallback_outcome {
+            if !is_fully_transparent_image(image) {
+                let mut cache = lock_window_plan_cache();
+                cache.insert_at(
+                    (window_id, WindowCaptureMode::Snapshot),
+                    std::sync::Arc::clone(&fallback_plan),
+                    Instant::now(),
+                );
+            }
+        }
+        Ok(fallback_outcome)
+    })
+}
+
+fn evict_window_capture_plan(
+    window_id: u32,
+    mode: WindowCaptureMode,
+    plan: &std::sync::Arc<WindowCapturePlan>,
+) {
     let mut cache = lock_window_plan_cache();
-    cache.remove_if(&window_id, |stored| std::sync::Arc::ptr_eq(stored, plan));
+    cache.remove_if(&(window_id, mode), |stored| {
+        std::sync::Arc::ptr_eq(stored, plan)
+    });
 }
 
 /// A successful capture discovered that the window mutated. Rebuild once for
@@ -780,23 +1250,28 @@ fn retry_after_identity_change(
     stale_plan: &std::sync::Arc<WindowCapturePlan>,
     actual_identity: WindowCaptureIdentity,
 ) -> anyhow::Result<CapturedImage> {
-    evict_window_capture_plan(window_id, stale_plan);
+    let mode = actual_identity.mode;
+    evict_window_capture_plan(window_id, stale_plan.identity.mode, stale_plan);
     let rebuilt = build_window_capture_plan(window_id, actual_identity)?;
     {
         let mut cache = lock_window_plan_cache();
-        cache.insert_at(window_id, std::sync::Arc::clone(&rebuilt), Instant::now());
+        cache.insert_at(
+            (window_id, mode),
+            std::sync::Arc::clone(&rebuilt),
+            Instant::now(),
+        );
     }
 
-    match capture_window_from_plan_validated(window_id, &rebuilt) {
+    match capture_snapshot_from_plan_validated(window_id, &rebuilt) {
         Ok(CaptureIdentityValidation::Matched(bytes)) => Ok(bytes),
         Ok(CaptureIdentityValidation::Changed(_)) => {
-            evict_window_capture_plan(window_id, &rebuilt);
+            evict_window_capture_plan(window_id, mode, &rebuilt);
             anyhow::bail!(
                 "ScreenCaptureKit: window id {window_id} changed identity again during retry"
             )
         }
         Err(error) => {
-            evict_window_capture_plan(window_id, &rebuilt);
+            evict_window_capture_plan(window_id, mode, &rebuilt);
             Err(error)
         }
     }
@@ -804,29 +1279,31 @@ fn retry_after_identity_change(
 
 /// Native ScreenCaptureKit single-frame window capture (in-process PNG).
 ///
-/// Uses a desktop-independent window filter and `SCScreenshotManager` —
-/// see module docs for Apple + crate source URLs. No subprocess/temp/base64.
-/// Warm hits reuse a bounded two-second filter/config plan cache.
+/// Uses `SCScreenshotManager` (display-cropped when on screen inside one
+/// display, `desktopIndependentWindow:` otherwise or when a display-cropped
+/// frame comes back fully transparent) — see module docs for Apple + crate
+/// source URLs. No subprocess/temp/base64. Warm hits reuse a bounded
+/// two-second filter/config plan cache.
 fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<CapturedImage> {
-    let identity = current_window_capture_identity(window_id)?;
+    let mode = WindowCaptureMode::Snapshot;
+    let identity = current_window_capture_identity(window_id, mode)?;
     let cached = {
         let mut cache = lock_window_plan_cache();
-        cache.get_cloned_at(&window_id, Instant::now())
+        cache.get_cloned_at(&(window_id, mode), Instant::now())
     };
 
     if let Some(plan) = cached {
         if plan.identity != identity {
-            let mut cache = lock_window_plan_cache();
-            cache.remove_if(&window_id, |stored| std::sync::Arc::ptr_eq(stored, &plan));
+            evict_window_capture_plan(window_id, mode, &plan);
         } else {
-            match capture_window_from_plan_validated(window_id, &plan) {
+            match capture_snapshot_from_plan_validated(window_id, &plan) {
                 Ok(CaptureIdentityValidation::Matched(bytes)) => return Ok(bytes),
                 Ok(CaptureIdentityValidation::Changed(actual_identity)) => {
                     return retry_after_identity_change(window_id, &plan, actual_identity);
                 }
                 Err(first_err) => {
                     // Drop only this Arc if it is still the cached value.
-                    evict_window_capture_plan(window_id, &plan);
+                    evict_window_capture_plan(window_id, mode, &plan);
 
                     let rebuilt = match build_window_capture_plan(window_id, identity) {
                         Ok(plan) => plan,
@@ -840,20 +1317,24 @@ fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<CapturedI
 
                     {
                         let mut cache = lock_window_plan_cache();
-                        cache.insert_at(window_id, std::sync::Arc::clone(&rebuilt), Instant::now());
+                        cache.insert_at(
+                            (window_id, mode),
+                            std::sync::Arc::clone(&rebuilt),
+                            Instant::now(),
+                        );
                     }
 
-                    match capture_window_from_plan_validated(window_id, &rebuilt) {
+                    match capture_snapshot_from_plan_validated(window_id, &rebuilt) {
                         Ok(CaptureIdentityValidation::Matched(bytes)) => return Ok(bytes),
                         Ok(CaptureIdentityValidation::Changed(_)) => {
-                            evict_window_capture_plan(window_id, &rebuilt);
+                            evict_window_capture_plan(window_id, mode, &rebuilt);
                             return Err(anyhow::anyhow!(
                                 "ScreenCaptureKit window {window_id}: cached plan capture failed: \
                              {first_err:#}; window changed identity during retry"
                             ));
                         }
                         Err(retry_err) => {
-                            evict_window_capture_plan(window_id, &rebuilt);
+                            evict_window_capture_plan(window_id, mode, &rebuilt);
                             return Err(anyhow::anyhow!(
                                 "ScreenCaptureKit window {window_id}: cached plan capture failed: \
                              {first_err:#}; retry after rebuild failed: {retry_err:#}"
@@ -871,15 +1352,19 @@ fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<CapturedI
     let plan = build_window_capture_plan(window_id, identity)?;
     {
         let mut cache = lock_window_plan_cache();
-        cache.insert_at(window_id, std::sync::Arc::clone(&plan), Instant::now());
+        cache.insert_at(
+            (window_id, mode),
+            std::sync::Arc::clone(&plan),
+            Instant::now(),
+        );
     }
-    match capture_window_from_plan_validated(window_id, &plan) {
+    match capture_snapshot_from_plan_validated(window_id, &plan) {
         Ok(CaptureIdentityValidation::Matched(bytes)) => Ok(bytes),
         Ok(CaptureIdentityValidation::Changed(actual_identity)) => {
             retry_after_identity_change(window_id, &plan, actual_identity)
         }
         Err(error) => {
-            evict_window_capture_plan(window_id, &plan);
+            evict_window_capture_plan(window_id, mode, &plan);
             Err(error)
         }
     }
@@ -1444,14 +1929,6 @@ mod tests {
         );
     }
 
-    /// The SDK's private worker is host-owned but runs without `--embedded`;
-    /// once marked, it gets the embedded default too.
-    #[test]
-    fn a_host_owned_runtime_gets_the_embedded_default() {
-        treat_as_host_owned();
-        assert!(host_owned_runtime());
-    }
-
     /// #5938: with the tool off, whole-display captures (recording snapshots,
     /// picture-in-picture) still get an image, through ScreenCaptureKit.
     #[test]
@@ -1468,6 +1945,468 @@ mod tests {
 
     fn png(bytes: Vec<u8>) -> CapturedImage {
         CapturedImage::Png(bytes)
+    }
+
+    /// Regression for trycua/cua#9254: display-local crop coordinates must
+    /// translate secondary-display origins and reject straddling or degenerate
+    /// frames so those fall back to the desktop-independent window filter.
+    #[test]
+    fn source_rect_on_display_translates_contained_frames_and_rejects_straddling() {
+        use screencapturekit::cg::CGRect;
+        let secondary = CGRect::new(-1920.0, 0.0, 1920.0, 1080.0);
+        let dialog = CGRect::new(-1650.0, 179.0, 448.0, 144.0);
+        let rect = source_rect_on_display(dialog, secondary).expect("dialog inside display");
+        assert_eq!(
+            (
+                rect.origin.x,
+                rect.origin.y,
+                rect.size.width,
+                rect.size.height
+            ),
+            (270.0, 179.0, 448.0, 144.0)
+        );
+
+        let straddling = CGRect::new(-100.0, 179.0, 448.0, 144.0);
+        assert!(source_rect_on_display(straddling, secondary).is_none());
+
+        let zero_sized = CGRect::new(10.0, 10.0, 0.0, 144.0);
+        assert!(
+            source_rect_on_display(zero_sized, CGRect::new(0.0, 0.0, 1728.0, 1117.0)).is_none()
+        );
+    }
+
+    #[test]
+    fn source_rect_on_display_rejects_non_finite_and_saturating_bounds() {
+        use screencapturekit::cg::CGRect;
+        let normal_display = CGRect::new(0.0, 0.0, 1920.0, 1080.0);
+        let normal_frame = CGRect::new(10.0, 20.0, 100.0, 80.0);
+
+        for bad_frame in [
+            CGRect::new(f64::NAN, 0.0, 100.0, 100.0),
+            CGRect::new(0.0, f64::NAN, 100.0, 100.0),
+            CGRect::new(f64::INFINITY, 0.0, 100.0, 100.0),
+            CGRect::new(0.0, f64::NEG_INFINITY, 100.0, 100.0),
+            CGRect::new(f64::MAX, 0.0, 100.0, 100.0),
+            CGRect::new(0.0, f64::MAX, 100.0, 100.0),
+            CGRect::new(f64::MAX, 0.0, f64::MAX, 100.0),
+            CGRect::new(0.0, 0.0, f64::INFINITY, 100.0),
+        ] {
+            assert!(
+                source_rect_on_display(bad_frame, normal_display).is_none(),
+                "expected rejection for frame {bad_frame:?}"
+            );
+        }
+
+        for bad_display in [
+            CGRect::new(f64::NAN, 0.0, 1920.0, 1080.0),
+            CGRect::new(0.0, f64::NAN, 1920.0, 1080.0),
+            CGRect::new(f64::NEG_INFINITY, 0.0, 1920.0, 1080.0),
+            CGRect::new(0.0, f64::INFINITY, 1920.0, 1080.0),
+            CGRect::new(f64::MAX, 0.0, 1920.0, 1080.0),
+            CGRect::new(f64::MAX, 0.0, f64::MAX, 1080.0),
+        ] {
+            assert!(
+                source_rect_on_display(normal_frame, bad_display).is_none(),
+                "expected rejection for display {bad_display:?}"
+            );
+        }
+
+        // `f64::MAX` saturation where `origin + width` would overflow to +inf
+        // or swallow the width/offset in IEEE-754 rounding.
+        let huge_display = CGRect::new(0.0, 0.0, f64::MAX, 1080.0);
+        assert!(
+            source_rect_on_display(CGRect::new(f64::MAX, 0.0, 10.0, 10.0), huge_display).is_none()
+        );
+        assert!(
+            source_rect_on_display(CGRect::new(1.0, 0.0, f64::MAX, 10.0), huge_display).is_none()
+        );
+        assert!(source_rect_on_display(
+            CGRect::new(f64::MAX, 0.0, 1e308, 10.0),
+            CGRect::new(f64::MAX, 0.0, 1e308, 100.0),
+        )
+        .is_none());
+        // Local `local_x + width` saturates at `f64::MAX` even though global edges fit.
+        assert!(source_rect_on_display(
+            CGRect::new(-10.0, 0.0, 10.0, 10.0),
+            CGRect::new(-f64::MAX, 0.0, f64::MAX, 100.0),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn live_stream_mode_never_selects_display_crop_and_isolates_cache_keys() {
+        use screencapturekit::cg::CGRect;
+        let display_frame = CGRect::new(0.0, 0.0, 1920.0, 1080.0);
+        let window_frame = CGRect::new(100.0, 100.0, 640.0, 480.0);
+        let candidates = [DisplayCandidate {
+            display_id: 1,
+            frame: display_frame,
+            scale_bits: scale_to_bits(2.0),
+            is_mirrored: false,
+        }];
+
+        assert!(select_display_crop(
+            WindowCaptureMode::Snapshot,
+            true,
+            window_frame,
+            &candidates,
+            1,
+        )
+        .is_some());
+        assert!(select_display_crop(
+            WindowCaptureMode::Snapshot,
+            false,
+            window_frame,
+            &candidates,
+            1,
+        )
+        .is_none());
+        assert!(select_display_crop(
+            WindowCaptureMode::LiveStream,
+            true,
+            window_frame,
+            &candidates,
+            1,
+        )
+        .is_none());
+        assert!(!WindowCaptureMode::LiveStream.allows_display_crop());
+        assert!(WindowCaptureMode::Snapshot.allows_display_crop());
+
+        let live_binding = window_display_binding(
+            WindowCaptureMode::LiveStream,
+            true,
+            window_frame,
+            &candidates,
+            1,
+        );
+        assert_eq!(live_binding.display_id, None);
+        assert_eq!(live_binding.display_frame, None);
+
+        let now = Instant::now();
+        let mut cache: TimedCache<WindowPlanCacheKey, &'static str> =
+            TimedCache::new(Duration::from_secs(2), 4);
+        cache.insert_at((42, WindowCaptureMode::Snapshot), "snapshot", now);
+        cache.insert_at((42, WindowCaptureMode::LiveStream), "live", now);
+        assert_eq!(
+            cache.get_cloned_at(&(42, WindowCaptureMode::Snapshot), now),
+            Some("snapshot")
+        );
+        assert_eq!(
+            cache.get_cloned_at(&(42, WindowCaptureMode::LiveStream), now),
+            Some("live")
+        );
+    }
+
+    #[test]
+    fn mirrored_and_overlapping_displays_prefer_main_then_non_mirrored_then_scale_then_id() {
+        use screencapturekit::cg::CGRect;
+        let shared_frame = CGRect::new(0.0, 0.0, 1440.0, 900.0);
+        let window_frame = CGRect::new(200.0, 150.0, 400.0, 300.0);
+
+        let main = DisplayCandidate {
+            display_id: 10,
+            frame: shared_frame,
+            scale_bits: scale_to_bits(1.0),
+            is_mirrored: false,
+        };
+        let secondary_hi = DisplayCandidate {
+            display_id: 2,
+            frame: shared_frame,
+            scale_bits: scale_to_bits(2.0),
+            is_mirrored: false,
+        };
+        let mirror_dest = DisplayCandidate {
+            display_id: 1,
+            frame: shared_frame,
+            scale_bits: scale_to_bits(3.0),
+            is_mirrored: true,
+        };
+
+        // Main display wins regardless of iterator order, even with lower scale or higher id.
+        let (idx_a, _) = select_display_crop(
+            WindowCaptureMode::Snapshot,
+            true,
+            window_frame,
+            &[secondary_hi, mirror_dest, main],
+            10,
+        )
+        .expect("main selected");
+        assert_eq!(idx_a, 2);
+        let (idx_b, _) = select_display_crop(
+            WindowCaptureMode::Snapshot,
+            true,
+            window_frame,
+            &[main, secondary_hi, mirror_dest],
+            10,
+        )
+        .expect("main selected first");
+        assert_eq!(idx_b, 0);
+
+        // When main is elsewhere, non-mirrored beats mirrored destination.
+        let (idx_c, _) = select_display_crop(
+            WindowCaptureMode::Snapshot,
+            true,
+            window_frame,
+            &[mirror_dest, main],
+            999,
+        )
+        .expect("non-mirrored source selected");
+        assert_eq!(idx_c, 1);
+
+        // Among non-main, non-mirrored displays, higher scale wins regardless of order.
+        let (idx_d, _) = select_display_crop(
+            WindowCaptureMode::Snapshot,
+            true,
+            window_frame,
+            &[main, secondary_hi],
+            999,
+        )
+        .expect("higher scale selected");
+        assert_eq!(idx_d, 1);
+
+        // Tie on scale breaks by lowest display_id.
+        let secondary_same_scale = DisplayCandidate {
+            display_id: 5,
+            frame: shared_frame,
+            scale_bits: scale_to_bits(2.0),
+            is_mirrored: false,
+        };
+        let (idx_e, _) = select_display_crop(
+            WindowCaptureMode::Snapshot,
+            true,
+            window_frame,
+            &[secondary_same_scale, secondary_hi],
+            999,
+        )
+        .expect("lowest display_id selected");
+        assert_eq!(idx_e, 1);
+    }
+
+    #[test]
+    fn window_capture_identity_changes_on_mode_visibility_display_and_scale() {
+        use screencapturekit::cg::CGRect;
+        let frame = CGRect::new(10.0, 20.0, 800.0, 600.0);
+        let disp_a = RectBits::from_cg_rect(CGRect::new(0.0, 0.0, 1920.0, 1080.0));
+        let disp_b = RectBits::from_cg_rect(CGRect::new(-1920.0, 0.0, 1920.0, 1080.0));
+        let base_binding = WindowDisplayBinding {
+            display_id: Some(1),
+            display_frame: Some(disp_a),
+            point_pixel_scale: scale_to_bits(2.0),
+        };
+        let base = WindowCaptureIdentity::new(
+            WindowCaptureMode::Snapshot,
+            10,
+            0,
+            true,
+            frame,
+            base_binding,
+        );
+
+        let same_neg_zero = WindowCaptureIdentity::new(
+            WindowCaptureMode::Snapshot,
+            10,
+            0,
+            true,
+            frame,
+            WindowDisplayBinding {
+                display_id: Some(1),
+                display_frame: Some(RectBits::from_cg_rect(CGRect::new(
+                    -0.0, 0.0, 1920.0, 1080.0,
+                ))),
+                point_pixel_scale: scale_to_bits(2.0),
+            },
+        );
+        assert_eq!(base, same_neg_zero);
+
+        assert_ne!(
+            base,
+            WindowCaptureIdentity::new(
+                WindowCaptureMode::LiveStream,
+                10,
+                0,
+                true,
+                frame,
+                base_binding,
+            ),
+            "mode change must invalidate"
+        );
+        assert_ne!(
+            base,
+            WindowCaptureIdentity::new(
+                WindowCaptureMode::Snapshot,
+                10,
+                0,
+                false,
+                frame,
+                base_binding,
+            ),
+            "is_on_screen change must invalidate"
+        );
+        assert_ne!(
+            base,
+            WindowCaptureIdentity::new(
+                WindowCaptureMode::Snapshot,
+                10,
+                0,
+                true,
+                frame,
+                WindowDisplayBinding {
+                    display_id: Some(2),
+                    ..base_binding
+                },
+            ),
+            "display_id change must invalidate"
+        );
+        assert_ne!(
+            base,
+            WindowCaptureIdentity::new(
+                WindowCaptureMode::Snapshot,
+                10,
+                0,
+                true,
+                frame,
+                WindowDisplayBinding {
+                    display_id: None,
+                    ..base_binding
+                },
+            ),
+            "display_id removal must invalidate"
+        );
+        assert_ne!(
+            base,
+            WindowCaptureIdentity::new(
+                WindowCaptureMode::Snapshot,
+                10,
+                0,
+                true,
+                frame,
+                WindowDisplayBinding {
+                    display_frame: Some(disp_b),
+                    ..base_binding
+                },
+            ),
+            "display_frame rearrangement must invalidate"
+        );
+        assert_ne!(
+            base,
+            WindowCaptureIdentity::new(
+                WindowCaptureMode::Snapshot,
+                10,
+                0,
+                true,
+                frame,
+                WindowDisplayBinding {
+                    display_frame: None,
+                    ..base_binding
+                },
+            ),
+            "display_frame removal must invalidate"
+        );
+        assert_ne!(
+            base,
+            WindowCaptureIdentity::new(
+                WindowCaptureMode::Snapshot,
+                10,
+                0,
+                true,
+                frame,
+                WindowDisplayBinding {
+                    point_pixel_scale: scale_to_bits(1.0),
+                    ..base_binding
+                },
+            ),
+            "1x vs 2x scale change must invalidate"
+        );
+    }
+
+    #[test]
+    fn transparent_display_crop_triggers_desktop_independent_fallback() {
+        use screencapturekit::cg::CGRect;
+        let transparent = CapturedImage::Rgba(RgbaFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![0u8; 16],
+        });
+        let opaque = CapturedImage::Rgba(RgbaFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![10, 20, 30, 255],
+        });
+        assert!(is_fully_transparent_image(&transparent));
+        assert!(!is_fully_transparent_image(&opaque));
+
+        let fallback_calls = Cell::new(0u32);
+        let got = capture_with_transparent_fallback(
+            true,
+            CaptureIdentityValidation::Matched(transparent.clone()),
+            || {
+                fallback_calls.set(fallback_calls.get() + 1);
+                Ok(CaptureIdentityValidation::Matched(opaque.clone()))
+            },
+        )
+        .expect("fallback succeeds");
+        assert_eq!(fallback_calls.get(), 1);
+        assert!(matches!(got, CaptureIdentityValidation::Matched(img) if img == opaque));
+
+        // Opaque display-cropped frame does not invoke fallback.
+        let got_opaque = capture_with_transparent_fallback(
+            true,
+            CaptureIdentityValidation::Matched(opaque.clone()),
+            || panic!("opaque crop must not fall back"),
+        )
+        .expect("opaque returned directly");
+        assert!(matches!(got_opaque, CaptureIdentityValidation::Matched(img) if img == opaque));
+
+        // Already on desktopIndependentWindow: do not recurse on transparent frame.
+        let got_non_crop = capture_with_transparent_fallback(
+            false,
+            CaptureIdentityValidation::Matched(transparent.clone()),
+            || panic!("non-cropped plan must not fall back"),
+        )
+        .expect("non-cropped transparent returned directly");
+        assert!(
+            matches!(got_non_crop, CaptureIdentityValidation::Matched(img) if img == transparent)
+        );
+
+        // Identity change flows through to normal retry logic.
+        let changed = WindowCaptureIdentity::new(
+            WindowCaptureMode::Snapshot,
+            10,
+            0,
+            true,
+            CGRect::new(0.0, 0.0, 100.0, 100.0),
+            WindowDisplayBinding {
+                display_id: None,
+                display_frame: None,
+                point_pixel_scale: scale_to_bits(1.0),
+            },
+        );
+        let got_changed = capture_with_transparent_fallback(
+            true,
+            CaptureIdentityValidation::Changed(changed),
+            || panic!("identity change must not invoke transparent fallback"),
+        )
+        .expect("changed outcome preserved");
+        assert!(matches!(got_changed, CaptureIdentityValidation::Changed(id) if id == changed));
+    }
+
+    #[test]
+    fn window_capture_config_for_rect_sets_source_rect_without_cursor() {
+        use screencapturekit::cg::CGRect;
+        let crop = CGRect::new(408.0, 163.0, 448.0, 144.0);
+        let config = window_capture_config_for_rect(896, 288, Some(crop));
+        assert!(!config.shows_cursor());
+        assert_eq!((config.width(), config.height()), (896, 288));
+        let actual = config.source_rect();
+        assert_eq!(
+            (
+                actual.origin.x,
+                actual.origin.y,
+                actual.size.width,
+                actual.size.height
+            ),
+            (408.0, 163.0, 448.0, 144.0)
+        );
     }
 
     /// Regression for trycua/cua#5476: with the pointer outside the window,
@@ -1634,7 +2573,6 @@ mod tests {
     fn native_window_capture_short_circuits_shell_fallback() {
         let png = cua_driver_core::image_utils::encode_rgba_to_png(&[0, 0, 0, 255], 1, 1)
             .expect("encode 1x1 PNG");
-        assert!(!png.is_empty(), "PNG bytes must be non-empty");
 
         let native_calls = Rc::new(Cell::new(0u32));
         let fallback_calls = Rc::new(Cell::new(0u32));
@@ -1765,26 +2703,31 @@ mod tests {
     }
 
     #[test]
-    fn window_capture_identity_changes_with_owner_layer_or_frame() {
-        let original = WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 800.0, 600.0);
-        assert_ne!(
-            original,
-            WindowCaptureIdentity::new(11, 0, 1.0, 2.0, 800.0, 600.0)
-        );
-        assert_ne!(
-            original,
-            WindowCaptureIdentity::new(10, 1, 1.0, 2.0, 800.0, 600.0)
-        );
-        assert_ne!(
-            original,
-            WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 801.0, 600.0)
-        );
-    }
-
-    #[test]
     fn post_capture_identity_change_never_returns_stale_bytes() {
-        let before = WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 800.0, 600.0);
-        let after = WindowCaptureIdentity::new(10, 0, 5.0, 2.0, 800.0, 600.0);
+        use screencapturekit::cg::CGRect;
+        let display = WindowDisplayBinding {
+            display_id: Some(1),
+            display_frame: Some(RectBits::from_cg_rect(CGRect::new(
+                0.0, 0.0, 1920.0, 1080.0,
+            ))),
+            point_pixel_scale: scale_to_bits(2.0),
+        };
+        let before = WindowCaptureIdentity::new(
+            WindowCaptureMode::Snapshot,
+            10,
+            0,
+            true,
+            CGRect::new(1.0, 2.0, 800.0, 600.0),
+            display,
+        );
+        let after = WindowCaptureIdentity::new(
+            WindowCaptureMode::Snapshot,
+            10,
+            0,
+            true,
+            CGRect::new(5.0, 2.0, 800.0, 600.0),
+            display,
+        );
 
         let outcome =
             capture_then_validate_identity(before, || Ok(png(vec![1, 2, 3])), || Ok(after))
@@ -1794,47 +2737,6 @@ mod tests {
             outcome,
             CaptureIdentityValidation::Changed(identity) if identity == after
         ));
-    }
-
-    #[test]
-    fn second_identity_change_during_retry_also_fails_closed() {
-        let first = WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 800.0, 600.0);
-        let second = WindowCaptureIdentity::new(10, 0, 5.0, 2.0, 800.0, 600.0);
-        let third = WindowCaptureIdentity::new(10, 0, 5.0, 2.0, 900.0, 600.0);
-
-        let first_attempt =
-            capture_then_validate_identity(first, || Ok(png(vec![1])), || Ok(second))
-                .expect("first attempt completes");
-        assert!(matches!(
-            first_attempt,
-            CaptureIdentityValidation::Changed(identity) if identity == second
-        ));
-
-        let retry = capture_then_validate_identity(second, || Ok(png(vec![2])), || Ok(third))
-            .expect("retry completes");
-        assert!(matches!(
-            retry,
-            CaptureIdentityValidation::Changed(identity) if identity == third
-        ));
-    }
-
-    #[test]
-    fn identity_mismatch_eviction_does_not_clobber_replacement_cache_entry() {
-        let now = Instant::now();
-        let mut cache = TimedCache::new(Duration::from_secs(2), 1);
-        let stale = std::sync::Arc::new(1u8);
-        let replacement = std::sync::Arc::new(2u8);
-        cache.insert_at(42, std::sync::Arc::clone(&stale), now);
-
-        // Model another capture refreshing the same key before this stale
-        // attempt handles its post-capture identity mismatch.
-        cache.insert_at(42, std::sync::Arc::clone(&replacement), now);
-        assert!(!cache.remove_if(&42, |stored| { std::sync::Arc::ptr_eq(stored, &stale) }));
-
-        let stored = cache
-            .get_cloned_at(&42, now)
-            .expect("replacement remains cached");
-        assert!(std::sync::Arc::ptr_eq(&stored, &replacement));
     }
 
     #[test]

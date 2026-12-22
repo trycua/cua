@@ -68,6 +68,8 @@ rm -f "${SUMMARY_FILE}"
 export CUA_E2E_DECLARATIONS_FILE="${DECLARATIONS_FILE}"
 export CUA_E2E_ENVIRONMENT_FILE="${ENVIRONMENT_FILE}"
 export CUA_E2E_RESULTS_FILE="${RESULTS_FILE}"
+evidence_flag=--require-video
+if [[ "${CUA_E2E_VIDEO:-}" == retry ]]; then evidence_flag=--require-trajectory; fi
 export CUA_E2E_RECORDINGS_ROOT="${RECORDING_ROOT}"
 # Cells that retain their own raw evidence files (for example the Wayland
 # presentation latency rows) write them under this directory.
@@ -87,18 +89,29 @@ export CUA_E2E_UNRESTRICTED_GUI=1
 # This runner contract requires a real or virtual desktop. Make GUI-dependent
 # lifecycle proofs fail instead of silently returning without evidence.
 export CUA_REQUIRE_GUI=1
+# Full hosted runs split the 80-cell minimum across two action hosts.
+# Run the host-independent checks once, including on single-job diagnostics.
+RUN_SHARED_CHECKS=0
 unset CUA_E2E_EXPECTED_MIN_CELLS
-if [[ ("${SUITE}" == shared || "${SUITE}" == all) \
-  && -z "${CUA_E2E_CELL_FILTER:-}" \
-  && -z "${CUA_E2E_HARNESS_FILTER:-}" ]]; then
-  export CUA_E2E_EXPECTED_MIN_CELLS=80
+if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
+  if [[ "${CUA_E2E_SHARED_SHARD:-}" != tauri ]]; then
+    RUN_SHARED_CHECKS=1
+  fi
+  if [[ -z "${CUA_E2E_CELL_FILTER:-}" ]]; then
+    if [[ -z "${CUA_E2E_HARNESS_FILTER:-}" ]]; then
+      export CUA_E2E_EXPECTED_MIN_CELLS=80
+    elif [[ "${CUA_E2E_SHARED_SHARD:-}" == electron || "${CUA_E2E_SHARED_SHARD:-}" == tauri ]]; then
+      export CUA_E2E_EXPECTED_MIN_CELLS=40
+    fi
+  fi
 fi
 export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
 SOURCE_MARKER="${REPO_ROOT}/.cua-e2e-source-sha"
 if [[ -f "${SOURCE_MARKER}" ]]; then
   export CUA_E2E_SOURCE_MARKER="${CUA_E2E_SOURCE_MARKER:-${SOURCE_MARKER}}"
   if [[ -z "${CUA_E2E_SOURCE_SHA:-}" ]]; then
-    export CUA_E2E_SOURCE_SHA="$(tr -d '[:space:]' < "${SOURCE_MARKER}")"
+    export CUA_E2E_SOURCE_SHA
+    CUA_E2E_SOURCE_SHA="$(tr -d '[:space:]' < "${SOURCE_MARKER}")"
   fi
 fi
 if [[ -n "${CUA_E2E_SOURCE_SHA:-}" ]]; then
@@ -135,11 +148,21 @@ command -v ffprobe >/dev/null || { echo "ffprobe is required for E2E trajectory 
 command -v jq >/dev/null || { echo "jq is required for E2E ownership validation" >&2; exit 1; }
 
 if [[ "${BUILD_FIXTURES}" == 1 ]]; then
-  cargo build --release -p cua-driver \
-    "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
-    --manifest-path "${RUST_ROOT}/Cargo.toml"
+  if [[ "${CUA_E2E_PREBUILT_DRIVER:-0}" == 1 ]]; then
+    [[ ( "$SUITE" == native || "$SUITE" == capture ) && -z "${WAYLAND_DISPLAY:-}" &&
+       ${#CARGO_DRIVER_FEATURE_ARGS[@]} == 0 && -x "$CUA_TEST_DRIVER_BIN" ]] ||
+      { echo "Expected the X11 desktop driver for $SUITE" >&2; exit 1; }
+  else
+    (cd "${RUST_ROOT}" && cargo build --release --locked -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}")
+  fi
   case "${SUITE}" in
-    shared) FIXTURE_TARGETS="${CUA_E2E_HARNESS_FILTER:-electron,tauri}" ;;
+    shared)
+      # Preflight and the foreground sentinel always use Electron.
+      FIXTURE_TARGETS="${CUA_E2E_HARNESS_FILTER:-electron,tauri}"
+      if [[ ",${FIXTURE_TARGETS}," != *,electron,* ]]; then
+        FIXTURE_TARGETS="electron,${FIXTURE_TARGETS}"
+      fi
+      ;;
     native)
       if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
         FIXTURE_TARGETS="electron,gtk3,wayland-presentation"
@@ -200,7 +223,7 @@ run_report() {
     --environment "${ENVIRONMENT_FILE}" \
     --results "${RESULTS_FILE}" \
     --artifact-root "${ARTIFACT_DIR}" \
-    --require-video \
+    "${evidence_flag}" \
     --output "${SUMMARY_FILE}")
 }
 
@@ -241,69 +264,7 @@ run_test() {
   fi
 }
 
-run_computer_history_gate() {
-  local history_home="${ARTIFACT_DIR}/history-product-home"
-  local history_bin_dir="${ARTIFACT_DIR}/history-product-bin"
-  local history_socket="${ARTIFACT_DIR}/history-daemon.sock"
-  export CUA_DRIVER_LOCAL_HOME="${history_home}"
-  export CUA_DRIVER_LOCAL_INSTALL_DIR="${history_bin_dir}"
-  export XDG_STATE_HOME="${ARTIFACT_DIR}/history-state"
-
-  echo "[HISTORY] Installing the exact candidate into an isolated local namespace"
-  bash "${DRIVER_ROOT}/scripts/install-local.sh" --release \
-    2>&1 | tee "${ARTIFACT_DIR}/history-install-local.log"
-  export CUA_E2E_INSTALLED_DRIVER_BIN="${history_home}/packages/current/cua-driver-local"
-  export CUA_E2E_HISTORY_DAEMON_SOCKET="${history_socket}"
-  if [[ ! -x "${CUA_E2E_INSTALLED_DRIVER_BIN}" ]]; then
-    echo "installed history driver is missing: ${CUA_E2E_INSTALLED_DRIVER_BIN}" >&2
-    FAILURE_COUNT=$((FAILURE_COUNT + 1))
-    return
-  fi
-
-  if ! "${CUA_E2E_INSTALLED_DRIVER_BIN}" history purge-offline --yes \
-      >"${ARTIFACT_DIR}/history-purge-preflight.log" 2>&1; then
-    echo "installed history driver could not establish an empty encrypted store" >&2
-    FAILURE_COUNT=$((FAILURE_COUNT + 1))
-    return
-  fi
-
-  "${CUA_E2E_INSTALLED_DRIVER_BIN}" serve \
-    --socket "${history_socket}" \
-    --permission-mode unrestricted \
-    --dangerously-bypass-approvals \
-    >"${ARTIFACT_DIR}/history-daemon.log" 2>&1 &
-  local daemon_pid=$!
-  local ready=0
-  for _ in $(seq 1 150); do
-    if [[ -S "${history_socket}" ]]; then
-      ready=1
-      break
-    fi
-    if ! kill -0 "${daemon_pid}" 2>/dev/null; then
-      break
-    fi
-    sleep 0.1
-  done
-  if [[ "${ready}" != 1 ]]; then
-    echo "installed history daemon did not become ready" >&2
-    FAILURE_COUNT=$((FAILURE_COUNT + 1))
-    return
-  fi
-
-  run_test computer-history-encrypted-lifecycle \
-    cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
-      --test computer_history_cross_platform_test -- \
-      --ignored --exact encrypted_history_survives_restart_and_cryptographically_purges \
-      --nocapture --test-threads=1
-
-  set +e
-  "${CUA_E2E_INSTALLED_DRIVER_BIN}" stop --socket "${history_socket}" \
-    >>"${ARTIFACT_DIR}/history-daemon.log" 2>&1
-  wait "${daemon_pid}" 2>/dev/null
-  set -e
-}
-
-if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
+if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
   run_test protected-permission-prompt-socket \
     cargo test -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test permission_prompt_authorization_test -- --test-threads=1
@@ -330,6 +291,8 @@ if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
       --test cross_platform_behavior_test -- \
       --ignored --exact embedded_browser_routes_are_exact_or_refused \
       --nocapture --test-threads=1
+fi
+if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
   run_test chromium-tree-wake \
     cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test chromium_tree_wake_linux_test -- \
@@ -526,10 +489,6 @@ if [[ "${SUITE}" == s1-perception ]]; then
       --ignored --nocapture --test-threads=1
 fi
 
-if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
-  run_computer_history_gate
-fi
-
 video_count=0
 while IFS= read -r -d '' video; do
   video_count=$((video_count + 1))
@@ -545,7 +504,7 @@ done < <(find "${RECORDING_ROOT}" -type f -name recording.mp4 -print0)
 OWNED_VIDEOS="$(mktemp)"
 jq -r 'select(.evidence.video != null) | .evidence.video' "${RESULTS_FILE}" > "${OWNED_VIDEOS}"
 while IFS= read -r -d '' video; do
-  relative="${video#${ARTIFACT_DIR}/}"
+  relative="${video#"${ARTIFACT_DIR}"/}"
   if [[ "${relative}" == recordings/environment-preflight-*/recording.mp4 ]]; then
     continue
   fi

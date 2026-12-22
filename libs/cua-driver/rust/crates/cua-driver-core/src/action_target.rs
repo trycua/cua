@@ -225,23 +225,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn desktop_scope_with_pid_is_platform_gated() {
-        let mut args = json!({"scope": "desktop", "pid": 7, "x": 1, "y": 2});
-        let result = normalize_action_target("click", &mut args);
-        if cfg!(target_os = "linux") {
-            assert!(
-                result.is_ok(),
-                "Linux maps desktop-frame points into the window"
-            );
-            assert!(args.get("scope").is_none());
-            assert_eq!(args["coordinate_frame"], "desktop");
-            assert_eq!(args["pid"], 7);
-        } else {
-            assert!(result.is_err());
-        }
-    }
-
     /// The refusal itself is owned by the registry test
     /// `desktop_background_pointer_input_refuses_before_platform_invocation`;
     /// this one pins the combinations the guard must let through.

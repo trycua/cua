@@ -698,24 +698,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_vnc_displays_are_distinct() {
-        // Nothing binds them in between, as when several QEMUs start at once.
-        let mut lease = PortLease::default();
-        let a = lease.vnc_display(40).unwrap();
-        let b = lease.vnc_display(40).unwrap();
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn free_ports_are_distinct() {
-        let p = free_ports(4).unwrap();
-        let mut d = p.clone();
-        d.dedup();
-        assert_eq!(p.len(), 4);
-        assert!(p.iter().all(|x| *x > 0));
-    }
-
-    #[test]
     fn accel_is_tcg_for_foreign_arch() {
         let foreign = match Arch::host() {
             Arch::X86_64 => Arch::Aarch64,

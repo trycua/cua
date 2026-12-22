@@ -232,8 +232,8 @@ export function demoDmEntries(entries: readonly Json[], me: string, with_: strin
   return out;
 }
 
-/** The card the host posts for a push (`export:repo.push`), as `host_tools::card` writes it for this made-up push (a drift test in
- * `cua-spaces-ext` reads these two lines). Fake data: no such repository or branch. */
+/** The card the host posts for a push (`export:repo.push`), as `host_tools::card` writes it for this made-up push.
+ * Fake data: no such repository or branch. */
 export const DEMO_PUSH_TEXT = "hermes wants to push a branch and open a pull request on acme/app.";
 export const DEMO_PUSH_DETAILS =
   "Branch fix/retry-backoff on acme/app from commit 0a1b2c3d. 2 files changed, 12 insertions(+), 3 deletions(-). Built in release-checks. Cua pushes it from this computer as ada, signed in with gh; the Space holds no GitHub access.";

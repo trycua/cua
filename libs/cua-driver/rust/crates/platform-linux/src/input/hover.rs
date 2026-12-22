@@ -32,7 +32,6 @@ pub const MAX_HOVER_DWELL_MS: u64 = 5_000;
 /// After the first new popup is seen, wait this long for it to finish
 /// painting before reading it.
 const POPUP_PAINT_SETTLE: Duration = Duration::from_millis(150);
-const HOVER_POLL: Duration = Duration::from_millis(40);
 /// Largest tooltip crop returned, in pixels per side.
 const MAX_CROP_SIDE: u32 = 640;
 /// Suffix of the cursor key under which a session's hover master pair lives.
@@ -122,11 +121,7 @@ fn ensure_hover_master(key: &str) -> Result<MasterPointerIds> {
             bail!("XInput 2.3 is not available (XIQueryVersion status {rc})");
         }
         let base = master_pointer_name(key);
-        let pair = if MasterMode::current().takes_from_pool() {
-            claim_master_pair(display, &base)?
-        } else {
-            add_master_pair(display, &base)?
-        };
+        let pair = MasterEvents::Core.take(display, &base)?;
         let ids = MasterPointerIds {
             pointer_id: pair.pointer_id,
             keyboard_id: pair.keyboard_id,
@@ -174,20 +169,23 @@ fn dwell_and_observe(
     (x, y): (i32, i32),
     dwell: Duration,
 ) -> (PointerEffect, Vec<HoverPopup>, u64) {
+    use cua_driver_core::desktop_state::desktop;
     let started = Instant::now();
-    let mut popup_seen: Option<Instant> = None;
-    loop {
-        let waited = started.elapsed();
-        if waited >= dwell {
-            break;
-        }
-        if popup_seen.is_none() && !hover_popups(popups_before, mapped_popups(display)).is_empty() {
-            popup_seen = Some(Instant::now());
-        }
-        if popup_seen.is_some_and(|seen| seen.elapsed() >= POPUP_PAINT_SETTLE) {
-            break;
-        }
-        sleep(HOVER_POLL.min(dwell - waited));
+    let end = crate::interaction::operation_deadline(dwell);
+    // A hover can reveal a popup before the first read. Subscribe before
+    // checking and always inspect the final state if the WM was silent.
+    let mut popup = None;
+    desktop().confirm(end, || {
+        popup = hover_popups(popups_before, mapped_popups(display))
+            .first()
+            .map(|p| p.window);
+        popup.is_some()
+    });
+    if let Some(id) = popup {
+        let since = desktop().snapshot().sequence;
+        desktop().until(end.min(Instant::now() + POPUP_PAINT_SETTLE), |s| {
+            s.paint.filter(|&(window, seq)| window == id && seq > since)
+        });
     }
     let dwelled_ms = started.elapsed().as_millis() as u64;
     let effect = pointer_effect(
@@ -226,12 +224,12 @@ pub fn send_virtual_pointer_hover(
     let saved_focus = save_focus_state(display);
     let core_before = core_pointer_position(display);
     let result = (|| -> Result<HoverObservation> {
-        let window = hover.target_window as x11::xlib::Window;
-        match occluding_window(display, window, hover.x, hover.y)? {
-            PointCover::Clear | PointCover::SameApp(_) => {}
-            PointCover::Occluded(occluded) => return Err(occluded.into()),
-            PointCover::Outside(outside) => return Err(outside.into()),
-        }
+        check_point(
+            &probe_after_sync(display)?,
+            hover.target_window,
+            hover.x,
+            hover.y,
+        )?;
         let ids = ensure_hover_master(&key)?;
         // Baselines come before ANY motion: the approach below can already
         // reveal a hover-only control.
@@ -277,6 +275,30 @@ pub fn send_virtual_pointer_hover(
     result
 }
 
+/// Move the real pointer to (`x`, `y`) with an XTest fake motion sent over the X protocol (x11rb), not through libXtst,
+/// so the binary loads on a minimal image that has no `libXtst.so.6` (#9554). Waits for the server to apply it.
+fn warp_real_pointer(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+    x: i32,
+    y: i32,
+) -> Result<()> {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    admitted(|| {
+        conn.xtest_fake_input(
+            MOTION_NOTIFY_EVENT,
+            0,
+            0,
+            root,
+            x.clamp(i16::MIN.into(), i16::MAX.into()) as i16,
+            y.clamp(i16::MIN.into(), i16::MAX.into()) as i16,
+            0,
+        )
+    })?
+    .check()?;
+    Ok(())
+}
+
 /// Foreground hover: warp the user's REAL pointer (XTEST) to the point, then
 /// dwell and observe. This moves the pointer the user is using; it is the
 /// explicit `delivery_mode:"foreground"` escalation, never a fallback.
@@ -296,12 +318,10 @@ pub fn send_real_pointer_hover(hover: &VirtualPointerHover) -> Result<HoverObser
             hover.x + if hover.x > 3 { -3 } else { 3 },
             hover.y + if hover.y > 3 { -3 } else { 3 },
         );
+        let (conn, screen_num) = connect_x11_for_input()?;
+        let root = conn.setup().roots[screen_num].root;
         for (px, py) in [(nx, ny), (hover.x, hover.y)] {
-            let rc = unsafe { x11::xtest::XTestFakeMotionEvent(display, -1, px, py, 0) };
-            unsafe { x11::xlib::XSync(display, 0) };
-            if rc == 0 {
-                bail!("XTestFakeMotionEvent failed");
-            }
+            warp_real_pointer(&conn, root, px, py)?;
             sleep(Duration::from_millis(50));
         }
         let (effect, popups, dwelled_ms) = dwell_and_observe(
@@ -374,5 +394,26 @@ mod tests {
     fn hover_pair_has_its_own_key() {
         assert_ne!(hover_key("default"), "default");
         assert!(hover_key("default").starts_with("default"));
+    }
+}
+
+#[cfg(test)]
+mod xtest_warp_tests {
+    use super::*;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    /// Needs an X server (run it under `xvfb-run`); moves that server's pointer.
+    #[test]
+    #[ignore = "needs an X server; moves its pointer"]
+    fn a_real_pointer_warp_over_the_x_protocol_moves_the_pointer() {
+        let (conn, screen_num) =
+            x11rb::rust_connection::RustConnection::connect(None).expect("an X server on DISPLAY");
+        let root = conn.setup().roots[screen_num].root;
+        for (x, y) in [(120, 80), (300, 200), (10, 10)] {
+            warp_real_pointer(&conn, root, x, y).expect("warp");
+            let at = conn.query_pointer(root).unwrap().reply().unwrap();
+            assert_eq!((at.root_x as i32, at.root_y as i32), (x, y));
+        }
     }
 }

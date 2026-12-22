@@ -372,10 +372,6 @@ mod tests {
     #[test]
     fn desktop_scope_advertises_the_foreground_opt_in() {
         let def = super::def();
-        assert!(def
-            .description
-            .contains("refuses unless delivery_mode is \"foreground\""));
-        assert!(def.description.contains("browser_pointer hover"));
         let mode = &def.input_schema["properties"]["delivery_mode"];
         assert_eq!(
             mode["enum"],

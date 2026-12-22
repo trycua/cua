@@ -229,8 +229,10 @@ class VM {
         networkMode: NetworkMode? = nil, clipboard: Bool = false,
         vncPolicy: VNCPolicy = .enabled, forwards: [UInt16] = [],
         hostDevices: HostDeviceOptions = .all,
-        guestTimePort: UInt32? = nil
+        guestTimePort: UInt32? = nil,
+        vsockUnixForwards: [VsockUnixForward] = []
     ) async throws {
+        try VsockUnixForward.validate(vsockUnixForwards, guestTimePort: guestTimePort)
         // Defense in depth: the CLI and the controller reject these combinations
         // first, but no caller may reach a VNC-dependent path with VNC disabled.
         try hostDevices.validate(clipboardSync: clipboard)
@@ -363,6 +365,7 @@ class VM {
             activeSocketDevice = Self.usesSocketDevice(
                 forwards: forwards,
                 guestTimePort: guestTimePort,
+                vsockUnixForwards: vsockUnixForwards,
                 hasSavedState: !recoveryMode && vmDirContext.dir.hasSavedState(),
                 savedStateHasVsock: vmDirContext.dir.savedStateHasVsock())
             config.socketDevice = activeSocketDevice
@@ -376,6 +379,15 @@ class VM {
                 } else {
                     Logger.info(
                         "The saved state has no virtio socket device; resuming without the guest time service",
+                        metadata: ["name": vmDirContext.name])
+                }
+            }
+            if !vsockUnixForwards.isEmpty {
+                if activeSocketDevice {
+                    config.vsockUnixForwards = vsockUnixForwards
+                } else {
+                    Logger.info(
+                        "The saved state has no virtio socket device; resuming without the --vsock-unix forwards",
                         metadata: ["name": vmDirContext.name])
                 }
             }
@@ -854,6 +866,7 @@ class VM {
             if service.state == .running || service.state == .paused {
                 try? await service.stop()
             }
+            service.stopVsockServices()
             let fresh = try virtualizationServiceFactory(config)
             virtualizationService = fresh
             try await fresh.start()
@@ -941,6 +954,7 @@ class VM {
         vsockForwarder?.stop()
         vsockForwarder = nil
         vmDirContext.dir.clearVsockSession()
+        virtualizationService?.stopVsockServices()
         if !activeVNCPolicy.isEnabled {
             // No VNC service owns this run's marker, so drop it here. Doing it
             // unconditionally also covers a failed start that never booted.
@@ -1490,14 +1504,15 @@ class VM {
 
     /// Whether the VM gets a virtio socket device. A resume follows the saved
     /// state, which restores only into the devices it was saved with, whatever
-    /// this run asks for; a cold boot gets one for `forwards` or a guest time
-    /// service.
+    /// this run asks for; a cold boot gets one for `forwards`, a guest time
+    /// service or a `--vsock-unix` mapping.
     nonisolated static func usesSocketDevice(
         forwards: [UInt16], guestTimePort: UInt32? = nil,
+        vsockUnixForwards: [VsockUnixForward] = [],
         hasSavedState: Bool, savedStateHasVsock: Bool
     ) -> Bool {
         if hasSavedState { return savedStateHasVsock }
-        return !forwards.isEmpty || guestTimePort != nil
+        return !forwards.isEmpty || guestTimePort != nil || !vsockUnixForwards.isEmpty
     }
 
     /// Publishes `forwards` on host loopback ports through the guest agent

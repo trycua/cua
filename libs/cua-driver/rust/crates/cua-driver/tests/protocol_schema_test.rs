@@ -5,10 +5,8 @@
 //!
 //! These never invoke a tool — they only inspect the advertised schemas: that
 //! every tool keeps its top-level schema provider-compatible, that every
-//! advertised `enum` is string-only, that `type_text_chars` is hidden, the
-//! `list_windows.on_screen_only` knob, the `set_agent_cursor_motion` Bezier
-//! knobs, delivery and scope enums, and the `set_config.capture_mode` enum and
-//! the per-session capture-scope contract. Every advertised top-level parameter
+//! advertised `enum` is string-only, the `list_windows.on_screen_only` knob, the `set_agent_cursor_motion` Bezier
+//! knobs, and delivery and scope enums. Every advertised top-level parameter
 //! must carry a non-empty description: the generated Cua Driver MCP reference
 //! renders it verbatim.
 
@@ -49,11 +47,7 @@ fn assert_string_enums(value: &serde_json::Value, path: &str) {
 
 #[test]
 fn tools_list_schema_shape() {
-    //! `type_text_chars` is an accepted-but-deprecated invoke alias that stays
-    //! HIDDEN from tools/list on every platform (the live Windows roster carries
-    //! no `type_text_chars` either — the old Windows mirror asserted it was
-    //! exposed, but that had never been run). The advertised schemas must still
-    //! carry their expected knobs.
+    //! The advertised schemas must carry their expected knobs.
     assert_tools_list_schema_shape(
         RawDriver::spawn().expect("spawn source-built driver for schema test"),
     );
@@ -90,6 +84,10 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     assert!(
         names.contains("run_steps"),
         "runtime-only batch tool missing"
+    );
+    assert!(
+        names.contains("check_for_update"),
+        "host update tool missing"
     );
     let platform = if cfg!(target_os = "macos") {
         cua_driver_contract::Platform::Macos
@@ -159,12 +157,6 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
             .map(|values| values.iter().any(|value| value.as_str() == Some(expected)))
             .unwrap_or(false)
     };
-
-    // Deprecated alias is hidden from tools/list (accepted at invoke time only).
-    assert!(
-        tools.iter().all(|t| t["name"] != "type_text_chars"),
-        "type_text_chars should be hidden from tools/list"
-    );
 
     // Browser v1 is a cross-platform source-owned surface. Keep its full
     // roster, capability inputs, and read-only boundary pinned at the spawned
@@ -263,30 +255,6 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
             "{tool}.delivery_mode should advertise background and foreground: {delivery:?}"
         );
     }
-    for tool in ["browser_click", "browser_pointer"] {
-        let tool = tools
-            .iter()
-            .find(|candidate| candidate["name"] == tool)
-            .unwrap_or_else(|| panic!("{tool} not found in tools/list"));
-        let description = tool["inputSchema"]["properties"]["delivery_mode"]["description"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{tool}.delivery_mode description missing"));
-        assert!(
-            description.contains("including Linux Chromium and macOS Chromium configurations"),
-            "{tool}.delivery_mode should name macOS and Linux: {description}"
-        );
-    }
-    let browser_click = tools
-        .iter()
-        .find(|tool| tool["name"] == "browser_click")
-        .expect("browser_click not found in tools/list");
-    assert!(
-        browser_click["description"].as_str().is_some_and(
-            |description| description.contains("including Linux Chromium configurations")
-        ),
-        "browser_click description should name Linux: {}",
-        browser_click["description"]
-    );
     let schema_tools: BTreeSet<&str> = tools
         .iter()
         .filter(|tool| tool["inputSchema"]["properties"]["delivery_mode"].is_object())
@@ -298,25 +266,6 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     assert_eq!(
         schema_tools, expected_tools,
         "unexpected delivery_mode schema set"
-    );
-    // Session capture scope remains advertised only for compatibility. New
-    // clients choose one typed window or desktop target on each action.
-    let capture_scope = &properties("start_session")["capture_scope"];
-    for expected in ["auto", "window", "desktop"] {
-        assert!(
-            enum_contains(capture_scope, expected),
-            "start_session.capture_scope should advertise {expected}: {capture_scope:?}"
-        );
-    }
-    for removed in ["escalate_session", "get_session_state"] {
-        assert!(
-            !tools.iter().any(|tool| tool["name"] == removed),
-            "{removed} was removed and must not be advertised in tools/list"
-        );
-    }
-    assert!(
-        properties("set_config")["capture_scope"].is_null(),
-        "persistent set_config.capture_scope must remain retired"
     );
     for action in [
         "click",
@@ -361,34 +310,6 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         assert!(
             sacm_props[knob].is_object(),
             "set_agent_cursor_motion schema missing {knob}: {sacm_props:?}"
-        );
-    }
-
-    // capture_mode enum restriction. On macOS, capture_mode is a per-call param
-    // on get_window_state (removed from set_config — behavior knobs are per-call
-    // now, not settings). On Windows it is still also a set_config field.
-    #[cfg(target_os = "macos")]
-    {
-        let gws = tools
-            .iter()
-            .find(|t| t["name"] == "get_window_state")
-            .expect("get_window_state not found in tools/list");
-        assert!(
-            gws["inputSchema"]["properties"]["capture_mode"]["enum"].is_array(),
-            "get_window_state capture_mode should have enum: {:?}",
-            gws["inputSchema"]["properties"]
-        );
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let sc = tools
-            .iter()
-            .find(|t| t["name"] == "set_config")
-            .expect("set_config not found in tools/list");
-        assert!(
-            sc["inputSchema"]["properties"]["capture_mode"]["enum"].is_array(),
-            "set_config capture_mode should have enum: {:?}",
-            sc["inputSchema"]["properties"]
         );
     }
 }

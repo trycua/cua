@@ -585,7 +585,7 @@ deeper than `~/repo/<worktree>/`. `virtualStoreDirMaxLength: 40` in
 `pnpm-workspace.yaml` keeps those paths short.
 
 ```sh
-cd ../cua-spaces-web && pnpm install --ignore-workspace && pnpm build && cd -
+cd ../cua-spaces-web && pnpm install && pnpm build && cd -
 pnpm install       # here, without --ignore-workspace (see the top of this file)
 pnpm dist:win      # dist/Cua-Spaces-Setup-<v>-x64.exe, -arm64.exe, and both in one
 pnpm dist:linux    # dist/Cua-Spaces-<v>-x86_64.AppImage, -arm64.AppImage, cua-spaces_<v>_{amd64,arm64}.deb
@@ -642,7 +642,7 @@ leaves when removed:
   there is left alone.
 - **Linux deb.** Removing the package removes `/opt/Cua Spaces`; its scripts
   leave users' home folders alone. The CLI the app puts on PATH is a link
-  to the package's `cua` (`~/.local/bin/cua`, as the Swift app links into its
+  to the package's `cua` (`~/.local/bin/cua-spaces`, as the Swift app links into its
   bundle), so it goes with the package and upgrades with it. The autostart
   entry carries `TryExec`, so desktops skip it once the app is gone.
 - **AppImage.** An AppImage stays mounted while any process started from it
@@ -659,9 +659,10 @@ leaves when removed:
 (`scripts/smoke/linux.Dockerfile`), arm64 natively and x64 under emulation.
 Results go to `dist/smoke/linux-<arch>/`. Both arches pass:
 
-- the deb installs to `/opt/Cua Spaces/`, links `/usr/bin/cua-spaces`, and its
-  desktop entry passes `desktop-file-validate`, with
-  `StartupWMClass=cua-spaces` and icons at 32, 64, 128, 256 and 512 px;
+- the deb installs `/opt/Cua Spaces/cua-spaces-app`, links `/usr/bin/cua-spaces-app`
+  (leaving `/usr/bin/cua-spaces` free for the CLI), and its desktop entry passes
+  `desktop-file-validate`, with `StartupWMClass=cua-spaces` and icons at 32, 64,
+  128, 256 and 512 px;
 - the AppImage starts under Xvfb and openbox, maps a window titled
   "Cua Spaces" with `WM_CLASS` `cua-spaces`, and renders the Spaces page
   (`screen.png`);

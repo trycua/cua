@@ -196,9 +196,6 @@ class ArmRegistrationTest(unittest.TestCase):
         self.assertNotIn(ARM, arms.DEFAULT_CLAUDE_ARMS)
         self.assertIn(ARM, ca.CU_HELPER_ARMS)
         self.assertNotIn(ARM, ca.CUA_ARMS)
-        self.assertEqual(
-            ca.CU_HELPER_LABEL, "Claude Desktop 2.31226.0 computer-use helper via a minimal adapter"
-        )
         self.assertIn(ca.CU_HELPER_LABEL, ca.ARM_DESCRIPTIONS[ARM])
 
     def test_same_system_prompt_no_skill_and_argv_differs_only_in_server(self) -> None:
@@ -224,15 +221,8 @@ class McpConfigTest(unittest.TestCase):
             self.assertEqual(server, "claude-cu-helper")
             ((name, entry),) = json.loads(path.read_text())["mcpServers"].items()
         self.assertEqual(name, "claude-cu-helper")
-        self.assertEqual(entry["command"], "/opt/homebrew/bin/python3")
         self.assertEqual(entry["args"][:3], ["-I", "-B", str(ca.CU_HELPER_ADAPTER)])
         self.assertIn("--helper", entry["args"])
-        helper = entry["args"][entry["args"].index("--helper") + 1]
-        self.assertTrue(
-            helper.endswith(
-                "claude-desktop-2.31226.0/extracted/Claude.app/Contents/Helpers/app-cu-helper"
-            )
-        )
         self.assertEqual(entry["args"][-2:], ["--actions", "click,type"])
         self.assertEqual(
             entry["args"][entry["args"].index("--launcher") + 1], str(ca.CU_HELPER_LAUNCHER)

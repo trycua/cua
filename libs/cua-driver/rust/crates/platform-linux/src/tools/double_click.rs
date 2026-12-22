@@ -20,8 +20,8 @@ use super::{
         reveal_pointer_action_target_for, screenshot_scale, spawn_blocking_bounded,
         unavailable_chromium_background, unavailable_synthetic_pointer_background,
         unavailable_wayland_focused_input_background, unavailable_webkit_background,
-        window_local_to_screen, with_pixel_points, x11_pixel_click_no_focus_steal, AimedPoint,
-        PointerRoute, ToolState,
+        window_local_to_screen, with_pixel_points, x11_background_click,
+        x11_pixel_click_no_focus_steal, AimedPoint, PointerRoute, ToolState,
     },
 };
 
@@ -38,17 +38,22 @@ pub struct DoubleClickTool {
 }
 static DCLICK_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+impl DoubleClickTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        args.require_u32("pid")?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Tool for DoubleClickTool {
     fn def(&self) -> &ToolDef {
         DCLICK_DEF.get_or_init(|| ToolDef {
             name: "double_click".into(),
-            description: "Double-click at (x,y) or an element_token (AT-SPI bounds). Background \
-                delivery on X11 sends real button events from the session's virtual master pointer \
-                (path mpx_pointer); a point covered by another application's window is refused \
-                (target_occluded), one covered by this app's own dialog is retargeted to it \
-                (retargeted_to). No focus steal. Provide either (window_id + x/y) or (pid + element_token). \
-                After a zoom call, pass from_zoom=true to auto-translate zoom-image coords.".into(),
+            description: "Double-click an element_token or window_id and screenshot x/y. Use from_zoom:true for zoom \
+                pixels. The X11 background virtual pointer (mpx_pointer) refuses points covered by another \
+                app (target_occluded) and redirects to a covering dialog owned by this app \
+                (retargeted_to).".into(),
             input_schema: json!({"type":"object","required":[],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},
@@ -190,7 +195,16 @@ impl Tool for DoubleClickTool {
                                     }
                                 });
                             }
-                            x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, lxi, lyi, 1, 2)
+                            x11_background_click(pid, || {
+                                x11_pixel_click_no_focus_steal(
+                                    &cursor_id_for_task,
+                                    xid,
+                                    lxi,
+                                    lyi,
+                                    1,
+                                    2,
+                                )
+                            })
                         },
                     )
                     .await;
@@ -309,25 +323,22 @@ impl Tool for DoubleClickTool {
                             // XSendEvent button events are dropped by GTK/Qt and the MPX
                             // uinput path needs /dev/uinput (absent on Xvfb/Xtigervnc), so
                             // neither lands. Mirrors the single-click foreground path.
-                            if let Ok((sx, sy)) = window_local_to_screen(xid, xi as f64, yi as f64)
-                            {
-                                crate::input::send_click_xtest_desktop(
-                                    sx.round() as i32,
-                                    sy.round() as i32,
-                                    1,
-                                    2,
-                                )?;
-                                return Ok(());
-                            }
-                            x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 1, 2)
-                                .map(|_| ())
+                            let (sx, sy) = window_local_to_screen(xid, xi as f64, yi as f64)?;
+                            crate::input::send_click_xtest_desktop(
+                                sx.round() as i32,
+                                sy.round() as i32,
+                                1,
+                                2,
+                            )
                         },
                     )
                     .map(|((), report)| PointerRoute::Foreground {
                         menu_open: report.menu_open,
                     });
                 }
-                x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 1, 2)
+                x11_background_click(pid, || {
+                    x11_pixel_click_no_focus_steal(&cursor_id_for_task, xid, xi, yi, 1, 2)
+                })
             },
         )
         .await;

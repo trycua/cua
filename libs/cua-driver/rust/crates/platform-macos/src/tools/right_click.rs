@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use async_trait::async_trait;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -155,7 +156,7 @@ impl Tool for RightClickTool {
             // A context menu opened in the background raises its window over
             // the user's while another app covers it: refuse instead.
             let menu_guard = element_guard.clone();
-            let refusal = tokio::task::spawn_blocking(move || {
+            let refusal = spawn_blocking(move || {
                 super::menu_raise::background_menu_refusal(
                     pid,
                     wid,
@@ -173,7 +174,7 @@ impl Tool for RightClickTool {
 
             // The context menu steals key focus from the user's app when the
             // target is in the background; the guard hands it back.
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 let _key_focus = crate::key_focus_guard::protect(pid);
                 ax_show_menu(element_guard.as_ptr(), idx, pid, wid)
             })
@@ -254,7 +255,7 @@ impl Tool for RightClickTool {
         // menu) raises the window over the user's while another app covers
         // it: refuse before the cursor moves.
         if let Some(menu_wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
-            let refusal = tokio::task::spawn_blocking(move || unsafe {
+            let refusal = spawn_blocking(move || unsafe {
                 let element =
                     crate::ax::bindings::element_at_screen_position(pid, screen_x, screen_y)?;
                 let refusal = crate::ax::exact_target::element_window_id(element)
@@ -313,7 +314,7 @@ impl Tool for RightClickTool {
             Err(refusal) => return refusal,
         };
         let prompt = cua_driver_core::security_prompt::PromptInput::from_args(&args);
-        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let result = spawn_blocking(move || -> anyhow::Result<()> {
             let _key_focus = (!fg)
                 .then(|| crate::key_focus_guard::protect(pid))
                 .flatten();
@@ -335,6 +336,7 @@ impl Tool for RightClickTool {
                         win_local_y,
                         wid,
                         &m,
+                        route == super::pixel_route::PixelClickRoute::BackgroundJavaAwt,
                     )
                 } else {
                     crate::input::mouse::right_click_at_xy(pid, screen_x, screen_y, &m)
@@ -421,7 +423,7 @@ fn ax_show_menu(element_ptr: usize, idx: usize, pid: i32, wid: u32) -> anyhow::R
     let (wx, wy) = crate::windows::window_bounds_by_id(wid)
         .map(|b| (cx - b.x, cy - b.y))
         .unwrap_or((cx, cy));
-    crate::input::mouse::right_click_at_xy_with_window_local(pid, cx, cy, wx, wy, wid, &[])?;
+    crate::input::mouse::right_click_at_xy_with_window_local(pid, cx, cy, wx, wy, wid, &[], false)?;
     Ok(format!(
         "Right-clicked [{idx}] {role} \"{title}\" at element center ({cx:.0}, {cy:.0}) \
          (pixel right-click; element advertises no AXShowMenu)."

@@ -10,7 +10,7 @@ from mcp.client.stdio import stdio_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "python"))
 
-from driver_env import driver_environment  # noqa: E402
+from driver_env import DRIVER_ARGS, driver_environment  # noqa: E402
 
 REQUIRED_TOOLS = {
     "browser_click",
@@ -24,7 +24,9 @@ REQUIRED_TOOLS = {
 
 async def verify() -> None:
     params = StdioServerParameters(
-        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"), args=["mcp"], env=driver_environment()
+        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"),
+        args=DRIVER_ARGS,
+        env=driver_environment(),
     )
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:

@@ -7,11 +7,19 @@ mod agent_display;
 mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
+mod check_permissions;
 mod click;
 mod clipboard;
+mod cursor_tools;
+pub(crate) mod desktop_pointer_guard;
 mod double_click;
 mod drag;
+mod get_config;
+mod get_cursor_position;
+mod get_desktop_state;
+pub(crate) mod get_screen_size;
 mod get_window_state;
+pub(crate) mod health_report;
 mod hotkey;
 mod invoke_menu;
 mod kill_app;
@@ -20,31 +28,17 @@ mod list_apps;
 mod list_windows;
 mod menu_equivalent;
 mod menu_raise;
-mod press_key;
-mod right_click;
-mod scroll;
-mod set_value;
-mod set_window_frame;
-mod type_text;
-// `screenshot` / `screenshot_compat` modules removed in PR #1692 —
-// `get_window_state` capture_mode:"vision" is the canonical screenshot
-// path. The capture functions they wrapped (ScreenCaptureKit, CGWindow,
-// etc.) live elsewhere under CuaDriverCore::Capture and are reached
-// through GetWindowStateTool.
-mod check_permissions;
-mod cursor_tools;
-mod desktop_pointer_guard;
-mod get_accessibility_tree;
-mod get_config;
-mod get_cursor_position;
-mod get_desktop_state;
-pub(crate) mod get_screen_size;
-pub(crate) mod health_report;
 mod move_cursor;
 mod page;
 mod pixel_route;
+mod press_key;
 pub(crate) mod px_frame;
+mod right_click;
+mod scroll;
 mod set_config;
+mod set_value;
+pub(crate) mod set_window_frame;
+mod type_text;
 mod zoom;
 
 use cua_driver_core::{
@@ -55,6 +49,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::{ax::snapshot::Snapshots, cursor::state::CursorRegistry};
+
+/// Whether the kernel has `pid`. `EPERM` still proves the process exists.
+fn process_exists(pid: i32) -> bool {
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
 
 fn native_window_id(
     window_id: Option<u64>,
@@ -951,11 +952,8 @@ pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationL
     }
 }
 
-/// Finish the post-action observation window and release the wildcard
-/// focus-steal lease. The observation bound is a daemon-launch setting
-/// (`CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` / `CUA_DRIVER_WINDOW_CHANGE_POLL_MS`),
-/// never a per-call argument: every ingress strips `_`-prefixed arguments, so
-/// a tool call cannot shorten focus protection for itself.
+/// Finish the synchronous report. The host controls the suppression
+/// deadline through `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`.
 pub(crate) async fn finish_window_observation(
     snapshot: crate::window_change_detector::Snapshot,
 ) -> crate::window_change_detector::Changes {
@@ -969,7 +967,7 @@ pub(crate) async fn finish_window_observation(
 /// type_text or Cmd+V. Otherwise prefer non-destructive AX focus; the
 /// foreground rung falls back to a real pixel click when needed.
 /// Reuses ClickTool's exact coordinate translation and delivery mode.
-/// `Ok(())` on success; `Err(ToolResult)` short-circuits the caller.
+/// `Ok(false)` when the point's element already held the focus, `Ok(true)` when a focus action ran; `Err(ToolResult)` short-circuits the caller.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn focus_by_pixel(
     state: &Arc<ToolState>,
@@ -981,14 +979,11 @@ pub(crate) async fn focus_by_pixel(
     session: Option<String>,
     session_id: Option<String>,
     from_zoom: bool,
+    native_pixels: bool,
     mutation_lease: Option<&BackgroundMutationLease>,
-) -> Result<(), cua_driver_core::protocol::ToolResult> {
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::tool::Tool;
-    let mut click_args = serde_json::json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": "background",
-        "action": "focus",
-    });
+    let mut click_args = focus_click_args(pid, x, y, "background", "focus", native_pixels);
     if let Some(wid) = window_id {
         click_args["window_id"] = serde_json::json!(wid);
         if let Some(lease) = mutation_lease {
@@ -1007,7 +1002,7 @@ pub(crate) async fn focus_by_pixel(
     // enclosing AXGroup that rejects AXFocused, so the fallback click moved
     // the caret and dropped the selection (#4125).
     if focused_element_holds_point(pid, window_id, x, y, true).await {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(ref s) = session {
         click_args["session"] = serde_json::json!(s);
@@ -1035,7 +1030,7 @@ pub(crate) async fn focus_by_pixel(
         // success alone, which is exactly what the ladder forbids. Confirm the
         // focus actually moved before claiming this rung worked.
         if await_pixel_focus(pid, window_id, x, y).await || !foreground {
-            return Ok(());
+            return Ok(true);
         }
     } else if !foreground {
         return Err(cua_driver_core::protocol::ToolResult::error(format!(
@@ -1045,11 +1040,7 @@ pub(crate) async fn focus_by_pixel(
 
     // Some renderer surfaces do not expose a usable AX focus action. The
     // explicit foreground rung retains its real-click fallback for them.
-    let mut click_args = serde_json::json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": "foreground",
-        "action": "press",
-    });
+    let mut click_args = focus_click_args(pid, x, y, "foreground", "press", native_pixels);
     if let Some(wid) = window_id {
         click_args["window_id"] = serde_json::json!(wid);
     }
@@ -1072,7 +1063,30 @@ pub(crate) async fn focus_by_pixel(
     }
     // Let the renderer register focus before the keystrokes.
     await_pixel_focus(pid, window_id, x, y).await;
-    Ok(())
+    Ok(true)
+}
+
+/// The ClickTool arguments for one rung of [`focus_by_pixel`]. A point that is
+/// already in native window pixels (a web element's AX centre) is marked so
+/// ClickTool does not rescale it by the last screenshot's ratio (#9155);
+/// caller pixels stay in screenshot space.
+fn focus_click_args(
+    pid: i32,
+    x: f64,
+    y: f64,
+    delivery_mode: &str,
+    action: &str,
+    native_pixels: bool,
+) -> serde_json::Value {
+    let mut args = serde_json::json!({
+        "pid": pid, "x": x, "y": y,
+        "delivery_mode": delivery_mode,
+        "action": action,
+    });
+    if native_pixels {
+        args[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
+    }
+    args
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its
@@ -1240,7 +1254,7 @@ pub fn config_file_path() -> std::path::PathBuf {
 
 /// Load `DriverConfig` from `~/.cua-driver/config.json`, falling back to
 /// defaults for any missing or unrecognised keys.  Called at MCP startup so
-/// that `cua-driver config set capture_mode vision` (CLI) carries over into
+/// that `cua-driver config set max_image_dimension 1024` carries over into
 /// the next MCP session without requiring a per-call `set_config`.
 pub fn load_driver_config() -> DriverConfig {
     let mut cfg = DriverConfig::default();
@@ -1253,8 +1267,6 @@ pub fn load_driver_config() -> DriverConfig {
         Ok(v) => v,
         Err(_) => return cfg, // malformed file — use defaults
     };
-    // `capture_mode` is per-call now; old on-disk `capture_mode` and
-    // `capture_scope` keys are intentionally inert.
     if let Some(v) = json.get("max_image_dimension").and_then(|v| v.as_u64()) {
         if let Ok(v32) = u32::try_from(v) {
             cfg.max_image_dimension = v32;
@@ -1292,14 +1304,9 @@ pub fn write_driver_config_key(key: &str, value: &serde_json::Value) -> Result<(
 
 /// Per-session config overrides layered over the global persisted `DriverConfig`.
 ///
-/// The cua-driver daemon is one shared process: every `cua-driver mcp` proxy
-/// connects to it and shares its `ToolState`. `DriverConfig` is therefore
-/// multi-tenant AND persisted to disk — so without session scoping, session A's
-/// `set_config capture_mode=vision` clobbers session B's value and flips the
-/// on-disk default under everyone. These overrides fix that: a named MCP session
-/// gets an in-memory, non-persisted override keyed by its `_session_id`; the
-/// anonymous session (CLI / one-shot `call`) still writes the shared global +
-/// disk. `None` fields mean "fall through to the global layer".
+/// Named MCP sessions get in-memory overrides keyed by `_session_id`.
+/// Anonymous CLI calls update the shared on-disk defaults. Missing fields
+/// inherit the global value.
 #[derive(Clone, Default)]
 pub struct ConfigOverrides {
     pub max_image_dimension: Option<u32>,
@@ -1515,11 +1522,9 @@ pub(crate) fn cursor_overlay_unavailable() -> cua_driver_core::protocol::ToolRes
     }))
 }
 
-/// Register all macOS tools into the registry. `compat` is retained for
-/// launch compatibility but currently has no effect on the tool surface.
+/// Register all macOS tools into the registry.
 pub fn register_all(
     registry: &mut ToolRegistry,
-    compat: bool,
     cursor_overlay_available: bool,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
@@ -1528,6 +1533,7 @@ pub fn register_all(
     // from elements no caller sets a timeout on, so one blocked app cannot
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
+    cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
         registry.guard_store(),
@@ -1691,11 +1697,6 @@ pub fn register_all(
         registry,
         Arc::new(clipboard::MacosClipboard::new()),
     );
-    // The standalone `screenshot` tool was removed in #1692. Window capture
-    // now comes from `get_window_state` (tree plus screenshot by default), while
-    // `get_desktop_state` handles explicit full-display capture. `capture_mode`
-    // is deprecated and ignored. `compat` no longer gates a tool swap here.
-    let _ = compat;
     registry.register(Box::new(get_screen_size::GetScreenSizeTool));
     registry.register(Box::new(get_desktop_state::GetDesktopStateTool::new(
         state.clone(),
@@ -1731,9 +1732,6 @@ pub fn register_all(
     ));
     registry.register(Box::new(get_config::GetConfigTool::new(state.clone())));
     registry.register(Box::new(set_config::SetConfigTool::new(state.clone())));
-    registry.register(Box::new(
-        get_accessibility_tree::GetAccessibilityTreeTool::new(state.clone()),
-    ));
     registry.register(Box::new(zoom::ZoomTool {
         state: state.clone(),
     }));
@@ -1750,7 +1748,7 @@ pub fn register_all(
         registry.protected_resource_ownership(),
     );
     cua_driver_core::browser::register_browser_tools(&browser_engine, registry);
-    // Recording / replay + session-lifecycle tools are platform-independent.
+    // Recording and session lifecycle tools are platform-independent.
     registry.register_recording_tools();
     registry.register_session_tools();
 }
@@ -1837,29 +1835,6 @@ mod open_menu_refusal_tests {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod registry_surface_tests {
-    use super::*;
-
-    fn names(compat: bool) -> Vec<String> {
-        let mut registry = ToolRegistry::new();
-        register_all(&mut registry, compat, false, false, None);
-        registry.tool_names().map(str::to_owned).collect()
-    }
-
-    #[test]
-    fn default_and_legacy_compat_surfaces_have_no_screenshot_tool() {
-        let default = names(false);
-        let compat = names(true);
-        assert!(!default.iter().any(|name| name == "screenshot"));
-        assert!(!compat.iter().any(|name| name == "screenshot"));
-        assert_eq!(
-            default, compat,
-            "legacy compat flag must remain surface-neutral"
-        );
     }
 }
 
@@ -2043,6 +2018,40 @@ mod cursor_overlay_facility_tests {
             .invoke(serde_json::json!({"x": 10, "y": 20, "session": "test"}))
             .await;
         assert_facility_unavailable(result);
+    }
+}
+
+#[cfg(test)]
+mod focus_click_args_tests {
+    use super::focus_click_args;
+    use crate::ax::snapshot::AxSnapshot;
+    use cua_driver_core::snapshot_store::{SnapshotStore, NATIVE_WINDOW_PIXELS_ARG};
+
+    #[test]
+    fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
+        // #9155: web_ax_focus_point returns native window pixels. Without the
+        // marker, ClickTool multiplied them by the last screenshot's downscale
+        // ratio (a miss), or refused when the latest read had no screenshot.
+        for (delivery, action) in [("background", "focus"), ("foreground", "press")] {
+            let store = SnapshotStore::new();
+            store.publish(1, 2, AxSnapshot::from_nodes(&[]));
+            let native = focus_click_args(1, 280.0, 510.0, delivery, action, true);
+            assert_eq!(native[NATIVE_WINDOW_PIXELS_ARG], serde_json::json!(true));
+            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
+            let caller = focus_click_args(1, 280.0, 510.0, delivery, action, false);
+            assert!(caller.get(NATIVE_WINDOW_PIXELS_ARG).is_none());
+            let refusal = store.screenshot_scale(1, Some(2), &caller).unwrap_err();
+            assert_eq!(
+                refusal.structured_content.unwrap()["code"],
+                "screenshot_context_missing"
+            );
+
+            store
+                .publish_for_session(1, 2, AxSnapshot::from_nodes(&[]), None, Some(2.5))
+                .unwrap();
+            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
+            assert_eq!(store.screenshot_scale(1, Some(2), &caller).unwrap(), 2.5);
+        }
     }
 }
 

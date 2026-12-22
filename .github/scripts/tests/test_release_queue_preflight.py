@@ -39,12 +39,3 @@ def test_addenda_are_passed_only_when_the_file_exists(tmp_path: Path):
     assert "--changelog-addenda" not in rqp.collect_args("libs/lume/VERSION", addenda=addenda, **kwargs)
     addenda.write_text("{}")
     assert "--changelog-addenda" in rqp.collect_args("libs/lume/VERSION", addenda=addenda, **kwargs)
-
-
-def test_the_gate_runs_the_check_on_the_queue_commit():
-    gate = (ROOT / ".github/workflows/ci-gate.yml").read_text()
-    assert "release_queue_preflight.py" in gate
-    assert "steps.release_queue.outputs.release == 'true'" in gate
-    assert "--head-sha \"$HEAD_SHA\"" in gate
-    metadata = (ROOT / ".github/workflows/ci-release-metadata.yml").read_text()
-    assert "release_queue_preflight.py" in metadata

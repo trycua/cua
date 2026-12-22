@@ -440,6 +440,7 @@ fn ptr(u: usize) -> *mut AnyObject {
 unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOutcome> {
     // AppKit uses Text Input Sources on this thread from here on.
     crate::input::input_source::main_thread_runs_event_loop();
+    crate::ax::main_thread::claim_driver_nsapp();
     let app_name = host_app_name();
     let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
     let _: bool = msg_send![app, setActivationPolicy: 1i64];
@@ -692,6 +693,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     tick();
     follow();
     if OUTCOME.with(|cell| cell.borrow().is_none()) {
+        let _main_loop = crate::ax::main_thread::enter_main_loop();
         let _: i64 = msg_send![app, runModalForWindow: window];
     }
     let _: () = msg_send![timer, invalidate];
@@ -971,16 +973,7 @@ extern "C" fn on_open_settings(_this: *mut AnyObject, _cmd: Sel, _sender: *mut A
     });
 }
 
-extern "C" fn on_not_now(_this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
-    OUTCOME.with(|cell| *cell.borrow_mut() = Some(PanelOutcome::Dismissed));
-    stop_modal();
-}
-
-extern "C" fn on_window_will_close(
-    _this: *mut AnyObject,
-    _cmd: Sel,
-    _notification: *mut AnyObject,
-) {
+fn dismiss_guide() {
     OUTCOME.with(|cell| {
         let mut outcome = cell.borrow_mut();
         if outcome.is_none() {
@@ -988,6 +981,29 @@ extern "C" fn on_window_will_close(
         }
     });
     stop_modal();
+}
+
+extern "C" fn on_not_now(_this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    dismiss_guide();
+}
+
+extern "C" fn on_window_should_close(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _window: *mut AnyObject,
+) -> Bool {
+    // Use the same dismissal path as Not Now. The panel is hidden after
+    // runModalForWindow: returns, outside AppKit's close-button dispatch.
+    dismiss_guide();
+    Bool::NO
+}
+
+extern "C" fn on_window_will_close(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _notification: *mut AnyObject,
+) {
+    dismiss_guide();
 }
 
 /// End the modal loop. `stopModal` from a timer only takes effect on the
@@ -1043,6 +1059,10 @@ fn target_class() -> &'static objc2::runtime::AnyClass {
             builder.add_method(
                 objc2::sel!(followTick:),
                 on_follow_tick as extern "C" fn(_, _, _),
+            );
+            builder.add_method(
+                objc2::sel!(windowShouldClose:),
+                on_window_should_close as extern "C" fn(_, _, _) -> _,
             );
             builder.add_method(
                 objc2::sel!(windowWillClose:),

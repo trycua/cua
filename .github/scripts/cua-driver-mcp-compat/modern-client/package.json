@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@modelcontextprotocol/client": "2.2.0",
-    "@modelcontextprotocol/core": "2.2.0",
-    "ajv": "8.17.1",
-    "yaml": "2.8.1"
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/core": "2.6.0",
+    "ajv": "8.20.0",
+    "yaml": "2.9.1"
   }
 }

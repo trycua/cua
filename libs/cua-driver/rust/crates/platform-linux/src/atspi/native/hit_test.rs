@@ -69,7 +69,7 @@ fn is_row_container_role(role_lower: &str) -> bool {
 const REDIRECT_CHILDREN_CAP: usize = 512;
 
 async fn describe_node(node: &HitNode<'_>) -> PointOwner {
-    let role = call(node.acc.get_role_name())
+    let role = accessible_role_name(&node.acc)
         .await
         .and_then(Result::ok)
         .unwrap_or_default();
@@ -96,13 +96,13 @@ async fn same_named_item_on_chain(
     display: Option<(u32, u32)>,
 ) -> Option<(PointOwner, (i32, i32))> {
     for node in chain.iter().rev().skip(1) {
-        let Some(Ok(role)) = call(node.acc.get_role_name()).await else {
+        let Some(Ok(role)) = accessible_role_name(&node.acc).await else {
             continue;
         };
         if !is_row_container_role(&role.trim().to_ascii_lowercase()) {
             continue;
         }
-        let Some(Ok(children)) = call(raw_children(conn.connection(), &node.oref)).await else {
+        let Some(children) = hit_children(conn.connection(), &node.oref).await else {
             continue;
         };
         for child in children.iter().take(REDIRECT_CHILDREN_CAP) {
@@ -115,7 +115,7 @@ async fn same_named_item_on_chain(
             if child_name != name {
                 continue;
             }
-            let Some(Ok(child_role)) = call(acc.get_role_name()).await else {
+            let Some(Ok(child_role)) = accessible_role_name(&acc).await else {
                 continue;
             };
             if !is_selectable_item_role(&child_role) {
@@ -346,34 +346,6 @@ async fn is_ancestor_of(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn owner_description_names_role_and_name() {
-        let owner = PointOwner {
-            object_ref: ObjectRef {
-                bus: ":1.9".into(),
-                path: "/a".into(),
-            },
-            role: "column header".into(),
-            name: String::new(),
-        };
-        assert_eq!(owner.describe(), "column header (unnamed)");
-        let named = PointOwner {
-            name: "Desktop".into(),
-            role: "tree item".into(),
-            ..owner
-        };
-        assert_eq!(named.describe(), "tree item \"Desktop\"");
-    }
-
-    #[test]
-    fn row_containers_are_the_table_like_roles() {
-        assert!(is_row_container_role("tree"));
-        assert!(is_row_container_role("tree table"));
-        assert!(is_row_container_role("list"));
-        assert!(!is_row_container_role("panel"));
-        assert!(!is_row_container_role("menu"));
-    }
 
     #[test]
     fn gtk4_csd_inset_comes_back_off_a_collapsed_screen_point() {

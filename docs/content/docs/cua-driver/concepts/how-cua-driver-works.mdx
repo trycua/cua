@@ -13,6 +13,21 @@ action on a real desktop, and reports what happened.
 model -> agent harness -> Cua Driver (MCP, CLI, or SDK) -> OS accessibility + input -> apps
 ```
 
+## Packed MCP and live sessions
+
+On Windows and Linux, bare `cua-driver mcp` serves the **packed surface** by
+default (`apps` to list/select/launch a target app, `computer` to observe and
+execute batches of up to 12 ordered actions on a single-use `view`, plus
+`browser` and `recording` when enabled). `cua-driver mcp --pid PID` serves only
+`computer`, locked to that process. Underneath, `computer` maintains a
+continuous live window watch that verifies window identity, geometry, and
+surface safety before each action in the batch.
+
+`--legacy-mcp`, `--socket`, `--text-only`, embedded hosts, and default macOS
+`cua-driver mcp` (proxied to `CuaDriver.app`) advertise the full individual tool
+surface below; on packed connections those legacy tool names remain callable
+unlisted.
+
 ## Observe: tree and pixels together
 
 `get_window_state(pid, window_id)` returns the window's accessibility tree and
@@ -70,6 +85,20 @@ content can echo a write they did not apply, so the driver reports those as
 `confirmed`, observe again and check. Refusals carry a `code` and a recovery
 hint; `stale_element_token` means snapshot again, not that the element route is
 broken.
+
+## Unified pacing and observation
+
+Cursor overlay motion runs asynchronously and never stalls input dispatch.
+Post-action window-change observation shares one policy across direct calls,
+`run_steps` / `run_script` batches, and live `computer` sessions: direct calls
+and the final step of a batch wait for the full synchronous report window
+(`800 ms` on Linux X11 foreground, `300 ms` on macOS), while intermediate
+batch/script steps and active live sessions cap the synchronous report (`100 ms`
+on Linux X11, `100 ms` or immediate `0 ms` on detachable macOS tools) and let
+the remainder of the watch run detached without dropping focus or grab checks.
+See [Use the SDK](/cua-driver/guides/use-the-sdk#expose-mcp-from-a-desktop-app)
+for the `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` and `CUA_DRIVER_BATCH_PACING`
+overrides.
 
 ## Platform mechanisms
 

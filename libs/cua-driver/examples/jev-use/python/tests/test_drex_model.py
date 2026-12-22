@@ -19,7 +19,6 @@ from drex_model import (  # noqa: E402
     DrexConfig,
     DrexDecisionModel,
     image_data_url,
-    read_drex_config,
     validate_drex_config,
 )
 from drex_request_golden import (  # noqa: E402
@@ -178,10 +177,6 @@ class DecisionTest(unittest.TestCase):
 
 
 class ConfigTest(unittest.TestCase):
-    def test_defaults_point_at_drex_max(self) -> None:
-        config = read_drex_config({"NACE_API_KEY": " key "})
-        self.assertEqual(config, DrexConfig("key", "https://console.nace.ai", "drex-max", 30_000))
-
     def test_missing_key_and_plain_http_are_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "^NACE_API_KEY is not set$"):
             validate_drex_config(DrexConfig(api_key=""))

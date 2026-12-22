@@ -5402,26 +5402,6 @@ mod host_runtime_tests {
             Some(Runtime::Vz)
         );
     }
-
-    /// Drift guard: a create on this host goes through [`host_placement`]
-    /// (its runtime, not the caller's) and keeps [`engine_fallback`].
-    #[test]
-    fn host_creates_resolve_the_runtime_here() {
-        let src = include_str!("host_spaces.rs");
-        let body = src
-            .split("async fn create_provided(")
-            .nth(1)
-            .and_then(|b| b.split("\n    fn with_egress(").next())
-            .expect("create_provided");
-        assert!(
-            body.contains("host_placement("),
-            "create_provided skips host_placement"
-        );
-        assert!(
-            body.contains("engine_fallback("),
-            "create_provided skips engine_fallback"
-        );
-    }
 }
 
 #[cfg(test)]

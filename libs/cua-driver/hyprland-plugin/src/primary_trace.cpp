@@ -1,6 +1,5 @@
 #include "primary_trace.hpp"
-#include <src/Compositor.hpp>
-#include <src/managers/SeatManager.hpp>
+#include "hyprland_managers.hpp"
 #include <src/pointer/PointerManager.hpp>
 #include <src/plugins/PluginAPI.hpp>
 #include <src/protocols/core/Compositor.hpp>
@@ -44,10 +43,10 @@ struct PrimaryTrace::Impl {
         motion = HyprlandAPI::createFunctionHook(plugin, matches.front().address, reinterpret_cast<void*>(moved));
         if (!motion || !motion->hook()) throw std::runtime_error("primary cursor trace hook refused");
         live = this;
-        logger = wl_display_add_protocol_logger(g_pCompositor->m_wlDisplay, protocol, this);
+        logger = wl_display_add_protocol_logger(compositor()->m_wlDisplay, protocol, this);
         if (!logger) throw std::runtime_error("primary protocol trace unavailable");
-        pointer_focus = g_pSeatManager->m_events.pointerFocusChange.listen([this] { record("pointer_focus", 0); });
-        keyboard_focus = g_pSeatManager->m_events.keyboardFocusChange.listen([this] { record("keyboard_focus", 0); });
+        pointer_focus = seat_manager()->m_events.pointerFocusChange.listen([this] { record("pointer_focus", 0); });
+        keyboard_focus = seat_manager()->m_events.keyboardFocusChange.listen([this] { record("keyboard_focus", 0); });
     }
     ~Impl() {
         active = false;

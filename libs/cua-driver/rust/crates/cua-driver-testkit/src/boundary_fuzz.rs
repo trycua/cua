@@ -128,10 +128,8 @@ const INTERESTING_STRINGS: &[&str] = &[
 /// Runtime-only tool names that never appear in the published contract but do
 /// hit dedicated boundary branches (aliases, host-approval stamping, replay).
 const RUNTIME_ONLY_TOOLS: &[&str] = &[
-    "type_text_chars",
     "browser_download",
     "browser_prepare",
-    "replay_trajectory",
     "get_window_state",
     "list_windows",
     "kill_app",
@@ -601,9 +599,7 @@ pub fn registry_invoke(data: &[u8]) {
     let tool = arbitrary_tool_name(&mut u);
     let args = arbitrary_arguments(&mut u);
     let registry = stub_registry();
-    let known = registry.get_def(&tool).is_some()
-        || tool == "type_text_chars"
-        || cua_driver_core::tool::renamed_tool(&tool).is_some();
+    let known = registry.get_def(&tool).is_some();
 
     let result =
         runtime().block_on(registry.invoke_with_context(&tool, args, unrestricted_context()));

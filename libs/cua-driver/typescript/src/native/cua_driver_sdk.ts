@@ -313,10 +313,6 @@ export type RuntimeAuthorizationOptions = {
      * Optional in standard and unrestricted; required when compatibility mode is bounded.
      */
     compatibilityCapabilityManifestPath?: string,
-    /**
-     * Deprecated alias for `compatibility_capability_manifest_path`.
-     */
-    compatibilityBoundedManifestPath?: string,
     unrestrictedAcknowledged: boolean,
     maxSessionTtlSeconds: bigint,
     maxIdleTtlSeconds: bigint
@@ -347,7 +343,6 @@ const FfiConverterTypeRuntimeAuthorizationOptions = (() => {
                 allowedModes: FfiConverterSequenceTypeSessionPermissionMode.read(from),
                 compatibilityMode: FfiConverterTypeSessionPermissionMode.read(from),
                 compatibilityCapabilityManifestPath: FfiConverterOptionalString.read(from),
-                compatibilityBoundedManifestPath: FfiConverterOptionalString.read(from),
                 unrestrictedAcknowledged: FfiConverterBool.read(from),
                 maxSessionTtlSeconds: FfiConverterUInt64.read(from),
                 maxIdleTtlSeconds: FfiConverterUInt64.read(from)
@@ -357,7 +352,6 @@ const FfiConverterTypeRuntimeAuthorizationOptions = (() => {
             FfiConverterSequenceTypeSessionPermissionMode.write(value.allowedModes, into);
             FfiConverterTypeSessionPermissionMode.write(value.compatibilityMode, into);
             FfiConverterOptionalString.write(value.compatibilityCapabilityManifestPath, into);
-            FfiConverterOptionalString.write(value.compatibilityBoundedManifestPath, into);
             FfiConverterBool.write(value.unrestrictedAcknowledged, into);
             FfiConverterUInt64.write(value.maxSessionTtlSeconds, into);
             FfiConverterUInt64.write(value.maxIdleTtlSeconds, into);
@@ -366,7 +360,6 @@ const FfiConverterTypeRuntimeAuthorizationOptions = (() => {
             return FfiConverterSequenceTypeSessionPermissionMode.allocationSize(value.allowedModes) +
              FfiConverterTypeSessionPermissionMode.allocationSize(value.compatibilityMode) +
              FfiConverterOptionalString.allocationSize(value.compatibilityCapabilityManifestPath) +
-             FfiConverterOptionalString.allocationSize(value.compatibilityBoundedManifestPath) +
              FfiConverterBool.allocationSize(value.unrestrictedAcknowledged) +
              FfiConverterUInt64.allocationSize(value.maxSessionTtlSeconds) +
              FfiConverterUInt64.allocationSize(value.maxIdleTtlSeconds);
@@ -381,7 +374,6 @@ const FfiConverterTypeRuntimeAuthorizationOptions = (() => {
  * to use [`DriverOptions`] and inherit the compatibility session.
  */
 export type ConfiguredDriverOptions = {
-    claudeCodeCompatibility: boolean,
     authorization: RuntimeAuthorizationOptions
 }
 
@@ -406,17 +398,14 @@ const FfiConverterTypeConfiguredDriverOptions = (() => {
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
             return {
-                claudeCodeCompatibility: FfiConverterBool.read(from),
                 authorization: FfiConverterTypeRuntimeAuthorizationOptions.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
-            FfiConverterBool.write(value.claudeCodeCompatibility, into);
             FfiConverterTypeRuntimeAuthorizationOptions.write(value.authorization, into);
         }
         allocationSize(value: TypeName): number {
-            return FfiConverterBool.allocationSize(value.claudeCodeCompatibility) +
-             FfiConverterTypeRuntimeAuthorizationOptions.allocationSize(value.authorization);
+            return FfiConverterTypeRuntimeAuthorizationOptions.allocationSize(value.authorization);
 
         }
     };
@@ -2454,8 +2443,8 @@ const FfiConverterTypeDriverMetadata = (() => {
  */
 export type DriverOptions = {
     /**
-     * Preserve the temporary reduced screenshot surface used by older Claude
-     * Code integrations. New applications should leave this false.
+     * On macOS, the Python and TypeScript packages use an embedded
+     * driver for Claude Code integrations, bypassing daemon discovery.
      */
     claudeCodeCompatibility: boolean
 }
@@ -2932,11 +2921,6 @@ export type EmbeddedDriverHostOptions = {
     permissionMode?: EmbeddedPermissionMode,
     capabilityManifestPath?: string,
     approveCapabilityManifest: boolean,
-    /**
-     * Deprecated aliases retained for compatibility.
-     */
-    sessionPolicyPath?: string,
-    approveSessionPolicy: boolean,
     dangerouslyBypassApprovals: boolean,
     environment: Array<EmbeddedEnvironmentVariable>,
     inheritStderr: boolean,
@@ -2977,8 +2961,6 @@ const FfiConverterTypeEmbeddedDriverHostOptions = (() => {
                 permissionMode: FfiConverterOptionalTypeEmbeddedPermissionMode.read(from),
                 capabilityManifestPath: FfiConverterOptionalString.read(from),
                 approveCapabilityManifest: FfiConverterBool.read(from),
-                sessionPolicyPath: FfiConverterOptionalString.read(from),
-                approveSessionPolicy: FfiConverterBool.read(from),
                 dangerouslyBypassApprovals: FfiConverterBool.read(from),
                 environment: FfiConverterSequenceTypeEmbeddedEnvironmentVariable.read(from),
                 inheritStderr: FfiConverterBool.read(from),
@@ -2995,8 +2977,6 @@ const FfiConverterTypeEmbeddedDriverHostOptions = (() => {
             FfiConverterOptionalTypeEmbeddedPermissionMode.write(value.permissionMode, into);
             FfiConverterOptionalString.write(value.capabilityManifestPath, into);
             FfiConverterBool.write(value.approveCapabilityManifest, into);
-            FfiConverterOptionalString.write(value.sessionPolicyPath, into);
-            FfiConverterBool.write(value.approveSessionPolicy, into);
             FfiConverterBool.write(value.dangerouslyBypassApprovals, into);
             FfiConverterSequenceTypeEmbeddedEnvironmentVariable.write(value.environment, into);
             FfiConverterBool.write(value.inheritStderr, into);
@@ -3012,8 +2992,6 @@ const FfiConverterTypeEmbeddedDriverHostOptions = (() => {
              FfiConverterOptionalTypeEmbeddedPermissionMode.allocationSize(value.permissionMode) +
              FfiConverterOptionalString.allocationSize(value.capabilityManifestPath) +
              FfiConverterBool.allocationSize(value.approveCapabilityManifest) +
-             FfiConverterOptionalString.allocationSize(value.sessionPolicyPath) +
-             FfiConverterBool.allocationSize(value.approveSessionPolicy) +
              FfiConverterBool.allocationSize(value.dangerouslyBypassApprovals) +
              FfiConverterSequenceTypeEmbeddedEnvironmentVariable.allocationSize(value.environment) +
              FfiConverterBool.allocationSize(value.inheritStderr) +
@@ -3347,11 +3325,7 @@ export type TrustedSessionOptions = {
     mode: SessionPermissionMode,
     ttlSeconds: bigint,
     idleTtlSeconds: bigint,
-    capabilityManifestPath?: string,
-    /**
-     * Deprecated alias for `capability_manifest_path`.
-     */
-    boundedManifestPath?: string
+    capabilityManifestPath?: string
 }
 
 /**
@@ -3359,7 +3333,7 @@ export type TrustedSessionOptions = {
  */
 export const TrustedSessionOptions = (() => {
     const defaults = () => ({
-        capabilityManifestPath: undefined,
+        capabilityManifestPath: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<TrustedSessionOptions, ReturnType<typeof defaults>>(defaults);
@@ -3380,8 +3354,7 @@ const FfiConverterTypeTrustedSessionOptions = (() => {
                 mode: FfiConverterTypeSessionPermissionMode.read(from),
                 ttlSeconds: FfiConverterUInt64.read(from),
                 idleTtlSeconds: FfiConverterUInt64.read(from),
-                capabilityManifestPath: FfiConverterOptionalString.read(from),
-                boundedManifestPath: FfiConverterOptionalString.read(from)
+                capabilityManifestPath: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -3390,15 +3363,13 @@ const FfiConverterTypeTrustedSessionOptions = (() => {
             FfiConverterUInt64.write(value.ttlSeconds, into);
             FfiConverterUInt64.write(value.idleTtlSeconds, into);
             FfiConverterOptionalString.write(value.capabilityManifestPath, into);
-            FfiConverterOptionalString.write(value.boundedManifestPath, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.publicSession) +
              FfiConverterTypeSessionPermissionMode.allocationSize(value.mode) +
              FfiConverterUInt64.allocationSize(value.ttlSeconds) +
              FfiConverterUInt64.allocationSize(value.idleTtlSeconds) +
-             FfiConverterOptionalString.allocationSize(value.capabilityManifestPath) +
-             FfiConverterOptionalString.allocationSize(value.boundedManifestPath);
+             FfiConverterOptionalString.allocationSize(value.capabilityManifestPath);
 
         }
     };
@@ -5651,10 +5622,6 @@ export interface CuaDriverLike {
     typeText(input: TypeTextInput, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ToolResult>;
     verifyState(input: VerifyStateInput, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ToolResult>;
 }
-/**
- * @deprecated Use `CuaDriverLike` instead.
- */
-export type CuaDriverInterface = CuaDriverLike;
 
 
 export class CuaDriver extends UniffiAbstractObject implements CuaDriverLike {
@@ -7168,10 +7135,6 @@ export interface CuaDriverSessionLike {
     typeText(input: TypeTextInput, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ToolResult>;
     verifyState(input: VerifyStateInput, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ToolResult>;
 }
-/**
- * @deprecated Use `CuaDriverSessionLike` instead.
- */
-export type CuaDriverSessionInterface = CuaDriverSessionLike;
 
 
 export class CuaDriverSession extends UniffiAbstractObject implements CuaDriverSessionLike {
@@ -8253,10 +8216,6 @@ export interface CursorTrajectoryLike {
     target(): CursorMotionRect;
     targetKnown(): boolean;
 }
-/**
- * @deprecated Use `CursorTrajectoryLike` instead.
- */
-export type CursorTrajectoryInterface = CursorTrajectoryLike;
 
 
 /**
@@ -9134,10 +9093,6 @@ export interface EmbeddedCuaDriverHostLike {
     stop(asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<void>;
     waitForExit(generation: string, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<EmbeddedDriverExit>;
 }
-/**
- * @deprecated Use `EmbeddedCuaDriverHostLike` instead.
- */
-export type EmbeddedCuaDriverHostInterface = EmbeddedCuaDriverHostLike;
 
 
 export class EmbeddedCuaDriverHost extends UniffiAbstractObject implements EmbeddedCuaDriverHostLike {
@@ -9438,10 +9393,6 @@ export interface McpDriverChannelLike {
     open(asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<void>;
     publicSession() /*throws*/: string;
 }
-/**
- * @deprecated Use `McpDriverChannelLike` instead.
- */
-export type McpDriverChannelInterface = McpDriverChannelLike;
 
 
 export class McpDriverChannel extends UniffiAbstractObject implements McpDriverChannelLike {

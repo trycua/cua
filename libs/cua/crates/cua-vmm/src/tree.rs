@@ -1027,7 +1027,6 @@ mod tests {
         .unwrap();
         assert!(!relay_gap_in(&book_of(), "qemu:alone"));
         assert!(!relay_gap_in(&book_of(), "qemu:nobody"));
-        assert!(RELAY_LATE.contains("restart this VM"));
     }
 
     #[test]

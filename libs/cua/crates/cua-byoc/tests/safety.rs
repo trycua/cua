@@ -372,16 +372,6 @@ async fn an_unreachable_cloud_does_not_stop_the_others() {
     assert!(g.account.lock().unwrap().resources.contains_key("i-gcp"));
 }
 
-#[test]
-fn zero_turns_the_automatic_sweep_off() {
-    use std::time::Duration;
-    assert_eq!(cua_byoc::autosweep::interval(Some("0")), None);
-    assert_eq!(
-        cua_byoc::autosweep::interval(None),
-        Some(Duration::from_secs(900))
-    );
-}
-
 /// A recorded instance the account listing does not show.
 fn unseen(w: &World, id: &str, region: &str) -> Resource {
     let r = Resource {

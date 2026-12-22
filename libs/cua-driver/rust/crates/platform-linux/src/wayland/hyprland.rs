@@ -958,6 +958,24 @@ pub fn target_is_active(address: u64, pid: Option<u32>) -> Result<bool> {
     ))
 }
 
+/// Pid of the currently focused client window, or `Ok(None)` when no client
+/// window holds keyboard focus.
+pub fn active_window_pid() -> Result<Option<u32>> {
+    let active: serde_json::Value = query("j/activewindow")?;
+    if active
+        .get("address")
+        .and_then(|v| v.as_str())
+        .is_none_or(str::is_empty)
+    {
+        return Ok(None);
+    }
+    Ok(active
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|&pid| pid != 0))
+}
+
 fn capture_target(windows: &[Window], address: u64, pid: Option<u32>) -> Result<Window> {
     let target = windows
         .iter()

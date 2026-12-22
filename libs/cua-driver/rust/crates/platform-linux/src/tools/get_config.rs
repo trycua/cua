@@ -37,7 +37,6 @@ impl Tool for GetConfigTool {
             "version": env!("CARGO_PKG_VERSION"),
             "source_sha": option_env!("CUA_DRIVER_SOURCE_SHA"),
             "platform": "linux",
-            "capture_mode": cfg.capture_mode,
             "max_image_dimension": cfg.max_image_dimension,
             "cursor": cursor_overlay::cursor_options::saved_config_json(),
             "get_window_state": cua_driver_core::walk_defaults::config_json(

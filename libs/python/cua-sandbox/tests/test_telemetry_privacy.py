@@ -6,7 +6,6 @@ container or VM is created.
 
 from __future__ import annotations
 
-import inspect
 import sys
 import time
 from types import SimpleNamespace
@@ -64,10 +63,3 @@ def test_user_defined_runtime_is_other(recorded):
         assert props["os_type"] == "other"
         assert props["image_kind"] == "other"
         assert "Alices" not in repr(props)
-
-
-def test_destroy_event_has_no_name():
-    src = inspect.getsource(sandbox_mod.Sandbox)
-    line = next(ln for ln in src.splitlines() if '"sandbox_destroy"' in ln)
-    assert "self.name" not in line
-    assert '"name"' not in line

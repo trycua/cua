@@ -156,7 +156,7 @@ class MixedVersions(unittest.TestCase):
             prefix = Path(tempfile.mkdtemp(dir=self.tmp.name))
             p = self.sh("linux", arch, prefix)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-            ran = subprocess.run([str(prefix / "p/bin/cua-spaces")], capture_output=True, text=True)
+            ran = subprocess.run([str(prefix / "p/bin/cua-spaces-app")], capture_output=True, text=True)
             self.assertEqual(ran.stdout.strip(), "cua-spaces 1.2.5", label)
 
     def test_install_sh_plans_the_newest_macos_build(self):

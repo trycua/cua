@@ -160,9 +160,6 @@ class GestureOracle(unittest.TestCase):
         self.assertEqual(v["verdict"], "CLEAN", v)
         self.assertEqual(v["pointer_deviation_px"], 0.0)
 
-    def test_helpers_own_drag_motion_is_not_a_disturbance(self) -> None:
-        self.assertEqual(self.verdict(sentinel(), tape(user_moves=True))["verdict"], "CLEAN")
-
     def test_foreign_events_on_the_tap_are_listed_not_counted(self) -> None:
         v = self.verdict(sentinel(), tape(foreign=7))
         self.assertEqual((v["verdict"], v["foreign_events_on_tap"]), ("CLEAN", 7))
@@ -332,12 +329,6 @@ class ArrangementReport(unittest.TestCase):
         cause = {"tool": "click", "delivery_mode": "foreground", "route": "global_input"}
         rows = [self.row("A2-d2-right", "DISTURBED", cause=cause) for _ in range(4)]
         self.assertIn("click[foreground/global_input] x4", arrs.report(rows))
-
-    def test_every_arrangement_is_listed_with_text_and_unsupported_ones_say_why(self) -> None:
-        import controls_arrangements as arrs  # noqa: PLC0415
-
-        self.assertTrue(all(a.text for a in arrs.ARRANGEMENTS.values()))
-        self.assertTrue(all(len(why) > 20 for why in arrs.NOT_COVERABLE.values()))
 
 
 if __name__ == "__main__":

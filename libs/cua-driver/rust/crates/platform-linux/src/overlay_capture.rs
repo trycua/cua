@@ -55,6 +55,23 @@ pub struct ResidualPatch {
     pub uploaded: Vec<u8>,
 }
 
+impl ResidualPatch {
+    fn valid(&self) -> bool {
+        let expected = self.width.saturating_mul(self.height).saturating_mul(4);
+        self.under.len() == expected && self.uploaded.len() == expected
+    }
+
+    fn backdrop_at(&self, x: i64, y: i64) -> Option<&[u8]> {
+        let x = offset_i64(x - i64::from(self.x), 0, self.width)?;
+        let y = offset_i64(y - i64::from(self.y), 0, self.height)?;
+        if !self.valid() {
+            return None;
+        }
+        let start = (y * self.width + x) * 4;
+        Some(&self.under[start..start + 3])
+    }
+}
+
 /// What the overlay owner reported after hiding.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HiddenOverlay {
@@ -177,14 +194,28 @@ pub static CAPTURE_HOLD: CaptureHold = CaptureHold::new();
 /// root, `width * height * 4`) with the desktop recorded under them.
 ///
 /// A patch only speaks for pixels it actually painted (`uploaded != under`).
-/// For those, the newest patch decides: if the captured pixel still equals
-/// what that patch uploaded, the window below never repainted and the pixel is
-/// replaced with `under`; otherwise the window repainted and the capture is
-/// the truth. Pixels a patch did not paint fall through to older patches.
+/// The newest paint must match the capture exactly. A match can still be
+/// ambiguous when the application repainted its original background in a
+/// colour the cursor also uses. Keep the live pixel if an earlier backdrop
+/// at that position corroborates it. Unpainted pixels fall through.
 ///
 /// Returns how many pixels were replaced.
 pub fn scrub_residual_overlay(
     rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    patches: &[ResidualPatch],
+) -> usize {
+    scrub_residual_overlay_region(rgba, 0, 0, width, height, patches)
+}
+
+/// Like [`scrub_residual_overlay`], for a sub-rectangle whose top-left corner
+/// is `(origin_x, origin_y)` in root-window coordinates (such as a window or
+/// root-region screenshot).
+pub fn scrub_residual_overlay_region(
+    rgba: &mut [u8],
+    origin_x: i32,
+    origin_y: i32,
     width: usize,
     height: usize,
     patches: &[ResidualPatch],
@@ -194,17 +225,18 @@ pub fn scrub_residual_overlay(
     }
     let mut decided = vec![false; width * height];
     let mut replaced = 0;
-    for patch in patches {
-        let expected = patch.width.saturating_mul(patch.height).saturating_mul(4);
-        if patch.under.len() != expected || patch.uploaded.len() != expected {
+    for (i, patch) in patches.iter().enumerate() {
+        if !patch.valid() {
             continue;
         }
+        let local_x = i64::from(patch.x) - i64::from(origin_x);
+        let local_y = i64::from(patch.y) - i64::from(origin_y);
         for row in 0..patch.height {
-            let Some(y) = offset(patch.y, row, height) else {
+            let Some(y) = offset_i64(local_y, row, height) else {
                 continue;
             };
             for column in 0..patch.width {
-                let Some(x) = offset(patch.x, column, width) else {
+                let Some(x) = offset_i64(local_x, column, width) else {
                     continue;
                 };
                 let source = (row * patch.width + column) * 4;
@@ -225,6 +257,14 @@ pub fn scrub_residual_overlay(
                     && captured[1] == uploaded[1]
                     && captured[2] == uploaded[0]
                 {
+                    let root_x = i64::from(patch.x) + column as i64;
+                    let root_y = i64::from(patch.y) + row as i64;
+                    if patches[i + 1..]
+                        .iter()
+                        .any(|old| old.backdrop_at(root_x, root_y) == Some(uploaded))
+                    {
+                        continue;
+                    }
                     rgba[target] = under[2];
                     rgba[target + 1] = under[1];
                     rgba[target + 2] = under[0];
@@ -236,8 +276,8 @@ pub fn scrub_residual_overlay(
     replaced
 }
 
-fn offset(origin: i32, delta: usize, limit: usize) -> Option<usize> {
-    let value = i64::from(origin) + i64::try_from(delta).ok()?;
+fn offset_i64(origin: i64, delta: usize, limit: usize) -> Option<usize> {
+    let value = origin.checked_add(i64::try_from(delta).ok()?)?;
     usize::try_from(value).ok().filter(|value| *value < limit)
 }
 
@@ -350,6 +390,57 @@ pub fn verify_hidden_capture(
     }
 }
 
+/// Scrub leftover non-composited overlay pixels from a captured window or
+/// region image whose top-left corner sits at `(origin_x, origin_y)` on root.
+/// Returns the image unchanged when no residual patches exist.
+#[cfg(target_os = "linux")]
+pub fn scrub_captured_image_region(
+    image: cua_driver_core::image_utils::CapturedImage,
+    origin_x: i32,
+    origin_y: i32,
+    hidden: Option<&HiddenOverlay>,
+) -> cua_driver_core::image_utils::CapturedImage {
+    use cua_driver_core::image_utils::CapturedImage;
+    let Some(hidden) = hidden.filter(|hidden| !hidden.residual.is_empty()) else {
+        return image;
+    };
+    match image {
+        CapturedImage::Rgba(mut frame) => {
+            scrub_residual_overlay_region(
+                &mut frame.rgba,
+                origin_x,
+                origin_y,
+                frame.width as usize,
+                frame.height as usize,
+                &hidden.residual,
+            );
+            CapturedImage::Rgba(frame)
+        }
+        CapturedImage::Png(png) => {
+            let Ok(decoded) = image::load_from_memory(&png) else {
+                return CapturedImage::Png(png);
+            };
+            let decoded = decoded.to_rgba8();
+            let (width, height) = decoded.dimensions();
+            let mut rgba = decoded.into_raw();
+            let replaced = scrub_residual_overlay_region(
+                &mut rgba,
+                origin_x,
+                origin_y,
+                width as usize,
+                height as usize,
+                &hidden.residual,
+            );
+            if replaced == 0 {
+                return CapturedImage::Png(png);
+            }
+            cua_driver_core::image_utils::encode_rgba_to_png(&rgba, width, height)
+                .map(CapturedImage::Png)
+                .unwrap_or(CapturedImage::Png(png))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +525,34 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_backdrop_distinguishes_a_repaint_from_nearby_residue() {
+        // The cursor colour also occurs in the application. After the
+        // expose only the first pixel is back to the original backdrop.
+        let older = ResidualPatch {
+            x: 51,
+            y: 80,
+            width: 2,
+            height: 1,
+            under: bgrx(&[CURSOR, DESK]),
+            uploaded: bgrx(&[REPAINTED, REPAINTED]),
+        };
+        let recent = ResidualPatch {
+            x: 50,
+            y: 80,
+            width: 3,
+            height: 1,
+            under: bgrx(&[DESK, REPAINTED, DESK]),
+            uploaded: bgrx(&[DESK, CURSOR, CURSOR]),
+        };
+        let mut capture = rgba(&[CURSOR, CURSOR]);
+        assert_eq!(
+            scrub_residual_overlay_region(&mut capture, 51, 80, 2, 1, &[recent, older]),
+            1
+        );
+        assert_eq!(capture, rgba(&[CURSOR, DESK]));
+    }
+
+    #[test]
     fn patches_are_clipped_to_the_screen() {
         let mut capture = rgba(&[CURSOR, DESK]);
         let patch = ResidualPatch {
@@ -491,6 +610,24 @@ mod tests {
         hold.answer(second, HoldAnswer::Failed("stale".into()));
         assert_eq!(hold.wait_answer(third, Duration::ZERO), None);
         assert_eq!(hold.unanswered_request(), Some(third));
+    }
+
+    #[test]
+    fn scrub_residual_overlay_region_applies_window_origin_offset() {
+        let mut capture = rgba(&[DESK, CURSOR, DESK, DESK]);
+        let patch = ResidualPatch {
+            x: 101,
+            y: 200,
+            width: 1,
+            height: 1,
+            under: bgrx(&[DESK]),
+            uploaded: bgrx(&[CURSOR]),
+        };
+        assert_eq!(
+            scrub_residual_overlay_region(&mut capture, 100, 200, 2, 2, &[patch]),
+            1
+        );
+        assert_eq!(capture, rgba(&[DESK, DESK, DESK, DESK]));
     }
 
     #[test]

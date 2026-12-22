@@ -227,7 +227,7 @@ fn snapshot_elements(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolRe
         serde_json::json!({
             "pid": pid as i64,
             "window_id": window_id,
-            "capture_mode": "ax"
+
         }),
     )
 }
@@ -639,7 +639,10 @@ fn harness_appkit_foreground_single_click_has_one_ordered_native_pair() {
         );
         std::thread::sleep(Duration::from_millis(750));
         let events = read_events();
-        let received = &events[1..];
+        let received: Vec<&serde_json::Value> = events[1..]
+            .iter()
+            .filter(|event| event["kind"] != "moved")
+            .collect();
         assert_eq!(
         received.len(),
         2,
@@ -649,7 +652,22 @@ fn harness_appkit_foreground_single_click_has_one_ordered_native_pair() {
         assert_eq!(received[1]["kind"], "up");
         let expected_x = initial[0]["width"].as_f64().unwrap() / 2.0;
         let expected_y = initial[0]["height"].as_f64().unwrap() / 2.0;
-        for event in received {
+        // A view that arms a control on pointer movement must see the pointer
+        // arrive at the target before the press, as with a physical mouse.
+        let down_index = events
+            .iter()
+            .position(|event| event["kind"] == "down")
+            .expect("down event");
+        assert!(
+            events[1..down_index]
+                .iter()
+                .any(|event| event["kind"] == "moved"
+                    && event["window_id"].as_u64() == Some(wid)
+                    && (event["x"].as_f64().unwrap() - expected_x).abs() <= 1.0
+                    && (event["y"].as_f64().unwrap() - expected_y).abs() <= 1.0),
+            "the pointer must move to the target before the press: {events:?}"
+        );
+        for event in &received {
             assert_eq!(event["window_id"].as_u64(), Some(wid));
             assert_eq!(event["click_count"], 1);
             assert!(
@@ -748,7 +766,10 @@ fn harness_appkit_middle_click_px_background_reaches_exact_window() {
                 }
                 std::thread::sleep(Duration::from_millis(750));
                 let events = read_events();
-                let received = &events[1..];
+                let received: Vec<&serde_json::Value> = events[1..]
+                    .iter()
+                    .filter(|event| event["kind"] != "moved")
+                    .collect();
                 assert_eq!(
                     received.len(),
                     2,
@@ -758,7 +779,7 @@ fn harness_appkit_middle_click_px_background_reaches_exact_window() {
                 assert_eq!(received[1]["kind"], "middle_up");
                 let expected_x = initial[0]["width"].as_f64().unwrap() / 2.0;
                 let expected_y = initial[0]["height"].as_f64().unwrap() / 2.0;
-                for event in received {
+                for event in &received {
                     assert_eq!(event["window_id"].as_u64(), Some(wid));
                     assert!((event["x"].as_f64().unwrap() - expected_x).abs() <= 1.0);
                     assert!((event["y"].as_f64().unwrap() - expected_y).abs() <= 1.0);
@@ -3463,13 +3484,20 @@ fn run_background_menu_refusal(
 #[test]
 #[ignore]
 fn harness_appkit_popup_set_value_background_never_raises_the_window() {
+    popup_set_value_in_the_background("popup_set_value", false);
+}
+
+/// The same after a background press, which can leave the app counting itself
+/// active with no key window (#9823).
+#[test]
+#[ignore]
+fn harness_appkit_popup_set_value_background_after_a_press() {
+    popup_set_value_in_the_background("popup_set_value_after_press", true);
+}
+
+fn popup_set_value_in_the_background(action: &str, press_first: bool) {
     run_case(
-        native_background_case(
-            "appkit",
-            "popup_set_value",
-            Targeting::Ax,
-            DriverRoute::MacosAxValue,
-        ),
+        native_background_case("appkit", action, Targeting::Ax, DriverRoute::MacosAxValue),
         |pid, wid, driver| {
             let (set, passed) = run_with_background_oracles(
                 driver,
@@ -3484,6 +3512,20 @@ fn harness_appkit_popup_set_value_background_never_raises_the_window() {
                         "popup fixture missing:\n{}",
                         pre.tree_text()
                     );
+                    let pre = if press_first {
+                        let press = driver.call(
+                            "click",
+                            serde_json::json!({
+                                "pid": pid as i64,
+                                "window_id": wid,
+                                "element_token": element_token_by_id(&pre, "btn-increment")
+                            }),
+                        );
+                        assert!(!press.is_error(), "press failed: {}", press.raw);
+                        snapshot_elements(driver, pid, wid)
+                    } else {
+                        pre
+                    };
                     let set = driver.call(
                         "set_value",
                         serde_json::json!({

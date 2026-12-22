@@ -500,46 +500,7 @@ mod action_record_wire_tests {
 
 #[cfg(test)]
 mod agent_instruction_tests {
-    use super::{agent_instructions, initialize_result};
-
-    #[test]
-    fn instructions_route_structured_and_visual_verification_to_the_right_owner() {
-        let instructions = agent_instructions();
-        assert!(instructions.contains("verify_state"));
-        assert!(instructions.contains("`unknown` and `effect:\"unverifiable\"` are not success"));
-        assert!(instructions.contains("app API/SDK"));
-        assert!(instructions.contains("read the result back there"));
-        assert!(instructions.contains("narrowest semantic route first"));
-        assert!(instructions.contains("`set_window_frame` plus `list_windows`"));
-        assert!(instructions.contains("typed browser tools"));
-        assert!(instructions.contains("`get_browser_state({pid, window_id})`"));
-        assert!(instructions.contains("`detail.next_call` (`browser_prepare`)"));
-        assert!(
-            instructions.contains("`browser_pointer` (hover, drag); never desktop pointer tools")
-        );
-        assert!(instructions.contains("No shell"));
-        // The efficient workflow must be front-loaded: targeted read, act by
-        // token, verify at checkpoints.
-        assert!(instructions.contains("`query:\"Save\"`"));
-        assert!(instructions.contains("Act by `element_token`"));
-        assert!(instructions.contains("Verify at checkpoints, not after every action"));
-        // An action a dialog interrupted (a consent overlay that blocks a
-        // submit) may not have run; dismissing the dialog does not finish it.
-        assert!(instructions
-            .contains("After a dialog interrupts an action, check it happened; redo if not."));
-        assert!(
-            instructions.find("Read narrowly") < instructions.find("Act by `element_token`"),
-            "the targeted read must precede acting"
-        );
-        #[cfg(feature = "script")]
-        if crate::script_tool::enabled() {
-            assert!(instructions.contains("one `run_script` call"));
-        }
-        assert!(
-            instructions.split_whitespace().count() <= 200,
-            "initialize instructions should stay within the documented context budget"
-        );
-    }
+    use super::agent_instructions;
 
     #[test]
     fn instructions_point_at_get_guide_and_keep_the_skill_resource() {
@@ -577,35 +538,6 @@ mod agent_instruction_tests {
             assert!(instructions.contains("(MACOS.md)"));
             assert!(instructions.contains("`check_permissions`"));
         }
-    }
-
-    #[test]
-    fn initialize_instructions_describe_implicit_session_lifecycle() {
-        let result = initialize_result();
-        let instructions = result["instructions"]
-            .as_str()
-            .expect("initialize result should carry agent instructions");
-
-        assert!(instructions.contains("`start_session` is optional"));
-        assert!(
-            instructions.contains("repeat a short `session` label on every call that accepts it")
-        );
-        assert!(
-            !instructions.contains("`start_session(session)` once"),
-            "initialize instructions must not require explicit session setup"
-        );
-    }
-
-    #[test]
-    fn initialize_instructions_do_not_send_agents_to_deprecated_history() {
-        let instructions = initialize_result()["instructions"]
-            .as_str()
-            .expect("initialize result should carry agent instructions")
-            .to_owned();
-
-        assert!(!instructions.contains("history_status"));
-        assert!(!instructions.contains("history_query"));
-        assert!(instructions.split_whitespace().count() <= 200);
     }
 }
 

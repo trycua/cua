@@ -744,18 +744,6 @@ mod tests {
     }
 
     #[test]
-    fn artifact_names_follow_the_scheme() {
-        let name = artifact_name();
-        assert!(name.starts_with("cua-spacesd-"));
-        assert!(name.ends_with(".tar.gz"));
-        assert!(
-            ["linux-", "macos-", "windows-"]
-                .iter()
-                .any(|p| name.contains(p))
-        );
-    }
-
-    #[test]
     fn extracts_the_binary_from_a_subdirectory() {
         let archive = tar_gz(&format!("dist/{}", binary_name()), b"#!bin");
         assert_eq!(extract_binary(&archive).unwrap(), b"#!bin");

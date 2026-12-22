@@ -20,7 +20,7 @@ from core import (
     parse_visual_regions,
     validate_choice,
 )
-from driver_env import driver_environment
+from driver_env import DRIVER_ARGS, driver_environment
 from guarded_completion import (
     GuardedCompletionPlan,
     plan_guarded_completion,
@@ -389,7 +389,9 @@ async def run(args: argparse.Namespace) -> str:
     task.reset()
 
     params = StdioServerParameters(
-        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"), args=["mcp"], env=driver_environment()
+        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"),
+        args=DRIVER_ARGS,
+        env=driver_environment(),
     )
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:

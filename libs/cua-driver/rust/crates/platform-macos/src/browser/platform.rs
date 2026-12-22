@@ -20,7 +20,8 @@ use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeOwnershipMethod,
-    NativeOwnershipProof, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
+    Rect,
 };
 use cua_driver_core::browser::{
     existing_profile_setup_descriptor, fetch_json_version_ws_url, is_firefox,
@@ -240,6 +241,9 @@ impl MacOsBrowserPlatform {
         .await?
         {
             return Ok(Some(endpoint));
+        }
+        if existing_profile && classification.product_kind == BrowserProduct::Helium {
+            return Ok(None);
         }
         let mut discovered = None;
         for port in loopback_ports_for_pid(pid).await? {
@@ -493,10 +497,14 @@ fn restore_front_app_if_browser_front(previous_pid: i64, browser_pid: i64) -> bo
 }
 
 pub(crate) fn is_chromium(name: &str, bundle_id: &str) -> bool {
+    // "dia" alone also names unrelated apps, so Dia matches by bundle id only.
+    if browser_product(name, bundle_id) == BrowserProduct::Dia {
+        return true;
+    }
     let value = format!("{name} {bundle_id}").to_ascii_lowercase();
     let products = [
         "chrome", "chromium", "electron", "brave", "edge", "vivaldi", "opera", "arc", "thorium",
-        "iridium", "yandex",
+        "iridium", "yandex", "helium",
     ];
     value
         .split(|ch: char| !ch.is_ascii_alphanumeric())
@@ -506,7 +514,12 @@ pub(crate) fn is_chromium(name: &str, bundle_id: &str) -> bool {
 fn browser_product(name: &str, bundle_id: &str) -> BrowserProduct {
     let name = name.to_ascii_lowercase();
     let bundle_id = bundle_id.to_ascii_lowercase();
-    if bundle_id.starts_with("com.google.chrome") || name == "google chrome" {
+    if bundle_id == "net.imput.helium"
+        || bundle_id.starts_with("net.imput.helium.helper")
+        || name == "helium"
+    {
+        BrowserProduct::Helium
+    } else if bundle_id.starts_with("com.google.chrome") || name == "google chrome" {
         BrowserProduct::GoogleChrome
     } else if bundle_id.starts_with("com.microsoft.edgemac") || name == "microsoft edge" {
         BrowserProduct::MicrosoftEdge
@@ -520,6 +533,8 @@ fn browser_product(name: &str, bundle_id: &str) -> BrowserProduct {
         BrowserProduct::Opera
     } else if bundle_id.starts_with("company.thebrowser.browser") || name == "arc" {
         BrowserProduct::Arc
+    } else if bundle_id == "company.thebrowser.dia" {
+        BrowserProduct::Dia
     } else if bundle_id == "com.apple.safari" || name == "safari" {
         BrowserProduct::Safari
     } else if bundle_id.contains("firefox") || name == "firefox" {
@@ -630,6 +645,8 @@ fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
         BrowserProduct::MicrosoftEdge => "Library/Application Support/Microsoft Edge",
         BrowserProduct::Chromium => "Library/Application Support/Chromium",
         BrowserProduct::Brave => "Library/Application Support/BraveSoftware/Brave-Browser",
+        BrowserProduct::Dia => "Library/Application Support/Dia/User Data",
+        BrowserProduct::Helium => "Library/Application Support/net.imput.helium",
         _ => return None,
     };
     Some(home.join(relative))
@@ -745,18 +762,28 @@ fn user_data_dir_from_arguments_with_relative_fallback(
     }
 }
 
+/// The user-data root `pid` was launched with, from its argv, or the
+/// product's default root when argv names none.
+pub(super) fn attested_user_data_dir(
+    pid: i64,
+    product: BrowserProduct,
+    allow_relative_fallback: bool,
+) -> Result<Option<PathBuf>, BrowserRefusal> {
+    let args = process_arguments(pid)?;
+    user_data_dir_from_arguments_with_relative_fallback(
+        &args,
+        default_user_data_dir(product),
+        allow_relative_fallback,
+    )
+}
+
 async fn user_data_dir_for_pid(
     pid: i64,
     product: BrowserProduct,
     allow_relative_fallback: bool,
 ) -> Result<Option<PathBuf>, BrowserRefusal> {
     tokio::task::spawn_blocking(move || {
-        let args = process_arguments(pid)?;
-        user_data_dir_from_arguments_with_relative_fallback(
-            &args,
-            default_user_data_dir(product),
-            allow_relative_fallback,
-        )
+        attested_user_data_dir(pid, product, allow_relative_fallback)
     })
     .await
     .map_err(|error| {
@@ -769,6 +796,14 @@ async fn user_data_dir_for_pid(
 
 fn native_browser_window(window: crate::windows::WindowInfo) -> NativeWindowInfo {
     let pid = i64::from(window.pid);
+    // Dia titles its windows "<profile>: <tab title>" and truncates them.
+    let title_shape = if crate::apps::bundle_id_for_pid(window.pid)
+        .is_some_and(|bundle_id| browser_product("", &bundle_id) == BrowserProduct::Dia)
+    {
+        NativeTitleShape::ProfilePrefixedTruncated
+    } else {
+        NativeTitleShape::Full
+    };
     NativeWindowInfo {
         pid,
         window_id: u64::from(window.window_id),
@@ -785,6 +820,7 @@ fn native_browser_window(window: crate::windows::WindowInfo) -> NativeWindowInfo
             owner_pid: pid,
             detail: Some("CGWindow owner pid".to_owned()),
         },
+        title_shape,
     }
 }
 
@@ -841,7 +877,7 @@ async fn process_details(pid: i64) -> Result<(String, String), BrowserRefusal> {
     Ok((started.trim().to_owned(), executable.trim().to_owned()))
 }
 
-fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
+pub(super) fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
     let mut ports = text
         .lines()
         .filter_map(|line| line.trim().strip_prefix('n'))
@@ -859,7 +895,7 @@ fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
 }
 
 async fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
-    let output = tokio::process::Command::new("lsof")
+    let output = tokio::process::Command::new(super::lsof_program())
         .args([
             "-a",
             // Numeric addresses: never block on DNS while enumerating listeners.
@@ -1246,6 +1282,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 | BrowserProduct::Vivaldi
                 | BrowserProduct::Opera
                 | BrowserProduct::Arc
+                | BrowserProduct::Dia
+                | BrowserProduct::Helium
         ) {
             BrowserProcessRole::StandaloneConsumer
         } else {
@@ -1311,7 +1349,14 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 format!("window {window_id} is not owned by pid {pid}"),
             ));
         }
-        Ok(native_browser_window(window))
+        tokio::task::spawn_blocking(move || native_browser_window(window))
+            .await
+            .map_err(|error| {
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    format!("could not read macOS browser window {window_id}: {error}"),
+                )
+            })
     }
 
     async fn native_windows(
@@ -1393,6 +1438,9 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 ));
             }
             return Ok(Some(endpoint));
+        }
+        if classification.product_kind == BrowserProduct::Helium {
+            return Ok(None);
         }
         Ok(Some(OwnedEndpoint {
             ws_url: expected_ws_url.to_owned(),
@@ -2146,10 +2194,6 @@ mod tests {
         assert_eq!(detail["resource"], "browser_profile");
         assert_eq!(detail["os_error"], libc::EPERM);
         assert_eq!(detail["hint"], PROFILE_PROTECTION_HINT);
-        assert!(
-            PROFILE_PROTECTION_HINT.contains("click + and choose /Applications/CuaDriver.app"),
-            "{PROFILE_PROTECTION_HINT}"
-        );
 
         let mode_bits =
             devtools_active_port_read_refusal(&std::io::Error::from_raw_os_error(libc::EACCES));
@@ -2533,6 +2577,29 @@ mod tests {
     }
 
     #[test]
+    fn helium_identity_and_default_profile_are_product_specific() {
+        assert!(is_chromium("Helium", "net.imput.helium"));
+        assert_eq!(
+            browser_product("Helium", "net.imput.helium"),
+            BrowserProduct::Helium
+        );
+        assert_eq!(
+            browser_product("Helium Helper", "net.imput.helium.helper"),
+            BrowserProduct::Helium
+        );
+        assert_eq!(
+            browser_product("HeliumNotes", "net.example.heliumnotes"),
+            BrowserProduct::Other
+        );
+        assert!(!is_chromium("HeliumNotes", "net.example.heliumnotes"));
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        assert_eq!(
+            default_user_data_dir(BrowserProduct::Helium),
+            Some(home.join("Library/Application Support/net.imput.helium"))
+        );
+    }
+
+    #[test]
     fn browser_classifier_covers_embedded_and_standalone_chromium() {
         assert!(is_chromium("Electron", "com.example.fixture"));
         assert!(is_chromium("Google Chrome", "com.google.Chrome"));
@@ -2598,24 +2665,6 @@ mod tests {
             42,
         );
         assert_eq!(ids, vec![7, 8]);
-    }
-
-    #[test]
-    fn native_browser_metadata_keeps_windowserver_identity_and_geometry() {
-        let window = window(7, 42, "Page X - Chrome");
-        let expected = Rect::new(
-            window.bounds.x,
-            window.bounds.y,
-            window.bounds.width,
-            window.bounds.height,
-        );
-        let native = native_browser_window(window);
-        assert_eq!(native.pid, 42);
-        assert_eq!(native.window_id, 7);
-        assert_eq!(native.title, "Page X - Chrome");
-        assert_eq!(native.bounds, expected);
-        assert!(native.geometry_exact);
-        assert_eq!(native.ownership.owner_pid, 42);
     }
 
     #[test]

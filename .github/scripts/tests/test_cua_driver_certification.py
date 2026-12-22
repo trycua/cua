@@ -1,0 +1,443 @@
+"""Offline tests for full main evidence, the release queue and actual git tag checkouts."""
+
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+import yaml
+
+import cua_driver_certification as gate
+import cua_driver_release_pr_skip as release
+
+ROOT = Path(__file__).resolve().parents[3]
+WORKFLOWS = ROOT / ".github/workflows"
+REPO = "example/repo"
+BASE, HEAD, OTHER = "a" * 40, "b" * 40, "c" * 40
+TAG = "cua-driver-rs-v1.2.3"
+RUNS = f"repos/{REPO}/actions/workflows/{gate.WORKFLOW}/runs?branch=main&per_page=100"
+NOW = dt.datetime.now(dt.timezone.utc)
+
+
+def run(sha=BASE, number=123, **changes):
+    return {
+        "id": number, "head_sha": sha, "head_branch": "main", "event": "push",
+        "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO},
+        "path": f".github/workflows/{gate.WORKFLOW}", "run_attempt": 2,
+        "created_at": (NOW - dt.timedelta(hours=1)).isoformat(),
+        "html_url": f"https://github.com/{REPO}/actions/runs/{number}",
+        "status": "completed", "conclusion": "success", **changes,
+    }
+
+
+def result(r):
+    return {
+        "name": "E2E gate / result", "run_id": r["id"], "head_sha": r["head_sha"],
+        "run_attempt": r["run_attempt"], "head_branch": "main",
+        "status": "completed", "conclusion": "success",
+        "steps": [{"name": name, "status": "completed", "conclusion": "success"}
+                  for name in ("Evaluate lanes", gate.FULL_STEP)],
+    }
+
+
+def jobs_path(r):
+    return f"repos/{REPO}/actions/runs/{r['id']}/attempts/{r['run_attempt']}/jobs?per_page=100"
+
+
+def answers(*runs):
+    return {
+        RUNS: {"total_count": len(runs), "workflow_runs": list(runs)},
+        **{f"repos/{REPO}/actions/runs/{r['id']}": r.copy() for r in runs},
+        **{jobs_path(r): {"total_count": 1, "jobs": [result(r)]} for r in runs},
+    }
+
+
+def find(data):
+    return gate.find(data.__getitem__, REPO, BASE, NOW)
+
+
+@pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
+def test_full_gate_cites_exact_attempt(event):
+    evidence = find(answers(run(event=event)))
+    assert f"[Full gate 123](https://github.com/{REPO}/actions/runs/123) attempt 2" in evidence
+    assert BASE in evidence
+
+
+@pytest.mark.parametrize("event", ["pull_request", "pull_request_target", "merge_group", "workflow_call"])
+def test_only_main_full_events_qualify(event):
+    assert find(answers(run(event=event))) is None
+
+
+@pytest.mark.parametrize("change", [
+    {"head_branch": "release"}, {"head_repository": {"full_name": "fork/repo"}},
+    {"repository": {"full_name": "different/repo"}}, {"path": ".github/workflows/other.yml"},
+    {"html_url": "https://github.com/example/repo/actions/runs/456"},
+    {"head_sha": BASE[:7]}, {"head_sha": "0" * 40}, {"id": True}, {"run_attempt": 0},
+    {"status": "in_progress", "conclusion": None}, {"status": "queued", "conclusion": None},
+    {"status": "waiting", "conclusion": None}, {"status": "in_progress"},
+    {"conclusion": "cancelled"}, {"conclusion": "failure"}, {"conclusion": "timed_out"},
+    {"conclusion": "skipped"}, {"conclusion": "neutral"}, {"conclusion": None},
+    {"created_at": (NOW + dt.timedelta(minutes=1)).isoformat()},
+])
+def test_untrusted_red_or_pending_run_never_falls_through_to_older_green(change):
+    with pytest.raises(gate.Refuse):
+        find(answers(run(number=122), run(**change)))
+
+
+def test_missing_or_expired_needs_a_new_run():
+    assert find(answers()) is None
+    assert find(answers(run(created_at=(NOW - dt.timedelta(days=14)).isoformat()))) is None
+    assert find(answers(run(created_at=(NOW - dt.timedelta(days=13)).isoformat())))
+
+
+@pytest.mark.parametrize("change", [
+    {"head_sha": OTHER}, {"head_branch": "release"}, {"run_id": 456}, {"run_attempt": 1},
+    {"name": "quick"}, {"status": "in_progress"}, {"conclusion": "failure"},
+    {"conclusion": "skipped"}, {"steps": []},
+])
+def test_require_result_from_this_run_and_attempt(change):
+    r = run()
+    data = answers(r)
+    data[jobs_path(r)]["jobs"][0].update(change)
+    with pytest.raises(gate.Refuse):
+        find(data)
+
+
+@pytest.mark.parametrize("change", [
+    {"run_attempt": 3}, {"status": "in_progress"}, {"conclusion": "cancelled"}, {"head_sha": OTHER},
+])
+def test_old_attempt_is_refused_when_the_gate_changes_during_verification(change):
+    data = answers(run())
+    data[f"repos/{REPO}/actions/runs/123"].update(change)
+    with pytest.raises(gate.Refuse, match="gate changed"):
+        find(data)
+
+
+def test_partial_or_ambiguous_pages_are_not_evidence():
+    r = run()
+    for key in (RUNS, jobs_path(r)):
+        data = answers(r)
+        data[key]["total_count"] += 1
+        with pytest.raises(gate.Refuse):
+            find(data)
+        data[key]["total_count"] = True
+        with pytest.raises(gate.Refuse):
+            find(data)
+    data = answers(r)
+    data[jobs_path(r)] = {"total_count": 2, "jobs": [result(r), result(r)]}
+    with pytest.raises(gate.Refuse):
+        find(data)
+
+
+@pytest.mark.parametrize("status,conclusion", [
+    ("completed", "failure"), ("completed", "cancelled"), ("queued", None),
+])
+def test_contradictory_job_results_cannot_be_reused(status, conclusion):
+    r = run()
+    data = answers(r)
+    jobs = data[jobs_path(r)]
+    jobs["total_count"] = 2
+    jobs["jobs"].append({"name": "gate / Linux E2E", "status": status, "conclusion": conclusion})
+    with pytest.raises(gate.Refuse):
+        find(data)
+
+
+@pytest.mark.parametrize("index,field,value", [
+    (0, "conclusion", "skipped"), (1, "conclusion", "failure"), (1, "status", "queued"),
+    (1, "name", "Evaluate lanes"),
+])
+def test_full_step_must_follow_successful_evaluation(index, field, value):
+    r = run()
+    data = answers(r)
+    data[jobs_path(r)]["jobs"][0]["steps"][index][field] = value
+    with pytest.raises(gate.Refuse):
+        find(data)
+
+
+def test_green_noop_push_cannot_certify_or_hide_an_actual_run():
+    r = run()
+    data = answers(r)
+    data[jobs_path(r)]["jobs"][0]["steps"][1]["conclusion"] = "skipped"
+    assert find(data) is None
+    earlier = run(number=122, event="schedule")
+    data = {**answers(r, earlier), jobs_path(r): data[jobs_path(r)]}
+    assert "Full gate 122" in find(data)
+    earlier["conclusion"] = "failure"
+    with pytest.raises(gate.Refuse):
+        find(data)
+
+
+def comparison(*paths, base=OTHER, head=BASE):
+    return {
+        "status": "ahead", "base_commit": {"sha": base}, "merge_base_commit": {"sha": base},
+        "commits": [{"sha": head}], "total_commits": 1, "ahead_by": 1, "behind_by": 0,
+        "files": [{"filename": p, "status": "modified"} for p in paths],
+    }
+
+
+def find_ancestor(diff):
+    data = answers(run(sha=OTHER))
+    data[f"repos/{REPO}/compare/{OTHER}...{BASE}"] = diff
+    return find(data)
+
+
+def test_only_complete_forward_ungated_diff_can_reuse_an_ancestor():
+    evidence = find_ancestor(comparison("libs/lume/Foo.swift", "docs/notes.md"))
+    assert BASE in evidence and OTHER in evidence
+    diff = comparison("docs/notes.md")
+    diff["files"][0].update(status="renamed", previous_filename="libs/cua-driver/rust/crates/lib.rs")
+    assert find_ancestor(diff) is None
+    assert find_ancestor({"status": "behind", "merge_base_commit": {"sha": BASE},
+                          "base_commit": {"sha": OTHER}, "ahead_by": 0, "behind_by": 1}) is None
+
+
+@pytest.mark.parametrize("path", [
+    "libs/cua-driver/rust/crates/mac/src/lib.rs", "libs/cua-driver/rust/Cargo.lock",
+    "libs/cua-driver/rust/Cargo.toml", "libs/cua-driver/scripts/install-local.sh",
+    "scripts/ci/macos/run-hosted-rust-e2e.sh", ".github/actions/rust-cache/action.yml",
+    ".github/scripts/cua_driver_certification.py", ".github/workflows/e2e-rust-macos.yml",
+])
+def test_stop_at_a_changed_gate_input(path):
+    assert find_ancestor(comparison(path)) is None
+
+
+@pytest.mark.parametrize("change", [
+    {"files": []}, {"files": [dict(filename="docs/a.md", status="modified")] * 300},
+    {"merge_base_commit": {"sha": HEAD}}, {"commits": [{"sha": HEAD}]},
+    {"status": "diverged"}, {"behind_by": 1}, {"total_commits": 2},
+])
+def test_unproven_ancestry_or_diff_is_refused(change):
+    with pytest.raises(gate.Refuse):
+        find_ancestor({**comparison("docs/a.md"), **change})
+
+
+def test_gate_marker_and_queue_checks_are_on_existing_trusted_jobs():
+    jobs = yaml.safe_load((WORKFLOWS / gate.WORKFLOW).read_text())["jobs"]
+    result_job = jobs["result"]
+    assert result_job["name"] == "E2E gate / result"
+    evaluate, marker = result_job["steps"]
+    assert evaluate["name"] == "Evaluate lanes" and not evaluate.get("continue-on-error")
+    assert "required=(linux windows macos browsers)" in evaluate["run"]
+    assert marker["name"] == gate.FULL_STEP and not marker.get("continue-on-error")
+    assert marker["if"] == (
+        "success() && github.ref == 'refs/heads/main' && needs.decide.outputs.run == 'true' && "
+        "needs.decide.outputs.lanes == 'full' && needs.decide.outputs.platform == 'all'"
+    )
+    steps = yaml.safe_load((WORKFLOWS / "ci-gate.yml").read_text())["jobs"]["ci-gate"]["steps"]
+    base = next(s["with"] for s in steps if s.get("with", {}).get("path") == "base")
+    assert "github.event.merge_group.base_sha" in base["ref"]
+    for script in ("certification", "e2e_gate_paths", "release_pr_skip"):
+        assert f"/.github/scripts/cua_driver_{script}.py" in base["sparse-checkout"]
+    identify = next(s for s in steps if s.get("id") == "release_queue")
+    assert release.RELEASE_BRANCH in identify["run"] and "driver=true" in identify["run"]
+    queue = next(s for s in steps if "cua_driver_certification.py queue" in s.get("run", ""))
+    assert queue["if"] == "steps.release_queue.outputs.driver == 'true'"
+    assert queue["run"] == "python3 base/.github/scripts/cua_driver_certification.py queue"
+    assert not queue.get("continue-on-error")
+    assert queue["env"]["QUEUE_BASE"] == "${{ github.event.merge_group.base_sha }}"
+    assert queue["env"]["QUEUE_HEAD"] == "${{ github.event.merge_group.head_sha }}"
+
+
+def release_pr():
+    return {
+        "number": 42, "user": {"login": release.RELEASE_BOT}, "base": {"ref": "main"},
+        "head": {"ref": release.RELEASE_BRANCH, "repo": {"full_name": REPO}},
+        "labels": [{"name": release.PENDING}], "draft": False, "state": "open",
+    }
+
+
+def test_queue_checks_live_main_and_actual_merged_delta(monkeypatch, tmp_path):
+    for k, v in dict(GITHUB_REPOSITORY=REPO, QUEUE_BASE=BASE, QUEUE_HEAD=HEAD,
+                     QUEUE_REF=f"refs/heads/gh-readonly-queue/main/pr-42-{HEAD}",
+                     GITHUB_STEP_SUMMARY=str(tmp_path / "summary")).items():
+        monkeypatch.setenv(k, v)
+    ref = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}}
+    diff = comparison(release.VERSION_FILE, base=BASE, head=HEAD)
+    data = {**answers(run()), f"repos/{REPO}/git/ref/heads/main": ref,
+            f"repos/{REPO}/compare/{BASE}...{HEAD}": diff, f"repos/{REPO}/pulls/42": release_pr()}
+    monkeypatch.setattr(release, "gh_api", data.__getitem__)
+    gate.main("queue")
+    assert "Full gate 123" in (tmp_path / "summary").read_text()
+    ref["object"]["sha"] = OTHER
+    with pytest.raises(gate.Refuse, match="main moved"):
+        gate.main("queue")
+    ref["object"]["sha"] = BASE
+    diff["files"].append({"filename": "source.rs"})
+    with pytest.raises(gate.Refuse, match="non-release"):
+        gate.main("queue")
+    diff["files"].pop()
+    data[RUNS] = answers()[RUNS]
+    with pytest.raises(gate.Refuse, match="no current"):
+        gate.main("queue")
+
+
+def tag_step():
+    jobs = yaml.safe_load((WORKFLOWS / "cd-rust-cua-driver.yml").read_text())["jobs"]
+    preflight = jobs["release-attribution-preflight"]
+    assert preflight["permissions"]["actions"] == "read"
+    assert preflight["outputs"]["certified"] == "${{ steps.certification.outputs.certified }}"
+    step = preflight["steps"][-1]
+    assert step["id"] == "certification"
+    assert step["if"] == jobs["staging-gate"]["if"]
+    assert f" && {step['if']} && " in jobs["release"]["if"]
+    assert "release-control/.github/scripts/cua_driver_certification.py tag" in step["run"]
+    return step["run"]
+
+
+@pytest.fixture
+def checkout(tmp_path, request):
+    """Run the actual CD step against an immutable local tag with GitHub as the only stub."""
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
+                                        "-c", "commit.gpgsign=false", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    version = tmp_path / release.VERSION_FILE
+    version.parent.mkdir(parents=True)
+    version.write_text("1.2.2\n")
+    git("add", ".")
+    git("commit", "-qm", "main")
+    parent = git("rev-parse", "HEAD")
+    version.write_text("1.2.3\n")
+    if getattr(request, "param", "") == "mixed":
+        (tmp_path / "outside\nfile.rs").write_text("code")
+    git("add", ".")
+    git("commit", "-qm", "release")
+    head = git("rev-parse", "HEAD")
+    if getattr(request, "param", "") == "merge":
+        tree = git("rev-parse", "HEAD^{tree}")
+        head = git("commit-tree", tree, "-p", parent, "-p", head, "-m", "merge")
+        git("checkout", "-q", "--detach", head)
+    git("tag", TAG)
+    scripts = tmp_path / "release-control/.github/scripts"
+    scripts.mkdir(parents=True)
+    for name in ("certification", "e2e_gate_paths", "release_pr_skip"):
+        shutil.copy(ROOT / f".github/scripts/cua_driver_{name}.py", scripts)
+    gh = tmp_path / "gh"
+    gh.write_text("""#!/usr/bin/env python3
+import json, sys
+assert sys.argv[1] == "api"
+with open("answers") as f:
+    data = json.load(f)
+if sys.argv[2] not in data:
+    sys.exit("API unavailable")
+print(json.dumps(data[sys.argv[2]]))
+""")
+    gh.chmod(0o755)
+    data = {
+        **answers(run(parent)),
+        f"repos/{REPO}/commits/{head}/pulls": [{"number": 42}],
+        f"repos/{REPO}/pulls/42": dict(release_pr(), merged=True, state="closed", merge_commit_sha=head,
+                                     labels=[{"name": release.TAGGED}]),
+        f"repos/{REPO}/releases?per_page=100": [
+            {"tag_name": TAG, "author": {"login": release.RELEASE_BOT}, "target_commitish": head, "draft": True},
+        ],
+    }
+    ref = "refs/tags/" + TAG
+    env = dict(os.environ, GITHUB_REPOSITORY=REPO, GITHUB_EVENT_NAME="push", GITHUB_SHA=head,
+               GITHUB_REF=ref, GITHUB_ACTOR=release.RELEASE_BOT, RELEASE_REF=ref, CERTIFIED_SHA=head,
+               GITHUB_OUTPUT=str(tmp_path / "output"), GITHUB_STEP_SUMMARY=str(tmp_path / "summary"),
+               PATH=str(tmp_path) + os.pathsep + os.environ["PATH"])
+    return tmp_path, data, env, parent
+
+
+def preflight(checkout, expected, rebuild=False):
+    workspace, data, env, parent = checkout
+    (workspace / "answers").write_text(json.dumps(data))
+    if rebuild:
+        env.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
+                   GITHUB_ACTOR="maintainer", GITHUB_SHA=OTHER)
+    script = tag_step()
+    if not shutil.which("timeout"):
+        # The step runs on Ubuntu. macOS lacks GNU timeout and the outer
+        # subprocess already imposes a shorter deadline on the test.
+        script = 'timeout() { shift; "$@"; }\n' + script
+    result = subprocess.run(["bash", "-ec", script], cwd=workspace, env=env,
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert (workspace / "output").read_text() == f"certified={str(expected).lower()}\n", result.stderr
+    summary = (workspace / "summary").read_text()
+    if expected:
+        assert f"[Full gate 123](https://github.com/{REPO}/actions/runs/123)" in summary
+        assert parent in summary and TAG in summary and env["CERTIFIED_SHA"] in summary
+    else:
+        assert f"Running all desktop lanes at {env['CERTIFIED_SHA']}" in summary
+        assert "Full gate 123" not in summary
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_verified_squash_and_rebuild_use_the_tag_parent_not_the_workflow_sha(checkout, rebuild):
+    preflight(checkout, True, rebuild)
+
+
+def test_release_push_in_progress_does_not_replace_the_parent_certification(checkout):
+    _, data, env, parent = checkout
+    head = env["CERTIFIED_SHA"]
+    pushed = run(head, number=124, status="in_progress", conclusion=None)
+    data[RUNS] = answers(pushed, run(parent))[RUNS]
+    data[f"repos/{REPO}/compare/{head}...{parent}"] = {
+        "status": "behind", "base_commit": {"sha": head}, "merge_base_commit": {"sha": parent},
+        "ahead_by": 0, "behind_by": 1,
+    }
+    preflight(checkout, True)
+
+
+@pytest.mark.parametrize("checkout", ["mixed", "merge"], indirect=True)
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_mixed_or_non_squash_release_runs_the_entire_matrix_even_with_green_parent(checkout, rebuild):
+    preflight(checkout, False, rebuild)
+
+
+@pytest.mark.parametrize("problem", [
+    "manual", "other-version", "not-stable", "wrong-sha", "moved-tag", "missing-api", "jobs-api",
+    "wrong-merge", "wrong-author", "two-prs", "failed", "expired", "missing", "noop",
+    "rebuild-wrong-draft", "rebuild-other-author", "rebuild-no-draft", "rebuild-red",
+])
+def test_unverified_stable_candidates_fall_back_to_all_lanes(checkout, problem):
+    workspace, data, env, parent = checkout
+    head = env["CERTIFIED_SHA"]
+    pr = data[f"repos/{REPO}/pulls/42"]
+    drafts = data[f"repos/{REPO}/releases?per_page=100"]
+    r = data[RUNS]["workflow_runs"][0]
+    if problem == "manual":
+        env["GITHUB_ACTOR"] = "maintainer"
+    elif problem == "other-version":
+        tag = "cua-driver-rs-v1.2.4"
+        subprocess.run(["git", "tag", tag], cwd=workspace, check=True)
+        env["GITHUB_REF"] = env["RELEASE_REF"] = "refs/tags/" + tag
+    elif problem == "not-stable":
+        env["GITHUB_REF"] = env["RELEASE_REF"] = env["RELEASE_REF"] + "-rc.1"
+    elif problem == "wrong-sha":
+        env["GITHUB_SHA"] = OTHER
+    elif problem == "moved-tag":
+        subprocess.run(["git", "tag", "-f", TAG, parent], cwd=workspace, check=True)
+    elif problem == "missing-api":
+        del data[RUNS]
+    elif problem == "jobs-api":
+        del data[jobs_path(r)]
+    elif problem == "wrong-merge":
+        pr["merge_commit_sha"] = OTHER
+    elif problem == "wrong-author":
+        pr["user"]["login"] = "other"
+    elif problem == "two-prs":
+        data[f"repos/{REPO}/commits/{head}/pulls"].append({"number": 43})
+    elif problem in ("failed", "rebuild-red"):
+        r["conclusion"] = "failure"
+    elif problem == "expired":
+        r["created_at"] = (NOW - dt.timedelta(days=15)).isoformat()
+    elif problem == "missing":
+        data[RUNS] = answers()[RUNS]
+    elif problem == "noop":
+        data[jobs_path(r)]["jobs"][0]["steps"][1]["conclusion"] = "skipped"
+    elif problem == "rebuild-wrong-draft":
+        drafts[0]["target_commitish"] = OTHER
+    elif problem == "rebuild-other-author":
+        drafts[0]["author"]["login"] = "maintainer"
+    elif problem == "rebuild-no-draft":
+        drafts.clear()
+    else:
+        pytest.fail(problem)
+    preflight(checkout, False, problem.startswith("rebuild-"))

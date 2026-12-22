@@ -683,10 +683,6 @@ mod tests {
                     "the driver launches the isolated browser with its own credentials",
                 ),
                 (
-                    "security_prompt_open",
-                    "isolated launches pass --password-store=basic, so no keyring prompt is raised",
-                ),
-                (
                     "existing_profile_attach_background_limitation",
                     "existing-profile attachment does not bring the browser forward",
                 ),

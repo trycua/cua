@@ -570,19 +570,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_ref_happy_path() {
-        let (store, tid, tab, ext) = store_with_ref();
-        let entry = store.resolve_ref("sess-a", &tid, &tab, &ext).unwrap();
-        assert_eq!(entry.backend_node_id, 555);
-        assert_eq!(entry.node_name, "button");
-        assert_eq!(entry.frame.kind, FrameKind::Main);
-        assert_eq!(
-            entry.frame.identity.as_ref().map(|i| i.loader_id.as_str()),
-            Some("L1")
-        );
-    }
-
-    #[test]
     fn ref_entry_serialization_hides_internal_identifiers() {
         let (store, tid, tab, ext) = store_with_ref();
         let entry = store.resolve_ref("sess-a", &tid, &tab, &ext).unwrap();

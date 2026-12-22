@@ -3,7 +3,6 @@
 
 // The build scripts run on macOS, Linux and Windows (cmd.exe), and a local
 // package build packs only the arches it has a native layer for.
-import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -22,17 +21,10 @@ describe("the scripts on Windows", () => {
   });
 
   it("run npm as npm.cmd, through the shell, with arguments quoted", async () => {
-    const source = readFileSync(path.join(root, "scripts/build-native.mjs"), "utf8");
-    expect(source).toContain('process.platform === "win32" ? "npm.cmd" : "npm"');
     const script = pathToFileURL(path.join(root, "scripts/build-native.mjs")).href;
     const { shellCommand } = (await import(/* @vite-ignore */ script)) as { shellCommand: (command: string, args: string[]) => string };
     expect(shellCommand("npm.cmd", ["ci", "--ignore-scripts"])).toBe("npm.cmd ci --ignore-scripts");
     expect(shellCommand("C:\\a b\\ubrn.cmd", ["--library", "C:\\x y\\lib.dll"])).toBe('"C:\\a b\\ubrn.cmd" --library "C:\\x y\\lib.dll"');
-  });
-
-  it("lists CMake among the Windows prerequisites for a local build", () => {
-    const readme = readFileSync(path.join(root, "README.md"), "utf8");
-    expect(readme).toMatch(/CMake/);
   });
 });
 

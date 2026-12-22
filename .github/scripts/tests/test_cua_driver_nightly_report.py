@@ -136,6 +136,7 @@ def run_result(tmp_path, *, event="push", overrides=None):
             "PATH": os.environ["PATH"],
             "RUN": "true",
             "LANES_SIZE": "full",
+            "PLATFORM": "all",
             "EVENT": event,
             "DECIDE": "success",
             "LANES": json.dumps(full_run_lanes(overrides)),

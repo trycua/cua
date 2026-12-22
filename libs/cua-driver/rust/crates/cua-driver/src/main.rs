@@ -33,7 +33,7 @@ mod driver_service_http;
 mod duplicate_copies;
 mod env_vars;
 mod extension_manager;
-mod history_runtime;
+mod live;
 mod mcp_envelope;
 mod mcp_http;
 mod perception_cli;
@@ -263,7 +263,7 @@ fn run_cursor_theme_command(args: &[String]) -> ! {
 // ── Public SDK runtime host ──────────────────────────────────────────────
 
 fn register_host_tools(registry: &mut cua_driver_core::tool::ToolRegistry) {
-    history_runtime::register_host_tools(registry);
+    check_update_tool::register_into(registry);
     extension_manager::register_host_tools(registry);
 }
 
@@ -277,7 +277,6 @@ fn build_driver(
         cursor,
         host_owns_permission_ux,
         host_bundle_id: std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok(),
-        claude_code_compatibility: false,
         prepare_desktop_environment: true,
         register_host_tools: Some(register_host_tools),
         authorization_host: None,
@@ -310,7 +309,6 @@ fn inspect_tools_without_runtime() -> serde_json::Value {
         },
         host_owns_permission_ux: false,
         host_bundle_id: None,
-        claude_code_compatibility: false,
         prepare_desktop_environment: false,
         register_host_tools: Some(register_host_tools),
         authorization_host: None,
@@ -360,7 +358,6 @@ async fn probe_sdk() -> (
             },
             host_owns_permission_ux: false,
             host_bundle_id: None,
-            claude_code_compatibility: false,
             prepare_desktop_environment: false,
             register_host_tools: Some(register),
             authorization_host: None,
@@ -379,7 +376,7 @@ fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
+fn direct_driver() -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
     // Validate immutable process policy before platform initialization. The
     // adapter repeats this check before reading stdin as defense in depth.
     cua_driver_core::authorization::validate_startup_authorization()?;
@@ -396,41 +393,36 @@ fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
         cursor.enabled = false;
         cursor
     };
-    let driver = build_driver(cursor, true)?;
+    Ok(build_driver(cursor, true)?)
+}
+
+fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
+    let driver = direct_driver()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(proxy::run_direct(driver, text_only))
 }
 
-fn history_admission_requested(explicit: bool, persisted: bool) -> bool {
-    explicit || persisted
+#[cfg(target_os = "windows")]
+fn windows_session_0_has_daemon() -> bool {
+    platform_windows::diagnostics::current_session_id() == Some(0)
+        && serve::is_daemon_listening(&serve::default_socket_path())
 }
 
-#[cfg(test)]
-mod history_admission_tests {
-    use super::history_admission_requested;
-
-    #[test]
-    fn persisted_preview_admission_survives_a_relaunch_without_the_cli_flag() {
-        assert!(history_admission_requested(false, true));
-    }
-
-    #[test]
-    fn admission_requires_an_explicit_or_persisted_request() {
-        assert!(!history_admission_requested(false, false));
-        assert!(history_admission_requested(true, false));
-        assert!(history_admission_requested(true, true));
-    }
+#[cfg(not(target_os = "windows"))]
+fn windows_session_0_has_daemon() -> bool {
+    false
 }
 
 fn mcp_uses_direct_runtime(socket: Option<&str>, direct: bool) -> anyhow::Result<bool> {
+    let proxy_session_0_daemon = !direct && socket.is_none() && windows_session_0_has_daemon();
     mcp_uses_direct_runtime_for(
         cua_driver_core::embedded_mode(),
         socket,
         cfg!(target_os = "macos"),
         direct,
-        history_runtime::preview_admitted_preference(),
+        proxy_session_0_daemon,
     )
 }
 
@@ -439,7 +431,7 @@ fn mcp_uses_direct_runtime_for(
     socket: Option<&str>,
     macos: bool,
     direct: bool,
-    history_preview_admitted: bool,
+    proxy_session_0_daemon: bool,
 ) -> anyhow::Result<bool> {
     if direct && socket.is_some() {
         anyhow::bail!("--direct and --socket are mutually exclusive");
@@ -450,11 +442,13 @@ fn mcp_uses_direct_runtime_for(
     if embedded && socket.is_none() {
         anyhow::bail!("embedded hosts must provide their private service endpoint with --socket");
     }
-    if macos {
-        // Preserve LaunchServices/TCC attribution for normal macOS clients.
+    if macos || proxy_session_0_daemon {
+        // Preserve LaunchServices/TCC attribution on macOS, and let a Windows
+        // Session 0 (SSH) caller proxy to an already-running interactive
+        // Session 1 daemon on the default named pipe.
         Ok(false)
     } else {
-        Ok(socket.is_none() && !history_preview_admitted)
+        Ok(socket.is_none())
     }
 }
 
@@ -463,10 +457,29 @@ mod mcp_runtime_selection_tests {
     use super::mcp_uses_direct_runtime_for;
 
     #[test]
+    fn default_mcp_on_all_oses_serves_the_packed_surface_unless_opted_out() {
+        use super::mcp_serves_packed_surface as packed;
+        // Normal default `cua-driver mcp` (direct on Linux/Windows, CuaDriver.app daemon on macOS).
+        assert!(packed(None, false, false, false, false));
+        for (socket, embedded, legacy, text_only, envelopes) in [
+            // Explicit --socket, embedded host, --legacy-mcp, --text-only, envelopes.
+            (Some("service"), false, false, false, false),
+            (None, true, false, false, false),
+            (None, false, true, false, false),
+            (None, false, false, true, false),
+            (None, false, false, false, true),
+        ] {
+            assert!(!packed(socket, embedded, legacy, text_only, envelopes));
+        }
+    }
+
+    #[test]
     fn embedded_host_without_private_endpoint_fails_closed() {
         let error = mcp_uses_direct_runtime_for(true, None, false, false, false).unwrap_err();
         assert!(error.to_string().contains("--socket"));
         let error = mcp_uses_direct_runtime_for(true, None, true, false, false).unwrap_err();
+        assert!(error.to_string().contains("--socket"));
+        let error = mcp_uses_direct_runtime_for(true, None, false, false, true).unwrap_err();
         assert!(error.to_string().contains("--socket"));
     }
 
@@ -474,7 +487,12 @@ mod mcp_runtime_selection_tests {
     fn normal_linux_and_windows_stdio_own_the_runtime() {
         assert!(mcp_uses_direct_runtime_for(false, None, false, false, false).unwrap());
         assert!(!mcp_uses_direct_runtime_for(false, Some("service"), false, false, false).unwrap());
+    }
+
+    #[test]
+    fn windows_session_0_proxies_when_default_daemon_is_listening() {
         assert!(!mcp_uses_direct_runtime_for(false, None, false, false, true).unwrap());
+        assert!(mcp_uses_direct_runtime_for(false, None, false, true, true).unwrap());
     }
 
     #[test]
@@ -505,11 +523,6 @@ fn main() -> std::process::ExitCode {
     cua_driver_sdk::configure_perception_client_resolver(
         extension_manager::perception_client_resolver(),
     );
-    // The packaged uninstaller needs a truly offline, pre-telemetry purge
-    // path while this exact signed executable still exists on disk.
-    if let Some(code) = history_runtime::run_offline_purge_if_requested() {
-        return exit_code(code);
-    }
     init_logging();
     let code = dispatch();
     // The one flush point: every command that returns here gives
@@ -596,7 +609,6 @@ fn dispatch() -> i32 {
             no_permissions_gate,
             no_automation_prompts,
             grants,
-            experimental_history,
         } => {
             // Claim the socket before building the desktop runtime, so from
             // here on `stop` and `status` see this launch as starting. A
@@ -616,22 +628,6 @@ fn dispatch() -> i32 {
             }
             responsibility::reexec_disclaimed_if_needed(socket_lock.as_ref());
             responsibility::warn_if_unbundled();
-            if let Err(error) = history_runtime::configure_admission(history_admission_requested(
-                experimental_history,
-                history_runtime::preview_admitted_preference(),
-            )) {
-                eprintln!("cua-driver: Computer History admission error: {error}");
-                return 1;
-            }
-            history_runtime::configure_daemon_launch_state(
-                permission_mode.as_deref(),
-                dangerously_bypass_approvals,
-                capability_manifest.as_deref(),
-                approve_capability_manifest,
-                no_permissions_gate,
-                no_automation_prompts,
-                &grants,
-            );
             let gate = Platform::serve_preflight(no_permissions_gate, no_automation_prompts);
             telemetry::capture_start(
                 telemetry::event::SERVE_START_LEGACY,
@@ -702,15 +698,6 @@ fn dispatch() -> i32 {
             socket,
         } => {
             cli::run_recording_cmd(&subcommand, &args, socket.as_deref());
-        }
-        cli::Command::History {
-            subcommand,
-            args,
-            socket,
-            json,
-            confirmed,
-        } => {
-            cli::run_history_cmd(&subcommand, &args, socket.as_deref(), json, confirmed);
         }
         cli::Command::DumpDocs { pretty, doc_type } => {
             let tools = inspect_tools_without_runtime();
@@ -790,11 +777,20 @@ fn dispatch() -> i32 {
             direct,
             grants,
             text_only,
+            live,
+            legacy,
         } => {
-            if let Err(e) = run_mcp(socket, direct, &grants, text_only) {
-                eprintln!("cua-driver-rs: {e}");
-                return 1;
+            // A host-locked process never falls back to another surface.
+            if let Some(grant) = live.filter(|grant| grant.pid.is_some()) {
+                return live::main(grant, Vec::new());
             }
+            return match run_mcp(socket, direct, grants, text_only, live, legacy) {
+                Ok(status) => status,
+                Err(e) => {
+                    eprintln!("cua-driver-rs: {e}");
+                    1
+                }
+            };
         }
     }
     0
@@ -817,12 +813,31 @@ fn run_private_worker(generation: String) -> i32 {
     )
 }
 
+/// The packed `apps` and `computer` surface is the default MCP surface across
+/// all three OSes: direct runtime on Linux/Windows, and stream-upgraded inside
+/// signed `CuaDriver.app` on macOS so TCC attribution and ScreenCaptureKit
+/// stay attached to the app bundle without re-prompting. Explicit legacy,
+/// embedded, `--socket`, `--text-only`, or envelope selectors
+/// keep the full legacy tool list.
+fn mcp_serves_packed_surface(
+    socket: Option<&str>,
+    embedded: bool,
+    legacy: bool,
+    text_only: bool,
+    envelopes: bool,
+) -> bool {
+    socket.is_none() && !embedded && !legacy && !text_only && !envelopes
+}
+
+/// Returns the process exit status.
 fn run_mcp(
     socket: Option<String>,
     direct: bool,
-    grants: &[String],
+    grants: Vec<String>,
     text_only: bool,
-) -> anyhow::Result<()> {
+    live: Option<live::Grant>,
+    legacy: bool,
+) -> anyhow::Result<i32> {
     let startup_started = std::time::Instant::now();
     // Typed envelopes are answered or relayed outside the stdio loops that
     // enforce `--text-only`, so combining them could let an image through.
@@ -832,8 +847,18 @@ fn run_mcp(
     // Long-running MCP proxy — kick off the background update check
     // before connecting to or launching the daemon.
     version_check::maybe_announce_update();
-    if mcp_uses_direct_runtime(socket.as_deref(), direct)? {
-        configure_startup_permission_mode(None, false, None, false, grants)?;
+    let direct_runtime = mcp_uses_direct_runtime(socket.as_deref(), direct)?;
+    let packed = mcp_serves_packed_surface(
+        socket.as_deref(),
+        cua_driver_core::embedded_mode(),
+        legacy,
+        text_only,
+        crate::mcp_envelope::configured()?,
+    );
+    if direct_runtime {
+        if !packed && live.is_none() {
+            configure_startup_permission_mode(None, false, None, false, &grants)?;
+        }
         telemetry::capture_mcp_startup_completed(
             "sdk_owned_runtime",
             "not_applicable",
@@ -841,9 +866,16 @@ fn run_mcp(
             "none",
             startup_started.elapsed(),
         );
-        run_mcp_direct(text_only)
-    } else {
-        cli::run_mcp_via_daemon_proxy(socket, grants, text_only, |daemon, success, reason| {
+        if packed || live.is_some() {
+            // `--live` and `--foreground` refuse every legacy selector at
+            // parse time, so they always reach this surface.
+            let grant = live.unwrap_or_default();
+            return Ok(live::main(grant, grants));
+        }
+        run_mcp_direct(text_only).map(|()| 0)
+    } else if packed || live.is_some() {
+        let grant = live.unwrap_or_default();
+        cli::run_packed_mcp_via_daemon_proxy(socket, &grants, grant, |daemon, success, reason| {
             telemetry::capture_mcp_startup_completed(
                 "daemon_proxy",
                 daemon.telemetry_value(),
@@ -852,5 +884,17 @@ fn run_mcp(
                 startup_started.elapsed(),
             )
         })
+        .map(|()| 0)
+    } else {
+        cli::run_mcp_via_daemon_proxy(socket, &grants, text_only, |daemon, success, reason| {
+            telemetry::capture_mcp_startup_completed(
+                "daemon_proxy",
+                daemon.telemetry_value(),
+                success,
+                reason,
+                startup_started.elapsed(),
+            )
+        })
+        .map(|()| 0)
     }
 }

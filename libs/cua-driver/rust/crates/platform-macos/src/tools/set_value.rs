@@ -58,11 +58,24 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "set_value".into(),
-        description: "Set an element's value by `element_token`. A popup button / select dropdown: selects the menu item whose title or value matches `value` (case-insensitive). Safari `<select>` is set through the DOM; a background Chromium `<select>` is chosen by typing the option's label into the closed control. AppKit popups list items only while open, so the menu is opened, the item pressed and the menu closed again. In the background a menu is never opened while another app's window covers the popup's window, because opening it brings the window above the user's. There the item is chosen by typing its title into the closed popup (AppKit type-select, `popup_route:\"type_select\"`, read back). AppKit applies type-select only in an app it counts as active, so an app that does not is made to count itself active for the length of the typing by an in-app activation (the user's app stays frontmost and keeps the keyboard; nothing is raised). Otherwise the call is refused with `background_unavailable` (reason `popup_menu_would_raise_window`, `type_select` says why) and nothing changes. If the app raises its window or activates itself anyway, the driver puts the user's window back and reports it in `user_disturbance`. An unknown value lists the options. A native app's own non-secure single-line text fields: select the whole value, type its replacement and end editing. Other elements: write AXValue (sliders, steppers, date pickers, search and secure fields, and any browser or web field, sent no keys). `committed` distinguishes an ended typed edit with the value in place from `not_committed` or an AX-only `unproven` readback. Committed does not mean saved to disk.\n\
+        description: "Replace a token's value. Native non-secure single-line fields receive a typed replacement \
+            and end editing. Other fields use AXValue, which web inputs may ignore. Check `committed` \
+            for committed, not_committed or unproven. A committed edit does not prove a disk save.\n\
             \n\
-            A LibreOffice Calc cell ignores AXValue writes, so set_value on a cell goes to it through the Name Box with keys posted to its window (Cmd+Shift+F5, the address, Return), types the value and Return (an empty value clears the cell), and reads the cell back into cell_value; the app stays in the background. On the Name Box itself the value is a cell address to go to. A value with Tab or Return is refused: one cell takes one entry.\n\
+            Choose a popup option by title or value (case-insensitive). Unknown values list options. A \
+            native menu may briefly open. Covered background popups use closed type-select with \
+            readback and may activate the app internally while the user keeps keyboard focus. If \
+            unavailable, background_unavailable reports popup_menu_would_raise_window and type_select. \
+            Check user_disturbance for focus or stacking changes.\n\
             \n\
-            A Finder file name cell (list or icon view, not being edited) is renamed through Finder's scripting interface with Finder left in the background, and the new name is read back from disk; the value is the full new name with its extension. macOS may prompt for Automation consent; with serve --no-automation-prompts, ungranted consent refuses with automation_consent_required. Finder's Get Info `Name` field is refused with `file_name_needs_rename`. For free-form text in web inputs use `type_text_chars`: WebKit ignores AXValue writes.".into(),
+            For a Calc cell the Name Box receives the address, then the cell receives one entry and \
+            Return. Empty clears it. Tabs and returns are refused. Check cell_value. On the Name Box \
+            itself, the value navigates to a cell.\n\
+            \n\
+            For a Finder file name cell pass the full name including extension. Renaming uses \
+            scripting and disk readback and may prompt for Automation consent. With \
+            --no-automation-prompts missing consent returns automation_consent_required. Get Info's \
+            Name field returns file_name_needs_rename.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "required": ["value"],
@@ -690,14 +703,28 @@ fn finder_rename_result(
             } else {
                 FILE_NAME_NEEDS_RENAME
             };
-            ToolResult::error(format!(
-                "set_value refused ({code}): renaming \"{old_name}\" through \
-             Finder did not complete ({}: {}). The file keeps its name; nothing else was sent.",
-                refusal.code, refusal.reason
-            ))
-            .with_structured(serde_json::json!({
+            let (effect, message) = match refusal.code {
+                "automation_timeout" | "rename_unconfirmed" => (
+                    "indeterminate",
+                    format!(
+                        "set_value could not confirm the rename of \"{old_name}\" ({code}, {}: {}). \
+                         The rename may have reached Finder. Read the item's name in a fresh \
+                         get_window_state before renaming again.",
+                        refusal.code, refusal.reason
+                    ),
+                ),
+                _ => (
+                    "refused",
+                    format!(
+                        "set_value refused ({code}): renaming \"{old_name}\" through \
+                         Finder did not complete ({}: {}). The file keeps its name; nothing else was sent.",
+                        refusal.code, refusal.reason
+                    ),
+                ),
+            };
+            ToolResult::error(message).with_structured(serde_json::json!({
                 "code": code,
-                "effect": "refused",
+                "effect": effect,
                 "path": "apple_events",
                 "pid": pid,
                 "window_id": window_id,
@@ -1110,41 +1137,31 @@ fn judge_commit(
     if !dispatched {
         return (
             Some(ActionCommit::NotCommitted),
-            format!(" Not committed: the {gesture} commit gesture could not be dispatched."),
+            format!(" Not committed. Could not send {gesture}."),
         );
     }
     let Some(survived) = survived else {
         return (
             Some(ActionCommit::Unproven),
-            format!(
-                " Commit unproven: the field's value could not be read after {gesture}, so \
-                 whether it kept the value is unknown."
-            ),
+            format!(" Commit unproven. No readback after {gesture}."),
         );
     };
     if !survived {
         return (
             Some(ActionCommit::NotCommitted),
-            " Not committed: the value did not survive the app's end-of-edit, so the app \
-             still holds its own value."
-                .to_owned(),
+            " Not committed. The value changed when editing ended.".to_owned(),
         );
     }
     if typed_edit_ended {
         return (
             Some(ActionCommit::Committed),
-            format!(
-                " Committed via {gesture}: the typed edit session ended with this value in \
-                 place."
-            ),
+            format!(" Committed via {gesture}. Typed value retained."),
         );
     }
     (
         Some(ActionCommit::Unproven),
         format!(
-            " Commit unproven: the value survived {gesture}, but the app's own model was not \
-             observed — an accessibility read-back is echoed by a bound control whether or not \
-             the app took the value. Check the app's own output."
+            " Commit unproven. AX may echo the value after {gesture}. Check the app's own output."
         ),
     )
 }
@@ -2363,6 +2380,12 @@ fn select_appkit_popup_by_type_select(
             return Err(TypeSelectMiss::NotFocused);
         }
     };
+    // A background press can leave its app active with no key window. AppKit
+    // ignores type-select then, while Accessibility still names the window as
+    // focused.
+    if activation.is_none() && !scope.as_ref().is_some_and(|scope| scope.posted_records()) {
+        crate::input::skylight::post_window_key_records(pid, None, window_id);
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
     loop {
         let _ = crate::input::ax_actions::focus_element(popup_address);
@@ -3175,6 +3198,10 @@ mod tests {
     fn a_finder_rename_publishes_a_confirmed_system_api_record() {
         let record = super::rename_record();
         assert!(record.validate().is_ok());
+        let text = |result: &cua_driver_core::protocol::ToolResult| match &result.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
+            _ => String::new(),
+        };
         let path = std::path::Path::new("/tmp/a.txt");
         let ok = super::finder_rename_result(7, 42, path, "b.txt", Ok(Ok("/tmp/b.txt".into())));
         assert_eq!(ok.is_error, None);
@@ -3190,8 +3217,10 @@ mod tests {
             })),
         );
         assert_eq!(refused.is_error, Some(true));
+        assert!(text(&refused).contains("keeps its name"));
         let data = refused.structured_content.unwrap();
         assert_eq!(data["code"], "file_name_needs_rename");
+        assert_eq!(data["effect"], "refused");
         assert_eq!(data["cause"], "automation_denied");
         let refused = super::finder_rename_result(
             7,
@@ -3213,6 +3242,40 @@ mod tests {
             data["reason"],
             "Grant Finder access in System Settings > Privacy & Security > Automation"
         );
+        for (code, reason) in [
+            ("automation_timeout", "the app did not answer within 30 s"),
+            (
+                "rename_unconfirmed",
+                "Finder accepted the rename, but /tmp does not list \"b.txt\"",
+            ),
+        ] {
+            let unsure = super::finder_rename_result(
+                7,
+                42,
+                path,
+                "b.txt",
+                Ok(Err(crate::apple_events::ScriptRefusal {
+                    code,
+                    reason: reason.into(),
+                })),
+            );
+            let unsure_text = text(&unsure);
+            assert!(
+                unsure_text.contains("may have reached Finder"),
+                "{unsure_text}"
+            );
+            assert!(!unsure_text.contains("keeps its name"), "{unsure_text}");
+            assert!(!unsure_text.contains("refused"), "{unsure_text}");
+            assert!(!unsure_text.contains("did not complete"), "{unsure_text}");
+            assert!(unsure_text.contains("get_window_state"), "{unsure_text}");
+            assert_eq!(unsure.is_error, Some(true));
+            let data = unsure.structured_content.unwrap();
+            assert_eq!(data["effect"], "indeterminate");
+            assert_eq!(data["code"], "file_name_needs_rename");
+            assert_eq!(data["cause"], code);
+            assert_eq!(data["reason"], reason);
+            assert_eq!(data["path"], "apple_events");
+        }
     }
 
     #[test]

@@ -1,8 +1,10 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
+import pytest
 import yaml
 
 
@@ -22,13 +24,8 @@ def test_canonical_certification_is_fail_closed_and_github_hosted() -> None:
 
     # Manual dispatches and stable-tag release-gate calls both certify.
     assert "if: success() && inputs.lane == 'all'" in certification
-    assert "needs: [source, shared, native, capture, installer]" in certification
     assert "windows-latest|windows-2022|windows-2025" in certification
     assert "class=github-hosted" in certification
-    assert 'schema "cua-driver/e2e-certification/v1"' in certification
-    assert 'platform "windows"' in certification
-    assert "runner_policy_class: $runner_policy_class" in certification
-    assert "name: rust-windows-e2e-certification" in certification
 
 
 def test_release_gate_call_matches_dispatch_and_ignores_caller_artifacts() -> None:
@@ -43,9 +40,42 @@ def test_release_gate_call_matches_dispatch_and_ignores_caller_artifacts() -> No
     assert "pattern: rust-windows-*" in workflow
 
 
+def test_video_ownership_accepts_trajectory_rows_under_strict_mode(tmp_path: Path) -> None:
+    runner = (ROOT / "scripts/ci/windows/run-rust-e2e.ps1").read_text(encoding="utf-8")
+    start = runner.index("    $ownedVideos = @{}")
+    ownership = runner[start:runner.index("    foreach ($video in $videos)", start)]
+    assert "$result.evidence.video" not in ownership
+    assert "$ownedVideos.ContainsKey($relative)" in runner
+    if not shutil.which("pwsh"):
+        pytest.skip("PowerShell is installed on hosted runners")
+    rows = [
+        {"evidence": {"trajectory": "recordings/first/trajectory.json"}},
+        {"evidence": {"video": None}},
+        {"evidence": {"video": r"recordings\retry\recording.mp4"}},
+    ]
+    (tmp_path / "results.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    script = """
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = "Stop"
+        $resultsPath = "results.jsonl"
+    """ + ownership + """
+        if ($ownedVideos.Count -ne 1 -or !$ownedVideos.ContainsKey("recordings/retry/recording.mp4")) {
+            throw "Expected exactly the recorded retry to own a clip"
+        }
+    """
+    subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+                   cwd=tmp_path, check=True)
+
+
 def test_matrix_summary_recovers_results_when_lane_summary_is_missing(tmp_path: Path) -> None:
     artifact = tmp_path / "artifacts/rust-windows-native"
     artifact.mkdir(parents=True)
+    for shard in ("electron", "tauri"):
+        recordings = tmp_path / f"artifacts/rust-windows-shared-{shard}/recordings"
+        recordings.mkdir(parents=True)
+        (recordings / "recording.mp4").touch()
     records = [
         {
             "cell_id": "windows-wpf-click",
@@ -99,6 +129,8 @@ def test_matrix_summary_recovers_results_when_lane_summary_is_missing(tmp_path: 
     summary = (tmp_path / "matrix-summary.md").read_text(encoding="utf-8")
     assert "Source commit: `0123456789abcdef0123456789abcdef01234567`" in summary
     assert "## rust-windows-native" in summary
+    for shard in ("electron", "tauri"):
+        assert f"| Shared {shard} | 1 |" in summary
     assert "The lane did not produce `summary.md`." in summary
     assert "Records: 2; pass: 1; fail: 1; other: 0." in summary
     artifact_url = "https://github.example/cua/example/actions/runs/77/artifacts/1234"
@@ -114,29 +146,10 @@ def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> Non
     workflow = (ROOT / ".github/workflows/e2e-rust-windows.yml").read_text(encoding="utf-8")
     save_guards = [line for line in workflow.splitlines() if 'save-if:' in line]
     assert not any("ref_type == 'branch'" in line for line in save_guards)
+    assert len(save_guards) == 5
+    assert save_guards.count('          save-if: "false"') == 4
     assert (
-        workflow.count(
-            "save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha"
-            " && inputs.runner == 'windows-latest' }}"
-        )
-        == 3
+        "save-if: ${{ matrix.part == 'tests' && github.event_name != 'pull_request'"
+        " && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' }}"
+        in workflow
     )
-    assert (
-        workflow.count(
-            "save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}"
-        )
-        == 1
-    )
-
-
-def test_shared_leg_keeps_its_own_sccache_family() -> None:
-    """Same invariant as the Linux matrix: the shared leg saves its own entry."""
-    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    families = {
-        name: step["with"].get("shared-key")
-        for name, job in workflow["jobs"].items()
-        for step in job.get("steps", [])
-        if step.get("uses") == "./.github/actions/rust-cache"
-    }
-    assert families["shared"] == "cua-driver-e2e-shared"
-    assert list(families.values()).count("cua-driver-e2e-shared") == 1

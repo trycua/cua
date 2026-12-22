@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use async_trait::async_trait;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -107,7 +108,7 @@ impl Tool for DoubleClickTool {
             // elements require the stricter routed-pointer proof. Do not let a
             // failed AXOpen silently cross into an ungated pointer fallback.
             let probe_guard = element_guard.clone();
-            let has_ax_open = tokio::task::spawn_blocking(move || unsafe {
+            let has_ax_open = spawn_blocking(move || unsafe {
                 copy_action_names(probe_guard.as_ptr() as AXUIElementRef)
                     .iter()
                     .any(|action| action == "AXOpen")
@@ -157,7 +158,7 @@ impl Tool for DoubleClickTool {
                 prior_front,
                 "double_click.ax",
                 || async move {
-                    tokio::task::spawn_blocking(move || {
+                    spawn_blocking(move || {
                         let act = || {
                             ax_double_click(
                                 pid,
@@ -173,11 +174,19 @@ impl Tool for DoubleClickTool {
                             return act();
                         }
                         // Front, act, restore, as click's foreground AX path
-                        // does; activation can enable the control.
+                        // does; activation can enable the control. Wait for
+                        // enablement while Acquiring so slow activation never
+                        // hits the post-validation idle cap.
                         let mut outcome = None;
-                        crate::input::skylight::with_foreground_assist(
+                        crate::input::skylight::with_foreground_assist_prepared(
                             pid as libc::pid_t,
                             wid,
+                            || {
+                                crate::input::ax_actions::ensure_ax_action_enabled_after_activation(
+                                    element_guard.as_ptr(),
+                                    "double_click",
+                                )
+                            },
                             || {
                                 outcome = Some(act()?);
                                 Ok(())

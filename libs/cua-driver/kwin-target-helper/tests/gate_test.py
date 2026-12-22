@@ -24,11 +24,12 @@ def win(title):
     return next(w for w in windows() if w["title"] == title)
 
 
-def activate(title, must_focus=True):
+def activate(title, must_focus=True, decorate=False):
     js = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
     js.write(
-        "for (const w of workspace.windowList()) if (w.caption === %s) workspace.activeWindow = w;"
-        % json.dumps(title)
+        "for (const w of workspace.windowList()) if (w.caption === %s) { "
+        "%s workspace.activeWindow = w; }"
+        % (json.dumps(title), "w.noBorder = false;" if decorate else "")
     )
     js.close()
     s = dbus.Interface(bus.get_object("org.kde.KWin", "/Scripting"), "org.kde.kwin.Scripting")
@@ -126,16 +127,22 @@ class Client:
         self.key(code, True)
         self.key(code, False)
 
-    def click(self, x, y):
+    def move(self, x, y):
         ei.ei_device_pointer_motion_absolute(self.ptr, x, y)
         ei.ei_device_frame(self.ptr, ei.ei_now(self.ei))
         self.pump()
         time.sleep(0.05)
-        for p in (True, False):
-            ei.ei_device_button_button(self.ptr, 0x110, p)
-            ei.ei_device_frame(self.ptr, ei.ei_now(self.ei))
-            self.pump()
-            time.sleep(0.05)
+
+    def button(self, press):
+        ei.ei_device_button_button(self.ptr, 0x110, press)
+        ei.ei_device_frame(self.ptr, ei.ei_now(self.ei))
+        self.pump()
+        time.sleep(0.05)
+
+    def click(self, x, y):
+        self.move(x, y)
+        self.button(True)
+        self.button(False)
 
 
 def log():
@@ -299,6 +306,49 @@ check(
     "14 click on Xwayland X while armed for X: reaches X",
     got == ["X click 1"] and st["dropped"] == 0,
     (got, st),
+)
+# Ask KWin to decorate X even when GTK draws its own header bar.
+activate("X", decorate=True)
+time.sleep(0.3)
+w = win("X")
+x, y = w["x"] + w["w"] / 2, w["y"] + 14
+dx = 100 if x < 640 else -100
+a = arm("A")
+drv.move(x, y)
+# A server-side decoration has no client pointer focus.
+focus = json.loads(str(helper.GetFocus(w["uuid"])))
+drv.button(True)
+drv.move(x + dx, y)
+drv.button(False)
+st = disarm(a)
+check(
+    "15 armed for A: sibling title bar blocked",
+    not focus["pointer"] and win("X")["x"] == w["x"] and st["passed"] == 0 and st["dropped"] >= 2,
+    (w["x"], win("X")["x"], focus, st),
+)
+a = arm("X")
+drv.move(x, y)
+drv.button(True)
+drv.move(x + dx / 2, y)
+drv.move(x + dx, y)
+drv.button(False)
+time.sleep(0.3)
+moved = win("X")
+released = centre("X")
+st = json.loads(str(helper.GetInputGate(dbus.UInt64(a["arm"]))))
+check(
+    "16 armed title bar: drag moves X",
+    abs(moved["x"] - w["x"] - dx) <= 2 and st["dropped"] == 0,
+    (w["x"], moved["x"], st),
+)
+activate("A")
+drv.move(*centre("A"))
+after = disarm(a)
+check(
+    "17 after release: motion over A blocked and X stays put",
+    centre("X") == released
+    and after["dropped"] > st["dropped"],
+    (released, centre("X"), st, after),
 )
 print("gate suite", sum(results), "/", len(results))
 if not all(results):

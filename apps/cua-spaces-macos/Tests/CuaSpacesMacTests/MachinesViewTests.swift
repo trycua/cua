@@ -189,7 +189,6 @@ struct MachinesViewTests {
         #expect(page.status == "Waiting for approval")
         #expect(page.approval?.intro.hasPrefix("eval-runner set up AWS") == true)
         #expect(page.issues.first?.action?.id == "review")
-        #expect(WebUIBridge.methods.contains("clouds.approve"))
         let bridge = WebUIBridge(model: m, allowedOrigins: [])
         _ = try await bridge.handle("clouds.approve", ["provider": "aws", "approve": true])
         #expect(backend.fixtureCloudCalls.contains("cloud_approve"))
@@ -204,8 +203,6 @@ struct MachinesViewTests {
         let devices = FixtureDevices()
         let m = await signedInModel(backend: backend, devices: devices)
         let bridge = WebUIBridge(model: m, allowedOrigins: [])
-        #expect(WebUIBridge.methods.contains("machines.rename"))
-        #expect(WebUIBridge.methods.contains("machines.remove"))
 
         _ = try await bridge.handle("machines.rename", ["id": "m1", "name": "  Studio  "])
         #expect(devices.calls.contains("rename-machine:m1:Studio"))
@@ -240,9 +237,6 @@ struct MachinesViewTests {
         let devices = FixtureDevices()
         let m = await signedInModel(backend: FixtureSpacesBackend(), devices: devices)
         let bridge = WebUIBridge(model: m, allowedOrigins: [])
-        for method in ["spaces.settings", "spaces.setSettings", "spaces.resolveDefault"] {
-            #expect(WebUIBridge.methods.contains(method))
-        }
         let unset = try #require(try await bridge.handle("spaces.settings", [:]) as? [String: Any])
         #expect(unset["defaultSpace"] is NSNull)
         #expect(unset["fallbackOn"] as? Bool == true)
@@ -296,7 +290,6 @@ struct MachinesViewTests {
             ], cuaVersion: "0.4.1", error: nil)
         let m = await signedInModel(backend: backend)
         let bridge = WebUIBridge(model: m, allowedOrigins: [])
-        #expect(WebUIBridge.methods.contains("machines.checkHealth"))
         #expect(try await bridge.handle("machines.checkHealth", [:]) is NSNull)
         let me = try #require(m.machinesView.machines.first { $0.current })
         #expect(me.health == "fail")

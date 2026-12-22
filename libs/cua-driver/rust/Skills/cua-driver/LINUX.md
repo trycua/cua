@@ -44,9 +44,8 @@ attested window capture.
 
 1. Read any returned tree and `degraded_reason`; semantic interaction may still
    be possible without pixels.
-2. Do not retry a window-pixel action without a valid window image. Changing
-   `capture_mode`, inventing bounds, or repeatedly increasing timeouts cannot
-   establish surface identity.
+2. Wait for a valid window image before retrying a window-pixel action.
+   Guessed bounds and longer timeouts cannot establish surface identity.
 3. If the task permits full-display capture and visible desktop control,
    explain the broader scope and obtain authorization if not already given.
    Use `get_desktop_state`, then
@@ -234,12 +233,23 @@ Limits, stated rather than papered over:
 ## Native application menus
 
 Use `invoke_menu({pid, window_id, path:[...]})` for a known GTK/Qt application
-menu command. It activates the exact target only for the duration of the
-operation, resolves each labelled AT-SPI menu descendant again after the prior
-menu expands, and refuses missing, duplicate, disabled, or non-actionable
-segments. It works through AT-SPI on both X11 and Wayland and never falls back
-to coordinates. Verify the command's semantic effect from fresh state; the
-native `do_action` acknowledgement alone is not task completion.
+menu command. Background delivery looks for the command in the closed menu
+and calls its AT-SPI action directly. If opening a menu would be necessary,
+the driver refuses because a popup can grab the keyboard and pointer.
+Foreground delivery can activate the target and expand menus. Verify the
+result from fresh state.
+
+A Qt toolbar button that only advertises `ShowMenu` and `SetFocus` offers
+no direct press. In Dolphin, use `path:["View","Close Right View"]` with
+`invoke_menu` to close the right pane of a split view. Use the exact labels
+in the application's language.
+
+On Wayland, a process can register several accessibility trees. For example,
+Ardia exposes window controls through AccessKit and page content through
+Chromium. Keep the exact `window_id` from `list_windows` with the PID and
+refresh both after changing KWin capture. With capture enabled, matching
+multiple trees to a KWin window requires an unambiguous caption match. If
+that match is ambiguous, avoid acting until a fresh read identifies the window.
 
 ## AT-SPI needs the session bus (headless / containers / `runuser`)
 
@@ -329,7 +339,9 @@ backend from compositor capabilities:
 - KDE/KWin uses AT-SPI and portal facilities where available. Where the
   operator has enabled it, it also gets exact window geometry, stacking,
   capture of a covered window, and `bring_to_front`; otherwise window capture
-  returns `surface_identity_unproven`. Raw input at a window runs only in the
+  returns `surface_identity_unproven`. For a minimized window the native capture
+  adapter returns `screenshot_error.code:"window_minimized"`. Read the control
+  value from the tree or restore the window for a fresh image. Raw input at a window runs only in the
   foreground, with the optional Cua KWin helper's input gate (protocol 2)
   loaded: the input then reaches that window or nothing, and a call whose
   input was held back because focus left the window fails with

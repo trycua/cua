@@ -10,11 +10,23 @@ use cua_driver_core::{
 };
 use serde_json::{json, Value};
 
-use super::impl_::{atspi_outcome_unknown, attach_focus_guard};
+use super::impl_::{atspi_outcome_unknown, attach_focus_guard, note_action_still_running};
 
 // ── invoke_menu (Linux) ──────────────────────────────────────────────────────
 
 pub struct InvokeMenuTool;
+
+impl InvokeMenuTool {
+    fn parse_args(args: Value) -> Result<(u32, u64, Vec<String>), ToolResult> {
+        let input: InvokeMenuInput = parse_typed_input("invoke_menu", args)?;
+        let path = normalized_menu_path(input.path).map_err(menu_refusal)?;
+        Ok((input.pid, input.window_id, path))
+    }
+
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        Self::parse_args(args.clone()).map(|_| ())
+    }
+}
 
 static INVOKE_MENU_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
@@ -42,24 +54,44 @@ fn menu_refusal(message: String) -> ToolResult {
     }))
 }
 
-/// The text for a menu command whose final action did not answer.
-fn menu_answer_note(answered: bool) -> &'static str {
-    if answered {
-        ""
-    } else {
-        "; it did not answer in time, as an item that opens a dialog answers only once the dialog closes"
+/// A modal GTK dialog can keep DoAction and subsequent AT-SPI reads
+/// blocked (#7931). A missing reply proves neither acceptance nor refusal.
+fn require_menu_reply(answered: bool) -> anyhow::Result<()> {
+    if !answered {
+        return Err(crate::atspi::InputMayHaveLanded(
+            "AT-SPI DoAction timed out. A modal dialog may be open and the app may be \
+             unresponsive to accessibility requests"
+                .into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn menu_command_evidence() -> cua_driver_core::action_record::ActionEvidence {
+    cua_driver_core::action_record::ActionEvidence {
+        kind: cua_driver_core::action_record::EvidenceKind::NativeApiResult,
+        detail: "Every menu hop resolved uniquely and AT-SPI accepted the final action".into(),
     }
 }
 
-fn menu_command_evidence(answered: bool) -> cua_driver_core::action_record::ActionEvidence {
-    cua_driver_core::action_record::ActionEvidence {
-        kind: cua_driver_core::action_record::EvidenceKind::NativeApiResult,
-        detail: if answered {
-            "Every menu hop resolved uniquely and AT-SPI accepted the final action"
-        } else {
-            "Every menu hop resolved uniquely; the final action was sent and did not answer in time"
-        }
-        .into(),
+#[cfg(test)]
+#[test]
+fn unanswered_menu_action_reports_timeout_without_inviting_replay() {
+    use crate::input::delivery::DeliveryMode;
+    let error = require_menu_reply(false).unwrap_err();
+    assert!(crate::atspi::input_may_have_landed(&error));
+    for delivery in [DeliveryMode::BackgroundPreferred, DeliveryMode::Foreground] {
+        let wire = serde_json::to_value(menu_command_outcome_unknown(delivery, &error)).unwrap();
+        assert_eq!(wire["isError"], true);
+        let text = wire["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("AT-SPI DoAction timed out"), "{text}");
+        assert!(text.contains("modal dialog"), "{text}");
+        let result = &wire["structuredContent"];
+        assert_eq!(result["effect"], "unverifiable");
+        assert_eq!(result["delivery"]["mode"], "unknown");
+        assert!(result.get("refusal").is_none());
+        assert!(result.get("escalation").is_none());
     }
 }
 
@@ -72,7 +104,7 @@ pub(super) fn menu_command_outcome_unknown(
 ) -> ToolResult {
     atspi_outcome_unknown(
         format!(
-            "invoke_menu: the final menu action was sent, but {error}; whether the command \
+            "invoke_menu: the final menu action was sent, but {error}. Whether the command \
              ran is unknown. Refresh state (get_window_state or a screenshot) before invoking \
              it again."
         ),
@@ -153,16 +185,10 @@ impl Tool for InvokeMenuTool {
         // under the focus guard). `delivery_mode:"foreground"` is the explicit
         // escalation that activates the window first, as every other tool.
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
-        let input: InvokeMenuInput = match parse_typed_input("invoke_menu", args) {
-            Ok(input) => input,
+        let (pid, window_id, path) = match Self::parse_args(args) {
+            Ok(parsed) => parsed,
             Err(result) => return result,
         };
-        let path = match normalized_menu_path(input.path) {
-            Ok(path) => path,
-            Err(error) => return menu_refusal(error),
-        };
-        let pid = input.pid;
-        let window_id = input.window_id;
         if !crate::wayland::list_windows_dispatch(Some(pid))
             .iter()
             .any(|window| window.xid == window_id && window.pid == Some(pid))
@@ -170,24 +196,29 @@ impl Tool for InvokeMenuTool {
             return menu_refusal("invoke_menu: window_id does not belong to pid".into());
         }
 
-        if !crate::wayland::is_wayland() && !delivery.is_foreground() {
-            let outcome = tokio::task::spawn_blocking(move || {
-                crate::input::focus_guard::guarded(Some(pid), || {
+        if !delivery.is_foreground() {
+            let outcome = cua_driver_core::desktop_state::spawn_blocking(move || {
+                let invoke = || {
                     crate::atspi::native::invoke_menu_path_in(
                         pid,
                         window_id,
                         &path,
                         crate::atspi::native::MenuOpening::Forbidden,
                     )
-                })
+                    .and_then(require_menu_reply)
+                };
+                if crate::wayland::is_wayland() {
+                    invoke().map(|value| (value, None))
+                } else {
+                    crate::input::focus_guard::guarded(Some(pid), invoke)
+                }
             })
             .await;
             return match outcome {
-                Ok(Ok((answered, guard))) => attach_focus_guard(
-                    ToolResult::text(format!(
-                        "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=background, focus untouched){}; verify the command's semantic effect from fresh state.",
-                        menu_answer_note(answered)
-                    ))
+                Ok(Ok(((), guard))) => note_action_still_running(attach_focus_guard(
+                    ToolResult::text(
+                        "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=background, focus untouched); verify the command's semantic effect from fresh state.",
+                    )
                     .with_structured(json!({
                         "path": "ax",
                         "verified": false,
@@ -201,14 +232,16 @@ impl Tool for InvokeMenuTool {
                             RequestedDelivery::Background,
                         )
                         .actual_delivery(ActualDelivery::Background)
-                        .evidence(menu_command_evidence(answered))
+                        .evidence(menu_command_evidence())
                         .build()
                         .expect("invoke_menu record is valid"),
                     ),
                     guard.as_ref(),
-                ),
+                ), pid)
+                .await,
                 Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
-                    menu_command_outcome_unknown(delivery, &error)
+                    note_action_still_running(menu_command_outcome_unknown(delivery, &error), pid)
+                        .await
                 }
                 Ok(Err(error)) => background_menu_error(error),
                 Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),
@@ -255,7 +288,8 @@ impl Tool for InvokeMenuTool {
                 window_id,
                 &path,
                 crate::atspi::native::MenuOpening::Allowed,
-            );
+            )
+            .and_then(require_menu_reply);
             if let Some(Some(prior_window)) = activation {
                 let _ = crate::input::x11_activate_window_persistent(prior_window);
             }
@@ -264,10 +298,9 @@ impl Tool for InvokeMenuTool {
         .await;
 
         match outcome {
-            Ok(Ok(answered)) => ToolResult::text(format!(
-                "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=foreground){}; verify the command's semantic effect from fresh state.",
-                menu_answer_note(answered)
-            ))
+            Ok(Ok(())) => note_action_still_running(ToolResult::text(
+                "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=foreground); verify the command's semantic effect from fresh state.",
+            )
             .with_structured(json!({
                 "path": "ax",
                 "verified": false,
@@ -281,12 +314,13 @@ impl Tool for InvokeMenuTool {
                     RequestedDelivery::Foreground,
                 )
                 .actual_delivery(ActualDelivery::Foreground)
-                .evidence(menu_command_evidence(answered))
+                .evidence(menu_command_evidence())
                 .build()
                 .expect("invoke_menu record is valid"),
-            ),
+            ), pid)
+            .await,
             Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
-                menu_command_outcome_unknown(delivery, &error)
+                note_action_still_running(menu_command_outcome_unknown(delivery, &error), pid).await
             }
             Ok(Err(error)) => menu_refusal(format!("invoke_menu: {error}")),
             Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),

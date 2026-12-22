@@ -439,6 +439,7 @@ enum CommandDocExtractor {
                 OptionDoc(name: "network", shortName: nil, help: "Network override for this run: nat, bridged, or bridged:<interface> (default: the VM's configured mode)", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "audio-device", shortName: nil, help: "Sound device for the guest. host uses the host's audio input and output; null-output is an output-only device that discards the sound, so guest apps can play audio while nothing reaches the host speakers and there is no microphone; none attaches no sound device", type: "AudioDevice", defaultValue: "host", isOptional: true, possibleValues: values(AudioDevice.self)),
                 OptionDoc(name: "time-vsock", shortName: nil, help: "Serve the host's UTC time to the guest on this vsock port, for guests with no clock to read at boot. Each connection receives one line, time-v1 <seconds> <nanoseconds>. Off by default", type: "Int", defaultValue: nil, isOptional: true),
+                OptionDoc(name: "vsock-unix", shortName: nil, help: "Carry guest vsock connections on PORT to the host Unix stream socket at PATH, as PORT=PATH. Repeatable. Each connection opens a new connection to PATH; PATH must be an absolute path to a socket (symbolic links are refused). At most 8 connections per port at a time", type: "String", defaultValue: nil, isOptional: true),
             ],
             flags: [
                 FlagDoc(name: "no-display", shortName: "d", help: "Compatibility alias for --display none", defaultValue: false),
@@ -455,6 +456,7 @@ enum CommandDocExtractor {
                 ExampleDoc("lume run my-vm --no-audio-device --no-clipboard-device", "With no audio or clipboard-sharing device"),
                 ExampleDoc("lume run my-vm --display none --audio-device null-output", "Headless, with a silent audio output so guest apps can play media"),
                 ExampleDoc("lume run my-vm --time-vsock 5000", "Serve the host's time to the guest on vsock port 5000"),
+                ExampleDoc("lume run my-vm --vsock-unix 6000=/tmp/app.sock", "Carry guest vsock port 6000 to a host Unix socket"),
             ]
         )
     }

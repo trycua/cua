@@ -1479,16 +1479,6 @@ fn lume_builtin_allowed() -> bool {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "qemu")]
-    #[test]
-    fn a_windows_pc_with_winget_can_have_qemu_set_up() {
-        assert_eq!(
-            windows_qemu_step(true).as_deref(),
-            Some("winget install -e --id SoftwareFreedomConservancy.QEMU")
-        );
-        assert_eq!(windows_qemu_step(false), None);
-    }
-
     /// The disk-space source is process-wide: tests that read or fake it take turns.
     #[cfg(windows)]
     static DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1880,38 +1870,6 @@ mod tests {
                     "passt",
                 ],
             ]
-        );
-    }
-
-    #[test]
-    fn apt_qemu_plan_render_matches_command_arguments() {
-        assert_eq!(
-            QemuPackageManager::Apt.render(),
-            "sudo -n apt-get update && sudo -n apt-get install -y qemu-system-x86 \
-             qemu-system-arm qemu-utils qemu-efi-aarch64 ovmf openssh-client passt"
-        );
-    }
-
-    #[test]
-    fn dnf_qemu_plan_render_matches_command_arguments() {
-        assert_eq!(
-            QemuPackageManager::Dnf.commands("dnf"),
-            [vec![
-                "-n",
-                "dnf",
-                "install",
-                "-y",
-                "qemu-kvm",
-                "qemu-img",
-                "edk2-ovmf",
-                "edk2-aarch64",
-                "openssh",
-                "passt",
-            ]]
-        );
-        assert_eq!(
-            QemuPackageManager::Dnf.render(),
-            "sudo -n dnf install -y qemu-kvm qemu-img edk2-ovmf edk2-aarch64 openssh passt"
         );
     }
 

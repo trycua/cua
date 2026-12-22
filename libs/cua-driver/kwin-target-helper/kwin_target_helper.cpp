@@ -95,6 +95,16 @@ KWin::Window *pointerFocus()
     return input && input->pointer() ? input->pointer()->focus() : nullptr;
 }
 
+// KWin routes title-bar events to a decoration instead of a client surface.
+// Accept only the exact armed window's own decoration, never a sibling's.
+bool onTargetDecoration(const KWin::Window *target)
+{
+    auto *input = KWin::input();
+    auto *pointer = input ? input->pointer() : nullptr;
+    return target && pointer && !pointer->focus() && pointer->decoration()
+        && pointer->decoration() == target->decoratedWindow();
+}
+
 struct Arm
 {
     quint64 id = 0;
@@ -127,7 +137,11 @@ public:
         // KWin has already moved the pointer: the gate decides only whether
         // a window other than the target receives the motion.
         return gate(event->device, [&](const KWin::Window *target) {
-            return belongsTo(pointerFocus(), target);
+            auto *ws = KWin::workspace();
+            if (auto *moving = ws ? ws->moveResizeWindow() : nullptr) {
+                return moving == target && !arm->passedButtons.isEmpty();
+            }
+            return belongsTo(pointerFocus(), target) || onTargetDecoration(target);
         });
     }
 
@@ -140,7 +154,7 @@ public:
             &Arm::passedButtons,
             &Arm::droppedButtons,
             [](const KWin::Window *target) {
-                return belongsTo(pointerFocus(), target);
+                return belongsTo(pointerFocus(), target) || onTargetDecoration(target);
             });
     }
 
@@ -235,6 +249,41 @@ public slots:
     Q_SCRIPTABLE quint32 GetVersion()
     {
         return kProtocolVersion;
+    }
+
+    // Plasma lists top-levels only. Expose popup identities separately, never
+    // as part of the parent's pixels or as a grant to drive its siblings.
+    Q_SCRIPTABLE QString GetPopups()
+    {
+        auto *ws = KWin::workspace();
+        if (!ws) {
+            return QStringLiteral("[]");
+        }
+        QJsonArray windows;
+        for (auto *popup : ws->windows()) {
+            if (!popup || !popup->isClient() || !popup->isPopupWindow() ||
+                popup->isDeleted() || !popup->isShown() || popup->pid() <= 0) {
+                continue;
+            }
+            const auto *owner = popup;
+            for (int depth = 0; owner && owner->isPopupWindow() && depth < 32; ++depth) {
+                owner = owner->transientFor();
+                if (!owner || owner->isDeleted() || owner->pid() != popup->pid()) {
+                    owner = nullptr;
+                    break;
+                }
+            }
+            if (!owner || owner->isPopupWindow() || !owner->isClient() || !owner->isActive()) {
+                continue;
+            }
+            QJsonObject record;
+            record["uuid"] = popup->internalId().toString(QUuid::WithoutBraces);
+            record["parent"] = owner->internalId().toString(QUuid::WithoutBraces);
+            record["pid"] = popup->pid();
+            record["stacking"] = std::max(0, popup->stackingOrder());
+            windows.push_back(record);
+        }
+        return QString::fromUtf8(QJsonDocument(windows).toJson(QJsonDocument::Compact));
     }
 
     Q_SCRIPTABLE QString GetWindows()

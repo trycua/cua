@@ -10,6 +10,29 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+/// Process id of a same-user socket peer.
+pub(crate) fn peer_pid(fd: std::os::fd::RawFd) -> anyhow::Result<libc::pid_t> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if result != 0
+        || len as usize != std::mem::size_of::<libc::ucred>()
+        || cred.pid <= 0
+        || cred.uid != unsafe { libc::geteuid() }
+    {
+        anyhow::bail!("could not verify same-user compositor peer");
+    }
+    Ok(cred.pid)
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessInfo {
     pub pid: u32,

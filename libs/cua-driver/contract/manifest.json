@@ -1583,11 +1583,19 @@
                   ]
                 },
                 "checked": {
-                  "enum": [
-                    true,
-                    false,
-                    "mixed",
-                    null
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "enum": [
+                        "mixed"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "custom_actions": {

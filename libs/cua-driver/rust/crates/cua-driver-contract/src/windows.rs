@@ -96,7 +96,13 @@ impl<'de> Deserialize<'de> for CheckedState {
 }
 
 fn nullable_checked_state_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"enum": [true, false, "mixed", null]})
+    json_schema!({
+        "anyOf": [
+            {"type": "boolean"},
+            {"enum": ["mixed"], "type": "string"},
+            {"type": "null"}
+        ]
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
@@ -710,7 +716,13 @@ mod tests {
         let props = &schema["properties"]["elements"]["items"]["properties"];
         assert_eq!(
             props["checked"],
-            json!({"enum": [true, false, "mixed", null]})
+            json!({
+                "anyOf": [
+                    {"type": "boolean"},
+                    {"enum": ["mixed"], "type": "string"},
+                    {"type": "null"}
+                ]
+            })
         );
         assert_eq!(props["expanded"], json!({"type": ["boolean", "null"]}));
     }

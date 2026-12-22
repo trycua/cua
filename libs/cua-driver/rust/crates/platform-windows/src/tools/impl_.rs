@@ -1167,8 +1167,8 @@ where
     }
 
     let set_focus = set_focus();
-    // Stay below DesktopState's 250 ms idle handback cap while waiting for UIA
-    // `SetFocus` so a fallback click can still execute under the active loan.
+    // the idle clock pauses while this worker is busy. The 2 s borrow cap
+    // still bounds this wait and the fallback click.
     if set_focus.is_ok() && wait_for_focus(std::time::Duration::from_millis(180)) {
         return Ok(());
     }

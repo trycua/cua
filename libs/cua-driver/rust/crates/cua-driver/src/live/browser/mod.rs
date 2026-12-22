@@ -143,19 +143,25 @@ impl Host<'_> {
     }
 
     async fn eval(&self, code: &str) -> Result<Value> {
-        let evaluate = |expression: String| {
+        let evaluate = |expression: &str, repl: bool| {
             self.cdp_receipt(
                 "Runtime.evaluate",
                 json!({
                     "expression":expression, "returnByValue":true, "awaitPromise":true,
-                    "userGesture":true, "timeout":4000
+                    "userGesture":true, "replMode":repl, "timeout":4000
                 }),
             )
         };
         let call = async {
-            match evaluate(code.to_owned()).await {
+            // REPL mode supports top-level await, but changes how Chrome
+            // unwraps an ordinary promise. Use it only after a parse refusal.
+            let result = match evaluate(code, false).await {
+                Err(e) if error_code(&e) == Some("top_level_await") => evaluate(code, true).await,
+                result => result,
+            };
+            match result {
                 Err(e) if error_code(&e) == Some("illegal_return") => {
-                    evaluate(format!("(async () => {{\n{code}\n}})()")).await
+                    evaluate(&format!("(async () => {{\n{code}\n}})()"), false).await
                 }
                 result => result,
             }

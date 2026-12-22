@@ -1790,6 +1790,21 @@ fn validate_tab_command(method: &str, params: &Value) -> Result<(), String> {
     Ok(())
 }
 
+// Only a parse failure is safe to retry. A page can throw a lookalike
+// SyntaxError after performing an action, in which case Chrome reports a stack.
+fn eval_parse_error(method: &str, details: &Value) -> Option<&'static str> {
+    if method != "Runtime.evaluate" || details.get("stackTrace").is_some() {
+        return None;
+    }
+    match details["exception"]["description"].as_str()? {
+        "SyntaxError: Illegal return statement" => Some("illegal_return"),
+        "SyntaxError: await is only valid in async functions and the top level bodies of modules" => {
+            Some("top_level_await")
+        }
+        _ => None,
+    }
+}
+
 fn cdp_failure(method: &str, result: &Value) -> Option<String> {
     if method == "Page.navigate" {
         if result["isDownload"] == true {
@@ -1973,14 +1988,8 @@ impl Tool for BrowserCdpTool {
             Err(error) => return ToolResult::error(error.to_string()),
         };
         if let Some(error) = cdp_failure(&method, &result) {
-            // A parser error has executed no code. Never signal a retry for
-            // a page that throws a lookalike exception after a side effect.
-            let details = &result["exceptionDetails"];
-            if method == "Runtime.evaluate"
-                && details["exception"]["description"] == "SyntaxError: Illegal return statement"
-                && details.get("stackTrace").is_none()
-            {
-                return ToolResult::error(error).with_structured(json!({"code":"illegal_return"}));
+            if let Some(code) = eval_parse_error(&method, &result["exceptionDetails"]) {
+                return ToolResult::error(error).with_structured(json!({"code":code}));
             }
             return ToolResult::error(error);
         }
@@ -5783,6 +5792,25 @@ mod tests {
         assert_eq!(cdp_failure("Runtime.evaluate", &json!({"exceptionDetails":{
             "text":"Uncaught", "lineNumber":1, "exception":{"description":"TypeError: no match\n at fn()"}
         }})).unwrap(), "Runtime.evaluate threw at line 2: TypeError: no match");
+    }
+
+    #[test]
+    fn eval_retry_requires_a_recognized_parser_error_without_a_stack() {
+        for (description, code) in [
+            ("SyntaxError: Illegal return statement", "illegal_return"),
+            (
+                "SyntaxError: await is only valid in async functions and the top level bodies of modules",
+                "top_level_await",
+            ),
+        ] {
+            let mut details = json!({"exception":{"description":description}});
+            assert_eq!(eval_parse_error("Runtime.evaluate", &details), Some(code));
+            assert_eq!(eval_parse_error("Runtime.callFunctionOn", &details), None);
+            details["stackTrace"] = json!({"callFrames":[]});
+            assert_eq!(eval_parse_error("Runtime.evaluate", &details), None);
+        }
+        let other = json!({"exception":{"description":"SyntaxError: Unexpected token"}});
+        assert_eq!(eval_parse_error("Runtime.evaluate", &other), None);
     }
 
     #[tokio::test]

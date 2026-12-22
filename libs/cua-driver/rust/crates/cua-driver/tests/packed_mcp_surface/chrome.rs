@@ -149,12 +149,18 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
         json!([
             {"tab":"t1"}, {"eval":"return await Promise.resolve(document.title)"},
             {"eval":"[typeof process, typeof cua, typeof window]"},
+            {"eval":"window.tests=(window.tests||0)+1; await Promise.resolve(); [window.tests,42]"},
+            {"eval":"Promise.resolve('resolved')"},
+            {"eval":"await Promise.resolve(); return 7"},
             {"sleep_ms":1}
         ]),
     );
     assert!(
         evaluated.contains("2. eval: Browser MCP test")
-            && evaluated.contains(r#"["undefined","undefined","object"]"#),
+            && evaluated.contains(r#"["undefined","undefined","object"]"#)
+            && evaluated.contains("4. eval: [1,42]")
+            && evaluated.contains("5. eval: resolved")
+            && evaluated.contains("6. eval: 7"),
         "{evaluated}"
     );
     let apps = client.call("apps", json!({}));
@@ -260,9 +266,22 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
         assert_eq!(meta["unattempted"], 1);
         assert_eq!(meta["error"]["step"], 2);
     }
-    let throwing=client.call("browser",json!({"steps":[{"eval":"window.times=(window.times||0)+1; throw new SyntaxError('Illegal return statement')"}]}));
-    assert_eq!(throwing["result"]["isError"], true, "{throwing}");
-    assert!(steps(&mut client, json!([{"eval":"window.times"}])).contains("1. eval: 1"));
+    for (index, message) in [
+        "Illegal return statement",
+        "await is only valid in async functions and the top level bodies of modules",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let code = format!("window.times=(window.times||0)+1; throw new SyntaxError('{message}')");
+        let throwing = client.call("browser", json!({"steps":[{"eval":code}]}));
+        assert_eq!(throwing["result"]["isError"], true, "{throwing}");
+        let count = steps(&mut client, json!([{"eval":"window.times"}]));
+        assert_eq!(
+            count.lines().next().unwrap(),
+            format!("1. eval: {}", index + 1)
+        );
+    }
     let start = Instant::now();
     let modal = client.call("browser", json!({"steps":[{"eval":"alert('Modal')"}]}));
     assert!(

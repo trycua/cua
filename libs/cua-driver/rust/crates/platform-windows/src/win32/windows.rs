@@ -746,24 +746,63 @@ pub(crate) fn hosted_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
     resolve_uwp_app_pid(host_pid, frame_hwnd)
 }
 
-const EXPLORER_WINDOW_CLASS: &str = "CabinetWClass";
+fn trusted_windows_directory() -> Option<String> {
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
-/// Snapshot visible, uncloaked top-level `CabinetWClass` handles before
-/// launching `explorer.exe`. Returns `None` if `EnumWindows` fails so callers
-/// fail closed instead of mistaking a pre-existing window for the new one.
+    // Query the shared Windows directory from the OS rather than `SYSTEMROOT`
+    // or a per-user Terminal Services override; fail closed on error.
+    let mut buffer = vec![0u16; 32_768];
+    let length = unsafe { GetSystemWindowsDirectoryW(Some(buffer.as_mut_slice())) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    let dir = std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..length]));
+    let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+    canonical.to_str().map(str::to_owned)
+}
+
+/// Only the system's own `<WindowsDir>\explorer.exe` is trusted for a
+/// `CabinetWClass` handoff, preventing another process that registers the same
+/// window class from being resolved as File Explorer.
+fn is_explorer_cabinet_window(hwnd: HWND, expected_pid: Option<u32>, windows_dir: &str) -> bool {
+    let class = crate::explorer_handoff::EXPLORER_WINDOW_CLASS;
+    if window_class_name(hwnd) != class || window_is_cloaked(hwnd) == Some(true) {
+        return false;
+    }
+    let raw_hwnd = hwnd.0 as usize as u64;
+    crate::explorer_handoff::is_verified_explorer_owner_with(
+        window_owner_pid(raw_hwnd),
+        expected_pid,
+        windows_dir,
+        super::apps::process_executable_path,
+        |pid| window_owner_pid(raw_hwnd) == Some(pid) && window_class_name(hwnd) == class,
+    )
+}
+
+/// Snapshot visible, uncloaked top-level `CabinetWClass` handles owned by
+/// `<WindowsDir>\explorer.exe` before launching `explorer.exe`. Returns `None`
+/// if the Windows directory or `EnumWindows` cannot be queried so callers fail
+/// closed instead of mistaking a pre-existing window for the new one.
 pub(crate) fn snapshot_visible_explorer_windows() -> Option<HashSet<u64>> {
+    struct SnapshotState {
+        windows_dir: String,
+        hwnds: HashSet<u64>,
+    }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam.0 as *mut SnapshotState);
         if IsWindowVisible(hwnd).0 != 0
-            && window_class_name(hwnd) == EXPLORER_WINDOW_CLASS
-            && window_is_cloaked(hwnd) != Some(true)
+            && is_explorer_cabinet_window(hwnd, None, &state.windows_dir)
         {
-            (*(lparam.0 as *mut HashSet<u64>)).insert(hwnd.0 as u64);
+            state.hwnds.insert(hwnd.0 as usize as u64);
         }
         TRUE
     }
-    let mut hwnds = HashSet::new();
-    unsafe { EnumWindows(Some(cb), LPARAM(&mut hwnds as *mut HashSet<u64> as isize)) }.ok()?;
-    Some(hwnds)
+    let mut state = SnapshotState {
+        windows_dir: trusted_windows_directory()?,
+        hwnds: HashSet::new(),
+    };
+    unsafe { EnumWindows(Some(cb), LPARAM(&mut state as *mut SnapshotState as isize)) }.ok()?;
+    Some(state.hwnds)
 }
 
 /// Select newly opened File Explorer windows from a front-to-back listing,
@@ -783,15 +822,14 @@ fn select_new_explorer_windows(
     Some((owner_pid, owned))
 }
 
-/// Find newly opened, uncloaked `CabinetWClass` window(s) after a delegating
-/// `explorer.exe` launch.
+/// Find newly opened, uncloaked `CabinetWClass` window(s) owned by
+/// `<WindowsDir>\explorer.exe` after a delegating `explorer.exe` launch.
 pub(crate) fn find_new_explorer_windows(
     pre_launch_hwnds: &HashSet<u64>,
 ) -> Option<(u32, Vec<WindowInfo>)> {
+    let windows_dir = trusted_windows_directory()?;
     select_new_explorer_windows(list_windows_via_win32(None), pre_launch_hwnds, |w| {
-        let native = HWND(w.hwnd as *mut _);
-        window_class_name(native) == EXPLORER_WINDOW_CLASS
-            && window_is_cloaked(native) != Some(true)
+        is_explorer_cabinet_window(HWND(w.hwnd as *mut _), Some(w.pid), &windows_dir)
     })
 }
 

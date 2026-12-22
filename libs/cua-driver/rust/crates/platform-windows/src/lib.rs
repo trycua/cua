@@ -110,6 +110,12 @@ mod browser_managed_policy;
 #[cfg(any(target_os = "windows", test))]
 mod browser_installation_path;
 
+// Pure executable-path and owner verification for delegating File Explorer
+// (`CabinetWClass`) window handoffs; cfg-independent so its unit tests run on
+// any host.
+#[cfg(any(target_os = "windows", test))]
+mod explorer_handoff;
+
 // Pure launch-token decision and command-line quoting for isolated browsers;
 // cfg-independent so its unit tests run on any host.
 #[cfg(any(target_os = "windows", test))]

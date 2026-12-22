@@ -3484,13 +3484,20 @@ fn run_background_menu_refusal(
 #[test]
 #[ignore]
 fn harness_appkit_popup_set_value_background_never_raises_the_window() {
+    popup_set_value_in_the_background("popup_set_value", false);
+}
+
+/// The same after a background press, which can leave the app counting itself
+/// active with no key window (#9823).
+#[test]
+#[ignore]
+fn harness_appkit_popup_set_value_background_after_a_press() {
+    popup_set_value_in_the_background("popup_set_value_after_press", true);
+}
+
+fn popup_set_value_in_the_background(action: &str, press_first: bool) {
     run_case(
-        native_background_case(
-            "appkit",
-            "popup_set_value",
-            Targeting::Ax,
-            DriverRoute::MacosAxValue,
-        ),
+        native_background_case("appkit", action, Targeting::Ax, DriverRoute::MacosAxValue),
         |pid, wid, driver| {
             let (set, passed) = run_with_background_oracles(
                 driver,
@@ -3505,6 +3512,20 @@ fn harness_appkit_popup_set_value_background_never_raises_the_window() {
                         "popup fixture missing:\n{}",
                         pre.tree_text()
                     );
+                    let pre = if press_first {
+                        let press = driver.call(
+                            "click",
+                            serde_json::json!({
+                                "pid": pid as i64,
+                                "window_id": wid,
+                                "element_token": element_token_by_id(&pre, "btn-increment")
+                            }),
+                        );
+                        assert!(!press.is_error(), "press failed: {}", press.raw);
+                        snapshot_elements(driver, pid, wid)
+                    } else {
+                        pre
+                    };
                     let set = driver.call(
                         "set_value",
                         serde_json::json!({

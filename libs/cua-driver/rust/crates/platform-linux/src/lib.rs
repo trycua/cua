@@ -37,6 +37,11 @@ mod x11_client_pid;
 #[cfg(any(target_os = "linux", test))]
 mod x11_fallback;
 
+// Pure X11 spare-keycode planning, contiguous keymap-run batching, and
+// non-ASCII typing pacing; un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_text_plan;
+
 #[cfg(target_os = "linux")]
 pub mod input;
 

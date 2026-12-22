@@ -650,38 +650,13 @@ pub(crate) fn tap(
     Ok(())
 }
 
-/// Commit composed text through XTest into the focused window. Characters
-/// missing from the keyboard map borrow a spare keycode, so non-Latin text is
-/// committed rather than silently skipped.
-pub(crate) fn type_xtest(
-    conn: &RustConnection,
-    root: Window,
-    keymap: &KeyboardMap,
-    text: &str,
-) -> Result<(), TargetedInputError> {
-    let guards = super::type_text_with_preflight(
-        text,
-        &keymap.mapping,
-        |character, mapping| {
-            super::keycode_for_keysym(
-                conn,
-                mapping,
-                super::mpx_keyboard::keysym_for_char(character),
-                &character.to_string(),
-            )
-        },
-        |code, shift| Ok(tap(conn, root, keymap, code, shift)?),
-    )
-    .map_err(|error| {
-        error
-            .downcast::<TargetedInputError>()
-            .unwrap_or_else(failed)
-    })?;
-    if !guards.is_empty() {
-        sync(conn)?;
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    Ok(())
+/// Commit composed text through XTest into the focused window. Delegates to the
+/// shared XTest typing path so non-ASCII characters borrow distinct spare
+/// keycodes in batched `ChangeKeyboardMapping` calls, settle before typing,
+/// pace across ASCII/non-ASCII boundaries, and restore after the idle window
+/// (including on error or abandon).
+pub(crate) fn type_xtest(conn: &RustConnection, text: &str) -> Result<(), TargetedInputError> {
+    super::type_text_xtest(conn, text, super::TypePacing::default()).map_err(failed)
 }
 
 pub(crate) fn background_key_event(
@@ -1013,7 +988,7 @@ fn keyboard_foreground(
     }
     let keymap = KeyboardMap::load(conn)?;
     match op {
-        KeyOp::Type(text) => type_xtest(conn, root, &keymap, text)?,
+        KeyOp::Type(text) => type_xtest(conn, text)?,
         KeyOp::Press {
             key,
             modifiers,

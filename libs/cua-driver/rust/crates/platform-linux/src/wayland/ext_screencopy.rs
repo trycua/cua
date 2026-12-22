@@ -119,15 +119,16 @@ impl FrameOutcome {
 /// doesn't expose the protocol — surface a typed anyhow::Error so the
 /// `DisplayRoute::ExtImageCopy` can pass on to the portal.
 pub fn screenshot_via_ext_copy() -> anyhow::Result<Vec<u8>> {
-    let conn = Connection::connect_to_env()?;
+    let deadline = super::capture_deadline();
+    let conn = super::connection_until(deadline)?;
     let mut queue = conn.new_event_queue::<CapState>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
 
     let mut state = CapState::default();
-    queue.roundtrip(&mut state)?;
+    super::bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
     for _ in 0..3 {
-        queue.roundtrip(&mut state)?;
+        super::bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
     }
 
     let output = state
@@ -138,14 +139,15 @@ pub fn screenshot_via_ext_copy() -> anyhow::Result<Vec<u8>> {
         anyhow::anyhow!("compositor does not expose ext_output_image_capture_source_manager_v1")
     })?;
     let source: ExtImageCaptureSourceV1 = source_mgr.create_source(&output, &qh, ());
-    copy_source(&conn, &mut queue, &mut state, source, None)
+    copy_source(&conn, &mut queue, &mut state, source, deadline)
 }
 
 /// Capture the toplevel whose `ext_foreign_toplevel_handle_v1` carries
 /// `identifier`, return raw PNG bytes. The compositor copies that window's
 /// own content, so covering windows and other workspaces never show.
 pub fn screenshot_toplevel(identifier: &str) -> anyhow::Result<Vec<u8>> {
-    toplevel_copy(Connection::connect_to_env()?, identifier, None)
+    let deadline = super::capture_deadline();
+    toplevel_copy(super::connection_until(deadline)?, identifier, deadline)
 }
 
 /// [`screenshot_toplevel`] on the attested niri socket, with every round
@@ -156,13 +158,13 @@ pub(super) fn screenshot_niri_toplevel(
     deadline: std::time::Instant,
 ) -> anyhow::Result<Vec<u8>> {
     let conn = Connection::from_socket(super::niri::attested_wayland_socket()?)?;
-    toplevel_copy(conn, identifier, Some(deadline))
+    toplevel_copy(conn, identifier, deadline)
 }
 
 fn toplevel_copy(
     conn: Connection,
     identifier: &str,
-    deadline: Option<std::time::Instant>,
+    deadline: std::time::Instant,
 ) -> anyhow::Result<Vec<u8>> {
     let mut queue = conn.new_event_queue::<CapState>();
     let qh = queue.handle();
@@ -194,18 +196,7 @@ fn toplevel_copy(
     copy_source(&conn, &mut queue, &mut state, source, deadline)
 }
 
-/// One round trip, bounded by `deadline` when there is one.
-fn sync(
-    conn: &Connection,
-    queue: &mut EventQueue<CapState>,
-    state: &mut CapState,
-    deadline: Option<std::time::Instant>,
-) -> anyhow::Result<()> {
-    match deadline {
-        Some(deadline) => super::bounded_roundtrip(conn, queue, state, deadline),
-        None => queue.roundtrip(state).map(drop).map_err(Into::into),
-    }
-}
+use super::bounded_roundtrip as sync;
 
 /// Copy one frame of `source` into a wl_shm buffer and PNG-encode it. With a
 /// `deadline`, no wait outlasts it.
@@ -214,7 +205,7 @@ fn copy_source(
     queue: &mut EventQueue<CapState>,
     state: &mut CapState,
     source: ExtImageCaptureSourceV1,
-    deadline: Option<std::time::Instant>,
+    deadline: std::time::Instant,
 ) -> anyhow::Result<Vec<u8>> {
     let qh = queue.handle();
     let copy_mgr = state.copy_mgr.clone().ok_or_else(|| {
@@ -235,7 +226,7 @@ fn copy_source(
     // Wait for the session to announce buffer dimensions + format + done.
     let within = |wait: Duration| {
         let until = std::time::Instant::now() + wait;
-        deadline.map_or(until, |deadline| deadline.min(until))
+        deadline.min(until)
     };
     let specs_by = within(Duration::from_secs(3));
     while !state.done && !state.stopped && std::time::Instant::now() < specs_by {

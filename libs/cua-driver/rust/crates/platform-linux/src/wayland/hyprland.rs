@@ -550,18 +550,8 @@ pub fn compose_desktop_capture(frame: &DesktopFrame) -> Result<Vec<u8>> {
 }
 
 fn capture_output_png(name: &str) -> Result<Vec<u8>> {
-    // The PNG is decoded right away, so skip compression.
-    let out = std::process::Command::new("grim")
-        .args(["-t", "png", "-l", "0", "-o", name, "-"])
-        .output()
-        .context("grim is required for multi-monitor Hyprland desktop capture")?;
-    if !out.status.success() || out.stdout.is_empty() {
-        bail!(
-            "grim could not capture output {name}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    Ok(out.stdout)
+    super::command::grim(Some(name), super::capture_deadline())
+        .context("grim is required for multi-monitor Hyprland desktop capture")
 }
 
 /// Place each output's capture at its logical rectangle inside the frame. A

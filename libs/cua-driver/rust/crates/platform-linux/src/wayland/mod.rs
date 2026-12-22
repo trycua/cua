@@ -13,6 +13,7 @@
 //! it; otherwise they use output crops only for visible, compositor-attested
 //! surfaces and return a typed identity error.
 
+mod command;
 mod compositor_peer;
 mod cua_compositor_capture;
 mod dynamic_library;
@@ -208,22 +209,21 @@ struct State {
 
 wayland_client::delegate_dispatch!(State: [WlCallback: Answered] => Answered);
 
-// ── Bounded Wayland waits (niri) ─────────────────────────────────────────────
+// ── Bounded Wayland waits ─────────────────────────────────────────────
 
-/// How long one round trip with niri may take.
-const NIRI_ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long one round trip with a compositor may take.
+const ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// A niri pointer action's deadline when its worker serves no tool call
 /// with one (see [`crate::input::action`]).
 const NIRI_POINTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
-/// niri did not answer a bounded round trip in time; its connection may
-/// still work.
+/// The compositor did not answer within the operation budget.
 #[derive(Debug)]
 struct RoundTripTimedOut;
 
 impl std::fmt::Display for RoundTripTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("niri did not answer a Wayland round trip in time")
+        f.write_str("the compositor did not answer a Wayland round trip in time")
     }
 }
 
@@ -246,9 +246,9 @@ impl<D: Dispatch<WlCallback, Answered>> Dispatch<WlCallback, Answered, D> for An
     }
 }
 
-/// Send `wl_display.sync` and dispatch until niri answers or `deadline`
-/// (at most [`NIRI_ROUNDTRIP_TIMEOUT`] away) passes. `EventQueue::roundtrip`
-/// blocks until the compositor answers, so a stalled niri would hang the
+/// Send `wl_display.sync` and dispatch until the compositor answers or `deadline`
+/// (at most [`ROUNDTRIP_TIMEOUT`] away) passes. `EventQueue::roundtrip`
+/// blocks until the compositor answers, so a stalled compositor would hang the
 /// call and leave a pressed button held.
 fn bounded_roundtrip<D>(
     connection: &Connection,
@@ -261,13 +261,13 @@ where
 {
     use anyhow::Context as _;
     use std::os::fd::AsRawFd as _;
-    let deadline = deadline.min(std::time::Instant::now() + NIRI_ROUNDTRIP_TIMEOUT);
+    let deadline = deadline.min(std::time::Instant::now() + ROUNDTRIP_TIMEOUT);
     let answered = Answered::default();
     connection.display().sync(&queue.handle(), answered.clone());
     loop {
         queue
             .dispatch_pending(state)
-            .context("niri Wayland dispatch failed")?;
+            .context("Wayland dispatch failed")?;
         if answered.0.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
@@ -275,7 +275,7 @@ where
         if remaining.is_zero() {
             return Err(RoundTripTimedOut.into());
         }
-        queue.flush().context("niri Wayland flush failed")?;
+        queue.flush().context("Wayland flush failed")?;
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
@@ -292,7 +292,7 @@ where
             if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(error).context("poll on niri's Wayland socket failed");
+            return Err(error).context("poll on the Wayland socket failed");
         }
         if ready == 0 {
             continue;
@@ -301,32 +301,31 @@ where
             Ok(_) => {}
             Err(wayland_client::backend::WaylandError::Io(error))
                 if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error).context("niri Wayland read failed"),
+            Err(error) => return Err(error).context("Wayland read failed"),
         }
     }
 }
 
-/// A round trip bounded by `deadline` on niri; elsewhere the blocking one
-/// other compositors have always used.
+/// A missing outer deadline still bounds an individual compositor request.
 fn sync_by(
     connection: &Connection,
     queue: &mut wayland_client::EventQueue<State>,
     state: &mut State,
     deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<()> {
-    match deadline {
-        Some(deadline) => bounded_roundtrip(connection, queue, state, deadline),
-        None => queue.roundtrip(state).map(drop).map_err(Into::into),
-    }
+    let deadline =
+        deadline.unwrap_or_else(|| crate::interaction::operation_deadline(ROUNDTRIP_TIMEOUT));
+    bounded_roundtrip(connection, queue, state, deadline)
 }
 
-/// The Wayland connection for capture or pointer input: on niri, a socket
-/// connected within a deadline and proven to reach the recognised niri.
-fn wayland_connection(niri: bool) -> anyhow::Result<Connection> {
-    if niri {
-        return Ok(Connection::from_socket(niri::attested_wayland_socket()?)?);
-    }
-    Ok(Connection::connect_to_env()?)
+fn connection_until(deadline: std::time::Instant) -> anyhow::Result<Connection> {
+    let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+    anyhow::ensure!(!timeout.is_zero(), "Wayland connection deadline expired");
+    compositor_peer::wayland_connection_with_timeout(timeout)
+}
+
+fn capture_deadline() -> std::time::Instant {
+    crate::interaction::operation_deadline(std::time::Duration::from_secs(5))
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -666,50 +665,27 @@ fn wlr_windows() -> anyhow::Result<Vec<WindowInfo>> {
 /// screencopy manager or `wl_shm` is unavailable so users on lighter wlroots
 /// builds stay supported.
 pub fn screenshot_bytes() -> anyhow::Result<Vec<u8>> {
-    match capture_via_screencopy() {
-        Ok(bytes) => return Ok(bytes),
-        Err(e) => tracing::warn!("native screencopy failed, falling back to grim: {e}"),
+    let deadline = capture_deadline();
+    match screencopy_until(None, deadline) {
+        Ok((bytes, _)) => Ok(bytes),
+        Err(error) => {
+            tracing::debug!("native screencopy unavailable: {error:#}");
+            command::grim(None, deadline)
+        }
     }
-    capture_via_grim()
-}
-
-/// Shell out to `grim -t png -` — the wlroots reference screenshot tool. Kept
-/// as the last-resort fallback for compositors that hide screencopy.
-fn capture_via_grim() -> anyhow::Result<Vec<u8>> {
-    let out = std::process::Command::new("grim")
-        .args(["-t", "png", "-"])
-        .output()?;
-    if !out.status.success() {
-        anyhow::bail!("grim failed: {}", String::from_utf8_lossy(&out.stderr));
-    }
-    if out.stdout.is_empty() {
-        anyhow::bail!("grim produced no output");
-    }
-    Ok(out.stdout)
-}
-
-/// Native screencopy path: bind manager + shm, allocate an anon mmap buffer,
-/// request a copy, wait for Ready, swap channels, encode PNG. Returns an error
-/// if any global is missing or the compositor flags the capture as failed.
-fn capture_via_screencopy() -> anyhow::Result<Vec<u8>> {
-    screencopy_first_output().map(|(png, _)| png)
-}
-
-/// [`capture_via_screencopy`], plus the wl_output v4 name of the copied
-/// output when the compositor reports one.
-fn screencopy_first_output() -> anyhow::Result<(Vec<u8>, Option<String>)> {
-    screencopy_output(None)
 }
 
 /// Copy one output, or the first advertised output when `wanted` is `None`.
 fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<String>)> {
-    // The whole copy, connection included, waits at most this long.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    // On niri every round trip is bounded by it as well, so a stalled niri
-    // ends the capture at the deadline instead of hanging it.
-    let niri = crate::session::native_is(crate::session::Compositor::Niri);
-    let bounded = niri.then_some(deadline);
-    let conn = wayland_connection(niri)?;
+    screencopy_until(wanted, capture_deadline())
+}
+
+fn screencopy_until(
+    wanted: Option<&str>,
+    deadline: std::time::Instant,
+) -> anyhow::Result<(Vec<u8>, Option<String>)> {
+    let bounded = Some(deadline);
+    let conn = connection_until(deadline)?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
@@ -753,6 +729,7 @@ fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<St
             return Err(error);
         }
         if state.capture.failed {
+            cleanup_mmap(mmap_ptr, mmap_len, fd);
             anyhow::bail!("compositor signalled screencopy failure");
         }
         if state.capture.ready {
@@ -767,6 +744,12 @@ fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<St
             let size = (state.capture.stride as usize)
                 .checked_mul(state.capture.height as usize)
                 .ok_or_else(|| anyhow::anyhow!("screencopy buffer size overflow"))?;
+            anyhow::ensure!(
+                crate::layout::valid_dimensions(state.capture.width, state.capture.height)
+                    && size <= i32::MAX as usize
+                    && state.capture.stride >= state.capture.width.saturating_mul(4),
+                "invalid screencopy dimensions or stride"
+            );
             let (anon_fd, p) = anon_shm(size)?;
             fd = anon_fd;
             mmap_ptr = p;
@@ -845,7 +828,7 @@ fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<St
         &conn,
         &mut queue,
         &mut state,
-        niri.then(|| std::time::Instant::now() + crate::interaction::CLEANUP_CAP),
+        Some(deadline.min(std::time::Instant::now() + crate::interaction::CLEANUP_CAP)),
     );
     cleanup_mmap(mmap_ptr, mmap_len, fd);
 
@@ -1217,7 +1200,7 @@ fn niri_window_capture(xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
     // for tiled windows, and never changes focus.
     let size = niri::toplevel_capture_size(xid, pid)
         .map_err(|reason| surface_identity_unproven(xid, format!("niri: {reason}")))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = capture_deadline();
     match ext_screencopy::screenshot_niri_toplevel(&xid.to_string(), deadline) {
         Ok(png) => {
             tracing::debug!(
@@ -1731,7 +1714,9 @@ fn open_vptr_session_in(
             |action| action.deadline(),
         )
     });
-    let conn = wayland_connection(niri)?;
+    let conn = connection_until(
+        deadline.unwrap_or_else(|| crate::interaction::operation_deadline(ROUNDTRIP_TIMEOUT)),
+    )?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
@@ -4228,12 +4213,13 @@ pub struct WaylandManagers {
 /// when we can't even open a Wayland connection — a successful connect with
 /// no managers still resolves to an all-false snapshot.
 pub fn probe_managers() -> anyhow::Result<WaylandManagers> {
-    let conn = Connection::connect_to_env()?;
+    let deadline = crate::interaction::operation_deadline(ROUNDTRIP_TIMEOUT);
+    let conn = connection_until(deadline)?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
     let mut state = State::default();
-    queue.roundtrip(&mut state)?;
+    bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
     // Reuse the existing State for wlroots managers, then do a parallel
     // probe for staging ext-image-copy-capture interfaces by walking the
     // raw registry events (no binding required — we only need presence).
@@ -4258,14 +4244,17 @@ struct ExtInterfaceProbe {
 /// presence without binding them. Cheap (one roundtrip) and side-effect
 /// free.
 fn probe_ext_interfaces() -> anyhow::Result<ExtInterfaceProbe> {
-    let conn = Connection::connect_to_env()?;
+    let deadline = crate::interaction::operation_deadline(ROUNDTRIP_TIMEOUT);
+    let conn = connection_until(deadline)?;
     let mut queue = conn.new_event_queue::<ExtProbeState>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
     let mut state = ExtProbeState::default();
-    queue.roundtrip(&mut state)?;
+    bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
     Ok(state.probe)
 }
+
+wayland_client::delegate_dispatch!(ExtProbeState: [WlCallback: Answered] => Answered);
 
 #[derive(Default)]
 struct ExtProbeState {
@@ -4473,7 +4462,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             stalled.to_string(),
-            "niri did not answer a Wayland round trip in time"
+            "the compositor did not answer a Wayland round trip in time"
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }

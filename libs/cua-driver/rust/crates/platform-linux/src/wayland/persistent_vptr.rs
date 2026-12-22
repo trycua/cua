@@ -580,7 +580,7 @@ fn roundtrip_on_persistent(cursor_id: &str) -> anyhow::Result<()> {
             .get_mut(cursor_id)
             .ok_or_else(|| anyhow::anyhow!("no persistent connection for cursor '{cursor_id}'"))?;
         let mut tmp = super::State::default();
-        let deadline = std::time::Instant::now() + super::NIRI_ROUNDTRIP_TIMEOUT;
+        let deadline = std::time::Instant::now() + super::ROUNDTRIP_TIMEOUT;
         super::sync_by(conn, queue, &mut tmp, Some(deadline)).map_err(round_trip_failed)
     })
 }

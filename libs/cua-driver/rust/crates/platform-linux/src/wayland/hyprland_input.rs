@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
@@ -270,19 +270,27 @@ pub(crate) fn unknown_dispatch(error: anyhow::Error, acknowledged_phases: u32) -
 }
 
 pub fn enabled() -> bool {
-    super::is_wayland()
-        && super::hyprland::is_session()
-        && (protocol() == InputProtocol::Experiment
-            || (0..MAX_LANES).any(|lane| {
-                socket_path(lane).ok().is_some_and(|path| {
-                    std::fs::symlink_metadata(path)
-                        .ok()
-                        .is_some_and(|metadata| {
-                            metadata.file_type().is_socket()
-                                && metadata.uid() == unsafe { libc::geteuid() }
-                        })
-                })
-            }))
+    input_dir().is_some()
+}
+
+/// The directory of the plugin's lane sockets, while input is enabled.
+pub(super) fn input_dir() -> Option<PathBuf> {
+    if !super::is_wayland() || !super::hyprland::is_session() {
+        return None;
+    }
+    let dir = super::hyprland::instance_dir().ok()?;
+    let enabled = protocol() == InputProtocol::Experiment
+        || (0..MAX_LANES).any(|lane| {
+            socket_path(&dir, lane).ok().is_some_and(|path| {
+                std::fs::symlink_metadata(path)
+                    .ok()
+                    .is_some_and(|metadata| {
+                        metadata.file_type().is_socket()
+                            && metadata.uid() == unsafe { libc::geteuid() }
+                    })
+            })
+        });
+    enabled.then_some(dir)
 }
 
 /// Whether background (isolated seat) input can reach window `address` of
@@ -392,25 +400,8 @@ struct Client {
     sequence: u64,
 }
 
-fn socket_path(lane: usize) -> Result<PathBuf> {
-    let runtime =
-        PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?);
-    let signature =
-        std::env::var("HYPRLAND_INSTANCE_SIGNATURE").context("missing Hyprland instance")?;
-    ensure!(runtime.is_absolute(), "XDG_RUNTIME_DIR must be absolute");
-    ensure!(
-        !signature.is_empty()
-            && signature
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-            && signature != "."
-            && signature != "..",
-        "invalid Hyprland instance"
-    );
-    Ok(runtime
-        .join("hypr")
-        .join(signature)
-        .join(protocol().socket_name(lane)?))
+fn socket_path(instance_dir: &Path, lane: usize) -> Result<PathBuf> {
+    Ok(instance_dir.join(protocol().socket_name(lane)?))
 }
 
 fn hex_field(value: &Value, name: &str) -> Result<String> {
@@ -1257,7 +1248,8 @@ fn execute_actions_routed(
 ) -> Result<Value> {
     let (pid, address) = target;
     cancellation.check()?;
-    ensure!(enabled(), "Hyprland isolated input is unavailable");
+    // Resolved before the client lock, so that a scan never runs under it.
+    let instance_dir = input_dir().context("Hyprland isolated input is unavailable")?;
     ensure!(
         pid > 0 && address > 0,
         "exact pid and window address required"
@@ -1283,7 +1275,7 @@ fn execute_actions_routed(
         let lane = client.lane.context("missing claimed input lane")?;
         if client.pid != pid
             || client.address != address
-            || client.path != socket_path(lane)?
+            || client.path != socket_path(&instance_dir, lane)?
             || client.protocol != protocol()
             || client.delivery_route.is_some_and(|bound| bound != route)
         {
@@ -1293,7 +1285,7 @@ fn execute_actions_routed(
     if slot.is_none() {
         *slot = Some(claim_available(|lane| {
             Client::connect(
-                socket_path(lane)?,
+                socket_path(&instance_dir, lane)?,
                 owner.clone(),
                 pid,
                 address,

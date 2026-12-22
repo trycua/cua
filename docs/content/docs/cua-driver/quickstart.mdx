@@ -23,7 +23,7 @@ and reports 42 from the app itself.
 
 ## Before you start
 
-- macOS 14+, Windows 10/11, or a 64-bit Linux desktop (x86_64 or ARM64) (X11 or XWayland, with AT-SPI 2)
+- macOS 14+, Windows 10/11, or a 64-bit Linux desktop (x86_64 or ARM64) with AT-SPI 2 and X11, XWayland or a [supported native Wayland session](/cua-driver/concepts/platform-support#linux-window-systems)
 - An agent that supports MCP or skills, such as Claude Code or Codex
 - A desktop calculator app. On Linux, use your distribution's, such as GNOME Calculator.
 
@@ -92,23 +92,44 @@ a second terminal for the checks below. Over SSH, see
   </Tab>
   <Tab value="Linux">
 
-```bash test="cli-shape" id="cua-driver-serve"
+Run the installer from a terminal inside the graphical session you want to drive.
+You need that user's display and accessibility bus. On a minimal Debian or Ubuntu
+image, install `libxi6` and `at-spi2-core` first.
+
+```bash skip="host-install"
 /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
-cua-driver serve
 ```
 
-Run it in a terminal inside the desktop session, so the driver can reach its
-display and accessibility bus, and leave it open. Use a second terminal for the
-checks below. On a minimal Debian or Ubuntu image, first run
-`sudo apt install libxi6 at-spi2-core`.
+**Choose the backend before starting the server.** On X11, use the default.
+On a Wayland desktop, the default XWayland backend sees only X11 clients. To
+include native windows, run `export CUA_DRIVER_RS_ENABLE_WAYLAND=1` in the
+terminal that starts the driver. A pure Wayland session needs this setting too.
 
-On GNOME, also install the bundled WinRects helper (no `sudo` needed), then
-log out and back in once so Shell loads it:
+<Callout type="warn">
+  WinRects supports **GNOME Shell 45–49 only**. Check `gnome-shell --version`.
+  On **Shell 50 or newer**, keep the extension disabled. If it was enabled, run
+  `gnome-extensions disable winrects@cua` and log out and back in. Older copies
+  have caused Shell crashes. Skip the helper on other desktops.
+</Callout>
+
+On GNOME Wayland 45–49, install the bundled WinRects helper as the desktop
+user for window capture and activation. Log out and back in, then check that
+`gnome-extensions info winrects@cua` reports `ACTIVE`.
 
 ```bash skip="host-install"
 ~/.cua-driver/packages/current/wayland-helper/install.sh
-gnome-extensions info winrects@cua   # State: ACTIVE
 ```
+
+After logging back in, set the opt-in again if needed. Run `cua-driver doctor`
+in that terminal, then leave the server running.
+
+```bash test="cli-shape" id="cua-driver-serve"
+cua-driver serve
+```
+
+See [Linux window systems](/cua-driver/concepts/platform-support#linux-window-systems)
+for compositor-specific setup. An [MCP server launched by an agent](/cua-driver/guides/connect-your-agent#linux-desktop-environment)
+needs its own launch environment.
 
   </Tab>
 </Tabs>
@@ -144,9 +165,11 @@ Then list the GUI apps the driver can reach:
 cua-driver call list_apps
 ```
 
-The list should include an app you recognize. An empty list means the driver
-cannot reach the desktop: open Calculator in that session and retry, and fix
-any permission or display error `doctor` reports before you go on.
+Open Calculator in that session and look for it in the list. On Linux, also
+run `cua-driver call list_windows`. If `inventory.reason` is `xwayland_only`,
+restart the **server** with the native opt-in. Setting it only on a client
+does not change a running daemon. Repeat `doctor` with the same environment
+as the server. Use `doctor --strict` to make warnings fail an automated check.
 
 ## 3. Connect your agent
 

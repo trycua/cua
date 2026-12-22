@@ -100,7 +100,9 @@ means the task is absent. Remove it with `cua-driver autostart disable`.
   </Tab>
   <Tab value="Linux">
 
-Save `~/.config/systemd/user/cua-driver.service`:
+Save `~/.config/systemd/user/cua-driver.service`. Start it as the desktop user.
+For native Wayland add `Environment=CUA_DRIVER_RS_ENABLE_WAYLAND=1` under
+`[Service]`. Leave that line out for X11 or the XWayland default.
 
 ```ini skip="host-install"
 [Unit]
@@ -123,8 +125,22 @@ systemctl --user daemon-reload
 systemctl --user enable --now cua-driver.service
 ```
 
-On a headless box, use `WantedBy=default.target` and run
-`loginctl enable-linger $USER`.
+The systemd user manager needs the environment of the active graphical
+login. If your desktop does not import it, run this from a terminal in the
+intended session after login. Import only variables that are set for this
+desktop. For X11, use `DISPLAY` and `XAUTHORITY`. For Wayland, add your
+compositor's IPC variable, shown here for Sway.
+
+```bash skip="host-install"
+systemctl --user import-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS SWAYSOCK
+systemctl --user restart cua-driver.service
+```
+
+For other desktops use `NIRI_SOCKET`, `HYPRLAND_INSTANCE_SIGNATURE` or
+`UMBRIEL_SOCKET` as appropriate. If you use custom XDG paths, also import
+`XDG_CONFIG_HOME` and `XDG_DATA_HOME`. Avoid copying socket paths between
+logins. A lingering user service alone cannot create a graphical session.
+Check `cua-driver call check_permissions` against the restarted daemon.
 
   </Tab>
 </Tabs>
@@ -512,10 +528,26 @@ Cua Driver has no settings window, so there is no cursor picker in the app. Use
 
 ## Record a trajectory
 
-A recording saves every action with its arguments and before-and-after
-screenshots, plus an optional display video. Rendering needs `ffmpeg` on every
-platform; capture also needs it on Windows and Linux (macOS 15+ uses
-ScreenCaptureKit).
+A recording saves actions and available before-and-after screenshots. Video
+is a separate, optional **display** recording and can include other apps.
+Leave `record_video` off when only window evidence is authorized. Rendering
+requires FFmpeg. On Linux, a window-scoped turn uses exact window pixels or a
+verified crop. If verification fails, `evidence.json` records the missing
+capture and reason. The driver never substitutes a desktop image for that
+window. A desktop-scoped action can include the entire desktop.
+
+| Linux video source | Requirements |
+| --- | --- |
+| X11 | FFmpeg with `x11grab` and access to the display |
+| GNOME Shell 45–49 | Verified WinRects desktop frames and FFmpeg. Window screenshots use separate actor capture. Keep WinRects disabled on 50+. |
+| Compositor advertising wlr screencopy | `wf-recorder` on the server's `PATH` |
+| KWin and other portal-only desktops | `portal-capture` build, PipeWire, ScreenCast monitor consent and FFmpeg |
+
+Check `cua-driver manifest` for `features.portal_capture`. The standard
+Linux release includes portal input only. Try a short recording on an
+uncluttered desktop, inspect `video_active` and `last_error`, then check
+the video and a turn's evidence after stopping. A running trajectory can
+still have missing frames or no video.
 
 <VideoDemo
   src="https://github.com/user-attachments/assets/9eafceca-1738-4e34-949a-2fb0dbe1832e"
@@ -553,6 +585,18 @@ actions into 0.6 s, labelled with how long it really took (`+18 s`). The
 labels need an ffmpeg built with the `drawtext` filter. All options:
 [`cua-driver recording`](/cua-driver/reference/cli) and the
 [recording tools](/cua-driver/reference/mcp-tools).
+
+## Remove Linux helpers
+
+Stop the server and disable any separately installed user service before
+removing its executable. The installer tracks the WinRects files it owns.
+Uninstall removes an unchanged owned copy and preserves shared or modified
+copies. Disable a retained extension yourself if it is no longer needed.
+Turn off `kwin-capture` before removing the CLI. Uninstall the separately
+built KWin effect with its matching installer (`steamos.sh --uninstall` for
+a SteamOS user install) and remove any Hyprland plugin startup entry.
+Review [portal grants and tokens](/cua-driver/guides/permissions#linux-desktop-permissions)
+separately.
 
 ## Telemetry
 

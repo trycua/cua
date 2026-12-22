@@ -45,8 +45,11 @@ sandbox, and it works on your real desktop.
 | Windows | Windows 10, 11 or Server, with a user signed in at the desktop | Yes |
 | Linux | A 64-bit desktop (x86_64 or ARM64) | Yes, with some limits |
 
-Some apps and some Linux desktops only work while the app is in front. See
-[Platform support](/cua-driver/concepts/platform-support) for the details.
+Some apps need to be in front to receive input. On Wayland, the default
+XWayland backend only sees X11 clients. Start the driver with
+`CUA_DRIVER_RS_ENABLE_WAYLAND=1` for native Wayland. Check
+[Linux window systems](/cua-driver/concepts/platform-support#linux-window-systems)
+before installing helpers. Keep WinRects disabled on GNOME Shell 50+.
 
 ## What do you want to do?
 

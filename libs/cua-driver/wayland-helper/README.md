@@ -1,29 +1,46 @@
 # cua WinRects: GNOME Shell helper extension (Wayland)
 
-A small GNOME Shell extension that lets cua-driver get **pixel coordinates**,
-activate an exact target window, capture the compositor stage, and draw the
-**agent cursor** on GNOME Mutter Wayland. A normal Wayland client cannot do
-these things globally.
+WinRects lets Cua Driver read window positions, activate a specific
+window, capture the desktop or a single window, and draw the agent cursor
+on GNOME Mutter Wayland.
 
-It exposes `org.cua.WinRects` on the session bus:
+> [!WARNING]
+> Use WinRects only on **GNOME Shell 45–49**. Keep it **disabled on 50+**
+> because earlier versions could end a desktop session. If an older copy
+> is active, the host operator should run `gnome-extensions disable winrects@cua`
+> before further diagnostics. Replacing files does not unload the extension.
+
+Run `gnome-shell --version` before [installing](#install). To select native
+Wayland, set `CUA_DRIVER_RS_ENABLE_WAYLAND=1` before starting the driver.
+The default XWayland runtime can see only X11 clients.
+
+## GNOME Shell compatibility
+
+The helper targets Shell 45–49. On Shell 50+ leave it disabled even if
+another application installs it under the same UUID. Check its status
+after a desktop upgrade. Accessibility-only workflows can still work
+without the extension.
+
+## Session bus API
+
+The extension serves `org.cua.WinRects` on the graphical user's session bus.
 
 - `GetVersion() -> uint`: a browser-sensitive API version. cua-driver only
   accepts it after resolving the immutable D-Bus owner and proving the owner is
   the current user's system-installed `gnome-shell` process.
-- `GetRects() -> json`: every window's frame geometry and surface-buffer
-  origin. cua-driver combines the buffer origin with AT-SPI
-  `CoordType::Window` per-widget coords: `screen = origin + window_xy`. This is
-  the GNOME analogue of the X11 `_GTK_FRAME_EXTENTS` reconstruction (AT-SPI's
-  `CoordType::Screen` is `(0,0)` for every widget on Mutter). Keeping the frame
-  and buffer origins separate accounts for GTK client-side shadows.
+- `GetRects() -> json` reports frame geometry, surface buffer origin and
+  focus per window. Use the frame origin for placement. The buffer origin
+  maps AT-SPI `CoordType::Window` bounds into desktop coordinates when
+  the driver can establish the matching top-level. The two origins may
+  differ for client-side shadows.
 - `Activate(id) -> bool`: activate one Shell stable-sequence window and report
   whether the request was accepted. cua-driver verifies focus through a second
   `GetRects` snapshot before sending focus-bound portal/libei input, preventing
   input from leaking into whichever application happened to be focused.
 - `Move(id,x,y) -> bool` (API 13): place a window on the screen, which a
   Wayland client cannot ask for itself. `x`/`y` are the frame top-left corner in
-  stage pixels, the same space `GetRects` reports; the id is the same stable
-  sequence `Activate` takes. A maximized window is unmaximized first, because
+  logical stage coordinates, the same space `GetRects` reports. Use the same
+  stable sequence as `Activate`. A maximized window is unmaximized first, because
   Mutter ignores a geometry request while maximized. The call answers whether
   the request was accepted, not where the window landed: read a fresh
   `GetRects` afterwards, the same accepted-then-verify contract `Activate`
@@ -32,8 +49,8 @@ It exposes `org.cua.WinRects` on the session bus:
   Resizing is deliberately not offered: a Wayland client owns its own size, and
   `move_resize_frame` on it sends a `xdg_toplevel.configure` the client is free
   to ignore, so a `Resize` method would report success while nothing changed.
-- `Capture() -> png_base64`: capture the compositor stage through Shell's
-  screenshot API. cua-driver crops it with the same authoritative geometry.
+- `Capture() -> png_base64` supplies full desktop frames for desktop
+  screenshots and display video. Window screenshots require `CaptureWindow`.
 - `MoveCursor(x,y)` / `ClickPulse(x,y)` / `HideCursor()`: position and hide
   the agent cursor as a Clutter actor on the compositor stage.
 - `SetCursorState(action,delivery,target,active)`: render the same 12 semantic
@@ -70,27 +87,16 @@ It exposes `org.cua.WinRects` on the session bus:
   removes GNOME's per-capture `Creation Time` PNG chunk, so identical frames
   are byte-identical.
 
-It runs in the shell's privileged context, so **no xdg-desktop-portal grant** is
-needed (unlike libei/RemoteDesktop).
-
-## GNOME Shell compatibility
-
-GNOME 45–49 remain supported. GNOME 50 and newer are temporarily refused
-for session safety following reports of session-ending crashes. This is
-containment, not a fix for the underlying native crash. Without the helper,
-window geometry, capture, activation, and the agent cursor are unavailable.
-
-Existing v8/v10 users on GNOME 50 must run
-`gnome-extensions disable winrects@cua` before further diagnostics and keep
-it disabled. Replacing files does not unload an already-active extension.
-
-API 11 adds `PlayCursorPath` and `SetCursorLook`, API 13 adds `Move`, and both
-keep this guard. T3 Code's v10 does
-not have this safety guard. Both installers overwrite an installed helper
-of the same version, so whichever app installed last determines whether the
-guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.
+The extension runs inside Shell. Its capture methods do not need a
+portal grant. Foreground input through RemoteDesktop/libei still needs
+its own authorization.
 
 ## Install
+
+On GNOME Shell 45–49, run these commands as the desktop user. Both the
+standalone installer and the release updater skip unsupported Shell
+versions. The standalone installer also refuses an unknown version.
+`--force` can replace a newer helper on a supported Shell only.
 
 ```
 ~/.cua-driver/packages/current/wayland-helper/install.sh
@@ -99,26 +105,27 @@ guard is present. Keep `winrects@cua` disabled on GNOME 50 regardless.
 gnome-extensions info winrects@cua
 ```
 
-On GNOME 45–49, expect State: ACTIVE. On GNOME 50 and newer, expect
-OUT OF DATE or ERROR instead.
+After a fresh login, check for `State: ACTIVE`. Verify the **loaded**
+API with the command below, then use `cua-driver doctor --json` and
+`check_permissions` on the actual runtime. Without WinRects some apps
+still expose AT-SPI controls. Shell-backed geometry, activation and
+actor capture are unavailable.
 
-cua-driver auto-detects it at runtime (`wayland::shell_helper`). AX operations
-still work when it is absent, but pixel geometry, the Shell cursor, and safe
-foreground portal input are unavailable. cua-driver refuses focus-bound input
-instead of injecting into an unverified target.
+```sh
+gdbus call --session --dest org.cua.WinRects --object-path /org/cua/WinRects --method org.cua.WinRects.GetVersion
+```
 
-cua-driver captures GNOME windows only through `CaptureWindow` (helper API 9
-or newer); it never crops the stage, which would show whatever covers the
-window. If the helper refuses a window, or the loaded helper is older than
-API 9 or does not report its version, `get_window_state` keeps the
-accessibility tree and returns `screenshot_error.code`
-`surface_identity_unproven` with no image. For an older helper, the reason
-names the API it reports and says to re-run the installer, then log out and
-back in so GNOME Shell loads the new helper.
+Window screenshots use the actor API (9+). If the running version is
+too old or the window cannot be verified, `get_window_state` can return
+`screenshot_error.code` such as `surface_identity_unproven` alongside the
+accessibility tree. An occluded stage crop could show a different app.
+The driver leaves the image out in that case. For `set_window_frame`,
+provide the current width and height and verify the resulting position.
+This move requires API 13 or newer.
 
-The semantic cursor requires helper v8. When an older helper is still loaded,
-cua-driver does not draw its legacy cursor. Re-run the helper installer, then
-reload the GNOME session so the new compositor-owned artwork becomes active.
+The semantic cursor needs API 8. Pose tracks and appearance controls need
+API 11. Where available, the driver prefers the semantic Shell cursor,
+then layer shell, then the legacy Shell cursor.
 
 Browser setup and consent are held to a stricter boundary: helper API v4 or
 newer must be served by the verified GNOME Shell owner. The driver addresses
@@ -156,17 +163,25 @@ any copy serve every client:
 | 8       | The semantic `SetCursorState` contract; shipped by Cua Driver 0.34 |
 | 9       | `CaptureWindow(id,pid)`                                            |
 | 10      | `CaptureWindowPreview(id,pid,max_dimension)`                       |
+| 11      | `PlayCursorPath` and `SetCursorLook`                               |
+| 13      | `Move` for position changes                                        |
 
 Cua Driver 0.34 and earlier bundle v8 or older, and their installers overwrite
 an installed helper unconditionally. Running one of those installers after an app
 installed v10 downgrades the helper until the newer app reinstalls it.
 
+## Removal
+
+The driver uninstaller disables and removes an unchanged copy that the
+driver installed and marked as its own. It preserves unmarked and edited
+copies. Check whether another app still uses the extension before removing
+a shared copy. Log out and back in to unload the old code.
+
 ## Other compositors
 
-wlroots compositors such as Sway and labwc do not need it: cua-driver uses
-foreign-toplevel activation, virtual-pointer input, and layer-shell there.
-
-KDE Plasma Wayland uses the separate Cua KWin helper instead
-(`../kwin-target-helper`): its input gate binds RemoteDesktop/libei input to
-one window inside KWin. Portal reachability alone is insufficient because that
-input is global to the compositor focus.
+Sway uses its own IPC for focus and placement. Virtual pointer, keyboard,
+screen capture and layer shell each depend on advertised protocols.
+KDE Plasma has a separate [KWin effect](../kwin-target-helper). Targeted
+raw foreground input requires its protocol 2 gate and usable libei input.
+The KWin capture setting alone does not authorize or target raw input.
+See the [Linux support matrix](https://cua.ai/docs/cua-driver/concepts/platform-support#linux-window-systems).

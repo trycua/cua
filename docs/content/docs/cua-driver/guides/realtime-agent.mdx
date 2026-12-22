@@ -54,7 +54,13 @@ loops:
   cannot start, and report the capture source. Linux X11 does not fall back:
   `XDamage` there needs an X server with the `Composite`, `DAMAGE` and
   `XFixes` extensions, so if one is missing the first `computer` observation
-  returns an error. Before each action in a batch it checks process identity,
+  returns an error. Native Wayland samples verified window frames.
+  A missing frame can mean the window is covered, the output changed or
+  the provider cannot identify the surface. Inspect `screenshot_error` and
+  use accessible state where available. Sway, niri, Hyprland and KWin can
+  report selected changes via events. The driver polls when an event stream
+  lacks coverage. XWayland cannot track native focus through X11 events.
+  Before each action in a batch it checks process identity,
   window geometry, and surface state, stopping before input if a modal
   appears or the target changes.
 - **Non-blocking cursor motion.** The agent cursor glides and retargets

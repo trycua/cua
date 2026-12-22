@@ -2,6 +2,11 @@
 
 _Published on June 18 by Robert Wendt_
 
+> This article describes Cua Driver 0.5.7. For current X11 and native
+> Wayland setup, see the [Linux support matrix](https://cua.ai/docs/cua-driver/concepts/platform-support#linux-window-systems).
+> Native Wayland is opt-in with `CUA_DRIVER_RS_ENABLE_WAYLAND=1`.
+> Keep WinRects disabled on GNOME Shell 50+.
+
 <img width="960" height="540" alt="screen-recording-2026-06-17" src="https://github.com/user-attachments/assets/2a8a131c-4ce4-451e-bcc6-f80b4bdfa8eb" />
 
 **TL;DR:**

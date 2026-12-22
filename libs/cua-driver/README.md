@@ -1,6 +1,12 @@
 # Cua Driver
 
-Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS, Windows, and Linux apps without stealing focus.
+Cua Driver lets agents inspect and operate native macOS, Windows and Linux
+apps over MCP, the CLI and SDKs. Background actions preserve focus when
+the platform and application support the requested delivery.
+
+On Linux, see the [window system and build matrix](https://cua.ai/docs/cua-driver/concepts/platform-support#linux-window-systems).
+Native Wayland requires `CUA_DRIVER_RS_ENABLE_WAYLAND=1` on the runtime.
+Keep WinRects disabled on GNOME Shell 50+.
 
 See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the modern
 stdio profile, legacy compatibility, bundled skill resources, and HTTP limits.
@@ -70,23 +76,30 @@ runtime-neutral agent boundary.
 
 ### Embedded Wayland sessions
 
-The embedded launcher passes `NIRI_SOCKET`, `SWAYSOCK` and
-`HYPRLAND_INSTANCE_SIGNATURE` to the driver when present. With native Wayland
-enabled and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
-`XDG_RUNTIME_DIR` using the display name and the process ID serving
-`WAYLAND_DISPLAY`. An explicit socket takes precedence. Before using niri or
-Hyprland IPC, the driver verifies that the IPC socket and `WAYLAND_DISPLAY`
-belong to the same compositor process so a stale or inherited
-`HYPRLAND_INSTANCE_SIGNATURE` does not hijack another Wayland compositor. When
-listing windows, an attested niri session takes precedence over Hyprland.
+A Wayland login uses XWayland by default. Set `CUA_DRIVER_RS_ENABLE_WAYLAND=1`
+before starting the SDK host, MCP process or daemon that owns the session.
+Use `check_permissions` on that runtime to compare discovery, capture and
+input capabilities. A client cannot change a running daemon's environment.
 
-On Linux, `list_windows` reports an error whenever the active window-enumeration
-backend fails, including Wayland compositor IPC (such as niri, Hyprland, Sway or
-Umbriel), verified GNOME Shell or KWin helpers, Wayland foreign-toplevel
-protocols, the AT-SPI or XWayland fallback when those protocols are absent, and
-X11 (for example when `DISPLAY` is unset or unreachable). A successful response
-with `windows: []` means the backend succeeded and the desktop is empty or no
-windows matched the filters.
+The embedded worker inherits the graphical login's display, D-Bus, XDG
+runtime, config and data variables, plus `NIRI_SOCKET`, `SWAYSOCK`,
+`HYPRLAND_INSTANCE_SIGNATURE`, `UMBRIEL_SOCKET`, `CUA_INJECT_SOCKET`
+and `LIBEI_SOCKET`. The separate caller override allowlist includes the
+first three compositor settings. The worker discovers AT-SPI through the
+session bus. It does not inherit `AT_SPI_BUS_ADDRESS`.
+
+When `NIRI_SOCKET` is absent, the driver checks `XDG_RUNTIME_DIR` using the
+display name and PID of the Wayland peer. An explicit socket takes
+precedence. The driver checks compositor IPC against the actual display
+peer before selecting a native provider. A stale inherited Hyprland
+signature cannot override a verified niri session.
+
+`list_windows` returns an error when the selected provider fails.
+For a successful empty result, inspect `inventory.completeness` and
+`inventory.reason` before concluding no windows matched. For example,
+`xwayland_only` means native clients can be absent. A window read can
+also return a usable accessibility tree with a `screenshot_error` when
+the driver cannot prove the requested window's pixels.
 
 ## Permission modes
 

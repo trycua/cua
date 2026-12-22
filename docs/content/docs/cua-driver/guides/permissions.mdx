@@ -86,6 +86,42 @@ to `standard`. Anyone who can set these variables sets the mode: protect them
 like the unit file or task that carries them. To keep a mode across reboots,
 see [Pin a permission mode](/cua-driver/guides/operate#pin-a-permission-mode).
 
+## Linux desktop permissions
+
+Driver policy decides whether a call is allowed. The process still needs access
+to the intended desktop, its accessibility bus and the selected capture or input
+provider. Check the [session matrix](/cua-driver/concepts/platform-support#linux-window-systems)
+before changing any grant.
+
+- **Check the running host.** Call `check_permissions` or `health_report`.
+  The Linux check is passive, even with `prompt: true`. Examine
+  `session`, `helpers` and `operations` under `capabilities`. `available` means the
+  route was detected, `limited` names a constraint, `consent_required` needs
+  approval, `untested` still needs a live check, and `unavailable` gives
+  the reason and a remedy. Treat any returned bus address as private.
+- **Check the app.** AT-SPI lets an app publish controls. Advertising
+  accessibility to toolkits or connecting to the bus does not grant screen
+  capture or permission to send input. A locked session or a credential
+  prompt can still block an operation.
+- **Approve only the requested operation.** The first Screenshot,
+  RemoteDesktop input or ScreenCast video request can open a desktop portal.
+  These are separate grants. Confirm the source and requesting host yourself.
+  Window-specific helper capture can work without a portal prompt. On
+  GNOME Shell 50+, keep WinRects disabled.
+- **On KDE**, inspect `cua-driver kwin-capture status`. The capture and
+  activation switch is off by default. `kwin-capture on` takes effect on the
+  next call and can load an installed effect. A saved screenshot denial is
+  respected unless the operator explicitly selects `--override-portal-deny`.
+  That override persists. `kwin-capture off` disables the switch. Targeted
+  raw input also needs the protocol 2 gate and usable libei input.
+
+To revoke portal access, close the runtime and use the desktop's privacy
+settings. The portal may issue separate restore tokens for input and video
+under `$XDG_CONFIG_HOME/cua-driver/` (default `~/.config/cua-driver/`).
+Treat `libei-persistent.token` and `screencast-video.token` as private. Removing
+a cached token only discards the local copy. Check the desktop's saved grants
+when switching hosts or uninstalling.
+
 ## Write a capability manifest
 
 A manifest is deny by default: a tool must be in `allow.tools` and every

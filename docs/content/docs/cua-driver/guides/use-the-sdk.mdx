@@ -257,6 +257,32 @@ cannot draw the agent cursor unless the host provides an AppKit main-thread
 adapter; it returns `facility_unavailable`. Use a private worker when you need
 the overlay.
 
+### Linux hosts and workers
+
+Use a native library or worker executable matching the host architecture
+(x86_64 or ARM64). For an in-process runtime, set `CUA_DRIVER_RS_ENABLE_WAYLAND=1`
+before initialization. A private worker inherits the parent's session
+environment. A connected client uses the daemon's environment. Confirm the
+actual runtime with `check_permissions`. The CLI on your shell's `PATH` can
+have different [build features](/cua-driver/concepts/platform-support#check-your-build).
+
+The Linux worker inherits display and session-bus settings, compositor
+endpoints (`HYPRLAND_INSTANCE_SIGNATURE`, `NIRI_SOCKET`, `SWAYSOCK`,
+`UMBRIEL_SOCKET`, `CUA_INJECT_SOCKET` and `LIBEI_SOCKET`) and XDG runtime,
+config and data directories. Launch it from the desktop login. Direct
+`AT_SPI_BUS_ADDRESS` is not forwarded by the worker allowlist. Provide a
+working accessibility bus through the desktop session. The first portal
+operation can ask the user to grant access to the runtime that performs it.
+
+Inspect the optional `inventory` and `geometry_status` fields before relying
+on a list or placement. A window can return a tree and `screenshot_error`
+together. Check `capture_provenance` and the element's `screenshot_frame`
+before aiming, and use `frame_origin` and `monitors` for desktop layout.
+Python and Rust expose the screenshot error code as a string. TypeScript
+uses `screenshotError` and corresponding camelCase names. For the Linux
+`reason` and `suggestion`, inspect the raw MCP `screenshot_error` object.
+Use the raw result with older bindings that omit a field.
+
 ## Expose MCP from a desktop app
 
 When a signed desktop app must let an external agent use its permissions, host

@@ -53,6 +53,31 @@ read-only `content_refs` for `scope_ref`. Narrow it with `query` or
 a newer snapshot, navigation, or reconnect: snapshot again after
 `browser_ref_stale`.
 
+## Linux window proof
+
+A readable AT-SPI page lets you inspect native controls. To use a CDP
+mutation, the driver also needs the browser endpoint, owning process, exact
+window and matching tab. Check `get_browser_state` first. For example,
+`binding_quality: "heuristic"` and `mutation_allowed: false` mean only a
+title matched. This binding is read-only. `browser_navigate` will refuse
+the target. Inspect the window and rebind with exact evidence before
+attempting a change. Refresh after a move, profile change or new tab.
+
+| Desktop | Evidence the driver can use |
+| --- | --- |
+| X11 and XWayland clients | Real X window ID, PID and geometry. Background trusted browser pointer input has separate limits on Linux. |
+| GNOME Wayland | Verified WinRects API 4+ for browser identity and activation on Shell 45–49. API 9+ for actor screenshots. Keep it disabled on 50+. |
+| KDE Wayland | A current exact KWin record can supply geometry. Helper metadata alone does not prove a CDP page. Unknown or heuristic ownership and popups cannot supply exact geometry. |
+| Sway and Hyprland | Compositor PID and window or full client address, with verified placement. The Hyprland browser rectangle also needs a matching output. |
+| niri | A placed floating or tiled window can supply its rectangle. A tile without reported placement cannot establish geometry from its title. |
+| Generic Wayland | An accessibility-only or heuristic match cannot authorize a mutation. |
+
+Linux setup for a logged-in profile can temporarily activate a browser and
+open a tab. The driver types the internal setup URL without replacing the
+clipboard and checks the focused address field and text before pressing
+Enter. It attempts to return focus after setup. Review the host permission
+and any browser prompt before approving changes.
+
 ## Act
 
 ```jsonc skip="pseudo"

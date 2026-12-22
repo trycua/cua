@@ -70,6 +70,11 @@ Bring your own agent and model, or explore CUA-S1 for specialized decisions. Cua
 
 Open-source (MIT) native GUI and browser automation for any agent. Give your agent tools to inspect and operate native desktop apps and browsers on macOS, Windows, and Linux through the CLI, MCP, or typed SDKs. Background delivery lets agents work without moving your pointer or taking focus when the app and platform support it; see [platform support](https://cua.ai/docs/cua-driver/concepts/platform-support) for the boundaries.
 
+On a Wayland desktop the default XWayland backend can miss native apps.
+Set `CUA_DRIVER_RS_ENABLE_WAYLAND=1` on the runtime for native Wayland.
+Check [Linux setup and compositor support](https://cua.ai/docs/cua-driver/concepts/platform-support#linux-window-systems)
+before installing helpers. Keep WinRects disabled on GNOME Shell 50+.
+
 **macOS / Linux**
 
 ```sh

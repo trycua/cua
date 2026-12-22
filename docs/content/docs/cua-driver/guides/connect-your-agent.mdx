@@ -85,6 +85,23 @@ loop instead, see [Gemini](/cua-driver/guides/gemini). MiniMax documents setups 
   `standard`, allows input to every app.
 </Callout>
 
+### Linux desktop environment
+
+A client that starts `cua-driver mcp` also chooses the Linux desktop
+environment. Launch the client from the intended graphical login. To include
+native Wayland windows, add `"env": {"CUA_DRIVER_RS_ENABLE_WAYLAND": "1"}`
+beside `"args"` in a JSON server entry, or set the same variable in the
+client's launcher. Check the effective server entry after running a client
+configuration command. Restart the client so it starts a new process.
+
+Make sure the child inherits `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`,
+`DBUS_SESSION_BUS_ADDRESS` and the relevant
+[compositor IPC settings](/cua-driver/guides/operate#keep-it-running).
+On X11 it needs `DISPLAY` and access to its authorization file. For
+`mcp --socket`, set these values on the **daemon** instead. Call
+`check_permissions` and `list_windows` through that client. A separately
+launched `doctor` process can describe a different session.
+
 ## Install the agent skill
 
 The skill teaches an agent to pick tools, address elements, keep focus, and

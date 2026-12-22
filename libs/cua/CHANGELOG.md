@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.34.1](https://github.com/trycua/cua/compare/cua-sdk-v0.34.0...cua-sdk-v0.34.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-cli:** enable aws feature in SDK release CLI builds ([#10153](https://github.com/trycua/cua/issues/10153)) ([e2390c6](https://github.com/trycua/cua/commit/e2390c66e95a7ee465784851d3e4045942134f22)), closes [#7911](https://github.com/trycua/cua/issues/7911)
+
+## [0.34.0](https://github.com/trycua/cua/compare/cua-sdk-v0.33.9...cua-sdk-v0.34.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** event-driven BrowserState + raw CDP browser tool, remove legacy browser engine ([#9974](https://github.com/trycua/cua/issues/9974))
+
+### Features
+
+* **cua-driver:** event-driven BrowserState + raw CDP browser tool, remove legacy browser engine ([#9974](https://github.com/trycua/cua/issues/9974)) ([f1a0978](https://github.com/trycua/cua/commit/f1a09780fea94d093874b042f4d350a4b752a1d8))
+
+
+### Bug Fixes
+
+* **cua-host,cua-spaces:** confirm host restarts on configure/resume and align stopped-service UI ([#10144](https://github.com/trycua/cua/issues/10144)) ([ed2fc9f](https://github.com/trycua/cua/commit/ed2fc9f861fa7c8687b941859751e19e84380c72)), closes [#9842](https://github.com/trycua/cua/issues/9842)
+* **cua:** allow checkpoint-fork labels and reconcile Lume checkpoint state and gateways ([#10131](https://github.com/trycua/cua/issues/10131)) ([293e387](https://github.com/trycua/cua/commit/293e38765feaeb6a6e31289124fce0396de8a962)), closes [#8258](https://github.com/trycua/cua/issues/8258)
+
 ## [0.33.9](https://github.com/trycua/cua/compare/cua-sdk-v0.33.8...cua-sdk-v0.33.9) (2026-12-22)
 
 

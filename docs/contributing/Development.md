@@ -92,9 +92,11 @@ Other defaults that keep builds small:
 * The dev and test profile of `libs/cua` keeps line tables only for workspace
   crates and no debug info for dependencies; set
   `CARGO_PROFILE_DEV_DEBUG=full` for a debugger session.
-* The cloud SDKs (AWS, Google Cloud, Hetzner, Modal) compile only with the
-  `byoc` feature. `cargo build -p cua-cli` and `cargo test -p cua-cli` do not
-  need them; the release builds turn the feature on.
+* The cloud providers (Azure, Google Cloud, Hetzner, Modal) compile only with
+  the `byoc` feature, and AWS (the AWS SDK and `cua cloud add aws`) adds the
+  `aws` feature (which implies `byoc`). `cargo build -p cua-cli` and
+  `cargo test -p cua-cli` do not need them; the SDK release builds enable
+  `cua-cli/aws`.
 * Build one package at a time (`-p <crate>`) and cap parallelism on a laptop
   (`CARGO_BUILD_JOBS=4`); the largest crates take about 1 GB of RAM each.
 * The linkers are already fast: Xcode's linker on macOS and `rust-lld`, the

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.1](https://github.com/trycua/cua/compare/cua-spaces-v0.44.0...cua-spaces-v0.44.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-cli:** enable aws feature in SDK release CLI builds ([#10153](https://github.com/trycua/cua/issues/10153)) ([e2390c6](https://github.com/trycua/cua/commit/e2390c66e95a7ee465784851d3e4045942134f22)), closes [#7911](https://github.com/trycua/cua/issues/7911)
+
 ## [0.44.0](https://github.com/trycua/cua/compare/cua-spaces-v0.43.16...cua-spaces-v0.44.0) (2026-12-22)
 
 

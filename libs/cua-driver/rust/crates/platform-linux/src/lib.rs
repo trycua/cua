@@ -101,6 +101,11 @@ pub mod wayland;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod wayland_display;
 
+// Pure generic-Wayland foreign-toplevel browser cardinality rules; un-gated so
+// their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod wayland_browser_cardinality;
+
 // Pure generic wlroots foreign-toplevel target selection, ownership checks,
 // activation confirmation, and focus-restore decisions; un-gated so unit tests
 // run on every host.

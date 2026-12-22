@@ -5613,6 +5613,119 @@ pub(crate) fn list_windows_checked_with_note(
         .map(|ws| (listed_windows(ws), None))
 }
 
+/// Collect an unfiltered snapshot of generic Wayland foreign-toplevel windows
+/// (`ext_foreign_toplevel_list_v1` or `zwlr_foreign_toplevel_manager_v1`) paired
+/// with the full AT-SPI top-level window list, matching the provider priority
+/// of [`list_windows_checked_with_note`].
+///
+/// Returns `None` when native Wayland is inactive, a compositor-specific IPC or
+/// helper adapter owns enumeration, neither foreign-toplevel protocol is
+/// advertised (never falling back to AT-SPI-only enumeration), or any required
+/// query fails or returns an incomplete snapshot.
+pub(crate) fn generic_foreign_toplevel_snapshot(
+    window_id: u64,
+) -> Option<crate::wayland_browser_cardinality::GenericToplevelSnapshot> {
+    use crate::wayland_browser_cardinality::{
+        select_generic_toplevels, AtspiWindow, ForeignToplevel, GenericToplevelSnapshot,
+        RawToplevelListing, ToplevelProbe,
+    };
+
+    if !is_wayland() || check_missing_wayland_display().is_some() {
+        return None;
+    }
+    if niri::is_session()
+        || hyprland::is_session()
+        || umbriel_ipc::is_session()
+        || is_inject_mode()
+        || kwin_capture::is_confirmed_session()
+        || kwin_capture::knows_window(window_id)
+    {
+        return None;
+    }
+    if !matches!(shell_helper::list_windows_checked(None), Ok(None)) {
+        return None;
+    }
+    if kwin_capture::may_be_session()
+        && kwin_access::allowed()
+        && kwin_capture::list_windows().is_ok()
+    {
+        kwin_capture::mark_session_recognized();
+        return None;
+    }
+    if !matches!(kwin_helper::list_window_infos_checked(), Ok(None)) {
+        return None;
+    }
+    if !matches!(sway_ipc::list_windows_checked(), Ok(None)) {
+        return None;
+    }
+
+    let toplevels = select_generic_toplevels(
+        || match ext_toplevel::list_raw_toplevels(true) {
+            Ok(Some(listing)) => ToplevelProbe::Listing(listing),
+            Ok(None) => ToplevelProbe::NotApplicable,
+            Err(error) if error.is::<ProtocolUnsupported>() => ToplevelProbe::Unsupported,
+            Err(error) => {
+                tracing::debug!("ext toplevel capture cardinality listing failed: {error:#}");
+                ToplevelProbe::Failed
+            }
+        },
+        || match list_windows_with_sway(Some(&[])) {
+            Ok(windows) => {
+                let toplevels = windows
+                    .into_iter()
+                    .map(|window| {
+                        let title = undecorated_native_title(&window).to_owned();
+                        ForeignToplevel {
+                            xid: window.xid,
+                            app_id: window.app_name,
+                            title,
+                        }
+                    })
+                    .collect();
+                ToplevelProbe::Listing(RawToplevelListing {
+                    toplevels,
+                    complete: true,
+                })
+            }
+            Err(error) if error.is::<ProtocolUnsupported>() => ToplevelProbe::Unsupported,
+            Err(error) => {
+                tracing::debug!("wlroots foreign-toplevel cardinality listing failed: {error:#}");
+                ToplevelProbe::Failed
+            }
+        },
+        || match ext_toplevel::list_raw_toplevels(false) {
+            Ok(Some(listing)) => ToplevelProbe::Listing(listing),
+            Ok(None) => ToplevelProbe::NotApplicable,
+            Err(error) if error.is::<ProtocolUnsupported>() => ToplevelProbe::Unsupported,
+            Err(error) => {
+                tracing::debug!("ext toplevel cardinality listing failed: {error:#}");
+                ToplevelProbe::Failed
+            }
+        },
+    )?;
+
+    if toplevels.is_empty() {
+        return Some(GenericToplevelSnapshot {
+            toplevels,
+            atspi_windows: Vec::new(),
+        });
+    }
+
+    let atspi_windows = wayland_atspi_windows_checked(None)
+        .ok()?
+        .into_iter()
+        .map(|window| AtspiWindow {
+            pid: window.pid,
+            app_name: window.app_name,
+            title: window.title,
+        })
+        .collect();
+    Some(GenericToplevelSnapshot {
+        toplevels,
+        atspi_windows,
+    })
+}
+
 /// Window-enumeration dispatcher: native Wayland when available, else X11.
 pub fn list_windows_dispatch(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     match list_windows_checked(filter_pid) {

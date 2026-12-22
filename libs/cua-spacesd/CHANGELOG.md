@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.1...cua-spacesd-v0.22.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** track clipboard writes in generation state ([#10087](https://github.com/trycua/cua/issues/10087)) ([2943182](https://github.com/trycua/cua/commit/29431825aa9b199f55a30d0d40b9af0f012b236d))
+
 ## [0.22.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.0...cua-spacesd-v0.22.1) (2026-12-22)
 
 

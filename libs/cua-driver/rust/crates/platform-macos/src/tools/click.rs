@@ -2051,6 +2051,8 @@ impl ClickTool {
             // button != left. Left-button path stays on the existing Chromium-
             // routed `click_at_xy_with_window_local` for back-compat.
             let button_kind = button_str.clone();
+            let shadow_occlusion = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let shadow_occlusion_slot = std::sync::Arc::clone(&shadow_occlusion);
             let result = focus_guard::with_focus_suppressed(
                 if activation_policy == PixelActivationPolicy::SuppressTarget {
                     Some(pid)
@@ -2089,11 +2091,15 @@ impl ClickTool {
                                 // The window is raised by now, so anything
                                 // still over the point would take the click.
                                 if let Some(wid) = window_id {
-                                    crate::fast_path_guard::ensure_uncovered(
+                                    if let Some(summary) = crate::fast_path_guard::ensure_uncovered(
                                         pid,
                                         wid,
                                         (screen_x, screen_y),
-                                    )?;
+                                    )? {
+                                        *shadow_occlusion_slot
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) = Some(summary);
+                                    }
                                 }
                                 // Warp the hardware pointer to the mapped global
                                 // point and post at the HID tap. The pointer stays
@@ -2182,6 +2188,14 @@ impl ClickTool {
 
             let changes = super::finish_window_observation(snapshot).await;
 
+            if let Some(summary) = shadow_occlusion
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                apply_shadow_occlusion(fast_path, summary);
+            }
+
             let button_label = match (button_str.as_str(), count) {
                 ("right", _) => "right-click",
                 ("middle", _) => "middle-click",
@@ -2209,25 +2223,53 @@ impl ClickTool {
                     ))
                     .with_structured(structured)
                 }
-                Ok(Err(e)) => match crate::security_prompt::tool_result(&e)
-                    .or_else(|| crate::fast_path_guard::occluded_result("click", &e))
-                {
-                    Some(refusal) => refusal,
-                    None if route == PixelClickRoute::ForegroundHid => {
-                        super::pixel_route::foreground_unavailable(
-                            button_label,
-                            window_id.unwrap_or_default(),
-                            &e.to_string(),
-                        )
-                    }
-                    None => ToolResult::error(format!("{button_label} failed: {e}")),
-                },
+                Ok(Err(e)) => {
+                    pixel_delivery_error_result(&e, route, button_label, window_id, fast_path)
+                }
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
         } else {
             ToolResult::error("Provide either element_token or (x + y). pid is required for x,y clicks; an element_token carries its own pid.")
         }
     }
+}
+
+/// Record a shadow-mode post-activation occlusion verdict without discarding an
+/// earlier pre-activation `would_refuse` verdict.
+fn apply_shadow_occlusion(fast_path: &mut Option<Value>, summary: Value) {
+    let already_would_refuse = fast_path
+        .as_ref()
+        .is_some_and(|existing| existing.get("would_refuse").is_some());
+    if !already_would_refuse {
+        *fast_path = Some(summary);
+    }
+}
+
+/// Translate a pixel-delivery failure into its tool result, preserving the
+/// occlusion refusal's own `fast_path` payload so `ClickTool::invoke` does not
+/// overwrite it with the stale pre-activation `guard_pixel` summary.
+fn pixel_delivery_error_result(
+    error: &anyhow::Error,
+    route: PixelClickRoute,
+    button_label: &str,
+    window_id: Option<u32>,
+    fast_path: &mut Option<Value>,
+) -> ToolResult {
+    if let Some(refusal) = crate::security_prompt::tool_result(error) {
+        return refusal;
+    }
+    if let Some(refusal) = crate::fast_path_guard::occluded_result("click", error) {
+        *fast_path = None;
+        return refusal;
+    }
+    if route == PixelClickRoute::ForegroundHid {
+        return super::pixel_route::foreground_unavailable(
+            button_label,
+            window_id.unwrap_or_default(),
+            &error.to_string(),
+        );
+    }
+    ToolResult::error(format!("{button_label} failed: {error}"))
 }
 
 // ── AX click implementation (blocking) ───────────────────────────────────────
@@ -3858,6 +3900,72 @@ mod tests {
             ),
             None,
             "strict-suppression paths retain their existing ownership"
+        );
+    }
+
+    #[test]
+    fn occluded_refusal_keeps_its_own_fast_path_payload_when_annotated() {
+        let mut fast_path = Some(serde_json::json!({
+            "mode": "guard",
+            "verified": "pixels",
+            "target_class": "sparse",
+            "check_ms": 1.2,
+        }));
+        let error = anyhow::Error::new(crate::fast_path_guard::Occluded::for_test(
+            42,
+            7,
+            "target window is no longer on screen",
+            251.3,
+        ))
+        .context("foreground activation returned occlusion error");
+
+        let mut result = pixel_delivery_error_result(
+            &error,
+            PixelClickRoute::ForegroundHid,
+            "click",
+            Some(7),
+            &mut fast_path,
+        );
+        assert_eq!(fast_path, None);
+        crate::fast_path_guard::annotate(&mut result, fast_path);
+
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["reason"], "occluded");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["detail"], "target window is no longer on screen");
+        assert_eq!(structured["fast_path"]["check_ms"], 251.3);
+        assert!(structured["fast_path"].get("verified").is_none());
+        assert!(structured["fast_path"].get("target_class").is_none());
+    }
+
+    #[test]
+    fn shadow_occlusion_replaces_ok_summary_but_keeps_earlier_would_refuse() {
+        let occlusion = serde_json::json!({
+            "mode": "shadow",
+            "verified": "window",
+            "check_ms": 12.0,
+            "would_refuse": "occluded",
+            "detail": "another app's window is at the point",
+        });
+        let mut passed = Some(serde_json::json!({
+            "mode": "shadow",
+            "verified": "pixels",
+            "check_ms": 1.5,
+        }));
+        apply_shadow_occlusion(&mut passed, occlusion.clone());
+        assert_eq!(passed.as_ref().unwrap()["would_refuse"], "occluded");
+
+        let mut earlier_refuse = Some(serde_json::json!({
+            "mode": "shadow",
+            "verified": "pixels",
+            "check_ms": 1.5,
+            "would_refuse": "region_changed",
+            "detail": "pixels shifted",
+        }));
+        apply_shadow_occlusion(&mut earlier_refuse, occlusion);
+        assert_eq!(
+            earlier_refuse.as_ref().unwrap()["would_refuse"],
+            "region_changed"
         );
     }
 }

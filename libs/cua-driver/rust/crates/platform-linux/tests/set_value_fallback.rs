@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! `native::set_value` and `native::insert_text` against a private AT-SPI
-//! application whose editable rejects `SetTextContents`, run once per toolkit
-//! it can claim. The application reports its text, caret and calls over a pipe,
-//! not over AT-SPI. See `tests/README.md` for the command.
+//! Private AT-SPI service. Its side channel verifies that a rejected or
+//! unanswered replacement never becomes an insertion, and that an explicit
+//! insertion uses the toolkit's length and caret units.
 
 #![cfg(target_os = "linux")]
 
@@ -100,17 +99,6 @@ impl Drop for Fixture {
     }
 }
 
-fn no_value_route() -> String {
-    format!(
-        "{}: element 0 exposes neither EditableText nor Value",
-        native::NO_VALUE_ROUTE
-    )
-}
-
-/// (text before, caret in characters, caret in Qt's UTF-16 units, value
-/// written, text after). The two carets name the same position, so a driver
-/// that converted Qt's caret to characters, or the reverse, would land the
-/// insert one place off for each supplementary character before it.
 const WRITES: [(&str, usize, usize, &str, &str); 8] = [
     ("", 0, 0, SENTENCE, SENTENCE),
     ("", 0, 0, "ASCII unchanged", "ASCII unchanged"),
@@ -132,80 +120,28 @@ fn caret_for(toolkit: Option<&str>, characters: usize, utf16: usize) -> usize {
 
 #[test]
 #[ignore = "needs a private dbus-run-session with at-spi2-core and Python dbus/GI"]
-fn set_value_falls_back_to_insert_text_in_the_toolkit_unit() {
+fn replacement_does_not_insert_after_decline_or_lost_reply() {
     let mut f = Fixture::new();
     for toolkit in TOOLKITS {
-        for (initial, characters, utf16, value, expected) in WRITES {
-            let caret = caret_for(toolkit, characters, utf16);
-            f.reset(toolkit, initial, caret, "reject");
-            let result = f.set(value);
-            let actual = f.state();
-            eprintln!("FALLBACK toolkit={toolkit:?} result={result:?} state={actual}");
-            assert_eq!(actual["sets"], 1, "{toolkit:?} {value:?}");
-            if toolkit.is_none() && !value.is_ascii() {
-                // No length is safe for an unknown toolkit: nothing is inserted.
-                assert_eq!(result.unwrap_err().to_string(), no_value_route());
-                assert_eq!(actual["inserts"], json!([]));
-                assert_eq!(actual["text"], initial);
-                continue;
-            }
-            result.unwrap_or_else(|e| panic!("{toolkit:?} {value:?}: {e:#}"));
-            assert_eq!(actual["text"], expected, "{toolkit:?}");
-            assert_eq!(actual["caret"], caret + offset_width(toolkit, value));
-            assert_eq!(
-                actual["inserts"],
-                json!([[caret, value, insert_length(toolkit, value)]])
-            );
-        }
-    }
-}
-
-#[test]
-#[ignore = "needs a private dbus-run-session with at-spi2-core and Python dbus/GI"]
-fn set_value_fallback_reports_each_editable_answer() {
-    let mut f = Fixture::new();
-    for toolkit in TOOLKITS {
-        for mode in [
-            "accept",
-            "set-error",
-            "caret-error",
-            "insert-error",
-            "insert-false",
-        ] {
-            f.reset(toolkit, "", 0, mode);
+        for mode in ["accept", "reject", "set-error"] {
+            f.reset(toolkit, "unchanged", 2, mode);
             let result = f.set("café");
             let actual = f.state();
-            eprintln!(
-                "FALLBACK_ANSWER toolkit={toolkit:?} mode={mode} result={result:?} state={actual}"
-            );
             assert_eq!(actual["sets"], 1, "{toolkit:?} {mode}");
-            let inserted = match (mode, toolkit) {
-                ("accept", _) => {
-                    result.unwrap();
-                    assert_eq!(actual["text"], "café");
-                    0
-                }
-                (_, None) => {
-                    assert_eq!(result.unwrap_err().to_string(), no_value_route());
-                    assert_eq!(actual["text"], "");
-                    0
-                }
-                ("insert-error" | "insert-false", _) => {
-                    assert_eq!(result.unwrap_err().to_string(), no_value_route());
-                    assert_eq!(actual["text"], "");
-                    1
-                }
-                _ => {
-                    result.unwrap();
-                    assert_eq!(actual["text"], "café");
-                    1
-                }
-            };
-            assert_eq!(
-                actual["inserts"].as_array().unwrap().len(),
-                inserted,
-                "{toolkit:?} {mode}"
-            );
+            assert_eq!(actual["inserts"], json!([]), "{toolkit:?} {mode}");
+            if mode == "accept" {
+                result.unwrap();
+                assert_eq!(actual["text"], "café");
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.is::<native::InputMayHaveLanded>(),
+                    mode == "set-error",
+                    "{error:#}"
+                );
+                assert!(!native::is_no_value_route(&error));
+                assert_eq!(actual["text"], "unchanged");
+            }
         }
     }
 }
@@ -218,17 +154,17 @@ fn insert_text_writes_in_the_toolkit_unit() {
         for (initial, characters, utf16, text, expected) in WRITES {
             let caret = caret_for(toolkit, characters, utf16);
             f.reset(toolkit, initial, caret, "reject");
-            let written = native::insert_text(f.child.id(), text).unwrap();
+            let result = native::type_into_editable(f.child.id(), text);
             let actual = f.state();
-            eprintln!("INSERT toolkit={toolkit:?} written={written} state={actual}");
+
             assert_eq!(actual["sets"], 0);
             if toolkit.is_none() && !text.is_ascii() {
-                assert!(!written, "{text:?}");
+                assert!(result.is_err(), "{text:?}");
                 assert_eq!(actual["inserts"], json!([]));
                 assert_eq!(actual["text"], initial);
                 continue;
             }
-            assert!(written, "{toolkit:?} {text:?}");
+            result.unwrap_or_else(|error| panic!("{toolkit:?} {text:?}: {error:#}"));
             assert_eq!(actual["text"], expected, "{toolkit:?}");
             assert_eq!(actual["caret"], caret + offset_width(toolkit, text));
             assert_eq!(
@@ -236,5 +172,24 @@ fn insert_text_writes_in_the_toolkit_unit() {
                 json!([[caret, text, insert_length(toolkit, text)]])
             );
         }
+    }
+}
+
+#[test]
+#[ignore = "needs a private dbus-run-session with at-spi2-core and Python dbus/GI"]
+fn insertion_preserves_existing_contents_on_refusal() {
+    let mut f = Fixture::new();
+    for mode in ["insert-error", "insert-false"] {
+        f.reset(Some("GTK"), "unchanged", 2, mode);
+        let error = native::type_into_editable(f.child.id(), "é").unwrap_err();
+        let actual = f.state();
+        assert_eq!(actual["sets"], 0);
+        assert_eq!(actual["inserts"], json!([[2, "é", 2]]));
+        assert_eq!(actual["text"], "unchanged");
+        assert_eq!(
+            error.is::<native::InputMayHaveLanded>(),
+            mode == "insert-error",
+            "{error:#}"
+        );
     }
 }

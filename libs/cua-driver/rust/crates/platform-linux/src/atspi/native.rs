@@ -51,6 +51,19 @@ tokio::task_local! {
     static OP_DEADLINE: tokio::time::Instant;
 }
 
+tokio::task_local! {
+    /// The outer timeout may fire during a readback, after the mutation.
+    /// Keep its result terminal even if an inner future ignored the deadline.
+    static DISPATCHED: std::cell::Cell<Option<&'static str>>;
+}
+
+fn admit_mutation(method: &'static str) -> Result<()> {
+    anyhow::ensure!(!deadline_passed(), "deadline expired before {method}");
+    crate::input::action::admit(|| {
+        let _ = DISPATCHED.try_with(|sent| sent.set(Some(method)));
+    })
+}
+
 /// Time left on the current operation's deadline, or [`CALL_TIMEOUT`] when no
 /// deadline is in scope.
 fn remaining_budget() -> Duration {
@@ -178,10 +191,20 @@ fn bounded_for<T>(
     runtime().block_on(async move {
         let deadline = tokio::time::Instant::now() + budget;
         let backstop = deadline + Duration::from_millis(500);
-        match tokio::time::timeout_at(backstop, OP_DEADLINE.scope(deadline, work)).await {
-            Ok(r) => r,
-            Err(_) => on_timeout(),
-        }
+        DISPATCHED
+            .scope(std::cell::Cell::new(None), async {
+                match tokio::time::timeout_at(backstop, OP_DEADLINE.scope(deadline, work)).await {
+                    Ok(r) => r,
+                    Err(_) => match DISPATCHED.with(std::cell::Cell::get) {
+                        Some(method) => Err(InputMayHaveLanded(format!(
+                            "{method} was sent before the operation timed out"
+                        ))
+                        .into()),
+                        None => on_timeout(),
+                    },
+                }
+            })
+            .await
     })
 }
 
@@ -4286,17 +4309,12 @@ async fn write_into_editable_target(target: &Visited<'_>, text: &str) -> Result<
         target.focused,
         target.has_component
     );
-    write_into_editable_acc(&target.acc, target.has_component, text).await
+    write_into_editable_acc(&target.acc, text).await
 }
 
 /// EditableText write against a bare accessible (from a cached snapshot ref or
 /// the focus-event log). `has_component` gates the GrabFocus retry.
-async fn write_into_editable_acc(
-    acc: &AccessibleProxy<'_>,
-    has_component: bool,
-    text: &str,
-) -> Result<bool> {
-    let target_has_component = has_component;
+async fn write_into_editable_acc(acc: &AccessibleProxy<'_>, text: &str) -> Result<bool> {
     let proxies = acc
         .proxies()
         .await
@@ -4309,37 +4327,8 @@ async fn write_into_editable_acc(
     // A focus-free EditableText write is the strongest background route. Try it
     // before GrabFocus: WebKitGTK can invalidate the original proxy when focus
     // changes, and writing through that stale object then returns false.
-    if write_through_editable_proxies(&proxies, text, len).await? {
-        return Ok(true);
-    }
-
-    // Try to grab focus on the widget via AT-SPI Component.GrabFocus.
-    // This should give the widget internal keyboard focus without activating
-    // the window, allowing GTK4 (and similar toolkits) to expose EditableText
-    // on an unfocused window's focused widget.
-    if target_has_component {
-        if let Ok(comp) = proxies.component().await {
-            match call(comp.grab_focus()).await {
-                Some(Ok(true)) => dlog!("GrabFocus succeeded"),
-                Some(Ok(false)) => dlog!("GrabFocus returned false"),
-                Some(Err(e)) => dlog!("GrabFocus failed: {}", e),
-                None => dlog!("GrabFocus timed out"),
-            }
-        } else {
-            dlog!("Component interface unavailable despite has_component=true");
-        }
-    } else {
-        dlog!("Target has no Component interface, skipping GrabFocus");
-    }
-
-    write_through_editable_proxies(&proxies, text, len).await
-}
-
-async fn write_through_editable_proxies(
-    proxies: &atspi::proxy::proxy_ext::Proxies<'_>,
-    text: &str,
-    len: i32,
-) -> Result<bool> {
+    // Component.GrabFocus would activate some toolkits. Child focus belongs
+    // to a foreground transaction or X11's guarded background keyboard.
     let et = proxies
         .editable_text()
         .await
@@ -4352,21 +4341,27 @@ async fn write_through_editable_proxies(
     write_editable_text(&et, off, text, len).await
 }
 
-/// Insert `text` at `offset`, or replace the contents when the toolkit declines
-/// the insert. A `false` answer is the toolkit declining the write. A failed or
-/// unanswered call may still have written, so it ends the attempt with
-/// [`InputMayHaveLanded`] instead of writing the text again through
-/// SetTextContents or after GrabFocus.
+/// An explicit decline still ends this action. Never replace the entire
+/// contents of a field in response to a request to insert at the caret.
+#[derive(Debug)]
+pub(crate) struct WriteDeclined(pub(crate) &'static str);
+impl std::fmt::Display for WriteDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AT-SPI declined {}", self.0)
+    }
+}
+impl std::error::Error for WriteDeclined {}
+
 async fn write_editable_text(
     et: &atspi::proxy::editable_text::EditableTextProxy<'_>,
     offset: i32,
     text: &str,
     len: i32,
 ) -> Result<bool> {
-    if send_input("EditableText.InsertText", et.insert_text(offset, text, len)).await? {
-        return Ok(true);
+    if !send_input("EditableText.InsertText", et.insert_text(offset, text, len)).await? {
+        return Err(WriteDeclined("InsertText").into());
     }
-    send_input("EditableText.SetTextContents", et.set_text_contents(text)).await
+    Ok(true)
 }
 
 /// `length` for writing `text`, from the toolkit `lookup` names (polled only
@@ -4482,152 +4477,17 @@ pub fn type_into_editable_at(pid: u32, idx: usize, text: &str) -> Result<()> {
                 .filter(|node| is_indexable(node))
                 .nth(idx)
                 .ok_or_else(|| anyhow!("element {idx} not found (total: {})", visited.len()))?;
-            if write_into_editable_target(target, text).await? {
-                Ok(())
-            } else {
-                // GrabFocus can rebuild WebKitGTK's accessibility object. Walk
-                // the same index space again and retry only that exact element;
-                // never fall through to a different focused/first editable.
-                let refreshed = walk_before_write(collect_visited(conn, pid))
-                    .await?
-                    .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-                let refreshed_target = refreshed
-                    .iter()
-                    .filter(|node| is_indexable(node))
-                    .nth(idx)
-                    .ok_or_else(|| {
-                        anyhow!("element {idx} disappeared after AT-SPI focus refresh")
-                    })?;
-                if write_into_editable_target(refreshed_target, text).await? {
-                    Ok(())
-                } else {
-                    Err(anyhow!(
-                        "element {idx} is not writable through AT-SPI EditableText"
-                    ))
-                }
+            if !write_into_editable_target(target, text).await? {
+                return Err(anyhow!(
+                    "element {idx} is not writable through AT-SPI EditableText"
+                ));
             }
+            Ok(())
         },
         || {
             Err(anyhow!(
                 "AT-SPI editable write timed out for element {idx} in pid {pid}"
             ))
-        },
-    )
-}
-
-pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
-    bounded_for(
-        INPUT_QUERY_BUDGET,
-        async {
-            let conn = shared_connection().await?;
-            if let Some(true) = write_into_focused_editable(conn, pid, text).await? {
-                return Ok(true);
-            }
-            let Collected {
-                visited,
-                truncation,
-                ..
-            } = match walk_before_write(collect_visited_bounded(conn, pid, 0, None, None)).await? {
-                Some(v) => v,
-                None => return Ok(false),
-            };
-            let complete = truncation.is_none();
-
-            dlog!(
-                "insert_text: {} node(s), {} editable, {} entry/text-role",
-                visited.len(),
-                visited.iter().filter(|v| v.has_editable).count(),
-                visited
-                    .iter()
-                    .filter(|v| v.role.contains("entry") || v.role.contains("text"))
-                    .count(),
-            );
-
-            // Primary attempt: write into an editable exposed by the current tree.
-            // GrabFocus (inside write_into_editable) gives the widget internal
-            // keyboard focus without activating the window, so toolkits that expose
-            // EditableText on an unfocused window (Qt6, and GTK4 with GTK_A11Y=atspi)
-            // accept the write here.
-            if write_into_editable(&visited, complete, text).await? {
-                return Ok(true);
-            }
-            if !complete {
-                // A partial walk cannot prove there is no better field further
-                // down the tree; the click+type guess below would be a silent
-                // misdelivery. Let the caller refuse honestly instead.
-                dlog!("insert_text: walk incomplete; skipping the entry-guess fallback");
-                return Ok(false);
-            }
-
-            // GTK3 fallback: the toolkit exposes entry/text nodes in the tree (so
-            // get_text reads work) but gates EditableText on focus/activation. Try
-            // finding an entry/text role with Component bounds and use X11 click+type.
-            dlog!("AT-SPI EditableText unavailable; checking for entry/text with Component for X11 fallback");
-
-            let entry_candidate = visited.iter().find(|v| {
-                let r = v.role.to_ascii_lowercase();
-                (r.contains("entry") || r.contains("text")) && v.has_component
-            });
-
-            if let Some(entry) = entry_candidate {
-                dlog!(
-                "GTK3 fallback: found entry role={:?} with Component; attempting X11 click+type",
-                entry.role
-            );
-
-                // Get the entry widget's screen bounds via Component.GetExtents.
-                if let Ok(proxies) = entry.acc.proxies().await {
-                    if let Ok(comp) = proxies.component().await {
-                        if let Some(Ok((x, y, w, h))) =
-                            call(comp.get_extents(CoordType::Screen)).await
-                        {
-                            // Click the center of the entry to establish widget focus (not window focus).
-                            let cx = x + (w.max(0) / 2);
-                            let cy = y + (h.max(0) / 2);
-                            dlog!("GTK3 fallback: entry bounds ({x},{y} {w}x{h}), clicking center ({cx},{cy})");
-
-                            // Get the window XID for this app so we can send X11 events to it.
-                            let Some(xid) = entry_find_window_xid(pid).await else {
-                                dlog!("GTK3 fallback: could not find window XID");
-                                return Ok(false);
-                            };
-
-                            // Translate screen coords to window-local coords for XSendEvent.
-                            let Some((wx, wy)) = screen_to_window_coords(xid, cx, cy) else {
-                                dlog!("GTK3 fallback: screen-to-window coord translation failed");
-                                return Ok(false);
-                            };
-
-                            dlog!("GTK3 fallback: window XID {xid}, local coords ({wx},{wy})");
-
-                            // Click the entry to focus the widget (widget focus, not window focus).
-                            if let Err(e) = crate::input::send_click(xid, wx, wy, 1, 1) {
-                                dlog!("GTK3 fallback: click failed: {e}");
-                                return Ok(false);
-                            };
-
-                            // Small delay for the click to register and the widget to update focus.
-                            tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
-
-                            // Now type via X11 XSendEvent — the entry widget has internal focus
-                            // so it should accept the keystrokes even though the window is unfocused.
-                            if let Err(e) = crate::input::send_type_text(xid, text) {
-                                dlog!("GTK3 fallback: send_type_text failed: {e}");
-                                return Ok(false);
-                            }
-
-                            dlog!("GTK3 fallback: X11 click+type succeeded");
-                            return Ok(true);
-                        }
-                    }
-                }
-            }
-
-            Ok(false)
-        },
-        || {
-            dlog!("insert_text timed out for pid {pid}; falling back to synthetic typing");
-            Ok(false)
         },
     )
 }
@@ -4801,22 +4661,6 @@ pub fn tooltip_texts(pid: u32) -> Vec<String> {
         || Ok(Vec::new()),
     )
     .unwrap_or_default()
-}
-
-/// Find the window XID for a PID by listing its X11 windows.
-async fn entry_find_window_xid(pid: u32) -> Option<u64> {
-    use crate::x11::list_windows;
-
-    // List X11 windows for that PID and return the first one.
-    let windows = list_windows(Some(pid));
-    let xid = windows.first()?.xid;
-    Some(xid)
-}
-
-/// Translate screen coordinates to window-local coordinates.
-fn screen_to_window_coords(xid: u64, screen_x: i32, screen_y: i32) -> Option<(i32, i32)> {
-    let (x, y) = x11_window_origin(xid)?;
-    Some((screen_x.checked_sub(x)?, screen_y.checked_sub(y)?))
 }
 
 /// Activation verbs an AT-SPI action name may carry. Compared against the
@@ -5168,10 +5012,7 @@ async fn menu_node_action<'a>(
 /// `Ok(false)` is the toolkit declining it.
 async fn fire_menu_node(target: &Visited<'_>, depth: usize) -> Result<bool> {
     let (action, index) = menu_node_action(target, depth).await?;
-    action
-        .do_action(index)
-        .await
-        .map_err(|error| anyhow!("doAction failed: {error}"))
+    send_input("Action.DoAction", action.do_action(index)).await
 }
 
 /// [`invoke_menu_path`] scoped to the caller's native window: when the same
@@ -5181,10 +5022,8 @@ async fn fire_menu_node(target: &Visited<'_>, depth: usize) -> Result<bool> {
 ///
 /// GTK 3 and Qt publish closed menus, so the final item is usually in the
 /// first walk: its action is fired directly and no menu ever opens (GTK runs
-/// the item's `activate` and leaves its menus unposted). Only when the item
-/// is missing or declines a closed-menu action does the path open each menu
-/// in turn, and only when `opening` allows it; otherwise [`MenuMustOpen`] is
-/// returned with nothing actuated.
+/// the item's activate callback and leaves its menus unposted). Only missing
+/// items require opening the menus. A sent command is never retried.
 pub fn invoke_menu_path_in(
     pid: u32,
     xid: u64,
@@ -5226,27 +5065,8 @@ pub fn invoke_menu_path_in(
                         }
                         .into());
                     }
-                    // The final item runs the command. Sent and answered, or
-                    // sent and unanswered, it ends the call; an error reply is
-                    // InputMayHaveLanded. Only a decline may open the menus.
                     let (action, chosen) = menu_node_action(target, last).await?;
-                    match do_action(&action, chosen).await? {
-                        Some(true) => return Ok(true),
-                        None => return Ok(false),
-                        Some(false) => {}
-                    }
-                    if last == 0 {
-                        anyhow::bail!("menu path segment {last} rejected its native action");
-                    }
-                    if opening == MenuOpening::Forbidden {
-                        // Declined with its menu closed; the hop walk would
-                        // open the menu. Nothing ran.
-                        return Err(MenuMustOpen {
-                            detail: "the app declines the item's action while its menu is closed"
-                                .into(),
-                        }
-                        .into());
-                    }
+                    return run_menu_command(&action, chosen, last).await;
                 }
                 None if last == 0 => anyhow::bail!("menu path segment 0 was not found"),
                 None if opening == MenuOpening::Forbidden => {
@@ -5513,10 +5333,10 @@ async fn after_action(before: cua_driver_core::desktop_state::DesktopSnapshot) {
 /// application, so an error reply or a missing answer is
 /// [`InputMayHaveLanded`], never a plain failure to route around.
 async fn send_input<T, E: std::fmt::Display>(
-    request: &str,
+    request: &'static str,
     call: impl std::future::Future<Output = std::result::Result<T, E>>,
 ) -> Result<T> {
-    crate::input::action::admit(|| ())?;
+    admit_mutation(request)?;
     match tokio::time::timeout(remaining_budget(), call).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(InputMayHaveLanded(format!("{request} failed: {error}")).into()),
@@ -5557,6 +5377,7 @@ async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Re
             },
         )
     });
+    admit_mutation("Action.DoAction")?;
     let sent = call(ap.do_action(index)).await;
     drop(hold);
     match sent {
@@ -6418,8 +6239,9 @@ mod input_dispatch_tests {
         // followed by SetTextContents.
         assert!(write("typed", Duration::from_secs(3)).unwrap());
         assert_eq!(take(), ["insert:typed"]);
-        assert!(write("declined", Duration::from_secs(3)).unwrap());
-        assert_eq!(take(), ["insert:declined", "set:declined"]);
+        let declined = write("declined", Duration::from_secs(3)).unwrap_err();
+        assert!(declined.is::<super::WriteDeclined>());
+        assert_eq!(take(), ["insert:declined"]);
 
         // An insert that raised may have written: the field gets it once.
         let raised = write("raises", Duration::from_secs(3)).unwrap_err();
@@ -6906,7 +6728,7 @@ pub fn type_into_editable_ref(object_ref: &ObjectRef, text: &str) -> Result<()> 
             if !ifaces.contains(Interface::EditableText) {
                 return Err(anyhow!("cached element is not editable"));
             }
-            if write_into_editable_acc(&acc, ifaces.contains(Interface::Component), text).await? {
+            if write_into_editable_acc(&acc, text).await? {
                 Ok(())
             } else {
                 Err(anyhow!("EditableText write was rejected"))
@@ -6935,9 +6757,9 @@ async fn write_into_focused_editable(
         dlog!("focused object {} is not editable", oref.path);
         return Ok(Some(false));
     }
-    match write_into_editable_acc(&acc, ifaces.contains(Interface::Component), text).await {
+    match write_into_editable_acc(&acc, text).await {
         Ok(written) => Ok(Some(written)),
-        Err(error) if error.is::<InputMayHaveLanded>() => Err(error),
+        Err(error) if error.is::<InputMayHaveLanded>() || error.is::<WriteDeclined>() => Err(error),
         Err(error) => {
             dlog!("focused editable write failed: {error:#}");
             Ok(Some(false))
@@ -8540,7 +8362,7 @@ async fn commit_spin_edit(role: &str, proxies: &atspi::proxy::proxy_ext::Proxies
         .iter()
         .position(|name| normalized_action_verb(name) == "activate")
     {
-        let _ = call(ap.do_action(index as i32)).await;
+        let _ = send_input("Action.DoAction", ap.do_action(index as i32)).await;
     }
 }
 
@@ -8562,37 +8384,21 @@ async fn set_value_on(
     if let Ok(et) = proxies.editable_text().await {
         // Replace whole contents (parity with the Windows/macOS set_value,
         // which overwrite rather than insert at the caret).
-        if et.set_text_contents(value).await.unwrap_or(false) {
-            commit_spin_edit(role, &proxies).await;
-            return Ok(());
+        if !send_input("EditableText.SetTextContents", et.set_text_contents(value)).await? {
+            return Err(WriteDeclined("SetTextContents").into());
         }
-        // Some toolkits reject SetTextContents but accept an insert at the
-        // caret offset; clear-then-insert as a fallback.
-        let off = match proxies.text().await {
-            Ok(tp) => tp.caret_offset().await.unwrap_or(0),
-            Err(_) => 0,
-        };
-        match editable_insert_length_for(value, toolkit_of(acc)).await {
-            Some(len) if et.insert_text(off, value, len).await.unwrap_or(false) => {
-                commit_spin_edit(role, &proxies).await;
-                return Ok(());
-            }
-            Some(_) => {}
-            None => dlog!("toolkit unknown, no safe InsertText length for non-ASCII value"),
-        }
+        commit_spin_edit(role, &proxies).await;
+        return Ok(());
     }
     if has_value {
         let v: f64 = value
             .parse()
-            .map_err(|_| anyhow!("value '{value}' is not numeric for a Value element"))?;
-        proxies
+            .map_err(|_| anyhow!("value is not numeric for a Value element"))?;
+        let property = proxies
             .value()
             .await
-            .map_err(|e| anyhow!("Value unavailable: {e}"))?
-            .set_current_value(v)
-            .await
-            .map_err(|e| anyhow!("setCurrentValue failed: {e}"))?;
-        return Ok(());
+            .map_err(|e| anyhow!("Value unavailable: {e}"))?;
+        return send_input("Value.SetCurrentValue", property.set_current_value(v)).await;
     }
     Err(anyhow!(
         "{NO_VALUE_ROUTE}: {label} exposes neither EditableText nor Value"
@@ -11663,8 +11469,17 @@ mod budget_tests {
             || Ok("partial"),
         );
         assert_eq!(result.unwrap(), "partial");
-        // deadline + 500 ms backstop, well under the old 25 s.
         assert!(started.elapsed() < Duration::from_secs(3));
+
+        let sent: Result<()> = bounded_for(
+            Duration::from_millis(100),
+            async {
+                super::admit_mutation("InsertText")?;
+                std::future::pending().await
+            },
+            || panic!("a sent write must not be retried after a timeout"),
+        );
+        assert!(sent.unwrap_err().is::<super::InputMayHaveLanded>());
     }
 }
 

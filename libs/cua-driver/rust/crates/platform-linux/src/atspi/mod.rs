@@ -796,16 +796,6 @@ pub(crate) fn no_such_option(value: &str, options: &[String]) -> anyhow::Error {
     )
 }
 
-/// Insert `text` into a GUI app's editable field via AT-SPI EditableText —
-/// focus-free and toolkit-agnostic, unlike X11 key injection which only reaches
-/// the *focused* toplevel's focused widget. Targets the focused editable element
-/// if the toolkit exposes one, else the first editable element in the tree.
-/// Returns Ok(true) if text was inserted, Ok(false) if the app exposes no
-/// editable element (so the caller can fall back), Err on an AT-SPI failure.
-pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
-    native::insert_text(pid, text)
-}
-
 /// Classify what holds keyboard focus so `type_text` can target the focused
 /// widget (the thing just clicked) instead of the first editable anywhere:
 /// `Some(true)` = focused editable, `Some(false)` = focused non-editable input
@@ -922,7 +912,10 @@ impl TokenElement {
             Err(error) => error,
         };
         // Input that may have landed is never sent again by index.
-        if !self.may_reresolve || input_may_have_landed(&error) {
+        if !self.may_reresolve
+            || input_may_have_landed(&error)
+            || error.is::<native::WriteDeclined>()
+        {
             return Err(error);
         }
         tracing::debug!(
@@ -1410,6 +1403,11 @@ mod token_dispatch_tests {
             .act(sent, |_| panic!("re-sent input that may have landed"))
             .unwrap_err();
         assert!(input_may_have_landed(&error));
+        let declined: Result<()> = token(WindowProof::NotRequired).act(
+            |_| Err(native::WriteDeclined("InsertText").into()),
+            |_| panic!("re-sent a declined write by index"),
+        );
+        assert!(declined.unwrap_err().is::<native::WriteDeclined>());
         // A failure before anything was sent still re-resolves.
         let retried = token(WindowProof::NotRequired).act(gone, |_| Ok("by index".to_owned()));
         assert_eq!(retried.unwrap(), "by index");

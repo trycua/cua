@@ -1454,6 +1454,10 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
         return dispatch_unknown(e.to_string(), sent.0, sent.2, Some(e.to_string()));
     }
     let text = e.to_string();
+    if e.is::<crate::atspi::native::WriteDeclined>() {
+        return ToolResult::error(text)
+            .with_structured(json!({"code":"atspi_declined","effect":"refused"}));
+    }
     if crate::input::is_uinput_unavailable(&e) {
         // The focus-free real-input route exists but this process cannot open
         // /dev/uinput: an honest refusal the operator can act on, not a bare
@@ -2429,18 +2433,8 @@ pub(crate) fn background_virtual_text(
     crate::input::send_virtual_keyboard_text_paced(cursor_id, xid, text, pacing)
 }
 
-pub(crate) fn is_popup_keyboard_grab(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<crate::input::PopupKeyboardGrab>()
-        .is_some()
-}
-
-/// Deliver a background key/chord: prefer the focus-free real-input route
-/// (MPX virtual master keyboard) when the host supports it, otherwise the
-/// legacy synthetic XSendEvent. A uinput permission failure is surfaced as is
-/// (the tool turns it into the refusal + hint); any other MPX failure falls
-/// back to XSendEvent for the toolkits that still accept it, and is reported
-/// as an error for the ones known to drop it.
+/// Choose the virtual master keyboard before dispatch. A delivery failure
+/// on that keyboard cannot be replayed through XSendEvent.
 pub(crate) fn background_key_route(
     cursor_id: &str,
     pid: u32,

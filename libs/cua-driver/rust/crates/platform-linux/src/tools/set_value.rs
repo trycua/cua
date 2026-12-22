@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use async_trait::async_trait;
+use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -127,6 +128,15 @@ impl Tool for SetValueTool {
         )
         .admit();
         let delivery = plan.delivery();
+        let semantic = |result| {
+            crate::interaction::recorded(
+                result,
+                "set_value",
+                &args,
+                ActionTransport::LinuxAtSpiValue,
+                ActualDelivery::Background,
+            )
+        };
         let cursor_id = resolve_cursor_key(&args);
         position_named_session_keyboard_cursor(
             &self.state,
@@ -161,13 +171,16 @@ impl Tool for SetValueTool {
                         .await
                         .ok()
                         .flatten();
-                return set_value_result(
+                return semantic(set_value_result(
                     idx,
                     option.as_deref().unwrap_or(&value),
                     "ax",
                     readback,
                     guard.as_ref(),
-                );
+                ));
+            }
+            Err(error) if crate::atspi::input_may_have_landed(&error) => {
+                return super::impl_::atspi_outcome_unknown(format!("set_value was sent but its result is unknown. Check the value before retrying. {error}"),ActionTransport::LinuxAtSpiValue,delivery,Some(error.to_string()));
             }
             Err(error) if crate::atspi::native::is_no_value_route(&error) => error,
             Err(error) if crate::atspi::native::is_no_such_option(&error) => {
@@ -175,7 +188,7 @@ impl Tool for SetValueTool {
             }
             Err(error) if error.is::<OptionPickSent>() => {
                 let readback = read_back(token).await;
-                return pick_sent_result(idx, &value, "ax", readback, &error);
+                return semantic(pick_sent_result(idx, &value, "ax", readback, &error));
             }
             Err(error) => {
                 return stale_observed_element("set_value", idx, &error)
@@ -218,6 +231,21 @@ impl Tool for SetValueTool {
             ))
             .with_structured(structured);
         }
+        let keys = |result| {
+            crate::interaction::recorded(
+                result,
+                "set_value",
+                &args,
+                if is_combo {
+                    ActionTransport::LinuxAtSpiAction
+                } else if foreground_route {
+                    ActionTransport::LinuxXTest
+                } else {
+                    ActionTransport::LinuxX11MpxUinput
+                },
+                plan.actual(),
+            )
+        };
         let value_for_keys = value.clone();
         let target = token.clone();
         let typed = spawn_blocking_bounded(
@@ -290,7 +318,7 @@ impl Tool for SetValueTool {
                     readback,
                     guard.as_ref(),
                 );
-                with_cleanup_warning(result, warning)
+                keys(with_cleanup_warning(result, warning))
             }
             Ok(Err(error)) if crate::atspi::native::is_no_such_option(&error) => {
                 no_such_option_result(idx, &error)
@@ -302,7 +330,7 @@ impl Tool for SetValueTool {
                     "click_select_mpx"
                 };
                 let readback = read_back(token).await;
-                pick_sent_result(idx, &value, path, readback, &error)
+                keys(pick_sent_result(idx, &value, path, readback, &error))
             }
             Ok(Err(error)) => input_error_result(error),
             Err(error) => ToolResult::error(format!("Task error: {error}")),

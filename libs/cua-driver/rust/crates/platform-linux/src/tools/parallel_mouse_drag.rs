@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::input::delivery::DeliveryMode;
+use crate::interaction::{recorded, Gesture, Planned};
 use async_trait::async_trait;
+use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -86,9 +89,15 @@ async fn parallel_drag_inject(args: &Value) -> ToolResult {
     }
     let n = drags.len();
     match tokio::task::spawn_blocking(move || crate::wayland::inject_parallel_drags(&drags)).await {
-        Ok(Ok(())) => ToolResult::text(format!(
-            "Ran {n} concurrent drags (multi-cursor via cua-compositor)."
-        )),
+        Ok(Ok(())) => recorded(
+            ToolResult::text(format!(
+                "Ran {n} concurrent drags (multi-cursor via cua-compositor)."
+            )),
+            "parallel_mouse_drag",
+            args,
+            ActionTransport::LinuxCuaCompositorInject,
+            ActualDelivery::Background,
+        ),
         Ok(Err(e)) => ToolResult::error(e.to_string()),
         Err(e) => ToolResult::error(format!("Task error: {e}")),
     }
@@ -130,13 +139,14 @@ impl Tool for ParallelMouseDragTool {
     async fn invoke(&self, args: Value) -> ToolResult {
         // Nested cua-compositor: run the drags as concurrent multi-cursor
         // injections (window-local, no X11 MPX/geometry needed).
-        if crate::wayland::is_inject_mode() {
+        let plan = Planned::new(Gesture::Drag, DeliveryMode::BackgroundStrict).admit();
+        if plan.injected() {
             return parallel_drag_inject(&args).await;
         }
         // Native Wayland without the inject socket: MPX/XI2 + uinput master
         // pointers don't exist on Wayland. Surface a typed error instead of
         // silently calling the X11 path that's guaranteed to fail.
-        if crate::session::is_wayland() {
+        if plan.is_native() {
             return ToolResult::error(
                 "parallel_mouse_drag requires the cua-compositor inject socket on Wayland \
                  (set CUA_INJECT_SOCKET to the cua-compositor control socket), \
@@ -331,11 +341,17 @@ impl Tool for ParallelMouseDragTool {
                         },
                     );
                 }
-                ToolResult::text(format!(
-                    "✅ Ran {} MPX drag gesture(s) concurrently.",
-                    drags.len()
-                ))
-                .with_structured(json!({"count": drags.len()}))
+                recorded(
+                    ToolResult::text(format!(
+                        "✅ Ran {} MPX drag gesture(s) concurrently.",
+                        drags.len()
+                    ))
+                    .with_structured(json!({"count": drags.len()})),
+                    "parallel_mouse_drag",
+                    &args,
+                    ActionTransport::LinuxX11MpxUinput,
+                    ActualDelivery::Background,
+                )
             }
             Ok(Err(e)) => {
                 for (session, _) in &drags {

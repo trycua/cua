@@ -37,9 +37,7 @@ use super::{
     launch_app::LaunchAppTool,
     list_apps::ListAppsTool,
     list_windows::ListWindowsTool,
-    mouse_button_down::MouseButtonDownTool,
-    mouse_button_up::MouseButtonUpTool,
-    mouse_drag::MouseDragTool,
+    mouse_drag::{MouseButtonDownTool, MouseButtonUpTool, MouseDragTool, MouseHoldState},
     move_cursor::MoveCursorTool,
     parallel_mouse_drag::ParallelMouseDragTool,
     press_key::{KeyKind, KeyTool},
@@ -417,17 +415,6 @@ pub struct ToolState {
     pub capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
     pub mouse_hold: std::sync::Mutex<std::collections::HashMap<String, MouseHoldState>>,
     pub config: Arc<RwLock<DriverConfig>>,
-}
-
-impl ToolState {}
-
-#[derive(Clone, Debug)]
-pub struct MouseHoldState {
-    pub pid: u32,
-    pub xid: u64,
-    pub button: u8,
-    pub x: f64,
-    pub y: f64,
 }
 
 impl ToolState {
@@ -1158,6 +1145,7 @@ async fn a_cancelled_x11_press_is_recorded_before_the_next_call_on_its_cursor() 
     use cua_driver_core::tool::DesktopCall;
     let state = ToolState::new();
     let hold = |xid| MouseHoldState {
+        source: super::mouse_drag::HeldPointer::X11(1),
         pid: 1,
         xid,
         button: 1,
@@ -3960,6 +3948,7 @@ fn session_end_releases_only_its_hold_before_discarding_state() {
     let state = ToolState::new();
     let session_id = "ending-session";
     let hold = MouseHoldState {
+        source: super::mouse_drag::HeldPointer::X11(1),
         pid: 42,
         xid: 7,
         button: 1,
@@ -3967,6 +3956,7 @@ fn session_end_releases_only_its_hold_before_discarding_state() {
         y: 20.0,
     };
     let other_hold = MouseHoldState {
+        source: super::mouse_drag::HeldPointer::X11(1),
         pid: 43,
         xid: 8,
         button: 3,
@@ -4003,6 +3993,7 @@ fn failed_session_end_release_remains_retryable_and_bounded() {
     let state = ToolState::new();
     let session_id = "failed-release-session";
     let hold = MouseHoldState {
+        source: super::mouse_drag::HeldPointer::X11(1),
         pid: 42,
         xid: 7,
         button: 1,
@@ -5251,24 +5242,13 @@ pub fn build_registry_with_provider(
         cua_driver_core::session::register_scoped_fallible_session_end_hook(
             "linux_input",
             move |session_id| {
-                if crate::session::is_wayland() {
-                    release_mouse_hold_for_session(
-                        &state_for_session_end,
-                        session_id,
-                        |cursor_id, held| {
-                            crate::wayland::persistent_vptr::release_at_session_end(
-                                cursor_id,
-                                held.button,
-                            )
-                        },
-                    )?;
-                    // A press the tool never recorded (its recording failed
-                    // and its release was not confirmed) is released too.
-                    crate::wayland::persistent_vptr::release_unrecorded_at_session_end(session_id)
-                        .map_err(|error| error.to_string())?;
-                } else {
-                    clear_mouse_hold_after_release(&state_for_session_end, session_id);
-                }
+                release_mouse_hold_for_session(
+                    &state_for_session_end,
+                    session_id,
+                    |cursor, held| held.release_for_session(cursor),
+                )?;
+                crate::wayland::persistent_vptr::release_unrecorded(session_id)
+                    .map_err(|error| error.to_string())?;
 
                 state_for_session_end
                     .snapshots

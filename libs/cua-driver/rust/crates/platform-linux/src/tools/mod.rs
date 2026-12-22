@@ -45,10 +45,6 @@ mod list_apps;
 #[cfg(target_os = "linux")]
 mod list_windows;
 #[cfg(target_os = "linux")]
-mod mouse_button_down;
-#[cfg(target_os = "linux")]
-mod mouse_button_up;
-#[cfg(target_os = "linux")]
 mod mouse_drag;
 #[cfg(target_os = "linux")]
 mod move_cursor;

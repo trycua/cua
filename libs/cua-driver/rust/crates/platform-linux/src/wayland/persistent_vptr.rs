@@ -771,31 +771,15 @@ fn release_on(tx: &Sender<Cmd>, cursor_id: &str, button: u8) -> anyhow::Result<(
     })
 }
 
-/// Release whatever `cursor_id` still holds although the tool has no record
-/// of it: a press whose recording failed and whose release niri did not
-/// confirm. Returns whether the cursor held anything.
-pub fn release_unrecorded(cursor_id: &str) -> anyhow::Result<bool> {
-    release_unrecorded_on(tx(), cursor_id)
-}
-
-fn release_unrecorded_on(tx: &Sender<Cmd>, cursor_id: &str) -> anyhow::Result<bool> {
-    request(tx, |reply| Cmd::ReleaseUnrecorded {
-        cursor_id: cursor_id.to_string(),
-        reply,
-    })
-}
-
 /// How long session cleanup waits for the owner thread to take and answer
 /// its release: two bounded round trips (the release and the device's
 /// destroy). Another cursor's command can keep the thread longer; the hook
 /// then fails and is retried.
 const SESSION_END_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// [`release_unrecorded`] for session cleanup. A cursor the owner holds
-/// nothing for and has no press queued for, as for most sessions, is
-/// answered without waiting on the owner thread; otherwise the wait is
-/// bounded by [`SESSION_END_WAIT`].
-pub fn release_unrecorded_at_session_end(cursor_id: &str) -> anyhow::Result<bool> {
+/// Release a press whose recording and cleanup both failed. An idle cursor
+/// never waits for a different cursor's owner thread.
+pub fn release_unrecorded(cursor_id: &str) -> anyhow::Result<bool> {
     release_unrecorded_within(held_cursors(), tx, cursor_id, SESSION_END_WAIT)
 }
 
@@ -1098,10 +1082,11 @@ mod tests {
         let release_fails = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let (tx, sent) = owner_with(false, release_fails.clone());
         let _bound = crate::input::action::bind(Action::new(std::time::Duration::from_secs(60)));
+        let held = HeldCursors::default();
         let pressed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             press_on(
                 &tx,
-                &HeldCursors::default(),
+                &held,
                 "drag",
                 1,
                 Aimed::fixture((10, 10), None),
@@ -1114,9 +1099,9 @@ mod tests {
         // niri answers again: mouse_button_up or session cleanup finds the
         // press that nobody recorded and releases it.
         release_fails.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(release_unrecorded_on(&tx, "drag").unwrap());
+        assert!(release_unrecorded_within(&held, || &tx, "drag", SESSION_END_WAIT).unwrap());
         assert_eq!(*sent.lock().unwrap(), ["press", "release", "release"]);
-        assert!(!release_unrecorded_on(&tx, "drag").unwrap());
+        assert!(!release_unrecorded_within(&held, || &tx, "drag", SESSION_END_WAIT).unwrap());
     }
 
     #[test]

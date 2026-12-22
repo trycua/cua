@@ -2585,9 +2585,16 @@ fn os_version() -> String {
         .arg("-productVersion")
         .output();
     #[cfg(target_os = "windows")]
-    let command = std::process::Command::new("cmd")
-        .args(["/c", "ver"])
-        .output();
+    let command = {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/c", "ver"]);
+        // Detached telemetry workers run under DETACHED_PROCESS with no console;
+        // without CREATE_NO_WINDOW, `cmd /c ver` allocates and flashes a window.
+        cua_driver_core::process::ManagedChild::builder()
+            .no_window()
+            .configure(&mut command);
+        command.output()
+    };
     #[cfg(target_os = "linux")]
     {
         std::fs::read_to_string("/etc/os-release")

@@ -963,19 +963,18 @@ mod tests {
 
     #[test]
     fn detached_spawn_with_env_sets_the_child_env_only() {
-        let dir = std::env::temp_dir().join(format!("cua-detached-env-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let out = dir.join("env.txt");
-        let _ = std::fs::remove_file(&out);
-        let script = format!(
-            "printf '%s|%s' \"$CUA_DETACHED_ENV_TEST\" \"$HOME\" > '{}'",
-            out.display()
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("env.txt");
         ManagedChild::builder()
             .detached()
             .spawn_with_env(
                 "/bin/sh",
-                ["-c", script.as_str()],
+                [
+                    OsStr::new("-c"),
+                    OsStr::new("printf '%s|%s' \"$CUA_DETACHED_ENV_TEST\" \"$HOME\" > \"$1\""),
+                    OsStr::new("sh"),
+                    out.as_os_str(),
+                ],
                 [("CUA_DETACHED_ENV_TEST", "child-only")],
             )
             .expect("spawn detached sh");
@@ -989,7 +988,6 @@ mod tests {
             assert!(Instant::now() < deadline, "detached child never wrote env");
             std::thread::sleep(Duration::from_millis(20));
         };
-        let _ = std::fs::remove_dir_all(&dir);
         let home = std::env::var("HOME").unwrap_or_default();
         assert_eq!(observed, format!("child-only|{home}"));
         assert!(std::env::var_os("CUA_DETACHED_ENV_TEST").is_none());

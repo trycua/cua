@@ -38,6 +38,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import hyprland_session as hs  # noqa: E402
 
+import desktop_runtime as desktop  # noqa: E402
+
 v2, cdb_fairness, summarize_sentinel = hs.v2, hs.cdb_fairness, hs.summarize_sentinel
 BENCH = hs.BENCH
 LAB_TASKS = ("MB-09", "MB-10", "MB-11", "IR-01", "IR-02", "IR-03", "IR-04")
@@ -190,6 +192,8 @@ class LinuxCdbTask:
         "gnucash",
         "chrome",
         "google-chrome",
+        "chromium",
+        "chromium-browse",
     )
 
     def __init__(self, spec: dict[str, Any], artifacts: Path, seed: int | None = None) -> None:
@@ -205,6 +209,7 @@ class LinuxCdbTask:
         )
         self.procs: list[tuple[dict[str, Any], subprocess.Popen]] = []
         self.windows: dict[str, int] = {}
+        self.browser: dict[str, Any] | None = None
         self.log: list[str] = []
 
     def values(self, **extra: str) -> dict[str, str]:
@@ -294,6 +299,16 @@ class LinuxCdbTask:
             cwd = self.sub(app["cwd"]) if app.get("cwd") else str(self.bundle)
             Path(cwd).mkdir(parents=True, exist_ok=True)
             argv = [self.sub(p) for p in app["command"]]
+            if app.get("kind") == "browser":
+                argv = desktop.linux_browser_argv(argv, path=env.get("PATH"))
+                if argv:
+                    facts = desktop.linux_browser_facts(
+                        argv[0], path=env.get("PATH"), allow_env=False
+                    )
+                    if facts is not None:
+                        self.browser = facts
+            elif app.get("kind") == "electron" and desktop.is_linux_electron(argv):
+                argv = desktop.with_linux_password_store(argv, append=True)
             for p in argv:  # runtime dirs named in the arguments (GnuCash --logto)
                 if p.startswith("--logto="):
                     Path(p.split("=", 1)[1]).parent.mkdir(parents=True, exist_ok=True)
@@ -308,7 +323,7 @@ class LinuxCdbTask:
                 start_new_session=True,
             )
             self.procs.append((app, proc))
-            ready = (app.get("ready") or {}).get("url")
+            ready = (app.get("ready") or {}).get("url") or (app.get("ready") or {}).get("http")
             if ready:
                 self._wait_http(self.sub(ready), float(app["ready"].get("timeout_seconds", 20)))
             self.log.append(f"started {app['id']} pid={proc.pid}")
@@ -344,9 +359,20 @@ class LinuxCdbTask:
                         break
             time.sleep(0.5)
         if pending:
+            proc_by_id = {a["id"]: p for a, p in self.procs}
+            status = []
+            for a in pending:
+                proc = proc_by_id.get(a["id"])
+                if proc is None:
+                    state = "not-started"
+                elif proc.poll() is None:
+                    state = f"pid={proc.pid} alive"
+                else:
+                    state = f"pid={proc.pid} exited rc={proc.returncode}"
+                status.append(f"{a['id']} ({state})")
             raise RuntimeError(
                 "windows did not appear: "
-                + ", ".join(a["id"] for a in pending)
+                + ", ".join(status)
                 + f" (visible: {[X.title(w) for w in X.visible()][:20]})"
             )
         time.sleep(1.5)
@@ -584,6 +610,8 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
                 return row
             finally:
                 row["setup_log"] = list(cdb.log)
+                if cdb.browser is not None:
+                    row["browser"] = cdb.browser
             first_window = next(iter(cdb.windows.values()), None)
         else:
             lab = subprocess.Popen(

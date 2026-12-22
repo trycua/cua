@@ -350,6 +350,18 @@ check(
     and after["dropped"] > st["dropped"],
     (released, centre("X"), st, after),
 )
+# KWin draws A's title bar, so its 500x400 surface starts below that.
+w = win("A")
+surface = w["surface"]
+check(
+    "18 GetWindows places A's surface inside its frame",
+    (surface["w"], surface["h"]) == (500, 400)
+    and surface["x"] >= w["x"]
+    and surface["y"] > w["y"]
+    and surface["x"] + 500 <= w["x"] + w["w"]
+    and surface["y"] + 400 <= w["y"] + w["h"],
+    (w, surface),
+)
 print("gate suite", sum(results), "/", len(results))
 if not all(results):
     sys.exit(1)

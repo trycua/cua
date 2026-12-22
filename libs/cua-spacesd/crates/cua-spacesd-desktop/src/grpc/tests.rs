@@ -1868,7 +1868,10 @@ async fn clipboard_generation_tracks_a_guest_copy_before_the_first_read() {
                 ..Default::default()
             },
             _ => ClipboardData {
-                files: vec![format!("/tmp/{value}")],
+                files: vec![std::env::temp_dir()
+                    .join(value)
+                    .to_string_lossy()
+                    .into_owned()],
                 ..Default::default()
             },
         };

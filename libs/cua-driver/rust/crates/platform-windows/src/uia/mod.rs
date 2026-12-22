@@ -363,12 +363,16 @@ pub(crate) fn walk_window_state(
     unsafe { walk_tree_unsafe(hwnd, query, max_depth, budget, Some(pid)) }
 }
 
-/// Join this thread to the MTA unless COM is already up on it. The init is
-/// never paired with `CoUninitialize`: retained element pointers in the walk
-/// result outlive the call. `RPC_E_CHANGED_MODE` means the thread is already
-/// an STA, where UIA works and the init took no reference to release.
+/// Join this thread to the MTA unless COM is already up on it, and pin the
+/// process-wide MTA so direct `uia::*` callers stay protected when worker
+/// threads retire. The init is never paired with `CoUninitialize`: retained
+/// element pointers in the walk result outlive the call. `RPC_E_CHANGED_MODE`
+/// means the thread is already an STA, where UIA works and the init took no
+/// reference to release.
 unsafe fn ensure_com() -> Result<(), String> {
-    com_init_result(CoInitializeEx(None, COINIT_MULTITHREADED))
+    com_init_result(CoInitializeEx(None, COINIT_MULTITHREADED))?;
+    crate::pin_mta_or_warn();
+    Ok(())
 }
 
 fn com_init_result(hr: HRESULT) -> Result<(), String> {

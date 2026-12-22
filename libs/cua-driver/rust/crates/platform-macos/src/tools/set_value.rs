@@ -1940,12 +1940,13 @@ pub(super) fn popup_menu_is_open(popup: AXUIElementRef) -> bool {
 
 /// Close a menu this call opened, without choosing anything. `AXCancel` is
 /// enough for AppKit; Chromium's menu ignores it, so fall back to Escape sent
-/// to the app (the open menu is what receives it). A double Escape holds that
-/// key back unless `opened_here`: this call pressed the menu open.
+/// to the app (the open menu is what receives it). A double Escape holds both
+/// back unless `opened_here`: this call pressed the menu open.
 fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32, opened_here: bool) {
+    let may_close = || opened_here || Dispatch::current().check_abort().is_ok();
     for child in unsafe { copy_children(popup) } {
         let role = unsafe { copy_string_attr(child, "AXRole") }.unwrap_or_default();
-        if role == "AXMenu" {
+        if role == "AXMenu" && may_close() {
             let _ = unsafe { perform_action(child, "AXCancel") };
         }
         unsafe { CFRelease(child as _) };
@@ -2542,6 +2543,8 @@ fn select_popup_option(
     let mut options = popup_options(element);
     let mut opened_menu = false;
     let mut press_thread = None;
+    // Set once the opening press is really sent, not merely planned.
+    let pressed_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     if matching_option(&option_pairs(&options), value).is_none() {
         // Safari/WebKit: no AX children while the popup is closed. Set the
@@ -2612,6 +2615,7 @@ fn select_popup_option(
         if !already_open {
             let popup_address = element as usize;
             let call = Dispatch::current();
+            let sent = pressed_open.clone();
             press_thread = Some(std::thread::spawn(move || unsafe {
                 let popup = popup_address as AXUIElementRef;
                 crate::ax::bindings::AXUIElementSetMessagingTimeout(
@@ -2619,6 +2623,7 @@ fn select_popup_option(
                     POPUP_PRESS_TIMEOUT_SECONDS,
                 );
                 if call.check_abort().is_ok() {
+                    sent.store(true, std::sync::atomic::Ordering::Release);
                     let _ = perform_action(popup, "AXPress");
                 }
                 crate::ax::bindings::AXUIElementSetMessagingTimeout(popup, 0.0);
@@ -2653,7 +2658,11 @@ fn select_popup_option(
             std::thread::sleep(POPUP_POLL_INTERVAL);
         }
         if options.is_empty() {
-            dismiss_popup_menu(element, pid, press_thread.is_some());
+            dismiss_popup_menu(
+                element,
+                pid,
+                pressed_open.load(std::sync::atomic::Ordering::Acquire),
+            );
             if let Some(press) = press_thread.take() {
                 let _ = press.join();
             }
@@ -2691,7 +2700,11 @@ fn select_popup_option(
                 )))
             } else {
                 if opened_menu {
-                    dismiss_popup_menu(element, pid, press_thread.is_some());
+                    dismiss_popup_menu(
+                        element,
+                        pid,
+                        pressed_open.load(std::sync::atomic::Ordering::Acquire),
+                    );
                 }
                 Err(stopped.unwrap_or_else(|| {
                     anyhow::anyhow!("AXPress on menu item failed with error {err}")
@@ -2700,7 +2713,11 @@ fn select_popup_option(
         }
         None => {
             if opened_menu {
-                dismiss_popup_menu(element, pid, press_thread.is_some());
+                dismiss_popup_menu(
+                    element,
+                    pid,
+                    pressed_open.load(std::sync::atomic::Ordering::Acquire),
+                );
             }
             Err(anyhow::anyhow!(
                 "No option matching '{value}' in AXPopUpButton [{element_index}] \

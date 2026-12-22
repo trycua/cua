@@ -1871,7 +1871,7 @@ fn with_activation(
             // must explicitly make and raise the prior window key again.
             if status == 0 && prior.id != 0 && previous_pid == pid {
                 make_exact_window_key(previous_pid, prior.id as u32);
-                crate::ax::bindings::raise_exact_window_of_pid(previous_pid, prior.id as u32);
+                crate::ax::bindings::give_exact_window_back(previous_pid, prior.id as u32);
             }
             let restored = status == 0 && {
                 let end = Instant::now() + Duration::from_millis(250);

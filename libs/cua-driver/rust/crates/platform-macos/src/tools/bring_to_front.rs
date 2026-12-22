@@ -386,6 +386,19 @@ fn wait_for_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     }
 }
 
+/// Whether the person has not stopped the call; checked before each request,
+/// because the lookups and requests in between can block.
+fn may_activate() -> bool {
+    Dispatch::current().check_abort().is_ok()
+}
+
+/// The refusal once the person stopped the call before anything was sent.
+fn refuse_if_stopped() -> Result<(), ToolResult> {
+    Dispatch::current()
+        .check_abort()
+        .map_err(|stopped| ToolResult::error(format!("bring_to_front: {stopped}")))
+}
+
 /// Activate `pid` and make `window_id` its key window exactly as
 /// `bring_to_front` does (SkyLight process front, exact make-key, Cocoa
 /// activation, AX raise), then wait for the exact postcondition. Blocking.
@@ -394,17 +407,23 @@ fn wait_for_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
 /// make the app active for AppKit, so a window the typing opens (Chrome's
 /// omnibox suggestions) hands the front back to the previous app mid-string.
 pub(crate) fn activate_exact_window_blocking(pid: i32, window_id: u32) -> bool {
-    if Dispatch::current().check_abort().is_err() {
-        return false;
-    }
     let Ok(app) = running_application(pid) else {
         return false;
     };
-    crate::input::skylight::set_front_process_persistently(pid, window_id);
-    crate::input::skylight::make_exact_window_key(pid, window_id);
-    unsafe {
-        app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
-    };
+    if may_activate() {
+        crate::input::skylight::set_front_process_persistently(pid, window_id);
+    }
+    if may_activate() {
+        crate::input::skylight::make_exact_window_key(pid, window_id);
+    }
+    if may_activate() {
+        unsafe {
+            app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
+        };
+    }
+    if !may_activate() {
+        return false;
+    }
     raise_exact_window_of_pid(pid, window_id);
     wait_for_exact_window(pid, window_id).exact_postcondition(pid, window_id)
 }
@@ -539,9 +558,6 @@ impl Tool for BringToFrontTool {
         let lease = DesktopLease::current();
         spawn_blocking_unleased(move || {
             let _lease = lease;
-            if let Err(stopped) = Dispatch::current().check_abort() {
-                return ToolResult::error(format!("bring_to_front: {stopped}"));
-            }
             Self::activate_blocking(pid, window_id)
         })
         .await
@@ -605,10 +621,12 @@ impl BringToFrontTool {
                 window_id,
                 || observe_exact_window(pid, window_id),
                 || {
-                    let native_key_requested =
-                        crate::input::skylight::make_exact_window_key(pid, window_id);
-                    let cocoa_accepted =
-                        unsafe { app.activateWithOptions(NSApplicationActivationOptions::empty()) };
+                    let native_key_requested = may_activate()
+                        && crate::input::skylight::make_exact_window_key(pid, window_id);
+                    let cocoa_accepted = may_activate()
+                        && unsafe {
+                            app.activateWithOptions(NSApplicationActivationOptions::empty())
+                        };
                     native_key_requested || cocoa_accepted
                 },
             ) {
@@ -621,15 +639,19 @@ impl BringToFrontTool {
             // native-key. Pair both with public Cocoa activation and re-assert
             // only the exact AX window below; the three independent
             // postconditions remain authoritative over every request receipt.
+            if let Err(stopped) = refuse_if_stopped() {
+                return stopped;
+            }
             let skylight_process_accepted =
                 crate::input::skylight::set_front_process_persistently(pid, window_id);
             let skylight_exact_accepted =
-                crate::input::skylight::make_exact_window_key(pid, window_id);
-            let cocoa_accepted = unsafe {
-                app.activateWithOptions(
-                    NSApplicationActivationOptions::NSApplicationActivateAllWindows,
-                )
-            };
+                may_activate() && crate::input::skylight::make_exact_window_key(pid, window_id);
+            let cocoa_accepted = may_activate()
+                && unsafe {
+                    app.activateWithOptions(
+                        NSApplicationActivationOptions::NSApplicationActivateAllWindows,
+                    )
+                };
             let ax_window_requested = raise_exact_window_of_pid(pid, window_id);
             let path = match (
                 skylight_process_accepted,
@@ -661,6 +683,9 @@ impl BringToFrontTool {
             );
         }
 
+        if let Err(stopped) = refuse_if_stopped() {
+            return stopped;
+        }
         let request_accepted = unsafe {
             app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
         };

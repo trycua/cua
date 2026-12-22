@@ -2024,7 +2024,10 @@ fn type_text_in_key_window(
                         if let Some(element) = remembered {
                             let refocused =
                                 crate::input::ax_actions::focus_element(element as usize);
-                            if let (Ok(()), Some(selection)) = (refocused, selection) {
+                            let may_select = refocused
+                                .and_then(|()| Dispatch::current().check_abort())
+                                .is_ok();
+                            if let (true, Some(selection)) = (may_select, selection) {
                                 unsafe { set_raw_attr(element, SELECTED_RANGE, selection) };
                             }
                         }

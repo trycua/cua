@@ -625,14 +625,26 @@ fn raise_focused_window_of_pid_here(pid: i32, proceed: &dyn Fn() -> bool) -> boo
 /// process is addressed.
 ///
 /// When `pid` is this process, the raise runs on the AppKit main queue.
+/// Nothing more is sent once the person stopped the agent.
 pub fn raise_exact_window_of_pid(pid: i32, window_id: u32) -> bool {
+    // The main queue does not carry the call, so take what stops it along.
+    let call = cua_driver_core::desktop_state::Dispatch::current();
     super::main_thread::run_ax_mutation(pid, OWN_WINDOW_RAISE_TIMEOUT, move || {
-        raise_exact_window_of_pid_here(pid, window_id)
+        raise_exact_window_of_pid_here(pid, window_id, || call.check_abort().is_ok())
     })
     .unwrap_or(false)
 }
 
-fn raise_exact_window_of_pid_here(pid: i32, window_id: u32) -> bool {
+/// [`raise_exact_window_of_pid`] for the window that had focus before the
+/// driver took it. This is cleanup, so a double Escape does not hold it back.
+pub fn give_exact_window_back(pid: i32, window_id: u32) -> bool {
+    super::main_thread::run_ax_mutation(pid, OWN_WINDOW_RAISE_TIMEOUT, move || {
+        raise_exact_window_of_pid_here(pid, window_id, || true)
+    })
+    .unwrap_or(false)
+}
+
+fn raise_exact_window_of_pid_here(pid: i32, window_id: u32, proceed: impl Fn() -> bool) -> bool {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -650,9 +662,9 @@ fn raise_exact_window_of_pid_here(pid: i32, window_id: u32) -> bool {
         let Some(target) = target else {
             return false;
         };
-        let raised = perform_action(target, "AXRaise") == kAXErrorSuccess;
-        let main = set_bool_attr_true(target, "AXMain") == kAXErrorSuccess;
-        let focused = set_bool_attr_true(target, "AXFocused") == kAXErrorSuccess;
+        let raised = proceed() && perform_action(target, "AXRaise") == kAXErrorSuccess;
+        let main = proceed() && set_bool_attr_true(target, "AXMain") == kAXErrorSuccess;
+        let focused = proceed() && set_bool_attr_true(target, "AXFocused") == kAXErrorSuccess;
         CFRelease(target as CFTypeRef);
         raised || main || focused
     }

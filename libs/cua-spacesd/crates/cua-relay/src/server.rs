@@ -21,7 +21,7 @@
 //!   [`crate::assertion`]). The machine directory API lives in
 //!   [`crate::api`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -66,6 +66,91 @@ const PRESENCE_LINGER: Duration = Duration::from_secs(30);
 pub const DEFAULT_AUDIT_RETENTION_DAYS: u64 = 400;
 /// Default for [`RelayConfig::mesh_endpoint_retention_days`].
 pub const DEFAULT_MESH_ENDPOINT_RETENTION_DAYS: u64 = 7;
+
+/// Exact browser origins allowed by `CUA_RELAY_CORS_ORIGINS`. Empty: none.
+///
+/// Wildcards (`*`), opaque `null` origins, userinfo, paths, queries and
+/// fragments are rejected at parse time. `Access-Control-Allow-Credentials` is
+/// never emitted (clients authenticate with headers, never cookies).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CorsOrigins(BTreeMap<String, HeaderValue>);
+
+impl CorsOrigins {
+    /// Parses a comma-separated list of exact `http://` or `https://` origins
+    /// (empty entries are skipped).
+    pub fn parse(list: &str) -> Result<Self, String> {
+        let mut origins = BTreeMap::new();
+        for raw in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (canonical, value) = parse_cors_origin(raw)?;
+            origins.insert(canonical, value);
+        }
+        Ok(Self(origins))
+    }
+
+    /// True when no origins are configured (CORS headers are not emitted).
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Number of configured origins.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether `origin` is an exact match for a configured origin.
+    pub fn contains(&self, origin: &str) -> bool {
+        self.0.contains_key(origin)
+    }
+
+    fn get(&self, origin: &str) -> Option<&HeaderValue> {
+        self.0.get(origin)
+    }
+}
+
+fn parse_cors_origin(raw: &str) -> Result<(String, HeaderValue), String> {
+    if raw.contains('*') {
+        return Err(format!(
+            "`{raw}`: wildcards are not allowed; list exact origins"
+        ));
+    }
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(format!(
+            "`{raw}`: origin must not contain whitespace or control characters"
+        ));
+    }
+    let (scheme, rest) = raw
+        .split_once("://")
+        .ok_or_else(|| format!("`{raw}`: origin must be an http:// or https:// URL"))?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(format!("`{raw}`: scheme must be `http` or `https`"));
+    }
+    if rest.is_empty() || rest.ends_with(':') || rest.contains(['/', '\\', '?', '#', '@']) {
+        return Err(format!(
+            "`{raw}`: origin must contain only scheme, host and optional port"
+        ));
+    }
+    let parsed = url::Url::parse(raw).map_err(|e| format!("`{raw}`: invalid origin: {e}"))?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(format!(
+            "`{raw}`: origin must contain only scheme, host and optional port"
+        ));
+    }
+    let canonical = parsed.origin().ascii_serialization();
+    if canonical == "null" {
+        return Err(format!("`{raw}`: opaque origins are not allowed"));
+    }
+    let value = HeaderValue::from_str(&canonical)
+        .map_err(|e| format!("`{raw}`: invalid header value: {e}"))?;
+    Ok((canonical, value))
+}
 
 /// Relay configuration.
 #[derive(Debug, Clone)]
@@ -183,6 +268,10 @@ pub struct RelayConfig {
     /// Reverse proxies whose `X-Forwarded-For` is believed. Empty: never,
     /// the socket peer is the client address.
     pub trusted_proxies: crate::proxies::TrustedProxies,
+    /// Exact browser origins allowed for cross-origin API and Cua Live
+    /// companion requests (`CUA_RELAY_CORS_ORIGINS`). Empty: no CORS headers
+    /// are emitted.
+    pub cors_origins: CorsOrigins,
 }
 
 impl Default for RelayConfig {
@@ -235,6 +324,7 @@ impl Default for RelayConfig {
             audit_retention_days: DEFAULT_AUDIT_RETENTION_DAYS,
             mesh_endpoint_retention_days: DEFAULT_MESH_ENDPOINT_RETENTION_DAYS,
             trusted_proxies: crate::proxies::TrustedProxies::default(),
+            cors_origins: CorsOrigins::default(),
         }
     }
 }
@@ -302,10 +392,18 @@ impl Machine {
         self.clients.lock().expect("clients").clear();
     }
 
-    /// Cuts the streams of account user `user` only, and drops it from
-    /// presence (CUA-1417: a revoke must not cut anyone else).
+    /// Cuts the streams of account user `user` (including its phones) only,
+    /// and drops it from presence (CUA-1417: a revoke must not cut anyone else).
     pub(crate) fn cut_user(&self, user: &str) {
-        if let Some(token) = self.user_cuts.lock().expect("user cuts").remove(user) {
+        let phone_key = format!("{PHONE_CUT_PREFIX}{user}");
+        let (user_token, phone_token) = {
+            let mut cuts = self.user_cuts.lock().expect("user cuts");
+            (cuts.remove(user), cuts.remove(&phone_key))
+        };
+        if let Some(token) = user_token {
+            token.cancel();
+        }
+        if let Some(token) = phone_token {
             token.cancel();
         }
         self.clients.lock().expect("clients").remove(user);
@@ -326,18 +424,19 @@ impl Machine {
         let Some(user) = user else {
             return all.clone();
         };
-        // A phone's streams hang from their own token, so they can be cut without the
-        // account's computers' streams.
-        let key = if phone {
-            format!("{PHONE_CUT_PREFIX}{user}")
-        } else {
-            user.to_owned()
-        };
-        self.user_cuts
-            .lock()
-            .expect("user cuts")
-            .entry(key)
+        let mut cuts = self.user_cuts.lock().expect("user cuts");
+        let account = cuts
+            .entry(user.to_owned())
             .or_insert_with(|| all.child_token())
+            .clone();
+        if !phone {
+            return account;
+        }
+        // A phone's streams hang from a child of the account's token, so they
+        // can be cut without the account's computers' streams while cutting
+        // the account terminates both.
+        cuts.entry(format!("{PHONE_CUT_PREFIX}{user}"))
+            .or_insert_with(|| account.child_token())
             .clone()
     }
 
@@ -708,6 +807,7 @@ impl Relay {
                 Router::new()
             })
             .fallback(proxy)
+            .layer(axum::middleware::from_fn_with_state(self.clone(), cors))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 share_hosts,
@@ -910,13 +1010,15 @@ impl Relay {
     ) -> bool {
         use crate::grants::rank;
         // A ticket dies with the device whose call minted it: a revoked, lost
-        // or expired device (a stolen phone) takes its tickets with it. With
-        // phone support on; machines that predate it mint none.
-        if self.config.push.is_some() {
-            if let Some(device) = &ticket.device {
-                if !self.devices.is_enrolled(device) {
-                    return false;
-                }
+        // or expired device (a stolen phone) takes its tickets with it, and a
+        // phone's ticket is refused whenever phone support is off (including
+        // when push is disabled). Machines that predate device binding mint none.
+        if let Some(device) = &ticket.device {
+            if !self.devices.is_enrolled(device)
+                || (!self.config.push.as_ref().is_some_and(|p| p.phones())
+                    && self.devices.is_phone(device))
+            {
+                return false;
             }
         }
         if ticket.user.is_empty() {
@@ -2059,6 +2161,179 @@ async fn count_connections(
     response
 }
 
+/// Request headers permitted on pinned-CORS routes: account bearer tokens,
+/// the enrolled device session token, and request content type.
+const CORS_ALLOW_HEADERS: &str =
+    "authorization, x-cua-relay-authorization, x-cua-device-session, content-type";
+const CORS_MAX_AGE: &str = "600";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CorsRoute {
+    Info,
+    Machines,
+    Devices,
+    Push,
+    LiveCompanion,
+}
+
+impl CorsRoute {
+    fn allow_methods(self) -> &'static str {
+        match self {
+            Self::Info => "GET, OPTIONS",
+            Self::Machines | Self::Devices => "GET, POST, PATCH, DELETE, OPTIONS",
+            Self::Push => "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+            Self::LiveCompanion => "POST, OPTIONS",
+        }
+    }
+}
+
+fn cors_route(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Option<CorsRoute> {
+    let on_host_subdomain = headers.get_all(header::HOST).iter().any(|h| {
+        h.to_str()
+            .ok()
+            .is_some_and(|host| relay.host_label(host).is_some())
+    }) || uri
+        .authority()
+        .is_some_and(|a| relay.host_label(a.as_str()).is_some());
+    if !on_host_subdomain {
+        let path = uri.path();
+        if path == "/v1/info" {
+            return Some(CorsRoute::Info);
+        }
+        if path == "/v1/machines" || path.starts_with("/v1/machines/") {
+            return Some(CorsRoute::Machines);
+        }
+        if path == "/v1/devices" || path.starts_with("/v1/devices/") {
+            return Some(CorsRoute::Devices);
+        }
+        if path == "/v1/push" || path.starts_with("/v1/push/") {
+            return Some(CorsRoute::Push);
+        }
+    }
+    let routed = route_ex(relay, uri, headers)?;
+    if routed.share.is_some() {
+        return None;
+    }
+    let forwarded_path = routed
+        .forwarded
+        .split('?')
+        .next()
+        .unwrap_or(&routed.forwarded);
+    crate::phone::LIVE_COMPANION_METHODS
+        .contains(&forwarded_path)
+        .then_some(CorsRoute::LiveCompanion)
+}
+
+fn matched_origin<'a>(origins: &'a CorsOrigins, headers: &HeaderMap) -> Option<&'a HeaderValue> {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let raw = match (values.next(), values.next()) {
+        (Some(v), None) => v.to_str().ok()?,
+        _ => return None,
+    };
+    origins.get(raw)
+}
+
+fn ensure_vary_origin(headers: &mut HeaderMap) {
+    let mut parts = Vec::new();
+    let mut has_origin = false;
+    for value in headers.get_all(header::VARY) {
+        let Ok(s) = value.to_str() else { continue };
+        for item in s.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+            if item == "*" || item.eq_ignore_ascii_case("origin") {
+                has_origin = true;
+            }
+            parts.push(item.to_owned());
+        }
+    }
+    if has_origin {
+        return;
+    }
+    if parts.is_empty() {
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    } else {
+        parts.push("Origin".to_owned());
+        if let Ok(v) = HeaderValue::from_str(&parts.join(", ")) {
+            headers.insert(header::VARY, v);
+        }
+    }
+}
+
+/// Strict pinned CORS for the API and Cua Live companion routes when
+/// `CUA_RELAY_CORS_ORIGINS` is configured. Unset: passes through untouched.
+///
+/// Runs inside [`share_hosts`] so share origins bypass it, and never emits
+/// `Access-Control-Allow-Credentials` or wildcards. Preflights on machine
+/// routes never look up the machine id, avoiding enumeration.
+async fn cors(
+    State(relay): State<Relay>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if relay.config.cors_origins.is_empty() {
+        return next.run(request).await;
+    }
+    let Some(route) = cors_route(&relay, request.uri(), request.headers()) else {
+        return next.run(request).await;
+    };
+    let has_origin = request.headers().contains_key(header::ORIGIN);
+    let allowed = matched_origin(&relay.config.cors_origins, request.headers()).cloned();
+    if *request.method() == http::Method::OPTIONS && has_origin {
+        let status = if allowed.is_some() {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = status;
+        let h = response.headers_mut();
+        h.insert(
+            header::VARY,
+            HeaderValue::from_static(
+                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+            ),
+        );
+        if let Some(origin) = allowed {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static(route.allow_methods()),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static(CORS_ALLOW_HEADERS),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from_static(CORS_MAX_AGE),
+            );
+        }
+        if route == CorsRoute::LiveCompanion {
+            crate::route_marker::stamp(
+                &mut response,
+                crate::route_marker::RouteMarker::of_refusal(status),
+            );
+        }
+        return response;
+    }
+    let mut response = next.run(request).await;
+    let h = response.headers_mut();
+    for name in [
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        header::ACCESS_CONTROL_MAX_AGE,
+    ] {
+        h.remove(name);
+    }
+    ensure_vary_origin(h);
+    if let Some(origin) = allowed {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    response
+}
+
 /// Share origins never fall through to the relay's own routes: every path
 /// on `s<id>-<machine>.<domain>` belongs to the shared app.
 async fn share_hosts(
@@ -2175,12 +2450,27 @@ fn has_forwardable_credential(
     } else if crate::grants::header_ticket_any(headers).is_some() {
         return true;
     }
-    headers
-        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+    let mut upgrades = headers.get_all(header::UPGRADE).iter();
+    let single_ws_upgrade = matches!(
+        (upgrades.next(), upgrades.next()),
+        (Some(v), None) if v.to_str().ok().is_some_and(|s| s.trim().eq_ignore_ascii_case("websocket"))
+    );
+    let has_connection_upgrade = headers
+        .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        // `rcdp.v2.ticket.` is the legacy media ticket form.
-        .any(|v| v.contains("cua.ticket.") || v.contains("rcdp.v2.ticket."))
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
+    *method == http::Method::GET
+        && single_ws_upgrade
+        && has_connection_upgrade
+        && headers
+            .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            // `rcdp.v2.ticket.` is the legacy media ticket form.
+            .any(|p| crate::grants::subprotocol_ticket(p).is_some())
 }
 
 /// With phone support on: how long a client may take to send the headers of a request.
@@ -2599,7 +2889,16 @@ async fn authorize_account_client(
             forwarded,
         ) || (relay.config.push.is_none() && viewer_page(request.method(), forwarded)) =>
         {
-            for ticket in crate::grants::tickets_in(request.uri(), headers)
+            let tickets = crate::grants::tickets_in(request.uri(), headers);
+            if tickets.len() > 1 {
+                return Err(refuse(
+                    headers,
+                    StatusCode::BAD_REQUEST,
+                    GrpcCode::InvalidArgument,
+                    "request must carry at most one ticket",
+                ));
+            }
+            for ticket in tickets
                 .iter()
                 .filter_map(|t| crate::grants::parse_ticket(t))
             {
@@ -3906,6 +4205,335 @@ mod tests {
             &auth,
             "/tunnel"
         ));
+    }
+
+    #[test]
+    fn websocket_subprotocol_ticket_requires_upgrade_get_and_exact_token() {
+        let mut ws = HeaderMap::new();
+        ws.insert(header::UPGRADE, "websocket".parse().unwrap());
+        ws.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+        ws.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "cua.live.v1, cua.ticket.v1.payload.sig".parse().unwrap(),
+        );
+        assert!(has_forwardable_credential(
+            true,
+            &http::Method::GET,
+            &"/m/a/live/ws".parse().unwrap(),
+            &ws,
+            "/live/ws"
+        ));
+        assert!(has_forwardable_credential(
+            true,
+            &http::Method::GET,
+            &"/m/a/media".parse().unwrap(),
+            &ws,
+            "/media"
+        ));
+        // Separate Sec-WebSocket-Protocol header lines and multi-token Connection work too.
+        let mut split = HeaderMap::new();
+        split.insert(header::UPGRADE, " WebSocket ".parse().unwrap());
+        split.insert(header::CONNECTION, "keep-alive, Upgrade".parse().unwrap());
+        split.append(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "cua.live.v1".parse().unwrap(),
+        );
+        split.append(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "cua.ticket.v1.payload.sig".parse().unwrap(),
+        );
+        assert!(has_forwardable_credential(
+            true,
+            &http::Method::GET,
+            &"/m/a/live/ws".parse().unwrap(),
+            &split,
+            "/live/ws"
+        ));
+        // Legacy rcdp.v2.ticket. prefix still works on upgrades (including split Connection).
+        let mut legacy = HeaderMap::new();
+        legacy.insert(header::UPGRADE, "websocket".parse().unwrap());
+        legacy.append(header::CONNECTION, "keep-alive".parse().unwrap());
+        legacy.append(header::CONNECTION, "upgrade".parse().unwrap());
+        legacy.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "rcdp.v2, rcdp.v2.ticket.v1.payload.sig".parse().unwrap(),
+        );
+        assert!(has_forwardable_credential(
+            true,
+            &http::Method::GET,
+            &"/m/a/media".parse().unwrap(),
+            &legacy,
+            "/media"
+        ));
+        // Non-GET is rejected.
+        assert!(!has_forwardable_credential(
+            true,
+            &http::Method::POST,
+            &"/m/a/live/ws".parse().unwrap(),
+            &ws,
+            "/live/ws"
+        ));
+        // Missing Upgrade: websocket is rejected.
+        let mut no_upgrade = HeaderMap::new();
+        no_upgrade.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+        no_upgrade.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "cua.live.v1, cua.ticket.v1.payload.sig".parse().unwrap(),
+        );
+        assert!(!has_forwardable_credential(
+            true,
+            &http::Method::GET,
+            &"/m/a/live/ws".parse().unwrap(),
+            &no_upgrade,
+            "/live/ws"
+        ));
+        // Missing Connection: upgrade (or Connection without the exact `upgrade` token) is rejected.
+        for conn in [None, Some("keep-alive"), Some("close"), Some("upgraded")] {
+            let mut h = HeaderMap::new();
+            h.insert(header::UPGRADE, "websocket".parse().unwrap());
+            if let Some(c) = conn {
+                h.insert(header::CONNECTION, c.parse().unwrap());
+            }
+            h.insert(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                "cua.live.v1, cua.ticket.v1.payload.sig".parse().unwrap(),
+            );
+            assert!(
+                !has_forwardable_credential(
+                    true,
+                    &http::Method::GET,
+                    &"/m/a/live/ws".parse().unwrap(),
+                    &h,
+                    "/live/ws"
+                ),
+                "connection={conn:?}"
+            );
+        }
+        // Duplicate or multi-protocol Upgrade headers are rejected.
+        for upgrades in [
+            vec!["websocket", "h2c"],
+            vec!["websocket", "websocket"],
+            vec!["websocket, h2c"],
+            vec!["h2c"],
+        ] {
+            let mut h = HeaderMap::new();
+            for u in &upgrades {
+                h.append(header::UPGRADE, u.parse().unwrap());
+            }
+            h.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+            h.insert(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                "cua.live.v1, cua.ticket.v1.payload.sig".parse().unwrap(),
+            );
+            assert!(
+                !has_forwardable_credential(
+                    true,
+                    &http::Method::GET,
+                    &"/m/a/live/ws".parse().unwrap(),
+                    &h,
+                    "/live/ws"
+                ),
+                "upgrades={upgrades:?}"
+            );
+        }
+        // Empty ticket, missing ticket, substring-only, or embedded whitespace/tab are rejected.
+        for bad in [
+            "cua.live.v1",
+            "cua.live.v1, cua.ticket.",
+            "cua.live.v1, rcdp.v2.ticket.",
+            "cua.live.v1, fake-cua.ticket.v1.payload.sig",
+            "cua.live.v1, cua.ticket.v1.payload sig",
+            "cua.live.v1, cua.ticket.v1.payload\tsig",
+            "cua.live.v1, cua.ticket. v1.payload.sig",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::UPGRADE, "websocket".parse().unwrap());
+            h.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+            h.insert(header::SEC_WEBSOCKET_PROTOCOL, bad.parse().unwrap());
+            assert!(
+                !has_forwardable_credential(
+                    true,
+                    &http::Method::GET,
+                    &"/m/a/live/ws".parse().unwrap(),
+                    &h,
+                    "/live/ws"
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cors_route_excludes_api_paths_on_host_mode_subdomains() {
+        let r = relay(Some("m.example.test"));
+        let mut sub = HeaderMap::new();
+        sub.insert(header::HOST, "abc12345.m.example.test".parse().unwrap());
+        for path in [
+            "/v1/info",
+            "/v1/machines",
+            "/v1/machines/abc12345",
+            "/v1/devices",
+            "/v1/devices/session",
+            "/v1/push",
+            "/v1/push/preferences",
+        ] {
+            assert_eq!(cors_route(&r, &path.parse().unwrap(), &sub), None, "{path}");
+        }
+        assert_eq!(
+            cors_route(
+                &r,
+                &"/cua.live.v1.LiveCompanion/Status".parse().unwrap(),
+                &sub
+            ),
+            Some(CorsRoute::LiveCompanion)
+        );
+        // Authority-only (HTTP/2-style) machine subdomain is also guarded.
+        assert_eq!(
+            cors_route(
+                &r,
+                &"https://abc12345.m.example.test/v1/machines"
+                    .parse()
+                    .unwrap(),
+                &HeaderMap::new()
+            ),
+            None
+        );
+        // Apex domain and main relay origin still match the API routes.
+        for host in ["m.example.test", "relay.example.test"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, host.parse().unwrap());
+            assert_eq!(
+                cors_route(&r, &"/v1/info".parse().unwrap(), &h),
+                Some(CorsRoute::Info),
+                "{host}"
+            );
+            assert_eq!(
+                cors_route(&r, &"/v1/machines/abc".parse().unwrap(), &h),
+                Some(CorsRoute::Machines),
+                "{host}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cut_user_terminates_phone_streams_and_allows_fresh_reconnect() {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        let (a, _b) = tokio::io::duplex(64);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (handle, driver) = mux::spawn(
+            a.compat(),
+            yamux::Mode::Client,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        let machine = Machine {
+            id: "m1".into(),
+            registrant: Registrant::Static(0),
+            version: "0.0.0".into(),
+            phone_support: true,
+            connected_at: SystemTime::now(),
+            generation: 1,
+            handle,
+            counters: Arc::default(),
+            active: AtomicU32::new(0),
+            last_heartbeat: Mutex::new(Instant::now()),
+            abort: driver.abort_handle(),
+            clients_cut: Mutex::default(),
+            user_cuts: Mutex::default(),
+            clients: Mutex::default(),
+        };
+
+        let bob_phone = machine.cut_token(Some("bob"), true);
+        let bob_pc = machine.cut_token(Some("bob"), false);
+        let ada_phone = machine.cut_token(Some("ada"), true);
+
+        // Cutting phones only leaves bob's computer and ada's phone intact.
+        machine.cut_phones_of("bob");
+        assert!(bob_phone.is_cancelled());
+        assert!(!bob_pc.is_cancelled());
+        assert!(!ada_phone.is_cancelled());
+
+        // Cutting bob cancels both bob's phone and computer tokens, leaving ada untouched.
+        let bob_phone_2 = machine.cut_token(Some("bob"), true);
+        assert!(!bob_phone_2.is_cancelled());
+        machine.cut_user("bob");
+        assert!(bob_phone_2.is_cancelled());
+        assert!(bob_pc.is_cancelled());
+        assert!(!ada_phone.is_cancelled());
+
+        // A subsequent phone stream for bob (e.g. after re-share) gets a fresh uncancelled token.
+        let bob_phone_3 = machine.cut_token(Some("bob"), true);
+        assert!(!bob_phone_3.is_cancelled());
+
+        driver.abort();
+    }
+
+    #[test]
+    fn cors_origins_parsing_accepts_exact_origins_and_rejects_wildcards() {
+        assert!(CorsOrigins::parse("").unwrap().is_empty());
+        assert!(CorsOrigins::parse(" , , ").unwrap().is_empty());
+        let parsed = CorsOrigins::parse(
+            "https://live.cua.ai, https://live.staging.cua.ai, http://localhost:5173, http://[::1]:8080, https://live.cua.ai",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 4);
+        assert!(parsed.contains("https://live.cua.ai"));
+        assert!(parsed.contains("https://live.staging.cua.ai"));
+        assert!(parsed.contains("http://localhost:5173"));
+        assert!(parsed.contains("http://[::1]:8080"));
+        assert!(!parsed.contains("http://live.cua.ai"));
+        assert!(!parsed.contains("https://live.cua.ai.evil.example"));
+        assert!(!parsed.contains("https://LIVE.CUA.AI"));
+        // Default ports and uppercase config host/scheme canonicalize to RFC 6454 form.
+        let canonical = CorsOrigins::parse("HTTPS://Live.Cua.AI:443").unwrap();
+        assert!(canonical.contains("https://live.cua.ai"));
+        for bad in [
+            "*",
+            "https://live.cua.ai, *",
+            "https://*.cua.ai",
+            "https://live.cua.ai/*",
+            "null",
+            "live.cua.ai",
+            "https://",
+            "https://live.cua.ai:",
+            "https://live.cua.ai/",
+            "https://live.cua.ai/path",
+            "https://live.cua.ai?x=1",
+            "https://live.cua.ai#frag",
+            "https://user:pass@live.cua.ai",
+            "wss://live.cua.ai",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://live.cua.ai\r\nX-Evil: 1",
+            "https://live.cua.ai evil",
+        ] {
+            assert!(CorsOrigins::parse(bad).is_err(), "{bad:?}");
+        }
+        let wildcard_err = CorsOrigins::parse("*").unwrap_err();
+        assert!(wildcard_err.contains("wildcard"), "{wildcard_err}");
+    }
+
+    #[test]
+    fn vary_origin_is_merged_without_duplicates() {
+        let mut h = HeaderMap::new();
+        ensure_vary_origin(&mut h);
+        assert_eq!(h.get(header::VARY).unwrap(), "Origin");
+        ensure_vary_origin(&mut h);
+        assert_eq!(h.get(header::VARY).unwrap(), "Origin");
+
+        let mut existing = HeaderMap::new();
+        existing.insert(header::VARY, "Accept-Encoding".parse().unwrap());
+        ensure_vary_origin(&mut existing);
+        assert_eq!(
+            existing.get(header::VARY).unwrap(),
+            "Accept-Encoding, Origin"
+        );
+
+        let mut lower = HeaderMap::new();
+        lower.insert(header::VARY, "accept-encoding, origin".parse().unwrap());
+        ensure_vary_origin(&mut lower);
+        assert_eq!(lower.get(header::VARY).unwrap(), "accept-encoding, origin");
     }
 
     #[test]

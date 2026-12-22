@@ -324,30 +324,36 @@ type PidWindowGuardParts = (
     cua_driver_core::window_target::TokenPidResolver,
 );
 
-fn pid_window_guarded<T: Tool + 'static>(
+fn pid_window_guarded_tool<T: Tool + 'static>(
     tool: T,
     (candidates, point_resolver, fallback_resolver, snapshot_resolver, token_pid_resolver): &PidWindowGuardParts,
-) -> Box<dyn Tool> {
-    Box::new(
-        PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
-            .with_point_resolver(point_resolver.clone())
-            .with_fallback_resolver(fallback_resolver.clone())
-            .with_snapshot_resolver(snapshot_resolver.clone())
-            .with_token_pid_resolver(token_pid_resolver.clone())
-            .with_not_found_note(Arc::new(|pid| {
-                crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)
-            })),
-    )
+) -> PidOnlyWindowTargetGuard {
+    PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
+        .with_point_resolver(point_resolver.clone())
+        .with_fallback_resolver(fallback_resolver.clone())
+        .with_snapshot_resolver(snapshot_resolver.clone())
+        .with_token_pid_resolver(token_pid_resolver.clone())
+        .with_not_found_note(Arc::new(|pid| {
+            crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)
+        }))
+}
+
+fn pid_window_guarded<T: Tool + 'static>(tool: T, parts: &PidWindowGuardParts) -> Box<dyn Tool> {
+    Box::new(pid_window_guarded_tool(tool, parts))
+}
+
+fn screen_lock_guarded<T: Tool + 'static>(tool: T) -> Box<dyn Tool> {
+    Box::new(crate::screen_lock::ScreenLockGuardTool::new(tool))
 }
 
 fn input_guarded<T: Tool + Send + Sync + 'static>(
     tool: T,
     parts: &PidWindowGuardParts,
 ) -> Box<dyn Tool> {
-    pid_window_guarded(
+    screen_lock_guarded(pid_window_guarded_tool(
         crate::security_prompt::SecurityPromptGuardTool::new(tool),
         parts,
-    )
+    ))
 }
 
 fn input_guarded_validated<T: Tool + Send + Sync + 'static>(
@@ -355,10 +361,10 @@ fn input_guarded_validated<T: Tool + Send + Sync + 'static>(
     validate: crate::security_prompt::ArgValidator<T>,
     parts: &PidWindowGuardParts,
 ) -> Box<dyn Tool> {
-    pid_window_guarded(
+    screen_lock_guarded(pid_window_guarded_tool(
         crate::security_prompt::SecurityPromptGuardTool::new(tool).with_arg_validator(validate),
         parts,
-    )
+    ))
 }
 
 /// The pid an `element_token` was minted for, so a token-only action (no
@@ -1492,6 +1498,9 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
             structured["cause"] = json!(crate::input::UINPUT_UNAVAILABLE_CODE);
             structured["detail"] = json!(text);
         }
+        return refusal;
+    }
+    if let Some(refusal) = crate::screen_lock::refusal_from_message(&text) {
         return refusal;
     }
     match crate::input::foreground::error_code(&e) {
@@ -3280,6 +3289,9 @@ pub(crate) fn linux_input_error(error: anyhow::Error) -> ToolResult {
         return ToolResult::error(error.to_string()).with_structured(json!({
             "code": crate::input::UINPUT_UNAVAILABLE_CODE,
         }));
+    }
+    if let Some(refusal) = crate::screen_lock::refusal_from_error(&error) {
+        return refusal;
     }
     if let Some(occluded) = error.downcast_ref::<crate::input::TargetOccluded>() {
         let hint = format!(
@@ -5521,7 +5533,7 @@ pub fn build_registry_with_provider(
     );
     r.register(pid_window_guarded(BringToFrontTool, &pid_window_candidates));
     r.register(Box::new(SetWindowFrameTool));
-    r.register(Box::new(
+    r.register(screen_lock_guarded(
         crate::security_prompt::SecurityPromptGuardTool::new(InvokeMenuTool)
             .with_arg_validator(InvokeMenuTool::validate_args),
     ));
@@ -5573,7 +5585,7 @@ pub fn build_registry_with_provider(
         },
         &pid_window_candidates,
     ));
-    r.register(Box::new(
+    r.register(screen_lock_guarded(
         crate::security_prompt::SecurityPromptGuardTool::new(ParallelMouseDragTool {
             state: state.clone(),
         }),
@@ -5624,7 +5636,7 @@ pub fn build_registry_with_provider(
         state: state.clone(),
     }));
     r.register(Box::new(GetCursorPositionTool));
-    r.register(Box::new(MoveCursorTool {
+    r.register(screen_lock_guarded(MoveCursorTool {
         state: state.clone(),
     }));
     r.register(Box::new(SetAgentCursorEnabledV2Tool {

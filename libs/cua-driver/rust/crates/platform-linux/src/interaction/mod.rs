@@ -126,6 +126,10 @@ pub fn with_target_foreground<T>(
         return with_x11_foreground(window_id, ForegroundOptions::pointer(), mode, body)
             .map(|(value, _report)| value);
     }
+    admit_lock(
+        policy::Scope::TargetBoundInput,
+        facts::Fact::Unknown("checked before focusing the target".into()),
+    )?;
     let body = || {
         let focused = if niri::is_session() {
             match niri::keyboard_focus() {
@@ -300,6 +304,13 @@ pub fn with_x11_foreground<T>(
     let _transaction = (mode == RestoreMode::RestorePrevious)
         .then(hold_transaction)
         .transpose()?;
+    // Refuse before capturing or changing X11 focus so a locked screen (or a
+    // failed probe against an owned screensaver) never steals focus or stalls
+    // inside `foreground::activate` and returns `foreground_unavailable`.
+    admit_lock(
+        policy::Scope::TargetBoundInput,
+        facts::Fact::Unknown("checked before activating the target".into()),
+    )?;
     let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
     let target = Window {
         pid: target_pid.unwrap_or_default(),
@@ -355,6 +366,10 @@ pub fn with_x11_foreground<T>(
     // Never re-activate after a loss, even between two SDK calls.
     let may_activate = worker.first && saved.id != xid;
     let activated = foreground::activate(xid, opts, may_activate)?;
+    // Re-check after activation (in case the screen locked while waiting for
+    // focus). `LockState::Unknown` (an owned screensaver or live probe failed)
+    // still refuses even though `activate` confirmed X11 focus, while
+    // `LockState::Unavailable` (headless Xvfb) requires this confirmed focus.
     admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
     activated.validate(&worker)?;
     let value = worker.run(body)?;

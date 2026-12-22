@@ -4864,6 +4864,70 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<Windo
     list_windows_checked_with_note(filter_pid).map(|(windows, _)| windows)
 }
 
+fn check_missing_wayland_display() -> Option<String> {
+    use crate::wayland_display::{
+        classify_display_env, missing_display_message, IpcSocketState, MissingDisplayContext,
+        WaylandCompositor, WaylandDisplayState,
+    };
+    use std::path::Path;
+
+    if !crate::desktop::wayland_opted_in() {
+        return None;
+    }
+    let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+    let display_state = classify_display_env(wayland_display.as_deref());
+    if display_state == WaylandDisplayState::Present {
+        return None;
+    }
+    let injected = std::env::var("CUA_INJECT_SOCKET")
+        .ok()
+        .is_some_and(|value| !value.is_empty());
+    if injected {
+        return None;
+    }
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    if session_type
+        .as_deref()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("x11"))
+    {
+        return None;
+    }
+    let non_empty = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let probe_env_socket =
+        |name| non_empty(name).map(|value| compositor_peer::probe_ipc_socket(Path::new(&value)));
+    let hyprland_state = non_empty("HYPRLAND_INSTANCE_SIGNATURE").map(|_| {
+        hyprland::ipc_path().map_or(IpcSocketState::Inconclusive, |path| {
+            compositor_peer::probe_ipc_socket(&path)
+        })
+    });
+    let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    let session_desktop = std::env::var("XDG_SESSION_DESKTOP").ok();
+    let desktop_session = std::env::var("DESKTOP_SESSION").ok();
+    let ctx = MissingDisplayContext {
+        wayland_opted_in: true,
+        wayland_display: display_state,
+        wayland_socket_set: std::env::var_os("WAYLAND_SOCKET").is_some(),
+        injected: false,
+        display_set: non_empty("DISPLAY").is_some(),
+        session_type: session_type.as_deref(),
+        desktop_vars: [
+            current_desktop.as_deref(),
+            session_desktop.as_deref(),
+            desktop_session.as_deref(),
+        ],
+        ipc_sockets: [
+            (WaylandCompositor::Niri, probe_env_socket("NIRI_SOCKET")),
+            (WaylandCompositor::Hyprland, hyprland_state),
+            (WaylandCompositor::Sway, probe_env_socket("SWAYSOCK")),
+            (
+                WaylandCompositor::Umbriel,
+                probe_env_socket("UMBRIEL_SOCKET"),
+            ),
+        ],
+    };
+    missing_display_message(&ctx)
+}
+
 /// Like [`list_windows_checked`], also returning an optional plain-text note
 /// (for example when native KWin enumeration falls back to the read-only KWin
 /// helper because of a desktop-entry mismatch).
@@ -4871,6 +4935,10 @@ pub(crate) fn list_windows_checked_with_note(
     filter_pid: Option<u32>,
 ) -> anyhow::Result<(Vec<WindowInfo>, Option<String>)> {
     use anyhow::Context as _;
+
+    if let Some(message) = check_missing_wayland_display() {
+        anyhow::bail!("{message}");
+    }
 
     if is_wayland() {
         // Check niri before Hyprland (matching `Desktop::attested` and

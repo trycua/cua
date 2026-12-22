@@ -83,6 +83,11 @@ pub mod video_wayland;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
+// Pure WAYLAND_DISPLAY validation and missing-display diagnostics; un-gated so
+// their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod wayland_display;
+
 pub mod desktop;
 
 // Pure KWin desktop-entry registration diagnostics; un-gated so their unit

@@ -28,10 +28,13 @@ class WorkflowTest(unittest.TestCase):
         needs, steps = self.release.split("    steps:\n", 1)
         self.assertIn("      - build-hyprland-plugin-source\n", needs)
         self.assertIn(
-            "if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || "
-            "(github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != ''))",
+            "    if: >-\n"
+            "      !cancelled() && !failure() &&\n"
+            "      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || "
+            "(github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) &&\n",
             needs,
         )
+        self.assertIn("      needs.build-hyprland-plugin-source.result == 'success' &&\n", needs)
         self.assertNotIn("inputs.publish", self.workflow)
         self.assertNotIn("always()", needs)
         self.assertIn('if [[ "$SHA" != "$TAG_SHA" ]]; then', steps)

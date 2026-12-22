@@ -2086,6 +2086,15 @@ impl ClickTool {
                                 );
                             }
                             if route == PixelClickRoute::ForegroundHid {
+                                // The window is raised by now, so anything
+                                // still over the point would take the click.
+                                if let Some(wid) = window_id {
+                                    crate::fast_path_guard::ensure_uncovered(
+                                        pid,
+                                        wid,
+                                        (screen_x, screen_y),
+                                    )?;
+                                }
                                 // Warp the hardware pointer to the mapped global
                                 // point and post at the HID tap. The pointer stays
                                 // at the target, as on Windows and X11, so apps that
@@ -2200,7 +2209,9 @@ impl ClickTool {
                     ))
                     .with_structured(structured)
                 }
-                Ok(Err(e)) => match crate::security_prompt::tool_result(&e) {
+                Ok(Err(e)) => match crate::security_prompt::tool_result(&e)
+                    .or_else(|| crate::fast_path_guard::occluded_result("click", &e))
+                {
                     Some(refusal) => refusal,
                     None if route == PixelClickRoute::ForegroundHid => {
                         super::pixel_route::foreground_unavailable(

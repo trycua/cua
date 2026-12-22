@@ -30,7 +30,7 @@ use cua_driver_core::fast_path::{
 use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Per-element AX messaging timeout for the act-time hit-test, so a hung
 /// app cannot stall the check for the 6 s default.
@@ -264,17 +264,17 @@ unsafe fn hit_info(hit: AXUIElementRef) -> HitInfo {
     }
 }
 
-fn window_observation(
-    pid: i32,
-    window_id: u32,
-    screen: (f64, f64),
-    want: &WindowFingerprint,
-) -> WindowObservation {
-    let windows = crate::windows::all_windows();
-    let Some(info) = windows.iter().find(|w| w.window_id == window_id) else {
+/// The window as it is now, on any layer: menus and panels are read by
+/// `get_window_state` too, so they must not count as gone here.
+///
+/// What covers the point is left out. Background delivery does not depend on
+/// it, and foreground delivery raises the window first, so that is checked
+/// after activation by [`ensure_uncovered`].
+fn window_observation(window_id: u32, want: &WindowFingerprint) -> WindowObservation {
+    let Some(info) = crate::windows::describe_window(window_id) else {
         return WindowObservation {
             exists: false,
-            pid,
+            pid: want.pid,
             frame: want.frame,
             scale: want.scale,
             visible: false,
@@ -283,26 +283,89 @@ fn window_observation(
         };
     };
     let b = &info.bounds;
-    // `z_index` grows toward the front (the frontmost window has the highest
-    // value), so the window at the point is the one with the largest z_index.
-    let front = windows
-        .iter()
-        .filter(|w| w.layer == 0 && w.is_on_screen)
-        .filter(|w| {
-            Rect::new(w.bounds.x, w.bounds.y, w.bounds.width, w.bounds.height)
-                .contains(screen.0, screen.1)
-        })
-        .max_by_key(|w| w.z_index);
     WindowObservation {
         exists: true,
         pid: info.pid,
         frame: Rect::new(b.x, b.y, b.width, b.height),
         // A scale change shows as a size change in pixels; points are enough.
         scale: want.scale,
-        visible: info.is_on_screen && info.on_current_space != Some(false),
-        pid_at_point: front.map(|w| w.pid),
-        covered_at_point: front.map(|w| w.window_id != window_id),
+        visible: info.is_on_screen
+            && crate::windows::window_on_current_space_by_id(window_id) != Some(false),
+        pid_at_point: None,
+        covered_at_point: None,
     }
+}
+
+/// How long a raise may take to show in WindowServer's window order.
+const RAISE_SETTLE: Duration = Duration::from_millis(250);
+
+/// A foreground click withheld because another window still covers the point
+/// after the target was activated.
+#[derive(Debug)]
+pub(crate) struct Occluded {
+    pid: i32,
+    window_id: u32,
+    detail: &'static str,
+    check_ms: f64,
+}
+
+impl std::fmt::Display for Occluded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail)
+    }
+}
+
+impl std::error::Error for Occluded {}
+
+/// Check, once foreground activation has raised `window_id`, that no other
+/// window covers the screen point the global event is about to hit.
+pub(crate) fn ensure_uncovered(pid: i32, window_id: u32, screen: (f64, f64)) -> anyhow::Result<()> {
+    if !fp::mode().checks() {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let cover = loop {
+        let Some(cover) = crate::windows::window_covering(window_id, screen.0, screen.1) else {
+            return Ok(());
+        };
+        if started.elapsed() >= RAISE_SETTLE {
+            break cover;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let detail = if cover.pid == pid {
+        "another window covers the point"
+    } else {
+        "another app's window is at the point"
+    };
+    let check_ms = started.elapsed().as_secs_f64() * 1000.0;
+    tracing::debug!(
+        target: "cua_driver::fast_path",
+        window_id, cover = cover.window_id, check_ms, detail, "fast-path occlusion check"
+    );
+    if !fp::mode().enforces() {
+        return Ok(());
+    }
+    Err(anyhow::Error::new(Occluded {
+        pid,
+        window_id,
+        detail,
+        check_ms,
+    }))
+}
+
+/// The refusal for an [`Occluded`] delivery error; `None` for any other.
+pub(crate) fn occluded_result(tool: &str, error: &anyhow::Error) -> Option<ToolResult> {
+    let occluded = error.downcast_ref::<Occluded>()?;
+    Some(wire::refusal(
+        tool,
+        Reason::Occluded,
+        occluded.detail,
+        None,
+        occluded.pid,
+        Some(u64::from(occluded.window_id)),
+        occluded.check_ms,
+    ))
 }
 
 /// Act-time crops from the window itself (never the screen).
@@ -501,7 +564,7 @@ pub async fn guard_pixel(
             PointerDelivery::Background
         };
         if let Some(want) = window_fp.as_ref() {
-            let now = window_observation(pid, window_id, screen, want);
+            let now = window_observation(window_id, want);
             let v = verify_window(want, &now, delivery);
             if !v.is_ok() {
                 return (v, None, "window", 1.0);
@@ -582,12 +645,28 @@ pub fn annotate(result: &mut ToolResult, summary: Option<Value>) {
 
 #[cfg(test)]
 mod tests {
-    use super::label_of;
+    use super::*;
 
     #[test]
     fn label_prefers_title_then_description() {
         assert_eq!(label_of(Some(" Save "), Some("x")).as_deref(), Some("Save"));
         assert_eq!(label_of(Some(""), Some("2")).as_deref(), Some("2"));
         assert_eq!(label_of(None, Some("  ")), None);
+    }
+
+    #[test]
+    fn an_occluded_delivery_keeps_the_guard_refusal() {
+        let error = anyhow::Error::new(Occluded {
+            pid: 42,
+            window_id: 7,
+            detail: "another window covers the point",
+            check_ms: 1.0,
+        });
+        let refusal = occluded_result("click", &error).expect("typed error");
+        let structured = refusal.structured_content.expect("structured refusal");
+        assert_eq!(structured["reason"], "occluded");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["next_call"]["args"]["window_id"], 7);
+        assert!(occluded_result("click", &anyhow::anyhow!("other")).is_none());
     }
 }

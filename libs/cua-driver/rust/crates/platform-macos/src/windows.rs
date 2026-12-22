@@ -472,6 +472,44 @@ fn topmost_in(windows: &[WindowDescription], x: f64, y: f64, own_pid: i32) -> Op
         .map(|window| window.window_id)
 }
 
+/// The visible window covering `target` at screen point `(x, y)`, if any.
+///
+/// Only windows on the target's own layer count: click-through surfaces of
+/// other apps on higher layers (screen dimmers, the notification area) span
+/// the whole display and look the same in the window list as ones that take
+/// the click.
+pub(crate) fn window_covering(target: u32, x: f64, y: f64) -> Option<WindowDescription> {
+    covering_in(
+        &on_screen_descriptions(),
+        target,
+        x,
+        y,
+        std::process::id() as i32,
+    )
+}
+
+/// [`window_covering`] over a front-to-back on-screen window list.
+fn covering_in(
+    windows: &[WindowDescription],
+    target: u32,
+    x: f64,
+    y: f64,
+    own_pid: i32,
+) -> Option<WindowDescription> {
+    let at = windows
+        .iter()
+        .position(|window| window.window_id == target)?;
+    let same_layer: Vec<_> = windows[..at]
+        .iter()
+        .filter(|window| window.layer == windows[at].layer)
+        .cloned()
+        .collect();
+    let front = topmost_in(&same_layer, x, y, own_pid)?;
+    same_layer
+        .into_iter()
+        .find(|window| window.window_id == front)
+}
+
 /// AppKit's theme-widget XPC service. While something holds a window-sharing
 /// capture on an app, macOS attaches a small indicator window to that app,
 /// and this service draws the indicator's only control in its own window on
@@ -1243,6 +1281,47 @@ fn poll_until_no_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covering_ignores_own_transparent_and_other_layer_windows() {
+        const OWN: i32 = 1;
+        let window = |window_id: u32, pid: i32, layer: i32, alpha: f64, x: f64| WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".into(),
+            title: String::new(),
+            bounds: WindowBounds {
+                x,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha,
+        };
+        // Front to back; the target is window 7.
+        let mut windows = vec![
+            window(1, 20, 25, 1.0, 0.0),
+            window(2, OWN, 0, 1.0, 0.0),
+            window(3, 30, 0, 0.0, 0.0),
+            window(4, 40, 0, 1.0, 60.0),
+            window(7, 42, 0, 1.0, 0.0),
+            window(8, 50, 0, 1.0, 0.0),
+        ];
+        let covering = |windows: &[WindowDescription], target, x| {
+            covering_in(windows, target, x, 50.0, OWN).map(|w| w.window_id)
+        };
+        assert_eq!(covering(&windows, 7, 50.0), None);
+        assert_eq!(covering(&windows, 7, 80.0), Some(4));
+        assert_eq!(covering(&windows, 99, 50.0), None);
+
+        // A popup is covered only by a surface on its own layer.
+        windows.insert(0, window(9, 42, 101, 1.0, 0.0));
+        assert_eq!(covering(&windows, 9, 50.0), None);
+        windows.insert(0, window(10, 42, 101, 1.0, 0.0));
+        assert_eq!(covering(&windows, 9, 50.0), Some(10));
+    }
 
     #[test]
     fn the_window_list_admits_modal_panels_and_no_other_accessory_layer() {

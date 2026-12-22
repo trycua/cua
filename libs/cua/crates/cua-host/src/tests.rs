@@ -1629,6 +1629,10 @@ async fn retrying_a_change_starts_a_service_that_is_down() {
 /// `confirm_running` executes instead of taking the `"fake"` fast path.
 struct ScriptedWindowsTask {
     inner: Arc<FakeServiceManager>,
+    /// Once armed, the next `start()` sets `running` to stay `false` for this
+    /// many `state()` polls before reporting `true` (models async `schtasks /Run`).
+    next_pending_polls: std::sync::Mutex<Option<usize>>,
+    active_pending_polls: std::sync::Mutex<usize>,
     /// Once armed, the next `start()` sets `running` to stay true for this
     /// many `state()` polls before dropping to `false`.
     next_running_polls: std::sync::Mutex<Option<usize>>,
@@ -1639,9 +1643,14 @@ impl ScriptedWindowsTask {
     fn new(inner: Arc<FakeServiceManager>) -> Self {
         Self {
             inner,
+            next_pending_polls: std::sync::Mutex::new(None),
+            active_pending_polls: std::sync::Mutex::new(0),
             next_running_polls: std::sync::Mutex::new(None),
             active_running_polls: std::sync::Mutex::new(None),
         }
+    }
+    fn delay_next_start_by(&self, pending_polls: usize) {
+        *self.next_pending_polls.lock().unwrap() = Some(pending_polls);
     }
     fn fail_next_start_after(&self, running_polls: usize) {
         *self.next_running_polls.lock().unwrap() = Some(running_polls);
@@ -1657,22 +1666,33 @@ impl ServiceManager for ScriptedWindowsTask {
     }
     fn start(&self) -> Result<()> {
         self.inner.start()?;
+        *self.active_pending_polls.lock().unwrap() =
+            self.next_pending_polls.lock().unwrap().take().unwrap_or(0);
         if let Some(polls) = self.next_running_polls.lock().unwrap().take() {
             *self.active_running_polls.lock().unwrap() = Some(polls);
         }
         Ok(())
     }
     fn stop(&self) -> Result<()> {
+        *self.active_pending_polls.lock().unwrap() = 0;
         *self.active_running_polls.lock().unwrap() = None;
         self.inner.stop()
     }
     fn uninstall(&self) -> Result<()> {
+        *self.active_pending_polls.lock().unwrap() = 0;
         *self.active_running_polls.lock().unwrap() = None;
         self.inner.uninstall()
     }
     fn state(&self) -> ServiceState {
         let mut st = self.inner.state();
         st.kind = "windows-task".into();
+        let mut pending = self.active_pending_polls.lock().unwrap();
+        if *pending > 0 {
+            *pending -= 1;
+            st.running = false;
+            return st;
+        }
+        drop(pending);
         let mut guard = self.active_running_polls.lock().unwrap();
         if let Some(remaining) = guard.as_mut() {
             if *remaining > 0 {
@@ -1781,6 +1801,106 @@ async fn start_sharing_relay_keeps_prior_sharing_flag_when_recovery_confirm_fail
     assert!(host.config().unwrap().unwrap().sharing);
     assert!(host.policy().unwrap().unwrap().sharing);
     assert!(relay.machine(&id).unwrap().sharing);
+}
+
+#[tokio::test]
+async fn configure_waits_for_delayed_windows_start_before_returning_status() {
+    use std::time::Duration;
+
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct-token", "user-1", Some("ada@example.com"));
+    let f = fixture();
+    let scripted = Arc::new(ScriptedWindowsTask::new(f.manager.clone()));
+    let host = Host::new(&f.home)
+        .with_service_manager(scripted.clone())
+        .with_confirm_timing(Duration::from_secs(2), Duration::from_millis(3))
+        .with_online_check(false);
+    let mut opts = f.relay_opts(&relay.url);
+    opts.share_desktop = false;
+    opts.provide_spaces = Some(true);
+    host.setup(opts, &StaticToken("acct-token".into()))
+        .await
+        .unwrap();
+
+    // Cover `kind` check + initial `while !running` poll before the driver PID appears.
+    scripted.delay_next_start_by(2);
+    let status = host
+        .configure(HostSettingsChange {
+            share_desktop: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(status.share_desktop);
+    assert!(status.service.running);
+}
+
+#[tokio::test]
+async fn configure_stops_service_when_confirm_running_fails() {
+    use std::time::Duration;
+
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct-token", "user-1", Some("ada@example.com"));
+    let f = fixture();
+    let scripted = Arc::new(ScriptedWindowsTask::new(f.manager.clone()));
+    let host = Host::new(&f.home)
+        .with_service_manager(scripted.clone())
+        .with_confirm_timing(Duration::ZERO, Duration::from_millis(3))
+        .with_online_check(false);
+    let mut opts = f.relay_opts(&relay.url);
+    opts.share_desktop = false;
+    opts.provide_spaces = Some(true);
+    host.setup(opts, &StaticToken("acct-token".into()))
+        .await
+        .unwrap();
+    f.manager.calls.lock().unwrap().clear();
+
+    // 2 running polls cover `kind` + initial `while !running`; first settle poll exits.
+    scripted.fail_next_start_after(2);
+    let err = host
+        .configure(HostSettingsChange {
+            share_desktop: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("did not stay running"), "{err}");
+    assert_eq!(
+        *f.manager.calls.lock().unwrap(),
+        vec!["install", "start", "stop"]
+    );
+    // Requested setting stays persisted so retry / Resume sharing brings it up.
+    assert!(host.config().unwrap().unwrap().share_desktop);
+    assert!(!host.status().await.unwrap().service.running);
+}
+
+#[tokio::test]
+async fn resume_signed_in_keeps_paused_when_confirm_running_fails() {
+    use std::time::Duration;
+
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct-token", "user-1", Some("ada@example.com"));
+    let f = fixture();
+    let scripted = Arc::new(ScriptedWindowsTask::new(f.manager.clone()));
+    let host = Host::new(&f.home)
+        .with_service_manager(scripted.clone())
+        .with_confirm_timing(Duration::ZERO, Duration::from_millis(3))
+        .with_online_check(false);
+    host.setup(f.relay_opts(&relay.url), &StaticToken("acct-token".into()))
+        .await
+        .unwrap();
+    host.pause_signed_out().await.unwrap();
+    f.manager.calls.lock().unwrap().clear();
+
+    scripted.fail_next_start_after(0);
+    let err = host.resume_signed_in("user-1").await.unwrap_err();
+    assert!(err.to_string().contains("did not start"), "{err}");
+    assert_eq!(
+        *f.manager.calls.lock().unwrap(),
+        vec!["install", "start", "stop"]
+    );
+    assert!(host.config().unwrap().unwrap().paused_signed_out);
+    assert!(!host.policy().unwrap().unwrap().sharing);
 }
 
 /// A probe that reports the driver's permissions.

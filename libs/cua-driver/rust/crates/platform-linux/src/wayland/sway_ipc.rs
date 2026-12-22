@@ -11,14 +11,10 @@
 //! that check, return no data.
 
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
-
-use crate::session::{peer_pid, wayland_socket_with_timeout};
 
 const MAGIC: &[u8; 6] = b"i3-ipc";
 const RUN_COMMAND: u32 = 0;
@@ -68,22 +64,8 @@ fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
 /// Send one `kind` request over a newly attested `SWAYSOCK` connection and
 /// read its reply by `deadline`.
 fn request(kind: u32, payload: &[u8], deadline: Instant) -> Result<Vec<u8>> {
-    let session = crate::session::current();
-    anyhow::ensure!(
-        session.native() == Some(crate::session::Compositor::Sway),
-        "Sway session unproven"
-    );
-    let path = session
-        .endpoints
-        .path("SWAYSOCK")
-        .context("missing SWAYSOCK")?;
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    socket.connect_timeout(&socket2::SockAddr::unix(path)?, remaining(deadline)?)?;
-    let mut stream: UnixStream = socket.into();
-    let wayland = wayland_socket_with_timeout(remaining(deadline)?)?;
-    if peer_pid(stream.as_raw_fd())? != peer_pid(wayland.as_raw_fd())? {
-        bail!("SWAYSOCK and WAYLAND_DISPLAY name different compositor processes");
-    }
+    let mut stream = crate::session::current()
+        .connect_ipc(crate::session::Compositor::Sway, remaining(deadline)?)?;
     stream.set_write_timeout(Some(remaining(deadline)?))?;
     stream.write_all(&frame(kind, payload))?;
     stream.set_read_timeout(Some(remaining(deadline)?))?;

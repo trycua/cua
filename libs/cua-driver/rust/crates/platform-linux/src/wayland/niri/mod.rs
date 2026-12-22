@@ -29,14 +29,11 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 
 use std::time::{Duration, Instant};
 
 use crate::interaction::{self, settled};
-use crate::session::{peer_pid, wayland_connection_with_timeout};
 
 mod capture;
 mod focus;
@@ -266,15 +263,12 @@ pub fn output_transforms() -> Result<HashMap<String, u32>> {
 /// Doctor note: `None` without `NIRI_SOCKET`, otherwise whether this process
 /// drives niri, its version and the single-output limit.
 pub fn health_note() -> Option<String> {
-    crate::session::current().endpoints.path("NIRI_SOCKET")?;
-    if !crate::session::native_is(crate::session::Compositor::Niri) {
-        return Some(inactive_health(
-            probe(None, crate::interaction::operation_deadline(QUERY_TIMEOUT)).0,
-        ));
-    }
-    if let Err(reason) = recognised() {
+    let session = crate::session::current();
+    session.endpoints.path("NIRI_SOCKET")?;
+    if session.native() != Some(crate::session::Compositor::Niri) {
         return Some(format!(
-            "niri: {reason:#}; niri window ids, focus and geometry refuse."
+            "niri IPC inactive ({})",
+            session.unproven().unwrap_or("different selected backend")
         ));
     }
     let version = version().unwrap_or_else(|error| format!("version unavailable: {error:#}"));
@@ -282,18 +276,6 @@ pub fn health_note() -> Option<String> {
         &version,
         ipc().scene().map(|scene| scene.laid_out().len()),
     ))
-}
-
-fn inactive_health(attestation: Attestation) -> String {
-    match attestation {
-        Attestation::Unrelated(reason) | Attestation::Refused(reason) => format!(
-            "niri: NIRI_SOCKET is not this session's compositor ({reason}); niri window ids, \
-             focus and geometry are off."
-        ),
-        Attestation::Attested(_) => "niri: NIRI_SOCKET is this session's niri, but this process \
-             does not use the niri adapter (inject mode or the native Wayland backend is off)."
-            .to_owned(),
-    }
 }
 
 fn describe_health(version: &str, outputs: Result<usize>) -> String {
@@ -433,15 +415,5 @@ mod tests {
         );
         assert!(describe_health("26.04", Ok(2))
             .contains("window-coordinate input refuses because 2 outputs are enabled"));
-        assert_eq!(
-            inactive_health(Attestation::Unrelated(
-                "NIRI_SOCKET is served by pid 1 but WAYLAND_DISPLAY by pid 2".into()
-            )),
-            "niri: NIRI_SOCKET is not this session's compositor (NIRI_SOCKET is served by pid 1 \
-             but WAYLAND_DISPLAY by pid 2); niri window ids, focus and geometry are off."
-        );
-        assert!(inactive_health(Attestation::Attested(1)).starts_with(
-            "niri: NIRI_SOCKET is this session's niri, but this process does not use"
-        ));
     }
 }

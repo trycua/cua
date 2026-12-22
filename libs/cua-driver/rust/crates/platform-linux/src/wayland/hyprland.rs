@@ -12,7 +12,6 @@ use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::session::{peer_pid, wayland_connection_with_timeout};
@@ -175,28 +174,12 @@ pub struct Window {
     pub focus_order: i64,
 }
 
-fn ipc_path() -> Result<PathBuf> {
-    let session = crate::session::current();
-    anyhow::ensure!(
-        session.native() == Some(crate::session::Compositor::Hyprland),
-        "Hyprland session unproven"
-    );
-    Ok(session
-        .endpoints
-        .hyprland_dir()
-        .context("missing Hyprland instance")?
-        .join(".socket.sock"))
-}
-
 fn ipc_connection() -> Result<UnixStream> {
     ipc_connection_with_timeout(action_capped(QUERY_TIMEOUT)?)
 }
 
 fn ipc_connection_with_timeout(timeout: Duration) -> Result<UnixStream> {
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    socket.connect_timeout(&socket2::SockAddr::unix(ipc_path()?)?, timeout)?;
-    crate::session::current().verify_peer(socket.as_raw_fd())?;
-    Ok(socket.into())
+    crate::session::current().connect_ipc(crate::session::Compositor::Hyprland, timeout)
 }
 
 /// Bound the socket connection as well as protocol dispatch. Inherited

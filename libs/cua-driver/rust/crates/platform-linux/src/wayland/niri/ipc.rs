@@ -10,130 +10,19 @@ pub(super) const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LOGICAL_PIXELS: u64 = 64 * 1024 * 1024;
 
-// ── Session ──────────────────────────────────────────────────────────────────
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Attestation {
-    /// `NIRI_SOCKET` belongs to another session: not niri for this process.
-    Unrelated(String),
-    Attested(libc::pid_t),
-    /// niri was recognised, but this connection cannot be proven to reach it.
-    Refused(String),
+fn attested_connection(deadline: Instant) -> Result<UnixStream> {
+    crate::session::current()
+        .connect_ipc(crate::session::Compositor::Niri, time_remaining(deadline)?)
 }
 
-/// Session identity is tri-state. Before recognition, IPC and Wayland peers
-/// that differ (an inherited socket of another desktop) mean an unrelated
-/// session. After recognition, any loss, mismatch or new compositor process
-/// refuses rather than falling through to generic discovery.
-fn attest(
-    pinned: Option<libc::pid_t>,
-    ipc_peer: Result<libc::pid_t>,
-    wayland_peer: Result<libc::pid_t>,
-) -> Attestation {
-    let refuse = |reason| match pinned {
-        None => Attestation::Unrelated(reason),
-        Some(_) => Attestation::Refused(reason),
-    };
-    let (ipc_peer, wayland_peer) = match (ipc_peer, wayland_peer) {
-        (Ok(ipc), Ok(wayland)) => (ipc, wayland),
-        (ipc, wayland) => {
-            return refuse(format!(
-                "niri IPC or WAYLAND_DISPLAY peer is unavailable (IPC: {}, Wayland: {})",
-                ipc.map_or_else(|e| format!("{e:#}"), |pid| format!("pid {pid}")),
-                wayland.map_or_else(|e| format!("{e:#}"), |pid| format!("pid {pid}")),
-            ));
-        }
-    };
-    if ipc_peer != wayland_peer {
-        return refuse(format!(
-            "NIRI_SOCKET is served by pid {ipc_peer} but WAYLAND_DISPLAY by pid {wayland_peer}"
-        ));
-    }
-    match pinned {
-        Some(pinned) if pinned != ipc_peer => Attestation::Refused(format!(
-            "niri was recognised as pid {pinned}, but the compositor is now pid {ipc_peer}"
-        )),
-        _ => Attestation::Attested(ipc_peer),
-    }
-}
-
-fn socket_path() -> Result<PathBuf> {
-    let path = crate::session::current()
-        .endpoints
-        .path("NIRI_SOCKET")
-        .context("missing NIRI_SOCKET")?;
-    if !path.is_absolute() {
-        bail!("NIRI_SOCKET must be an absolute path");
-    }
-    Ok(path)
-}
-
-fn connect(timeout: Duration) -> Result<UnixStream> {
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    socket.connect_timeout(&socket2::SockAddr::unix(socket_path()?)?, timeout)?;
-    Ok(socket.into())
-}
-
-/// The attestation, the IPC connection, and whether the answer is lasting:
-/// a socket nobody serves, or two different live peers. A timeout is not.
-pub(super) fn probe(
-    pinned: Option<libc::pid_t>,
-    deadline: Instant,
-) -> (Attestation, Option<UnixStream>, bool) {
-    let ipc = time_remaining(deadline).and_then(connect);
-    let ipc_peer = ipc
-        .as_ref()
-        .map_err(|e| anyhow!("{e:#}"))
-        .and_then(|ipc| peer_pid(ipc.as_raw_fd()));
-    // Without an IPC peer there is nothing to compare the Wayland peer with.
-    let wayland_peer = match &ipc_peer {
-        Ok(_) => time_remaining(deadline)
-            .and_then(wayland_connection_with_timeout)
-            .and_then(|wayland| peer_pid(wayland.backend().poll_fd().as_raw_fd())),
-        Err(_) => Err(anyhow!("not checked")),
-    };
-    let lasting = match &ipc {
-        Err(error) => error.downcast_ref::<io::Error>().is_some_and(|error| {
-            matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            )
-        }),
-        Ok(_) => ipc_peer.is_ok() && wayland_peer.is_ok(),
-    };
-    (attest(pinned, ipc_peer, wayland_peer), ipc.ok(), lasting)
-}
-
-/// The process instance is pinned by this runtime generation.
-pub(super) fn recognised() -> Result<libc::pid_t> {
-    let session = crate::session::current();
+pub(in crate::wayland) fn attested_wayland_socket() -> Result<UnixStream> {
     anyhow::ensure!(
-        session.native() == Some(crate::session::Compositor::Niri),
+        crate::session::native_is(crate::session::Compositor::Niri),
         "niri session unproven"
     );
-    Ok(session.display_peer.context("missing compositor peer")?.pid as libc::pid_t)
-}
-
-pub(super) fn attested_connection(deadline: Instant) -> Result<UnixStream> {
-    match probe(Some(recognised()?), deadline) {
-        (Attestation::Attested(_), Some(ipc), _) => Ok(ipc),
-        (Attestation::Unrelated(reason) | Attestation::Refused(reason), ..) => bail!("{reason}"),
-        (Attestation::Attested(_), None, _) => bail!("niri IPC connection unavailable"),
-    }
-}
-
-/// A Wayland client socket proven to reach the recognised niri process, for
-/// a keyboard helper that must not rediscover the display on its own.
-pub(in crate::wayland) fn attested_wayland_socket() -> Result<UnixStream> {
-    let pinned = recognised()?;
-    let socket = crate::session::wayland_socket_with_timeout(time_remaining(
+    crate::session::wayland_socket_with_timeout(time_remaining(
         crate::interaction::operation_deadline(QUERY_TIMEOUT),
-    )?)?;
-    let peer = peer_pid(socket.as_raw_fd())?;
-    if peer != pinned {
-        bail!("WAYLAND_DISPLAY is served by pid {peer}, not the recognised niri pid {pinned}");
-    }
-    Ok(socket)
+    )?)
 }
 
 /// IPC to the recognised niri process. One value serves one action: its
@@ -537,45 +426,6 @@ mod tests {
             std::thread::sleep(Duration::from_secs(2));
         });
         client
-    }
-
-    // ── Session attestation ─────────────────────────────────────────────────
-
-    #[test]
-    fn foreign_socket_before_recognition_is_an_unrelated_session() {
-        // A host desktop's inherited NIRI_SOCKET next to a nested compositor.
-        assert_eq!(
-            attest(None, Ok(10), Ok(20)),
-            Attestation::Unrelated(
-                "NIRI_SOCKET is served by pid 10 but WAYLAND_DISPLAY by pid 20".into()
-            )
-        );
-        assert!(matches!(
-            attest(None, Err(anyhow!("connection refused")), Ok(20)),
-            Attestation::Unrelated(_)
-        ));
-        assert_eq!(attest(None, Ok(20), Ok(20)), Attestation::Attested(20));
-    }
-
-    #[test]
-    fn recognised_niri_refuses_loss_mismatch_and_a_new_compositor() {
-        assert_eq!(attest(Some(20), Ok(20), Ok(20)), Attestation::Attested(20));
-        match attest(Some(20), Err(anyhow!("No such file or directory")), Ok(20)) {
-            Attestation::Refused(reason) => assert!(reason.contains("No such file or directory")),
-            other => panic!("socket loss must refuse, got {other:?}"),
-        }
-        assert_eq!(
-            attest(Some(20), Ok(20), Ok(30)),
-            Attestation::Refused(
-                "NIRI_SOCKET is served by pid 20 but WAYLAND_DISPLAY by pid 30".into()
-            )
-        );
-        assert_eq!(
-            attest(Some(20), Ok(40), Ok(40)),
-            Attestation::Refused(
-                "niri was recognised as pid 20, but the compositor is now pid 40".into()
-            )
-        );
     }
 
     // ── Transport ───────────────────────────────────────────────────────────

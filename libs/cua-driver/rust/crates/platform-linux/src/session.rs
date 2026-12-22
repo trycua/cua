@@ -151,6 +151,20 @@ impl Endpoints {
         Ok(Some(runtime.join(path)))
     }
 
+    #[cfg(target_os = "linux")]
+    fn ipc_path(&self, kind: Compositor) -> Option<PathBuf> {
+        use Compositor::*;
+        match kind {
+            Sway => self.path("SWAYSOCK"),
+            Niri => self.path("NIRI_SOCKET"),
+            Umbriel => self.path("UMBRIEL_SOCKET"),
+            Injected => self.path("CUA_INJECT_SOCKET"),
+            Hyprland => Some(self.hyprland_dir()?.join(".socket.sock")),
+            _ => None,
+        }
+        .filter(|path| path.is_absolute())
+    }
+
     pub(crate) fn wayland_path(&self) -> Option<PathBuf> {
         let display = self.path("WAYLAND_DISPLAY")?;
         if display.is_absolute() {
@@ -229,6 +243,38 @@ impl LinuxSession {
         self.compositor == Some(compositor)
             && matches!(self.attestation,
             Attestation::Proven {peer, ..} if peer.pid == pid && peer.alive())
+    }
+
+    /// Every new connection, including an event subscription, must still
+    /// belong to this session's original Wayland peer.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn connect_ipc(
+        &self,
+        kind: Compositor,
+        timeout: Duration,
+    ) -> Result<std::os::unix::net::UnixStream> {
+        anyhow::ensure!(
+            self.native() == Some(kind) && self.unproven().is_none(),
+            "{} session unproven",
+            kind.name()
+        );
+        let path = self
+            .endpoints
+            .ipc_path(kind)
+            .context("missing compositor IPC socket")?;
+        self.connect_peer(path, timeout)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn connect_peer(
+        &self,
+        path: PathBuf,
+        timeout: Duration,
+    ) -> Result<std::os::unix::net::UnixStream> {
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        socket.connect_timeout(&socket2::SockAddr::unix(path)?, timeout)?;
+        self.verify_peer(socket.as_raw_fd())?;
+        Ok(socket.into())
     }
 
     #[cfg(target_os = "linux")]
@@ -428,10 +474,7 @@ pub(crate) fn wayland_socket_with_timeout(
         .endpoints
         .wayland_path()
         .context("missing or invalid WAYLAND_DISPLAY")?;
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    socket.connect_timeout(&socket2::SockAddr::unix(path)?, timeout)?;
-    session.verify_peer(socket.as_raw_fd())?;
-    Ok(socket.into())
+    session.connect_peer(path, timeout)
 }
 
 #[cfg(target_os = "linux")]
@@ -591,11 +634,7 @@ mod attest {
             if !endpoints.0.contains_key(key) {
                 continue;
             }
-            let path = if kind == Compositor::Hyprland {
-                endpoints.hyprland_dir().map(|dir| dir.join(".socket.sock"))
-            } else {
-                endpoints.path(key)
-            };
+            let path = endpoints.ipc_path(kind);
             let owner = path
                 .and_then(|p| connect(&p, deadline.saturating_duration_since(Instant::now())))
                 .and_then(|sock| instance(sock.as_raw_fd()));

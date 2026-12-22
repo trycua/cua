@@ -1625,6 +1625,164 @@ async fn retrying_a_change_starts_a_service_that_is_down() {
     assert!(status.service.running);
 }
 
+/// Wraps a [`FakeServiceManager`] to report `kind: "windows-task"` so
+/// `confirm_running` executes instead of taking the `"fake"` fast path.
+struct ScriptedWindowsTask {
+    inner: Arc<FakeServiceManager>,
+    /// Once armed, the next `start()` sets `running` to stay true for this
+    /// many `state()` polls before dropping to `false`.
+    next_running_polls: std::sync::Mutex<Option<usize>>,
+    active_running_polls: std::sync::Mutex<Option<usize>>,
+}
+
+impl ScriptedWindowsTask {
+    fn new(inner: Arc<FakeServiceManager>) -> Self {
+        Self {
+            inner,
+            next_running_polls: std::sync::Mutex::new(None),
+            active_running_polls: std::sync::Mutex::new(None),
+        }
+    }
+    fn fail_next_start_after(&self, running_polls: usize) {
+        *self.next_running_polls.lock().unwrap() = Some(running_polls);
+    }
+}
+
+impl ServiceManager for ScriptedWindowsTask {
+    fn kind(&self) -> RunnerKind {
+        RunnerKind::WindowsTask
+    }
+    fn install(&self, spec: &ServiceSpec) -> Result<()> {
+        self.inner.install(spec)
+    }
+    fn start(&self) -> Result<()> {
+        self.inner.start()?;
+        if let Some(polls) = self.next_running_polls.lock().unwrap().take() {
+            *self.active_running_polls.lock().unwrap() = Some(polls);
+        }
+        Ok(())
+    }
+    fn stop(&self) -> Result<()> {
+        *self.active_running_polls.lock().unwrap() = None;
+        self.inner.stop()
+    }
+    fn uninstall(&self) -> Result<()> {
+        *self.active_running_polls.lock().unwrap() = None;
+        self.inner.uninstall()
+    }
+    fn state(&self) -> ServiceState {
+        let mut st = self.inner.state();
+        st.kind = "windows-task".into();
+        let mut guard = self.active_running_polls.lock().unwrap();
+        if let Some(remaining) = guard.as_mut() {
+            if *remaining > 0 {
+                *remaining -= 1;
+                st.running = true;
+            } else {
+                st.running = false;
+            }
+        }
+        st
+    }
+    fn port_free(&self, addr: std::net::SocketAddr, t: crate::ports::Transport) -> bool {
+        self.inner.port_free(addr, t)
+    }
+}
+
+#[tokio::test]
+async fn start_sharing_direct_stops_service_when_confirm_running_fails() {
+    use std::time::Duration;
+
+    let f = fixture();
+    let scripted = Arc::new(ScriptedWindowsTask::new(f.manager.clone()));
+    let host = Host::new(&f.home)
+        .with_service_manager(scripted.clone())
+        .with_confirm_timing(Duration::ZERO, Duration::from_millis(3));
+    let mut opts = SetupOptions::direct("10.1.2.3:3211".parse().unwrap());
+    opts.driver_bin = Some(f.driver.clone());
+    host.setup(opts, &NoAccount).await.unwrap();
+    host.stop_sharing().await.unwrap();
+
+    f.manager.calls.lock().unwrap().clear();
+    scripted.fail_next_start_after(0);
+    let err = host.start_sharing().await.unwrap_err();
+    assert!(err.to_string().contains("did not start"), "{err}");
+    assert_eq!(*f.manager.calls.lock().unwrap(), vec!["start", "stop"]);
+    assert!(!host.config().unwrap().unwrap().sharing);
+    assert!(!host.status().await.unwrap().service.running);
+}
+
+#[tokio::test]
+async fn start_sharing_relay_rolls_back_when_confirm_running_fails() {
+    use std::time::Duration;
+
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct-token", "user-1", Some("ada@example.com"));
+    let f = fixture();
+    let scripted = Arc::new(ScriptedWindowsTask::new(f.manager.clone()));
+    let host = Host::new(&f.home)
+        .with_service_manager(scripted.clone())
+        .with_confirm_timing(Duration::ZERO, Duration::from_millis(3))
+        .with_online_check(false);
+    let status = host
+        .setup(f.relay_opts(&relay.url), &StaticToken("acct-token".into()))
+        .await
+        .unwrap();
+    let id = status.machine_id.unwrap();
+    host.stop_sharing().await.unwrap();
+    f.manager.stop().unwrap();
+    assert!(!host.policy().unwrap().unwrap().sharing);
+    assert!(!relay.machine(&id).unwrap().sharing);
+
+    f.manager.calls.lock().unwrap().clear();
+    // 2 running polls cover `kind` + initial `while !running`; the first settle
+    // poll observes the driver exited.
+    scripted.fail_next_start_after(2);
+    let err = host.start_sharing().await.unwrap_err();
+    assert!(err.to_string().contains("did not stay running"), "{err}");
+    assert_eq!(
+        *f.manager.calls.lock().unwrap(),
+        vec!["install", "start", "stop"]
+    );
+    assert!(!host.config().unwrap().unwrap().sharing);
+    assert!(!host.policy().unwrap().unwrap().sharing);
+    assert!(!relay.machine(&id).unwrap().sharing);
+    assert!(!host.status().await.unwrap().service.running);
+}
+
+#[tokio::test]
+async fn start_sharing_relay_keeps_prior_sharing_flag_when_recovery_confirm_fails() {
+    use std::time::Duration;
+
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct-token", "user-1", Some("ada@example.com"));
+    let f = fixture();
+    let scripted = Arc::new(ScriptedWindowsTask::new(f.manager.clone()));
+    let host = Host::new(&f.home)
+        .with_service_manager(scripted.clone())
+        .with_confirm_timing(Duration::ZERO, Duration::from_millis(3))
+        .with_online_check(false);
+    let status = host
+        .setup(f.relay_opts(&relay.url), &StaticToken("acct-token".into()))
+        .await
+        .unwrap();
+    let id = status.machine_id.unwrap();
+    // Simulate a crashed service while sharing remained enabled.
+    f.manager.stop().unwrap();
+    f.manager.calls.lock().unwrap().clear();
+
+    scripted.fail_next_start_after(0);
+    let err = host.start_sharing().await.unwrap_err();
+    assert!(err.to_string().contains("did not start"), "{err}");
+    assert_eq!(
+        *f.manager.calls.lock().unwrap(),
+        vec!["install", "start", "stop"]
+    );
+    assert!(host.config().unwrap().unwrap().sharing);
+    assert!(host.policy().unwrap().unwrap().sharing);
+    assert!(relay.machine(&id).unwrap().sharing);
+}
+
 /// A probe that reports the driver's permissions.
 #[cfg(target_os = "macos")]
 struct GrantsProbe(Option<(bool, bool)>);

@@ -1273,6 +1273,8 @@ pub struct Host {
     /// The old LaunchAgent (tests; else [`service::Launchd`]).
     legacy: Option<Arc<dyn LegacyService>>,
     verify: VerifyTiming,
+    /// Optional `(start_wait, settle)` override for `confirm_running` (tests).
+    confirm_timing: Option<(std::time::Duration, std::time::Duration)>,
     /// Whether setup waits for the relay to report this machine online
     /// (`None`: yes, except under the test runner).
     online_check: Option<bool>,
@@ -1297,6 +1299,7 @@ impl Host {
             helper: None,
             legacy: None,
             verify: VerifyTiming::default(),
+            confirm_timing: None,
             online_check: None,
         }
     }
@@ -1326,6 +1329,16 @@ impl Host {
     /// How long a moved host service has to prove itself (tests).
     pub fn with_verify_timing(mut self, timing: VerifyTiming) -> Self {
         self.verify = timing;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_confirm_timing(
+        mut self,
+        start_wait: std::time::Duration,
+        settle: std::time::Duration,
+    ) -> Self {
+        self.confirm_timing = Some((start_wait, settle));
         self
     }
 
@@ -1901,11 +1914,7 @@ impl Host {
         write_json(&self.paths.config(), &config)?;
         manager.install(&self.service_spec(&config))?;
         progress.service = Some(runner);
-        manager.start()?;
-        if let Err(e) = confirm_running(manager.as_ref(), &self.paths.log()).await {
-            let _ = manager.stop();
-            return Err(e);
-        }
+        start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
         // "Added" means online for the user's other devices (CUA-3513): a
         // service that runs but never reaches the relay is not added.
         let online_check = self.online_check.unwrap_or(manager.state().kind != "fake");
@@ -2557,6 +2566,8 @@ impl Host {
         }
         match (&config.relay_url, &config.machine_id) {
             (Some(url), Some(id)) => {
+                let was_sharing = config.sharing;
+                let was_policy_sharing = self.policy()?.map(|p| p.sharing);
                 let token = read_secret(&self.paths.machine_token())?;
                 RelayClient::new(url)?.start_sharing(&token, id).await?;
                 self.set_policy_sharing(true)?;
@@ -2567,12 +2578,31 @@ impl Host {
                 // went down (a failed start) is started again here.
                 let manager = self.manager_for_config(&config);
                 if !manager.state().running {
-                    manager.install(&self.service_spec(&config))?;
-                    manager.start()?;
+                    let result = match manager.install(&self.service_spec(&config)) {
+                        Ok(()) => {
+                            start_and_confirm(
+                                manager.as_ref(),
+                                &self.paths.log(),
+                                self.confirm_timing,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = result {
+                        if was_policy_sharing == Some(false) {
+                            let _ = self.set_policy_sharing(false);
+                        }
+                        if !was_sharing && let Ok(relay) = RelayClient::new(url) {
+                            let _ = relay.stop_sharing(&token, id).await;
+                        }
+                        return Err(e);
+                    }
                 }
             }
             _ => {
-                self.manager_for_config(&config).start()?;
+                let manager = self.manager_for_config(&config);
+                start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
             }
         }
         config.sharing = true;
@@ -3758,11 +3788,30 @@ fn missing_libraries_message(missing: &[String]) -> String {
     )
 }
 
+/// Starts `manager` and confirms it stays running, stopping any partially
+/// started service if confirmation fails.
+async fn start_and_confirm(
+    manager: &dyn crate::service::ServiceManager,
+    log: &Path,
+    timing: Option<(std::time::Duration, std::time::Duration)>,
+) -> Result<()> {
+    manager.start()?;
+    if let Err(e) = confirm_running(manager, log, timing).await {
+        let _ = manager.stop();
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// After starting the service: it must still be running a few seconds
 /// later (a service that exits at once is restarted by its runner and looks
 /// "activating"), or setup fails with the reason instead of reporting
 /// success.
-async fn confirm_running(manager: &dyn crate::service::ServiceManager, log: &Path) -> Result<()> {
+async fn confirm_running(
+    manager: &dyn crate::service::ServiceManager,
+    log: &Path,
+    timing: Option<(std::time::Duration, std::time::Duration)>,
+) -> Result<()> {
     if manager.state().kind == "fake" {
         return Ok(());
     }
@@ -3776,7 +3825,12 @@ async fn confirm_running(manager: &dyn crate::service::ServiceManager, log: &Pat
     // appear (Windows scans a new executable on its first run), so a check
     // a second after the start found no process and reported a host that
     // then ran (CUA-3513).
-    let start_wait = std::time::Duration::from_millis(ms("CUA_HOST_START_WAIT_MS", 20_000));
+    let (start_wait, settle_dur) = timing.unwrap_or_else(|| {
+        (
+            std::time::Duration::from_millis(ms("CUA_HOST_START_WAIT_MS", 20_000)),
+            std::time::Duration::from_millis(ms("CUA_HOST_START_SETTLE_MS", 4000)),
+        )
+    });
     let started = std::time::Instant::now();
     while !manager.state().running {
         if started.elapsed() >= start_wait {
@@ -3792,8 +3846,7 @@ async fn confirm_running(manager: &dyn crate::service::ServiceManager, log: &Pat
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     // Then it must stay up.
-    let settle = ms("CUA_HOST_START_SETTLE_MS", 4000);
-    let step = std::time::Duration::from_millis((settle / 3).max(1));
+    let step = (settle_dur / 3).max(std::time::Duration::from_millis(1));
     for _ in 0..3 {
         tokio::time::sleep(step).await;
         let st = manager.state();

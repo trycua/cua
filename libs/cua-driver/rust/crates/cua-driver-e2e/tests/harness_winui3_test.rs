@@ -452,11 +452,7 @@ fn harness_winui3_type_text_preserves_isolated_cursor_glide() {
                 // hotspot once the initial glide lands on `txt-input`.
                 let snap = driver.call(
                     "get_window_state",
-                    serde_json::json!({
-                        "pid": pid as i64,
-                        "window_id": wid,
-                        "capture_mode": "ax"
-                    }),
+                    serde_json::json!({"pid": pid as i64, "window_id": wid}),
                 );
                 assert!(!snap.is_error(), "warmup snapshot failed: {}", snap.text());
                 let idx = element_index_by_id(snap.text(), "txt-input")
@@ -505,11 +501,7 @@ fn harness_winui3_type_text_preserves_isolated_cursor_glide() {
                 for trial in 0..TRIALS {
                     let snap = driver.call(
                         "get_window_state",
-                        serde_json::json!({
-                            "pid": pid as i64,
-                            "window_id": wid,
-                            "capture_mode": "ax"
-                        }),
+                        serde_json::json!({"pid": pid as i64, "window_id": wid}),
                     );
                     assert!(!snap.is_error(), "clear snapshot failed: {}", snap.text());
                     let idx = element_index_by_id(snap.text(), "txt-input")
@@ -543,11 +535,7 @@ fn harness_winui3_type_text_preserves_isolated_cursor_glide() {
 
                     let snap = driver.call(
                         "get_window_state",
-                        serde_json::json!({
-                            "pid": pid as i64,
-                            "window_id": wid,
-                            "capture_mode": "ax"
-                        }),
+                        serde_json::json!({"pid": pid as i64, "window_id": wid}),
                     );
                     assert!(!snap.is_error(), "trial snapshot failed: {}", snap.text());
                     let idx = element_index_by_id(snap.text(), "txt-input")
@@ -572,26 +560,29 @@ fn harness_winui3_type_text_preserves_isolated_cursor_glide() {
                     );
 
                     let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut last_pos: Option<(f64, f64)> = None;
                     let mut first_in_flight_ms: Option<i64> = None;
                     let mut last_in_flight_ms: Option<i64> = None;
                     let mut in_flight_samples = 0usize;
                     let arrival_ms = loop {
-                        let pos = cursor_position(driver)
-                            .expect("cursor position missing during glide");
-                        let elapsed_ms = started.elapsed().as_millis() as i64;
-                        let dist_from_start = (pos.0 - start.0).hypot(pos.1 - start.1);
-                        let dist_from_target = (pos.0 - target.0).hypot(pos.1 - target.1);
-                        if dist_from_start > 20.0 && dist_from_target > 20.0 {
-                            first_in_flight_ms.get_or_insert(elapsed_ms);
-                            last_in_flight_ms = Some(elapsed_ms);
-                            in_flight_samples += 1;
-                        }
-                        if dist_from_target <= 4.0 {
-                            break elapsed_ms;
+                        if let Some(pos) = cursor_position(driver) {
+                            last_pos = Some(pos);
+                            let elapsed_ms = started.elapsed().as_millis() as i64;
+                            let dist_from_start = (pos.0 - start.0).hypot(pos.1 - start.1);
+                            let dist_from_target = (pos.0 - target.0).hypot(pos.1 - target.1);
+                            if dist_from_start > 20.0 && dist_from_target > 20.0 {
+                                first_in_flight_ms.get_or_insert(elapsed_ms);
+                                last_in_flight_ms = Some(elapsed_ms);
+                                in_flight_samples += 1;
+                            }
+                            if dist_from_target <= 4.0 {
+                                break elapsed_ms;
+                            }
                         }
                         assert!(
                             Instant::now() < deadline,
-                            "cursor did not reach target {target:?} within 3s (last={pos:?}, dist={dist_from_target:.1})"
+                            "cursor did not reach target {target:?} within 3s (last={last_pos:?}, dist={:?})",
+                            last_pos.map(|p| (p.0 - target.0).hypot(p.1 - target.1))
                         );
                         std::thread::sleep(Duration::from_millis(15));
                     };

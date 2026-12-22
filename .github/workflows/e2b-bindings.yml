@@ -11,10 +11,8 @@
 #     ci-cua-sdk.yml's `swift` job runs the same suite there too.
 #   - a failed main or nightly run opens or updates one issue (`report` job).
 #
-# It uses the same Rust cache family (cua-sdk-swift) as ci-cua-sdk.yml's
-# swift job, which main's pushes and the nightly keep warm. (It used to share
-# the macOS `libs-cua` family with jobs of other shapes: 4 GB full of
-# their units, 22% hits, a 35 to 46 minute release build on every PR.)
+# This builds the full release dylib, as does ci-infinite-canvas-swift.yml.
+# They share one family. The SDK CI jobs have a cheaper release profile.
 name: e2b-bindings
 
 on:
@@ -53,7 +51,6 @@ env:
   CUA_TELEMETRY: "0"
   DO_NOT_TRACK: "1"
   CARGO_TERM_COLOR: always
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_BUILD_JOBS: "4"
 
 jobs:
@@ -75,8 +72,7 @@ jobs:
         id: cache
         with:
           workspaces: libs/cua
-          shared-key: cua-sdk-swift
-          size: 8G
+          shared-key: libs-cua-sdk-release-macos
           save-always: "true"
       - name: Release cua-sdk dylib
         run: cargo build --locked --release -p cua-sdk-native

@@ -55,6 +55,16 @@ workflow.
   and build jobs of the same workspace use separate families because they
   compile different units; jobs of the same shape share one on purpose, so one
   main run warms all of them. The `key` input is ignored.
+* Keep the same `CARGO_*` environment on every reader and writer of a family.
+  Even a release profile override can invalidate debug compiles. The
+  `fast-link` and `dev-debug` inputs use Cargo configuration so only the
+  affected compiler arguments change. The family and writer checks live in
+  `.github/scripts/tests/test_rust_cache_families.py`.
+* MCP discovery seeds `cua-driver-fast` on main for the native docs checks,
+  live smoke tests and quick E2E driver builds. Mixed jobs can restore an
+  additional family with `preload: "true"` before starting sccache. They
+  must leave the combined directory read-only in Actions. The post-merge
+  E2E gate and Swift linker probe still link the shipping profile.
 * The cache key is `sccache-v2-<OS>-<arch>-<family>_<UTC date>`. The `_` cannot
   occur in a family, so a family is never a prefix of another (`libs-cua` used
   to restore `libs-cua-build-fixtures`' entry). Bump `v2` to start every
@@ -95,6 +105,10 @@ workflow.
 * When sccache cannot start, cargo compiles normally.
 * sccache hashes the rustc version into every object key, so a toolchain bump
   simply misses until main re-seeds, and the cap ages the old objects out.
+
+The Nix Linux workflow shares this cache budget. Only its scheduled run
+saves a store, with a garbage collection target of 2 GiB per matrix entry.
+Pull requests and pushes restore the latest matching store.
 
 ## Rust tests: build once, run in shards
 

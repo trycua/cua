@@ -102,7 +102,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          key: arch-pacman
+          shared-key: linux-pacman
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build exact candidate and native package tests
         working-directory: libs/cua-driver/rust
@@ -145,10 +145,6 @@ jobs:
     # 10 to 14 minutes warm. The headroom covers a run with neither the
     # sccache nor the apt package cache warm while the Ubuntu mirror is slow.
     timeout-minutes: 45
-    env:
-      # Dozens of debug test binaries: line tables keep backtraces useful
-      # without full debug info filling the runner disk at link time.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: ./.github/actions/linux-rust-prep
@@ -165,6 +161,9 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
+          shared-key: linux-unit
+          # Keep backtraces without filling the disk with debug info.
+          dev-debug: line-tables-only
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Linux build dependencies
         uses: ./.github/actions/apt-install

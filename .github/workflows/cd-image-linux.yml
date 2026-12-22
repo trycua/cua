@@ -290,7 +290,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          key: cli-${{ matrix.arch }}
+          shared-key: libs-cua-image-cli
       - name: Build the cua CLI
         working-directory: libs/cua
         run: cargo build --release --locked -p cua-cli --features byoc

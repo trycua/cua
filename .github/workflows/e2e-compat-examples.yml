@@ -104,6 +104,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: ./.github/actions/rust-cache
         with:
+          shared-key: libs-cua-compat
           workspaces: |
             libs/cua
             libs/cua-spacesd

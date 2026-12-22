@@ -156,6 +156,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
+          shared-key: libs-cua-core
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       # The mirrors are generated from the core and committed. On a pull
@@ -335,6 +336,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: 4
+      CARGO_TERM_COLOR: always
       AUTOFIX: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
@@ -347,6 +349,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
+          shared-key: libs-cua-sdk-release-macos
           save-if: "false"
       - name: Download the Cua Spaces app library
         uses: actions/download-artifact@v4

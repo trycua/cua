@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import unittest
 
+import yaml
+
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW_PATH = REPO_ROOT / ".github/workflows/ci-nix-linux.yml"
@@ -60,6 +62,16 @@ class TestCiNixLinuxPaths(unittest.TestCase):
         self.workflow = WORKFLOW_PATH.read_text()
         self.pull_request_paths = event_paths(self.workflow, "pull_request")
         self.push_paths = event_paths(self.workflow, "push")
+
+    def test_only_the_nightly_run_saves_a_trimmed_store(self) -> None:
+        workflow = yaml.safe_load(self.workflow)
+        self.assertTrue(workflow[True]["schedule"])
+        steps = workflow["jobs"]["rust-source"]["steps"]
+        cache, = [s["with"] for s in steps if s.get("uses", "").startswith("nix-community/cache-nix-action@")]
+        self.assertEqual(cache["save"], "${{ github.event_name == 'schedule' }}")
+        self.assertEqual(cache["gc-max-store-size"], "2G")
+        self.assertIn(".github/workflows/ci-nix-linux.yml", cache["primary-key"])
+        self.assertTrue(cache["primary-key"].startswith(cache["restore-prefixes-first-match"]))
 
     def workflow_selected(self, changed_paths: tuple[str, ...]) -> bool:
         """Does a main push of these paths run the workflow (the full list)?"""

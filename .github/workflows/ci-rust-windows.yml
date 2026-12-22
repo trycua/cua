@@ -93,7 +93,9 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: windows-unit
+          # All three shards compile the same targets before splitting tests.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - name: Record Windows runner session
         id: runner-session
         shell: pwsh

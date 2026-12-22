@@ -142,6 +142,12 @@ jobs:
         shell: pwsh
         run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Start
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      # Only the PR shared lane builds the fast driver alongside the tests.
+      - uses: ./.github/actions/rust-cache
+        if: github.event_name == 'pull_request' && env.CUA_E2E_DESKTOP == 'shared'
+        with:
+          shared-key: cua-driver-fast
+          preload: "true"
       # Full Electron runs consume all Rust binaries. Tauri still builds its fixture.
       - uses: ./.github/actions/rust-cache
         if: env.CUA_E2E_DESKTOP != 'all' || matrix.shard.name != 'electron'
@@ -208,7 +214,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          shared-key: cua-driver-e2e-shared
+          shared-key: ${{ matrix.part == 'driver' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'cua-driver-fast' || 'cua-driver-e2e-shared' }}
           fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           save-if: ${{ matrix.part == 'tests' && github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' }}
       - name: Compile desktop binaries for this run
@@ -380,7 +386,7 @@ jobs:
         with:
           fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
-          shared-key: cua-driver-e2e-shared
+          shared-key: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'cua-driver-fast' || 'cua-driver-e2e-shared' }}
           save-if: "false"
       - name: Verify installer runner is interactive
         shell: pwsh

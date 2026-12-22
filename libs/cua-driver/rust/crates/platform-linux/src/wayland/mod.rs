@@ -625,6 +625,17 @@ impl Dispatch<WlSeat, ()> for State {
     }
 }
 
+/// Whether a `wl_output.mode` event carries the protocol's `current` flag.
+/// Compositors such as Mir emit every connector mode in order with only the
+/// active mode flagged `current`, so accepting unflagged trailing modes would
+/// overwrite the active output dimensions with a smaller resolution.
+fn is_current_output_mode(flags: WEnum<wl_output::Mode>) -> bool {
+    match flags {
+        WEnum::Value(mode) => mode.contains(wl_output::Mode::Current),
+        WEnum::Unknown(bits) => bits & wl_output::Mode::Current.bits() != 0,
+    }
+}
+
 impl Dispatch<WlOutput, ()> for State {
     fn event(
         state: &mut Self,
@@ -647,12 +658,22 @@ impl Dispatch<WlOutput, ()> for State {
             }
             return;
         }
-        // Remember the output resolution so `click` can aim at its centre.
-        // Modes are reported in the panel's native orientation; the geometry
+        if state.output.as_ref() != Some(output) {
+            return;
+        }
+        // Track only the primary output's current mode so virtual-pointer
+        // extents and the origin-centre default match the active resolution
+        // rather than trailing non-current modes or secondary outputs. Modes
+        // are reported in the panel's native orientation; the geometry
         // transform turns them into the logical frame input coordinates use.
         match event {
-            wl_output::Event::Mode { width, height, .. } => {
-                state.output_mode = (width.max(0) as u32, height.max(0) as u32);
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } if is_current_output_mode(flags) && width > 0 && height > 0 => {
+                state.output_mode = (width as u32, height as u32);
             }
             wl_output::Event::Geometry {
                 transform: WEnum::Value(transform),
@@ -2155,16 +2176,25 @@ fn open_vptr_session_in(
     activate_window_id: Option<u64>,
     snapshot: Option<&hyprland::DesktopSnapshot>,
 ) -> anyhow::Result<VptrSession> {
+    let niri = niri::is_session();
+    let conn = wayland_connection(niri)?;
+    open_vptr_session_on(conn, niri, activate_window_id, snapshot)
+}
+
+fn open_vptr_session_on(
+    conn: Connection,
+    niri: bool,
+    activate_window_id: Option<u64>,
+    snapshot: Option<&hyprland::DesktopSnapshot>,
+) -> anyhow::Result<VptrSession> {
     // A niri window is activated by the pointer gate, once the action is
     // admitted; its id never reaches the foreign-toplevel match below.
-    let niri = niri::is_session();
     let deadline = niri.then(|| {
         crate::input::action::current().map_or_else(
             || std::time::Instant::now() + NIRI_POINTER_TIMEOUT,
             |action| action.deadline(),
         )
     });
-    let conn = wayland_connection(niri)?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
@@ -5752,6 +5782,360 @@ mod tests {
             0,
             "a 1-pixel output has nowhere else"
         );
+    }
+
+    mod vptr_output_mode_tests {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        use super::super::*;
+
+        const MODE_CURRENT: u32 = 0x1;
+        const MODE_PREFERRED: u32 = 0x2;
+
+        #[derive(Clone, Debug)]
+        struct OutputSpec {
+            name: &'static str,
+            transform: i32,
+            modes: Vec<(u32, i32, i32)>,
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum VptrReq {
+            MotionAbsolute {
+                x: u32,
+                y: u32,
+                x_extent: u32,
+                y_extent: u32,
+            },
+            Button {
+                button: u32,
+                state: u32,
+            },
+            Frame,
+            Destroy,
+        }
+
+        fn push_string(out: &mut Vec<u8>, s: &str) {
+            let bytes = s.as_bytes();
+            let padded = (bytes.len() + 4) & !3;
+            out.extend_from_slice(&((bytes.len() + 1) as u32).to_ne_bytes());
+            out.extend_from_slice(bytes);
+            out.resize(out.len() + padded - bytes.len(), 0);
+        }
+
+        fn message(object: u32, opcode: u16, payload: &[u8]) -> Vec<u8> {
+            let size = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(size as usize);
+            out.extend_from_slice(&object.to_ne_bytes());
+            out.extend_from_slice(&((size << 16) | u32::from(opcode)).to_ne_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn global_event(registry: u32, name: u32, interface: &str, version: u32) -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&name.to_ne_bytes());
+            push_string(&mut payload, interface);
+            payload.extend_from_slice(&version.to_ne_bytes());
+            message(registry, 0, &payload)
+        }
+
+        fn output_geometry_event(output: u32, transform: i32) -> Vec<u8> {
+            let mut payload = Vec::new();
+            for v in [0i32, 0, 309, 174, 0] {
+                payload.extend_from_slice(&v.to_ne_bytes());
+            }
+            push_string(&mut payload, "Test");
+            push_string(&mut payload, "Panel");
+            payload.extend_from_slice(&transform.to_ne_bytes());
+            message(output, 0, &payload)
+        }
+
+        fn output_mode_event(output: u32, flags: u32, width: i32, height: i32) -> Vec<u8> {
+            let mut payload = Vec::with_capacity(16);
+            payload.extend_from_slice(&flags.to_ne_bytes());
+            payload.extend_from_slice(&width.to_ne_bytes());
+            payload.extend_from_slice(&height.to_ne_bytes());
+            payload.extend_from_slice(&60_000i32.to_ne_bytes());
+            message(output, 1, &payload)
+        }
+
+        fn output_name_event(output: u32, name: &str) -> Vec<u8> {
+            let mut payload = Vec::new();
+            push_string(&mut payload, name);
+            message(output, 4, &payload)
+        }
+
+        fn word(bytes: &[u8], index: usize) -> u32 {
+            let start = index * 4;
+            u32::from_ne_bytes(bytes[start..start + 4].try_into().unwrap())
+        }
+
+        fn serve(
+            mut stream: UnixStream,
+            outputs: Vec<OutputSpec>,
+            late_modes: Vec<(u32, i32, i32)>,
+        ) -> Vec<VptrReq> {
+            let mut globals: Vec<(&str, u32)> =
+                vec![("wl_seat", 7), ("zwlr_virtual_pointer_manager_v1", 2)];
+            for _ in &outputs {
+                globals.push(("wl_output", 4));
+            }
+            let mut registry = 0u32;
+            let mut vptr_mgr = 0u32;
+            let mut vptr = 0u32;
+            let mut primary_output = 0u32;
+            let mut next_output = outputs.into_iter();
+            let mut pending = Vec::new();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut recorded = Vec::new();
+            let mut syncs = 0usize;
+            loop {
+                while buffer.len() < 8 || buffer.len() < (word(&buffer, 1) >> 16) as usize {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return recorded,
+                        Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let size = (word(&buffer, 1) >> 16) as usize;
+                let req: Vec<u8> = buffer.drain(..size).collect();
+                let (object, opcode) = (word(&req, 0), word(&req, 1) & 0xffff);
+                match (object, opcode) {
+                    (1, 0) => {
+                        syncs += 1;
+                        if syncs == 6 && primary_output != 0 {
+                            for &(flags, width, height) in &late_modes {
+                                pending.extend(output_mode_event(
+                                    primary_output,
+                                    flags,
+                                    width,
+                                    height,
+                                ));
+                            }
+                            if !late_modes.is_empty() {
+                                pending.extend(message(primary_output, 2, &[]));
+                            }
+                        }
+                        let cb = word(&req, 2);
+                        pending.extend(message(cb, 0, &0u32.to_ne_bytes()));
+                        pending.extend(message(1, 1, &cb.to_ne_bytes()));
+                        if stream.write_all(&pending).is_err() {
+                            return recorded;
+                        }
+                        pending.clear();
+                    }
+                    (1, 1) => {
+                        registry = word(&req, 2);
+                        for (idx, (iface, version)) in globals.iter().enumerate() {
+                            pending.extend(global_event(registry, idx as u32 + 1, iface, *version));
+                        }
+                    }
+                    (obj, 0) if obj == registry => {
+                        let name = word(&req, 2) as usize - 1;
+                        let new_id = word(&req, req.len() / 4 - 1);
+                        match globals[name].0 {
+                            "zwlr_virtual_pointer_manager_v1" => vptr_mgr = new_id,
+                            "wl_output" => {
+                                if let Some(spec) = next_output.next() {
+                                    if primary_output == 0 {
+                                        primary_output = new_id;
+                                    }
+                                    pending.extend(output_name_event(new_id, spec.name));
+                                    pending.extend(output_geometry_event(new_id, spec.transform));
+                                    for (flags, width, height) in spec.modes {
+                                        pending.extend(output_mode_event(
+                                            new_id, flags, width, height,
+                                        ));
+                                    }
+                                    pending.extend(message(new_id, 3, &1i32.to_ne_bytes()));
+                                    pending.extend(message(new_id, 2, &[]));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    (obj, 0) if obj == vptr_mgr => {
+                        vptr = word(&req, 3);
+                    }
+                    (obj, 1) if obj == vptr => {
+                        recorded.push(VptrReq::MotionAbsolute {
+                            x: word(&req, 3),
+                            y: word(&req, 4),
+                            x_extent: word(&req, 5),
+                            y_extent: word(&req, 6),
+                        });
+                    }
+                    (obj, 2) if obj == vptr => {
+                        recorded.push(VptrReq::Button {
+                            button: word(&req, 3),
+                            state: word(&req, 4),
+                        });
+                    }
+                    (obj, 4) if obj == vptr => recorded.push(VptrReq::Frame),
+                    (obj, 8) if obj == vptr => recorded.push(VptrReq::Destroy),
+                    _ => {}
+                }
+            }
+        }
+
+        fn snapshot_without_pointer() -> hyprland::DesktopSnapshot {
+            hyprland::DesktopSnapshot {
+                frame: hyprland::DesktopFrame {
+                    x: 0,
+                    y: 0,
+                    width: 1366,
+                    height: 768,
+                    scale: 1.0,
+                    outputs: Vec::new(),
+                },
+                pointer: None,
+            }
+        }
+
+        #[test]
+        fn virtual_pointer_keeps_current_mode_when_trailing_non_current_modes_arrive() {
+            // Mir emits every connector mode in order, marking only the active
+            // mode with `current` (e.g. 1366x768 followed by smaller modes down
+            // to 640x480). Ignoring the flag would shrink the extent to 640x480
+            // and clamp clicks in a right-hand window onto the screen edge.
+            let outputs = vec![OutputSpec {
+                name: "eDP-1",
+                transform: 0,
+                modes: vec![
+                    (MODE_CURRENT | MODE_PREFERRED, 1366, 768),
+                    (0, 1280, 720),
+                    (0, 1024, 768),
+                    (0, 800, 600),
+                    (0, 640, 480),
+                ],
+            }];
+            let (client, server) = UnixStream::pair().unwrap();
+            let compositor = std::thread::spawn(move || serve(server, outputs, Vec::new()));
+            let conn = Connection::from_socket(client).unwrap();
+            let snap = snapshot_without_pointer();
+            let mut sess = open_vptr_session_on(conn, false, None, Some(&snap)).unwrap();
+            assert_eq!((sess.output_w, sess.output_h), (1366, 768));
+            assert_eq!(sess.abs(1078, 252), (1078, 252));
+            assert_eq!(sess.abs(1208, 452), (1208, 452));
+            assert_eq!(sess.abs(1008, 392), (1008, 392));
+
+            let (px, py) = sess.abs(1078, 252);
+            sess.point_at(px, py).unwrap();
+            sess.press(BTN_LEFT).unwrap();
+            sess.release(BTN_LEFT).unwrap();
+            sess.finish().unwrap();
+
+            let recorded = compositor.join().unwrap();
+            assert_eq!(
+                recorded,
+                vec![
+                    VptrReq::MotionAbsolute {
+                        x: 1077,
+                        y: 252,
+                        x_extent: 1366,
+                        y_extent: 768,
+                    },
+                    VptrReq::Frame,
+                    VptrReq::MotionAbsolute {
+                        x: 1078,
+                        y: 252,
+                        x_extent: 1366,
+                        y_extent: 768,
+                    },
+                    VptrReq::Frame,
+                    VptrReq::Button {
+                        button: BTN_LEFT,
+                        state: 1,
+                    },
+                    VptrReq::Frame,
+                    VptrReq::Button {
+                        button: BTN_LEFT,
+                        state: 0,
+                    },
+                    VptrReq::Frame,
+                    VptrReq::Destroy,
+                ]
+            );
+        }
+
+        #[test]
+        fn virtual_pointer_ignores_non_current_and_empty_modes_and_applies_mode_switches() {
+            let outputs = vec![OutputSpec {
+                name: "eDP-1",
+                transform: 1,
+                modes: vec![
+                    (MODE_PREFERRED, 1920, 1080),
+                    (MODE_CURRENT, 1366, 768),
+                    (MODE_CURRENT, 0, 768),
+                    (0, 640, 480),
+                ],
+            }];
+            let late_modes = vec![(0, 800, 600), (MODE_CURRENT, 1280, 720), (0, 640, 480)];
+            let (client, server) = UnixStream::pair().unwrap();
+            let compositor = std::thread::spawn(move || serve(server, outputs, late_modes));
+            let conn = Connection::from_socket(client).unwrap();
+            let snap = snapshot_without_pointer();
+            let mut sess = open_vptr_session_on(conn, false, None, Some(&snap)).unwrap();
+            assert_eq!((sess.output_w, sess.output_h), (768, 1366));
+
+            sess.sync().unwrap();
+            assert_eq!((sess.state.output_w, sess.state.output_h), (720, 1280));
+            sess.finish().unwrap();
+            compositor.join().unwrap();
+        }
+
+        #[test]
+        fn secondary_output_mode_and_transform_do_not_clobber_primary_output() {
+            let outputs = vec![
+                OutputSpec {
+                    name: "eDP-1",
+                    transform: 0,
+                    modes: vec![(MODE_CURRENT | MODE_PREFERRED, 1366, 768)],
+                },
+                OutputSpec {
+                    name: "HDMI-1",
+                    transform: 1,
+                    modes: vec![(MODE_CURRENT, 640, 480)],
+                },
+            ];
+            let (client, server) = UnixStream::pair().unwrap();
+            let compositor = std::thread::spawn(move || serve(server, outputs, Vec::new()));
+            let conn = Connection::from_socket(client).unwrap();
+            let snap = snapshot_without_pointer();
+            let sess = open_vptr_session_on(conn, false, None, Some(&snap)).unwrap();
+            assert_eq!((sess.output_w, sess.output_h), (1366, 768));
+            assert_eq!(sess.state.output_transform, 0);
+            assert_eq!(sess.state.output_name.as_deref(), Some("eDP-1"));
+            let names: Vec<_> = sess
+                .state
+                .outputs
+                .iter()
+                .map(|(_, name)| name.as_deref())
+                .collect();
+            assert_eq!(names, vec![Some("eDP-1"), Some("HDMI-1")]);
+            sess.finish().unwrap();
+            compositor.join().unwrap();
+        }
+
+        #[test]
+        fn current_output_mode_flag_check_handles_known_and_unknown_bits() {
+            assert!(is_current_output_mode(WEnum::Value(
+                wl_output::Mode::Current
+            )));
+            assert!(is_current_output_mode(WEnum::Value(
+                wl_output::Mode::Current | wl_output::Mode::Preferred
+            )));
+            assert!(!is_current_output_mode(WEnum::Value(
+                wl_output::Mode::Preferred
+            )));
+            assert!(!is_current_output_mode(WEnum::Value(
+                wl_output::Mode::empty()
+            )));
+            assert!(is_current_output_mode(WEnum::Unknown(0b101)));
+            assert!(!is_current_output_mode(WEnum::Unknown(0b100)));
+        }
     }
 
     use super::*;

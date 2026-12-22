@@ -755,7 +755,7 @@ fn def() -> &'static ToolDef {
                 "scope": {
                     "type": "string",
                     "enum": ["window", "desktop"],
-                    "description": "Default \"window\". \"desktop\": x,y with no pid/window_id are true screen pixels from get_desktop_state."
+                    "description": "Default \"window\". \"desktop\": x,y with no pid/window_id are get_desktop_state screenshot pixels."
                 }
             },
             "additionalProperties": false
@@ -822,13 +822,14 @@ impl ClickTool {
             // ── Desktop-screenshot pixels → logical screen points ──────────────
             // The vision invariant: the pixel an agent reads off the screenshot it
             // was handed is the pixel that gets clicked. `get_desktop_state`
-            // returns the display at NATIVE pixels (e.g. 3024×1964 on a 2× Retina
-            // display whose logical size is 1512×982), but everything below — the
+            // captures the display at native pixels (e.g. 3024×1964 on a 2×
+            // Retina display whose logical size is 1512×982) and may downsize
+            // it to `max_image_dimension` (default 1366 px); without
+            // `capture_id`, `desktop_capture_scale` scales capped coordinates
+            // back to native pixels at dispatch. Everything below — the
             // window-under-point hit test (logical CGWindow bounds), the cursor
-            // warp, and the CGEvent post — operates in LOGICAL screen points. So
-            // x,y arrive in desktop-SCREENSHOT space (what the agent reads off the
-            // PNG) and must be divided by the screenshot↔logical ratio, or a
-            // center-pixel pick warps to the corner (off by the backing scale).
+            // warp, and the CGEvent post — operates in LOGICAL screen points,
+            // so native pixels must be divided by the backing scale.
             let (sx, sy) = if let Some(ref capture_id) = capture_id {
                 match self
                     .state

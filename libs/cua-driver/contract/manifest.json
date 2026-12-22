@@ -1150,7 +1150,7 @@
     },
     {
       "name": "get_desktop_state",
-      "description": "Capture the complete primary display at native resolution for a desktop-scope GUI loop.",
+      "description": "Capture the complete primary display for a desktop-scope GUI loop (omitting max_image_dimension defaults to 1366 px on macOS; pass 0 for full-size native capture; Linux and Windows return full-size capture by default).",
       "platforms": [
         "macos",
         "windows",
@@ -1174,7 +1174,7 @@
         "additionalProperties": false,
         "properties": {
           "max_image_dimension": {
-            "description": "Optional long-edge cap for the returned PNG, in pixels. Omitted or 0\nreturns the full-size capture. When the cap downsizes the image,\ndesktop-scope x/y taken from it are mapped back automatically.",
+            "description": "Optional long-edge cap for the returned PNG, in pixels. Pass 0 for\nfull-size native capture. When omitted, macOS uses the configured\ndefault (1366 unless changed via config), while Linux and Windows return\nthe full-size capture. When the cap downsizes the image, desktop-scope\nx/y taken from it are mapped back automatically.",
             "minimum": 0,
             "type": "integer"
           },

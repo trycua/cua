@@ -608,7 +608,7 @@
       "type": "string"
      },
      "scope": {
-      "description": "Default \"window\". \"desktop\": x,y with no pid/window_id are true screen pixels from get_desktop_state.",
+      "description": "Default \"window\". \"desktop\": x,y with no pid/window_id are get_desktop_state screenshot pixels.",
       "enum": [
        "window",
        "desktop"
@@ -861,7 +861,7 @@
      },
      "scope": {
       "default": "window",
-      "description": "Use desktop with no pid/window_id for native get_desktop_state screenshot coordinates.",
+      "description": "Use desktop with no pid/window_id for get_desktop_state screenshot coordinates.",
       "enum": [
        "window",
        "desktop"
@@ -1517,14 +1517,14 @@
    "read_only": true
   },
   {
-   "description": "Capture the full display. The long edge is capped at `max_image_dimension` (the configured default unless given); pixels of the returned image map back to the screen through its capture. Use its PNG as the coordinate source for actions whose target is {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.",
+   "description": "Capture the full display. The long edge is capped at `max_image_dimension` (the configured default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned image map back to the screen through the session's desktop capture scale or its `capture_id`. Use its PNG as the coordinate source for actions whose target is {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
      "max_image_dimension": {
-      "description": "Optional long-edge cap for the returned PNG, in pixels (aspect ratio preserved). Omitted or 0 returns the full-size capture. When the cap downsizes the image, the response reports `screenshot_original_width/height`, and x/y read off it for this session's later scope:\"desktop\" actions (or passed with its `capture_id`) are mapped back to the full-size frame automatically.",
+      "description": "Optional long-edge cap for the returned PNG, in pixels (aspect ratio preserved). Pass 0 for full-size native capture. When omitted, macOS uses the configured default (1366 unless changed via config), while Linux and Windows return the full-size capture. When the cap downsizes the image, the response reports `screenshot_original_width/height`, and x/y read off it for this session's later scope:\"desktop\" actions (or passed with its `capture_id`) are mapped back to the full-size frame automatically.",
       "minimum": 0,
       "type": "integer"
      },
@@ -1560,7 +1560,7 @@
    "read_only": true
   },
   {
-   "description": "Move a cursor to (x, y). With target {kind: \"window\", pid, window_id}, x/y are window screenshot pixels (as for click) and only the agent cursor moves there; in a background app it also hovers through a route that leaves the real pointer alone where one exists (AXShowAlternateUI on the element under the point, or an Electron page) and says so. Without a target, moves only the agent cursor overlay, in screen points. Other macOS hover and tooltips follow the real pointer, so most background apps see no hover; for a web page in Chrome, Edge or Brave use browser_pointer hover instead. With scope=desktop, moves the user's real OS pointer in native get_desktop_state screenshot coordinates; over a window of an app that is not in front it refuses unless delivery_mode is \"foreground\".",
+   "description": "Move a cursor to (x, y). With target {kind: \"window\", pid, window_id}, x/y are window screenshot pixels (as for click) and only the agent cursor moves there; in a background app it also hovers through a route that leaves the real pointer alone where one exists (AXShowAlternateUI on the element under the point, or an Electron page) and says so. Without a target, moves only the agent cursor overlay, in screen points. Other macOS hover and tooltips follow the real pointer, so most background apps see no hover; for a web page in Chrome, Edge or Brave use browser_pointer hover instead. With scope=desktop, moves the user's real OS pointer in get_desktop_state screenshot coordinates; over a window of an app that is not in front it refuses unless delivery_mode is \"foreground\".",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -1620,7 +1620,7 @@
       "type": "object"
      },
      "x": {
-      "description": "Destination X. Window target: window screenshot pixels. No target: screen points for the agent cursor overlay. Desktop scope: native get_desktop_state screenshot pixels.",
+      "description": "Destination X. Window target: window screenshot pixels. No target: screen points for the agent cursor overlay. Desktop scope: get_desktop_state screenshot pixels.",
       "type": "number"
      },
      "y": {

@@ -1276,7 +1276,8 @@ pub fn load_driver_config() -> DriverConfig {
     cfg
 }
 
-/// Convert native pixels from `get_desktop_state` into logical points.
+/// Convert uncapped native pixels from `get_desktop_state` into logical points.
+/// Capped coordinates are scaled back by `desktop_capture_scale` at dispatch.
 pub fn desktop_screenshot_point(x: f64, y: f64) -> (f64, f64) {
     let ratio = get_screen_size::main_screen_size().map_or(1.0, |(_, _, s)| s);
     (x / ratio, y / ratio)

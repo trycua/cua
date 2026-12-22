@@ -1583,6 +1583,53 @@ fn niri_frame_fits(frame: Option<(i32, i32, i32, i32)>, window: Option<(u32, u32
         && (i64::from(height) - i64::from(window_height)).abs() <= 1
 }
 
+/// Whether KWin's window geometry explains a toolkit frame whose Screen extents
+/// start at (0,0): a native Wayland client does not know its place on screen and
+/// reports positions relative to its own surface. Returns that surface's screen
+/// origin, inside the title bar and equal side and bottom borders KWin draws.
+/// `None` when the sizes don't fit, as with client-side shadows.
+fn kwin_surface_origin(
+    (x, y, width, height): (i32, i32, u32, u32),
+    (frame_width, frame_height): (i32, i32),
+) -> Option<(i32, i32)> {
+    if frame_width <= 0 || frame_height <= 0 {
+        return None;
+    }
+    let sides = i32::try_from(width).ok()?.checked_sub(frame_width)?;
+    let border = sides / 2;
+    let title_bar = i32::try_from(height)
+        .ok()?
+        .checked_sub(frame_height)?
+        .checked_sub(border)?;
+    (sides % 2 == 0 && (0..=32).contains(&border) && (0..=128).contains(&title_bar))
+        .then_some((x + border, y + title_bar))
+}
+
+#[cfg(test)]
+mod kwin_surface_origin_tests {
+    use super::kwin_surface_origin;
+
+    #[test]
+    fn a_surface_starts_below_the_title_bar() {
+        let window = (140, 32, 1000, 736);
+        assert_eq!(kwin_surface_origin(window, (1000, 700)), Some((140, 68)));
+        // Side and bottom borders of 4.
+        assert_eq!(kwin_surface_origin(window, (992, 696)), Some((144, 68)));
+        // Client-side decorations: KWin draws nothing.
+        assert_eq!(kwin_surface_origin(window, (1000, 736)), Some((140, 32)));
+    }
+
+    #[test]
+    fn a_frame_that_does_not_fit_has_no_origin() {
+        let window = (140, 32, 1000, 736);
+        for frame in [(1052, 788), (999, 700), (500, 350), (1000, 400), (0, 0)] {
+            assert_eq!(kwin_surface_origin(window, frame), None, "{frame:?}");
+        }
+        // An unrealized frame reports no size, which a small window would fit.
+        assert_eq!(kwin_surface_origin((10, 10, 60, 100), (0, 0)), None);
+    }
+}
+
 #[cfg(test)]
 mod hyprland_frame_tests {
     use super::*;
@@ -10232,6 +10279,32 @@ async fn element_bounds_for_visited(
 /// the indexed elements, keyed by the display row's ordinal.
 type DisplayBounds = Vec<(usize, i32, i32, u32, u32)>;
 
+/// Where a native Wayland window's surface starts on a KWin screen. `None` for
+/// a frame with a real screen origin, as XWayland clients report, and for one
+/// KWin's geometry does not explain; those keep the general path.
+async fn kwin_native_surface(
+    visited: &[Visited<'_>],
+    xid: u64,
+    scoped_frame: Option<usize>,
+) -> Option<(i32, i32)> {
+    use crate::wayland::kwin_capture;
+    let scope = scoped_frame.filter(|_| kwin_capture::listed(xid))?;
+    let root = visited
+        .iter()
+        .find(|node| node.frame_ordinal == scope && node.depth == 0 && node.has_component)?;
+    let proxies = call(root.acc.proxies()).await?.ok()?;
+    let component = call(proxies.component()).await?.ok()?;
+    let (0, 0, width, height) = call(component.get_extents(CoordType::Screen)).await?.ok()? else {
+        return None;
+    };
+    let windows = bounded_blocking(kwin_capture::list_windows).await?.ok()?;
+    let window = windows.into_iter().find(|window| window.xid == xid)?;
+    kwin_surface_origin(
+        (window.x, window.y, window.width, window.height),
+        (width, height),
+    )
+}
+
 async fn element_and_display_bounds(
     visited: &[Visited<'_>],
     pid: u32,
@@ -10267,6 +10340,8 @@ async fn element_and_display_bounds(
         bounded_blocking(move || window_to_screen_offset(pid, xid, window_title_owned.as_deref()))
             .await
             .flatten();
+    let kwin_surface = kwin_native_surface(visited, xid, scoped_frame).await;
+    let offset = kwin_surface.or(offset);
     if crate::wayland::is_wayland()
         && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
         && (offset.is_none() || scoped_frame.is_none())
@@ -10456,9 +10531,10 @@ async fn element_and_display_bounds(
     // Bounds are independent read-only queries. Overlap a bounded number of
     // calls instead of serializing thousands of unrealized menu components.
     // Preserve original indices, all extents checks, and per-call timeouts.
-    let origin_attested = bounded_blocking(move || native_wayland_origin_attested(pid, xid))
-        .await
-        .unwrap_or(false);
+    let origin_attested = kwin_surface.is_some()
+        || bounded_blocking(move || native_wayland_origin_attested(pid, xid))
+            .await
+            .unwrap_or(false);
     let queries = scoped_component_nodes(&action_nodes, scoped_frame, |node| {
         (node.frame_ordinal, node.has_component)
     })

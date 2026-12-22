@@ -27,6 +27,7 @@ BENCH = HERE.parent
 SESSION = BENCH / "launch" / "windows_session.py"
 ORACLE = BENCH / "windows" / "oracle.py"
 TASKS = ("MB-09", "MB-10", "MB-11", "IR-01", "IR-02", "IR-03", "IR-04")
+sys.path.insert(0, str(BENCH))
 sys.path.insert(0, str(BENCH / "probes" / "tests"))
 import synth  # noqa: E402
 
@@ -110,6 +111,25 @@ class WindowsDesktopTest(unittest.TestCase):
                 self.assertTrue(row["checker_passed"], f"{task}: {failed}")
                 self.assertFalse(row["gui_only"]["violation"], row["gui_only"])
                 self.assertTrue(row["passed"])
+
+    def test_hover_leave_rechecks_the_pointer_after_a_button_click(self) -> None:
+        from windows import benchlab
+
+        lab = Mock(inside=True, crossing=0)
+        button = Mock()
+        lab.zone.IsDescendant.side_effect = lambda target: target is button
+        with (
+            patch.object(benchlab.wx, "CallLater") as later,
+            patch.object(benchlab.wx, "FindWindowAtPointer") as pointer,
+        ):
+            # Deliver each pending leave with no intervening enter event.
+            for target in (lab.zone, button, None):
+                benchlab.Lab.hover_leave(lab, Mock())
+                pointer.return_value = target, (0, 0)
+                later.call_args.args[1]()
+                if target is not None:
+                    lab.hover_set.assert_not_called()
+            lab.hover_set.assert_called_once_with(False)
 
     def test_noop_fails_and_leaves_the_user_undisturbed(self) -> None:
         row = self.trial(

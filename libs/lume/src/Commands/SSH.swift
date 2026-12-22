@@ -1,5 +1,6 @@
 import ArgumentParser
 import Foundation
+import NIOCore
 
 struct SSH: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
@@ -9,12 +10,14 @@ struct SSH: AsyncParsableCommand {
             Connect to a running VM via SSH. Can be used for interactive sessions
             or to execute a single command.
 
-            This command handles password authentication automatically, so you don't
-            need sshpass installed. VMs created with --unattended use credentials
-            lume/lume by default.
+            Use OpenSSH keys when the VM's SSH config maps its name to the guest IP
+            or <name>.local, or sets HostKeyAlias to the VM name. Otherwise use
+            password authentication (lume/lume for unattended VMs). An explicit
+            password selects password authentication.
 
             Examples:
               lume ssh my-vm                       # Interactive shell
+              lume ssh my-vm -u linux -i ~/.ssh/id_ed25519
               lume ssh my-vm "ls -la"              # Execute command
               lume ssh my-vm "cd /app && npm test" # Execute complex command
               lume ssh my-vm -- /usr/bin/test 'two words' = 'two words'
@@ -31,17 +34,36 @@ struct SSH: AsyncParsableCommand {
     @Argument(parsing: .remaining, help: "Command to execute (omit for interactive shell)")
     var command: [String] = []
 
-    @Option(name: [.short, .long], help: "SSH username (default: lume)")
-    var user: String = "lume"
+    @Option(name: [.short, .long], help: "SSH username (default: SSH config for keys, lume for passwords)")
+    var user: String?
 
     @Option(name: [.short, .long], help: "SSH password (default: lume)")
-    var password: String = "lume"
+    var password: String?
+
+    @Option(name: [.short, .long], help: "Use an OpenSSH identity file")
+    var identityFile: String?
+
+    @Flag(help: "Use OpenSSH keys or the SSH agent")
+    var sshAgent = false
 
     @Option(name: .customLong("storage"), help: "Storage location name or path")
     var storage: String?
 
     @Option(name: [.short, .long], help: "Command timeout in seconds (0 for no timeout, default: 60)")
     var timeout: Int = 60
+
+    func validate() throws {
+        if password != nil && (identityFile != nil || sshAgent) {
+            throw ValidationError("--password cannot be combined with --identity-file or --ssh-agent")
+        }
+        guard timeout >= 0 else { throw ValidationError("--timeout must be nonnegative") }
+    }
+
+    func useOpenSSH(configured: @autoclosure () throws -> Bool) rethrows -> Bool {
+        if password != nil { return false }
+        if identityFile != nil || sshAgent { return true }
+        return try configured()
+    }
 
     @MainActor
     func run() async throws {
@@ -67,6 +89,15 @@ struct SSH: AsyncParsableCommand {
             throw SSHError.noIPAddress(name)
         }
 
+        // OpenSSH can use a configured port and the short port-22 probe can
+        // time out on a reachable guest. Let SSH report connection errors.
+        let client = OpenSSH(name: name, address: ipAddress)
+        if try useOpenSSH(configured: client.hasGuestConfiguration()) {
+            let args = try client.arguments(user: user, identityFile: identityFile, command: command)
+            try client.run(arguments: args, timeout: command.isEmpty ? 0 : timeout)
+            return
+        }
+
         guard vmDetails.sshAvailable == true else {
             throw SSHError.sshNotAvailable(name)
         }
@@ -74,6 +105,10 @@ struct SSH: AsyncParsableCommand {
         // Try NIO SSH first, fall back to system SSH on connection failure
         do {
             try await executeWithNIOSSH(host: ipAddress)
+        } catch ChannelError.eof {
+            throw SSHError.connectionFailed(
+                "Guest closed the SSH connection. Check the username and password or use --identity-file or --ssh-agent for key authentication."
+            )
         } catch let error as SSHError {
             // Only fall back on connection errors (not auth failures, timeouts, etc.)
             if case .connectionFailed = error {
@@ -93,8 +128,8 @@ struct SSH: AsyncParsableCommand {
         let sshClient = SSHClient(
             host: host,
             port: 22,
-            user: user,
-            password: password
+            user: user ?? "lume",
+            password: password ?? "lume"
         )
 
         if command.isEmpty {
@@ -121,8 +156,8 @@ struct SSH: AsyncParsableCommand {
         let systemClient = SystemSSHClient(
             host: host,
             port: 22,
-            user: user,
-            password: password
+            user: user ?? "lume",
+            password: password ?? "lume"
         )
 
         if command.isEmpty {

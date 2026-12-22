@@ -95,3 +95,61 @@ func sshMultipleArgumentsKeepBoundaries() throws {
 
     #expect(SSH.formatRemoteCommand(["printf", "%s|", "", "a'b", "$HOME"]) == "printf '%s|' '' 'a'\\''b' '$HOME'")
 }
+
+@Test("SSH selects only explicit guest mappings, not generic SSH defaults")
+func sshGuestConfiguration() {
+    let client = OpenSSH(name: "guest", address: "192.0.2.4")
+    #expect(client.matches("user linux\nhostname guest.local\n"))
+    #expect(client.matches("hostname 192.0.2.4\n"))
+    #expect(client.matches("hostkeyalias guest\n"))
+    #expect(!client.matches("hostname guest\nidentityfile ~/.ssh/id_ed25519\n"))
+    #expect(!client.matches("hostname guest.local.example\nhostkeyalias guest2\n"))
+    #expect(!client.matches("hostname 192.0.2.40\n"))
+}
+
+@Test("SSH key arguments retain the VM alias, address, host checks and command boundaries")
+func sshKeyArguments() throws {
+    let client = OpenSSH(name: "guest", address: "192.0.2.4")
+    let parsed = try SSH.parse(["guest", "-u", "linux", "-i", "/dev/null", "--", "echo", "two words"])
+    #expect(parsed.password == nil)
+    let args = try client.arguments(
+        user: parsed.user, identityFile: parsed.identityFile, command: parsed.command)
+    #expect(args == [
+        "-o", "HostName=192.0.2.4", "-o", "PreferredAuthentications=publickey",
+        "-l", "linux", "-i", "/dev/null", "-o", "IdentitiesOnly=yes",
+        "--", "guest", "echo 'two words'",
+    ])
+    let agent = try SSH.parse(["guest", "--ssh-agent"])
+    #expect(agent.sshAgent)
+    let interactive = try client.arguments(user: agent.user, identityFile: nil, command: [])
+    #expect(interactive.suffix(2) == ["--", "guest"])
+    #expect(!interactive.contains("-l"))
+    #expect(!interactive.contains("-i"))
+}
+
+@Test("SSH rejects conflicting credentials, unreadable identities and unsafe aliases")
+func sshKeyValidation() throws {
+    #expect(throws: Error.self) { try SSH.parse(["guest", "-p", "test", "-i", "file"]) }
+    #expect(throws: Error.self) { try SSH.parse(["guest", "--ssh-agent", "--password", "test"]) }
+    #expect(throws: Error.self) { try SSH.parse(["guest", "--timeout", "-1"]) }
+    let client = OpenSSH(name: "guest", address: "192.0.2.4")
+    #expect(throws: Error.self) {
+        try client.arguments(user: nil, identityFile: "/dev/null/missing", command: [])
+    }
+    for name in ["", "-V", "unexpected host", "host;echo", "a@b"] {
+        #expect(!OpenSSH(name: name, address: "192.0.2.4").validAlias)
+    }
+}
+
+@Test("SSH preserves password defaults and gives explicit credentials precedence")
+func sshAuthenticationSelection() throws {
+    let guest = try SSH.parse(["guest"])
+    #expect(!guest.useOpenSSH(configured: false))
+    #expect(guest.useOpenSSH(configured: true))
+    let password = try SSH.parse(["guest", "-p", "test"])
+    #expect(!password.useOpenSSH(configured: true))
+    let key = try SSH.parse(["guest", "-i", "file"])
+    #expect(key.useOpenSSH(configured: false))
+    let agent = try SSH.parse(["guest", "--ssh-agent"])
+    #expect(agent.useOpenSSH(configured: false))
+}

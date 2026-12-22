@@ -999,11 +999,15 @@
      "type": "[String]"
     }
    ],
-   "discussion": "Opens an interactive shell, or runs one command and exits with its status. Password authentication is handled for you (no sshpass needed). Requires Remote Login in the guest; VMs created with --unattended have it enabled with credentials lume/lume.",
+   "discussion": "Opens an interactive shell, or runs one command and exits with its status. OpenSSH handles key authentication when HostName matches the guest IP or <name>.local, or HostKeyAlias matches the VM name. Otherwise Lume uses password authentication (lume/lume for unattended guests). An explicit password selects password authentication.",
    "examples": [
     {
      "command": "lume ssh my-vm",
      "description": "Interactive shell"
+    },
+    {
+     "command": "lume ssh my-vm -u linux -i ~/.ssh/id_ed25519",
+     "description": "Use an SSH key"
     },
     {
      "command": "lume ssh my-vm \"ls -la\"",
@@ -1014,12 +1018,17 @@
      "description": "A long-running command with no timeout"
     }
    ],
-   "flags": [],
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Use OpenSSH keys or the SSH agent",
+     "name": "ssh-agent"
+    }
+   ],
    "name": "ssh",
    "options": [
     {
-     "default_value": "lume",
-     "help": "SSH username",
+     "help": "SSH username (defaults to OpenSSH settings for keys and lume for passwords)",
      "is_optional": true,
      "name": "user",
      "short_name": "u",
@@ -1031,6 +1040,13 @@
      "is_optional": true,
      "name": "password",
      "short_name": "p",
+     "type": "String"
+    },
+    {
+     "help": "Use an OpenSSH identity file",
+     "is_optional": true,
+     "name": "identity-file",
+     "short_name": "i",
      "type": "String"
     },
     {

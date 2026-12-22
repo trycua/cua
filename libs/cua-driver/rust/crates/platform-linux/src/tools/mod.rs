@@ -32,7 +32,6 @@ mod get_screen_size;
 #[cfg(target_os = "linux")]
 mod get_window_state;
 #[cfg(target_os = "linux")]
-mod hotkey;
 #[cfg(target_os = "linux")]
 mod impl_;
 #[cfg(target_os = "linux")]

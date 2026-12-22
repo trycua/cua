@@ -1318,12 +1318,7 @@ impl Tool for ClickTool {
                 tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, f64, f64)> {
                     let (cx, cy) = element_screen_center(pid, &placed, xid_hint)?;
                     let xid = xid_hint
-                        .or_else(|| {
-                            crate::x11::list_windows(Some(pid))
-                                .into_iter()
-                                .next()
-                                .map(|w| w.xid)
-                        })
+                        .or_else(|| crate::inventory::default_window(pid))
                         .unwrap_or(0);
                     Ok((xid, cx, cy))
                 }),

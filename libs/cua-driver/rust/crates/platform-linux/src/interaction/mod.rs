@@ -476,6 +476,92 @@ pub fn session_policy() -> ForegroundPolicy {
 use crate::wayland::{kwin_capture, kwin_gate, niri, shell_helper, sway_ipc, umbriel_ipc};
 use cua_driver_core::desktop_state::{desktop, Coverage, Mode, Window, Worker};
 
+/// An accessibility command can cause the application itself to take focus.
+/// A different session or an absent readback cannot prove unchanged focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusWitness {
+    Known(u64, Window),
+    Unobserved,
+}
+impl FocusWitness {
+    async fn read() -> Self {
+        let generation = crate::session::current().generation;
+        let sample = cua_driver_core::desktop_state::spawn_blocking(move || {
+            let deadline = operation_deadline(FOCUS_CONFIRM_CAP);
+            match crate::inventory::focused(deadline) {
+                Ok(Some(window)) if generation == crate::session::current().generation => {
+                    Self::Known(generation, window)
+                }
+                _ => Self::Unobserved,
+            }
+        });
+        tokio::time::timeout(FOCUS_CONFIRM_CAP, sample)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(Self::Unobserved)
+    }
+
+    fn effect(self, after: Self) -> &'static str {
+        match (self, after) {
+            (Self::Known(g, a), Self::Known(h, b)) if g == h => {
+                if a == b {
+                    "unchanged"
+                } else {
+                    "changed"
+                }
+            }
+            _ => "unobserved",
+        }
+    }
+}
+
+/// Both credential checks have run before sampling. No X focus information is
+/// used for a native semantic action, even when the client is an XWayland app.
+pub(crate) async fn observe_input<T: cua_driver_core::tool::Tool>(
+    tool: &T,
+    args: Value,
+) -> ToolResult {
+    use cua_driver_core::action_record::{ActionEffect, ActionEvidence, EvidenceKind};
+    use cua_driver_core::protocol::Content;
+    if !crate::session::is_wayland()
+        || args.get("scope").and_then(Value::as_str) == Some("desktop")
+        || !matches!(
+            tool.def().name.as_str(),
+            "click"
+                | "double_click"
+                | "right_click"
+                | "scroll"
+                | "type_text"
+                | "set_value"
+                | "invoke_menu"
+        )
+    {
+        return tool.invoke(args).await;
+    }
+    let before = FocusWitness::read().await;
+    let mut result = tool.invoke(args).await;
+    if let Some(record) = result.action_record.as_mut().filter(|record| {
+        record.effect != ActionEffect::Refused
+            && matches!(
+                record.transport,
+                ActionTransport::LinuxAtSpiAction | ActionTransport::LinuxAtSpiValue
+            )
+    }) {
+        let effect = before.effect(FocusWitness::read().await);
+        let detail = format!("Compositor focus {effect}.");
+        record.evidence.push(ActionEvidence {
+            kind: EvidenceKind::NativeApiResult,
+            detail: detail.clone(),
+        });
+        if let Some(Content::Text { text, .. }) = result.content.first_mut() {
+            text.push(' ');
+            text.push_str(&detail);
+        }
+    }
+    result
+}
+
 /// The inventory identifies the activation adapter. No probing a second
 /// compositor if the selected one cannot confirm the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,16 +612,10 @@ impl ForegroundRoute {
     }
 
     fn focused(self, deadline: Instant) -> Result<Option<Window>> {
-        let pair = match self {
-            Self::Sway => sway_ipc::focused(deadline)?,
-            Self::Umbriel => umbriel_ipc::focused(deadline)?,
-            Self::Mutter => shell_helper::trusted_focus(deadline)?
-                .and_then(|(pid, id)| pid.map(|pid| (pid, id))),
-            Self::KWin => kwin_gate::active_window()?.map(|id| (0, id)),
-            Self::Niri => niri::keyboard_focus()?.map(|id| (0, id)),
-            Self::Hyprland | Self::Injected => return Ok(None),
-        };
-        Ok(pair.map(|(pid, id)| Window { pid, id }))
+        if self == Self::Injected {
+            return Ok(None);
+        }
+        crate::inventory::focused(deadline)
     }
 
     fn save(self, target: Window, mode: RestoreMode) -> Result<Previous> {
@@ -1130,6 +1210,21 @@ mod tests {
             };
             assert_eq!(policy.gesture, gesture, "{desktop:?}");
         }
+    }
+
+    #[test]
+    fn focus_evidence_needs_two_authoritative_readbacks_from_one_generation() {
+        let a = Window { pid: 7, id: 42 };
+        let b = Window { pid: 7, id: 56 };
+        let initial = FocusWitness::Known(4, a);
+        assert_eq!(initial.effect(initial), "unchanged");
+        assert_eq!(initial.effect(FocusWitness::Known(4, b)), "changed");
+        assert_eq!(initial.effect(FocusWitness::Known(5, a)), "unobserved");
+        assert_eq!(
+            FocusWitness::Unobserved.effect(FocusWitness::Unobserved),
+            "unobserved"
+        );
+        assert_eq!(initial.effect(FocusWitness::Unobserved), "unobserved");
     }
 
     #[test]

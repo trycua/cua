@@ -32,7 +32,6 @@ use super::{
     get_desktop_state::GetDesktopStateTool,
     get_screen_size::GetScreenSizeTool,
     get_window_state::GetWindowStateTool,
-    hotkey::HotkeyTool,
     invoke_menu::InvokeMenuTool,
     kill_app::KillAppTool,
     launch_app::LaunchAppTool,
@@ -43,7 +42,7 @@ use super::{
     mouse_drag::MouseDragTool,
     move_cursor::MoveCursorTool,
     parallel_mouse_drag::ParallelMouseDragTool,
-    press_key::PressKeyTool,
+    press_key::{KeyKind, KeyTool},
     scroll::ScrollTool,
     set_config::SetConfigTool,
     set_value::SetValueTool,
@@ -148,20 +147,7 @@ fn topmost_window_at(
 /// while the main window is still the WM's active window.
 pub(crate) fn pid_fallback_window_resolver(
 ) -> cua_driver_core::window_target::PidFallbackWindowResolver {
-    Arc::new(|pid| {
-        let pid = u32::try_from(pid).ok()?;
-        if crate::session::is_wayland() {
-            return crate::inventory::for_pid(pid).ok().map(|r| r.key.id);
-        }
-        let windows = crate::inventory::infos(Some(pid)).ok()?;
-        let ids: Vec<u64> = windows.iter().map(|w| w.xid).collect();
-        crate::x11::pick_pid_window(
-            &windows,
-            crate::x11::focused_window_among(&ids),
-            crate::x11::transient_for,
-            crate::x11::active_window(),
-        )
-    })
+    Arc::new(|pid| crate::inventory::default_window(u32::try_from(pid).ok()?))
 }
 
 /// The only on-screen window, else the highest stacking position. Without one,
@@ -823,18 +809,9 @@ pub(crate) fn resolve_element_local_coords(
     let screen_cx = bx as f64 + bw as f64 / 2.0;
     let screen_cy = by as f64 + bh as f64 / 2.0;
 
-    let xid = if let Some(x) = xid_hint {
-        x
-    } else if crate::session::is_wayland() {
-        crate::inventory::for_pid(pid)?.key.id
-    } else {
-        crate::x11::list_windows(Some(pid))
-            .into_iter()
-            .next()
-            .map(|w| w.xid)
-            .ok_or_else(|| anyhow::anyhow!("No windows for pid {pid}"))?
-    };
-
+    let xid = xid_hint
+        .or_else(|| crate::inventory::default_window(pid))
+        .ok_or_else(|| anyhow::anyhow!("No unique window for pid {pid}"))?;
     if crate::session::is_wayland() {
         let (window_x, window_y, window_width, window_height) =
             crate::wayland::window_geometry(xid)
@@ -2185,97 +2162,27 @@ pub(crate) async fn keys_refused_for_focused_app_while_action_runs() -> Option<T
 /// window tables without querying AT-SPI (so a wedged GTK 3 app cannot stall
 /// the check).
 fn resolve_window_pid(xid: u64) -> Option<u32> {
-    if xid == 0 {
-        return None;
-    }
-    if !crate::session::is_wayland() {
-        return crate::x11::window_pid(xid)
-            .or_else(|| {
-                crate::x11::list_windows(None)
-                    .into_iter()
-                    .find(|window| window.xid == xid)
-                    .and_then(|window| window.pid)
-            })
-            .filter(|&pid| pid != 0);
-    }
-    use crate::wayland::{
-        hyprland, kwin_access, kwin_capture, kwin_helper, niri, shell_helper, sway_ipc, umbriel_ipc,
-    };
-    if crate::session::native_is(crate::session::Compositor::Hyprland) {
-        return hyprland::window_for_address(xid)
-            .map(|window| window.pid)
-            .filter(|&pid| pid != 0);
-    }
-    if crate::session::native_is(crate::session::Compositor::Niri) {
-        return niri::window_for_id(xid)
-            .ok()
-            .and_then(|window| window.pid)
-            .filter(|&pid| pid != 0);
-    }
-    if crate::session::native_is(crate::session::Compositor::Umbriel) {
-        return umbriel_ipc::list_windows()
-            .and_then(|windows| windows.into_iter().find(|window| window.id == xid))
-            .map(|window| window.pid)
-            .filter(|&pid| pid != 0);
-    }
-    if crate::session::native_is(crate::session::Compositor::Sway) {
-        return sway_ipc::list_windows()
-            .and_then(|windows| windows.into_iter().find(|window| window.id == xid))
-            .map(|window| window.pid)
-            .filter(|&pid| pid != 0);
-    }
-    if shell_helper::available() {
-        return shell_helper::list_windows(None)
-            .and_then(|windows| windows.into_iter().find(|window| window.xid == xid))
-            .and_then(|window| window.pid)
-            .filter(|&pid| pid != 0);
-    }
-    if kwin_capture::may_be_session() && kwin_access::allowed() {
-        if let Ok(windows) = kwin_capture::list_windows() {
-            return windows
-                .into_iter()
-                .find(|window| window.xid == xid)
-                .and_then(|window| window.pid)
-                .filter(|&pid| pid != 0);
-        }
-    }
-    if let Some(windows) = kwin_helper::list_window_infos() {
-        return windows
-            .into_iter()
-            .find(|window| window.xid == xid)
-            .and_then(|window| window.pid)
-            .filter(|&pid| pid != 0);
-    }
-    crate::x11::window_pid(xid).filter(|&pid| pid != 0)
+    crate::inventory::resolve(crate::inventory::WindowKey::current(xid), None)
+        .ok()?
+        .info
+        .pid
+        .filter(|&pid| pid != 0)
 }
 
-/// The pid of the app that receives desktop keys, when the session can say.
 fn focused_input_pid() -> Option<u32> {
-    use crate::wayland::{hyprland, niri, shell_helper, sway_ipc, umbriel_ipc};
-    if !crate::session::is_wayland() {
-        return crate::x11::active_window().and_then(resolve_window_pid);
-    }
-    if crate::session::native_is(crate::session::Compositor::Hyprland) {
-        return hyprland::active_window_pid().ok().flatten();
-    }
-    let deadline = || crate::interaction::operation_deadline(std::time::Duration::from_millis(500));
-    if crate::session::native_is(crate::session::Compositor::Niri) {
-        return niri::list_windows()
-            .ok()?
-            .into_iter()
-            .find(|window| window.focused)?
-            .pid;
-    }
-    if crate::session::native_is(crate::session::Compositor::Umbriel) {
-        return umbriel_ipc::focused(deadline()).ok()?.map(|(pid, _)| pid);
-    }
-    if crate::session::native_is(crate::session::Compositor::Sway) {
-        return sway_ipc::focused(deadline()).ok()?.map(|(pid, _)| pid);
-    }
-    if shell_helper::available() {
-        return shell_helper::trusted_focus(deadline()).ok()??.0;
-    }
-    None
+    crate::inventory::focused(crate::interaction::operation_deadline(
+        std::time::Duration::from_millis(500),
+    ))
+    .ok()??
+    .pid
+    .into()
+}
+
+pub(crate) async fn input_window(pid: u32, id: Option<u64>) -> Result<(u32, u64), ToolResult> {
+    tokio::task::spawn_blocking(move || crate::inventory::input_window(pid, id))
+        .await
+        .map_err(|error| ToolResult::error(error.to_string()))?
+        .map_err(input_error_result)
 }
 
 fn action_running_refusal(message: String) -> ToolResult {
@@ -2556,22 +2463,9 @@ pub(crate) fn background_key_route(
                 report.focus_guard = guard;
                 return Ok(KeyRoute::Mpx(Box::new(report)));
             }
-            Err(error) if crate::input::is_uinput_unavailable(&error) => return Err(error),
-            Err(error) if is_popup_keyboard_grab(&error) => return Err(error),
-            Err(error)
-                if is_grab_focus_failure(&error)
-                    || is_gtk_process(pid)
-                    || synthetic_pointer_is_dropped(pid) =>
-            {
-                return Err(error.context("virtual master keyboard delivery failed"));
-            }
-            Err(error) if qt_shortcut_synthetic_is_lost(pid, xid, &owned_modifiers(modifiers)) => {
-                return Err(error.context(
-                    "virtual master keyboard delivery failed, and Qt drops a synthetic \
-                     shortcut sent to a window that is not active",
-                ));
-            }
-            Err(error) => tracing::warn!("MPX keyboard fell back to XSendEvent: {error}"),
+            // Once the selected master has accepted the action, a lost
+            // reply cannot authorize an XSendEvent replay.
+            Err(error) => return Err(error),
         }
     }
     if let Some(element) = element {
@@ -2587,10 +2481,6 @@ pub(crate) fn background_key_route(
         None => crate::input::send_key(xid, key, modifiers),
     }
     .map(|()| KeyRoute::Synthetic)
-}
-
-fn owned_modifiers(modifiers: &[&str]) -> Vec<String> {
-    modifiers.iter().map(|key| key.to_string()).collect()
 }
 
 const GRAB_FOCUS_FAILURE_PREFIX: &str = "grab_focus_failed";
@@ -2615,10 +2505,6 @@ fn grab_focus_for_background(
             "{GRAB_FOCUS_FAILURE_PREFIX}: AT-SPI Component.GrabFocus for element {index}"
         ))),
     }
-}
-
-fn is_grab_focus_failure(error: &anyhow::Error) -> bool {
-    error.to_string().starts_with(GRAB_FOCUS_FAILURE_PREFIX)
 }
 
 /// Merge a background focus-guard report into a finished tool result: the
@@ -5513,20 +5399,16 @@ pub fn build_registry_with_provider(
         TypeTextTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(input_guarded_validated(
-        PressKeyTool {
-            state: state.clone(),
-        },
-        PressKeyTool::validate_args,
-        &pid_window_candidates,
-    ));
-    r.register(input_guarded_validated(
-        HotkeyTool {
-            state: state.clone(),
-        },
-        HotkeyTool::validate_args,
-        &pid_window_candidates,
-    ));
+    for kind in [KeyKind::Press, KeyKind::Hotkey] {
+        r.register(input_guarded_validated(
+            KeyTool {
+                state: state.clone(),
+                kind,
+            },
+            KeyTool::validate_args,
+            &pid_window_candidates,
+        ));
+    }
     r.register(input_guarded_validated(
         SetValueTool {
             state: state.clone(),

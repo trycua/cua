@@ -180,6 +180,20 @@ pub(crate) fn activate(
 /// niri marks a window focused only while its layout holds keyboard focus,
 /// so the lock screen, the overview, the exit dialog, the screenshot UI and
 /// a focused layer-shell surface all read as `None`.
+pub(crate) fn focused() -> Result<Option<(u32, u64)>> {
+    ipc()
+        .focused_window()?
+        .map(|w| {
+            let pid = w
+                .pid
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|pid| *pid != 0)
+                .context("niri did not identify the focused owner")?;
+            Ok((pid, w.id))
+        })
+        .transpose()
+}
+
 pub fn keyboard_focus() -> Result<Option<u64>> {
     Ok(ipc().focused_window()?.map(|window| window.id))
 }

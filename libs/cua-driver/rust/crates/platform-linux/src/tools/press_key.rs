@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use async_trait::async_trait;
-use cua_driver_contract::PressKeyInput;
+use cua_driver_contract::{HotkeyInput, PressKeyInput};
+use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -15,13 +16,14 @@ use super::impl_::{
     background_key_route, coordinate_frame_is_desktop, coordinate_frame_schema, focus_by_pixel,
     focus_hyprland_foreground, focus_nested_inject_target, foreground_budget,
     foreground_hyprland_key, foreground_hyprland_refusal, inject_terminal_input,
-    input_error_result, invalid_pointer_arguments, isolated_hyprland_refusal, key_route_result,
-    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs, plugin_action,
-    position_named_session_keyboard_cursor, prove_token_element, resolve_cursor_key,
-    spawn_blocking_bounded, split_key_combo, stale_observed_element,
-    unavailable_chromium_background, unavailable_gtk_keyboard_background,
-    unavailable_qt_shortcut_background, unavailable_wayland_focused_input_background,
-    unavailable_webkit_keyboard_background, wm_chord_background, KeyRoute, ToolState,
+    input_error_result, invalid_pointer_arguments, is_chromium_embedder, is_modifier,
+    isolated_hyprland_refusal, key_route_result, keys_refused_for_focused_app_while_action_runs,
+    keys_refused_while_action_runs, plugin_action, position_named_session_keyboard_cursor,
+    prove_token_element, resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
+    split_key_combo, stale_observed_element, unavailable_chromium_background,
+    unavailable_gtk_keyboard_background, unavailable_qt_shortcut_background,
+    unavailable_wayland_focused_input_background, unavailable_webkit_keyboard_background,
+    wm_chord_background, KeyRoute, ToolState,
 };
 
 /// True when `key` names the Enter key in the shared X keysym vocabulary
@@ -33,48 +35,143 @@ fn is_enter_key(key: &str) -> bool {
     crate::input::key_name_to_keysym(key).ok() == Some(0xFF0D)
 }
 
-// ── press_key ─────────────────────────────────────────────────────────────────
-
-pub struct PressKeyTool {
-    pub(crate) state: Arc<ToolState>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum KeyKind {
+    Press,
+    Hotkey,
 }
-static PRESS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
-impl PressKeyTool {
-    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
-        use cua_driver_core::tool_args::ArgsExt as _;
-        if (args.opt_str("scope").as_deref() == Some("desktop")
-            || coordinate_frame_is_desktop(args))
-            && args.get("pid").is_none()
-        {
-            parse_typed_projection::<PressKeyInput>("press_key", args)?;
-            return Ok(());
+pub(super) struct KeyTool {
+    pub(super) state: Arc<ToolState>,
+    pub(super) kind: KeyKind,
+}
+
+static PRESS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+static HOTKEY_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+#[derive(PartialEq, Debug)]
+struct Key {
+    key: String,
+    mods: Vec<String>,
+}
+
+impl Key {
+    fn chord(self) -> Vec<String> {
+        let mut keys = self.mods;
+        keys.push(self.key);
+        keys
+    }
+    fn display(&self) -> String {
+        self.mods
+            .iter()
+            .chain([&self.key])
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+    fn from_keys(keys: Vec<String>) -> Result<Self, ToolResult> {
+        let (mods, mut ordinary): (Vec<_>, Vec<_>) = keys.into_iter().partition(|k| is_modifier(k));
+        if ordinary.len() != 1 || mods.is_empty() || ordinary[0].is_empty() {
+            return Err(ToolResult::error(
+                "hotkey.keys requires modifiers and exactly one non-modifier key.",
+            )
+            .with_structured(json!({"code":"invalid_arguments"})));
         }
-        let pid = args.u64_or("pid", 0) as u32;
-        args.require_str("key")?;
-        self.state.snapshots.resolve(pid as i32, args)?;
+        Ok(Self {
+            key: ordinary.pop().unwrap(),
+            mods,
+        })
+    }
+    fn send_native(self) -> anyhow::Result<ActionTransport> {
+        if self.mods.is_empty() {
+            crate::wayland::press_key_focused(&self.key)
+        } else {
+            crate::wayland::hotkey_focused(&self.chord())
+        }
+    }
+    fn send_desktop(self) -> anyhow::Result<ActionTransport> {
+        if crate::session::is_wayland() {
+            return self.send_native();
+        }
+        let mods = self.mods.iter().map(String::as_str).collect::<Vec<_>>();
+        crate::input::send_key_xtest(&self.key, &mods).map(|()| ActionTransport::LinuxXTest)
+    }
+}
+
+impl KeyKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Press => "press_key",
+            Self::Hotkey => "hotkey",
+        }
+    }
+    fn desktop(self, args: &Value) -> bool {
+        args.get("pid").is_none()
+            && (args.get("scope").and_then(Value::as_str) == Some("desktop")
+                || self == Self::Press && coordinate_frame_is_desktop(args))
+    }
+    fn parse(self, args: &Value) -> Result<Key, ToolResult> {
+        use cua_driver_core::tool_args::ArgsExt;
+        let (key, mut mods) = match self {
+            Self::Hotkey if self.desktop(args) => {
+                return Key::from_keys(parse_typed_projection::<HotkeyInput>("hotkey", args)?.keys)
+            }
+            Self::Hotkey if args.get("keys").is_some() => {
+                let keys = serde_json::from_value::<Vec<String>>(args["keys"].clone())
+                    .map_err(|_| ToolResult::error("hotkey.keys must be a list of key names."))?;
+                return Key::from_keys(keys);
+            }
+            Self::Press if self.desktop(args) => {
+                let input = parse_typed_projection::<PressKeyInput>("press_key", args)?;
+                (input.key, input.modifiers.unwrap_or_default())
+            }
+            _ => (args.require_str("key")?, args.str_array("modifiers")),
+        };
+        let (extra, key) = split_key_combo(&key);
+        mods.extend(extra);
+        Ok(Key { key, mods })
+    }
+}
+impl KeyTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        use cua_driver_core::tool_args::ArgsExt;
+        self.kind.parse(args)?;
+        if !self.kind.desktop(args) {
+            self.state
+                .snapshots
+                .resolve(args.u64_or("pid", 0) as i32, args)?;
+        }
         Ok(())
     }
 }
 
-/// Turn a modified `press_key` request into the chord an underlying keyboard
-/// path expects when it takes a single key and no separate modifier list.
-///
-/// Returns `None` when there is nothing to promote, so the caller keeps the
-/// plain single-key route. Dropping the modifiers instead is not a silent
-/// no-op: the bare key still reaches the app and is typed as a character.
-fn press_key_chord(mods: &[String], key: &str) -> Option<Vec<String>> {
-    if mods.is_empty() {
-        return None;
-    }
-    let mut chord = mods.to_vec();
-    chord.push(key.to_owned());
-    Some(chord)
-}
-
 #[async_trait]
-impl Tool for PressKeyTool {
+impl Tool for KeyTool {
     fn def(&self) -> &ToolDef {
+        if self.kind == KeyKind::Hotkey {
+            return HOTKEY_DEF.get_or_init(|| ToolDef {
+            name: "hotkey".into(),
+            description: "Send a chord such as [\"ctrl\",\"c\"]. X11 background input uses a virtual keyboard. \
+                Window-targeted Alt+F4 asks the window manager to close the window and checks for \
+                unmapping. Other window manager shortcuts such as Alt+Tab and Super combinations return \
+                wm_chord_unavailable in background mode.".into(),
+            input_schema: json!({
+                "type":"object","required":["keys"],"properties":{
+                    "session": cua_driver_core::tool_schema::session_schema(),
+                    "pid":{"type":"integer","description":"Target process ID. Omit with scope \"desktop\" to send the chord to the focused application."},
+                    "window_id":{"type":"integer","description":"Window id from list_windows. Required with x/y or element_index; optional with element_token (the token carries it)."},
+                    "keys":{"type":"array","items":{"type":"string"},"minItems":2,
+                        "description":"Modifier(s) + one non-modifier key, e.g. [\"ctrl\",\"c\"]."},
+                    "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                    "x":{"type":"number","description":"Screenshot-pixel X — the element px action form: pixel-click there to focus, then send the combo (so e.g. Ctrl+V pastes into that field). Pass with y. Use for Chromium/Electron surfaces the background combo can't reach."},
+                    "y":{"type":"number","description":"Screenshot-pixel Y (see x)."},
+                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with no pid to send the chord to the focused application. Default \"window\"."},
+                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
+                },"additionalProperties":false
+            }),
+            read_only: false, destructive: true, idempotent: false, open_world: true,
+        });
+        }
         PRESS_DEF.get_or_init(|| ToolDef {
             name: "press_key".into(),
             description: "Press and release a key in the target window.".into(),
@@ -99,66 +196,36 @@ impl Tool for PressKeyTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
-        if (args.opt_str("scope").as_deref() == Some("desktop")
-            || coordinate_frame_is_desktop(&args))
-            && args.get("pid").is_none()
-        {
-            let input = match parse_typed_projection::<PressKeyInput>("press_key", &args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let key = input.key;
-            let display = key.clone();
-            let modifiers = input.modifiers.unwrap_or_default();
+        let tool = self.kind.name();
+        let stroke = match self.kind.parse(&args) {
+            Ok(stroke) => stroke,
+            Err(error) => return error,
+        };
+        let display = stroke.display();
+        if self.kind.desktop(&args) {
             if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
                 return refusal;
             }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
-            let wayland = crate::session::is_wayland();
-            use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
-            let result =
-                spawn_blocking_bounded("desktop press_key", foreground_budget(1), move || {
-                    if wayland && modifiers.is_empty() {
-                        crate::wayland::press_key_focused(&key)
-                    } else if wayland {
-                        let mut keys = modifiers;
-                        keys.push(key);
-                        crate::wayland::hotkey_focused(&keys)
-                    } else {
-                        let refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                        crate::input::send_key_xtest(&key, &refs)
-                            .map(|()| ActionTransport::LinuxXTest)
-                    }
-                })
-                .await;
-            return match result {
-                Ok(Ok(transport)) => crate::interaction::recorded(
-                    ToolResult::text(format!("Pressed desktop key '{display}'."))
-                        .with_structured(json!({"scope":"desktop","effect":"unverifiable"})),
-                    "press_key",
+            return match spawn_blocking_bounded(tool, foreground_budget(1), move || {
+                stroke.send_desktop()
+            })
+            .await
+            {
+                Ok(Ok(sender)) => crate::interaction::sent(
+                    tool,
                     &args,
-                    transport,
+                    sender,
                     ActualDelivery::NotApplicable,
+                    format!("Pressed desktop key '{display}'."),
                 ),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
+                Ok(Err(error)) => input_error_result(error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
-        let mut pid = args.u64_or("pid", 0) as u32;
-        let key = match args.require_str("key") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let mut mods: Vec<String> = args.str_array("modifiers");
-        let (combo_mods, key) = split_key_combo(&key);
-        mods.extend(combo_mods);
-
-        // Resolve the element token into both its owning window and exact
-        // child. Foreground delivery grabs the child's focus just before the
-        // verified top-level activation transaction (GTK restacks its toplevel
-        // on GrabFocus, which inside the transaction would revoke its proof);
-        // background XSendEvent retains the historical direct-window path.
+        let pid = args.u64_or("pid", 0) as u32;
+        let Key { key, mods } = stroke;
         let window_id_arg = args.opt_u64("window_id");
         let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
             Ok(r) => r,
@@ -176,58 +243,14 @@ impl Tool for PressKeyTool {
             }
             cua_driver_core::element_token::ResolvedElement::None => window_id_arg,
         };
-        let xid = match xid_opt {
-            Some(x) => x,
-            None => {
-                let windows = tokio::task::spawn_blocking(move || {
-                    crate::x11::list_windows(if pid == 0 { None } else { Some(pid) })
-                })
-                .await
-                .unwrap_or_default();
-                // pid omitted: the keys go to the active window, like a
-                // physical keyboard would, and the action adopts its pid.
-                let chosen = if pid == 0 {
-                    let active = crate::x11::active_window();
-                    windows
-                        .iter()
-                        .find(|w| Some(w.xid) == active && w.pid.is_some())
-                        .or_else(|| windows.iter().find(|w| w.is_on_screen && w.pid.is_some()))
-                } else {
-                    // The pid's active window, else its largest on-screen
-                    // toplevel: LibreOffice and GIMP own hidden/utility
-                    // toplevels that a plain `first()` could pick, and an
-                    // unmapped window cannot take the virtual keyboard focus.
-                    let active = crate::x11::active_window();
-                    windows
-                        .iter()
-                        .find(|w| Some(w.xid) == active)
-                        .or_else(|| {
-                            windows
-                                .iter()
-                                .filter(|w| w.is_on_screen)
-                                .max_by_key(|w| u64::from(w.width) * u64::from(w.height))
-                        })
-                        .or_else(|| windows.first())
-                };
-                match chosen {
-                    Some(w) => {
-                        if pid == 0 {
-                            pid = w.pid.unwrap_or(0);
-                        }
-                        w.xid
-                    }
-                    None => {
-                        return ToolResult::error(format!(
-                            "No windows found for pid {pid}. Provide window_id."
-                        ))
-                    }
-                }
-            }
+        let (pid, xid) = match super::impl_::input_window(pid, xid_opt).await {
+            Ok(target) => target,
+            Err(refusal) => return refusal,
         };
         if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
             return refusal;
         }
-        let token = match prove_token_element(pid, &resolved, "press_key").await {
+        let token = match prove_token_element(pid, &resolved, tool).await {
             Ok(token) => token,
             Err(refusal) => return refusal,
         };
@@ -294,14 +317,12 @@ impl Tool for PressKeyTool {
         let py = args.get("y").and_then(|value| value.as_f64());
         if px.is_some() != py.is_some() {
             return invalid_pointer_arguments(
-                "press_key",
+                tool,
                 "x and y must be passed together (a pixel focus point), or neither",
             );
         }
         if px.is_some() && resolved_element_index.is_some() {
-            return ToolResult::error(
-                "Pass either element_token (ax) or x,y (px) to press_key, not both.",
-            );
+            return ToolResult::error(format!("Pass either element_token or x,y to {tool}."));
         }
 
         if plan.plugin_foreground() {
@@ -360,30 +381,50 @@ impl Tool for PressKeyTool {
             {
                 return error;
             }
-            let result = match press_key_chord(&mods, &key) {
-                None => {
-                    let key_w = key.clone();
-                    tokio::task::spawn_blocking(move || {
-                        crate::wayland::inject_press_key(pid, xid, &key_w)
-                    })
-                    .await
+            let result = spawn_blocking_bounded(tool, foreground_budget(1), move || {
+                if mods.is_empty() {
+                    crate::wayland::inject_press_key(pid, xid, &key)
+                } else {
+                    crate::wayland::inject_hotkey(pid, xid, &Key { key, mods }.chord())
                 }
-                Some(chord) => {
-                    tokio::task::spawn_blocking(move || {
-                        crate::wayland::inject_hotkey(pid, xid, &chord)
-                    })
-                    .await
-                }
-            };
+            })
+            .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Pressed key '{key}' (focus-free via cua-compositor)."
-                )),
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+                Ok(Ok(())) => crate::interaction::sent(
+                    tool,
+                    &args,
+                    ActionTransport::LinuxCuaCompositorInject,
+                    ActualDelivery::Background,
+                    format!("Pressed '{display}' via cua-compositor."),
+                ),
+                Ok(Err(error)) => input_error_result(error),
+                Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
-
+        // Chromium needs a pointer focus on the live child before a
+        // native chord. Use the same targeting rule for either spelling.
+        if plan.is_native()
+            && delivery.is_foreground()
+            && !mods.is_empty()
+            && is_chromium_embedder(pid)
+        {
+            if let Some(element) = token.clone() {
+                let coords = tokio::task::spawn_blocking(move || {
+                    resolve_element_local_coords(pid, &element, Some(xid))
+                })
+                .await;
+                let (_, x, y) = match coords {
+                    Ok(Ok(point)) => point,
+                    Ok(Err(error)) => return input_error_result(error),
+                    Err(error) => return ToolResult::error(format!("Task error: {error}")),
+                };
+                if let Err(error) =
+                    focus_by_pixel(&self.state, pid, Some(xid), (x, y), true, &args, false).await
+                {
+                    return error;
+                }
+            }
+        }
         let px_target = {
             if let (Some(cx), Some(cy)) = (px, py) {
                 let from_zoom = args.bool_or("from_zoom", false);
@@ -410,151 +451,93 @@ impl Tool for PressKeyTool {
         // `wayland::press_key` carries no modifier list, so a modified request has
         // to become a chord here — otherwise the modifiers are dropped and the
         // bare key is typed as a character (Ctrl+S inserts a literal "s").
-        if plan.is_native() {
-            let key_w = key.clone();
-            let chord = press_key_chord(&mods, &key);
-            let element = token.clone();
-            let result = spawn_blocking_bounded("press_key", foreground_budget(1), move || {
-                plan.foreground(pid, xid, || {
-                    if let Some(element) = &element {
-                        if !crate::atspi::focus_token(pid, element)? {
-                            anyhow::bail!(
-                                "AT-SPI Component.GrabFocus returned false for element {}",
-                                element.index
-                            );
-                        }
-                    }
-                    match chord {
-                        Some(keys) => crate::wayland::hotkey_focused(&keys),
-                        None => crate::wayland::press_key_focused(&key_w),
-                    }
-                })
-            })
-            .await;
-            return match result {
-                Ok(Ok(transport)) => key_route_result(
-                    "press_key",
-                    &args,
-                    &format!("Pressed key '{key}'"),
-                    KeyRoute::Native(transport),
-                    true,
-                ),
-                Ok(Err(e)) => resolved_element_index
-                    .and_then(|idx| stale_observed_element("press_key", idx, &e))
-                    .unwrap_or_else(|| ToolResult::error(e.to_string())),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
-            };
-        }
-
-        // Foreground: GrabFocus the addressed element before the activation
-        // transaction, as hotkey does. GTK presents the toplevel on GrabFocus,
-        // and that restack inside the transaction would revoke its own proof.
-        if let Some(element) = token.as_ref().filter(|_| delivery.is_foreground()).cloned() {
-            let element_index = element.index;
-            let focused = spawn_blocking_bounded("press_key", foreground_budget(1), move || {
-                crate::atspi::focus_token(pid, &element)
-            })
-            .await;
-            match focused {
-                Ok(Ok(true)) => {}
-                Ok(Ok(false)) => {
-                    return ToolResult::error(format!(
-                        "AT-SPI Component.GrabFocus returned false for element {element_index}"
-                    ))
-                }
-                Ok(Err(error)) => {
-                    return stale_observed_element("press_key", element_index, &error)
-                        .unwrap_or_else(|| ToolResult::error(error.to_string()))
-                }
-                Err(error) => return ToolResult::error(format!("Task error: {error}")),
-            }
-        }
-
-        let key_for_task = key.clone();
         let cursor_id = resolve_cursor_key(&args);
-        // Foreground delivery is one atomic activate-and-XTest transaction.
-        // A preceding PX click establishes internal widget focus and gives the
-        // prior top-level back; this transaction activates the target again,
-        // and the toolkit keeps the widget focus it set.
-        let deliver_fg = delivery.is_foreground();
         let result = spawn_blocking_bounded(
-            "press_key",
+            tool,
             foreground_budget(1),
             move || -> anyhow::Result<KeyRoute> {
+                let focus_child = || -> anyhow::Result<()> {
+                    if let Some(element) = &token {
+                        anyhow::ensure!(
+                            crate::atspi::focus_token(pid, element)?,
+                            "AT-SPI Component.GrabFocus returned false for element {}",
+                            element.index
+                        );
+                    }
+                    Ok(())
+                };
+                if plan.is_native() {
+                    return plan.foreground(pid, xid, || {
+                        focus_child()?;
+                        Key { key, mods }.send_native().map(KeyRoute::Native)
+                    });
+                }
                 if resolved_element_index.is_none()
                     && mods.is_empty()
-                    && is_enter_key(&key_for_task)
+                    && is_enter_key(&key)
                     && inject_terminal_input(pid, xid, "\n")?
                 {
                     return Ok(KeyRoute::Terminal);
                 }
-                let m: Vec<&str> = mods.iter().map(String::as_str).collect();
-                // foreground: activate the window first, then inject a REAL key via
-                // XTest. Synthetic XSendEvent keys (`send_key`) are dropped by
-                // GTK/Qt/Chromium/Firefox, so the foreground rung must use XTest —
-                // it delivers to the now-focused window. background = real key
-                // events through the XI2 virtual master keyboard (no focus steal),
-                // else direct XSendEvent for apps that accept it.
-                if deliver_fg {
+                let m: Vec<_> = mods.iter().map(String::as_str).collect();
+                if delivery.is_foreground() {
                     return plan
                         .x11(xid, crate::input::ForegroundOptions::keyboard(), || {
-                            crate::input::send_key_xtest(&key_for_task, &m)
+                            focus_child()?;
+                            crate::input::send_key_xtest(&key, &m)
                         })
                         .map(|((), report)| KeyRoute::Foreground(report));
                 }
-                background_key_route(
-                    &cursor_id,
-                    pid,
-                    xid,
-                    px_target,
-                    &key_for_task,
-                    &m,
-                    token.as_ref(),
-                )
+                background_key_route(&cursor_id, pid, xid, px_target, &key, &m, token.as_ref())
             },
         )
         .await;
         match result {
             Ok(Ok(route)) => key_route_result(
-                "press_key",
+                tool,
                 &args,
-                &format!("Pressed key '{key}'"),
+                &format!("Pressed '{display}' on pid {pid}"),
                 route,
-                deliver_fg,
+                delivery.is_foreground(),
             ),
-            Ok(Err(e)) => input_error_result(e),
-            Err(e) => ToolResult::error(format!("Task error: {e}")),
+            Ok(Err(error)) => resolved_element_index
+                .and_then(|idx| stale_observed_element(tool, idx, &error))
+                .unwrap_or_else(|| input_error_result(error)),
+            Err(error) => ToolResult::error(format!("Task error: {error}")),
         }
     }
 }
 
 #[cfg(test)]
-mod press_key_tests {
-    use super::is_enter_key;
-
+mod key_tests {
+    use super::*;
     #[test]
-    fn enter_key_gate_accepts_the_documented_enter_spelling() {
-        assert!(is_enter_key("enter"));
-        assert!(is_enter_key("Enter"));
-        assert!(is_enter_key("ENTER"));
+    fn aliases_normalize_before_admission_in_both_scopes() {
+        for mut target in [
+            json!({"pid":123,"window_id":10}),
+            json!({"scope":"desktop"}),
+        ] {
+            let mut hotkey = target.clone();
+            hotkey["keys"] = json!(["ctrl", "c"]);
+            target["key"] = json!("c");
+            target["modifiers"] = json!(["ctrl"]);
+            assert_eq!(
+                KeyKind::Press.parse(&target).unwrap(),
+                KeyKind::Hotkey.parse(&hotkey).unwrap()
+            );
+            hotkey["keys"] = json!(["ctrl", "c", "v"]);
+            assert!(KeyKind::Hotkey.parse(&hotkey).is_err());
+            hotkey["keys"] = json!(["ctrl", 3]);
+            assert!(KeyKind::Hotkey.parse(&hotkey).is_err());
+        }
     }
-
     #[test]
-    fn enter_key_gate_accepts_the_documented_return_spelling() {
-        // `key_name_to_keysym` resolves "return" and "enter" to the same
-        // physical key (XK_Return, 0xFF0D); the pty short-circuit must not
-        // drop a documented spelling on terminals (they discard synthetic
-        // XSendEvent keys, so a dropped short-circuit loses the keypress).
-        assert!(is_enter_key("return"));
-        assert!(is_enter_key("Return"));
-        assert!(is_enter_key("RETURN"));
-    }
-
-    #[test]
-    fn enter_key_gate_rejects_non_enter_keys() {
-        assert!(!is_enter_key("tab"));
-        assert!(!is_enter_key("escape"));
-        assert!(!is_enter_key("space"));
-        assert!(!is_enter_key(""));
+    fn terminal_enter_accepts_only_enter_keysyms() {
+        for name in ["enter", "Enter", "ENTER", "Return", "return", "RETURN"] {
+            assert!(is_enter_key(name));
+        }
+        for name in ["tab", "r", "escape", "ctrl", "enter2"] {
+            assert!(!is_enter_key(name));
+        }
     }
 }

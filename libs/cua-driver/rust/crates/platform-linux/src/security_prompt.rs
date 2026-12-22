@@ -317,7 +317,7 @@ impl<T: Tool> SecurityPromptGuardTool<T> {
         Fut: std::future::Future<Output = Option<ToolResult>> + Send,
     {
         if PromptInput::from_args(&args) == PromptInput::Allow {
-            return self.inner.invoke(args).await;
+            return crate::interaction::observe_input(&self.inner, args).await;
         }
         if let Some(owner) = targeted_pid(&args).and_then(prompt_owner_for_pid) {
             return security_prompt::refusal(&owner);
@@ -328,7 +328,7 @@ impl<T: Tool> SecurityPromptGuardTool<T> {
         if let Some(refused) = check_windows(args.clone()).await {
             return refused;
         }
-        self.inner.invoke(args).await
+        crate::interaction::observe_input(&self.inner, args).await
     }
 }
 

@@ -827,33 +827,27 @@ pub fn target_is_active(address: u64, pid: Option<u32>) -> Result<bool> {
     if pid.is_some_and(|pid| pid != target.pid) {
         bail!("Hyprland target belongs to a different process");
     }
-    let active: serde_json::Value = query("j/activewindow")?;
-    let observed = active
-        .get("address")
-        .and_then(|v| v.as_str())
-        .zip(active.get("pid").and_then(|v| v.as_u64()));
-    Ok(crate::interaction::policy::focused(
-        &(format!("0x{address:x}").as_str(), u64::from(target.pid)),
-        &crate::interaction::facts::Fact::Known(observed),
-    ))
+    Ok(focused()? == Some((target.pid, address)))
 }
 
-/// Pid of the currently focused client window, or `Ok(None)` when no client
-/// window holds keyboard focus.
-pub fn active_window_pid() -> Result<Option<u32>> {
+/// Read focus by address and pid from the same compositor reply.
+pub(crate) fn focused() -> Result<Option<(u32, u64)>> {
     let active: serde_json::Value = query("j/activewindow")?;
-    if active
+    let Some(raw) = active
         .get("address")
         .and_then(|v| v.as_str())
-        .is_none_or(str::is_empty)
-    {
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(None);
-    }
-    Ok(active
+    };
+    let address = u64::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16)?;
+    let pid = active
         .get("pid")
         .and_then(|v| v.as_u64())
-        .and_then(|pid| u32::try_from(pid).ok())
-        .filter(|&pid| pid != 0))
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|pid| *pid != 0)
+        .context("Hyprland did not identify the focused owner")?;
+    Ok(Some((pid, address)))
 }
 
 fn capture_target(windows: &[Window], address: u64, pid: Option<u32>) -> Result<Window> {

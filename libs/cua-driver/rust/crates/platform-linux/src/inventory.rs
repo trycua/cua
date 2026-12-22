@@ -362,6 +362,85 @@ pub(crate) fn for_pid(pid: u32) -> Result<WindowRecord> {
         .context("ambiguous_window: specify an exact window_id for this pid")
 }
 
+/// Never ask an X root for a Wayland desktop's focus. An unknown owner or
+/// unsupported readback is different from positive evidence of no focus.
+pub(crate) fn focused(
+    deadline: std::time::Instant,
+) -> Result<Option<cua_driver_core::desktop_state::Window>> {
+    use crate::session::Compositor::*;
+    use crate::wayland::{hyprland, kwin_gate, niri, shell_helper, sway_ipc, umbriel_ipc};
+    let session = session::current();
+    ensure!(session.unproven().is_none(), "unattested desktop");
+    let pair = match session.native() {
+        None => crate::x11::active_window()
+            .map(|id| {
+                let pid = crate::x11::window_pid(id).context("X11 focus owner unknown")?;
+                Ok::<_, anyhow::Error>((pid, id))
+            })
+            .transpose()?,
+        Some(Sway) => sway_ipc::focused(deadline)?,
+        Some(Umbriel) => umbriel_ipc::focused(deadline)?,
+        Some(Niri) => niri::focused()?,
+        Some(Hyprland) => hyprland::focused()?,
+        Some(Mutter) => shell_helper::trusted_focus(deadline)?
+            .map(|(pid, id)| {
+                pid.map(|pid| (pid, id))
+                    .context("Shell focus owner unknown")
+            })
+            .transpose()?,
+        Some(KWin) => kwin_gate::active_window()?
+            .map(|id| {
+                let record = resolve(WindowKey::current(id), None)?;
+                Ok::<_, anyhow::Error>((record.require_exact()?.pid, id))
+            })
+            .transpose()?,
+        Some(Injected | Generic) => bail!("compositor focus readback unavailable"),
+    };
+    ensure!(
+        std::time::Instant::now() <= deadline
+            && session.generation == session::current().generation,
+        "focus readback expired"
+    );
+    Ok(pair.map(|(pid, id)| cua_driver_core::desktop_state::Window { pid, id }))
+}
+
+/// Retain X11's modal/transient rules. Native window identity can only
+/// come from the selected provider, including XWayland surfaces it owns.
+pub(crate) fn input_window(pid: u32, id: Option<u64>) -> Result<(u32, u64)> {
+    let id = match id {
+        Some(id) => id,
+        None if pid == 0 => {
+            let active = focused(crate::interaction::operation_deadline(
+                std::time::Duration::from_millis(500),
+            ))?
+            .context("no focused window, provide pid and window_id")?;
+            return Ok((active.pid, active.id));
+        }
+        None => default_window(pid).context("ambiguous_window: specify an exact window_id")?,
+    };
+    if pid != 0 {
+        // An explicit token can still address AT-SPI when the compositor
+        // has no placement. Real input must separately prove an exact key.
+        return Ok((pid, id));
+    }
+    let window = resolve(WindowKey::current(id), None)?;
+    Ok((window.require_exact()?.pid, id))
+}
+
+pub(crate) fn default_window(pid: u32) -> Option<u64> {
+    if session::is_wayland() {
+        return for_pid(pid).ok().map(|r| r.key.id);
+    }
+    let windows = infos(Some(pid)).ok()?;
+    let ids: Vec<_> = windows.iter().map(|w| w.xid).collect();
+    crate::x11::pick_pid_window(
+        &windows,
+        crate::x11::focused_window_among(&ids),
+        crate::x11::transient_for,
+        crate::x11::active_window(),
+    )
+}
+
 pub(crate) fn is_popup(id: u64) -> bool {
     crate::wayland::kwin_capture::popup_owner(id).is_some()
 }

@@ -937,8 +937,8 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 format!("pid {pid} is outside the Linux process-id range"),
             )
         })?;
-        if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
-            if crate::wayland::hyprland::is_session() {
+        if crate::session::backend() != crate::session::Backend::X11 {
+            if crate::session::native_is(crate::session::Compositor::Hyprland) {
                 let (window, bounds) = tokio::task::spawn_blocking(move || {
                     crate::wayland::hyprland::browser_window(window_id)
                 })
@@ -983,7 +983,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     title_shape: NativeTitleShape::Full,
                 });
             }
-            if crate::wayland::niri::is_session() {
+            if crate::session::native_is(crate::session::Compositor::Niri) {
                 let window = tokio::task::spawn_blocking(move || {
                     crate::wayland::niri::window_for_id(window_id)
                 })
@@ -1164,8 +1164,8 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 format!("pid {pid} is outside the Linux process-id range"),
             )
         })?;
-        if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
-            if crate::wayland::hyprland::is_session() {
+        if crate::session::backend() != crate::session::Backend::X11 {
+            if crate::session::native_is(crate::session::Compositor::Hyprland) {
                 let windows = tokio::task::spawn_blocking(crate::wayland::hyprland::list_windows)
                     .await
                     .ok()
@@ -1186,7 +1186,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                         .map(|window| (window.pid, window.address)),
                 )));
             }
-            if crate::wayland::niri::is_session() {
+            if crate::session::native_is(crate::session::Compositor::Niri) {
                 let windows = tokio::task::spawn_blocking(crate::wayland::niri::list_windows)
                     .await
                     .ok()

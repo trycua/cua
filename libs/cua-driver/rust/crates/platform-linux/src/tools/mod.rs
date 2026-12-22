@@ -85,18 +85,28 @@ pub fn build_registry_with_provider(
     #[cfg(target_os = "linux")]
     #[allow(clippy::needless_return)] // a cfg-gated early return, not a tail
     {
+        let nested = crate::session::nested::acquire().map_err(|e| format!("{e:#}"));
         // Visibly targeted pointer actions push cursor-hook events (see
         // `impl_::emit_cursor_hook`), so an embedder such as cua-spacesd can
         // publish the agent's cursor as presence without polling.
         cua_driver_core::desktop_state::desktop().install(|_| {
-            if crate::desktop::desktop() == crate::desktop::Desktop::X11 {
+            if crate::session::backend() == crate::session::Backend::X11 {
                 if let Err(error) = crate::input::focus_guard::events::start() {
                     tracing::debug!(%error, "desktop events unavailable");
                 }
             }
         });
         cua_driver_core::cursor_hook::declare_cursor_hook_emitter();
-        return impl_::build_registry_with_provider(provider);
+        let mut registry = impl_::build_registry_with_provider(provider);
+        registry.set_desktop_admission(move || {
+            match &nested {
+                Err(reason) => anyhow::bail!("{reason}"),
+                Ok(Some(child)) => child.check()?,
+                Ok(None) => {}
+            }
+            crate::runtime::admit()
+        });
+        return registry;
     }
 
     #[cfg(not(target_os = "linux"))]

@@ -12,12 +12,6 @@ const MAX_LOGICAL_PIXELS: u64 = 64 * 1024 * 1024;
 
 // ── Session ──────────────────────────────────────────────────────────────────
 
-/// The compositor process recognised as niri for this driver process.
-pub(super) static RECOGNIZED: OnceLock<libc::pid_t> = OnceLock::new();
-/// Set once a probe found `NIRI_SOCKET` lastingly unrelated to this session,
-/// so a stale socket on another desktop costs one probe, not one per call.
-static UNRELATED: OnceLock<()> = OnceLock::new();
-
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Attestation {
     /// `NIRI_SOCKET` belongs to another session: not niri for this process.
@@ -64,7 +58,10 @@ fn attest(
 }
 
 fn socket_path() -> Result<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("NIRI_SOCKET").context("missing NIRI_SOCKET")?);
+    let path = crate::session::current()
+        .endpoints
+        .path("NIRI_SOCKET")
+        .context("missing NIRI_SOCKET")?;
     if !path.is_absolute() {
         bail!("NIRI_SOCKET must be an absolute path");
     }
@@ -107,91 +104,16 @@ pub(super) fn probe(
     (attest(pinned, ipc_peer, wayland_peer), ipc.ok(), lasting)
 }
 
-/// True when this process drives a niri session: `NIRI_SOCKET` and
-/// `WAYLAND_DISPLAY` were attested to be the same niri process, now or
-/// earlier in this process. Recognition is remembered, so a later socket
-/// loss refuses instead of turning this off. Also true while a probe cannot
-/// tell (see [`Probed::Unknown`]), so niri's routes refuse.
-pub fn is_session() -> bool {
-    if let Some(known) = session_check(
-        // Not limited to a niri claim: a niri started from Hyprland keeps
-        // its signature, and only the socket attestation tells them apart.
-        matches!(
-            crate::desktop::desktop(),
-            crate::desktop::Desktop::Wayland(compositor)
-                if compositor != crate::desktop::Compositor::Injected
-        ),
-        RECOGNIZED.get().is_some(),
-        std::env::var_os("NIRI_SOCKET").is_some_and(|socket| !socket.is_empty()),
-    ) {
-        return known;
-    }
-    if UNRELATED.get().is_some() {
-        return false;
-    }
-    let (attestation, _, lasting) =
-        probe(None, crate::interaction::operation_deadline(QUERY_TIMEOUT));
-    match probed(attestation, lasting) {
-        Probed::Niri(pid) => {
-            let pinned = *RECOGNIZED.get_or_init(|| pid);
-            tracing::info!(pid = pinned, "niri session recognised");
-            true
-        }
-        Probed::Unknown(reason) => {
-            tracing::warn!("niri session probe failed, refusing until one passes: {reason}");
-            true
-        }
-        Probed::NotNiri(reason) => {
-            tracing::warn!("NIRI_SOCKET is not this Wayland session's niri: {reason}");
-            let _ = UNRELATED.set(());
-            false
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum Probed {
-    Niri(libc::pid_t),
-    /// A failure that may pass, such as a timeout or a failed peer read:
-    /// the session may be niri. Its routes refuse until a later probe
-    /// recognises niri, instead of the generic Wayland routes the adapter
-    /// replaces running on a niri session.
-    Unknown(String),
-    /// Another session's socket, or none listening: lasting, so remembered.
-    NotNiri(String),
-}
-
-/// What a probe before recognition decides; `lasting` as [`probe`] reports.
-fn probed(attestation: Attestation, lasting: bool) -> Probed {
-    match attestation {
-        Attestation::Attested(pid) => Probed::Niri(pid),
-        Attestation::Unrelated(reason) | Attestation::Refused(reason) if lasting => {
-            Probed::NotNiri(reason)
-        }
-        Attestation::Unrelated(reason) | Attestation::Refused(reason) => Probed::Unknown(reason),
-    }
-}
-
-/// The recognised niri process, or the refusal while there is none.
+/// The process instance is pinned by this runtime generation.
 pub(super) fn recognised() -> Result<libc::pid_t> {
-    RECOGNIZED
-        .get()
-        .copied()
-        .context("niri session has not been recognised")
+    let session = crate::session::current();
+    anyhow::ensure!(
+        session.native() == Some(crate::session::Compositor::Niri),
+        "niri session unproven"
+    );
+    Ok(session.display_peer.context("missing compositor peer")?.pid as libc::pid_t)
 }
 
-/// Whether this is a niri session without probing, or `None` to probe. A
-/// niri recognised earlier stays niri even if the socket is gone, so routes
-/// refuse instead of falling through to generic Wayland discovery.
-fn session_check(adapter_on: bool, recognized: bool, socket_set: bool) -> Option<bool> {
-    match (adapter_on, recognized, socket_set) {
-        (false, ..) => Some(false),
-        (true, true, _) => Some(true),
-        (true, false, socket_set) => (!socket_set).then_some(false),
-    }
-}
-
-/// A connection to the recognised niri process, re-attested each time.
 pub(super) fn attested_connection(deadline: Instant) -> Result<UnixStream> {
     match probe(Some(recognised()?), deadline) {
         (Attestation::Attested(_), Some(ipc), _) => Ok(ipc),
@@ -630,29 +552,6 @@ mod tests {
             Attestation::Unrelated(_)
         ));
         assert_eq!(attest(None, Ok(20), Ok(20)), Attestation::Attested(20));
-    }
-
-    #[test]
-    fn a_probe_that_may_pass_leaves_the_session_unknown_and_refusing() {
-        let timed_out = "niri IPC or WAYLAND_DISPLAY peer is unavailable (IPC: niri IPC timed out, Wayland: not checked)";
-        assert_eq!(
-            probed(Attestation::Unrelated(timed_out.into()), false),
-            Probed::Unknown(timed_out.into())
-        );
-        // Nothing listening, or another session's niri: not niri.
-        assert_eq!(
-            probed(Attestation::Unrelated("refused".into()), true),
-            Probed::NotNiri("refused".into())
-        );
-        assert_eq!(probed(Attestation::Attested(20), true), Probed::Niri(20));
-    }
-
-    #[test]
-    fn a_recognised_niri_stays_niri_after_its_socket_disappears() {
-        assert_eq!(session_check(true, true, false), Some(true));
-        assert_eq!(session_check(true, false, false), Some(false));
-        assert_eq!(session_check(true, false, true), None);
-        assert_eq!(session_check(false, true, true), Some(false));
     }
 
     #[test]

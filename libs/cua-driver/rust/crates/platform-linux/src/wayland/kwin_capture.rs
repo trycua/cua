@@ -271,28 +271,14 @@ fn ids() -> &'static Mutex<WindowIds> {
     IDS.get_or_init(|| Mutex::new(WindowIds::default()))
 }
 
-static SESSION_RECOGNIZED: OnceLock<()> = OnceLock::new();
-
-pub(crate) fn mark_session_recognized() {
-    let _ = SESSION_RECOGNIZED.set(());
-}
-
-/// Whether this session is confirmed to be KWin (either previously enumerated
-/// via KWin or `XDG_CURRENT_DESKTOP` explicitly names `KDE`).
-pub(crate) fn is_confirmed_session() -> bool {
-    SESSION_RECOGNIZED.get().is_some()
-        || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
-            desktop
-                .split(':')
-                .any(|name| name.trim().eq_ignore_ascii_case("kde"))
-        })
-}
-
 /// Whether this session could be KWin, so other compositors skip its probes.
 /// A daemon started without a desktop name still probes: an unset name says
 /// nothing, and skipping would lose the exact-window route on a real KWin.
 pub(crate) fn may_be_session() -> bool {
-    desktop_may_be_kde(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref())
+    let session = crate::session::current();
+    session.compositor == Some(crate::session::Compositor::KWin)
+        || (session.backend == crate::session::Backend::X11
+            && desktop_may_be_kde(session.endpoints.text("XDG_CURRENT_DESKTOP")))
 }
 
 fn desktop_may_be_kde(desktop: Option<&str>) -> bool {

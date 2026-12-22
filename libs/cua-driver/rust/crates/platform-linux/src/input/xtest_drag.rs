@@ -29,8 +29,8 @@ fn supported_server(x: &focus_guard::X) -> bool {
 /// Server support for an unmodified, primary-button GTK3 drag. The actual
 /// gesture also requires an exposed path and a verified private XTEST slave.
 pub fn gtk3_drag_available() -> bool {
-    crate::desktop::desktop() == crate::desktop::Desktop::X11
-        && !crate::desktop::kde_x11()
+    crate::session::backend() == crate::session::Backend::X11
+        && !crate::session::kde_x11()
         && focus_guard::X::open()
             .is_ok_and(|x| supported_server(&x) && button_base(&x.conn).is_ok())
 }

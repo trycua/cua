@@ -315,10 +315,10 @@ impl Tool for ScrollTool {
             let ticks = wheel_ticks(
                 amount,
                 input.by.unwrap_or(cua_driver_contract::ScrollBy::Line),
-                crate::wayland::niri::is_session(),
+                crate::session::native_is(crate::session::Compositor::Niri),
             );
             let display = direction.clone();
-            let wayland = crate::wayland::is_wayland();
+            let wayland = crate::session::is_wayland();
             let path = if wayland { "wayland_desktop" } else { "xtest" };
             let space = match desktop_input_space().await {
                 Ok(space) => space,
@@ -516,7 +516,7 @@ impl Tool for ScrollTool {
             // event at the resolved element instead of reporting a silent
             // success. Other AX targets keep their semantic route before any
             // coordinate-based compositor fallback.
-            if !(crate::wayland::is_wayland() && is_webkitgtk_embedder(pid)) {
+            if !(crate::session::is_wayland() && is_webkitgtk_embedder(pid)) {
                 let direction_for_ax = direction.clone();
                 let ax_result = tokio::task::spawn_blocking(move || {
                     crate::atspi::scroll_token(pid, &element, &direction_for_ax, amount, by)
@@ -646,7 +646,7 @@ impl Tool for ScrollTool {
             };
         }
 
-        if crate::wayland::is_wayland() {
+        if crate::session::is_wayland() {
             if let Some(refusal) = unavailable_wayland_focused_input_background(delivery, false) {
                 return refusal;
             }
@@ -684,7 +684,11 @@ impl Tool for ScrollTool {
                 Ok(point) => point,
                 Err(error) => return input_error_result(error),
             };
-            let ticks = wheel_ticks(amount, by, crate::wayland::niri::is_session());
+            let ticks = wheel_ticks(
+                amount,
+                by,
+                crate::session::native_is(crate::session::Compositor::Niri),
+            );
             let result =
                 spawn_blocking_bounded("scroll", foreground_budget(ticks as usize), move || {
                     crate::interaction::with_target_foreground(
@@ -768,7 +772,7 @@ impl Tool for ScrollTool {
             "scroll",
             foreground_budget(amount_u32 as usize),
             move || -> anyhow::Result<()> {
-                if crate::wayland::is_wayland() {
+                if crate::session::is_wayland() {
                     return crate::interaction::with_target_foreground(
                         pid,
                         xid,

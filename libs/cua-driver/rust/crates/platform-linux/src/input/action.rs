@@ -28,6 +28,7 @@ use cua_driver_core::desktop_state::Dispatch;
 /// One tool call: its deadline, whether its caller stopped waiting, and
 /// the desktop lease of the task that started it.
 pub struct Action {
+    runtime: Arc<crate::runtime::LinuxRuntime>,
     deadline: Instant,
     phase: Mutex<ActionPhase>,
     /// Held across each admitted send, so [`Action::abandon`] can wait for
@@ -52,6 +53,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Action {
     pub fn new(budget: Duration) -> Arc<Self> {
         Arc::new(Self {
+            runtime: crate::runtime::current(),
             deadline: Instant::now() + budget,
             phase: Mutex::new(ActionPhase::Active(Vec::new())),
             sending: Mutex::new(()),
@@ -82,6 +84,13 @@ impl Action {
                 "{}: the call ran out of time, so no further input was sent",
                 super::foreground::CODE_TIMEOUT
             );
+        }
+        if self.runtime.session.native().is_some() {
+            anyhow::ensure!(
+                self.runtime.session.generation == crate::session::current().generation,
+                "window_identity_stale"
+            );
+            self.runtime.admit_input()?;
         }
         self.watch.check()?;
         Ok(send())

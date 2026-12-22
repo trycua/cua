@@ -145,7 +145,7 @@ impl Tool for MouseButtonUpTool {
         else {
             // A press whose recording failed and whose release niri did not
             // confirm stays with the persistent pointer: release it there.
-            if crate::wayland::is_wayland() {
+            if crate::session::is_wayland() {
                 let cid = cursor_id.clone();
                 let released =
                     spawn_blocking_bounded("mouse_button_up", foreground_budget(0), move || {
@@ -230,7 +230,7 @@ impl Tool for MouseButtonUpTool {
         // Native Wayland: release through the persistent virtual-pointer so
         // the same vptr device that emitted the press also emits the release
         // (single logical drag rather than a click pair).
-        let result = if crate::wayland::is_wayland() {
+        let result = if crate::session::is_wayland() {
             let cid = cursor_id.clone();
             spawn_blocking_bounded("mouse_button_up", foreground_budget(0), move || {
                 crate::wayland::persistent_vptr::release(&cid, button)

@@ -201,8 +201,8 @@ impl Tool for DragTool {
         // Native Hyprland window drags remain fail-closed on their own lane.
         args.opt_str("scope").as_deref() != Some("desktop")
             && !crate::input::delivery::DeliveryMode::from_args(args).is_foreground()
-            && crate::wayland::is_wayland()
-            && crate::wayland::hyprland::is_session()
+            && crate::session::is_wayland()
+            && crate::session::native_is(crate::session::Compositor::Hyprland)
     }
 
     fn def(&self) -> &ToolDef {
@@ -250,7 +250,7 @@ impl Tool for DragTool {
             let duration_ms = input.duration_ms.unwrap_or(500).min(10_000);
             let steps = input.steps.unwrap_or(20).clamp(1, 200) as usize;
             let modifiers = input.modifier.unwrap_or_default();
-            let wayland = crate::wayland::is_wayland();
+            let wayland = crate::session::is_wayland();
             if wayland && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
             }
@@ -335,7 +335,7 @@ impl Tool for DragTool {
             && crate::input::gtk3_drag_available()
             && crate::input::targeted::synthetic_input_ignored_by(pid) == Some("GTK3");
         let native_refusal = if !isolated_background {
-            if crate::wayland::is_wayland() && !modifiers.is_empty() {
+            if crate::session::is_wayland() && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
             }
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
@@ -581,7 +581,7 @@ impl Tool for DragTool {
             cursor_id.clone(),
             cursor_overlay::OverlayCommand::PinAbove(xid),
         );
-        let wayland_points = match crate::wayland::is_wayland()
+        let wayland_points = match crate::session::is_wayland()
             .then(|| {
                 crate::wayland::window_local_to_output(
                     xid,
@@ -627,7 +627,7 @@ impl Tool for DragTool {
         // Native Wayland: emit press + interpolated motion + release as one
         // virtual-pointer (wlroots) or libei (GNOME/KDE) sequence, output-relative
         // coords. Returns early so we don't fall into the X11 XSendEvent loop below.
-        if crate::wayland::is_wayland() {
+        if crate::session::is_wayland() {
             let steps_u32 = steps as u32;
             let inject = crate::wayland::is_inject_mode();
             let (from_aimed, to_aimed) = wayland_points.unwrap_or_else(|| {

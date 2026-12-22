@@ -51,7 +51,7 @@ impl Tool for BringToFrontTool {
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         let pid = args.u64_or("pid", 0) as u32;
-        if crate::wayland::is_wayland() {
+        if crate::session::is_wayland() {
             let window_id = match args.opt_u64("window_id") {
                 Some(window_id) => window_id,
                 None => match crate::wayland::list_windows_dispatch(Some(pid)).first() {
@@ -63,7 +63,9 @@ impl Tool for BringToFrontTool {
                     }
                 },
             };
-            if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
+            if crate::session::is_wayland()
+                && crate::session::native_is(crate::session::Compositor::Hyprland)
+            {
                 if args.opt_u64("window_id").is_none() {
                     return foreground_hyprland_refusal("an exact window_id is required");
                 }

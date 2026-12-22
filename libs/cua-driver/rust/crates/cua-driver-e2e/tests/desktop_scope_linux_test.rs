@@ -173,7 +173,9 @@ fn desktop_input_route() -> DriverRoute {
 /// niri does not report where tiled windows are, so it takes desktop-scope
 /// points only as pixels of the latest `get_desktop_state` screenshot.
 fn desktop_screenshot_on_niri(driver: &mut McpDriver, session: &str) {
-    if !(platform_linux::wayland::is_wayland() && platform_linux::wayland::niri::is_session()) {
+    if !(platform_linux::wayland::is_wayland()
+        && platform_linux::session::native_is(platform_linux::session::Compositor::Niri))
+    {
         return;
     }
     let r = driver.call(

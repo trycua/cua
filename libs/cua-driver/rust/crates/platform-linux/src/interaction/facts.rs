@@ -31,15 +31,14 @@ const LOCK_PROBE_CAP: Duration = Duration::from_millis(250);
 /// lock state, and a missing service, a timeout or another session's owner
 /// leave it unknown.
 pub fn locked() -> Fact<bool> {
-    use crate::desktop::{Compositor, Desktop};
+    use crate::session::Compositor;
     if matches!(
-        crate::desktop::desktop().attested(),
-        Desktop::Wayland(Compositor::Hyprland | Compositor::Niri)
-    ) || std::env::var_os("SWAYSOCK").is_some()
-    {
+        crate::session::current().native(),
+        Some(Compositor::Hyprland | Compositor::Niri | Compositor::Sway)
+    ) {
         return Fact::Unknown("this compositor reports no lock state".into());
     }
-    let gnome = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| desktop.contains("GNOME"));
+    let gnome = crate::session::native_is(Compositor::Mutter);
     let (service, path) = if gnome {
         ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")
     } else {

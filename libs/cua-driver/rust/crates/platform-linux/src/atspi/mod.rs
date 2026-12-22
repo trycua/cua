@@ -433,7 +433,7 @@ fn process_bridge_reason(pid: u32) -> Option<String> {
 /// Only on Wayland: there a window that stays off the accessibility bus can have
 /// no attested pid. An X11 window is listed whatever the variable says.
 pub fn unlisted_window_note(pid: u32) -> Option<String> {
-    crate::wayland::is_wayland()
+    crate::session::is_wayland()
         .then(|| process_bridge_reason(pid))
         .flatten()
 }
@@ -979,7 +979,7 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
         bounds_complete: true,
         ..Default::default()
     };
-    let Some(window) = x11_property_window(xid, crate::wayland::is_wayland()) else {
+    let Some(window) = x11_property_window(xid, crate::session::is_wayland()) else {
         return empty();
     };
     let Ok((conn, _)) = RustConnection::connect(None) else {

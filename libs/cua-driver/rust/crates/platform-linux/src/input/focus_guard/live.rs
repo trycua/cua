@@ -40,7 +40,7 @@ pub struct WindowWatch {
 impl WindowWatch {
     pub async fn open(pid: u32, window: u64) -> Result<Self> {
         ensure!(
-            crate::desktop::desktop() == crate::desktop::Desktop::X11,
+            crate::session::backend() == crate::session::Backend::X11,
             "requires native X11"
         );
         let target = Window::try_from(window)?;

@@ -75,7 +75,7 @@ impl Tool for MoveCursorTool {
             let (x, y) = (input.x, input.y);
             let xi = x.round() as i32;
             let yi = y.round() as i32;
-            let wayland = crate::wayland::is_wayland();
+            let wayland = crate::session::is_wayland();
             // X11 with dwell_ms: move the user's real pointer, wait, and return
             // what the hover caused (the only way to see a GTK3 tooltip).
             if !wayland {
@@ -150,7 +150,7 @@ impl MoveCursorTool {
             }
             Err(refusal) => return refusal,
         }
-        let screen = if crate::wayland::is_wayland() {
+        let screen = if crate::session::is_wayland() {
             let (lx, ly) = (x.round() as i32, y.round() as i32);
             match tokio::task::spawn_blocking(move || {
                 crate::wayland::window_local_to_output(xid, lx, ly)
@@ -179,7 +179,7 @@ impl MoveCursorTool {
             "Agent cursor '{cursor_id}' moved over window {xid} at ({shot_x:.0}, {shot_y:.0})"
         );
         let delivery = crate::input::delivery::DeliveryMode::from_args(args);
-        if !crate::wayland::is_wayland() {
+        if !crate::session::is_wayland() {
             if let Some((sx, sy)) = screen {
                 return self
                     .hover_x11(args, pid, xid, (shot_x, shot_y), (sx, sy), &moved)

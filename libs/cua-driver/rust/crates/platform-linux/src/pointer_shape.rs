@@ -48,8 +48,8 @@ enum Session {
 }
 
 fn session() -> Session {
-    if crate::wayland::is_wayland() {
-        if crate::wayland::hyprland::is_session() {
+    if crate::session::is_wayland() {
+        if crate::session::native_is(crate::session::Compositor::Hyprland) {
             Session::Hyprland
         } else {
             Session::OtherWayland

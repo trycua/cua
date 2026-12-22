@@ -35,20 +35,21 @@ struct OutputRect {
     quarter_turned: bool,
 }
 
-/// A compositor whose layout this module reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Compositor {
-    KWin,
-    Mutter,
-}
+use super::Answered;
+use crate::session::Compositor;
+use wayland_client::protocol::wl_callback::WlCallback;
+wayland_client::delegate_dispatch!(Report: [WlCallback: Answered] => Answered);
 
-impl Compositor {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Compositor::KWin => "KWin",
-            Compositor::Mutter => "GNOME Mutter",
-        }
-    }
+/// Inspect only the registry on the socket whose peer was attested.
+pub(crate) fn identify(
+    connection: &Connection,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Option<Compositor>> {
+    let mut queue = connection.new_event_queue::<Report>();
+    connection.display().get_registry(&queue.handle(), ());
+    let mut report = Report::default();
+    super::bounded_roundtrip(connection, &mut queue, &mut report, deadline)?;
+    Ok(report.announced.compositor())
 }
 
 /// The globals that tell the compositors apart.
@@ -372,7 +373,7 @@ pub(crate) fn desktop_layout() -> anyhow::Result<Option<DesktopLayout>> {
     };
     let distorted = match compositor {
         Compositor::KWin => distorted_capture(&outputs, super::kwin_helper::support_information),
-        Compositor::Mutter => None,
+        _ => None,
     };
     Ok(Some(DesktopLayout {
         compositor,

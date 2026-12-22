@@ -216,7 +216,7 @@ pub fn point_ownership(
     sx: i32,
     sy: i32,
 ) -> PointOwnership {
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         return PointOwnership::Unknown;
     }
     let Some(client_origin) = x11_window_origin(xid) else {

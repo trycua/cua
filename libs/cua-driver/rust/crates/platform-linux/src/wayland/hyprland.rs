@@ -229,26 +229,17 @@ pub struct Window {
     pub focus_order: i64,
 }
 
-pub fn is_session() -> bool {
-    crate::desktop::desktop().compositor() == Some(crate::desktop::Compositor::Hyprland)
-}
-
 fn ipc_path() -> Result<PathBuf> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?;
-    let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
-        .context("missing HYPRLAND_INSTANCE_SIGNATURE")?;
-    if signature.is_empty()
-        || !signature
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        bail!("invalid Hyprland instance signature");
-    }
-    let runtime = PathBuf::from(runtime);
-    if !runtime.is_absolute() {
-        bail!("XDG_RUNTIME_DIR must be absolute");
-    }
-    Ok(runtime.join("hypr").join(signature).join(".socket.sock"))
+    let session = crate::session::current();
+    anyhow::ensure!(
+        session.native() == Some(crate::session::Compositor::Hyprland),
+        "Hyprland session unproven"
+    );
+    Ok(session
+        .endpoints
+        .hyprland_dir()
+        .context("missing Hyprland instance")?
+        .join(".socket.sock"))
 }
 
 fn ipc_connection() -> Result<UnixStream> {
@@ -258,6 +249,7 @@ fn ipc_connection() -> Result<UnixStream> {
 fn ipc_connection_with_timeout(timeout: Duration) -> Result<UnixStream> {
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
     socket.connect_timeout(&socket2::SockAddr::unix(ipc_path()?)?, timeout)?;
+    crate::session::current().verify_peer(socket.as_raw_fd())?;
     Ok(socket.into())
 }
 

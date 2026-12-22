@@ -304,7 +304,7 @@ impl Tool for LaunchAppTool {
         // X11 window managers activate a newly mapped window, which takes the
         // user's focus. Record it before spawning so it can be put back, as the
         // other background tools do.
-        let focus = if crate::wayland::is_wayland() {
+        let focus = if crate::session::is_wayland() {
             None
         } else {
             tokio::task::spawn_blocking(crate::input::focus_guard::FocusSnapshot::capture)
@@ -702,7 +702,7 @@ fn resolve_launched_windows(
     before: &std::collections::HashSet<u64>,
 ) -> LaunchedWindows {
     let started = std::time::Instant::now();
-    let watch = (!crate::wayland::is_wayland())
+    let watch = (!crate::session::is_wayland())
         .then(crate::x11::ClientListWatch::open)
         .flatten();
     loop {

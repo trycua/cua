@@ -7,7 +7,7 @@
 //! before IPC identity or geometry is applied to Wayland input or pixels.
 
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
+use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 pub(super) use crate::proc_fs::peer_pid;
@@ -30,22 +30,13 @@ pub(super) fn wayland_socket_with_timeout(
     if std::env::var_os("WAYLAND_SOCKET").is_some() {
         bail!("compositor observation requires a named WAYLAND_DISPLAY socket");
     }
-    let display =
-        PathBuf::from(std::env::var_os("WAYLAND_DISPLAY").context("missing WAYLAND_DISPLAY")?);
-    let path = if display.is_absolute() {
-        display
-    } else {
-        if display.components().count() != 1 {
-            bail!("invalid WAYLAND_DISPLAY socket name");
-        }
-        let runtime =
-            PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?);
-        if !runtime.is_absolute() {
-            bail!("XDG_RUNTIME_DIR must be absolute");
-        }
-        runtime.join(display)
-    };
+    let session = crate::session::current();
+    let path = session
+        .endpoints
+        .wayland_path()
+        .context("missing or invalid WAYLAND_DISPLAY")?;
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
     socket.connect_timeout(&socket2::SockAddr::unix(path)?, timeout)?;
+    session.verify_peer(socket.as_raw_fd())?;
     Ok(socket.into())
 }

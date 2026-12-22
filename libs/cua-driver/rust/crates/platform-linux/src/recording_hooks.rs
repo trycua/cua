@@ -25,7 +25,7 @@ struct LinuxVideoBackendFactory;
 #[cfg(target_os = "linux")]
 impl VideoBackendFactory for LinuxVideoBackendFactory {
     fn start(&self, output_path: &std::path::Path) -> anyhow::Result<Box<dyn VideoBackend>> {
-        if crate::wayland::is_wayland() {
+        if crate::session::is_wayland() {
             crate::video_wayland::WaylandVideoBackendFactory.start(output_path)
         } else {
             cua_driver_core::video_ffmpeg::FfmpegVideoBackendFactory.start(output_path)
@@ -70,8 +70,8 @@ fn app_state_json_for_blocking(
     } else {
         let resolved = resolve_window_for_recording(pid, window_id);
         match (resolved, window_id) {
-            (Some(window), _) if window.is_on_screen || crate::wayland::is_wayland() => window.xid,
-            (resolved, Some(requested)) if !crate::wayland::is_wayland() => {
+            (Some(window), _) if window.is_on_screen || crate::session::is_wayland() => window.xid,
+            (resolved, Some(requested)) if !crate::session::is_wayland() => {
                 // An action can dismiss the dialog it targeted; when that window
                 // is gone or unmapped, capture the surviving window of the pid.
                 let windows = crate::wayland::list_windows_dispatch(Some(pid));
@@ -135,7 +135,7 @@ pub fn screenshot_for_recording(
             return ScreenshotCapture::unavailable(cua_driver_core::recording::TARGET_UNAVAILABLE);
         }
     }
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         // Wayland surface ids are connection-scoped, so a later recording hook
         // cannot safely re-attest the action call's per-window crop. Preserve
         // ownership by recording the compositor's complete rendered output.
@@ -202,7 +202,9 @@ fn element_window_local_xy_blocking(
     let (screen_x, screen_y, width, height) =
         crate::atspi::get_element_bounds_for_window(pid, window_id, element_index as usize).ok()?;
     let window = resolve_window_for_recording(pid, Some(window_id))?;
-    if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
+    if crate::session::is_wayland()
+        && crate::session::native_is(crate::session::Compositor::Hyprland)
+    {
         let (display_width, display_height, _) = crate::wayland::hyprland::screen_size().ok()?;
         // This hook retains the whole output, not the window-local tool image.
         return hyprland_recording_point(
@@ -305,8 +307,9 @@ fn resolve_window_for_recording(
 ) -> Option<crate::x11::WindowInfo> {
     let windows = crate::wayland::list_windows_dispatch(Some(pid));
     // Hyprland addresses and niri window ids are stable compositor ids.
-    if crate::wayland::is_wayland()
-        && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
+    if crate::session::is_wayland()
+        && (crate::session::native_is(crate::session::Compositor::Hyprland)
+            || crate::session::native_is(crate::session::Compositor::Niri))
     {
         return match window_id {
             Some(id) => windows.into_iter().find(|window| window.xid == id),
@@ -314,7 +317,7 @@ fn resolve_window_for_recording(
             _ => None,
         };
     }
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         if let Some(window) = window_id.and_then(|id| kwin_window_for_recording(&windows, id)) {
             return Some(window.clone());
         }

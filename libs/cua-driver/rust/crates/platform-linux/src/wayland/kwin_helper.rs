@@ -141,6 +141,10 @@ fn helper_owner_from(oldest: u32) -> Option<String> {
 
 /// The bus name and protocol of the helper KWin itself has loaded.
 fn loaded() -> Option<(String, u32)> {
+    let session = crate::session::current();
+    if session.compositor != Some(crate::session::Compositor::KWin) {
+        return None;
+    }
     let owner_raw = dbus_call("GetNameOwner", &[DEST.to_owned()]);
     let owner = parse_quoted_string(&owner_raw?)?;
     if !owner.starts_with(':') {
@@ -161,7 +165,10 @@ fn loaded() -> Option<(String, u32)> {
     );
     let pid = parse_first_u32(&pid_raw?)?;
     let uid = parse_first_u32(&uid_raw?)?;
-    if uid != current_uid() || !is_trusted_kwin(pid, &owner) {
+    if uid != current_uid()
+        || !session.owns(crate::session::Compositor::KWin, pid)
+        || !is_trusted_kwin(pid, &owner)
+    {
         return None;
     }
 

@@ -394,7 +394,7 @@ impl Tool for TypeTextTool {
             }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
-            let wayland = crate::wayland::is_wayland();
+            let wayland = crate::session::is_wayland();
             let path = if wayland { "wayland_focused" } else { "xtest" };
             let result = spawn_blocking_bounded(
                 "desktop type_text",
@@ -759,7 +759,7 @@ impl Tool for TypeTextTool {
         // native Wayland, focus the named field and send real keyboard input so
         // Chromium/WebKit observe the same event sequence as a user.
         if delivery.is_foreground()
-            && crate::wayland::is_wayland()
+            && crate::session::is_wayland()
             && (is_chromium_embedder(pid) || is_webkitgtk_embedder(pid))
         {
             if let Some(element) = token.clone() {
@@ -838,7 +838,7 @@ impl Tool for TypeTextTool {
                 Err(error) if crate::atspi::input_may_have_landed(&error) => {
                     return atspi_text_outcome_unknown(delivery, &error);
                 }
-                Err(_) if !delivery.is_foreground() && crate::wayland::is_wayland() => {
+                Err(_) if !delivery.is_foreground() && crate::session::is_wayland() => {
                     return crate::input::delivery::background_unavailable_error(
                         crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                     );
@@ -850,7 +850,7 @@ impl Tool for TypeTextTool {
         // Native Wayland: keys go to the *focused* surface (no pid/window
         // targeting in the protocol). Type via the virtual-keyboard tool; pair
         // with a prior `click`/`activate` to focus the intended window.
-        if crate::wayland::is_wayland() {
+        if crate::session::is_wayland() {
             if !delivery.is_foreground() {
                 return crate::input::delivery::background_unavailable_error(
                     crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,

@@ -1395,8 +1395,12 @@ impl TrustedInvocationEvidence {
     }
 }
 
+/// Pin one platform generation until the call (including recording) ends.
+type DesktopAdmission = Box<dyn Fn() -> anyhow::Result<Arc<dyn Send + Sync>> + Send + Sync>;
+
 /// Thread-safe collection of all registered tools.
 pub struct ToolRegistry {
+    desktop_admission: Option<DesktopAdmission>,
     action_cursor: crate::window_observation::ActionCursor,
     tools: HashMap<String, Box<dyn Tool>>,
     /// Ordered list of tool names for `tools/list`.
@@ -1553,6 +1557,7 @@ impl ToolRegistry {
             cursor_outcome_readers: Vec::new(),
             _recording_state_readers: vec![recording_state_reader],
             runtime_cleanups: Vec::new(),
+            desktop_admission: None,
             capture_service,
             guard_store,
             approval_broker,
@@ -1751,6 +1756,14 @@ impl ToolRegistry {
         registration: crate::session::CursorOutcomeReaderRegistration,
     ) {
         self.cursor_outcome_readers.push(registration);
+    }
+
+    /// A failed platform session must not reach a provider or recording hook.
+    pub fn set_desktop_admission(
+        &mut self,
+        check: impl Fn() -> anyhow::Result<Arc<dyn Send + Sync>> + Send + Sync + 'static,
+    ) {
+        self.desktop_admission = Some(Box::new(check));
     }
 
     pub fn retain_runtime_cleanup(&mut self, cleanup: impl FnOnce() + Send + Sync + 'static) {
@@ -2246,6 +2259,23 @@ impl ToolRegistry {
         {
             return permission_denied_result(error.to_string());
         }
+
+        let _desktop = match &self.desktop_admission {
+            Some(check)
+                if !matches!(
+                    name,
+                    "end_session" | "stop_recording" | "get_config" | "check_permissions"
+                ) =>
+            {
+                match check() {
+                    Ok(guard) => Some(guard),
+                    Err(error) => {
+                        return protected_refusal("desktop_unavailable", &format!("{error:#}"))
+                    }
+                }
+            }
+            _ => None,
+        };
 
         let mut public_args = args.clone();
 

@@ -80,7 +80,7 @@ impl Tool for ListWindowsTool {
             args.opt_str("app").as_deref(),
             crate::proc_fs::is_process_live,
         );
-        if crate::wayland::is_wayland() {
+        if crate::session::is_wayland() {
             crate::wayland::remember_observed_window_origins(&windows);
         }
         let mut lines = vec![format!("Found {} windows:", windows.len())];

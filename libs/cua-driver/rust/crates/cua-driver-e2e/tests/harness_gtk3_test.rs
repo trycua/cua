@@ -1310,7 +1310,7 @@ fn invoke_operation(
             if !pixel
                 && mode == "foreground"
                 && platform_linux::wayland::is_wayland()
-                && platform_linux::wayland::hyprland::is_session()
+                && platform_linux::session::native_is(platform_linux::session::Compositor::Hyprland)
             {
                 assert_eq!(
                     response.action_route(),
@@ -1374,7 +1374,7 @@ fn invoke_operation(
             );
             if mode == "foreground"
                 && platform_linux::wayland::is_wayland()
-                && platform_linux::wayland::hyprland::is_session()
+                && platform_linux::session::native_is(platform_linux::session::Compositor::Hyprland)
             {
                 assert_eq!(
                     response.action_route(),

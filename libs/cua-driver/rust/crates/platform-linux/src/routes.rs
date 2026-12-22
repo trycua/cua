@@ -2,16 +2,12 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! The routes this session's desktop takes, per capability. [`LinuxRoutes`]
-//! is chosen once from [`desktop`](crate::desktop::desktop) and rebuilt
-//! whenever the desktop is reclassified. Each capability is an ordered list
-//! of routes; a call tries them in order until one is [`Outcome::Done`] or
-//! [`Outcome::Refused`]. Checks that need the running session (niri's
-//! attestation, a KWin window id, the GNOME helper) stay in the route body,
-//! which reports [`Outcome::NotApplicable`] when they fail.
+//! and its attested session are published atomically by the runtime. A
+//! refusal is terminal. Only a route which did not dispatch may yield.
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 
-use crate::desktop::{Compositor, Desktop};
+use crate::session::{Backend, Compositor, LinuxSession};
 use cua_driver_core::image_utils::CapturedImage;
 
 /// What one route made of a call.
@@ -186,57 +182,52 @@ pub(crate) enum CursorReadoutRoute {
     X11,
 }
 
-/// The display capture routes for `desktop`, in the order they are tried.
-pub(crate) fn display_routes(desktop: Desktop) -> Vec<DisplayRoute> {
+pub(crate) fn display_routes(session: &LinuxSession) -> Vec<DisplayRoute> {
     use DisplayRoute::*;
-    let Desktop::Wayland(compositor) = desktop else {
-        return vec![X11Root];
+    let mut routes = match session.native() {
+        None => return vec![X11Root],
+        Some(Compositor::Niri) => return vec![Niri],
+        Some(Compositor::Hyprland) => vec![HyprlandOutputs],
+        Some(Compositor::KWin) => vec![KWinWorkspace],
+        Some(Compositor::Mutter) => vec![GnomeHelper],
+        Some(
+            Compositor::Injected | Compositor::Sway | Compositor::Umbriel | Compositor::Generic,
+        ) => vec![],
     };
-    let mut routes = Vec::new();
-    // niri is attested over IPC, which may name a niri started from another
-    // compositor's session, so any compositor but the injected one tries it.
-    if compositor != Compositor::Injected {
-        routes.push(Niri);
+    routes.extend([WlrScreencopy, ExtImageCopy]);
+    // An inherited session bus on a private desktop might expose the host.
+    if session.endpoints.text("CUA_WAYLAND_NEST").is_none()
+        && session.native() != Some(Compositor::Injected)
+    {
+        routes.push(Portal);
     }
-    if compositor == Compositor::Hyprland {
-        routes.push(HyprlandOutputs);
-    }
-    routes.extend([
-        GnomeHelper,
-        KWinWorkspace,
-        WlrScreencopy,
-        ExtImageCopy,
-        Portal,
-        X11Root,
-    ]);
     routes
 }
 
-/// The window capture routes for `desktop`, in the order they are tried.
-pub(crate) fn window_routes(desktop: Desktop) -> Vec<WindowRoute> {
+pub(crate) fn window_routes(session: &LinuxSession) -> Vec<WindowRoute> {
     use WindowRoute::*;
-    match desktop {
-        Desktop::X11 | Desktop::XWayland(_) => vec![X11],
-        Desktop::Wayland(Compositor::Hyprland) => vec![KWin, Hyprland],
-        Desktop::Wayland(Compositor::Injected) => vec![KWin, CuaCompositor],
-        Desktop::Wayland(Compositor::Niri | Compositor::Other) => {
-            vec![KWin, Niri, GnomeHelper, ExtToplevel, OutputCrop]
-        }
+    match session.native() {
+        None => vec![X11],
+        Some(Compositor::Niri) => vec![Niri],
+        Some(Compositor::Hyprland) => vec![Hyprland],
+        Some(Compositor::KWin) => vec![KWin],
+        Some(Compositor::Mutter) => vec![GnomeHelper, ExtToplevel],
+        Some(Compositor::Injected) => vec![CuaCompositor],
+        Some(Compositor::Sway | Compositor::Umbriel) => vec![ExtToplevel, OutputCrop],
+        Some(Compositor::Generic) => vec![ExtToplevel],
     }
 }
 
-/// The keyboard routes for `desktop`, in the order they are tried.
-pub(crate) fn keyboard_routes(desktop: Desktop) -> Vec<KeyboardRoute> {
+pub(crate) fn keyboard_routes(session: &LinuxSession) -> Vec<KeyboardRoute> {
     use KeyboardRoute::*;
-    match desktop {
-        // `CUA_INJECT_SOCKET` classifies as `Injected` only beside a
-        // `WAYLAND_DISPLAY`, so X11 keeps the route, which reads the variable
-        // itself.
-        Desktop::X11
-        | Desktop::XWayland(Compositor::Injected)
-        | Desktop::Wayland(Compositor::Injected) => vec![Injected, VirtualKeyboard, Wtype],
-        Desktop::XWayland(_) => vec![VirtualKeyboard, Wtype],
-        Desktop::Wayland(_) => vec![Niri, VirtualKeyboard, Wtype],
+    if session.unproven().is_some() {
+        return vec![];
+    }
+    match session.native() {
+        Some(Compositor::Injected) => vec![Injected],
+        Some(Compositor::Niri) => vec![Niri],
+        Some(_) => vec![VirtualKeyboard, Wtype],
+        None => vec![],
     }
 }
 
@@ -302,41 +293,46 @@ pub(crate) enum DesktopPointerRoute {
     X11,
 }
 
-/// The desktop pointer routes for `desktop`, in the order they are tried.
-/// XWayland takes the X11 route.
-pub(crate) fn desktop_pointer_routes(desktop: Desktop) -> Vec<DesktopPointerRoute> {
+pub(crate) fn desktop_pointer_routes(session: &LinuxSession) -> Vec<DesktopPointerRoute> {
     use DesktopPointerRoute::*;
-    match desktop {
-        Desktop::X11 | Desktop::XWayland(_) => vec![X11],
-        Desktop::Wayland(_) if cfg!(feature = "portal-input") => {
-            vec![Injected, VirtualPointer, Libei]
+    match session.native() {
+        None => vec![X11],
+        Some(_) if session.unproven().is_some() => vec![],
+        Some(Compositor::Injected) => vec![Injected, VirtualPointer],
+        Some(Compositor::Niri) => vec![VirtualPointer],
+        Some(_)
+            if cfg!(feature = "portal-input")
+                && session.endpoints.text("CUA_WAYLAND_NEST").is_none() =>
+        {
+            vec![VirtualPointer, Libei]
         }
-        Desktop::Wayland(_) => vec![Injected, VirtualPointer],
+        Some(_) => vec![VirtualPointer],
     }
 }
 
 /// The overlay routes for `desktop`, in the order they are tried. XWayland
 /// has none: the full-root X11 window would cover the Wayland desktop in
 /// black, and the native backends need the Wayland opt-in.
-pub(crate) fn overlay_routes(desktop: Desktop) -> Vec<OverlayRoute> {
+pub(crate) fn overlay_routes(session: &LinuxSession) -> Vec<OverlayRoute> {
     use crate::overlay::WaylandOverlayBackend::*;
-    match desktop {
-        Desktop::X11 => vec![OverlayRoute::X11Owner],
-        Desktop::XWayland(_) => Vec::new(),
-        Desktop::Wayland(_) => [SemanticShellHelper, LayerShell, LegacyShellHelper]
-            .map(OverlayRoute::Wayland)
-            .to_vec(),
+    match session.backend {
+        Backend::X11 => vec![OverlayRoute::X11Owner],
+        Backend::XWayland => vec![],
+        Backend::Wayland if session.compositor == Some(Compositor::Mutter) => {
+            [SemanticShellHelper, LayerShell, LegacyShellHelper]
+                .map(OverlayRoute::Wayland)
+                .to_vec()
+        }
+        Backend::Wayland => vec![OverlayRoute::Wayland(LayerShell)],
     }
 }
 
-/// The cursor readout routes for `desktop`, in the order they are tried.
-/// XWayland reads the pointer through X11.
-pub(crate) fn cursor_readout_routes(desktop: Desktop) -> Vec<CursorReadoutRoute> {
+pub(crate) fn cursor_readout_routes(session: &LinuxSession) -> Vec<CursorReadoutRoute> {
     use CursorReadoutRoute::*;
-    match desktop {
-        Desktop::X11 | Desktop::XWayland(_) => vec![X11],
-        Desktop::Wayland(Compositor::Hyprland) => vec![Hyprland],
-        Desktop::Wayland(_) => vec![LastSynthetic],
+    match session.native() {
+        None => vec![X11],
+        Some(Compositor::Hyprland) => vec![Hyprland],
+        Some(_) => vec![LastSynthetic],
     }
 }
 
@@ -352,7 +348,7 @@ pub(crate) struct LinuxRoutes {
 }
 
 impl LinuxRoutes {
-    pub(crate) fn new(desktop: Desktop) -> Self {
+    pub(crate) fn new(desktop: &LinuxSession) -> Self {
         Self {
             display_capture: display_routes(desktop),
             window_capture: window_routes(desktop),
@@ -464,217 +460,91 @@ impl LinuxCursorReadout for LinuxRoutes {
     }
 }
 
-static ROUTES: RwLock<Option<Arc<LinuxRoutes>>> = RwLock::new(None);
-
-/// This session's routes, chosen on first use.
 pub(crate) fn routes() -> Arc<LinuxRoutes> {
-    let known = ROUTES
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    known.unwrap_or_else(|| rebuild(crate::desktop::desktop()))
-}
-
-/// Choose the routes again for a reclassified `desktop`.
-pub(crate) fn rebuild(desktop: Desktop) -> Arc<LinuxRoutes> {
-    let routes = Arc::new(LinuxRoutes::new(desktop));
-    *ROUTES.write().unwrap_or_else(PoisonError::into_inner) = Some(routes.clone());
-    routes
+    crate::runtime::current().routes.clone()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Compositor::*;
 
-    const COMPOSITORS: [Compositor; 4] = [
-        Compositor::Injected,
-        Compositor::Hyprland,
-        Compositor::Niri,
-        Compositor::Other,
+    const COMPOSITORS: [Compositor; 8] = [
+        Injected, Hyprland, Niri, Mutter, KWin, Sway, Umbriel, Generic,
     ];
 
     #[test]
-    fn x11_and_xwayland_capture_through_x11_only() {
-        let mut desktops = vec![Desktop::X11];
-        desktops.extend(COMPOSITORS.map(Desktop::XWayland));
-        for desktop in desktops {
-            assert_eq!(
-                display_routes(desktop),
-                [DisplayRoute::X11Root],
-                "{desktop:?}"
-            );
-            assert_eq!(window_routes(desktop), [WindowRoute::X11], "{desktop:?}");
+    fn every_x_backend_uses_only_x_resources() {
+        for backend in [Backend::X11, Backend::XWayland] {
+            for compositor in COMPOSITORS {
+                let r = LinuxRoutes::new(&LinuxSession::fixture(backend, compositor));
+                assert_eq!(r.display_capture, [DisplayRoute::X11Root]);
+                assert_eq!(r.window_capture, [WindowRoute::X11]);
+                assert_eq!(r.desktop_pointer, [DesktopPointerRoute::X11]);
+                assert_eq!(r.cursor_readout, [CursorReadoutRoute::X11]);
+                assert_eq!(r.overlay.is_empty(), backend == Backend::XWayland);
+            }
         }
     }
 
     #[test]
-    fn wayland_display_capture_ends_in_the_portal_then_x11() {
-        use DisplayRoute::*;
-        let tail = [
-            GnomeHelper,
-            KWinWorkspace,
-            WlrScreencopy,
-            ExtImageCopy,
-            Portal,
-            X11Root,
-        ];
-        let with = |head: &[DisplayRoute]| [head, &tail[..]].concat();
-        assert_eq!(display_routes(Desktop::Wayland(Compositor::Injected)), tail);
-        assert_eq!(
-            display_routes(Desktop::Wayland(Compositor::Hyprland)),
-            with(&[Niri, HyprlandOutputs])
-        );
-        assert_eq!(
-            display_routes(Desktop::Wayland(Compositor::Niri)),
-            with(&[Niri])
-        );
-        assert_eq!(
-            display_routes(Desktop::Wayland(Compositor::Other)),
-            with(&[Niri])
-        );
-    }
-
-    #[test]
-    fn wayland_window_capture_ends_in_a_terminal_compositor_route() {
-        use WindowRoute::*;
-        assert_eq!(
-            window_routes(Desktop::Wayland(Compositor::Injected)),
-            [KWin, CuaCompositor]
-        );
-        assert_eq!(
-            window_routes(Desktop::Wayland(Compositor::Hyprland)),
-            [KWin, Hyprland]
-        );
-        for compositor in [Compositor::Niri, Compositor::Other] {
-            assert_eq!(
-                window_routes(Desktop::Wayland(compositor)),
-                [KWin, Niri, GnomeHelper, ExtToplevel, OutputCrop],
-                "{compositor:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn x11_and_xwayland_point_through_xtest_only() {
-        let mut desktops = vec![Desktop::X11];
-        desktops.extend(COMPOSITORS.map(Desktop::XWayland));
-        for desktop in desktops {
-            assert_eq!(
-                desktop_pointer_routes(desktop),
-                [DesktopPointerRoute::X11],
-                "{desktop:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn wayland_points_through_the_injector_then_the_virtual_pointer_then_libei() {
-        use DesktopPointerRoute::*;
-        let expected: &[DesktopPointerRoute] = if cfg!(feature = "portal-input") {
-            &[Injected, VirtualPointer, Libei]
-        } else {
-            &[Injected, VirtualPointer]
-        };
+    fn native_routes_only_name_the_attested_compositor_and_never_fall_back_to_x() {
         for compositor in COMPOSITORS {
+            let mut session = LinuxSession::fixture(Backend::Wayland, compositor);
+            let r = LinuxRoutes::new(&session);
+            assert!(!r.display_capture.contains(&DisplayRoute::X11Root));
+            assert!(!r.window_capture.contains(&WindowRoute::X11));
             assert_eq!(
-                desktop_pointer_routes(Desktop::Wayland(compositor)),
-                expected,
-                "{compositor:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn keyboard_routes_end_in_wtype_on_every_desktop() {
-        use KeyboardRoute::*;
-        let table: [(Desktop, &[KeyboardRoute]); 9] = [
-            (Desktop::X11, &[Injected, VirtualKeyboard, Wtype]),
-            (
-                Desktop::XWayland(Compositor::Injected),
-                &[Injected, VirtualKeyboard, Wtype],
-            ),
-            (
-                Desktop::XWayland(Compositor::Hyprland),
-                &[VirtualKeyboard, Wtype],
-            ),
-            (
-                Desktop::XWayland(Compositor::Niri),
-                &[VirtualKeyboard, Wtype],
-            ),
-            (
-                Desktop::XWayland(Compositor::Other),
-                &[VirtualKeyboard, Wtype],
-            ),
-            (
-                Desktop::Wayland(Compositor::Injected),
-                &[Injected, VirtualKeyboard, Wtype],
-            ),
-            (
-                Desktop::Wayland(Compositor::Hyprland),
-                &[Niri, VirtualKeyboard, Wtype],
-            ),
-            (
-                Desktop::Wayland(Compositor::Niri),
-                &[Niri, VirtualKeyboard, Wtype],
-            ),
-            (
-                Desktop::Wayland(Compositor::Other),
-                &[Niri, VirtualKeyboard, Wtype],
-            ),
-        ];
-        for (desktop, routes) in table {
-            assert_eq!(keyboard_routes(desktop), routes, "{desktop:?}");
-        }
-    }
-
-    #[test]
-    fn only_x11_and_native_wayland_draw_an_overlay() {
-        use crate::overlay::WaylandOverlayBackend::*;
-        assert_eq!(overlay_routes(Desktop::X11), [OverlayRoute::X11Owner]);
-        for compositor in COMPOSITORS {
-            assert_eq!(
-                overlay_routes(Desktop::XWayland(compositor)),
-                [],
-                "{compositor:?}"
+                r.window_capture.contains(&WindowRoute::Hyprland),
+                compositor == Hyprland
             );
             assert_eq!(
-                overlay_routes(Desktop::Wayland(compositor)),
-                [SemanticShellHelper, LayerShell, LegacyShellHelper].map(OverlayRoute::Wayland),
-                "{compositor:?}"
+                r.window_capture.contains(&WindowRoute::Niri),
+                compositor == Niri
             );
-        }
-    }
-
-    #[test]
-    fn only_hyprland_reads_the_real_wayland_pointer() {
-        use CursorReadoutRoute::*;
-        let mut x11 = vec![Desktop::X11];
-        x11.extend(COMPOSITORS.map(Desktop::XWayland));
-        for desktop in x11 {
-            assert_eq!(cursor_readout_routes(desktop), [X11], "{desktop:?}");
-        }
-        assert_eq!(
-            cursor_readout_routes(Desktop::Wayland(Compositor::Hyprland)),
-            [Hyprland]
-        );
-        for compositor in [Compositor::Injected, Compositor::Niri, Compositor::Other] {
             assert_eq!(
-                cursor_readout_routes(Desktop::Wayland(compositor)),
-                [LastSynthetic],
-                "{compositor:?}"
+                r.window_capture.contains(&WindowRoute::KWin),
+                compositor == KWin
             );
+            assert_eq!(
+                r.display_capture.contains(&DisplayRoute::GnomeHelper),
+                compositor == Mutter
+            );
+            assert_eq!(
+                r.cursor_readout.contains(&CursorReadoutRoute::Hyprland),
+                compositor == Hyprland
+            );
+            assert_eq!(
+                r.keyboard.contains(&KeyboardRoute::Niri),
+                compositor == Niri
+            );
+            assert_eq!(
+                r.desktop_pointer.contains(&DesktopPointerRoute::Injected),
+                compositor == Injected
+            );
+            assert_eq!(
+                r.desktop_pointer.contains(&DesktopPointerRoute::Libei),
+                cfg!(feature = "portal-input") && !matches!(compositor, Injected | Niri)
+            );
+            session.attestation = crate::session::Attestation::Unproven {
+                claimed: Some(compositor),
+                reason: "bad peer",
+            };
+            assert!(keyboard_routes(&session).is_empty());
+            assert!(desktop_pointer_routes(&session).is_empty());
         }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn reclassifying_the_desktop_rebuilds_its_routes() {
-        // The override holds the environment lock, so no other test
-        // reclassifies in between, and reclassifies again when dropped.
+    fn reclassification_replaces_the_entire_runtime() {
         let _x11 = crate::test_env::x11_display(":9999999");
-        rebuild(Desktop::Wayland(Compositor::Other));
-        crate::desktop::reclassify();
-        assert_eq!(*routes(), LinuxRoutes::new(Desktop::X11));
+        let before = crate::runtime::current();
+        crate::runtime::reclassify();
+        let after = crate::runtime::current();
+        assert!(after.session.generation > before.session.generation);
+        assert!(!Arc::ptr_eq(&before.routes, &after.routes));
+        assert_eq!(after.routes.display_capture, [DisplayRoute::X11Root]);
     }
 
     #[test]

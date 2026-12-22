@@ -32,7 +32,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+
 use std::time::{Duration, Instant};
 
 use super::compositor_peer::{peer_pid, wayland_connection_with_timeout};
@@ -47,7 +47,6 @@ mod scene;
 #[cfg(test)]
 mod test_support;
 
-pub use self::ipc::is_session;
 #[cfg(test)]
 use self::test_support::*;
 pub(crate) use self::{capture::*, focus::*, gate::*, ipc::*, scene::*};
@@ -212,16 +211,16 @@ pub fn output_transforms() -> Result<HashMap<String, u32>> {
 /// Doctor note: `None` without `NIRI_SOCKET`, otherwise whether this process
 /// drives niri, its version and the single-output limit.
 pub fn health_note() -> Option<String> {
-    if std::env::var_os("NIRI_SOCKET").is_none_or(|socket| socket.is_empty()) {
+    if crate::session::current()
+        .endpoints
+        .path("NIRI_SOCKET")
+        .is_none()
+    {
         return None;
     }
-    if !is_session() {
+    if !crate::session::native_is(crate::session::Compositor::Niri) {
         return Some(inactive_health(
-            probe(
-                RECOGNIZED.get().copied(),
-                crate::interaction::operation_deadline(QUERY_TIMEOUT),
-            )
-            .0,
+            probe(None, crate::interaction::operation_deadline(QUERY_TIMEOUT)).0,
         ));
     }
     if let Err(reason) = recognised() {

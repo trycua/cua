@@ -59,19 +59,21 @@ impl Tool for GetDesktopStateTool {
             // reported) instead of being baked over the controls it reads.
             // Hyprland: read the desktop frame once. The screenshot, its action
             // size and the window geometry below all use it.
-            let hyprland_plan =
-                if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
-                    Some(crate::wayland::hyprland::desktop_capture_plan()?)
-                } else {
-                    None
-                };
+            let hyprland_plan = if crate::session::is_wayland()
+                && crate::session::native_is(crate::session::Compositor::Hyprland)
+            {
+                Some(crate::wayland::hyprland::desktop_capture_plan()?)
+            } else {
+                None
+            };
             // niri: the single output's frame, read before the capture and
             // compared after it.
-            let niri_frame = (crate::wayland::is_wayland() && crate::wayland::niri::is_session())
-                .then(|| crate::wayland::niri::desktop_snapshot().map(|snapshot| snapshot.frame))
-                .transpose()?;
-            let umbriel_frame = (crate::wayland::is_wayland()
-                && crate::wayland::umbriel_ipc::is_session())
+            let niri_frame = (crate::session::is_wayland()
+                && crate::session::native_is(crate::session::Compositor::Niri))
+            .then(|| crate::wayland::niri::desktop_snapshot().map(|snapshot| snapshot.frame))
+            .transpose()?;
+            let umbriel_frame = (crate::session::is_wayland()
+                && crate::session::native_is(crate::session::Compositor::Umbriel))
             .then(|| crate::wayland::umbriel_ipc::desktop_snapshot().map(|snapshot| snapshot.frame))
             .transpose()?;
             // KWin and Mutter: the logical frame, read before the capture and
@@ -127,7 +129,7 @@ impl Tool for GetDesktopStateTool {
                 (frame.width, frame.height)
             } else if let Some(frame) = &umbriel_frame {
                 (frame.width, frame.height)
-            } else if crate::wayland::is_wayland() {
+            } else if crate::session::is_wayland() {
                 crate::capture_action_frame::desktop_action_dimensions((native_w, native_h))?
             } else {
                 x11_screen_size()?

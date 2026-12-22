@@ -55,7 +55,7 @@ fn megapixel_long_edge_cap(w: u32, h: u32, max_pixels: u64) -> Option<u32> {
 /// The pid's topmost window when the KWin adapter listed it. Other compositors,
 /// and a KWin that doesn't let this executable enumerate, keep the existing choice.
 fn kwin_topmost_window(pid: u32) -> Option<u64> {
-    if !crate::wayland::is_wayland() || !crate::wayland::kwin_capture::may_be_session() {
+    if !crate::session::is_wayland() || !crate::wayland::kwin_capture::may_be_session() {
         return None;
     }
     super::impl_::pid_fallback_window_resolver()(i64::from(pid))
@@ -877,7 +877,7 @@ impl Tool for GetWindowStateTool {
         let process_is_live = crate::proc_fs::is_process_live(pid);
         // One connection for this observation. Do not cache window lists
         // across the AX walk or share an event queue with the desktop feed.
-        let probe = if crate::wayland::is_wayland() {
+        let probe = if crate::session::is_wayland() {
             None
         } else {
             match X11::open() {
@@ -976,7 +976,7 @@ impl Tool for GetWindowStateTool {
                 // A screenshot-only read with a size cap (a live preview) asks
                 // a GNOME helper with API 10 to downscale in the compositor,
                 // and keeps the window's full size for frame_scale.
-                let preview = if !want_tree && max_dim > 0 && crate::wayland::is_wayland() {
+                let preview = if !want_tree && max_dim > 0 && crate::session::is_wayland() {
                     crate::wayland::shell_helper::screenshot_window_preview(xid, pid, max_dim)
                 } else {
                     None
@@ -1051,7 +1051,7 @@ impl Tool for GetWindowStateTool {
                     // away during the AT-SPI walk (a document closed by the
                     // action being observed): a stale target, not a capture
                     // failure.
-                    Err(_) if !crate::wayland::is_wayland() && !crate::x11::window_exists(xid) => {
+                    Err(_) if !crate::session::is_wayland() && !crate::x11::window_exists(xid) => {
                         return Err(anyhow::anyhow!(
                             "Window target pid {pid}, window_id {xid} is stale or no longer running; refresh list_windows."
                         ));
@@ -1180,7 +1180,7 @@ impl Tool for GetWindowStateTool {
                     // (override-redirect) window is not in the WM's client
                     // list; when its origin cannot be read, the popup's own
                     // screen rectangle is the origin.
-                    let x11_window = (!crate::wayland::is_wayland())
+                    let x11_window = (!crate::session::is_wayland())
                         .then(|| crate::atspi::native::x11_window_geometry(xid))
                         .flatten();
                     let bounds_by_idx: HashMap<usize, (i32, i32, u32, u32)> = bounds

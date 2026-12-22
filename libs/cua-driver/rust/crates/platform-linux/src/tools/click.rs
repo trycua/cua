@@ -1068,7 +1068,7 @@ impl Tool for ClickTool {
             let (overlay_x, overlay_y) = space.to_layout(sx, sy);
             let arrival = prepare_desktop_click_cursor(
                 desktop_click_awaits_cursor_arrival(
-                    crate::wayland::is_wayland()
+                    crate::session::is_wayland()
                         && crate::overlay::wayland_overlay_backend()
                             == crate::overlay::WaylandOverlayBackend::LayerShell,
                     crate::overlay::draws_cursor(&cursor_id),
@@ -1106,7 +1106,7 @@ impl Tool for ClickTool {
                 return ToolResult::error(error.to_string());
             }
             let r = spawn_blocking_bounded("desktop click", foreground_budget(0), move || {
-                if crate::wayland::is_wayland() && !modifiers.is_empty() {
+                if crate::session::is_wayland() && !modifiers.is_empty() {
                     anyhow::bail!(
                         "modified desktop clicks are unavailable on native Wayland: \
                          the virtual-pointer route cannot carry keyboard modifier state"
@@ -1133,7 +1133,7 @@ impl Tool for ClickTool {
                     "✅ Sent screen-absolute click at ({sx},{sy}) (desktop scope)."
                 ))
                 .with_structured(
-                    json!({ "path": if crate::wayland::is_wayland() { "wayland_desktop" } else { "xtest_desktop" }, "verified": false, "effect": "unverifiable" }),
+                    json!({ "path": if crate::session::is_wayland() { "wayland_desktop" } else { "xtest_desktop" }, "verified": false, "effect": "unverifiable" }),
                 ),
                 Ok(Err(e)) if crate::input::foreground::error_code(&e).is_some() => {
                     input_error_result(e)
@@ -1244,7 +1244,7 @@ impl Tool for ClickTool {
             // action, no second tree walk. Element bounds come from the
             // (bounded) placement above.
             if delivery.is_foreground()
-                && !crate::wayland::is_wayland()
+                && !crate::session::is_wayland()
                 && !hyprland_foreground(delivery)
             {
                 return self
@@ -1299,7 +1299,7 @@ impl Tool for ClickTool {
             // same rule the foreground route applies), so those keep the
             // action route.
             let real_pointer = !delivery.is_foreground()
-                && !crate::wayland::is_wayland()
+                && !crate::session::is_wayland()
                 && crate::input::real_pointer_input_available();
             let menu_entry_on_screen = real_pointer && element_is_menu_role(&observed.role) && {
                 // A bounded D-Bus round-trip: off the runtime thread.
@@ -1315,7 +1315,7 @@ impl Tool for ClickTool {
             // background click that gives it focus: refuse instead of firing
             // an AT-SPI action whose effect is not a click.
             if !delivery.is_foreground()
-                && !crate::wayland::is_wayland()
+                && !crate::session::is_wayland()
                 && needs_real_click
                 && !crate::input::real_pointer_input_available()
             {
@@ -1488,7 +1488,7 @@ impl Tool for ClickTool {
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
             }
-            if crate::wayland::is_wayland() {
+            if crate::session::is_wayland() {
                 if !modifiers.is_empty() {
                     return input_error_result(anyhow::anyhow!(
                         "modified element clicks are unavailable on native Wayland: the pointer route cannot carry keyboard modifier state"
@@ -1600,7 +1600,7 @@ impl Tool for ClickTool {
             .then(|| unavailable_chromium_background(pid, delivery))
             .flatten()
         {
-            Some(refusal) if crate::wayland::is_wayland() || !plain_left => return refusal,
+            Some(refusal) if crate::session::is_wayland() || !plain_left => return refusal,
             refusal => refusal.is_some(),
         };
 
@@ -1713,7 +1713,7 @@ impl Tool for ClickTool {
         // Resolve the screen point the cursor glides to. Tool coordinates are
         // always window-local screenshot pixels; native Wayland translates
         // through compositor/AT-SPI geometry while X11 uses XTranslateCoordinates.
-        let wayland_output_point = if crate::wayland::is_wayland() {
+        let wayland_output_point = if crate::session::is_wayland() {
             match crate::wayland::window_local_to_output(xid, x.round() as i32, y.round() as i32) {
                 Ok(point) => Some(point),
                 Err(error) => return input_error_result(error),
@@ -1812,7 +1812,7 @@ impl Tool for ClickTool {
         // Mirrors macOS/Windows.
         let fg_budget = foreground_budget(0);
         let result = spawn_blocking_bounded("foreground click", fg_budget, move || -> anyhow::Result<(&'static str, Option<crate::input::ForegroundReport>, Option<PointerRoute>, Option<crate::input::FocusGuardReport>)> {
-            if crate::wayland::is_wayland() {
+            if crate::session::is_wayland() {
                 if !modifiers_for_task.is_empty() {
                     anyhow::bail!(
                         "modified coordinate clicks are unavailable on native Wayland: \

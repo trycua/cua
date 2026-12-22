@@ -164,7 +164,7 @@ fn live_action_dimensions(target: &CaptureTarget) -> anyhow::Result<NativeAction
     use crate::routes::LinuxCapture as _;
     let dimensions = match target {
         CaptureTarget::Window { pid, window_id } => {
-            let identity_matches = if crate::wayland::is_wayland() {
+            let identity_matches = if crate::session::is_wayland() {
                 crate::wayland::window_was_listed_for_pid(*pid, *window_id)
             } else {
                 crate::x11::window_belongs_to_pid(*window_id, *pid)
@@ -192,7 +192,7 @@ fn live_action_dimensions(_target: &CaptureTarget) -> anyhow::Result<NativeActio
 
 #[cfg(target_os = "linux")]
 pub(crate) fn desktop_action_dimensions(native: (u32, u32)) -> anyhow::Result<(u32, u32)> {
-    let logical = if crate::wayland::is_wayland() {
+    let logical = if crate::session::is_wayland() {
         crate::wayland::compositor_logical_frame().transpose()?
     } else {
         None

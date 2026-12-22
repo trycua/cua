@@ -140,7 +140,7 @@ impl Tool for MouseDragTool {
         let mut moved = 0;
         let mut prev_x = from_x;
         let mut prev_y = from_y;
-        let is_wl = crate::wayland::is_wayland();
+        let is_wl = crate::session::is_wayland();
         for i in 1..=steps {
             let t = i as f64 / steps as f64;
             let ix = from_x + (to_x - from_x) * t;

@@ -116,7 +116,7 @@ impl Tool for PressKeyTool {
             }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
-            let wayland = crate::wayland::is_wayland();
+            let wayland = crate::session::is_wayland();
             let path = if wayland { "wayland_focused" } else { "xtest" };
             let result =
                 spawn_blocking_bounded("desktop press_key", foreground_budget(1), move || {
@@ -393,7 +393,7 @@ impl Tool for PressKeyTool {
         // `wayland::press_key` carries no modifier list, so a modified request has
         // to become a chord here — otherwise the modifiers are dropped and the
         // bare key is typed as a character (Ctrl+S inserts a literal "s").
-        if crate::wayland::is_wayland() {
+        if crate::session::is_wayland() {
             let key_w = key.clone();
             let chord = press_key_chord(&mods, &key);
             let element = token.clone();

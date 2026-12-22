@@ -40,14 +40,14 @@ impl Tool for GetScreenSizeTool {
             return result;
         }
         let result = tokio::task::spawn_blocking(|| {
-            if crate::wayland::is_wayland() {
+            if crate::session::is_wayland() {
                 // Use one attested snapshot for size, layout origin and
                 // powered outputs, even when there is no X11 DISPLAY.
-                let layout = if crate::wayland::hyprland::is_session() {
+                let layout = if crate::session::native_is(crate::session::Compositor::Hyprland) {
                     Some(crate::wayland::hyprland::screen_report()?)
-                } else if crate::wayland::niri::is_session() {
+                } else if crate::session::native_is(crate::session::Compositor::Niri) {
                     Some(crate::wayland::niri::screen_report()?)
-                } else if crate::wayland::umbriel_ipc::is_session() {
+                } else if crate::session::native_is(crate::session::Compositor::Umbriel) {
                     Some(crate::wayland::umbriel_ipc::screen_report()?)
                 } else {
                     crate::wayland::logical_layout::screen_report()?

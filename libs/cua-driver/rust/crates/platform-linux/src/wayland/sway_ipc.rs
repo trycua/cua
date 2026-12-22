@@ -68,7 +68,15 @@ fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
 /// Send one `kind` request over a newly attested `SWAYSOCK` connection and
 /// read its reply by `deadline`.
 fn request(kind: u32, payload: &[u8], deadline: Instant) -> Result<Vec<u8>> {
-    let path = std::env::var_os("SWAYSOCK").context("missing SWAYSOCK")?;
+    let session = crate::session::current();
+    anyhow::ensure!(
+        session.native() == Some(crate::session::Compositor::Sway),
+        "Sway session unproven"
+    );
+    let path = session
+        .endpoints
+        .path("SWAYSOCK")
+        .context("missing SWAYSOCK")?;
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
     socket.connect_timeout(&socket2::SockAddr::unix(path)?, remaining(deadline)?)?;
     let mut stream: UnixStream = socket.into();
@@ -215,56 +223,13 @@ fn parse_tree(bytes: &[u8]) -> Option<Vec<Window>> {
     Some(windows)
 }
 
-static RECOGNIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-static UNRELATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
-fn is_sway_desktop() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
-        desktops
-            .split(':')
-            .any(|desktop| desktop.trim().eq_ignore_ascii_case("sway"))
-    })
-}
-
-/// Query Sway's IPC window tree when `SWAYSOCK` is set and belongs to this
-/// session's compositor.
-///
-/// Returns `Ok(None)` when `SWAYSOCK` is unset (and Sway was not previously
-/// recognized) or definitively refers to a different/stale compositor.
-/// Returns `Err` when an active, declared (`XDG_CURRENT_DESKTOP=sway`), or
-/// previously recognized Sway IPC query fails.
+/// No other compositor can use a Sway container id. After recognition
+/// any IPC failure is terminal, even if generic protocols still work.
 pub fn list_windows_checked() -> Result<Option<Vec<Window>>> {
-    if UNRELATED.get().is_some() && RECOGNIZED.get().is_none() {
+    if !crate::session::native_is(crate::session::Compositor::Sway) {
         return Ok(None);
     }
-    if std::env::var_os("SWAYSOCK").is_none_or(|s| s.is_empty()) {
-        if RECOGNIZED.get().is_some() {
-            bail!("Sway IPC socket unavailable after session recognition");
-        }
-        return Ok(None);
-    }
-    match tree(crate::interaction::operation_deadline(QUERY_CAP)) {
-        Ok(windows) => {
-            let _ = RECOGNIZED.set(());
-            Ok(Some(windows))
-        }
-        Err(err) => {
-            let unrelated = RECOGNIZED.get().is_none()
-                && !is_sway_desktop()
-                && (err.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                    matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                    )
-                }) || err.to_string().contains("different compositor"));
-            if unrelated {
-                let _ = UNRELATED.set(());
-                Ok(None)
-            } else {
-                Err(err)
-            }
-        }
-    }
+    tree(crate::interaction::operation_deadline(QUERY_CAP)).map(Some)
 }
 
 pub fn list_windows() -> Option<Vec<Window>> {

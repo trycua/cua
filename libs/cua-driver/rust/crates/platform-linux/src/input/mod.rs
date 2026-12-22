@@ -641,7 +641,7 @@ pub fn real_pointer_input_available() -> bool {
     // even probe /dev/uinput there. Creating the device is itself the
     // dangerous operation; a later fallback is too late once Xorg has
     // announced the hotplug to Qt clients.
-    if crate::desktop::kde_x11() {
+    if crate::session::kde_x11() {
         return false;
     }
 
@@ -667,7 +667,7 @@ pub fn real_pointer_input_available() -> bool {
 }
 
 fn ensure_master_pointer(cursor_id: &str) -> Result<MasterPointerIds> {
-    ensure_master_pointer_for_session(cursor_id, crate::desktop::kde_x11())
+    ensure_master_pointer_for_session(cursor_id, crate::session::kde_x11())
 }
 
 fn ensure_master_pointer_for_session(
@@ -1178,7 +1178,7 @@ fn free_master_pair(display: *mut x11::xlib::Display, pointer_id: i32) {
 /// A PID alone cannot identify a holder on a shared/remote X server or across
 /// restarts, so only versioned, same-domain holders are considered.
 pub(crate) fn release_orphaned_master_pairs() {
-    if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
+    if crate::session::backend() != crate::session::Backend::X11 {
         return;
     }
     let Ok(owner) = mpx_owner::Owner::current() else {

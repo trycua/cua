@@ -207,7 +207,7 @@ impl Tool for InvokeMenuTool {
                     )
                     .and_then(require_menu_reply)
                 };
-                if crate::wayland::is_wayland() {
+                if crate::session::is_wayland() {
                     invoke().map(|value| (value, None))
                 } else {
                     crate::input::focus_guard::guarded(Some(pid), invoke)
@@ -248,7 +248,7 @@ impl Tool for InvokeMenuTool {
             };
         }
 
-        let activation = if crate::wayland::is_wayland() {
+        let activation = if crate::session::is_wayland() {
             let result = tokio::task::spawn_blocking(move || {
                 crate::wayland::activate_window(window_id, Some(pid))
             })

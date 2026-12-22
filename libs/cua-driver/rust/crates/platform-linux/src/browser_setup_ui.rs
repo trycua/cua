@@ -142,7 +142,7 @@ fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
 fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
     with_target_foreground(pid, window_id, session_policy().setup, || {
         crate::security_prompt::refuse_active_prompt()?;
-        if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
+        if crate::session::backend() != crate::session::Backend::X11 {
             crate::wayland::hotkey(window_id, &["ctrl".to_owned(), "w".to_owned()])
         } else {
             crate::input::send_key_xtest("w", &["ctrl"])
@@ -246,7 +246,7 @@ fn trusted_setup_navigation(
     descriptor: &BrowserSetupDescriptor,
     clipboard: &dyn cua_driver_core::clipboard::ClipboardBackend,
 ) -> anyhow::Result<()> {
-    let wayland = crate::desktop::desktop() != crate::desktop::Desktop::X11;
+    let wayland = crate::session::backend() != crate::session::Backend::X11;
     crate::security_prompt::refuse_active_prompt()?;
 
     // A fresh tab, so the setup page never displaces a page the user was on.
@@ -297,7 +297,7 @@ fn trusted_setup_navigation(
     crate::security_prompt::refuse_active_prompt()?;
     enter_setup_url(
         descriptor.setup_url,
-        wayland && crate::wayland::niri::is_session(),
+        wayland && crate::session::native_is(crate::session::Compositor::Niri),
         clipboard,
         |inputs| {
             with_target_foreground(pid, window_id, session_policy().setup, || {
@@ -703,16 +703,8 @@ fn set_remote_debugging(
                             // AT-SPI screen bounds are layout coordinates, as in
                             // browser_consent_ui's click_focused path, not
                             // desktop-frame points, so no frame conversion applies.
-                            // As there, any Wayland session, XWayland included,
-                            // takes the native Wayland routes.
-                            let desktop = match crate::desktop::desktop() {
-                                crate::desktop::Desktop::XWayland(compositor) => {
-                                    crate::desktop::Desktop::Wayland(compositor)
-                                }
-                                desktop => desktop,
-                            };
                             crate::security_prompt::refuse_active_prompt()?;
-                            crate::routes::LinuxRoutes::new(desktop).click_desktop(
+                            crate::routes::routes().click_desktop(
                                 &crate::wayland::DesktopInputSpace::default(),
                                 (center_x, center_y),
                                 1,

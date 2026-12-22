@@ -1879,7 +1879,8 @@ fn native_hyprland_semantic_input_available() -> bool {
     {
         // AT-SPI does not need an input-plugin socket. DISPLAY can coexist
         // with native Wayland for XWayland clients in the same desktop.
-        platform_linux::wayland::is_wayland() && platform_linux::wayland::hyprland::is_session()
+        platform_linux::wayland::is_wayland()
+            && platform_linux::session::native_is(platform_linux::session::Compositor::Hyprland)
     }
     #[cfg(not(target_os = "linux"))]
     {

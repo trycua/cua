@@ -1213,7 +1213,7 @@ async fn resolve_app_for_pid<'a>(
         );
     }
     if xid != 0
-        && crate::wayland::is_wayland()
+        && crate::session::is_wayland()
         && (is_registration_window(xid)
             || (selection.populated.len() > 1 && crate::wayland::kwin_capture::listed(xid)))
     {
@@ -2179,13 +2179,16 @@ async fn resolve_window_frame(
             .collect();
         return correlate_kwin_frame(&borrowed, &owned, xid);
     }
-    let hyprland = crate::wayland::is_wayland() && crate::wayland::hyprland::is_session();
+    let hyprland = crate::session::is_wayland()
+        && crate::session::native_is(crate::session::Compositor::Hyprland);
     // Before the single-root shortcut: niri may list a window whose root is
     // not exported yet, and the one root then belongs to another window.
-    let niri = !hyprland && crate::wayland::is_wayland() && crate::wayland::niri::is_session();
+    let niri = !hyprland
+        && crate::session::is_wayland()
+        && crate::session::native_is(crate::session::Compositor::Niri);
     // Sway names a native window by its container id. An id Sway does not
     // list for this pid keeps the routes below.
-    let sway = if hyprland || niri || !crate::wayland::is_wayland() {
+    let sway = if hyprland || niri || !crate::session::is_wayland() {
         None
     } else {
         crate::wayland::sway_ipc::list_windows()
@@ -2277,7 +2280,9 @@ async fn resolve_window_frame(
             correlate_hyprland_frame(&frames, &clients, target)
         };
     }
-    if crate::wayland::is_wayland() && !crate::wayland::shell_helper::gnome_shell_session() {
+    if crate::session::is_wayland()
+        && !crate::session::native_is(crate::session::Compositor::Mutter)
+    {
         if let Some(ordinal) = (0..seeds.len()).find(|&i| accessibility_window_id(pid, i) == xid) {
             return Some(ordinal);
         }
@@ -2288,7 +2293,7 @@ async fn resolve_window_frame(
         // showing, and no geometry round-trip can make that more certain.
         // GNOME's AT-SPI tree can omit a window the Shell has mapped, so
         // there the Shell must vouch for it (`lone_top_level_renders`).
-        let proven = !crate::wayland::is_wayland()
+        let proven = !crate::session::is_wayland()
             || bounded_blocking(move || lone_top_level_proves_window(pid, xid))
                 .await
                 .unwrap_or(false);
@@ -2296,7 +2301,7 @@ async fn resolve_window_frame(
             return Some(0);
         }
     }
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         return None;
     }
     // A popup menu / popover is an override-redirect window the WM's client
@@ -4105,7 +4110,7 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> anyhow::Result<Vec<crate::x
     // X11 knows the stacking order the AT-SPI registry does not; on an X
     // session the frames get their `z_index` from it so callers can rank
     // an app's dialog above the main window it covers.
-    let stacking: Vec<WindowInfo> = if crate::wayland::is_wayland() {
+    let stacking: Vec<WindowInfo> = if crate::session::is_wayland() {
         Vec::new()
     } else {
         crate::x11::list_windows(filter_pid)
@@ -4209,7 +4214,7 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> anyhow::Result<Vec<crate::x
                         Some((observed_x, observed_y)),
                     )
                     .unwrap_or((observed_x, observed_y));
-                    let xid = if counts[&cpid] > 1 && crate::wayland::is_wayland() {
+                    let xid = if counts[&cpid] > 1 && crate::session::is_wayland() {
                         registration_window_id(cpid, &app_ref.name, &frame_ref)
                     } else {
                         accessibility_window_id(cpid, i)
@@ -6843,7 +6848,7 @@ pub fn element_bounds_ref(
             "web-content bounds need the document origin; re-walk"
         ));
     }
-    if crate::wayland::is_wayland() && crate::wayland::niri::is_session() {
+    if crate::session::is_wayland() && crate::session::native_is(crate::session::Compositor::Niri) {
         return Err(anyhow!(
             "niri element bounds need the window's frame size check; re-walk"
         ));
@@ -6855,7 +6860,7 @@ pub fn element_bounds_ref(
     } else {
         CoordType::Screen
     };
-    let display = (!crate::wayland::is_wayland())
+    let display = (!crate::session::is_wayland())
         .then(x11_display_size)
         .flatten();
     let origin_attested = native_wayland_origin_attested(pid, xid);
@@ -7234,7 +7239,7 @@ pub fn perform_action_at_point_in(
             let (hit_x, hit_y) = match scoped {
                 Some(ordinal) => {
                     let frame_origin = decoration_frame_origin(conn, &app, &seeds[ordinal]).await;
-                    let client_origin = (!crate::wayland::is_wayland())
+                    let client_origin = (!crate::session::is_wayland())
                         .then(|| x11_window_origin(xid))
                         .flatten();
                     at_point_toolkit_coords((win_x, win_y), client_origin, frame_origin)
@@ -7306,7 +7311,7 @@ async fn frame_screen_origin(
     let proxies = call(acc.proxies()).await?.ok()?;
     let component = call(proxies.component()).await?.ok()?;
     let raw = call(component.get_extents(CoordType::Screen)).await?.ok()?;
-    let display = (!crate::wayland::is_wayland())
+    let display = (!crate::session::is_wayland())
         .then(x11_display_size)
         .flatten();
     screen_extents_trusted(raw, display).then_some((raw.0, raw.1))
@@ -9194,7 +9199,9 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
 }
 
 pub fn get_element_bounds(pid: u32, idx: usize) -> Result<(i32, i32, u32, u32)> {
-    if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
+    if crate::session::is_wayland()
+        && crate::session::native_is(crate::session::Compositor::Hyprland)
+    {
         let window = crate::wayland::hyprland::window_for_pid(pid)
             .context("Hyprland bounds require an exact window for multi-window apps")?;
         return get_element_bounds_for_window(pid, window.address, idx);
@@ -9242,7 +9249,7 @@ fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u
     // the AT-SPI runtime.
     let offset = window_to_screen_offset(pid, xid, None);
     require_exact_origin(offset, xid, exact_wayland_origin_required(xid))?;
-    let display = (!crate::wayland::is_wayland())
+    let display = (!crate::session::is_wayland())
         .then(x11_display_size)
         .flatten();
     bounded_for(
@@ -9329,7 +9336,9 @@ pub fn get_element_bounds_for_window(
     xid: u64,
     idx: usize,
 ) -> Result<(i32, i32, u32, u32)> {
-    if !crate::wayland::is_wayland() || !crate::wayland::hyprland::is_session() {
+    if !crate::session::is_wayland()
+        || !crate::session::native_is(crate::session::Compositor::Hyprland)
+    {
         return element_bounds_by_walk(pid, xid, idx);
     }
     bounded_for(
@@ -9424,14 +9433,14 @@ fn screen_answer_overrides_window(
 /// `bounded_blocking`.
 fn native_wayland_origin_attested(pid: u32, xid: u64) -> bool {
     xid != 0
-        && crate::wayland::is_wayland()
+        && crate::session::is_wayland()
         && if crate::wayland::is_inject_mode() {
             crate::wayland::window_was_listed_for_pid(pid, xid)
                 && crate::wayland::inject_accessibility_offset(pid).is_some()
-        } else if crate::wayland::hyprland::is_session() {
+        } else if crate::session::native_is(crate::session::Compositor::Hyprland) {
             crate::wayland::hyprland::native_client_attested(xid, pid)
         } else {
-            crate::wayland::niri::is_session()
+            crate::session::native_is(crate::session::Compositor::Niri)
                 && crate::wayland::niri::window_for_id(xid)
                     .is_ok_and(|window| window.pid == Some(pid) && window.placement.is_ok())
         }
@@ -9557,8 +9566,8 @@ fn parse_gtk_frame_extents(vals: &[u32]) -> Option<(i32, i32)> {
 /// already correct. Also returns `None` on native Wayland (clients may not
 /// query screen origins, by design) or when no X11 window resolves.
 fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<(i32, i32)> {
-    if crate::wayland::is_wayland() {
-        if crate::wayland::hyprland::is_session() {
+    if crate::session::is_wayland() {
+        if crate::session::native_is(crate::session::Compositor::Hyprland) {
             // Never promote toolkit-local coordinates or a stale PID origin
             // to screen coordinates when native target geometry is missing.
             let window = if xid != 0 {
@@ -9568,7 +9577,7 @@ fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<(i
             }?;
             return (window.pid == pid).then_some((window.x, window.y));
         }
-        if crate::wayland::niri::is_session() {
+        if crate::session::native_is(crate::session::Compositor::Niri) {
             // Only a placed floating niri window has an origin. A tiled one
             // has none, and no observed or default origin may stand in.
             let window = if xid != 0 {
@@ -9618,7 +9627,7 @@ fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<(i
 /// These sources are authoritative over AT-SPI's observed frame location,
 /// which can remain at a toolkit default after Sway places the real window.
 fn authoritative_wayland_origin(pid: u32, xid: u64, title: Option<&str>) -> Option<(i32, i32)> {
-    if !crate::wayland::is_wayland() {
+    if !crate::session::is_wayland() {
         return None;
     }
     crate::wayland::inject_accessibility_offset(pid)
@@ -9681,8 +9690,8 @@ fn wayland_window_origin(
 /// and Mutter's Screen extents are not screen coordinates.
 fn exact_wayland_origin_required(xid: u64) -> bool {
     xid != 0
-        && crate::wayland::is_wayland()
-        && !crate::wayland::hyprland::is_session()
+        && crate::session::is_wayland()
+        && !crate::session::native_is(crate::session::Compositor::Hyprland)
         && crate::wayland::shell_helper::available()
 }
 
@@ -9744,7 +9753,7 @@ async fn web_document_origin_for_visited(
     xid: u64,
     scoped_frame: Option<usize>,
 ) -> Option<(i32, i32)> {
-    if !crate::wayland::is_wayland() {
+    if !crate::session::is_wayland() {
         return None;
     }
     let sway_window = crate::wayland::sway_ipc::window_for_pid(pid);
@@ -9759,7 +9768,7 @@ async fn web_document_origin_for_visited(
     let hyprland_window = if document_is_separate
         && scoped_frame.is_some()
         && xid != 0
-        && crate::wayland::hyprland::is_session()
+        && crate::session::native_is(crate::session::Compositor::Hyprland)
     {
         crate::wayland::hyprland::accessibility_window(xid, pid)
             .map(|window| (window.address, window.pid, window.width, window.height))
@@ -9973,7 +9982,7 @@ fn lone_top_level_proves_window(pid: u32, xid: u64) -> bool {
     lone_top_level_renders(
         pid,
         xid,
-        crate::wayland::shell_helper::gnome_shell_session,
+        || crate::session::native_is(crate::session::Compositor::Mutter),
         || crate::wayland::shell_helper::trusted_window_ids_for_pid(pid),
     )
 }
@@ -9997,14 +10006,16 @@ fn window_bound_element(
 /// The window-scope rule for a walk of window `xid`. X11 and Hyprland keep
 /// their own routes.
 fn window_scope_proven(pid: u32, xid: u64, scoped_frame: Option<usize>) -> bool {
-    if !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
+    if !crate::session::is_wayland()
+        || crate::session::native_is(crate::session::Compositor::Hyprland)
+    {
         return true;
     }
     gnome_window_scope_proven(
         xid,
         scoped_frame,
         false,
-        crate::wayland::shell_helper::gnome_shell_session,
+        || crate::session::native_is(crate::session::Compositor::Mutter),
         || crate::wayland::shell_helper::trusted_window_ids_for_pid(pid),
     )
 }
@@ -10014,8 +10025,8 @@ fn window_scope_proven(pid: u32, xid: u64, scoped_frame: Option<usize>) -> bool 
 async fn window_scope_proven_async(pid: u32, xid: u64, scoped_frame: Option<usize>) -> bool {
     if xid == 0
         || scoped_frame.is_some()
-        || !crate::wayland::is_wayland()
-        || crate::wayland::hyprland::is_session()
+        || !crate::session::is_wayland()
+        || crate::session::native_is(crate::session::Compositor::Hyprland)
     {
         return true;
     }
@@ -10033,11 +10044,14 @@ fn gnome_window_bound_element(
     element_frame: usize,
     scoped_frame: Option<usize>,
 ) -> Result<()> {
-    if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
+    if xid == 0
+        || !crate::session::is_wayland()
+        || crate::session::native_is(crate::session::Compositor::Hyprland)
+    {
         return Ok(());
     }
     let shell_windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
-    if shell_windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
+    if shell_windows.is_none() && !crate::session::native_is(crate::session::Compositor::Mutter) {
         return Ok(());
     }
     window_bound_element(element_frame, scoped_frame, || {
@@ -10051,7 +10065,10 @@ async fn gnome_window_bound_element_async(
     element_frame: usize,
     scoped_frame: Option<usize>,
 ) -> Result<()> {
-    if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
+    if xid == 0
+        || !crate::session::is_wayland()
+        || crate::session::native_is(crate::session::Compositor::Hyprland)
+    {
         return Ok(());
     }
     bounded_blocking(move || gnome_window_bound_element(pid, xid, element_frame, scoped_frame))
@@ -10098,8 +10115,9 @@ fn menu_scope_proven(
 pub fn snapshot_binds_window_for(pid: u32, xid: u64, window_scoped: bool, trusted: bool) -> bool {
     snapshot_binds_window(
         requires_frame_identity(xid)
-            || crate::wayland::is_wayland()
-                && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session()),
+            || crate::session::is_wayland()
+                && (crate::session::native_is(crate::session::Compositor::Hyprland)
+                    || crate::session::native_is(crate::session::Compositor::Niri)),
         window_scoped,
         trusted,
         || window_scope_proven(pid, xid, None),
@@ -10163,11 +10181,14 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
     let shell_windows = if exact {
         None
     } else {
-        if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
+        if xid == 0
+            || !crate::session::is_wayland()
+            || crate::session::native_is(crate::session::Compositor::Hyprland)
+        {
             return Ok(WindowProof::NotRequired);
         }
         let windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
-        if windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
+        if windows.is_none() && !crate::session::native_is(crate::session::Compositor::Mutter) {
             return Ok(WindowProof::NotRequired);
         }
         windows
@@ -10267,8 +10288,9 @@ async fn element_and_display_bounds(
         bounded_blocking(move || window_to_screen_offset(pid, xid, window_title_owned.as_deref()))
             .await
             .flatten();
-    if crate::wayland::is_wayland()
-        && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
+    if crate::session::is_wayland()
+        && (crate::session::native_is(crate::session::Compositor::Hyprland)
+            || crate::session::native_is(crate::session::Compositor::Niri))
         && (offset.is_none() || scoped_frame.is_none())
     {
         return (
@@ -10303,7 +10325,7 @@ async fn element_and_display_bounds(
     } else {
         CoordType::Screen
     };
-    let display = if crate::wayland::is_wayland() {
+    let display = if crate::session::is_wayland() {
         None
     } else {
         bounded_blocking(x11_display_size).await.flatten()
@@ -10315,7 +10337,7 @@ async fn element_and_display_bounds(
     // produce a zero delta; Chromium's local (0,0) frame produces the
     // required window-origin delta. GTK's explicit Window-coordinate
     // path above remains authoritative when available.
-    let screen_rebase = if offset.is_none() && !crate::wayland::is_wayland() && xid != 0 {
+    let screen_rebase = if offset.is_none() && !crate::session::is_wayland() && xid != 0 {
         let x11_window = bounded_blocking(move || x11_window_geometry(xid))
             .await
             .flatten();
@@ -10389,7 +10411,7 @@ async fn element_and_display_bounds(
     // client-side shadow, Chromium from its resize margins, and where the
     // window starts inside such a frame is not on the bus. Publish no frames
     // rather than shifted ones.
-    if crate::wayland::is_wayland() && crate::wayland::niri::is_session() {
+    if crate::session::is_wayland() && crate::session::native_is(crate::session::Compositor::Niri) {
         let window = bounded_blocking(move || {
             if xid != 0 {
                 crate::wayland::niri::window_for_id(xid).ok()

@@ -83,7 +83,8 @@ pub mod video_wayland;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
-pub mod desktop;
+mod runtime;
+pub mod session;
 
 mod routes;
 
@@ -165,7 +166,7 @@ pub(crate) mod test_env {
         };
         std::env::set_var("DISPLAY", display);
         std::env::remove_var("WAYLAND_DISPLAY");
-        crate::desktop::reclassify();
+        crate::runtime::reclassify();
         guard
     }
 
@@ -180,7 +181,7 @@ pub(crate) mod test_env {
                     None => std::env::remove_var(name),
                 }
             }
-            crate::desktop::reclassify();
+            crate::runtime::reclassify();
         }
     }
 }
@@ -239,8 +240,6 @@ pub fn no_display_hint() -> String {
 }
 
 pub fn register_tools() -> ToolRegistry {
-    #[cfg(target_os = "linux")]
-    wayland::ensure_nested_session();
     tools::build_registry()
 }
 
@@ -252,15 +251,14 @@ pub fn register_tools_with_cursor_and_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
 ) -> ToolRegistry {
-    #[cfg(target_os = "linux")]
-    wayland::ensure_nested_session();
+    let registry = tools::build_registry_with_provider(provider);
     #[cfg(target_os = "linux")]
     wayland::overlay::set_config(cfg.clone());
     if cfg.enabled {
         overlay::init(cfg.clone());
         overlay::run_on_thread();
     }
-    tools::build_registry_with_provider(provider)
+    registry
 }
 
 /// Standalone daemon startup recovery. Keep this out of registry construction:

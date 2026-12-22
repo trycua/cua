@@ -65,24 +65,8 @@ struct ShellWindow {
 }
 
 pub fn available() -> bool {
-    shell_owner(false, operation_deadline(CALL_CAP)).is_some()
-}
-
-/// Whether GNOME Shell is this session's compositor: the desktop name says
-/// so, or `org.gnome.Shell` has an owner on the session bus. The bus check
-/// keeps a daemon started without `XDG_CURRENT_DESKTOP` from treating GNOME
-/// as a compositor with no Shell at all.
-pub fn gnome_shell_session() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
-        desktops
-            .split(':')
-            .any(|desktop| desktop.eq_ignore_ascii_case("gnome"))
-    }) || SessionShellProbe {
-        deadline: operation_deadline(CALL_CAP),
-        recheck_after_version_timeout: false,
-    }
-    .name_owner(COMPOSITOR_DEST)
-    .is_some()
+    crate::session::native_is(crate::session::Compositor::Mutter)
+        && shell_owner(false, operation_deadline(CALL_CAP)).is_some()
 }
 
 /// Whether the helper plays pose tracks ([`POSE_CURSOR_API_VERSION`]).
@@ -124,6 +108,9 @@ fn shell_owner(require_browser_api: bool, deadline: Instant) -> Option<String> {
 }
 
 fn shell_owner_with_min_version(min_version: Option<u32>, deadline: Instant) -> Option<String> {
+    if !crate::session::native_is(crate::session::Compositor::Mutter) {
+        return None;
+    }
     let probe = SessionShellProbe {
         deadline,
         recheck_after_version_timeout: false,
@@ -264,7 +251,8 @@ impl ShellOwnerProbe for SessionShellProbe {
     }
 
     fn trusted_shell(&self, pid: u32) -> bool {
-        is_trusted_gnome_shell(pid)
+        crate::session::current().owns(crate::session::Compositor::Mutter, pid)
+            && is_trusted_gnome_shell(pid)
     }
 
     fn helper_version(&self, owner: &str) -> Option<u32> {

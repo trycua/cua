@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::desktop::{Compositor, Desktop};
 use crate::input::{FocusGuardReport, ForegroundOptions, ForegroundReport};
+use crate::session::{Backend, Compositor};
 
 pub mod facts;
 pub mod policy;
@@ -58,13 +58,12 @@ pub struct ForegroundPolicy {
 }
 
 /// The one table of foreground restore rules. XWayland takes the X11 input
-/// routes, so it reads the X11 row. Pass a niri claim through
-/// [`Desktop::attested`] first.
-pub fn foreground_policy(desktop: Desktop) -> ForegroundPolicy {
+/// routes, so it reads the X11 row.
+pub fn foreground_policy(desktop: Option<Compositor>) -> ForegroundPolicy {
     use RestoreMode::{LeaveFocused as Leave, RestorePrevious as Restore};
     match desktop {
         // niri restores the prior focus after gestures, as after clicks.
-        Desktop::Wayland(Compositor::Niri) => ForegroundPolicy {
+        Some(Compositor::Niri) => ForegroundPolicy {
             typing: Restore,
             key: Restore,
             click: Restore,
@@ -75,7 +74,7 @@ pub fn foreground_policy(desktop: Desktop) -> ForegroundPolicy {
         // On X11 every foreground action gives the active window back. Input
         // that opens a menu still leaves it open: the restore sees the menu's
         // popup and keeps the target focused.
-        Desktop::X11 | Desktop::XWayland(_) => ForegroundPolicy {
+        None => ForegroundPolicy {
             typing: Restore,
             key: Restore,
             click: Restore,
@@ -84,7 +83,7 @@ pub fn foreground_policy(desktop: Desktop) -> ForegroundPolicy {
             setup: Restore,
         },
         // The Wayland adapters do not detect a menu and would close it.
-        Desktop::Wayland(_) => ForegroundPolicy {
+        Some(_) => ForegroundPolicy {
             typing: Restore,
             key: Restore,
             click: Restore,
@@ -97,7 +96,7 @@ pub fn foreground_policy(desktop: Desktop) -> ForegroundPolicy {
 
 /// This session's [`foreground_policy`].
 pub fn session_policy() -> ForegroundPolicy {
-    foreground_policy(crate::desktop::desktop().attested())
+    foreground_policy(crate::session::current().native())
 }
 
 /// Run `body` with the exact `pid`/`window_id` pair focused. On Wayland a
@@ -122,12 +121,12 @@ pub fn with_target_foreground<T>(
         )?;
         return body();
     }
-    if crate::desktop::desktop() == Desktop::X11 {
+    if crate::session::backend() == Backend::X11 {
         return with_x11_foreground(window_id, ForegroundOptions::pointer(), mode, body)
             .map(|(value, _report)| value);
     }
     let body = || {
-        let focused = if niri::is_session() {
+        let focused = if crate::session::native_is(crate::session::Compositor::Niri) {
             match niri::keyboard_focus() {
                 Ok(focused) => facts::Fact::Known(focused == Some(window_id)),
                 Err(error) => facts::Fact::Unknown(format!("{error:#}")),
@@ -140,7 +139,7 @@ pub fn with_target_foreground<T>(
     };
     let _target_guard = bind_foreground_target(pid, window_id);
     let confirm = || operation_deadline(FOCUS_CONFIRM_CAP);
-    if niri::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Niri) {
         return transaction(
             &mut niri::ipc(),
             |ipc| niri::save_focus(ipc, pid, window_id),
@@ -584,9 +583,9 @@ mod tests {
             Compositor::Injected,
             Compositor::Hyprland,
             Compositor::Niri,
-            Compositor::Other,
+            Compositor::Generic,
         ];
-        let x11 = std::iter::once(Desktop::X11).chain(compositors.map(Desktop::XWayland));
+        let x11 = [None];
         for desktop in x11 {
             let policy = foreground_policy(desktop);
             let modes = [
@@ -601,13 +600,13 @@ mod tests {
                 assert_eq!(mode, RestoreMode::RestorePrevious, "{desktop:?}");
             }
         }
-        for desktop in compositors.map(Desktop::Wayland) {
+        for desktop in compositors.map(Some) {
             let policy = foreground_policy(desktop);
             for restored in [policy.typing, policy.key, policy.click, policy.setup] {
                 assert_eq!(restored, RestoreMode::RestorePrevious, "{desktop:?}");
             }
             assert_eq!(policy.menu, RestoreMode::LeaveFocused, "{desktop:?}");
-            let gesture = if desktop == Desktop::Wayland(Compositor::Niri) {
+            let gesture = if desktop == Some(Compositor::Niri) {
                 RestoreMode::RestorePrevious
             } else {
                 RestoreMode::LeaveFocused

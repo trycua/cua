@@ -44,7 +44,7 @@ impl Tool for SetWindowFrameTool {
                 Ok(input) => input,
                 Err(result) => return result,
             };
-        if crate::wayland::is_wayland() {
+        if crate::session::is_wayland() {
             return ToolResult::error(
                 "set_window_frame: this Wayland compositor exposes no protocol that permits a client to set another top-level window's geometry",
             );

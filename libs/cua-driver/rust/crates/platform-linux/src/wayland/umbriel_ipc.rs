@@ -11,12 +11,11 @@
 //! PID matches `WAYLAND_DISPLAY`, and finishes by its deadline.
 
 use std::collections::HashMap;
-use std::io;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -31,14 +30,6 @@ const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// Top 13 hex digits (52 bits) of Umbriel's 128-bit hex window id so the u64
 /// stays safely below JS `Number.MAX_SAFE_INTEGER` (2^53 - 1).
 const WINDOW_ID_HEX_DIGITS: usize = 13;
-
-/// Compositor PID first attested for `UMBRIEL_SOCKET` in this process. Once
-/// recognised, a changed peer or dropped socket refuses rather than falling
-/// back to generic foreign-toplevel discovery.
-static RECOGNIZED: OnceLock<libc::pid_t> = OnceLock::new();
-/// Set when `UMBRIEL_SOCKET` is lastingly unrelated to this Wayland session so
-/// non-Umbriel desktops do not re-probe on every call.
-static UNRELATED: OnceLock<()> = OnceLock::new();
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Window {
@@ -139,7 +130,10 @@ fn remaining(deadline: Instant) -> Result<Duration> {
 }
 
 fn socket_path() -> Result<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("UMBRIEL_SOCKET").context("missing UMBRIEL_SOCKET")?);
+    let path = crate::session::current()
+        .endpoints
+        .path("UMBRIEL_SOCKET")
+        .context("missing UMBRIEL_SOCKET")?;
     if !path.is_absolute() {
         bail!("UMBRIEL_SOCKET must be an absolute path");
     }
@@ -222,8 +216,16 @@ fn connect_attested(deadline: Instant) -> Result<(UnixStream, libc::pid_t)> {
     let wayland = wayland_socket_with_timeout(remaining(deadline)?)?;
     let ipc_pid = peer_pid(stream.as_raw_fd())?;
     let wl_pid = peer_pid(wayland.as_raw_fd())?;
-    let pid = attest_peer(RECOGNIZED.get().copied(), ipc_pid, wl_pid)?;
-    let _ = RECOGNIZED.set(pid);
+    let session = crate::session::current();
+    anyhow::ensure!(
+        session.native() == Some(crate::session::Compositor::Umbriel),
+        "Umbriel session unproven"
+    );
+    let pid = attest_peer(
+        session.display_peer.map(|p| p.pid as libc::pid_t),
+        ipc_pid,
+        wl_pid,
+    )?;
     Ok((stream, pid))
 }
 
@@ -455,52 +457,13 @@ fn query_windows(deadline: Instant) -> Result<Vec<Window>> {
     parse_windows_with_outputs(windows_val, outputs_val)
 }
 
-/// Whether the current Wayland session is attested to an Umbriel compositor.
-///
-/// Once recognised, this remains `true` for the life of the process so a later
-/// socket failure refuses instead of silently falling back to a different
-/// window-id namespace.
-pub fn is_session() -> bool {
-    if RECOGNIZED.get().is_some() {
-        return true;
-    }
-    if UNRELATED.get().is_some() {
-        return false;
-    }
-    if std::env::var_os("UMBRIEL_SOCKET").is_none_or(|s| s.is_empty()) {
-        return false;
-    }
-    let deadline = crate::interaction::operation_deadline(QUERY_CAP);
-    match connect_attested(deadline) {
-        Ok((_, pid)) => {
-            tracing::info!(pid, "Umbriel session recognised");
-            true
-        }
-        Err(err) => {
-            let lasting = err.downcast_ref::<io::Error>().is_some_and(|e| {
-                matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                )
-            }) || err.to_string().contains("different compositor")
-                || err.to_string().contains("served by pid");
-            if lasting {
-                let _ = UNRELATED.set(());
-                false
-            } else {
-                true
-            }
-        }
-    }
-}
-
 /// Query attested Umbriel windows using the default query deadline.
 pub fn list_windows_result() -> Result<Vec<Window>> {
     query_windows(crate::interaction::operation_deadline(QUERY_CAP))
 }
 
 pub fn list_windows() -> Option<Vec<Window>> {
-    if !is_session() {
+    if !crate::session::native_is(crate::session::Compositor::Umbriel) {
         return None;
     }
     list_windows_result().ok()

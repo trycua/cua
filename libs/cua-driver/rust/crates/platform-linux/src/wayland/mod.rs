@@ -131,29 +131,7 @@ fn current_foreground_target() -> Option<(u32, u64)> {
     CURRENT_FOREGROUND_TARGET.with(std::cell::Cell::get)
 }
 
-pub use crate::desktop::ENABLE_WAYLAND_ENV;
-
-/// True when this is an opted-in Wayland desktop session
-/// ([`crate::desktop::Desktop::Wayland`]).
-///
-/// The Wayland backend covers toplevel enumeration, per-output capture
-/// (native screencopy + a `grim` fallback), and virtual-pointer /
-/// virtual-keyboard input via the wlroots protocols. Per-window image
-/// capture still depends on the staging `ext-image-copy-capture-v1`
-/// protocol, so the backend stays OFF by default and a pure-Wayland
-/// session is reported as unsupported unless the user explicitly sets
-/// `CUA_DRIVER_RS_ENABLE_WAYLAND=1`.
-///
-/// GNOME and KDE export `DISPLAY` for XWayland even when the target and the
-/// desktop are native Wayland, so `DISPLAY` never disables Wayland. Input
-/// chooses wlroots or libei/portal from live compositor capabilities inside
-/// the `wayland::*` input functions.
-pub fn is_wayland() -> bool {
-    matches!(
-        crate::desktop::desktop(),
-        crate::desktop::Desktop::Wayland(_)
-    )
-}
+pub use crate::session::{is_wayland, ENABLE_WAYLAND_ENV};
 
 /// Reason string when X11 input injection cannot possibly work, so callers
 /// **fail loudly** instead of falling through to an X11 path that no-ops yet
@@ -163,10 +141,8 @@ pub fn is_wayland() -> bool {
 /// (where `DISPLAY` is set) and X11 sessions return `None` and proceed normally.
 /// See #1921.
 pub fn wayland_input_unavailable_reason() -> Option<String> {
-    if matches!(
-        crate::desktop::desktop(),
-        crate::desktop::Desktop::XWayland(_)
-    ) && std::env::var_os("DISPLAY").is_none()
+    if matches!(crate::session::backend(), crate::session::Backend::XWayland)
+        && std::env::var_os("DISPLAY").is_none()
     {
         Some(format!(
             "input cannot be delivered: pure Wayland session (no X11 DISPLAY) and \
@@ -178,77 +154,6 @@ pub fn wayland_input_unavailable_reason() -> Option<String> {
     } else {
         None
     }
-}
-
-fn wl_sockets(dir: &str) -> std::collections::HashSet<String> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| {
-            n.strip_prefix("wayland-")
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .collect()
-}
-
-/// "Bring your own compositor": if `CUA_WAYLAND_NEST` is set, spawn a private
-/// **headless wlroots compositor** (labwc by default) and point this process —
-/// and therefore every app it launches (`launch_app`), every capture (`grim`),
-/// and all enumeration/injection — at it via `WAYLAND_DISPLAY`. This lets
-/// cua-driver automate apps in its **own** Wayland session on ANY host,
-/// including KDE (kwin) and GNOME (mutter) which expose no client protocols for
-/// this, without ever touching the host compositor or its focus. Idempotent.
-pub fn ensure_nested_session() {
-    use std::sync::OnceLock;
-    static DONE: OnceLock<()> = OnceLock::new();
-    if std::env::var_os("CUA_WAYLAND_NEST").is_none() {
-        return;
-    }
-    DONE.get_or_init(|| {
-        let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/0".into());
-        let comp = std::env::var("CUA_WAYLAND_NEST_COMPOSITOR").unwrap_or_else(|_| "labwc".into());
-        let before = wl_sockets(&xdg);
-        let spawned = std::process::Command::new(&comp)
-            .env("WLR_BACKENDS", "headless")
-            .env("WLR_RENDERER", "pixman")
-            .env("WLR_RENDERER_ALLOW_SOFTWARE", "1")
-            .env("WLR_LIBINPUT_NO_DEVICES", "1")
-            .env("WLR_HEADLESS_OUTPUTS", "1")
-            .env_remove("WAYLAND_DISPLAY") // headless: do not nest into the host compositor
-            .env_remove("DISPLAY")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        match spawned {
-            Ok(child) => {
-                std::mem::forget(child); // keep the compositor alive for our lifetime
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-                loop {
-                    if let Some(sock) = wl_sockets(&xdg).difference(&before).min().cloned() {
-                        std::env::set_var("WAYLAND_DISPLAY", &sock);
-                        std::env::remove_var("DISPLAY");
-                        crate::desktop::reclassify();
-                        // Publish the nested socket so external tools (e.g. a
-                        // `grim` recorder) can target the same session we drive.
-                        let _ = std::fs::write(format!("{xdg}/.cua-nested-display"), &sock);
-                        tracing::info!("cua nested compositor '{comp}' up: WAYLAND_DISPLAY={sock}");
-                        break;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        tracing::error!(
-                            "cua nested compositor '{comp}': no Wayland socket appeared"
-                        );
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-            }
-            Err(e) => tracing::error!("cua nested compositor '{comp}' spawn failed: {e}"),
-        }
-    });
 }
 
 #[derive(Default)]
@@ -968,7 +873,7 @@ fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<(Vec<u8>, Option<St
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     // On niri every round trip is bounded by it as well, so a stalled niri
     // ends the capture at the deadline instead of hanging it.
-    let niri = niri::is_session();
+    let niri = crate::session::native_is(crate::session::Compositor::Niri);
     let bounded = niri.then_some(deadline);
     let conn = wayland_connection(niri)?;
     let mut queue = conn.new_event_queue::<State>();
@@ -1357,7 +1262,7 @@ impl WindowRoute {
                 })
                 .into(),
             WindowRoute::Niri => {
-                if !niri::is_session() {
+                if !crate::session::native_is(crate::session::Compositor::Niri) {
                     return Outcome::NotApplicable;
                 }
                 niri_window_capture(xid, pid).into()
@@ -1566,7 +1471,7 @@ impl DisplayRoute {
     pub(crate) fn run(self) -> Outcome<Vec<u8>> {
         match self {
             DisplayRoute::Niri => {
-                if !niri::is_session() {
+                if !crate::session::native_is(crate::session::Compositor::Niri) {
                     return Outcome::NotApplicable;
                 }
                 niri_display_capture(None).map(|capture| capture.png).into()
@@ -1659,7 +1564,7 @@ fn rotate_png_for_output_transform(png: Vec<u8>, transform: u32) -> anyhow::Resu
 /// so the screenshot matches what the user sees and what desktop-scope input
 /// uses.
 fn orient_display_png(png: Vec<u8>) -> anyhow::Result<Vec<u8>> {
-    if !hyprland::is_session() {
+    if !crate::session::native_is(crate::session::Compositor::Hyprland) {
         return Ok(png);
     }
     rotate_png_for_output_transform(png, hyprland::single_output_transform()?)
@@ -1744,7 +1649,11 @@ fn with_libei_fallback<T>(
     f: impl FnOnce() -> anyhow::Result<T>,
     fallback: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    libei_recovery(niri::is_session(), f, fallback)
+    libei_recovery(
+        crate::session::native_is(crate::session::Compositor::Niri),
+        f,
+        fallback,
+    )
 }
 
 /// [`with_libei_fallback`] for a session known to be (or not be) niri.
@@ -1911,19 +1820,19 @@ pub struct DesktopInputSpace {
 
 impl DesktopInputSpace {
     pub fn current() -> anyhow::Result<Self> {
-        if is_wayland() && hyprland::is_session() {
+        if is_wayland() && crate::session::native_is(crate::session::Compositor::Hyprland) {
             return Ok(Self {
                 snapshot: Some(hyprland::desktop_snapshot()?),
                 kwin_distorted: None,
             });
         }
-        if niri::is_session() {
+        if crate::session::native_is(crate::session::Compositor::Niri) {
             return Ok(Self {
                 snapshot: Some(niri::desktop_snapshot()?),
                 kwin_distorted: None,
             });
         }
-        if umbriel_ipc::is_session() {
+        if crate::session::native_is(crate::session::Compositor::Umbriel) {
             return Ok(Self {
                 snapshot: Some(umbriel_ipc::desktop_snapshot()?),
                 kwin_distorted: None,
@@ -2073,15 +1982,15 @@ fn approach_pixel(px: u32, extent: u32) -> u32 {
 /// and the virtual pointer both read this, so a desktop screenshot pixel and a
 /// pointer coordinate always share one frame.
 pub(crate) fn compositor_logical_frame() -> Option<anyhow::Result<(u32, u32)>> {
-    if niri::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Niri) {
         return Some(
             niri::desktop_snapshot().map(|snapshot| (snapshot.frame.width, snapshot.frame.height)),
         );
     }
-    if hyprland::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Hyprland) {
         return Some(hyprland::screen_size().map(|(width, height, _scale)| (width, height)));
     }
-    if umbriel_ipc::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Umbriel) {
         return Some(
             umbriel_ipc::desktop_snapshot()
                 .map(|snapshot| (snapshot.frame.width, snapshot.frame.height)),
@@ -2098,7 +2007,11 @@ pub(crate) fn compositor_logical_frame() -> Option<anyhow::Result<(u32, u32)>> {
 /// compositor; one that cannot report a usable layout is an error rather than
 /// a silent return to the mismatched physical frame.
 pub(crate) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
-    if !is_wayland() || hyprland::is_session() || niri::is_session() || umbriel_ipc::is_session() {
+    if !is_wayland()
+        || crate::session::native_is(crate::session::Compositor::Hyprland)
+        || crate::session::native_is(crate::session::Compositor::Niri)
+        || crate::session::native_is(crate::session::Compositor::Umbriel)
+    {
         return Ok(None);
     }
     logical_layout::desktop_layout()
@@ -2115,11 +2028,11 @@ pub(crate) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::
 /// until that adapter publishes a layout for it; with several outputs that
 /// fallback would misplace every motion, so it is an error instead.
 fn virtual_pointer_space(output_mode: (u32, u32)) -> anyhow::Result<(i32, i32, u32, u32)> {
-    let layout = if hyprland::is_session() {
+    let layout = if crate::session::native_is(crate::session::Compositor::Hyprland) {
         hyprland::pointer_space()?
-    } else if niri::is_session() {
+    } else if crate::session::native_is(crate::session::Compositor::Niri) {
         Some(niri::pointer_space()?)
-    } else if umbriel_ipc::is_session() {
+    } else if crate::session::native_is(crate::session::Compositor::Umbriel) {
         Some(umbriel_ipc::pointer_space()?)
     } else {
         None
@@ -2153,7 +2066,7 @@ fn open_vptr_session_in(
 ) -> anyhow::Result<VptrSession> {
     // A niri window is activated by the pointer gate, once the action is
     // admitted; its id never reaches the foreign-toplevel match below.
-    let niri = niri::is_session();
+    let niri = crate::session::native_is(crate::session::Compositor::Niri);
     let deadline = niri.then(|| {
         crate::input::action::current().map_or_else(
             || std::time::Instant::now() + NIRI_POINTER_TIMEOUT,
@@ -2203,7 +2116,7 @@ fn open_vptr_session_in(
         }
     })?;
 
-    let umbriel = umbriel_ipc::is_session();
+    let umbriel = crate::session::native_is(crate::session::Compositor::Umbriel);
     // foreign-toplevel is only needed to activate a specific window before
     // synthesising input; require it only when a caller actually asks for that.
     if activate_window_id.is_some() && !niri && !umbriel && state.manager.is_none() {
@@ -2322,7 +2235,7 @@ pub fn activate_window_for_input_target(
         // would reach another window if focus moves again.
         return kwin_gate::activate_for_input(window_id, target_pid);
     }
-    if is_wayland() && hyprland::is_session() {
+    if is_wayland() && crate::session::native_is(crate::session::Compositor::Hyprland) {
         // A full compositor address must never enter the generic protocol-id
         // or title-matching route. This observation-only adapter can attest an
         // already-active target, but cannot switch focus to a different one.
@@ -2331,12 +2244,12 @@ pub fn activate_window_for_input_target(
         }
         anyhow::bail!("foreground_unavailable: exact-address Hyprland activation is not implemented; refusing title-based activation");
     }
-    if niri::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Niri) {
         // A niri id never enters the foreign-toplevel title route: focus the
         // exact window and read the focus back.
         return niri::activate(window_id, target_pid);
     }
-    if umbriel_ipc::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Umbriel) {
         return umbriel_ipc::activate(window_id, target_pid);
     }
     if is_inject_mode() {
@@ -2484,7 +2397,7 @@ pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<(
 /// The niri pointer space now, read on an attested connection, or `None`
 /// off niri.
 fn niri_pointer_space_now() -> anyhow::Result<Option<(i32, i32, u32, u32)>> {
-    if !niri::is_session() {
+    if !crate::session::native_is(crate::session::Compositor::Niri) {
         return Ok(None);
     }
     niri::pointer_space()
@@ -2585,7 +2498,7 @@ fn niri_pointer_gate(
     sess: &VptrSession,
     points: &[AimedPoint],
 ) -> anyhow::Result<Option<niri::PointerGate>> {
-    if !niri::is_session() {
+    if !crate::session::native_is(crate::session::Compositor::Niri) {
         return Ok(None);
     }
     let window_id = window_id.or_else(|| {
@@ -2624,7 +2537,9 @@ fn click_vptr(
     let centre = centres_origin_click(
         x,
         y,
-        hyprland::is_session() || niri::is_session() || umbriel_ipc::is_session(),
+        crate::session::native_is(crate::session::Compositor::Hyprland)
+            || crate::session::native_is(crate::session::Compositor::Niri)
+            || crate::session::native_is(crate::session::Compositor::Umbriel),
     );
     let (px, py) = if centre {
         (w / 2, h / 2)
@@ -2678,7 +2593,7 @@ pub fn scroll(window_id: u64, direction: &str, amount: u32) -> anyhow::Result<()
 /// On niri the point carries the rectangle used, so the pointer gate refuses
 /// if the window moved before the input is sent.
 pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<AimedPoint> {
-    if niri::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Niri) {
         return niri::aim(window_id, x, y);
     }
     Ok(window_geometry(window_id)
@@ -2691,12 +2606,12 @@ pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<
 /// object ID came from an earlier Wayland connection. Protocol object IDs are
 /// connection-local, so direct equality is only a fast path.
 pub fn window_geometry(window_id: u64) -> Option<(i32, i32, u32, u32)> {
-    if is_wayland() && hyprland::is_session() {
+    if is_wayland() && crate::session::native_is(crate::session::Compositor::Hyprland) {
         // Do not fall back to title, app-id, X11, or another compositor when
         // an explicit native Hyprland address is missing.
         return hyprland::window_for_address(window_id).map(|w| (w.x, w.y, w.width, w.height));
     }
-    if niri::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Niri) {
         // Only a placed floating niri window has geometry. A tiled one has
         // none, and no title or app-id match may supply it.
         let placed = niri::window_for_id(window_id).ok()?.placement.ok()?;
@@ -2809,7 +2724,7 @@ fn scroll_vptr(
     // the wheel provably reaches the window rather than whatever is under the
     // pointer.
     let point = match (point, window_id) {
-        (None, Some(id)) if niri::is_session() => {
+        (None, Some(id)) if crate::session::native_is(crate::session::Compositor::Niri) => {
             let (_, _, width, height) = window_geometry(id).ok_or_else(|| {
                 anyhow::anyhow!(
                     "foreground_unavailable: niri reports no on-screen place for window {id}; pass a point inside a floating window"
@@ -3090,7 +3005,7 @@ impl DesktopPointerRoute {
                     Ok(point) => point,
                     Err(error) => return Outcome::Refused(error),
                 };
-                let on_niri = niri::is_session();
+                let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
                 virtual_pointer_outcome(
                     on_niri,
                     click_vptr(None, (x, y).into(), count as u32, button, Some(space)),
@@ -3128,7 +3043,7 @@ impl DesktopPointerRoute {
                     Ok(point) => point,
                     Err(error) => return Outcome::Refused(error),
                 };
-                let on_niri = niri::is_session();
+                let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
                 virtual_pointer_outcome(
                     on_niri,
                     scroll_vptr(None, Some((x, y).into()), direction, ticks, Some(space)),
@@ -3183,7 +3098,7 @@ impl DesktopPointerRoute {
                     Ok(points) => points,
                     Err(error) => return Outcome::Refused(error),
                 };
-                let on_niri = niri::is_session();
+                let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
                 virtual_pointer_outcome(
                     on_niri,
                     drag_vptr(
@@ -3238,7 +3153,7 @@ impl DesktopPointerRoute {
                     Ok(point) => point,
                     Err(error) => return Outcome::Refused(error),
                 };
-                let on_niri = niri::is_session();
+                let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
                 virtual_pointer_outcome(
                     on_niri,
                     move_cursor_absolute_vptr(None, x, y, Some(space))
@@ -3323,7 +3238,7 @@ fn type_into(window: Option<u64>, text: &str) -> anyhow::Result<()> {
 pub fn type_text_then_key_focused(text: &str, key: &str) -> anyhow::Result<()> {
     let text = &*text_keys::typable_text(text)?;
     let keysym = key_to_keysym(key);
-    if niri::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Niri) {
         niri::keyboard::type_text(niri_expected_window(), text)?;
         return niri::keyboard::press(niri_expected_window(), &[], &keysym)
             .inspect(|()| note_route(KeyboardVia::Niri));
@@ -3412,7 +3327,7 @@ impl KeyboardRoute {
             }
             KeyboardRoute::VirtualKeyboard => Outcome::NotApplicable,
             KeyboardRoute::Niri => {
-                if !niri::is_session() {
+                if !crate::session::native_is(crate::session::Compositor::Niri) {
                     return Outcome::NotApplicable;
                 }
                 niri::keyboard::type_text(window.or_else(niri_expected_window), text)
@@ -3462,7 +3377,7 @@ impl KeyboardRoute {
                     .into()
             }
             KeyboardRoute::Niri => {
-                if !niri::is_session() {
+                if !crate::session::native_is(crate::session::Compositor::Niri) {
                     return Outcome::NotApplicable;
                 }
                 let keysym = key_to_keysym(key);
@@ -3521,7 +3436,7 @@ impl KeyboardRoute {
         match self {
             KeyboardRoute::Injected => Outcome::NotApplicable,
             KeyboardRoute::Niri => {
-                if !niri::is_session() {
+                if !crate::session::native_is(crate::session::Compositor::Niri) {
                     return Outcome::NotApplicable;
                 }
                 let expected = window.or_else(niri_expected_window);
@@ -4095,9 +4010,14 @@ const INJECT_NAMED_KEYS: &[&str] = &[
 
 /// The control socket path, when running against the nested cua-compositor.
 pub fn inject_socket_path() -> Option<String> {
-    std::env::var("CUA_INJECT_SOCKET")
-        .ok()
-        .filter(|s| !s.is_empty())
+    let session = crate::session::current();
+    if session.native() != Some(crate::session::Compositor::Injected) {
+        return None;
+    }
+    session
+        .endpoints
+        .text("CUA_INJECT_SOCKET")
+        .map(str::to_owned)
 }
 
 /// True when input should be routed through the nested cua-compositor's control
@@ -4345,6 +4265,7 @@ fn inject_exchange(lines: &[String]) -> anyhow::Result<Vec<String>> {
         }
     };
     let read_by = crate::interaction::operation_deadline(std::time::Duration::from_secs(5));
+    crate::session::current().verify_peer(std::os::fd::AsRawFd::as_raw_fd(&stream))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let read_line = |reader: &mut BufReader<UnixStream>| {
@@ -4804,7 +4725,7 @@ fn niri_window_info(window: niri::Window) -> WindowInfo {
 /// IPC-attested container ids) first, and the cua compositor / Umbriel keep
 /// their own targets, so none of those switch.
 fn ext_capture_listing() -> Option<Vec<WindowInfo>> {
-    if is_inject_mode() || umbriel_ipc::is_session() {
+    if is_inject_mode() || crate::session::native_is(crate::session::Compositor::Umbriel) {
         return None;
     }
     let windows = match ext_toplevel::list_capturable_windows() {
@@ -4852,7 +4773,7 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<Windo
     use anyhow::Context as _;
 
     if is_wayland() {
-        if hyprland::is_session() {
+        if crate::session::native_is(crate::session::Compositor::Hyprland) {
             // Hyprland IPC already attests PID and full native identity. A
             // foreign-toplevel title join only makes that identity weaker.
             let windows =
@@ -4876,7 +4797,7 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<Windo
                 filter_pid,
             )));
         }
-        if niri::is_session() {
+        if crate::session::native_is(crate::session::Compositor::Niri) {
             // niri IPC attests PIDs and its own window ids. Once niri is
             // recognised, an IPC failure must not fall back to the
             // foreign-toplevel title join, which loses that id namespace.
@@ -4886,7 +4807,7 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<Windo
                 filter_pid,
             )));
         }
-        if umbriel_ipc::is_session() {
+        if crate::session::native_is(crate::session::Compositor::Umbriel) {
             let windows = umbriel_ipc::list_windows_result()
                 .context("Umbriel window enumeration unavailable")?;
             let mut out = Vec::with_capacity(windows.len());
@@ -4924,7 +4845,6 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<Windo
         if kwin_capture::may_be_session() && kwin_access::allowed() {
             match kwin_capture::list_windows() {
                 Ok(ws) => {
-                    kwin_capture::mark_session_recognized();
                     return Ok(listed_windows(apply_pid_filter(ws, filter_pid)));
                 }
                 Err(error) => {
@@ -4936,7 +4856,9 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<Windo
         if let Some(ws) = kwin_helper::list_window_infos_checked()? {
             return Ok(listed_windows(apply_pid_filter(ws, filter_pid)));
         }
-        if let Some(error) = kwin_capture_error.filter(|_| kwin_capture::is_confirmed_session()) {
+        if let Some(error) = kwin_capture_error
+            .filter(|_| crate::session::native_is(crate::session::Compositor::KWin))
+        {
             return Err(error.context("KWin window enumeration unavailable"));
         }
         let sway_windows =

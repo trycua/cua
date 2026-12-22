@@ -469,7 +469,7 @@ fn append_platform_probes(report: &mut Report) {
     // Classify the session the way the driver routes it, not from the raw
     // variables alone: a Wayland session takes the X11 routes through
     // XWayland unless the native backend is opted in.
-    let desktop = platform_linux::desktop::desktop();
+    let desktop = platform_linux::session::backend();
     let display = std::env::var("DISPLAY").ok().filter(|v| !v.is_empty());
     let wayland = std::env::var("WAYLAND_DISPLAY").ok();
     report.push(display_server_probe(
@@ -482,7 +482,7 @@ fn append_platform_probes(report: &mut Report) {
     // result could mean either an unreachable display or a healthy display
     // with no top-level windows open — `list_windows` doesn't distinguish the
     // two — so the warning hedges instead of asserting a connection failure.
-    if matches!(desktop, platform_linux::desktop::Desktop::Wayland(_)) {
+    if matches!(desktop, platform_linux::session::Backend::Wayland) {
         report.push(native_wayland_windows_probe(
             platform_linux::wayland::list_windows_dispatch(None).len(),
         ));
@@ -542,14 +542,14 @@ fn append_platform_probes(report: &mut Report) {
 /// `WAYLAND_DISPLAY` as set.
 #[cfg(target_os = "linux")]
 fn display_server_probe(
-    desktop: platform_linux::desktop::Desktop,
+    desktop: platform_linux::session::Backend,
     display: Option<&str>,
     wayland: Option<&str>,
 ) -> Probe {
-    use platform_linux::desktop::{Desktop, ENABLE_WAYLAND_ENV};
+    use platform_linux::session::{Backend, ENABLE_WAYLAND_ENV};
     let w = wayland.unwrap_or_default();
     match (desktop, display) {
-        (Desktop::X11, None) => Probe::warn(
+        (Backend::X11, None) => Probe::warn(
             "display server",
             "neither DISPLAY nor WAYLAND_DISPLAY set — window-driving tools will fail",
         )
@@ -557,8 +557,8 @@ fn display_server_probe(
             "run from an interactive desktop session (X11, or Wayland with XWayland or \
              {ENABLE_WAYLAND_ENV}=1) or set DISPLAY explicitly."
         )),
-        (Desktop::X11, Some(d)) => Probe::ok("display server", format!("X11 (DISPLAY={d})")),
-        (Desktop::XWayland(_), Some(d)) => Probe::ok(
+        (Backend::X11, Some(d)) => Probe::ok("display server", format!("X11 (DISPLAY={d})")),
+        (Backend::XWayland, Some(d)) => Probe::ok(
             "display server",
             format!("Wayland+XWayland (WAYLAND_DISPLAY={w}, DISPLAY={d})"),
         )
@@ -567,7 +567,7 @@ fn display_server_probe(
              and reach only X11 clients. Set {ENABLE_WAYLAND_ENV}=1 for the experimental \
              native Wayland backend."
         )),
-        (Desktop::XWayland(_), None) => Probe::warn(
+        (Backend::XWayland, None) => Probe::warn(
             "display server",
             format!("Wayland only (WAYLAND_DISPLAY={w}, DISPLAY unset)"),
         )
@@ -576,7 +576,7 @@ fn display_server_probe(
              routes, which need XWayland. Start your session with XWayland enabled, or set \
              {ENABLE_WAYLAND_ENV}=1 for the experimental native Wayland backend."
         )),
-        (Desktop::Wayland(_), display) => Probe::ok(
+        (Backend::Wayland, display) => Probe::ok(
             "display server",
             match display {
                 Some(d) => format!(
@@ -826,27 +826,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn display_server_probe_follows_the_driver_route() {
-        use platform_linux::desktop::{Compositor, Desktop, ENABLE_WAYLAND_ENV};
+        use platform_linux::session::{Backend, ENABLE_WAYLAND_ENV};
         let opt_in = format!("{ENABLE_WAYLAND_ENV}=1");
         let detail = |probe: &Probe| probe.detail.clone().unwrap_or_default();
 
-        let none = display_server_probe(Desktop::X11, None, None);
+        let none = display_server_probe(Backend::X11, None, None);
         assert_eq!(none.status, Status::Warn);
         assert!(none
             .message
             .starts_with("neither DISPLAY nor WAYLAND_DISPLAY"));
 
-        let x11 = display_server_probe(Desktop::X11, Some(":0"), None);
+        let x11 = display_server_probe(Backend::X11, Some(":0"), None);
         assert_eq!(
             (x11.status, x11.message.as_str()),
             (Status::Ok, "X11 (DISPLAY=:0)")
         );
 
-        let xwayland = display_server_probe(
-            Desktop::XWayland(Compositor::Other),
-            Some(":1"),
-            Some("wayland-0"),
-        );
+        let xwayland = display_server_probe(Backend::XWayland, Some(":1"), Some("wayland-0"));
         assert_eq!(xwayland.status, Status::Ok);
         assert_eq!(
             xwayland.message,
@@ -856,11 +852,7 @@ mod tests {
 
         // Without the opt-in, a Wayland-only session has no route: it needs
         // XWayland or the native backend, and the warning names both.
-        let wayland_only = display_server_probe(
-            Desktop::XWayland(Compositor::Other),
-            None,
-            Some("wayland-0"),
-        );
+        let wayland_only = display_server_probe(Backend::XWayland, None, Some("wayland-0"));
         assert_eq!(wayland_only.status, Status::Warn);
         assert_eq!(
             wayland_only.message,
@@ -874,19 +866,14 @@ mod tests {
 
         // With the opt-in, the native backend is the route: no XWayland
         // needed, with or without a DISPLAY beside it.
-        let native =
-            display_server_probe(Desktop::Wayland(Compositor::Other), None, Some("wayland-1"));
+        let native = display_server_probe(Backend::Wayland, None, Some("wayland-1"));
         assert_eq!(native.status, Status::Ok);
         assert_eq!(
             native.message,
             format!("native Wayland (WAYLAND_DISPLAY=wayland-1, {ENABLE_WAYLAND_ENV} set)")
         );
         assert!(!detail(&native).contains("XWayland"), "{native:?}");
-        let hybrid = display_server_probe(
-            Desktop::Wayland(Compositor::Hyprland),
-            Some(":1"),
-            Some("wayland-1"),
-        );
+        let hybrid = display_server_probe(Backend::Wayland, Some(":1"), Some("wayland-1"));
         assert_eq!(hybrid.status, Status::Ok);
         assert_eq!(
             hybrid.message,

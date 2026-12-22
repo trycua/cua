@@ -87,7 +87,7 @@ pub fn menus(foreground: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
         let _ = foreground;
-        platform_linux::desktop::desktop() == platform_linux::desktop::Desktop::X11
+        platform_linux::session::backend() == platform_linux::session::Backend::X11
     }
     #[cfg(not(target_os = "linux"))]
     {

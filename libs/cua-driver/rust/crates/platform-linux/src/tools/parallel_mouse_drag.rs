@@ -136,7 +136,7 @@ impl Tool for ParallelMouseDragTool {
         // Native Wayland without the inject socket: MPX/XI2 + uinput master
         // pointers don't exist on Wayland. Surface a typed error instead of
         // silently calling the X11 path that's guaranteed to fail.
-        if crate::wayland::is_wayland() {
+        if crate::session::is_wayland() {
             return ToolResult::error(
                 "parallel_mouse_drag requires the cua-compositor inject socket on Wayland \
                  (set CUA_INJECT_SOCKET to the cua-compositor control socket), \

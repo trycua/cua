@@ -1574,7 +1574,8 @@ fn call_ok(driver: &mut McpDriver, tool: &str, arguments: serde_json::Value) {
 fn niri_session() -> bool {
     #[cfg(target_os = "linux")]
     {
-        platform_linux::wayland::is_wayland() && platform_linux::wayland::niri::is_session()
+        platform_linux::wayland::is_wayland()
+            && platform_linux::session::native_is(platform_linux::session::Compositor::Niri)
     }
     #[cfg(not(target_os = "linux"))]
     {

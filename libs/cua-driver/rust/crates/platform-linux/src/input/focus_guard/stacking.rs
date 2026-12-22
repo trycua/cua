@@ -43,7 +43,7 @@ struct Layer {
 impl Layer {
     fn begin(pid: u32, window: u64) -> Option<Self> {
         let parent = Window::try_from(window).ok()?;
-        if crate::desktop::desktop() != crate::desktop::Desktop::X11 || parent == 0 {
+        if crate::session::backend() != crate::session::Backend::X11 || parent == 0 {
             return None;
         }
         let x = X::open().ok()?;

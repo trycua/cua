@@ -271,7 +271,7 @@ pub(crate) fn unknown_dispatch(error: anyhow::Error, acknowledged_phases: u32) -
 
 pub fn enabled() -> bool {
     super::is_wayland()
-        && super::hyprland::is_session()
+        && crate::session::native_is(crate::session::Compositor::Hyprland)
         && (protocol() == InputProtocol::Experiment
             || (0..MAX_LANES).any(|lane| {
                 socket_path(lane).ok().is_some_and(|path| {
@@ -393,23 +393,15 @@ struct Client {
 }
 
 fn socket_path(lane: usize) -> Result<PathBuf> {
-    let runtime =
-        PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?);
-    let signature =
-        std::env::var("HYPRLAND_INSTANCE_SIGNATURE").context("missing Hyprland instance")?;
-    ensure!(runtime.is_absolute(), "XDG_RUNTIME_DIR must be absolute");
+    let session = crate::session::current();
     ensure!(
-        !signature.is_empty()
-            && signature
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-            && signature != "."
-            && signature != "..",
-        "invalid Hyprland instance"
+        session.native() == Some(crate::session::Compositor::Hyprland),
+        "Hyprland session unproven"
     );
-    Ok(runtime
-        .join("hypr")
-        .join(signature)
+    Ok(session
+        .endpoints
+        .hyprland_dir()
+        .context("missing Hyprland instance")?
         .join(protocol().socket_name(lane)?))
 }
 

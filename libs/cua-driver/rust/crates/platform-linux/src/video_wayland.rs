@@ -255,7 +255,7 @@ struct WfRecorderVideoBackend {
 
 impl WfRecorderVideoBackend {
     fn start(output_path: &Path) -> anyhow::Result<Self> {
-        if crate::desktop::desktop() == crate::desktop::Desktop::X11 {
+        if crate::session::backend() == crate::session::Backend::X11 {
             anyhow::bail!("wf-recorder requires WAYLAND_DISPLAY");
         }
         let available = Command::new("wf-recorder")

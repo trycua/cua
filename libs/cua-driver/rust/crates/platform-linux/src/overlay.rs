@@ -216,7 +216,7 @@ pub(crate) fn wake_x11_overlay() {
 pub(crate) fn wayland_capture_limitation() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        if !crate::wayland::is_wayland() {
+        if !crate::session::is_wayland() {
             return None;
         }
         let backend = match WAYLAND_OVERLAY_BACKEND.get() {
@@ -934,7 +934,7 @@ pub fn remove_cursor(key: CursorKey) {
     let msg = OverlayMsg::Remove(key.clone());
     let _ = try_send_x11_message(CMD_TX.get(), msg.clone());
     #[cfg(target_os = "linux")]
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         // The Wayland renderer drops the cursor without an arrival.
         arrival_cancel(&key);
         crate::routes::routes().dispatch(&msg);
@@ -949,7 +949,7 @@ pub fn revive_cursor(key: CursorKey) {
     let msg = OverlayMsg::Revive(key);
     let _ = try_send_x11_message(CMD_TX.get(), msg.clone());
     #[cfg(target_os = "linux")]
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         crate::routes::routes().dispatch(&msg);
     }
 }
@@ -980,7 +980,7 @@ pub fn run_on_thread() {
     // overlay is preferable to mapping an opaque black X11 root window over
     // the Wayland desktop. With the opt-in enabled, commands are forwarded to
     // the native layer-shell backend below.
-    if !should_start_x11_overlay(crate::desktop::desktop() != crate::desktop::Desktop::X11) {
+    if !should_start_x11_overlay(crate::session::backend() != crate::session::Backend::X11) {
         return;
     }
 
@@ -1440,7 +1440,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
     let cleanup = X11OverlayThreadCleanup {
         receiver: Some(rx),
-        disable_render_state: !crate::wayland::is_wayland(),
+        disable_render_state: !crate::session::is_wayland(),
     };
     let rx = cleanup.receiver();
 

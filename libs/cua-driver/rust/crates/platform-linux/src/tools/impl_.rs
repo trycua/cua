@@ -64,7 +64,7 @@ fn window_target_candidates_for_pid(
         .filter(|window| window.pid == Some(pid))
         .map(|window| WindowTargetCandidate {
             window_id: window.xid,
-            transient_for: (!crate::wayland::is_wayland())
+            transient_for: (!crate::session::is_wayland())
                 .then(|| crate::x11::transient_for(window.xid))
                 .flatten(),
             title: window.title,
@@ -87,13 +87,19 @@ fn desktop_point_window_resolver() -> cua_driver_core::window_target::DesktopPoi
         let pid = u32::try_from(pid).ok()?;
         // Window geometry is in layout coordinates; on Hyprland the desktop
         // frame starts at the top-left powered output, not the layout origin.
-        let (x, y) = if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
+        let (x, y) = if crate::session::is_wayland()
+            && crate::session::native_is(crate::session::Compositor::Hyprland)
+        {
             let frame = crate::wayland::hyprland::desktop_frame().ok()?;
             (x + f64::from(frame.x), y + f64::from(frame.y))
-        } else if crate::wayland::is_wayland() && crate::wayland::niri::is_session() {
+        } else if crate::session::is_wayland()
+            && crate::session::native_is(crate::session::Compositor::Niri)
+        {
             let frame = crate::wayland::niri::desktop_snapshot().ok()?.frame;
             (x + f64::from(frame.x), y + f64::from(frame.y))
-        } else if crate::wayland::is_wayland() && crate::wayland::umbriel_ipc::is_session() {
+        } else if crate::session::is_wayland()
+            && crate::session::native_is(crate::session::Compositor::Umbriel)
+        {
             let frame = crate::wayland::umbriel_ipc::desktop_snapshot().ok()?.frame;
             (x + f64::from(frame.x), y + f64::from(frame.y))
         } else {
@@ -136,13 +142,19 @@ pub(crate) fn pid_fallback_window_resolver(
 ) -> cua_driver_core::window_target::PidFallbackWindowResolver {
     Arc::new(|pid| {
         let pid = u32::try_from(pid).ok()?;
-        if crate::wayland::is_wayland() && crate::wayland::niri::is_session() {
+        if crate::session::is_wayland()
+            && crate::session::native_is(crate::session::Compositor::Niri)
+        {
             return crate::wayland::niri::window_in_use(pid);
         }
-        if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
+        if crate::session::is_wayland()
+            && crate::session::native_is(crate::session::Compositor::Hyprland)
+        {
             return crate::wayland::hyprland::window_in_use(pid);
         }
-        if crate::wayland::is_wayland() && crate::wayland::umbriel_ipc::is_session() {
+        if crate::session::is_wayland()
+            && crate::session::native_is(crate::session::Compositor::Umbriel)
+        {
             return crate::wayland::umbriel_ipc::window_for_pid(pid).map(|w| w.id);
         }
         // A tooltip stacks highest but never takes the keyboard.
@@ -152,7 +164,7 @@ pub(crate) fn pid_fallback_window_resolver(
         .into_iter()
         .filter(|w| w.pid == Some(pid))
         .collect();
-        if crate::wayland::is_wayland() {
+        if crate::session::is_wayland() {
             return topmost_on_screen_window(&windows);
         }
         let ids: Vec<u64> = windows.iter().map(|w| w.xid).collect();
@@ -484,7 +496,10 @@ pub(crate) fn screenshot_scale(
             // A tiled niri window never has a screenshot: say why instead of
             // asking for the get_window_state read that cannot give one.
             window_id
-                .filter(|_| crate::wayland::is_wayland() && crate::wayland::niri::is_session())
+                .filter(|_| {
+                    crate::session::is_wayland()
+                        && crate::session::native_is(crate::session::Compositor::Niri)
+                })
                 .and_then(crate::wayland::niri::tiled_refusal)
                 .map_or(missing, input_error_result)
         })
@@ -812,7 +827,7 @@ pub(crate) fn resolve_element_local_coords(
 
     let xid = if let Some(x) = xid_hint {
         x
-    } else if crate::wayland::is_wayland() {
+    } else if crate::session::is_wayland() {
         crate::wayland::list_windows_dispatch(Some(pid))
             .into_iter()
             .next()
@@ -826,7 +841,7 @@ pub(crate) fn resolve_element_local_coords(
             .ok_or_else(|| anyhow::anyhow!("No windows for pid {pid}"))?
     };
 
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         let (window_x, window_y, window_width, window_height) =
             crate::wayland::window_geometry(xid)
                 .ok_or_else(|| anyhow::anyhow!("No Wayland geometry for window {xid}"))?;
@@ -884,7 +899,7 @@ pub(crate) fn checked_element_local_coords(
     xid_hint: Option<u64>,
 ) -> anyhow::Result<(u64, f64, f64)> {
     let (xid, lx, ly) = resolve_element_local_coords(pid, token, xid_hint)?;
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         return Ok((xid, lx, ly));
     }
     use x11rb::protocol::xproto::ConnectionExt as _;
@@ -1076,7 +1091,7 @@ pub(crate) fn desktop_frame_requested(args: &Value) -> bool {
 /// rest of the pointer pipeline (which is window-local by contract) is reused.
 pub(crate) fn desktop_to_window_local(xid: u64, x: f64, y: f64) -> anyhow::Result<(f64, f64)> {
     // A niri window id is no X11 window: never ask XWayland about it.
-    if crate::wayland::is_wayland() && crate::wayland::niri::is_session() {
+    if crate::session::is_wayland() && crate::session::native_is(crate::session::Compositor::Niri) {
         return Err(crate::wayland::niri::desktop_frame_window_refusal(xid));
     }
     let (ox, oy) = window_local_to_screen(xid, 0.0, 0.0)?;
@@ -1341,8 +1356,10 @@ pub(crate) fn typing_budget(chars: usize, niri: bool) -> std::time::Duration {
 /// The budget of a `type_text` call that types `text`, whichever input route it
 /// takes. libei text with line breaks takes time between its parts.
 pub(crate) fn text_typing_budget(text: &str) -> std::time::Duration {
-    typing_budget(text.chars().count(), crate::wayland::niri::is_session())
-        + crate::wayland::text_pacing(text)
+    typing_budget(
+        text.chars().count(),
+        crate::session::native_is(crate::session::Compositor::Niri),
+    ) + crate::wayland::text_pacing(text)
 }
 
 #[cfg(test)]
@@ -1374,7 +1391,7 @@ pub(super) async fn atspi_write<T: Send + 'static>(
 ) -> Result<(anyhow::Result<T>, Option<crate::input::FocusGuardReport>), ToolResult> {
     let outcome = spawn_blocking_bounded(label, budget, move || {
         if !delivery.is_foreground()
-            && crate::desktop::desktop() == crate::desktop::Desktop::X11
+            && crate::session::backend() == crate::session::Backend::X11
             && crate::input::targeted::synthetic_input_ignored_by(pid) == Some("GTK3")
         {
             crate::input::focus_guard::accessibility(pid, window, || Ok(write()))
@@ -1858,7 +1875,7 @@ pub(crate) fn parse_mouse_button(name: &str) -> u8 {
 /// same coordinate-free AT-SPI actuation that just no-op'd, so the move there is
 /// to bring the window to the foreground first (`foreground`).
 pub(crate) fn non_ax_escalation() -> Value {
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         json!({
             "recommended": "foreground",
             "reason": "non-AX surface on Wayland: a specific unfocused window can't be \
@@ -2073,7 +2090,7 @@ pub(crate) fn background_keyboard_refusal(atspi_ok: bool) -> ToolResult {
     refusal
         .content
         .extend((!atspi_ok).then(|| cua_driver_core::protocol::Content::text(hint)));
-    if !crate::wayland::is_wayland() && !crate::input::uinput_accessible() {
+    if !crate::session::is_wayland() && !crate::input::uinput_accessible() {
         with_uinput_hint(refusal)
     } else {
         refusal
@@ -2082,7 +2099,7 @@ pub(crate) fn background_keyboard_refusal(atspi_ok: bool) -> ToolResult {
 
 pub(crate) fn atspi_up() -> bool {
     let probe = std::thread::spawn(crate::health_report::probe_a11y_bus);
-    crate::wayland::is_wayland() || probe.join().unwrap_or(false)
+    crate::session::is_wayland() || probe.join().unwrap_or(false)
 }
 
 pub(crate) fn unavailable_gtk_keyboard_background(
@@ -2192,7 +2209,7 @@ fn resolve_window_pid(xid: u64) -> Option<u32> {
     if xid == 0 {
         return None;
     }
-    if !crate::wayland::is_wayland() {
+    if !crate::session::is_wayland() {
         return crate::x11::window_pid(xid)
             .or_else(|| {
                 crate::x11::list_windows(None)
@@ -2205,24 +2222,24 @@ fn resolve_window_pid(xid: u64) -> Option<u32> {
     use crate::wayland::{
         hyprland, kwin_access, kwin_capture, kwin_helper, niri, shell_helper, sway_ipc, umbriel_ipc,
     };
-    if hyprland::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Hyprland) {
         return hyprland::window_for_address(xid)
             .map(|window| window.pid)
             .filter(|&pid| pid != 0);
     }
-    if niri::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Niri) {
         return niri::window_for_id(xid)
             .ok()
             .and_then(|window| window.pid)
             .filter(|&pid| pid != 0);
     }
-    if umbriel_ipc::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Umbriel) {
         return umbriel_ipc::list_windows()
             .and_then(|windows| windows.into_iter().find(|window| window.id == xid))
             .map(|window| window.pid)
             .filter(|&pid| pid != 0);
     }
-    if std::env::var_os("SWAYSOCK").is_some() {
+    if crate::session::native_is(crate::session::Compositor::Sway) {
         return sway_ipc::list_windows()
             .and_then(|windows| windows.into_iter().find(|window| window.id == xid))
             .map(|window| window.pid)
@@ -2256,24 +2273,24 @@ fn resolve_window_pid(xid: u64) -> Option<u32> {
 /// The pid of the app that receives desktop keys, when the session can say.
 fn focused_input_pid() -> Option<u32> {
     use crate::wayland::{hyprland, niri, shell_helper, sway_ipc, umbriel_ipc};
-    if !crate::wayland::is_wayland() {
+    if !crate::session::is_wayland() {
         return crate::x11::active_window().and_then(resolve_window_pid);
     }
-    if hyprland::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Hyprland) {
         return hyprland::active_window_pid().ok().flatten();
     }
     let deadline = || crate::interaction::operation_deadline(std::time::Duration::from_millis(500));
-    if niri::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Niri) {
         return niri::list_windows()
             .ok()?
             .into_iter()
             .find(|window| window.focused)?
             .pid;
     }
-    if umbriel_ipc::is_session() {
+    if crate::session::native_is(crate::session::Compositor::Umbriel) {
         return umbriel_ipc::focused(deadline()).ok()?.map(|(pid, _)| pid);
     }
-    if std::env::var_os("SWAYSOCK").is_some() {
+    if crate::session::native_is(crate::session::Compositor::Sway) {
         return sway_ipc::focused(deadline()).ok()?.map(|(pid, _)| pid);
     }
     if shell_helper::available() {
@@ -2348,7 +2365,7 @@ pub(crate) fn qt_shortcut_background_must_refuse(
 }
 
 fn qt_shortcut_synthetic_is_lost(pid: u32, xid: u64, modifiers: &[String]) -> bool {
-    !crate::wayland::is_wayland()
+    !crate::session::is_wayland()
         && qt_shortcut_background_must_refuse(
             false,
             false,
@@ -2798,7 +2815,7 @@ pub(crate) fn unavailable_wayland_focused_input_background(
     delivery: crate::input::delivery::DeliveryMode,
     focus_free_inject_supported: bool,
 ) -> Option<ToolResult> {
-    (crate::wayland::is_wayland()
+    (crate::session::is_wayland()
         && !(focus_free_inject_supported && crate::wayland::is_inject_mode())
         && !delivery.is_foreground())
     .then(|| {
@@ -3387,8 +3404,8 @@ pub(crate) fn isolated_hyprland_background(delivery: crate::input::delivery::Del
 
 pub(crate) fn hyprland_foreground(delivery: crate::input::delivery::DeliveryMode) -> bool {
     delivery.is_foreground()
-        && crate::wayland::is_wayland()
-        && crate::wayland::hyprland::is_session()
+        && crate::session::is_wayland()
+        && crate::session::native_is(crate::session::Compositor::Hyprland)
 }
 
 /// AT-SPI roles whose `activate`/`press` action does not move the widget
@@ -3468,7 +3485,7 @@ pub(crate) async fn wm_chord_background(
     modifiers: &[String],
     delivery: crate::input::delivery::DeliveryMode,
 ) -> Option<ToolResult> {
-    if delivery.is_foreground() || crate::wayland::is_wayland() || crate::wayland::is_inject_mode()
+    if delivery.is_foreground() || crate::session::is_wayland() || crate::wayland::is_inject_mode()
     {
         return None;
     }
@@ -4618,7 +4635,7 @@ async fn overlay_glide_to_target_for(cursor_id: &str, sx: f64, sy: f64, target: 
     // Every Wayland backend owns its animation loop. Send one destination and
     // let the Linux overlay layer select the semantic helper, layer-shell, or
     // older helper fallback without an interpolated stream fighting it.
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         overlay_move_to_target_for(cursor_id, sx, sy, None, target);
         return;
     }
@@ -4642,7 +4659,7 @@ pub(crate) async fn desktop_input_space() -> anyhow::Result<crate::wayland::Desk
             crate::interaction::policy::Scope::DesktopInput,
             crate::interaction::facts::Fact::Unknown("desktop input addresses no window".into()),
         )?;
-        if !crate::wayland::is_wayland() {
+        if !crate::session::is_wayland() {
             return Ok(crate::wayland::DesktopInputSpace::default());
         }
         crate::wayland::DesktopInputSpace::current()
@@ -4719,7 +4736,7 @@ mod desktop_click_arrival_tests {
             );
             return;
         }
-        assert!(crate::wayland::is_wayland());
+        assert!(crate::session::is_wayland());
         assert!(!crate::wayland::overlay::available());
         crate::wayland::overlay::set_config(cursor_overlay::CursorConfig::default());
         let reveals = Cell::new(0);
@@ -4864,7 +4881,7 @@ pub(crate) fn keyboard_window_center(xid: u64) -> Option<(f64, f64)> {
     if xid == 0 {
         return None;
     }
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         return crate::wayland::window_geometry(xid).and_then(|(x, y, width, height)| {
             (width > 0 && height > 0).then_some((
                 f64::from(x) + f64::from(width) / 2.0,
@@ -4878,7 +4895,7 @@ pub(crate) fn keyboard_window_center(xid: u64) -> Option<(f64, f64)> {
 }
 
 fn current_pointer_position() -> Option<(f64, f64)> {
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         return crate::wayland::last_synth_cursor_pos().map(|(x, y)| (f64::from(x), f64::from(y)));
     }
 
@@ -4904,7 +4921,7 @@ pub(crate) fn explicit_keyboard_cursor_target(
     }
 
     let (x, y) = pixel_target?;
-    if crate::wayland::is_wayland() {
+    if crate::session::is_wayland() {
         return crate::wayland::window_geometry(xid)
             .map(|(wx, wy, _, _)| (f64::from(wx) + x.round(), f64::from(wy) + y.round()));
     }
@@ -5376,7 +5393,9 @@ pub fn build_registry_with_provider(
         r.set_token_window_resolver(Arc::new(move |args| state.snapshots.window_for_token(args)));
     }
     crate::recording_hooks::install();
-    if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
+    if crate::session::is_wayland()
+        && crate::session::native_is(crate::session::Compositor::Hyprland)
+    {
         let recording_state = Arc::downgrade(&state);
         r.recording
             .set_pixel_point_fn(move |args, window_id, pid, mut x, mut y| {
@@ -5441,7 +5460,7 @@ pub fn build_registry_with_provider(
         cua_driver_core::session::register_scoped_fallible_session_end_hook(
             "linux_input",
             move |session_id| {
-                if crate::wayland::is_wayland() {
+                if crate::session::is_wayland() {
                     release_mouse_hold_for_session(
                         &state_for_session_end,
                         session_id,

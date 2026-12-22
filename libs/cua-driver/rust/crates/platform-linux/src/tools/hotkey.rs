@@ -112,7 +112,7 @@ impl Tool for HotkeyTool {
             }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
-            let wayland = crate::wayland::is_wayland();
+            let wayland = crate::session::is_wayland();
             let path = if wayland { "wayland_focused" } else { "xtest" };
             let result =
                 spawn_blocking_bounded("desktop hotkey", foreground_budget(1), move || {
@@ -384,7 +384,7 @@ impl Tool for HotkeyTool {
         // Chromium renderer shortcuts need DOM focus established by a real
         // pointer event. Component.GrabFocus alone can report success while
         // the renderer still drops the virtual-keyboard chord.
-        if delivery.is_foreground() && crate::wayland::is_wayland() && is_chromium_embedder(pid) {
+        if delivery.is_foreground() && crate::session::is_wayland() && is_chromium_embedder(pid) {
             if let Some(element) = token.clone() {
                 let coordinates = tokio::task::spawn_blocking(move || {
                     resolve_element_local_coords(pid, &element, Some(xid))
@@ -456,7 +456,7 @@ impl Tool for HotkeyTool {
             "hotkey",
             foreground_budget(1),
             move || -> anyhow::Result<KeyRoute> {
-                if crate::wayland::is_wayland() {
+                if crate::session::is_wayland() {
                     // Native Wayland: focus the exact target, send the chord to
                     // the focused surface, and give the focus back, as
                     // press_key does.

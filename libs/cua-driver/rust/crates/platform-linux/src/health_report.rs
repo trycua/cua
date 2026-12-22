@@ -158,7 +158,7 @@ async fn check_ax_capability() -> CheckEntry {
          cookie isn't discoverable, so X11 connects fail 'Authorization required'. \
          Point XAUTHORITY at the Xwayland '-auth' cookie file, or restart the \
          cua-driver daemon — it auto-discovers the cookie from /proc at startup."
-    } else if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
+    } else if crate::session::backend() != crate::session::Backend::X11 {
         "Pure Wayland session: opt into the experimental Wayland backend by \
          setting CUA_DRIVER_RS_ENABLE_WAYLAND=1, or run the target under XWayland."
     } else {
@@ -254,7 +254,7 @@ async fn check_screen_capture_capability() -> CheckEntry {
     if let Some(entry) = x11_capture_entry(root) {
         return entry;
     }
-    let hint = if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
+    let hint = if crate::session::backend() != crate::session::Backend::X11 {
         "Pure Wayland session: opt into the experimental Wayland backend by \
          setting CUA_DRIVER_RS_ENABLE_WAYLAND=1, or run the target under XWayland."
     } else {
@@ -411,7 +411,7 @@ fn kwin_capture_first(kwin: &KwinSwitch) -> Option<CheckEntry> {
 /// when the experimental Wayland backend isn't opted into, so X11 users see
 /// a neutral skip rather than a confusing failure.
 async fn check_wayland_backend() -> CheckEntry {
-    if crate::desktop::desktop() == crate::desktop::Desktop::X11 {
+    if crate::session::backend() == crate::session::Backend::X11 {
         return CheckEntry::skip(
             NAME_WAYLAND_BACKEND.to_owned(),
             "No WAYLAND_DISPLAY in the environment — not a Wayland session.",
@@ -635,7 +635,7 @@ pub(crate) fn probe_a11y_bus() -> bool {
 /// this file compile (the `wayland` module is gated on `target_os = linux`).
 #[cfg(target_os = "linux")]
 fn is_wayland_session() -> bool {
-    crate::wayland::is_wayland()
+    crate::session::is_wayland()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -645,7 +645,7 @@ fn is_wayland_session() -> bool {
 
 #[cfg(target_os = "linux")]
 fn wayland_opt_in_enabled() -> bool {
-    crate::desktop::wayland_opted_in()
+    crate::session::wayland_opted_in()
 }
 
 #[cfg(not(target_os = "linux"))]

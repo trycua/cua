@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use async_trait::async_trait;
-use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::desktop_state::{spawn_blocking, Dispatch};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -271,6 +271,7 @@ fn ax_double_click(
     // Try AXOpen first (Finder items, openable list rows, document cells).
     if has_ax_open {
         let window_before = unsafe { super::click::window_before_open(element) };
+        Dispatch::current().check_abort()?;
         let err = unsafe { perform_action(element, "AXOpen") };
         if err == kAXErrorSuccess {
             return Ok(format!("AXOpen performed on element [{idx}]."));

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use async_trait::async_trait;
-use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::desktop_state::{spawn_blocking, Dispatch};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -401,6 +401,7 @@ fn ax_show_menu(element_ptr: usize, idx: usize, pid: i32, wid: u32) -> anyhow::R
     // primitive. This makes "right-click element N" land on any element, not
     // just ones with a native context-menu AX action.
     if advertised.iter().any(|a| a == "AXShowMenu") {
+        Dispatch::current().check_abort()?;
         let err = unsafe { perform_action(element, "AXShowMenu") };
         if err == kAXErrorSuccess {
             return Ok(format!(

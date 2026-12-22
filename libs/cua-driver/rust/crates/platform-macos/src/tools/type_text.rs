@@ -29,7 +29,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::TypeTextInput;
-use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::desktop_state::{spawn_blocking, Dispatch};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -2240,6 +2240,12 @@ fn type_text_in_key_window(
                 });
         let selection_was_empty =
             unsafe { selected_range(element) }.is_some_and(|(_, length)| length == 0);
+        if let Err(stopped) = Dispatch::current().check_abort() {
+            if owns {
+                unsafe { CFRelease(element as _) };
+            }
+            return Err(stopped);
+        }
         let err = unsafe { set_string_attr(element, "AXSelectedText", ax_text) };
         // Classify the atomic write before considering synthesis. Complete AX
         // delivery returns immediately. Partial delivery is surfaced as such
@@ -2491,6 +2497,10 @@ fn kitty_delivery(view: Option<&impl AxTextView>, text: &str) -> KittyDelivery {
     let Some(view) = view else {
         return KittyDelivery::Keys;
     };
+    if Dispatch::current().check_abort().is_err() {
+        // Nothing was sent, and the keys refuse for the same reason.
+        return KittyDelivery::Keys;
+    }
     let before = view.value();
     let err = view.set_value(text);
     if ax_value_write_refused(err) {

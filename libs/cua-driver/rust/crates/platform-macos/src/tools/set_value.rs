@@ -25,7 +25,7 @@
 use async_trait::async_trait;
 use cua_driver_contract::ActionCommit;
 use cua_driver_core::{
-    desktop_state::spawn_blocking_unleased,
+    desktop_state::{spawn_blocking_unleased, Dispatch},
     protocol::ToolResult,
     tool::{Tool, ToolDef},
 };
@@ -1115,7 +1115,8 @@ fn commit_written_value(
         ),
         WritePlan::Retype(_) => unreachable!("the retype route does not write AXValue"),
         WritePlan::ValueThenConfirm => {
-            let dispatched = unsafe { perform_action(element, "AXConfirm") } == kAXErrorSuccess;
+            let dispatched = Dispatch::current().check_abort().is_ok()
+                && unsafe { perform_action(element, "AXConfirm") } == kAXErrorSuccess;
             let survived = settled_value_survived(element, requested, numeric, dispatched);
             judge_commit(dispatched, survived, false, "AXConfirm")
         }
@@ -1316,6 +1317,7 @@ fn set_value_blocking(
         // idempotent rather than silently indistinguishable from a fresh write.
         unsafe { crate::ax::enablement::flush_pending_web_updates_for_element(pid, element) };
         let before = unsafe { copy_string_attr(element, "AXValue") };
+        Dispatch::current().check_abort()?;
         let err = match numeric_target {
             Some(n) => {
                 let e = unsafe { set_number_attr(element, "AXValue", n) };
@@ -1360,7 +1362,11 @@ fn set_value_blocking(
             // the page's focused element and accept it once they are. Focus
             // moves inside the app only; the app is not activated or raised.
             let mut focused_retry = false;
-            if webkit_field && !secure && write_not_applied(verified, changed) {
+            if webkit_field
+                && !secure
+                && write_not_applied(verified, changed)
+                && Dispatch::current().check_abort().is_ok()
+            {
                 let focused =
                     unsafe { crate::ax::bindings::set_bool_attr_true(element, "AXFocused") };
                 if focused == kAXErrorSuccess
@@ -1797,6 +1803,9 @@ fn step_to_value(element: AXUIElementRef, target: f64) -> bool {
         } else {
             "AXDecrement"
         };
+        if Dispatch::current().check_abort().is_err() {
+            return false;
+        }
         let _ = unsafe { perform_action(element, action) };
 
         let next = match unsafe { copy_number_attr(element, "AXValue") } {
@@ -2588,6 +2597,7 @@ fn select_popup_option(
             option_pairs(&options)
         };
         release_options(&options);
+        Dispatch::current().check_abort()?;
         opened_menu = true;
         // A menu left open by an earlier click is already showing its items;
         // pressing again would close it.
@@ -2644,10 +2654,14 @@ fn select_popup_option(
         }
     }
 
+    let stopped = Dispatch::current().check_abort().err();
     let result = match matching_option(&option_pairs(&options), value) {
         Some(i) => {
             let option = &options[i];
-            let err = unsafe { perform_action(option.element, "AXPress") };
+            let err = match &stopped {
+                Some(_) => crate::ax::bindings::kAXErrorFailure,
+                None => unsafe { perform_action(option.element, "AXPress") },
+            };
             if err == kAXErrorSuccess {
                 let label = if option.title.is_empty() {
                     &option.value
@@ -2667,9 +2681,9 @@ fn select_popup_option(
                 if opened_menu {
                     dismiss_popup_menu(element, pid);
                 }
-                Err(anyhow::anyhow!(
-                    "AXPress on menu item failed with error {err}"
-                ))
+                Err(stopped.unwrap_or_else(|| {
+                    anyhow::anyhow!("AXPress on menu item failed with error {err}")
+                }))
             }
         }
         None => {

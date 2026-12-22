@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use core_foundation::base::{CFRelease, CFTypeRef};
 use cua_driver_contract::{ScrollBy, ScrollDirection, ScrollInput};
-use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::desktop_state::{spawn_blocking, Dispatch};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -915,7 +915,9 @@ unsafe fn scroll_native_text_area(
     let mut delivered = false;
     if let Some(target) = buttons.get(index).copied() {
         for _ in 0..amount.max(1) {
-            if perform_action(target, "AXPress") != kAXErrorSuccess {
+            if Dispatch::current().check_abort().is_err()
+                || perform_action(target, "AXPress") != kAXErrorSuccess
+            {
                 break;
             }
             delivered = true;

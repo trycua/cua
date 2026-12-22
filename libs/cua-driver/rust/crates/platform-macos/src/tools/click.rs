@@ -1821,6 +1821,7 @@ impl ClickTool {
                             .then(|| crate::ax::web_effect::PageProbe::before_press(pid, item))
                             .flatten();
                         let press = core_foundation::string::CFString::new("AXPress");
+                        Dispatch::current().check_abort()?;
                         let pressed_at = std::time::Instant::now();
                         if AXUIElementPerformAction(item, press.as_concrete_TypeRef())
                             != kAXErrorSuccess
@@ -1850,7 +1851,9 @@ impl ClickTool {
                         CFRelease(element as _);
                         return Ok(HitTestPress::Missed);
                     }
-                    let delivered = if focus_only {
+                    let delivered = if Dispatch::current().check_abort().is_err() {
+                        false
+                    } else if focus_only {
                         crate::input::ax_actions::focus_element(element as usize).is_ok()
                     } else {
                         let press = core_foundation::string::CFString::new("AXPress");

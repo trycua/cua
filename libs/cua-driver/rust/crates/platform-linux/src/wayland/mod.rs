@@ -2115,10 +2115,9 @@ pub(crate) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::
 /// caller's coordinate frame. Hyprland maps absolute motion across the
 /// bounding box of every enabled output's logical rectangle, not just the
 /// first `wl_output`; a scaled output's `wl_output` mode is physical and
-/// would land every motion at `1 / scale` of its target. A single output
-/// the Hyprland adapter cannot qualify (a rotated one) keeps its own mode
-/// until that adapter publishes a layout for it; with several outputs that
-/// fallback would misplace every motion, so it is an error instead.
+/// would land every motion at `1 / scale` of its target. Hyprland qualifies
+/// every valid `wl_output` transform (`0..=7`) and fails closed on invalid
+/// monitor geometry rather than falling back to a single `wl_output` mode.
 fn virtual_pointer_space(output_mode: (u32, u32)) -> anyhow::Result<(i32, i32, u32, u32)> {
     let layout = if hyprland::is_session() {
         hyprland::pointer_space()?
@@ -2900,8 +2899,8 @@ impl CursorReadoutRoute {
             // actions use. The synthetic registry holds layout coordinates,
             // not the desktop frame, so a failed compositor query is an error.
             CursorReadoutRoute::Hyprland => {
-                let position = hyprland::cursor_position().and_then(|(x, y)| {
-                    Ok(hyprland::desktop_frame()?.from_layout(x.round() as i32, y.round() as i32))
+                let position = hyprland::cursor_position().and_then(|pos| {
+                    Ok(hyprland::cursor_in_frame(&hyprland::desktop_frame()?, pos))
                 });
                 match position {
                     Ok((x, y)) => Outcome::Done(CursorReadout::Compositor(x, y)),

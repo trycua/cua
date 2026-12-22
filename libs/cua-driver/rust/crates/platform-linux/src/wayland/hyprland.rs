@@ -113,17 +113,29 @@ impl DisplayMonitor {
         self.in_layout() && self.dpms_status
     }
 
+    fn display_name(&self) -> &str {
+        if self.name.is_empty() {
+            "<unnamed>"
+        } else {
+            &self.name
+        }
+    }
+
     /// The output mode divided by its scale, rounded as Hyprland rounds its
     /// logical monitor size. Window geometry and the layout use this size.
-    /// Hyprland reports the mode in the panel's native orientation; quarter
-    /// turns (wl_output transforms 1 and 3) swap the logical axes, and flipped
-    /// transforms (4-7) are refused.
+    /// Hyprland reports the mode in the panel's native orientation; odd
+    /// `wl_output` transforms (`1`, `3`, `5`, `7` — quarter turns, with or
+    /// without a flip) swap the logical axes. Values outside `0..=7` refuse.
     fn logical_size(&self) -> Result<(u32, u32)> {
         if !self.scale.is_finite() || self.scale <= 0.0 {
             bail!("invalid Hyprland display scale");
         }
-        if self.transform > 3 {
-            bail!("Hyprland display identity requires unflipped outputs");
+        if self.transform > 7 {
+            bail!(
+                "Hyprland output {} has unsupported transform {} (expected 0..=7)",
+                self.display_name(),
+                self.transform,
+            );
         }
         if !valid_dimensions(self.width, self.height) {
             bail!("invalid Hyprland display dimensions");
@@ -590,8 +602,9 @@ fn monitor_report_for(monitors: &[DisplayMonitor], frame: &DesktopFrame) -> serd
 
 /// One compositor snapshot of everything a desktop-scope action needs: the
 /// desktop frame (screenshot coordinates) and the virtual-pointer layout.
-/// `pointer` is `None` when the layout is a single output the pointer layout
-/// cannot qualify; the virtual pointer then keeps that output's own mode.
+/// `pointer` is `None` for compositors whose input uses layout coordinates
+/// directly (such as KWin and Mutter over libei) rather than a virtual-pointer
+/// extent.
 #[derive(Clone, Debug)]
 pub struct DesktopSnapshot {
     pub frame: DesktopFrame,
@@ -633,12 +646,6 @@ fn desktop_frame_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<DesktopF
     }
     let mut outputs = Vec::with_capacity(powered.len());
     for monitor in &powered {
-        // A lone output may be rotated: its logical rectangle swaps axes and
-        // the single-output capture rotates into it. Composing several outputs
-        // assumes unrotated ones, so a rotated output among others refuses.
-        if monitor.transform != 0 && powered.len() > 1 {
-            bail!("Hyprland multi-monitor desktops require unrotated outputs");
-        }
         outputs.push(frame_output(monitor)?);
     }
     let (x, y, width, height) = bounding_box(&outputs)?;
@@ -697,33 +704,27 @@ pub(super) fn bounding_box(outputs: &[FrameOutput]) -> Result<(i32, i32, u32, u3
 /// Hyprland maps absolute virtual-pointer motion across the bounding box of
 /// every enabled, unmirrored output's logical rectangle; DPMS standby does
 /// not change the layout. Returns `(x, y, width, height)` of that box in
-/// layout coordinates. A lone output may be rotated (its logical rectangle
-/// swaps axes); a rotated output among others is refused.
+/// layout coordinates. All valid `wl_output` transforms (`0..=7`) are
+/// supported; invalid output geometry fails closed.
 fn pointer_layout_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<(i32, i32, u32, u32)> {
-    let in_layout: Vec<&DisplayMonitor> = monitors.iter().filter(|m| m.in_layout()).collect();
     let mut outputs = Vec::new();
-    for monitor in &in_layout {
-        if monitor.transform != 0 && in_layout.len() > 1 {
-            bail!(
-                "Hyprland pointer layout requires unrotated outputs ({} has transform {}{})",
-                monitor.name,
-                monitor.transform,
-                if monitor.dpms_status {
-                    ""
-                } else {
-                    ", in standby"
-                }
-            );
-        }
-        outputs.push(frame_output(monitor)?);
+    for monitor in monitors.iter().filter(|m| m.in_layout()) {
+        let output = frame_output(monitor).map_err(|error| {
+            if monitor.dpms_status {
+                error
+            } else {
+                anyhow::anyhow!("{error}, in standby")
+            }
+        })?;
+        outputs.push(output);
     }
     bounding_box(&outputs)
 }
 
-/// Virtual-pointer layout, or `None` for a single output it cannot qualify
-/// (a rotated one), whose own mode is then the whole layout. With several
-/// outputs in the layout no single output's mode is the layout, so an
-/// unqualified output (even one in standby) is an error, not a fallback.
+/// Virtual-pointer layout across every enabled, unmirrored output (including
+/// ones in standby). Every valid `wl_output` transform (`0..=7`) is supported;
+/// invalid output geometry fails closed rather than falling back to a single
+/// `wl_output` mode.
 pub fn pointer_space() -> Result<Option<(i32, i32, u32, u32)>> {
     pointer_space_from_monitors(query("j/monitors")?)
 }
@@ -734,7 +735,7 @@ fn pointer_space_from_monitors(
     let in_layout = monitors.iter().filter(|m| m.in_layout()).count();
     match pointer_layout_from_monitors(monitors) {
         Ok(layout) => Ok(Some(layout)),
-        Err(_) if in_layout <= 1 => Ok(None),
+        Err(error) if in_layout <= 1 => Err(error),
         // Keep the cause in the message itself: tools report only the outer
         // error, and the agent needs to know which output blocks the action.
         Err(error) => Err(anyhow::anyhow!(
@@ -747,9 +748,9 @@ fn pointer_space_from_monitors(
 /// single output this returns `None` and the caller keeps its capture
 /// cascade, whose buffer is that output. With several outputs the generic
 /// capture would copy only the first one, so each powered output is copied
-/// with `grim -o`, scaled to its logical size, and placed at its layout
-/// offset. Areas no powered output covers stay black. The image is exactly
-/// the desktop frame.
+/// with `grim -o` (which already applies `wl_output` transforms `0..=7`),
+/// scaled to its logical size, and placed at its layout offset. Areas no
+/// powered output covers stay black. The image is exactly the desktop frame.
 ///
 /// The generic path is kept only once the layout is known to be a single
 /// output: if the monitor query fails, the capture fails too, rather than
@@ -759,9 +760,7 @@ pub fn composite_desktop_capture() -> Option<Result<Vec<u8>>> {
         Ok(monitors) => monitors,
         Err(error) => return Some(Err(error)),
     };
-    // One output: use the generic capture. It needs no desktop frame, so
-    // pixel-only callers such as trajectory recording keep working on a
-    // rotated output, which desktop actions refuse.
+    // One output: use the generic capture cascade, whose buffer is that output.
     if monitors.len() <= 1 {
         return None;
     }
@@ -890,6 +889,11 @@ struct CursorPos {
 pub fn cursor_position() -> Result<(f64, f64)> {
     let pos: CursorPos = query("j/cursorpos")?;
     Ok((pos.x, pos.y))
+}
+
+/// Map a compositor global logical cursor position into `frame`.
+pub(super) fn cursor_in_frame(frame: &DesktopFrame, (x, y): (f64, f64)) -> (i32, i32) {
+    frame.from_layout(x.round() as i32, y.round() as i32)
 }
 
 /// Move the pointer (`dispatch movecursor`), no button state. For the
@@ -1903,7 +1907,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_space_falls_back_only_for_a_single_unqualified_output() {
+    fn pointer_space_supports_valid_transforms_and_refuses_invalid_ones() {
         let mut rotated = monitor_at("B", 0, 0);
         rotated.transform = 1;
         // One rotated output: its logical rectangle (axes swapped) is the layout.
@@ -1911,20 +1915,50 @@ mod tests {
             pointer_space_from_monitors(vec![rotated.clone()]).unwrap(),
             Some((0, 0, 1080, 1920))
         );
-        // One flipped output stays unqualified: its own mode is the whole layout.
+        // One flipped output: odd transform swaps axes too.
         let mut flipped = monitor_at("B", 0, 0);
         flipped.transform = 5;
-        assert_eq!(pointer_space_from_monitors(vec![flipped]).unwrap(), None);
-        // A rotated output in standby beside a powered one: no fallback is right.
+        assert_eq!(
+            pointer_space_from_monitors(vec![flipped]).unwrap(),
+            Some((0, 0, 1080, 1920))
+        );
+        // A rotated output in standby beside a powered one stays in the pointer layout.
         rotated.dpms_status = false;
         let monitors = vec![monitor_at("A", -1920, 0), rotated];
+        let frame = desktop_frame_from_monitors(monitors.clone()).unwrap();
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height),
+            (-1920, 0, 1920, 1080)
+        );
+        assert_eq!(
+            pointer_space_from_monitors(monitors.clone()).unwrap(),
+            Some((-1920, 0, 3000, 1920))
+        );
+        assert!(desktop_snapshot_from_monitors(monitors).is_ok());
+
+        // An invalid transform in standby beside a powered one fails closed, naming the output.
+        let mut invalid = monitor_at("B", 0, 0);
+        invalid.transform = 8;
+        invalid.dpms_status = false;
+        let monitors = vec![monitor_at("A", -1920, 0), invalid.clone()];
         assert!(desktop_frame_from_monitors(monitors.clone()).is_ok());
         let error = pointer_space_from_monitors(monitors.clone())
             .unwrap_err()
             .to_string();
-        assert!(error.contains("B has transform 1, in standby"), "{error}");
+        assert!(
+            error.contains("B") && error.contains("8") && error.contains("in standby"),
+            "{error}"
+        );
         assert!(desktop_snapshot_from_monitors(monitors).is_err());
-        // A qualified layout is used as is.
+
+        // An invalid transform on a lone output also fails closed, naming the output.
+        invalid.dpms_status = true;
+        let error = pointer_space_from_monitors(vec![invalid])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("B") && error.contains("8"), "{error}");
+
+        // An unrotated pair stays as is.
         assert_eq!(
             pointer_space_from_monitors(vec![monitor_at("A", -1920, 0), monitor_at("B", 0, 0)])
                 .unwrap(),
@@ -1951,15 +1985,39 @@ mod tests {
     }
 
     #[test]
-    fn desktop_frame_allows_rotation_only_for_a_lone_output() {
-        let mut rotated = monitor_at("A", 0, 0);
-        rotated.transform = 1;
-        let frame = desktop_frame_from_monitors(vec![rotated.clone()]).unwrap();
-        assert_eq!((frame.width, frame.height), (1080, 1920));
-        assert!(desktop_frame_from_monitors(vec![rotated, monitor_at("B", 1080, 0)]).is_err());
-        let mut flipped = monitor_at("A", 0, 0);
-        flipped.transform = 4;
-        assert!(desktop_frame_from_monitors(vec![flipped]).is_err());
+    fn desktop_frame_supports_all_transforms_on_single_and_multi_output() {
+        for transform in 0..=7 {
+            let expected = if transform % 2 == 1 {
+                (1080, 1920)
+            } else {
+                (1920, 1080)
+            };
+            let mut left = monitor_at("DP-1", 0, 0);
+            left.transform = transform;
+            let single = desktop_frame_from_monitors(vec![left.clone()]).unwrap();
+            assert_eq!(
+                (single.width, single.height),
+                expected,
+                "single transform {transform}"
+            );
+            let right = monitor_at("DP-2", expected.0 as i32, 0);
+            let pair = desktop_frame_from_monitors(vec![left.clone(), right.clone()]).unwrap();
+            assert_eq!(
+                (pair.x, pair.y, pair.width, pair.height),
+                (0, 0, expected.0 + 1920, expected.1.max(1080)),
+                "pair transform {transform}"
+            );
+            assert_eq!(
+                (pair.outputs[0].width, pair.outputs[0].height),
+                expected,
+                "left output transform {transform}"
+            );
+            assert_eq!(
+                pointer_layout_from_monitors(vec![left, right]).unwrap(),
+                (0, 0, expected.0 + 1920, expected.1.max(1080)),
+                "pointer layout transform {transform}"
+            );
+        }
     }
 
     #[test]
@@ -2000,12 +2058,153 @@ mod tests {
 
     #[test]
     fn display_identity_reports_the_logical_frame_of_rotated_outputs() {
-        for (transform, expected) in [(1, (1080, 1920)), (2, (1920, 1080)), (3, (1080, 1920))] {
+        for (transform, expected) in [
+            (0, (1920, 1080)),
+            (1, (1080, 1920)),
+            (2, (1920, 1080)),
+            (3, (1080, 1920)),
+            (4, (1920, 1080)),
+            (5, (1080, 1920)),
+            (6, (1920, 1080)),
+            (7, (1080, 1920)),
+        ] {
             let mut monitor = display_monitor();
             monitor.transform = transform;
             let (width, height, _) = screen_size_from_monitors(vec![monitor]).unwrap();
             assert_eq!((width, height), expected, "transform {transform}");
         }
+    }
+
+    #[test]
+    fn multi_monitor_rotated_layout_with_fractional_scales_and_offsets() {
+        // Left: 1920x1080 @ 1.25 rotated 90° -> logical 864x1536 at (-864, -200).
+        let mut left = scaled_monitor(1920, 1080, 1.25);
+        (left.name, left.x, left.y, left.transform) = ("DP-1".into(), -864, -200, 1);
+        // Center: 2880x1800 @ 1.5 normal -> logical 1920x1200 at (0, 0).
+        let mut center = scaled_monitor(2880, 1800, 1.5);
+        (center.name, center.x, center.y, center.transform) = ("eDP-1".into(), 0, 0, 0);
+        // Right: 3840x2160 @ 2.0 flipped-270° -> logical 1080x1920 at (1920, -100).
+        let mut right = scaled_monitor(3840, 2160, 2.0);
+        (right.name, right.x, right.y, right.transform) = ("HDMI-A-1".into(), 1920, -100, 7);
+
+        let monitors = vec![left, center, right];
+        let (frame, report) = screen_report_from_monitors(monitors.clone()).unwrap();
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height, frame.scale),
+            (-864, -200, 3864, 2020, 2.0)
+        );
+        assert_eq!(
+            pointer_layout_from_monitors(monitors.clone()).unwrap(),
+            (-864, -200, 3864, 2020)
+        );
+        let report = report.as_array().unwrap();
+        assert_eq!(
+            (
+                report[0]["width"].as_u64(),
+                report[0]["height"].as_u64(),
+                report[0]["frame_x"].as_i64(),
+                report[0]["frame_y"].as_i64(),
+            ),
+            (Some(864), Some(1536), Some(0), Some(0))
+        );
+        assert_eq!(
+            (
+                report[1]["width"].as_u64(),
+                report[1]["height"].as_u64(),
+                report[1]["frame_x"].as_i64(),
+                report[1]["frame_y"].as_i64(),
+            ),
+            (Some(1920), Some(1200), Some(864), Some(200))
+        );
+        assert_eq!(
+            (
+                report[2]["width"].as_u64(),
+                report[2]["height"].as_u64(),
+                report[2]["frame_x"].as_i64(),
+                report[2]["frame_y"].as_i64(),
+            ),
+            (Some(1080), Some(1920), Some(2784), Some(100))
+        );
+
+        // Interior points on rotated portrait spans are included; gaps above/below are not.
+        assert!(frame.output_contains_layout(-100, 1300));
+        assert!(frame.output_contains_layout(960, 600));
+        assert!(frame.output_contains_layout(2500, 1700));
+        assert!(!frame.output_contains_layout(500, -100));
+        assert!(!frame.output_contains_layout(500, 1500));
+        assert!(!frame.output_contains_layout(-100, 1500));
+        assert!(!frame.output_contains_layout(2500, -150));
+
+        // Additional fractional-scale rotated combinations match Hyprland's rounding.
+        for ((w, h), scale, transform, expected) in [
+            ((1920, 1080), 1.5, 3, (720, 1280)),
+            ((2560, 1440), 1.25, 5, (1152, 2048)),
+            ((2160, 1350), 1.6666666, 1, (810, 1296)),
+            ((3840, 2160), 2.0, 6, (1920, 1080)),
+        ] {
+            let mut m = scaled_monitor(w, h, scale);
+            m.transform = transform;
+            let (lw, lh, _) = screen_size_from_monitors(vec![m]).unwrap();
+            assert_eq!((lw, lh), expected, "{w}x{h} @ {scale} t={transform}");
+        }
+
+        // Virtual pointer round-trips frame points on both rotated and normal monitors.
+        let layout = pointer_layout_from_monitors(monitors).unwrap();
+        let (origin_x, origin_y, extent_w, extent_h) =
+            super::super::select_virtual_pointer_space((1920, 1080), Some(layout));
+        for point in [(0, 0), (764, 1401), (1824, 800), (3324, 1900)] {
+            let (layout_x, layout_y) = frame.to_layout(point.0, point.1);
+            let (abs_x, abs_y) = super::super::pointer_abs(
+                origin_x, origin_y, extent_w, extent_h, layout_x, layout_y,
+            );
+            let landed = (
+                layout.0
+                    + (f64::from(abs_x) / f64::from(extent_w) * f64::from(layout.2)).round() as i32,
+                layout.1
+                    + (f64::from(abs_y) / f64::from(extent_h) * f64::from(layout.3)).round() as i32,
+            );
+            assert_eq!(landed, (layout_x, layout_y), "frame point {point:?}");
+        }
+    }
+
+    #[test]
+    fn cursor_position_maps_across_rotated_and_unrotated_monitors() {
+        // Negative-offset rotated output beside unrotated output at origin.
+        let mut rotated = scaled_monitor(1920, 1080, 1.25);
+        (rotated.name, rotated.x, rotated.y, rotated.transform) = ("DP-1".into(), -864, -200, 1);
+        let mut normal = scaled_monitor(2880, 1800, 1.5);
+        (normal.name, normal.x, normal.y, normal.transform) = ("eDP-1".into(), 0, 0, 0);
+        let frame = desktop_frame_from_monitors(vec![rotated, normal]).unwrap();
+
+        assert_eq!(cursor_in_frame(&frame, (-864.0, -200.0)), (0, 0));
+        assert_eq!(cursor_in_frame(&frame, (-100.4, 1200.6)), (764, 1401));
+        assert_eq!(cursor_in_frame(&frame, (-1.0, 1335.0)), (863, 1535));
+        assert_eq!(cursor_in_frame(&frame, (0.0, 0.0)), (864, 200));
+        assert_eq!(cursor_in_frame(&frame, (960.0, 600.0)), (1824, 800));
+        assert_eq!(cursor_in_frame(&frame, (1919.0, 1199.0)), (2783, 1399));
+
+        // Positive non-zero layout origin with rotated output first.
+        let mut left = monitor_at("DP-1", 100, 50);
+        left.transform = 3;
+        let right = monitor_at("DP-2", 1180, 50);
+        let frame = desktop_frame_from_monitors(vec![left, right]).unwrap();
+        assert_eq!(cursor_in_frame(&frame, (100.0, 50.0)), (0, 0));
+        assert_eq!(cursor_in_frame(&frame, (640.0, 1010.0)), (540, 960));
+        assert_eq!(cursor_in_frame(&frame, (1180.0, 50.0)), (1080, 0));
+        assert_eq!(cursor_in_frame(&frame, (2140.0, 590.0)), (2040, 540));
+
+        // Issue #8731: two monitors, second rotated 90° (transform 1).
+        let primary = monitor_at("DP-1", 0, 0);
+        let mut portrait = monitor_at("DP-2", 1920, -420);
+        portrait.transform = 1;
+        let frame = desktop_frame_from_monitors(vec![primary, portrait]).unwrap();
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height),
+            (0, -420, 3000, 1920)
+        );
+        assert_eq!(cursor_in_frame(&frame, (500.0, 300.0)), (500, 720));
+        assert_eq!(cursor_in_frame(&frame, (2400.0, -400.0)), (2400, 20));
+        assert_eq!(cursor_in_frame(&frame, (2400.0, 1400.0)), (2400, 1820));
     }
 
     #[test]
@@ -2042,18 +2241,86 @@ mod tests {
     }
 
     #[test]
+    fn composed_frame_places_rotated_output_and_rejects_unswapped_capture() {
+        let red = image::Rgba([255, 0, 0, 255]);
+        let blue = image::Rgba([0, 0, 255, 255]);
+        // 4x2 rotated 90° -> 2x4 logical at (-2, 0), beside a 4x2 normal output at (0, 0).
+        let mut rotated = monitor_at("DP-1", -2, 0);
+        (rotated.width, rotated.height, rotated.transform) = (4, 2, 1);
+        let mut normal = monitor_at("DP-2", 0, 0);
+        (normal.width, normal.height) = (4, 2);
+        let frame = desktop_frame_from_monitors(vec![rotated, normal]).unwrap();
+        assert_eq!((frame.x, frame.y, frame.width, frame.height), (-2, 0, 6, 4));
+        let canvas = compose_frame(&frame, |output| {
+            Ok(match output.name.as_str() {
+                // `grim -o` already returns the rotated buffer in logical orientation.
+                "DP-1" => image::RgbaImage::from_pixel(4, 8, red),
+                _ => image::RgbaImage::from_pixel(4, 2, blue),
+            })
+        })
+        .unwrap();
+        assert_eq!(canvas.dimensions(), (6, 4));
+        assert_eq!(*canvas.get_pixel(0, 0), red);
+        assert_eq!(*canvas.get_pixel(1, 3), red);
+        assert_eq!(*canvas.get_pixel(2, 0), blue);
+        assert_eq!(*canvas.get_pixel(5, 1), blue);
+
+        // An unrotated 4x2 capture for the 2x4 rotated output fails closed.
+        let error = compose_frame(&frame, |_| Ok(image::RgbaImage::new(4, 2))).unwrap_err();
+        assert!(
+            error.to_string().contains("DP-1")
+                && error.to_string().contains("does not scale uniformly"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn display_identity_rejects_missing_and_unsupported_frames() {
         assert!(screen_size_from_monitors(vec![]).is_err());
-        for scale in [0.0, f64::NAN, f64::INFINITY] {
+        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let mut monitor = display_monitor();
             monitor.scale = scale;
             assert!(screen_size_from_monitors(vec![monitor]).is_err());
         }
-        for transform in [4, 7] {
-            let mut monitor = display_monitor();
+        for transform in [8, 9, u32::MAX] {
+            let mut monitor = monitor_at("DP-2", 0, 0);
             monitor.transform = transform;
-            assert!(screen_size_from_monitors(vec![monitor]).is_err());
+            let error = screen_size_from_monitors(vec![monitor.clone()])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("DP-2") && error.contains(&transform.to_string()),
+                "transform {transform}: {error}"
+            );
+            let pair_error =
+                desktop_frame_from_monitors(vec![monitor_at("DP-1", -1920, 0), monitor])
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                pair_error.contains("DP-2") && pair_error.contains(&transform.to_string()),
+                "pair transform {transform}: {pair_error}"
+            );
         }
+        let mut unnamed = display_monitor();
+        unnamed.transform = 8;
+        let error = desktop_frame_from_monitors(vec![unnamed])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("<unnamed>") && error.contains("8"),
+            "{error}"
+        );
+
+        // Disabled and mirrored outputs with invalid transforms are outside the layout.
+        let mut disabled = monitor_at("DP-3", 1920, 0);
+        disabled.transform = 99;
+        disabled.disabled = true;
+        let mut mirror = monitor_at("HDMI-A-1", 0, 0);
+        mirror.transform = 99;
+        mirror.mirror_of = "DP-1".into();
+        let frame =
+            desktop_frame_from_monitors(vec![monitor_at("DP-1", 0, 0), disabled, mirror]).unwrap();
+        assert_eq!((frame.width, frame.height), (1920, 1080));
     }
 
     #[test]

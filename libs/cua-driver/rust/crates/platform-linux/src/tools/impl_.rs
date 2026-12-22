@@ -22,12 +22,11 @@ use cursor_overlay::CursorRegistry;
 use super::{
     bring_to_front::BringToFrontTool,
     check_permissions::CheckPermissionsTool,
-    click::ClickTool,
+    click::{ClickAlias, ClickAliasTool, ClickTool},
     cursor_tools::{
         GetAgentCursorStateV2Tool, SetAgentCursorBadgeTool, SetAgentCursorEnabledV2Tool,
         SetAgentCursorMotionV2Tool, SetAgentCursorThemeTool,
     },
-    double_click::DoubleClickTool,
     drag::DragTool,
     get_config::GetConfigTool,
     get_cursor_position::GetCursorPositionTool,
@@ -46,7 +45,6 @@ use super::{
     move_cursor::MoveCursorTool,
     parallel_mouse_drag::ParallelMouseDragTool,
     press_key::PressKeyTool,
-    right_click::RightClickTool,
     scroll::ScrollTool,
     set_config::SetConfigTool,
     set_value::SetValueTool,
@@ -2849,19 +2847,15 @@ pub(crate) enum PointerRoute {
     /// Activated the window first and used XTest (delivery_mode=foreground);
     /// the pid whose open menu kept the target focused.
     Foreground { menu_open: Option<u32> },
-    /// Native Wayland pointer route.
-    Wayland,
 }
 
 impl PointerRoute {
-    /// Result `path`; the Wayland routes keep their own tool-level labels.
-    pub(crate) fn path(&self) -> Option<&'static str> {
+    pub(crate) fn path(&self) -> &'static str {
         match self {
-            Self::Mpx(_) => Some(crate::input::MPX_POINTER_PATH),
-            Self::Atspi(_) => Some("x11_atspi"),
-            Self::Synthetic => Some("x11_xsendevent"),
-            Self::Foreground { .. } => Some("x11_xtest_fg"),
-            Self::Wayland => None,
+            Self::Mpx(_) => crate::input::MPX_POINTER_PATH,
+            Self::Atspi(_) => "x11_atspi",
+            Self::Synthetic => "x11_xsendevent",
+            Self::Foreground { .. } => "x11_xtest_fg",
         }
     }
 
@@ -2875,9 +2869,7 @@ impl PointerRoute {
             "effect": "unverifiable",
             "delivery_mode": mode_label,
         });
-        if let Some(path) = self.path() {
-            v["path"] = json!(path);
-        }
+        v["path"] = json!(self.path());
         if let Self::Atspi(hit) = self {
             v["hit"] = json!({
                 "role": hit.role,
@@ -2938,7 +2930,7 @@ impl PointerRoute {
                     "detail": format!(
                         "{} appeared after the {} at ({}, {}); get_window_state(pid, window_id=<popup window_id>) lists its items",
                         popup_list(&effect.popups),
-                        self.path().unwrap_or("pointer"),
+                        self.path(),
                         effect.x,
                         effect.y
                     ),
@@ -3086,10 +3078,8 @@ impl PointerRoute {
                     .unwrap_or_else(|| "region capture unavailable".to_owned())
             ),
             _ => format!(
-                "(delivery_mode={mode_label}{}); unconfirmed. Check the image.",
+                "(delivery_mode={mode_label}, path={}); unconfirmed. Check the image.",
                 self.path()
-                    .map(|p| format!(", path={p}"))
-                    .unwrap_or_default()
             ),
         }
     }
@@ -5470,20 +5460,18 @@ pub fn build_registry_with_provider(
         ClickTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(input_guarded_validated(
-        DoubleClickTool {
-            state: state.clone(),
-        },
-        DoubleClickTool::validate_args,
-        &pid_window_candidates,
-    ));
-    r.register(input_guarded_validated(
-        RightClickTool {
-            state: state.clone(),
-        },
-        RightClickTool::validate_args,
-        &pid_window_candidates,
-    ));
+    for alias in [ClickAlias::Double, ClickAlias::Right] {
+        r.register(input_guarded_validated(
+            ClickAliasTool {
+                click: ClickTool {
+                    state: state.clone(),
+                },
+                alias,
+            },
+            ClickAliasTool::validate_args,
+            &pid_window_candidates,
+        ));
+    }
     r.register(input_guarded_validated(
         DragTool {
             state: state.clone(),

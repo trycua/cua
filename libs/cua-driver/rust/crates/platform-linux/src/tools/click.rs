@@ -446,6 +446,101 @@ fn coordinate_click_keeps_wayland_background_refusal_ahead_of_screenshot_context
 
 // ── click ─────────────────────────────────────────────────────────────────────
 
+/// Normalize aliases before validation or availability checks, including
+/// security-prompt validation. Resolving coordinates, tokens and delivery
+/// then follows the same single path as an explicitly parameterized click.
+#[derive(Clone, Copy)]
+pub(super) enum ClickAlias {
+    Right,
+    Double,
+}
+
+impl ClickAlias {
+    pub(super) fn normalize(self, mut args: Value) -> Value {
+        let (button, count) = match self {
+            Self::Right => ("right", 1),
+            Self::Double => ("left", 2),
+        };
+        if let Some(fields) = args.as_object_mut() {
+            fields.insert("button".into(), json!(button));
+            fields.insert("count".into(), json!(count));
+        }
+        args
+    }
+}
+
+#[test]
+fn aliases_fix_the_gesture_before_any_backend_or_delivery_choice() {
+    let args = json!({"pid":7,"window_id":3,"capture_id":"frame","x":0,"y":0,"delivery_mode":"background","button":"middle","count":3});
+    for (alias, button, count) in [
+        (ClickAlias::Double, "left", 2),
+        (ClickAlias::Right, "right", 1),
+    ] {
+        let mut expected = args.clone();
+        expected["button"] = json!(button);
+        expected["count"] = json!(count);
+        assert_eq!(alias.normalize(args.clone()), expected);
+        assert_eq!(alias.normalize(Value::Null), Value::Null);
+    }
+}
+
+pub(super) struct ClickAliasTool {
+    pub(super) click: ClickTool,
+    pub(super) alias: ClickAlias,
+}
+impl ClickAliasTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        self.click
+            .validate_args(&self.alias.normalize(args.clone()))
+    }
+}
+#[async_trait]
+impl Tool for ClickAliasTool {
+    fn def(&self) -> &ToolDef {
+        use std::sync::OnceLock;
+        static DOUBLE: OnceLock<ToolDef> = OnceLock::new();
+        static RIGHT: OnceLock<ToolDef> = OnceLock::new();
+        let (slot,name,description)=match self.alias {
+            ClickAlias::Double=>(&DOUBLE,"double_click","Double-click an element_token or window_id and screenshot x/y. Use from_zoom:true for zoom \
+                pixels. The X11 background virtual pointer (mpx_pointer) refuses points covered by another \
+                app (target_occluded) and redirects to a covering dialog owned by this app \
+                (retargeted_to)."),
+            ClickAlias::Right=>(&RIGHT,"right_click","Right-click an element_token or window_id and screenshot x/y. Use from_zoom:true for zoom \
+                pixels. Read popup.window_id with get_window_state to target menu items by token.\n\
+                \n\
+                Check window_point and screen_point. Points outside the window return \
+                point_outside_window. The X11 background virtual pointer (mpx_pointer) refuses points \
+                covered by another app (target_occluded) and redirects to a covering dialog owned by this \
+                app (retargeted_to)."),
+        };
+        slot.get_or_init(||{
+            let mut input_schema=json!({"type":"object","required":[],"properties":{
+                "session": cua_driver_core::tool_schema::session_schema(),
+                "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},
+                "pid":{"type":"integer","description":"Target process ID. Optional with element_token (the token carries the pid)."},
+                "window_id":{"type":"integer","description":"Window id from list_windows. Required with x/y or element_index; optional with element_token (the token carries it)."},
+                "x":{"type":"number","description":"Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\")."},
+                "y":{"type":"number","description":"Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x."},
+                "coordinate_frame": coordinate_frame_schema(),
+                "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                "modifier": cua_driver_core::tool_schema::modifier_schema(),
+                "from_zoom":{"type":"boolean","description":"Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space."},
+                "delivery_mode": crate::input::delivery::delivery_mode_schema()
+            },"additionalProperties":false});
+            if matches!(self.alias,ClickAlias::Double){
+                input_schema["properties"].as_object_mut().unwrap().remove("modifier");
+            }
+            ToolDef{
+                name:name.into(),description:description.into(),input_schema,
+                read_only:false,destructive:true,idempotent:false,open_world:true
+            }
+        })
+    }
+    async fn invoke(&self, args: Value) -> ToolResult {
+        self.click.invoke(self.alias.normalize(args)).await
+    }
+}
+
 pub struct ClickTool {
     pub(crate) state: Arc<ToolState>,
 }
@@ -1922,7 +2017,7 @@ impl Tool for ClickTool {
                         button,
                         count,
                     )?;
-                    return Ok((route.path().unwrap_or("x11_pixel"), Some(route)));
+                    return Ok((route.path(), Some(route)));
                 }
                 let modifiers: Vec<_> = modifiers_for_task.iter().map(String::as_str).collect();
                 crate::input::send_click_with_modifiers(xid, xi, yi, count, button, &modifiers)?;

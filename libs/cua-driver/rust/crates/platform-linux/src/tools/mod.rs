@@ -18,7 +18,6 @@ mod click;
 #[cfg(target_os = "linux")]
 mod cursor_tools;
 #[cfg(target_os = "linux")]
-mod double_click;
 #[cfg(target_os = "linux")]
 mod drag;
 #[cfg(target_os = "linux")]
@@ -61,7 +60,6 @@ mod parallel_mouse_drag;
 #[cfg(target_os = "linux")]
 mod press_key;
 #[cfg(target_os = "linux")]
-mod right_click;
 #[cfg(target_os = "linux")]
 mod scroll;
 #[cfg(target_os = "linux")]

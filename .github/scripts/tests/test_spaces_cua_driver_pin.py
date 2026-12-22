@@ -1,7 +1,10 @@
 """Offline contract for the Cua Spaces driver pin automation."""
 
 import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -48,6 +51,64 @@ class Workflows(unittest.TestCase):
         self.assertIn("create-github-app-token", text)
         self.assertIn("gh pr merge --auto --squash", text)
         self.assertIn("gh pr edit", text)  # updates the open PR, never a second one
+
+    def test_only_a_changed_pin_replaces_the_open_pr(self):
+        # Exercise the workflow's real Git commands against a local bare remote.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "GITHUB_REPOSITORY": "test/repo", "VERSION": "1.2.3"}
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, env=env, text=True).strip()
+
+            git("init", "-q", "-b", "main")
+            git("init", "-q", "--bare", "remote.git")
+            git("remote", "add", "origin", (root / "remote.git").as_uri())
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.com")
+            path = root / "apps/cua-spaces-macos/cua-driver.release.json"
+            path.parent.mkdir(parents=True)
+            path.write_text("old pin")
+            git("add", str(path))
+            git("commit", "-qm", "base")
+            branch = "chore/spaces-bundle-cua-driver"
+            script = BUMP["jobs"]["bundle"]["steps"][-1]["run"]
+            stub = """
+gh() {
+  case "$1 $2" in
+    "api repos/test/repo/pulls?state=open&base=main&head=test:chore/spaces-bundle-cua-driver") echo "$OPEN_PR" ;;
+    "pr create") echo create >> calls; echo https://example.com/pull/17 ;;
+    "pr edit"|"pr merge") echo "$2" >> calls ;;
+    *) exit 1 ;;
+  esac
+}
+"""
+
+            def propose(contents, expected_calls, number="17"):
+                git("checkout", "-qf", "main")
+                path.write_text(contents)
+                (root / "calls").write_text("")
+                result = subprocess.run(
+                    ["bash", "-e", "-c", stub + script], cwd=root, capture_output=True, text=True,
+                    env={**env, "OPEN_PR": number}, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((root / "calls").read_text().splitlines(), expected_calls)
+                if not expected_calls:
+                    self.assertEqual(git("rev-parse", "HEAD"), git("rev-parse", "main"))
+                return git("--git-dir=remote.git", "rev-parse", branch)
+
+            pin = '{"version":"1.2.3","sha256":"aaa"}'
+            head = propose(pin, ["create", "merge"], number="")
+            self.assertEqual(propose(pin, []), head)
+            (root / "unrelated").write_text("another merge")
+            git("add", "unrelated")
+            git("commit", "-qm", "advance main", "--only", "unrelated")
+            self.assertEqual(propose(pin, []), head)
+            # A republished asset can change the pin without changing its version.
+            updated = propose(pin.replace("aaa", "bbb"), ["edit", "merge"])
+            self.assertNotEqual(updated, head)
+            self.assertEqual(git("rev-parse", f"{updated}^"), git("rev-parse", "main"))
 
 
 if __name__ == "__main__":

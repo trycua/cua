@@ -227,7 +227,7 @@ impl VzReport {
         if self.gateway.is_none()
             && crate::network::Mode::from_env() == crate::network::Mode::Secure
         {
-            m.push("cua-netgw, the network gateway (ships next to `cua`)".into());
+            m.push(NETGW_FIX.to_string());
         }
         m
     }
@@ -427,6 +427,21 @@ pub fn secure_net_missing(pasta: bool, userns_denied: bool) -> Vec<String> {
     missing
 }
 
+/// The doctor entry when `cua-netgw` is absent on a backend whose secure
+/// network runs through the gateway (VZ, Lume, and QEMU on macOS/Windows).
+pub const NETGW_FIX: &str = "cua-netgw, the network gateway (ships next to `cua`)";
+
+/// Folds a missing `cua-netgw` into a backend's doctor row when its secure
+/// network runs through the gateway. The gateway ships next to `cua`, so setup
+/// cannot install it; `ready` and `provisionable` clear and `missing` names it.
+fn note_gateway(status: &mut BackendStatus, required: bool, present: bool) {
+    if required && !present {
+        status.ready = false;
+        status.provisionable = false;
+        status.missing.push(NETGW_FIX.to_string());
+    }
+}
+
 /// Folds [`secure_net_missing`] into QEMU's doctor row: not ready, with each
 /// missing piece named. A missing passt is something setup installs when the
 /// package manager can run without a password (`installer` is its plan).
@@ -553,11 +568,12 @@ pub async fn doctor() -> DoctorReport {
             host::cua_home().join("bin").display()
         ));
     }
+    let secure = crate::network::Mode::from_env() == crate::network::Mode::Secure;
+    let has_gateway = crate::netgw::bin().is_some();
     note_kvm(&mut qemu_status, host_os, &kvm);
     // A QEMU VM on Linux runs in a pasta namespace under the secure default:
     // name what that still needs (passt, permission for its user namespace).
-    if host_os == HostOs::Linux && crate::network::Mode::from_env() == crate::network::Mode::Secure
-    {
+    if host_os == HostOs::Linux && secure {
         let pasta = host::which("pasta");
         let denied = match &pasta {
             Some(p) => pasta_userns_denied_here(p).await,
@@ -571,6 +587,8 @@ pub async fn doctor() -> DoctorReport {
             secure_net_missing(pasta.is_some(), denied),
             installer,
         );
+    } else if matches!(host_os, HostOs::Macos | HostOs::Windows) {
+        note_gateway(&mut qemu_status, secure, has_gateway);
     }
 
     // Lume.
@@ -602,7 +620,7 @@ pub async fn doctor() -> DoctorReport {
     // Without any Lume, the built-in one is set up on first use unless the
     // setting says to use only this Mac's own.
     let builtin_ok = lume_builtin_allowed();
-    let lume_status = BackendStatus {
+    let mut lume_status = BackendStatus {
         backend: BackendKind::Lume,
         ready: lume.supported_host && lume.serving,
         provisionable: lume.supported_host
@@ -640,6 +658,7 @@ pub async fn doctor() -> DoctorReport {
             vec![]
         },
     };
+    note_gateway(&mut lume_status, lume.supported_host && secure, has_gateway);
 
     // Containers.
     // Only the `container` block below mutates it.
@@ -1370,6 +1389,9 @@ pub fn select(req: &SelectRequest, report: &DoctorReport) -> Result<Selection> {
                         provisioning: l.provisioning,
                     });
                 }
+                if l.missing.len() == 1 && l.missing[0] == NETGW_FIX {
+                    return Err(crate::netgw::missing());
+                }
                 Err(VmmError::missing("lume", l.detail))
             }
             GuestOs::Linux | GuestOs::Windows => {
@@ -1414,6 +1436,9 @@ pub fn select(req: &SelectRequest, report: &DoctorReport) -> Result<Selection> {
                         reason: "Linux arm64 guest via lume (QEMU unavailable)".into(),
                         provisioning: l.provisioning,
                     });
+                }
+                if q.missing.len() == 1 && q.missing[0] == NETGW_FIX {
+                    return Err(crate::netgw::missing());
                 }
                 Err(VmmError::missing(
                     "QEMU",
@@ -1822,6 +1847,48 @@ mod tests {
         // No pasta to ask: only the install is named.
         let missing = secure_net_missing(false, true);
         assert_eq!(missing, vec![PASST_FIX.to_string()]);
+    }
+
+    #[test]
+    fn missing_gateway_marks_backend_not_ready_and_not_provisionable() {
+        let mut row = qemu_row(true);
+        row.provisionable = true;
+        note_gateway(&mut row, false, false);
+        assert!(row.ready && row.provisionable && row.missing.is_empty());
+        note_gateway(&mut row, true, true);
+        assert!(row.ready && row.provisionable && row.missing.is_empty());
+        note_gateway(&mut row, true, false);
+        assert!(!row.ready && !row.provisionable);
+        assert_eq!(row.missing, vec![NETGW_FIX.to_string()]);
+    }
+
+    #[test]
+    fn select_reports_missing_gateway_when_only_netgw_is_absent() {
+        let mut mac = report(true, true, false, false, HostOs::Macos);
+        let lume = mac
+            .backends
+            .iter_mut()
+            .find(|b| b.backend == BackendKind::Lume)
+            .unwrap();
+        lume.missing.clear();
+        note_gateway(lume, true, false);
+        let err = select(&req(ImageKind::Vm, GuestOs::Macos, None), &mac)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cua-netgw"), "{err}");
+
+        let mut win = report(true, false, false, false, HostOs::Windows);
+        let qemu = win
+            .backends
+            .iter_mut()
+            .find(|b| b.backend == BackendKind::Qemu)
+            .unwrap();
+        qemu.missing.clear();
+        note_gateway(qemu, true, false);
+        let err = select(&req(ImageKind::Vm, GuestOs::Windows, None), &win)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cua-netgw"), "{err}");
     }
 
     #[cfg(all(unix, feature = "qemu"))]

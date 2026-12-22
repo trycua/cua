@@ -57,17 +57,22 @@ def manifest_for(cli, path: Path, base: str) -> dict:
 def served(cli, tmp_path, members=None):
     mirror = tmp_path / "mirror"
     mirror.mkdir()
-    path = archive(mirror, cli.platform_key(), members or {cli.EXE: b"#!/bin/sh\necho cua 9.9.9\n", "cua-vz": b"vz"})
+    netgw = "cua-netgw.exe" if os.name == "nt" else "cua-netgw"
+    default_members = {cli.EXE: b"#!/bin/sh\necho cua 9.9.9\n", "cua-vz": b"vz", netgw: b"gw"}
+    path = archive(mirror, cli.platform_key(), members or default_members)
     return path, manifest_for(cli, path, mirror.as_uri() + "/")
 
 
 def test_first_use_downloads_verifies_and_caches(cli, tmp_path, capsys):
     path, manifest = served(cli, tmp_path)
     exe = cli.fetch(manifest)
+    netgw = "cua-netgw.exe" if os.name == "nt" else "cua-netgw"
     assert exe.read_bytes().startswith(b"#!/bin/sh")
     assert (exe.parent / "cua-vz").read_bytes() == b"vz"
+    assert (exe.parent / netgw).read_bytes() == b"gw"
     if os.name != "nt":
         assert os.access(exe, os.X_OK)
+        assert os.access(exe.parent / netgw, os.X_OK)
     assert "downloading the cua CLI 9.9.9" in capsys.readouterr().err
     # Second use: no download (the archive can even be gone).
     path.unlink()

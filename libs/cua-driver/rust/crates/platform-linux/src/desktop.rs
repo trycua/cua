@@ -101,12 +101,25 @@ fn classify(var: impl Fn(&str) -> Option<OsString>) -> Desktop {
     }
     let text = |name| var(name).and_then(|value| value.into_string().ok());
     let set = |name| var(name).is_some_and(|value| !value.is_empty());
+    // A Hyprland session whose HYPRLAND_INSTANCE_SIGNATURE is unset or empty
+    // (for example a service started before the compositor) still names
+    // itself in the desktop variables. `hyprland::is_session` attests the IPC
+    // and Wayland sockets belong to the same compositor before trusting it.
+    let names_hyprland = |name| {
+        text(name).is_some_and(|value| {
+            value
+                .split(':')
+                .any(|part| part.trim().eq_ignore_ascii_case("hyprland"))
+        })
+    };
     let compositor = if text("CUA_INJECT_SOCKET").is_some_and(|socket| !socket.is_empty()) {
         Compositor::Injected
     } else if set("HYPRLAND_INSTANCE_SIGNATURE") {
         Compositor::Hyprland
     } else if set("NIRI_SOCKET") {
         Compositor::Niri
+    } else if names_hyprland("XDG_CURRENT_DESKTOP") || names_hyprland("XDG_SESSION_DESKTOP") {
+        Compositor::Hyprland
     } else {
         Compositor::Other
     };
@@ -239,6 +252,45 @@ mod tests {
                 ("HYPRLAND_INSTANCE_SIGNATURE", "abc")
             ]),
             Desktop::XWayland(Compositor::Hyprland)
+        );
+    }
+
+    #[test]
+    fn hyprland_is_classified_from_xdg_desktop_vars_when_signature_is_missing() {
+        let with =
+            |extra: &[(&'static str, &'static str)]| classify_env(&[&WAYLAND[..], extra].concat());
+        assert_eq!(
+            with(&[("XDG_CURRENT_DESKTOP", "Hyprland")]),
+            Desktop::Wayland(Compositor::Hyprland)
+        );
+        assert_eq!(
+            with(&[
+                ("HYPRLAND_INSTANCE_SIGNATURE", ""),
+                ("XDG_CURRENT_DESKTOP", "wlroots:hyprland"),
+            ]),
+            Desktop::Wayland(Compositor::Hyprland)
+        );
+        assert_eq!(
+            with(&[("XDG_SESSION_DESKTOP", "Hyprland")]),
+            Desktop::Wayland(Compositor::Hyprland)
+        );
+        assert_eq!(
+            with(&[
+                ("NIRI_SOCKET", "/run/niri.sock"),
+                ("XDG_CURRENT_DESKTOP", "Hyprland"),
+            ]),
+            Desktop::Wayland(Compositor::Niri)
+        );
+        assert_eq!(
+            with(&[
+                ("CUA_INJECT_SOCKET", "/run/cua.sock"),
+                ("XDG_CURRENT_DESKTOP", "Hyprland"),
+            ]),
+            Desktop::Wayland(Compositor::Injected)
+        );
+        assert_eq!(
+            with(&[("XDG_CURRENT_DESKTOP", "GNOME")]),
+            Desktop::Wayland(Compositor::Other)
         );
     }
 

@@ -230,7 +230,7 @@ if ($SkipRustBuild) {
     }
 }
 if (-not $BuildWeb -and -not (Test-Path (Join-Path $WebDist 'index.html'))) {
-    Stop-Install "there is no web UI build at ${WebDist}\index.html, and without it Cua Spaces Local shows ""The new UI is not in this build"". Build it ((cd apps\cua-spaces-web; pnpm install --ignore-workspace --frozen-lockfile; pnpm build)) or leave out -SkipWebBuild."
+    Stop-Install "there is no web UI build at ${WebDist}\index.html, and without it Cua Spaces Local shows ""The new UI is not in this build"". Build it ((cd apps\cua-spaces-web; pnpm install --frozen-lockfile; pnpm build)) or leave out -SkipWebBuild."
 }
 
 Write-Host 'Cua Spaces Local installer' -ForegroundColor Cyan
@@ -251,7 +251,7 @@ $webProc = $null
 $webLog = Join-Path ([System.IO.Path]::GetTempPath()) "cua-local-webui-$PID.log"
 if ($BuildWeb) {
     Write-Step 'building the web UI (apps\cua-spaces-web: pnpm install, pnpm build) in the background'
-    $cmd = "pnpm install --ignore-workspace --frozen-lockfile > ""$webLog"" 2>&1 && pnpm build >> ""$webLog"" 2>&1"
+    $cmd = "pnpm install --frozen-lockfile > ""$webLog"" 2>&1 && pnpm build >> ""$webLog"" 2>&1"
     $webProc = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/d', '/c', $cmd -WorkingDirectory $WebApp -PassThru -WindowStyle Hidden
     $null = $webProc.Handle
 }

@@ -360,7 +360,7 @@ fi
 # app without it says "The new UI is not in this build".
 web_ui_missing() {
     err "there is no web UI build at $WEBUI_DIST/index.html, and without it Cua Spaces Local shows \"The new UI is not in this build\"."
-    err "Build it: (cd apps/cua-spaces-web && pnpm install --ignore-workspace --frozen-lockfile && pnpm build), or leave out --skip-web-build. Nothing was installed."
+    err "Build it: (cd apps/cua-spaces-web && pnpm install --frozen-lockfile && pnpm build), or leave out --skip-web-build. Nothing was installed."
 }
 if [ "$BUILD_WEB" = 1 ]; then
     [ -d "$WEBUI_APP" ] || die "missing $WEBUI_APP (the web UI)"
@@ -395,7 +395,7 @@ WEB_BUILD_LOG=""
 if [ "$BUILD_WEB" = 1 ]; then
     log "building the web UI (apps/cua-spaces-web: pnpm install, pnpm build) in the background"
     WEB_BUILD_LOG="$(mktemp -t cua-local-webui)"
-    (cd "$WEBUI_APP" && CI=true pnpm install --ignore-workspace --frozen-lockfile && pnpm build) >"$WEB_BUILD_LOG" 2>&1 &
+    (cd "$WEBUI_APP" && CI=true pnpm install --frozen-lockfile && pnpm build) >"$WEB_BUILD_LOG" 2>&1 &
     WEB_PID=$!
 fi
 wait_for_web_ui() {

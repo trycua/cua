@@ -183,7 +183,7 @@ pub async fn browser(pid: u32) -> Option<cua_driver_core::browser::BrowserClassi
     use platform_macos::browser::MacOsBrowserPlatform as Platform;
     #[cfg(target_os = "windows")]
     use platform_windows::browser_platform::WindowsBrowserPlatform as Platform;
-    Platform::default()
+    Platform
         .classify_browser(i64::from(pid))
         .await
         .ok()

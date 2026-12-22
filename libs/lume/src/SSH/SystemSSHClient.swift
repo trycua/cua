@@ -239,6 +239,10 @@ private final class CommandTimeoutController: @unchecked Sendable {
 ///
 /// Uses SSH_ASKPASS to provide password authentication non-interactively.
 public final class SystemSSHClient: Sendable {
+    static let sshExecutablePath = "/usr/bin/ssh"
+    static let scpExecutablePath = "/usr/bin/scp"
+    static let defaultConnectTimeoutSeconds = 10
+
     private let host: String
     private let port: Int
     private let user: String
@@ -256,22 +260,61 @@ public final class SystemSSHClient: Sendable {
         self.password = password
     }
 
-    /// Execute a command on the remote host using system ssh
+    /// Execute a command on the remote host using Apple's `/usr/bin/ssh`.
     public func execute(command: String, timeout: TimeInterval = 60) throws -> SSHResult {
         let askpassPath = try createAskpassScript()
         defer { try? FileManager.default.removeItem(atPath: askpassPath) }
 
+        let process = makeExecuteProcess(
+            command: command,
+            askpassPath: askpassPath,
+            timeout: timeout
+        )
+
+        return try Self.runCommand(process, timeout: timeout)
+    }
+
+    /// Execute a command on the remote host using `/usr/bin/ssh` without blocking
+    /// the caller's executor.
+    public func executeAsync(command: String, timeout: TimeInterval = 60) async throws -> SSHResult {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let result = try self.execute(command: command, timeout: timeout)
+                    continuation.resume(returning: result)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func makeExecuteProcess(
+        command: String,
+        askpassPath: String,
+        timeout: TimeInterval = 60
+    ) -> Process {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = sshArguments(extraArgs: ["\(user)@\(host)", command])
+        process.executableURL = URL(fileURLWithPath: Self.sshExecutablePath)
+        process.arguments = sshArguments(
+            extraArgs: ["\(user)@\(host)", command],
+            connectTimeout: Self.connectTimeoutSeconds(for: timeout)
+        )
 
         var environment = ProcessInfo.processInfo.environment
         environment["SSH_ASKPASS"] = askpassPath
         environment["SSH_ASKPASS_REQUIRE"] = "force"
         environment["DISPLAY"] = ":0"
         process.environment = environment
+        return process
+    }
 
-        return try Self.runCommand(process, timeout: timeout)
+    static func connectTimeoutSeconds(for timeout: TimeInterval) -> Int {
+        guard timeout > 0 && timeout.isFinite else {
+            return defaultConnectTimeoutSeconds
+        }
+        let roundedUp = Int(min(timeout.rounded(.up), TimeInterval(defaultConnectTimeoutSeconds)))
+        return max(1, roundedUp)
     }
 
     /// Capture both streams while the child runs: either pipe can fill before it exits.
@@ -467,7 +510,7 @@ public final class SystemSSHClient: Sendable {
         defer { try? fileManager.removeItem(atPath: askpassPath) }
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
+        process.executableURL = URL(fileURLWithPath: Self.scpExecutablePath)
         process.arguments = scpArguments(
             sourcePaths: urls.map(\.path),
             destinationDirectory: stagingDirectory
@@ -554,7 +597,7 @@ public final class SystemSSHClient: Sendable {
         defer { try? FileManager.default.removeItem(atPath: askpassPath) }
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
+        process.executableURL = URL(fileURLWithPath: Self.scpExecutablePath)
         process.arguments = fileCopyArguments(
             sources: sources,
             destination: destination,
@@ -639,7 +682,7 @@ public final class SystemSSHClient: Sendable {
         defer { try? FileManager.default.removeItem(atPath: askpassPath) }
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.executableURL = URL(fileURLWithPath: Self.sshExecutablePath)
         process.arguments = sshArguments(extraArgs: ["-t", "\(user)@\(host)"])
 
         var environment = ProcessInfo.processInfo.environment
@@ -665,12 +708,15 @@ public final class SystemSSHClient: Sendable {
 
     // MARK: - Private
 
-    private func sshArguments(extraArgs: [String]) -> [String] {
+    private func sshArguments(
+        extraArgs: [String],
+        connectTimeout: Int = defaultConnectTimeoutSeconds
+    ) -> [String] {
         var args = [
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
-            "-o", "ConnectTimeout=10",
+            "-o", "ConnectTimeout=\(max(1, connectTimeout))",
         ]
 
         if port != 22 {
@@ -750,7 +796,7 @@ public final class SystemSSHClient: Sendable {
         defer { try? FileManager.default.removeItem(atPath: askpassPath) }
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.executableURL = URL(fileURLWithPath: Self.sshExecutablePath)
         process.arguments = sshArguments(extraArgs: ["\(user)@\(host)", command])
 
         var environment = ProcessInfo.processInfo.environment

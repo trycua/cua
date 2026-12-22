@@ -1,7 +1,17 @@
 import Foundation
 
 /// Runs health checks to verify unattended setup success
-struct HealthCheckRunner {
+struct HealthCheckRunner: Sendable {
+    private let sshExecutor: FallbackSSHExecutor
+    private let commandDelayNanoseconds: UInt64
+
+    init(
+        sshExecutor: FallbackSSHExecutor = FallbackSSHExecutor(),
+        commandDelayNanoseconds: UInt64 = 500_000_000
+    ) {
+        self.sshExecutor = sshExecutor
+        self.commandDelayNanoseconds = commandDelayNanoseconds
+    }
 
     /// Run a health check against a VM
     /// - Parameters:
@@ -26,6 +36,10 @@ struct HealthCheckRunner {
         let retries = check.retries ?? 3
         let retryDelay = check.retryDelay ?? 5
 
+        guard retries > 0 else {
+            return false
+        }
+
         Logger.info("Running SSH health check", metadata: [
             "host": vmIP,
             "user": user,
@@ -37,16 +51,14 @@ struct HealthCheckRunner {
             Logger.info("SSH health check attempt", metadata: ["attempt": "\(attempt)/\(retries)"])
 
             do {
-                let sshClient = SSHClient(
+                let result = try await sshExecutor.execute(
                     host: vmIP,
                     port: 22,
                     user: user,
-                    password: password
-                )
-
-                let result = try await sshClient.execute(
+                    password: password,
                     command: "echo health_check_ok",
-                    timeout: TimeInterval(timeout)
+                    timeout: TimeInterval(timeout),
+                    fallbackOnTimeout: true
                 )
 
                 if result.exitCode == 0 && result.output.contains("health_check_ok") {
@@ -70,7 +82,7 @@ struct HealthCheckRunner {
             }
 
             // Wait before retry (unless this is the last attempt)
-            if attempt < retries {
+            if attempt < retries && retryDelay > 0 {
                 Logger.info("Waiting before retry", metadata: ["delay": "\(retryDelay)s"])
                 try await Task.sleep(nanoseconds: UInt64(retryDelay) * 1_000_000_000)
             }
@@ -92,13 +104,6 @@ struct HealthCheckRunner {
             "commandCount": "\(commands.count)"
         ])
 
-        let sshClient = SSHClient(
-            host: vmIP,
-            port: 22,
-            user: user,
-            password: password
-        )
-
         for (index, command) in commands.enumerated() {
             Logger.info("Executing SSH command", metadata: [
                 "index": "\(index + 1)/\(commands.count)",
@@ -118,7 +123,14 @@ struct HealthCheckRunner {
             }
 
             do {
-                let result = try await sshClient.execute(command: actualCommand, timeout: 60)
+                let result = try await sshExecutor.execute(
+                    host: vmIP,
+                    port: 22,
+                    user: user,
+                    password: password,
+                    command: actualCommand,
+                    timeout: 60
+                )
 
                 if result.exitCode != 0 {
                     Logger.info("SSH command returned non-zero exit code", metadata: [
@@ -137,7 +149,9 @@ struct HealthCheckRunner {
             }
 
             // Small delay between commands
-            try await Task.sleep(nanoseconds: 500_000_000) // 0.5s
+            if index + 1 < commands.count && commandDelayNanoseconds > 0 {
+                try await Task.sleep(nanoseconds: commandDelayNanoseconds)
+            }
         }
 
         Logger.info("Post-SSH commands completed")

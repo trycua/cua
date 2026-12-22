@@ -2630,14 +2630,16 @@ impl ToolRegistry {
         let preemption = crate::preemption::armed();
         let preemption_session = public_args.get("session").and_then(Value::as_str);
         let dispatch = crate::desktop_state::Dispatch::current();
-        if let Some(preemption) = preemption
-            .as_ref()
-            .filter(|_| is_physical_desktop_action(name))
-        {
+        let yield_to_person = || {
+            let preemption = preemption
+                .as_ref()
+                .filter(|_| is_physical_desktop_action(name))?;
             let action = preemption.check_action(&public_args, preemption_session);
-            if let Err(nack) = dispatch.check_request(preemption).and(action) {
-                return nack.to_tool_result();
-            }
+            let nack = dispatch.check_request(preemption).and(action).err()?;
+            Some(nack.to_tool_result())
+        };
+        if let Some(refusal) = yield_to_person() {
+            return refusal;
         }
         // Read before the observation runs: input that arrives while it is
         // being taken must not count as seen.
@@ -2772,6 +2774,9 @@ impl ToolRegistry {
         if name != "end_session" {
             crate::tool_activity::note_tool_activity();
         }
+        // Waiting for a lane and capturing the turn both take time the person
+        // may have used.
+        let lane_refusal = lane_refusal.or_else(yield_to_person);
         let invoke = async {
             if is_physical_desktop_action(name) {
                 crate::desktop_state::desktop().watch(target);
@@ -2779,6 +2784,7 @@ impl ToolRegistry {
                 crate::desktop_state::desktop().observe_target(target);
             }
             dispatch
+                .clone()
                 .for_target(target)
                 .scope(async {
                     let invoke = tool.invoke(args.clone());

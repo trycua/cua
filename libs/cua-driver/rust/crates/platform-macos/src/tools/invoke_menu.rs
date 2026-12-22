@@ -854,6 +854,13 @@ unsafe fn item_is_save(item: AXUIElementRef) -> bool {
 const ENABLE_WAIT: Duration = Duration::from_millis(600);
 const ENABLE_POLL: Duration = Duration::from_millis(40);
 
+/// `resolved` when it names the focused window by the id read from it. For a
+/// sheet whose own id cannot be read, `owning_window_id` answers with its
+/// parent, and a command aimed at the parent would then act on the sheet.
+fn focused_window_by_own_id(own: Option<u32>, resolved: Option<AxWindowId>) -> Option<AxWindowId> {
+    resolved.filter(|window| Some(window.own) == own)
+}
+
 /// The window the app's menus act on, if the focused and main windows prove
 /// one. A sheet takes key while the window it is attached to stays main, so
 /// a focused sheet over the main window is that window (issue #10054).
@@ -903,7 +910,7 @@ unsafe fn require_live_menu_window(
     let focused = copy_element_attr(app, "AXFocusedWindow").and_then(|window| {
         // Resolving a sheet reads its role and parents.
         set_messaging_timeout(window);
-        let id = owning_window_id(window);
+        let id = focused_window_by_own_id(ax_get_window_id(window), owning_window_id(window));
         CFRelease(window as CFTypeRef);
         id
     });
@@ -1740,6 +1747,18 @@ mod tests {
         // A sheet of another window, or with no main window to prove it.
         assert!(require_menu_window(102, sheet(102, 90), Some(91)).is_err());
         assert!(require_menu_window(102, sheet(102, 91), None).is_err());
+    }
+
+    #[test]
+    fn a_focused_sheet_with_no_readable_id_does_not_pass_as_its_parent() {
+        // What `owning_window_id` answers for such a sheet over window 91.
+        let focused = focused_window_by_own_id(None, window(91));
+        assert!(require_menu_window(91, focused, Some(91)).is_err());
+
+        assert_eq!(
+            focused_window_by_own_id(Some(102), sheet(102, 91)),
+            sheet(102, 91)
+        );
     }
 
     #[test]

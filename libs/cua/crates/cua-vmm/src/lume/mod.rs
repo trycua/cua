@@ -284,6 +284,17 @@ fn read_gateway(dir: &std::path::Path) -> Option<LumeGateway> {
         .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
+/// Writes [`GATEWAY_FILE`] into `dir` atomically via a temporary file and
+/// rename (matching [`crate::netgw::write_rules_named`]) so concurrent readers
+/// never see a half-written record.
+fn write_gateway(dir: &std::path::Path, gw: &LumeGateway) -> Result<()> {
+    let path = dir.join(GATEWAY_FILE);
+    let tmp = dir.join(format!("{GATEWAY_FILE}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(gw)?)?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| VmmError::other(format!("write the gateway record {}: {e}", path.display())))
+}
+
 /// Guest commands in a macOS VM behind its gateway
 /// ([`LumeRuntime::gateway_ssh`]). Every command resolves the login afresh
 /// ([`Self::login`]), so a channel kept across retries never dials the
@@ -540,6 +551,10 @@ fn set_macos_hostname_later(exec: Option<MacosCommandExec>, vm: &str, name: &str
                     return;
                 }
                 Ok(out) => tracing::debug!(%vm, code = out.exit_code, "hostname not set yet"),
+                Err(e @ VmmError::NotRunning { .. }) => {
+                    tracing::debug!(%vm, error = %e, "stopping hostname retries");
+                    return;
+                }
                 Err(e) => tracing::debug!(%vm, error = %e, "hostname not set yet"),
             }
         }
@@ -1336,12 +1351,18 @@ impl LumeRuntime {
     /// serve such a VM: it looks the guest up in vmnet's DHCP leases (the
     /// gateway hands out its own), and the guest's address is not
     /// reachable from the host anyway. `None` for a VM on Apple's NAT,
-    /// which keeps using `lume ssh`. Each command checks that the gateway
-    /// still runs and reads its port then ([`GatewaySshExec`]): one that
-    /// has ended fails the command rather than falling back to `lume ssh`
-    /// or dialling its old port, which may since be another VM's.
+    /// which keeps using `lume ssh`. Whenever the VM has kept protected
+    /// network settings or a `gateway.json` record (even if `gateway.json` is
+    /// transiently absent or omits port 22), this returns `Some` so commands
+    /// fail closed rather than falling back to `lume ssh`. Each command checks
+    /// that the gateway still runs and reads its port then
+    /// ([`GatewaySshExec`]): one that has ended fails the command rather than
+    /// falling back to `lume ssh` or dialling its old port, which may since be
+    /// another VM's.
     fn gateway_ssh(&self, name: &str) -> Option<GatewaySshExec> {
-        ssh_over_gateway(&self.load_gateway(name)?)?;
+        if self.kept_network(name).is_none() && self.load_gateway(name).is_none() {
+            return None;
+        }
         Some(GatewaySshExec {
             dir: self.cfg.root.join(name),
             vm: name.to_string(),
@@ -1502,7 +1523,7 @@ impl LumeRuntime {
             network: format!("gateway:{}", sock.display()),
             ports,
         };
-        std::fs::write(self.gateway_file(name), serde_json::to_vec_pretty(&gw)?)?;
+        write_gateway(&dir, &gw)?;
         Ok(Some(gw.network))
     }
 
@@ -4606,18 +4627,16 @@ mod tests {
         });
         // On Apple's NAT (no gateway): `lume ssh` stays the guest channel.
         assert!(rt.gateway_ssh("m").is_none());
-        // A gateway without an SSH forward: nothing to log in to.
+        // A gateway without an SSH forward still stays on the gateway channel
+        // so commands fail closed instead of falling back to `lume ssh`.
         std::fs::create_dir_all(dir.path().join("m")).unwrap();
         let only_spacesd = LumeGateway {
             network: "gateway:/x".into(),
             ports: [(3211, 50211)].into(),
         };
-        std::fs::write(
-            rt.gateway_file("m"),
-            serde_json::to_vec(&only_spacesd).unwrap(),
-        )
-        .unwrap();
-        assert!(rt.gateway_ssh("m").is_none());
+        write_gateway(&dir.path().join("m"), &only_spacesd).unwrap();
+        assert!(rt.gateway_ssh("m").is_some());
+        assert!(ssh_over_gateway(&only_spacesd).is_none());
         // Behind the gateway the guest is reached only on the host's
         // loopback forward of its port 22, with the image's password login
         // (`lume ssh` finds no address there: #8262).
@@ -4625,7 +4644,7 @@ mod tests {
             network: "gateway:/x".into(),
             ports: [(22, 50022), (3211, 50211)].into(),
         };
-        std::fs::write(rt.gateway_file("m"), serde_json::to_vec(&gw).unwrap()).unwrap();
+        write_gateway(&dir.path().join("m"), &gw).unwrap();
         // The gateway is the channel even while it is not running (no live
         // `cua-netgw` pid): its commands fail then, never falling back to
         // `lume ssh` (see the per-command test below).
@@ -4633,7 +4652,7 @@ mod tests {
         let ssh = ssh_over_gateway(&gw).unwrap();
         assert_eq!((ssh.host.as_str(), ssh.port), ("127.0.0.1", 50022));
         assert_eq!(ssh.user, "lume");
-        assert_eq!(ssh.password.as_deref(), Some("lume"));
+        assert_eq!(ssh.login_password(), Some("lume"));
         assert!(ssh.private_key.is_none());
     }
 
@@ -4653,16 +4672,90 @@ mod tests {
         assert!(inline.stdin.is_none());
     }
 
-    /// A live process named `cua-netgw` (a copy of `sleep`), recorded as
-    /// the gateway of the VM in `dir`: [`crate::netgw::gateway_running`].
-    /// Ended when dropped, so a failed assertion leaves no process behind.
+    /// A live process named `cua-netgw` (a symlink to `sleep`, since a copied
+    /// `/bin/sleep` is killed on Apple Silicon macOS for its SSV `arm64e`
+    /// signature), recorded as the gateway of the VM in `dir`:
+    /// [`crate::netgw::gateway_running`]. Ended when dropped, so a failed
+    /// assertion leaves no process behind.
     #[cfg(unix)]
     fn fake_running_gateway(dir: &std::path::Path) -> FakeGateway {
         let bin = dir.join("cua-netgw");
-        std::fs::copy("/bin/sleep", &bin).unwrap();
+        let _ = std::fs::remove_file(&bin);
+        std::os::unix::fs::symlink("/bin/sleep", &bin).unwrap();
         let child = std::process::Command::new(&bin).arg("60").spawn().unwrap();
         std::fs::write(dir.join(crate::netgw::PID_FILE), child.id().to_string()).unwrap();
         FakeGateway(child)
+    }
+
+    #[test]
+    fn gateway_ssh_fails_closed_when_kept_network_has_no_gateway_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = LumeRuntime::new(LumeConfig {
+            root: dir.path().to_path_buf(),
+            ..LumeConfig::default()
+        });
+        rt.keep_network("m", &crate::network::NetworkSettings::internet())
+            .unwrap();
+        assert!(!rt.gateway_file("m").exists());
+        let exec = rt.gateway_ssh("m").expect("protected VM must fail closed");
+        #[cfg(not(unix))]
+        let _ = exec;
+        #[cfg(unix)]
+        {
+            assert!(matches!(exec.login(), Err(VmmError::NotRunning { .. })));
+            let _gateway = fake_running_gateway(&dir.path().join("m"));
+            let err = exec.login().unwrap_err();
+            assert!(err.to_string().contains("forwards no SSH port"), "{err}");
+        }
+    }
+
+    #[test]
+    fn write_gateway_replaces_record_without_leaving_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = LumeGateway {
+            network: "gateway:/a".into(),
+            ports: [(22, 50022)].into(),
+        };
+        let second = LumeGateway {
+            network: "gateway:/b".into(),
+            ports: [(22, 50023), (3211, 50211)].into(),
+        };
+        write_gateway(dir.path(), &first).unwrap();
+        write_gateway(dir.path(), &second).unwrap();
+        assert!(!dir.path().join(format!("{GATEWAY_FILE}.tmp")).exists());
+        let loaded = read_gateway(dir.path()).unwrap();
+        assert_eq!(loaded.network, "gateway:/b");
+        assert_eq!(loaded.ports, second.ports);
+    }
+
+    #[tokio::test]
+    async fn set_macos_hostname_later_stops_on_not_running() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct NotRunningExec(Arc<AtomicUsize>);
+        #[async_trait]
+        impl GuestExec for NotRunningExec {
+            async fn exec(
+                &self,
+                _req: crate::exec::ExecRequest,
+            ) -> Result<crate::exec::ExecOutput> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(VmmError::NotRunning {
+                    what: "the network gateway of VM m".into(),
+                    hint: "restart".into(),
+                })
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        set_macos_hostname_later(
+            Some(MacosCommandExec {
+                exec: Arc::new(NotRunningExec(Arc::clone(&calls))),
+                over_stdin: true,
+            }),
+            "m",
+            "m",
+        );
+        assert!(crate::cleanup::settle(Duration::from_secs(5)).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(unix)]

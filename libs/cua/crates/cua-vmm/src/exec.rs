@@ -167,20 +167,20 @@ pub(crate) fn tail(s: &str, max: usize) -> String {
 }
 
 /// OpenSSH-based [`GuestExec`]. Uses the system `ssh` client so it needs no
-/// extra crypto dependencies; a key login honours the user's ssh
-/// config/agent, a password login ([`SshExec::password`]) reads no config.
+/// extra crypto dependencies; key logins honour the user's ssh config/agent,
+/// while internal password logins read no config.
 #[derive(Clone)]
 pub struct SshExec {
     pub host: String,
     pub port: u16,
     pub user: String,
     pub private_key: Option<PathBuf>,
-    /// Password login instead of keys, for images that only allow one
-    /// (a macOS Lume guest's `lume`/`lume`). Ignored when `private_key` is
-    /// set. Handed to `ssh` through a private `SSH_ASKPASS` helper
-    /// ([`Askpass`]), never on its command line or in its environment, and
-    /// with the user's ssh config ignored (`-F /dev/null`).
-    pub password: Option<String>,
+    /// Password login instead of keys, for internal loopback-forwarded images
+    /// that only allow one (a macOS Lume guest's `lume`/`lume`). Ignored when
+    /// `private_key` is set. Handed to `ssh` through a private `SSH_ASKPASS`
+    /// helper ([`Askpass`]), never on its command line or in its environment,
+    /// and with no ssh config read (`-F /dev/null`).
+    password: Option<String>,
     pub connect_timeout: Duration,
 }
 
@@ -214,25 +214,28 @@ impl SshExec {
         self
     }
 
-    /// Log in with `password` ([`SshExec::password`]).
-    pub fn password(mut self, password: impl Into<String>) -> Self {
+    /// Log in with `password` (crate-internal so the public API does not
+    /// enable password authentication without host-key verification against
+    /// arbitrary hosts).
+    pub(crate) fn password(mut self, password: impl Into<String>) -> Self {
         self.password = Some(password.into());
         self
     }
 
     /// The password this login uses: none when a key is set.
-    fn login_password(&self) -> Option<&str> {
+    pub(crate) fn login_password(&self) -> Option<&str> {
         match self.private_key {
             Some(_) => None,
             None => self.password.as_deref(),
         }
     }
 
-    /// Build from an [`crate::SshEndpoint`].
+    /// Build from an [`crate::SshEndpoint`] (key/agent auth only; endpoint
+    /// passwords are not copied so the public API never sends a password with
+    /// `StrictHostKeyChecking=no`).
     pub fn from_endpoint(ep: &crate::types::SshEndpoint) -> Self {
         let mut s = Self::new(ep.host.clone(), ep.port, ep.user.clone());
         s.private_key = ep.private_key.clone();
-        s.password = ep.password.clone();
         s
     }
 
@@ -245,6 +248,8 @@ impl SshExec {
             "StrictHostKeyChecking=no".into(),
             "-o".into(),
             "UserKnownHostsFile=/dev/null".into(),
+            "-o".into(),
+            "GlobalKnownHostsFile=/dev/null".into(),
             "-o".into(),
             "LogLevel=ERROR".into(),
             "-o".into(),
@@ -268,10 +273,18 @@ impl SshExec {
             for o in [
                 "BatchMode=no",
                 "PubkeyAuthentication=no",
+                "GSSAPIAuthentication=no",
+                "HostbasedAuthentication=no",
                 "PasswordAuthentication=yes",
                 "KbdInteractiveAuthentication=yes",
                 "PreferredAuthentications=password,keyboard-interactive",
                 "NumberOfPasswordPrompts=1",
+                "UpdateHostKeys=no",
+                "RequestTTY=no",
+                "ForwardAgent=no",
+                "ForwardX11=no",
+                "ClearAllForwardings=yes",
+                "PermitLocalCommand=no",
                 "ControlMaster=no",
                 "ControlPath=none",
             ] {
@@ -288,6 +301,7 @@ impl SshExec {
             args.push("-i".into());
             args.push(k.display().to_string());
         }
+        args.push("--".into());
         args.push(format!("{}@{}", self.user, self.host));
         args
     }
@@ -318,7 +332,6 @@ impl SshExec {
 impl SshExec {
     pub(crate) fn argv(&self, req: &ExecRequest) -> Vec<String> {
         let mut argv = self.ssh_args();
-        argv.push("--".into());
         argv.push(format!("/bin/sh -c {}", shell_quote(&remote_script(req))));
         argv
     }
@@ -366,48 +379,56 @@ impl GuestExec for SshExec {
 /// process killed before `ssh` reached the prompt (sshd still booting) can
 /// leave one behind.
 struct Askpass {
+    #[cfg(unix)]
     dir: tempfile::TempDir,
 }
 
 impl Askpass {
+    #[cfg(unix)]
     const SCRIPT: &'static str = "askpass";
 
     fn new(password: &str) -> Result<Self> {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("cua-askpass-");
-        // A directory defaults to 0o777 less the umask (usually 0o755).
+        if password.contains(['\0', '\r', '\n']) {
+            return Err(VmmError::invalid(
+                "SSH password must not contain NUL, CR, or LF characters",
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            Err(VmmError::Unsupported {
+                backend: "ssh",
+                op: "password login on this platform",
+            })
+        }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
+            use std::io::Write as _;
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("cua-askpass-");
+            // A directory defaults to 0o777 less the umask (usually 0o755).
             builder.permissions(std::fs::Permissions::from_mode(0o700));
+            let dir = builder.tempdir()?;
+            // `/bin/rm` by path: `ssh` may run the helper with a bare PATH.
+            let script = format!(
+                "#!/bin/sh\n/bin/rm -f -- \"$0\"\nprintf '%s\\n' {}\n",
+                shell_quote(password)
+            );
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create_new(true).mode(0o700);
+            let path = dir.path().join(Self::SCRIPT);
+            let mut file = open.open(&path)?;
+            file.write_all(script.as_bytes())?;
+            // `mode` above is masked by the umask; ssh needs the execute bit.
+            // Set permissions on the open handle rather than by path.
+            file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+            Ok(Self { dir })
         }
-        let dir = builder.tempdir()?;
-        // `/bin/rm` by path: `ssh` may run the helper with a bare PATH.
-        let script = format!(
-            "#!/bin/sh\n/bin/rm -f -- \"$0\"\nprintf '%s\\n' {}\n",
-            shell_quote(password)
-        );
-        let mut open = std::fs::OpenOptions::new();
-        open.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            open.mode(0o700);
-        }
-        use std::io::Write as _;
-        let path = dir.path().join(Self::SCRIPT);
-        open.open(&path)?.write_all(script.as_bytes())?;
-        // `mode` above is masked by the umask; ssh needs the execute bit.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(Self { dir })
     }
 
     /// What `ssh` needs to use the helper. `force` (OpenSSH 8.4+) asks it
     /// even without a display and with a terminal attached.
+    #[cfg(unix)]
     fn env(&self) -> Vec<(String, String)> {
         vec![
             (
@@ -416,6 +437,11 @@ impl Askpass {
             ),
             ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
         ]
+    }
+
+    #[cfg(not(unix))]
+    fn env(&self) -> Vec<(String, String)> {
+        unreachable!("Askpass::new is unsupported on non-Unix platforms")
     }
 }
 
@@ -631,7 +657,8 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["-p", "2222"]));
         assert!(a.windows(2).any(|w| w == ["-i", "/tmp/k"]));
         assert!(a.contains(&"StrictHostKeyChecking=no".to_string()));
-        assert_eq!(a.last().unwrap(), "debian@127.0.0.1");
+        assert!(a.contains(&"GlobalKnownHostsFile=/dev/null".to_string()));
+        assert_eq!(&a[a.len() - 2..], ["--", "debian@127.0.0.1"]);
         assert!(a.contains(&"BatchMode=yes".to_string()));
         // A key login keeps the user's ssh config (agent, jump hosts).
         assert!(!a.contains(&"-F".to_string()), "{a:?}");
@@ -644,12 +671,22 @@ mod tests {
             .ssh_args();
         assert!(!a.contains(&"BatchMode=yes".to_string()));
         for o in [
+            "GlobalKnownHostsFile=/dev/null",
             "BatchMode=no",
             "PubkeyAuthentication=no",
+            "GSSAPIAuthentication=no",
+            "HostbasedAuthentication=no",
             // Over a config that turns password logins off for every host.
             "PasswordAuthentication=yes",
             "KbdInteractiveAuthentication=yes",
             "NumberOfPasswordPrompts=1",
+            "UpdateHostKeys=no",
+            "RequestTTY=no",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "ClearAllForwardings=yes",
+            "PermitLocalCommand=no",
+            "ControlMaster=no",
             "ControlPath=none",
         ] {
             assert!(a.contains(&o.to_string()), "{o} missing from {a:?}");
@@ -657,7 +694,7 @@ mod tests {
         // The user's ssh config is never read for a password login.
         assert!(a.windows(2).any(|w| w == ["-F", "/dev/null"]), "{a:?}");
         assert!(!a.iter().any(|x| x.contains("s3cret-pw")), "{a:?}");
-        assert_eq!(a.last().unwrap(), "lume@127.0.0.1");
+        assert_eq!(&a[a.len() - 2..], ["--", "lume@127.0.0.1"]);
         // A key wins over a password: the login stays non-interactive.
         let s = SshExec::new("127.0.0.1", 2222, "debian")
             .key("/tmp/k")
@@ -670,6 +707,45 @@ mod tests {
             debug.contains("<redacted>") && !debug.contains("\"pw\""),
             "{debug}"
         );
+    }
+
+    #[test]
+    fn from_endpoint_stays_key_only() {
+        let ep = crate::types::SshEndpoint {
+            host: "192.0.2.10".into(),
+            port: 22,
+            user: "lume".into(),
+            private_key: None,
+            password: Some("s3cret-pw".into()),
+        };
+        let s = SshExec::from_endpoint(&ep);
+        assert!(s.login_password().is_none());
+        assert!(s.ssh_args().contains(&"BatchMode=yes".to_string()));
+    }
+
+    #[test]
+    fn ssh_argv_puts_double_dash_before_destination() {
+        let s = SshExec::new("-oProxyCommand=evil", 22, "-lroot");
+        let argv = s.argv(&ExecRequest::sh("true"));
+        let tail = &argv[argv.len() - 3..];
+        assert_eq!(
+            tail,
+            ["--", "-lroot@-oProxyCommand=evil", "/bin/sh -c 'true'"],
+            "{argv:?}"
+        );
+        assert_eq!(argv.iter().filter(|a| a.as_str() == "--").count(), 1);
+    }
+
+    #[test]
+    fn askpass_rejects_control_characters() {
+        for bad in ["secret\0pw", "secret\rpw", "secret\npw", "\r\n"] {
+            let err = match Askpass::new(bad) {
+                Ok(_) => panic!("expected Askpass::new to reject {bad:?}"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, VmmError::Invalid(_)), "{bad:?}: {err}");
+            assert!(!err.to_string().contains("secret"), "{err}");
+        }
     }
 
     #[cfg(unix)]
@@ -702,6 +778,7 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_extra_environment_reaches_the_program() {
         let env = [("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string())];

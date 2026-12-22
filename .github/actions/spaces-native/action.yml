@@ -70,15 +70,13 @@ runs:
         packages: build-essential cmake pkg-config libssl-dev
     # Dependencies and build products of a cold build (a source change).
     - if: steps.cache.outputs.cache-hit != 'true'
+      id: rust-cache
       uses: ./.github/actions/rust-cache
       with:
         workspaces: libs/cua -> target
         shared-key: spaces-native-${{ inputs.label }}
-        # The Actions cache limit is 50 GB (raised from 10 GB on 23 Oct 2026) and
-        # evicts oldest-first. PR merge refs cannot restore main's entries, so
-        # only the default branch saves the GB-sized dependency cache.
         save-if: ${{ github.ref == 'refs/heads/main' }}
-        cache-on-failure: true
+        save-always: "true"
     - if: steps.cache.outputs.cache-hit != 'true'
       uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
       with:
@@ -113,3 +111,14 @@ runs:
         GH_TOKEN: ${{ github.token }}
         LABEL: ${{ inputs.label }}
       run: .github/scripts/fetch_static_spacesd.sh "${CUA_RELEASE_REPOSITORY:-$GITHUB_REPOSITORY}" "$LABEL" "apps/cua-spaces-desktop/native/$LABEL"
+    # A nested actions/cache post step loses the inner action's path.
+    # Save a successful build explicitly, and skip the uncached fallback
+    # when sccache could not start (no SCCACHE_DIR).
+    - name: Save the Rust compile cache
+      if: steps.rust-cache.outputs.save == 'true' && env.SCCACHE_DIR != ''
+      continue-on-error: true
+      uses: ./.github/actions/rust-cache-save
+      with:
+        key: ${{ steps.rust-cache.outputs.key }}
+        dir: ${{ steps.rust-cache.outputs.dir }}
+        exact-hit: ${{ steps.rust-cache.outputs.exact-hit }}

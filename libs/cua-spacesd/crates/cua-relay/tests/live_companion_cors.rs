@@ -883,8 +883,15 @@ async fn cors_disabled_by_default_and_host_mode_preflight_works() {
 
 #[test]
 fn cli_rejects_wildcard_cors_origins() {
-    let out = Command::new(env!("CARGO_BIN_EXE_cua-relay"))
-        .env_clear()
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cua-relay"));
+    cmd.env_clear();
+    // Windows Winsock initialization inside #[tokio::main] requires SystemRoot
+    // (otherwise WSAStartup fails with WSAEPROVIDERFAILEDINIT / OS error 10106).
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("SYSTEMROOT")) {
+        cmd.env("SystemRoot", root);
+    }
+    let out = cmd
         .args(["--listen", "127.0.0.1:0"])
         .env("CUA_RELAY_TOKENS", "dummy-token")
         .env("CUA_RELAY_CORS_ORIGINS", "https://live.cua.ai,*")

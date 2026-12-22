@@ -190,10 +190,6 @@ impl Planned {
 }
 
 impl Admitted {
-    pub(crate) fn setup() -> Self {
-        Planned::new(Gesture::Setup, DeliveryMode::Foreground).admit()
-    }
-
     pub(crate) fn delivery(self) -> DeliveryMode {
         match self.admission {
             Admission::Background => self.requested,
@@ -294,6 +290,64 @@ impl Admitted {
         let permit = self.permit()?;
         with_x11_foreground(&permit, id, options, body)
     }
+}
+
+/// Browser setup holds one foreground loan while reading back the native UI.
+/// Only this closed set of gestures is available to the setup flow. The
+/// clipboard is never part of the transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupInput<'a> {
+    Ctrl(&'static str),
+    Enter,
+    Text(&'a str),
+    Click(i32, i32),
+}
+
+pub(crate) fn with_setup_input<T>(
+    pid: u32,
+    id: u64,
+    body: impl FnOnce(&dyn Fn(SetupInput<'_>) -> Result<()>) -> Result<T>,
+) -> Result<T> {
+    use SetupInput::*;
+    let plan = Planned::new(Gesture::Setup, DeliveryMode::Foreground).admit();
+    let permit = plan.permit()?;
+    crate::security_prompt::refuse_active_prompt()?;
+    plan.foreground(pid, id, || {
+        let approved = crate::inventory::exact(pid, id)?;
+        body(&|gesture| {
+            permit.check()?;
+            crate::security_prompt::refuse_active_prompt()?;
+            let live = approved.refresh()?;
+            if plan.is_native() {
+                anyhow::ensure!(live.has_focus()?, "browser setup lost keyboard focus");
+                match gesture {
+                    Ctrl(key) => crate::wayland::hotkey_focused(&["ctrl".into(), key.into()]),
+                    Enter => crate::wayland::press_key_focused("enter"),
+                    Text(text) => crate::wayland::type_text_focused(text),
+                    Click(x, y) => crate::wayland::click_focused(
+                        crate::layout::space::Aimed::element(pid, id, x, y)?,
+                        1,
+                        1,
+                    ),
+                }
+                .map(drop)
+            } else {
+                anyhow::ensure!(
+                    crate::x11::focused_window_among(&[id]) == Some(id),
+                    "browser setup lost keyboard focus"
+                );
+                Prepared::new(ActionTransport::LinuxXTest, || match gesture {
+                    Ctrl(key) => crate::input::send_key_xtest(key, &["ctrl"]),
+                    Enter => crate::input::send_key_xtest("enter", &[]),
+                    Text(text) => crate::input::send_type_text_xtest(text),
+                    Click(x, y) => crate::input::send_click_xtest_desktop(x, y, 1, 1),
+                })
+                .dispatch()?
+                .finish()
+                .map(drop)
+            }
+        })
+    })
 }
 
 /// Only preparation may return Outcome::NotApplicable. There is no retry

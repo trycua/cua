@@ -15,8 +15,7 @@ use cua_driver_core::browser::{
 };
 
 use crate::atspi::AtspiNode;
-use crate::interaction::Admitted;
-use crate::routes::LinuxPointer as _;
+use crate::interaction::{with_setup_input, SetupInput};
 
 fn field_equals(node: &AtspiNode, expected: &str) -> bool {
     [
@@ -140,14 +139,7 @@ fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
 }
 
 fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
-    Admitted::setup().foreground(pid, window_id, || {
-        crate::security_prompt::refuse_active_prompt()?;
-        if crate::session::is_wayland() {
-            crate::wayland::hotkey_focused(&["ctrl".to_owned(), "w".to_owned()]).map(drop)
-        } else {
-            crate::input::send_key_xtest("w", &["ctrl"])
-        }
-    })
+    with_setup_input(pid, window_id, |send| send(SetupInput::Ctrl("w")))
 }
 
 /// The exact address-and-search field of the approved window, or `None` while
@@ -180,168 +172,54 @@ fn omnibox_holds_setup_url(node: &AtspiNode, descriptor: &BrowserSetupDescriptor
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(descriptor.setup_url))
 }
 
-/// One input that puts the setup address in the focused omnibox.
-#[derive(Debug, PartialEq)]
-enum AddressInput<'a> {
-    /// `ctrl` plus a single letter, which carries no layout dependency.
-    Ctrl(&'static str),
-    /// Text typed on niri's own keymap.
-    Text(&'a str),
-}
-
-/// Replace the focused address field's contents with `url`, sending the
-/// inputs through `send` in one foreground transaction.
-///
-/// Chromium's AT-SPI bridge does not honour EditableText writes on the
-/// omnibox, so the accessibility set-value that macOS (`AXValue`) and
-/// Windows (`ValuePattern::SetValue`) rely on has no working counterpart
-/// here. Elsewhere the URL is pasted: the exact string arrives in one
-/// operation, with no per-keysym synthesis to be mistranslated by the active
-/// layout or dropped by a virtual-keyboard seat, and the clipboard's previous
-/// text is put back. That restore keeps only text, so on niri, whose
-/// keyboard types any character on its own keymap, the URL is typed and the
-/// user's clipboard is never read or written.
+/// Type the fixed address directly, then require the complete value in
+/// the focused native address field before pressing Enter. A dropped colon
+/// or slash must never turn an internal address into a web search.
 fn enter_setup_url(
-    url: &str,
-    niri: bool,
-    clipboard: &dyn cua_driver_core::clipboard::ClipboardBackend,
-    mut send: impl FnMut(&[AddressInput<'_>]) -> anyhow::Result<()>,
+    descriptor: &BrowserSetupDescriptor,
+    send: &dyn Fn(SetupInput<'_>) -> anyhow::Result<()>,
+    mut await_field: impl FnMut(bool) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    if niri {
-        return send(&[AddressInput::Ctrl("a"), AddressInput::Text(url)]);
-    }
-    let restore = clipboard.read_text().ok().flatten();
-    clipboard
-        .write_text(url.to_owned())
-        .map_err(|error| anyhow::anyhow!("could not stage the fixed setup URL: {error}"))?;
-    let paste = send(&[AddressInput::Ctrl("a"), AddressInput::Ctrl("v")]);
-    // The user's clipboard is theirs; put it back whether or not the paste took.
-    std::thread::sleep(Duration::from_millis(120));
-    if let Some(previous) = restore {
-        let _ = clipboard.write_text(previous);
-    }
-    paste
+    send(SetupInput::Ctrl("t"))?;
+    std::thread::sleep(Duration::from_millis(100));
+    send(SetupInput::Ctrl("l"))?;
+    await_field(false)?;
+    send(SetupInput::Ctrl("a"))?;
+    std::thread::sleep(Duration::from_millis(60));
+    send(SetupInput::Text(descriptor.setup_url))?;
+    await_field(true)?;
+    send(SetupInput::Enter)
 }
 
-/// Navigate the approved window to its fixed setup page.
-///
-/// This mirrors the macOS and Windows adapters rather than synthesizing the URL
-/// keystroke by keystroke: write the whole URL into the address field through
-/// the accessibility API, read it back to prove it landed, and only then commit
-/// with a single Enter. `set_text_contents` is the AT-SPI counterpart of UIA's
-/// `ValuePattern::SetValue` and AppKit's `AXValue`.
-///
-/// Per-character synthesis was the wrong primitive here. XTEST keysym lookup is
-/// keyboard-layout dependent and wlroots virtual-keyboard seats drop
-/// punctuation, so `chrome://inspect` could arrive as `inspect` — which the
-/// omnibox treats as a search term, silently navigating to a search-engine
-/// results page. Nothing downstream could tell that apart from a slow-loading
-/// setup page, so the flow reported a readiness timeout while leaving the user
-/// on someone else's website. Writing the value whole removes the layout
-/// dependency, and the read-back turns any residual mangling into an immediate,
-/// accurate refusal.
 fn trusted_setup_navigation(
     pid: u32,
     window_id: u64,
     descriptor: &BrowserSetupDescriptor,
-    clipboard: &dyn cua_driver_core::clipboard::ClipboardBackend,
 ) -> anyhow::Result<()> {
-    let wayland = crate::session::is_wayland();
-    crate::security_prompt::refuse_active_prompt()?;
-
-    // A fresh tab, so the setup page never displaces a page the user was on.
-    // `ctrl+l` then focuses the address field. Both are single letters, so
-    // neither depends on the keyboard layout the way punctuation does.
-    let focus_omnibox = || -> anyhow::Result<()> {
-        Admitted::setup().foreground(pid, window_id, || {
-            crate::security_prompt::refuse_active_prompt()?;
-            if wayland {
-                crate::wayland::hotkey_focused(&["ctrl".to_owned(), "l".to_owned()]).map(drop)
-            } else {
-                crate::input::send_key_xtest("l", &["ctrl"])
+    with_setup_input(pid, window_id, |send| {
+        enter_setup_url(descriptor, send, |verify| {
+            let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
+            loop {
+                let tree = window_scoped_tree(pid, window_id)
+                    .map_err(|error| anyhow::anyhow!(error.message))?;
+                if exact_omnibox(&tree.nodes, descriptor)
+                    .map_err(|error| anyhow::anyhow!(error.message))?
+                    .is_some_and(|field| {
+                        field.focused == Some(true)
+                            && (!verify || omnibox_holds_setup_url(field, descriptor))
+                    })
+                {
+                    return Ok(());
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "could not verify the focused {} address field before navigation",
+                    descriptor.product_name
+                );
+                std::thread::sleep(Duration::from_millis(100));
             }
         })
-    };
-
-    Admitted::setup().foreground(pid, window_id, || {
-        crate::security_prompt::refuse_active_prompt()?;
-        if wayland {
-            crate::wayland::hotkey_focused(&["ctrl".to_owned(), "t".to_owned()]).map(drop)
-        } else {
-            crate::input::send_key_xtest("t", &["ctrl"])
-        }
     })?;
-    std::thread::sleep(Duration::from_millis(100));
-    focus_omnibox()?;
-
-    // Wait for the new tab to publish its address field before writing to it.
-    let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
-    loop {
-        let tree =
-            window_scoped_tree(pid, window_id).map_err(|error| anyhow::anyhow!(error.message))?;
-        if exact_omnibox(&tree.nodes, descriptor)
-            .map_err(|error| anyhow::anyhow!(error.message))?
-            .is_some()
-        {
-            break;
-        }
-        if Instant::now() >= deadline {
-            anyhow::bail!(
-                "the approved {} window never exposed an exact address-and-search field",
-                descriptor.product_name
-            );
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-
-    crate::security_prompt::refuse_active_prompt()?;
-    enter_setup_url(
-        descriptor.setup_url,
-        wayland && crate::session::native_is(crate::session::Compositor::Niri),
-        clipboard,
-        |inputs| {
-            Admitted::setup().foreground(pid, window_id, || {
-                for (index, input) in inputs.iter().enumerate() {
-                    if index > 0 {
-                        std::thread::sleep(Duration::from_millis(60));
-                    }
-                    crate::security_prompt::refuse_active_prompt()?;
-                    match (input, wayland) {
-                        (AddressInput::Ctrl(key), true) => {
-                            crate::wayland::hotkey_focused(&["ctrl".to_owned(), (*key).to_owned()])
-                                .map(drop)?
-                        }
-                        (AddressInput::Ctrl(key), false) => {
-                            crate::input::send_key_xtest(key, &["ctrl"])?
-                        }
-                        (AddressInput::Text(text), _) => {
-                            crate::wayland::type_text_focused(text).map(drop)?
-                        }
-                    }
-                }
-                Ok(())
-            })
-        },
-    )?;
-
-    // Commit. Enter is the one synthesized keystroke left, and it carries no
-    // layout dependency.
-    Admitted::setup().foreground(pid, window_id, || {
-        crate::security_prompt::refuse_active_prompt()?;
-        if wayland {
-            crate::wayland::hotkey_focused(&["enter".to_owned()]).map(drop)
-        } else {
-            crate::input::send_key_xtest("enter", &[])
-        }
-    })?;
-
-    // Verify the destination, not the input. Chromium exposes no readable text
-    // on its omnibox over AT-SPI — no Value interface and no Text content even
-    // while the field holds a URL — so the read-back that the Windows and macOS
-    // adapters perform against the address field has no counterpart here.
-    // Proving the tab actually arrived at the fixed setup page is the stronger
-    // check anyway: it fails for a mistyped URL, a hijacked search, and a
-    // redirect alike, and it names what was reached instead of timing out.
     let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
     loop {
         let tree =
@@ -367,9 +245,7 @@ fn trusted_setup_navigation(
                 .and_then(|node| node.name.clone())
                 .unwrap_or_else(|| "no document".to_owned());
             anyhow::bail!(
-                "the approved {} window did not reach its fixed setup page; it is showing {:?}. \
-                 The address field is written through the clipboard, so this means the browser \
-                 rejected or redirected the URL rather than that a keystroke was dropped",
+                "the approved {} window did not reach its fixed setup page and is showing {:?}",
                 descriptor.product_name,
                 landed
             );
@@ -558,7 +434,6 @@ fn open_setup_page(
     pid: u32,
     window_id: u64,
     descriptor: &'static BrowserSetupDescriptor,
-    clipboard: &dyn cua_driver_core::clipboard::ClipboardBackend,
 ) -> Result<SetupUiHandle, BrowserRefusal> {
     let handle = SetupUiHandle {
         pid,
@@ -573,7 +448,7 @@ fn open_setup_page(
         foregrounded_window: true,
         injected_global_input: true,
     };
-    if let Err(error) = trusted_setup_navigation(pid, window_id, descriptor, clipboard) {
+    if let Err(error) = trusted_setup_navigation(pid, window_id, descriptor) {
         return Err(handle.abort(BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
@@ -608,12 +483,7 @@ fn set_remote_debugging(
             injected_global_input: false,
         }
     } else {
-        open_setup_page(
-            pid,
-            window_id,
-            descriptor,
-            &crate::clipboard::LinuxClipboard::new(),
-        )?
+        open_setup_page(pid, window_id, descriptor)?
     };
 
     let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
@@ -653,11 +523,10 @@ fn set_remote_debugging(
                     handle.trusted_checkbox_fallback_attempted = true;
                     handle.foregrounded_window = true;
                     let trusted_navigation = handle.trusted_setup_navigation;
-                    let clicked = Admitted::setup().foreground(pid, window_id,
-                        || {
-                            std::thread::sleep(Duration::from_millis(60));
-                            let tree = crate::atspi::walk_tree(pid, window_id, None);
-                            let checkbox = exact_setup_checkbox(
+                    let clicked = with_setup_input(pid, window_id, |send| {
+                        std::thread::sleep(Duration::from_millis(60));
+                        let tree = crate::atspi::walk_tree(pid, window_id, None);
+                        let checkbox = exact_setup_checkbox(
                             &tree.nodes,
                             descriptor,
                             trusted_navigation,
@@ -668,18 +537,18 @@ fn set_remote_debugging(
                                 "the exact Microsoft Edge remote-debugging checkbox became stale before the trusted click"
                             )
                         })?;
-                            if checkbox.checked == Some(desired_enabled) {
-                                return Ok(false);
-                            }
-                            if checkbox.checked != Some(!desired_enabled) {
-                                anyhow::bail!(
+                        if checkbox.checked == Some(desired_enabled) {
+                            return Ok(false);
+                        }
+                        if checkbox.checked != Some(!desired_enabled) {
+                            anyhow::bail!(
                                 "the exact Microsoft Edge remote-debugging checkbox had an unknown state before the trusted click"
                             );
-                            }
-                            let index = checkbox.element_index.expect("actionable checkbox index");
-                            // The frame this walk recorded for the checkbox, not a
-                            // lookup of its index in another snapshot.
-                            let (x, y, width, height) = tree
+                        }
+                        let index = checkbox.element_index.expect("actionable checkbox index");
+                        // The frame this walk recorded for the checkbox, not a
+                        // lookup of its index in another snapshot.
+                        let (x, y, width, height) = tree
                                 .bounds
                                 .iter()
                                 .find(|(bounded, ..)| *bounded == index)
@@ -689,27 +558,22 @@ fn set_remote_debugging(
                                         "the exact Microsoft Edge remote-debugging checkbox had no screen bounds"
                                     )
                                 })?;
-                            if width <= 1 || height <= 1 {
-                                anyhow::bail!(
+                        if width <= 1 || height <= 1 {
+                            anyhow::bail!(
                                 "the exact Microsoft Edge remote-debugging checkbox had empty screen bounds"
                             );
-                            }
-                            let center_x = x
-                                .checked_add(i32::try_from(width / 2)?)
-                                .ok_or_else(|| anyhow::anyhow!("checkbox center x overflowed"))?;
-                            let center_y = y
-                                .checked_add(i32::try_from(height / 2)?)
-                                .ok_or_else(|| anyhow::anyhow!("checkbox center y overflowed"))?;
-                            // AT-SPI screen bounds are logical. The desktop route
-                            // consumes a point relative to the visible frame.
-                            let layout = crate::layout::LayoutSnapshot::current()?;
-                            let at = layout.frame.from_layout(center_x, center_y);
-                            layout.input_layout(at.0, at.1)?;
-                            crate::security_prompt::refuse_active_prompt()?;
-                            crate::routes::routes().click_desktop(&layout, at, 1, 1, &[])?;
-                            Ok(true)
-                        },
-                    );
+                        }
+                        let center_x = x
+                            .checked_add(i32::try_from(width / 2)?)
+                            .ok_or_else(|| anyhow::anyhow!("checkbox center x overflowed"))?;
+                        let center_y = y
+                            .checked_add(i32::try_from(height / 2)?)
+                            .ok_or_else(|| anyhow::anyhow!("checkbox center y overflowed"))?;
+                        // AT-SPI screen bounds are logical. The desktop route
+                        // consumes a point relative to the visible frame.
+                        send(SetupInput::Click(center_x, center_y))?;
+                        Ok(true)
+                    });
                     match clicked {
                         Ok(injected) => handle.injected_global_input |= injected,
                         Err(error) => {
@@ -855,80 +719,40 @@ mod tests {
         );
     }
 
-    /// Counts every clipboard call.
-    #[derive(Default)]
-    struct WatchedClipboard {
-        calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl WatchedClipboard {
-        fn called(&self) -> usize {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
-        }
-    }
-
-    impl cua_driver_core::clipboard::ClipboardBackend for WatchedClipboard {
-        fn available_formats(&self) -> Result<Vec<String>, String> {
-            self.called();
-            Ok(vec!["image/png".to_owned()])
-        }
-        fn read_text(&self) -> Result<Option<String>, String> {
-            self.called();
-            Ok(None)
-        }
-        fn write_text(&self, _: String) -> Result<(), String> {
-            self.called();
-            Ok(())
-        }
-        fn write_image(&self, _: &str) -> Result<(), String> {
-            self.called();
-            Ok(())
-        }
-        fn write_file_url(&self, _: &str) -> Result<(), String> {
-            self.called();
-            Ok(())
-        }
-    }
-
     #[test]
-    fn niri_types_the_setup_url_without_touching_the_clipboard() {
-        let clipboard = WatchedClipboard::default();
-        let mut sent = Vec::new();
-        enter_setup_url(descriptor().setup_url, true, &clipboard, |inputs| {
-            sent.push(format!("{inputs:?}"));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(clipboard.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(
-            sent,
-            vec![format!(
-                "{:?}",
-                [
-                    AddressInput::Ctrl("a"),
-                    AddressInput::Text(descriptor().setup_url)
-                ]
-            )]
-        );
-    }
-
-    #[test]
-    fn other_sessions_paste_the_setup_url() {
-        let clipboard = WatchedClipboard::default();
-        let mut sent = Vec::new();
-        enter_setup_url(descriptor().setup_url, false, &clipboard, |inputs| {
-            sent.push(format!("{inputs:?}"));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            sent,
-            vec![format!(
-                "{:?}",
-                [AddressInput::Ctrl("a"), AddressInput::Ctrl("v")]
-            )]
-        );
-        assert!(clipboard.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    fn setup_never_submits_an_unverified_address() {
+        for approved in [false, true] {
+            let sent = std::cell::RefCell::new(Vec::new());
+            let result = enter_setup_url(
+                descriptor(),
+                &|event| {
+                    sent.borrow_mut().push(format!("{event:?}"));
+                    Ok(())
+                },
+                |verify| {
+                    anyhow::ensure!(!verify || approved, "partial address");
+                    Ok(())
+                },
+            );
+            let sent = sent.into_inner();
+            assert_eq!(result.is_ok(), approved);
+            let mut expected = vec![
+                SetupInput::Ctrl("t"),
+                SetupInput::Ctrl("l"),
+                SetupInput::Ctrl("a"),
+                SetupInput::Text(descriptor().setup_url),
+            ];
+            if approved {
+                expected.push(SetupInput::Enter);
+            }
+            assert_eq!(
+                sent,
+                expected
+                    .iter()
+                    .map(|event| format!("{event:?}"))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     /// The setup page as Chromium 156 exposed it under a German UI: the

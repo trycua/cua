@@ -11,7 +11,7 @@ use cua_driver_core::browser::{
 };
 
 use crate::atspi::AtspiNode;
-use crate::interaction::Admitted;
+use crate::interaction::{with_setup_input, SetupInput};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConsentButtonCandidate {
@@ -366,7 +366,7 @@ fn exact_button_center(
 }
 
 fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
-    Admitted::setup().foreground(pid, window_id, || {
+    with_setup_input(pid, window_id, |send| {
         let tree = crate::atspi::walk_tree(pid, window_id, None);
         let index = exact_allow_button(&tree.nodes, &tree.bounds)
             .map_err(|error| anyhow::anyhow!(error.message))?
@@ -374,17 +374,7 @@ fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
                 anyhow::anyhow!("the exact Chromium remote-debugging consent action became stale")
             })?;
         let (center_x, center_y) = exact_button_center(&tree.bounds, index)?;
-        crate::security_prompt::refuse_active_prompt()?;
-        if crate::session::is_wayland() {
-            crate::wayland::click_focused(
-                crate::layout::space::Aimed::element(pid, window_id, center_x, center_y)?,
-                1,
-                1,
-            )
-            .map(drop)
-        } else {
-            crate::input::send_click_xtest_desktop(center_x, center_y, 1, 1)
-        }
+        send(SetupInput::Click(center_x, center_y))
     })
 }
 

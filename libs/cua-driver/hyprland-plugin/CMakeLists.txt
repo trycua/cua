@@ -86,9 +86,17 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/foreground_modifiers_test.py)
     set_tests_properties(cua_hyprland_foreground_modifiers_test PROPERTIES
         ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    add_test(NAME cua_hyprland_foreground_constraint_test
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/foreground_constraint_test.py)
+    set_tests_properties(cua_hyprland_foreground_constraint_test PROPERTIES
+        ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
     add_test(NAME cua_hyprland_agent_key_repeat_test
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_key_repeat_test.py)
     set_tests_properties(cua_hyprland_agent_key_repeat_test PROPERTIES
+        ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+    add_test(NAME cua_hyprland_xwayland_inert_seat_test
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/xwayland_inert_seat_test.py)
+    set_tests_properties(cua_hyprland_xwayland_inert_seat_test PROPERTIES
         ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
 
     add_executable(cua_hyprland_passive_pointer_target_test tests/passive_pointer_target_test.cpp)
@@ -293,11 +301,25 @@ if(CUA_HYPRLAND_BUILD_PLUGIN)
             message(FATAL_ERROR
                 "Hyprland ${HYPRLAND_VERSION} headers expose no supported window input API")
         endif()
+        cua_detect_hyprland_xwayland_api(cua_hyprland_xwayland_namespace_api
+            "${HYPRLAND_INCLUDE_DIRS}" "${HYPRLAND_CFLAGS_OTHER}")
+        if(cua_hyprland_xwayland_namespace_api STREQUAL "1")
+            message(STATUS "Using Hyprland namespaced XWayland API")
+        elseif(cua_hyprland_xwayland_namespace_api STREQUAL "0")
+            message(STATUS "Using Hyprland global XWayland API")
+        elseif(cua_hyprland_xwayland_namespace_api STREQUAL "disabled")
+            message(STATUS "Building without Hyprland XWayland support (NO_XWAYLAND)")
+            set(cua_hyprland_xwayland_namespace_api 0)
+        else()
+            message(FATAL_ERROR
+                "Hyprland ${HYPRLAND_VERSION} headers expose no supported XWayland API")
+        endif()
         target_sources(cua_hyprland_plugin PRIVATE src/input_experiment.cpp src/user_seat_guard.cpp
             src/ime_popup_guard.cpp)
         target_compile_definitions(cua_hyprland_plugin PRIVATE
             CUA_HYPRLAND_MANAGER_NAMESPACE_API=${cua_hyprland_manager_namespace_api}
-            CUA_HYPRLAND_WINDOW_BACKEND_API=${cua_hyprland_window_backend_api})
+            CUA_HYPRLAND_WINDOW_BACKEND_API=${cua_hyprland_window_backend_api}
+            CUA_HYPRLAND_XWAYLAND_NAMESPACE_API=${cua_hyprland_xwayland_namespace_api})
     endif()
     if(CUA_HYPRLAND_INPUT)
         target_compile_definitions(cua_hyprland_plugin PRIVATE CUA_HYPRLAND_INPUT=1)

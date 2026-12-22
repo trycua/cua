@@ -544,9 +544,17 @@ impl Tool for HotkeyTool {
                             )?;
                             Ok(())
                         }
-                        // background (default): auth-envelope post to the pid, no
-                        // raise — even when window_id was supplied for targeting.
-                        (false, false, _, Some(ptr)) => {
+                        // background (default): auth-envelope post to the pid (or the
+                        // Open/Save panel service hosting a focused sheet), no raise —
+                        // even when window_id was supplied for targeting.
+                        (false, false, Some(wid), Some(ptr)) => {
+                            focus_hotkey_element(pid, ptr)?;
+                            super::press_key::press_background_key(pid, wid, &key, &m)
+                        }
+                        (false, _, Some(wid), _) => {
+                            super::press_key::press_background_key(pid, wid, &key, &m)
+                        }
+                        (false, false, None, Some(ptr)) => {
                             focus_hotkey_element(pid, ptr)?;
                             crate::input::keyboard::hotkey(pid, &key, &m)
                         }

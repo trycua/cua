@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import NIOConcurrencyHelpers
 
 enum RemoteDesktopCopyError: Error, LocalizedError {
     case noFilesSelected
@@ -140,6 +141,97 @@ final class CopyProcessController: @unchecked Sendable {
     }
 }
 
+private final class CommandTimeoutController: @unchecked Sendable {
+    private let lock = NSLock()
+    private let process: Process
+    private let killGracePeriod: TimeInterval
+    private var timeoutWorkItem: DispatchWorkItem?
+    private var killWorkItem: DispatchWorkItem?
+    private var finished = false
+    private var didTimeOut = false
+
+    init(process: Process, killGracePeriod: TimeInterval) {
+        self.process = process
+        self.killGracePeriod = killGracePeriod
+    }
+
+    func start(timeout: TimeInterval) {
+        guard timeout > 0 && timeout.isFinite else { return }
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.handleTimeout()
+        }
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = workItem
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+            deadline: .now() + timeout,
+            execute: workItem
+        )
+    }
+
+    @discardableResult
+    func finish() -> Bool {
+        lock.lock()
+        finished = true
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        killWorkItem?.cancel()
+        killWorkItem = nil
+        let timedOut = didTimeOut
+        lock.unlock()
+        return timedOut
+    }
+
+    private func handleTimeout() {
+        lock.lock()
+        guard !finished, process.isRunning else {
+            lock.unlock()
+            return
+        }
+        didTimeOut = true
+        let gracePeriod =
+            killGracePeriod > 0 && killGracePeriod.isFinite ? killGracePeriod : 0
+        let killItem: DispatchWorkItem?
+        if gracePeriod > 0 {
+            let item = DispatchWorkItem { [weak self] in
+                self?.escalateKill()
+            }
+            killWorkItem = item
+            killItem = item
+        } else {
+            killItem = nil
+        }
+        lock.unlock()
+
+        if process.isRunning {
+            process.terminate()
+        }
+        if let killItem {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + gracePeriod,
+                execute: killItem
+            )
+        } else {
+            escalateKill()
+        }
+    }
+
+    private func escalateKill() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return }
+        let pid = process.processIdentifier
+        if pid > 1 && process.isRunning {
+            _ = kill(pid, SIGKILL)
+        }
+    }
+}
+
 /// SSH client that delegates to the system's /usr/bin/ssh binary.
 /// Used as a fallback when NIO SSH cannot establish a direct TCP connection
 /// (e.g., in sandboxed environments where only system-signed binaries can
@@ -179,8 +271,26 @@ public final class SystemSSHClient: Sendable {
         environment["DISPLAY"] = ":0"
         process.environment = environment
 
+        return try Self.runCommand(process, timeout: timeout)
+    }
+
+    /// Capture both streams while the child runs: either pipe can fill before it exits.
+    static func runCommand(
+        _ process: Process,
+        timeout: TimeInterval,
+        killGracePeriod: TimeInterval = 2,
+        outputDrainGracePeriod: TimeInterval = 0.5,
+        onLaunch: (() -> Void)? = nil
+    ) throws -> SSHResult {
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
+        let stdoutHandle = stdoutPipe.fileHandleForReading
+        let stderrHandle = stderrPipe.fileHandleForReading
+        defer {
+            try? stdoutHandle.close()
+            try? stderrHandle.close()
+        }
+
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
         // Detach from controlling terminal so SSH_ASKPASS is used
@@ -188,21 +298,81 @@ public final class SystemSSHClient: Sendable {
 
         try process.run()
 
-        // Set up timeout
-        if timeout > 0 {
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                if process.isRunning {
-                    process.terminate()
-                }
+        let timeoutController = CommandTimeoutController(
+            process: process,
+            killGracePeriod: killGracePeriod
+        )
+        defer { timeoutController.finish() }
+
+        let stdoutData = NIOLockedValueBox(Data())
+        let stderrData = NIOLockedValueBox(Data())
+        let stdoutError = NIOLockedValueBox<(any Error)?>(nil)
+        let stderrError = NIOLockedValueBox<(any Error)?>(nil)
+        let readers = DispatchGroup()
+
+        readers.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { readers.leave() }
+            do {
+                let data = try stdoutHandle.readToEnd() ?? Data()
+                stdoutData.withLockedValue { $0 = data }
+            } catch {
+                stdoutError.withLockedValue { $0 = error }
             }
         }
 
-        process.waitUntilExit()
+        readers.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { readers.leave() }
+            do {
+                let data = try stderrHandle.readToEnd() ?? Data()
+                stderrData.withLockedValue { $0 = data }
+            } catch {
+                stderrError.withLockedValue { $0 = error }
+            }
+        }
 
-        let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: stdoutData, encoding: .utf8) ?? ""
-        let errorOutput = String(data: stderrData, encoding: .utf8) ?? ""
+        onLaunch?()
+        let hasTimeout = timeout > 0 && timeout.isFinite
+        let deadline: DispatchTime? = hasTimeout ? .now() + timeout : nil
+        timeoutController.start(timeout: timeout)
+
+        process.waitUntilExit()
+        let timedOut = timeoutController.finish()
+
+        let drainGrace =
+            outputDrainGracePeriod > 0 && outputDrainGracePeriod.isFinite
+            ? outputDrainGracePeriod
+            : 0
+        let closedEarlyForDrain: Bool
+        if timedOut {
+            closedEarlyForDrain = readers.wait(timeout: .now() + drainGrace) == .timedOut
+        } else if let deadline {
+            closedEarlyForDrain =
+                readers.wait(timeout: max(deadline, .now() + drainGrace)) == .timedOut
+        } else {
+            readers.wait()
+            closedEarlyForDrain = false
+        }
+
+        if closedEarlyForDrain {
+            // Unblock readers if a grandchild kept a pipe descriptor open past the deadline.
+            try? stdoutHandle.close()
+            try? stderrHandle.close()
+            _ = readers.wait(timeout: .now() + 1)
+        } else if !timedOut {
+            if let error = stdoutError.withLockedValue({ $0 }) {
+                throw error
+            }
+            if let error = stderrError.withLockedValue({ $0 }) {
+                throw error
+            }
+        }
+
+        let rawStdout = stdoutData.withLockedValue { $0 }
+        let rawStderr = stderrData.withLockedValue { $0 }
+        let output = String(data: rawStdout, encoding: .utf8) ?? ""
+        let errorOutput = String(data: rawStderr, encoding: .utf8) ?? ""
 
         // Filter out SSH warnings from stderr (known_hosts, etc.)
         let filteredError = errorOutput.components(separatedBy: "\n")

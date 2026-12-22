@@ -1482,6 +1482,7 @@ impl ToolRegistry {
         let session_end_hook =
             crate::session::register_scoped_session_end_hook(move |session_id| {
                 crate::agent_cursor::forget_input_origin(session_id);
+                crate::desktop_capture_scale::forget_session(session_id);
                 // An idle sweep only pauses a session: the same label can be
                 // started again and still owns what it launched. A later
                 // terminal end reruns this hook and drops it.
@@ -2719,19 +2720,11 @@ impl ToolRegistry {
                 }
             })
             .await;
-        match name {
-            "get_desktop_state" if result.is_error != Some(true) => {
-                crate::desktop_capture_scale::record_desktop_state(
-                    &args,
-                    result.structured_content.as_ref(),
-                );
-            }
-            "end_session" => {
-                if let Some(session) = identity.lifecycle() {
-                    crate::desktop_capture_scale::forget_session(session);
-                }
-            }
-            _ => {}
+        if name == "get_desktop_state" && result.is_error != Some(true) {
+            crate::desktop_capture_scale::record_desktop_state(
+                &args,
+                result.structured_content.as_ref(),
+            );
         }
         drop(lifecycle_dispatch);
         if result.action_record.is_none() {

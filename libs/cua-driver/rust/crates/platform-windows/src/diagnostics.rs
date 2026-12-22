@@ -423,14 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_automation_available_succeeds_in_test_runner() {
-        // On an interactive logon session, CoCreateInstance(CUIAutomation)
-        // must succeed. On non-interactive sessions (Session 0, SYSTEM-
-        // run CI agents, scheduled tasks without a desktop) it fails in
-        // a predictable way — we accept that as a valid outcome rather
-        // than failing the test, so the same suite runs green on both
-        // dev boxes and headless CI runners.
-        //
+    fn ui_automation_probe_recognizes_expected_fallbacks() {
         // Other tests in this crate (for example the health report) run the
         // same probe concurrently through the process-wide UIA single-flight
         // gate, which answers "busy" instead of queueing. Wait for the gate
@@ -445,16 +438,14 @@ mod tests {
                 _ => break,
             }
         }
-        match result {
-            Ok(()) => {}
-            Err(e) => {
-                let non_interactive =
-                    current_session_id() == Some(0) || is_non_interactive_error(&e);
-                assert!(
-                    non_interactive,
-                    "ui_automation_available failed in what looks like an interactive session: {e}",
-                );
-            }
+        if let Err(e) = result {
+            // Even on an interactive desktop, a slow provider can exhaust the
+            // probe budget. Use the same Win32 fallback classification as doctor.
+            let non_interactive = current_session_id() == Some(0) || is_non_interactive_error(&e);
+            assert!(
+                non_interactive || is_degraded_ui_automation_error(&e),
+                "unexpected UI Automation error in an interactive session: {e}",
+            );
         }
     }
 }
@@ -473,6 +464,9 @@ mod error_classification_tests {
         ));
         assert!(!is_degraded_ui_automation_error(
             "CoCreateInstance(CUIAutomation) failed"
+        ));
+        assert!(!is_degraded_ui_automation_error(
+            "UI Automation health worker is unavailable"
         ));
         assert!(!is_degraded_ui_automation_error(
             "FindAll(TreeScope_Children): operation timed out"

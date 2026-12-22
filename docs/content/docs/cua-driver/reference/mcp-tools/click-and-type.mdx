@@ -54,7 +54,7 @@ A popup press waits up to 1 s for items and leaves the menu open. Prefer set_val
 | <span id="click--macos--modifier"></span>`modifier` | `string[]` |  | Modifier keys: cmd, shift, option/alt, ctrl. |
 | <span id="click--macos--pid"></span>`pid` | `integer` |  | Target process ID. Optional with element_token (it carries the pid). |
 | <span id="click--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
-| <span id="click--macos--scope"></span>`scope` | `"window" \| "desktop"` |  | Default "window". "desktop": x,y with no pid/window_id are true screen pixels from get_desktop_state. |
+| <span id="click--macos--scope"></span>`scope` | `"window" \| "desktop"` |  | Default "window". "desktop": x,y with no pid/window_id are get_desktop_state screenshot pixels. |
 | <span id="click--macos--window_id"></span>`window_id` | `integer` |  | Target window ID. Omit with element_token. |
 | <span id="click--macos--x"></span>`x` | `number` |  | X in screenshot pixels (get_window_state PNG, or get_desktop_state PNG for a desktop target). |
 | <span id="click--macos--y"></span>`y` | `number` |  | Y in screenshot pixels from the image selected by target. |

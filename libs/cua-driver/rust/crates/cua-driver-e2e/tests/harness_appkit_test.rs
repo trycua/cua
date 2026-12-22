@@ -3008,6 +3008,93 @@ fn harness_appkit_foreground_key_reaches_an_attached_sheet() {
     );
 }
 
+/// With a sheet open, the sheet is the app's focused window and its parent
+/// stays main (#10054). A background menu command aimed at the sheet runs. A
+/// menu shortcut aimed at the parent is refused and names the sheet. The
+/// command uses `invoke_menu` because a shortcut aimed at a Save panel goes to
+/// the panel, not to the app's menu.
+#[test]
+#[ignore]
+fn harness_appkit_background_menu_command_runs_under_a_sheet() {
+    run_case_with(
+        native_background_case(
+            "appkit",
+            "save_sheet_menu",
+            Targeting::Ax,
+            DriverRoute::MacosAxAction,
+        ),
+        Harness::launch_with_save_sheet,
+        |pid, wid, driver| {
+            let (_, passed) = run_with_background_oracles(
+                driver,
+                TargetWindow {
+                    pid,
+                    native_id: wid,
+                },
+                |driver| {
+                    open_save_sheet(driver, pid, wid);
+                    let sheet_id = save_sheet_window_id(driver, pid, wid);
+
+                    let refused = driver.call(
+                        "hotkey",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": wid,
+                            "keys": ["ctrl", "cmd", "j"],
+                            "delivery_mode": "background"
+                        }),
+                    );
+                    assert!(
+                        refused.is_error()
+                            && refused.structured()["code"] == "window_not_key"
+                            && refused.structured()["key_window_id"] == sheet_id,
+                        "a shortcut aimed at the window under sheet {sheet_id}: {}",
+                        refused.raw
+                    );
+                    let before = snapshot_elements(driver, pid, wid);
+                    assert!(
+                        before.tree_text().contains("menu_action=none"),
+                        "the refused shortcut ran its command:\n{}",
+                        before.tree_text()
+                    );
+
+                    let sent = driver.call(
+                        "invoke_menu",
+                        serde_json::json!({
+                            "pid": pid as i64,
+                            "window_id": sheet_id,
+                            "path": ["Window", "Record Command"]
+                        }),
+                    );
+                    assert!(
+                        !sent.is_error(),
+                        "a menu command aimed at the sheet: {}",
+                        sent.raw
+                    );
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        let after = snapshot_elements(driver, pid, wid);
+                        if after
+                            .tree_text()
+                            .contains("menu_action=window_record_command")
+                        {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "the menu command did not reach the fixture:\n{}",
+                            after.tree_text()
+                        );
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                },
+            )
+            .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
+            Observation::delivered_with_fixture_state(passed)
+        },
+    );
+}
+
 /// Resolve the native AppKit button from a screenshot-space PX target, then
 /// deliver through the background-safe AX hit-test bridge while another app
 /// remains fully foreground.

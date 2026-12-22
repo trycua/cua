@@ -527,6 +527,12 @@ pub struct FocusSnapshot {
     core_focus: Window,
     revert_to: InputFocus,
     active: Option<Window>,
+    /// Whether `active` had `MapState::VIEWABLE` when captured.
+    /// `_NET_ACTIVE_WINDOW` can linger on an unmapped, off-workspace, or
+    /// recently destroyed window (including on XWayland); applying the same
+    /// viewability check as [`Self::current_focus_window`] prevents spurious
+    /// validation failures when focus did not move.
+    active_viewable: bool,
     stacking_top: Option<Window>,
     popups: HashSet<Window>,
     clients: HashSet<Window>,
@@ -747,8 +753,8 @@ impl FocusSnapshot {
     fn capture_on(x: &X) -> Self {
         let (core_focus, revert_to) = x.core_focus();
         let active = x.active_window();
-        let previous_owner = active
-            .or_else(|| (core_focus > 1).then_some(core_focus))
+        let active_viewable = active.is_some_and(|w| x.window_viewable(w));
+        let previous_owner = effective_focus_window(active, active_viewable, || core_focus)
             .and_then(|w| x.owner_pid(w));
         let (stacking_top, managed) = x.stacking_and_clients();
         Self {
@@ -756,6 +762,7 @@ impl FocusSnapshot {
             core_focus,
             revert_to,
             active,
+            active_viewable,
             stacking_top,
             popups: x.mapped_popups().into_iter().collect(),
             clients: managed.into_iter().collect(),
@@ -850,18 +857,15 @@ impl FocusSnapshot {
     /// it still exists — `_NET_ACTIVE_WINDOW` lags a destroyed dialog by a
     /// beat — else the core focus).
     fn current_focus_window(&self, x: &X) -> Option<Window> {
-        x.active_window()
-            .filter(|w| x.window_viewable(*w))
-            .or_else(|| {
-                let (focus, _) = x.core_focus();
-                (focus > 1).then_some(focus)
-            })
+        let active = x.active_window();
+        let active_viewable = active.is_some_and(|w| x.window_viewable(w));
+        effective_focus_window(active, active_viewable, || x.core_focus().0)
     }
 
-    /// The window that held the focus at capture time (active, else core).
+    /// The window that held the focus at capture time (active while viewable,
+    /// else core).
     pub(crate) fn previous_focus_window(&self) -> Option<Window> {
-        self.active
-            .or_else(|| (self.core_focus > 1).then_some(self.core_focus))
+        effective_focus_window(self.active, self.active_viewable, || self.core_focus)
     }
 
     pub(crate) fn previous(&self) -> DesktopWindow {
@@ -1236,6 +1240,17 @@ impl FocusSnapshot {
     }
 }
 
+fn effective_focus_window(
+    active: Option<Window>,
+    active_viewable: bool,
+    core_focus: impl FnOnce() -> Window,
+) -> Option<Window> {
+    active.filter(|_| active_viewable).or_else(|| {
+        let focus = core_focus();
+        (focus > 1).then_some(focus)
+    })
+}
+
 /// Run `body` (a background delivery) between a snapshot and a restore.
 /// The restore runs whether or not the body succeeded: a delivery that fails
 /// after it opened a popup or let the app take the focus must still give the
@@ -1245,7 +1260,22 @@ pub fn guarded<T>(
     target_pid: Option<u32>,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<FocusGuardReport>)> {
-    let x = match X::open() {
+    guarded_on(crate::wayland::is_wayland(), X::open, target_pid, body)
+}
+
+fn guarded_on<T>(
+    wayland: bool,
+    open: impl FnOnce() -> Result<X>,
+    target_pid: Option<u32>,
+    body: impl FnOnce() -> Result<T>,
+) -> Result<(T, Option<FocusGuardReport>)> {
+    // Native Wayland sessions do not expose desktop focus over X11. Opening
+    // XWayland here would validate XWayland state against native Wayland
+    // window ids and revoke `Dispatch` on any mismatch or action miss.
+    if wayland {
+        return Ok((body()?, None));
+    }
+    let x = match open() {
         Ok(x) => x,
         Err(error) if Dispatch::current().focus_guard().is_some() => return Err(error),
         Err(_) => return Ok((body()?, None)),
@@ -1705,6 +1735,7 @@ mod tests {
             core_focus,
             revert_to: InputFocus::PARENT,
             active,
+            active_viewable: active.is_some(),
             stacking_top,
             popups: HashSet::new(),
             clients: active.into_iter().collect(),
@@ -1820,6 +1851,69 @@ mod tests {
             (None, vec![0x10, 0x20])
         );
         assert_eq!(resolve_managed_clients(vec![0], || vec![0]), (None, vec![]));
+    }
+
+    #[test]
+    fn stale_unviewable_active_window_matches_current_focus_window() {
+        for (core_focus, expected) in [(0, None), (1, None), (0x200, Some(0x200))] {
+            let stale = FocusSnapshot {
+                active_viewable: false,
+                ..snapshot_with(core_focus, Some(0x100), None)
+            };
+            assert_eq!(stale.previous_focus_window(), expected, "core={core_focus}");
+            assert_eq!(
+                effective_focus_window(Some(0x100), false, || core_focus),
+                expected,
+                "core={core_focus}"
+            );
+        }
+
+        let live = snapshot_with(0, Some(0x100), None);
+        assert_eq!(live.previous_focus_window(), Some(0x100));
+        assert_eq!(
+            effective_focus_window(Some(0x100), true, || {
+                panic!("core_focus should not be queried when active is viewable")
+            }),
+            Some(0x100)
+        );
+        // A window that was viewable at capture and became unviewable before
+        // validation still counts as a focus change.
+        assert_ne!(
+            effective_focus_window(Some(0x100), false, || 0),
+            live.previous_focus_window()
+        );
+    }
+
+    #[tokio::test]
+    async fn guarded_skips_x11_on_wayland_without_revoking_dispatch() {
+        cua_driver_core::desktop_state::request(async {
+            let (value, report) = guarded_on(
+                true,
+                || panic!("must not open X11 on native Wayland"),
+                Some(123),
+                || Ok(7),
+            )
+            .expect("Wayland body runs without X11 guard");
+            assert_eq!((value, report), (7, None));
+            assert!(Dispatch::current().focus_guard().is_none());
+
+            let error = guarded_on(
+                true,
+                || panic!("must not open X11 on native Wayland"),
+                Some(123),
+                || Err::<(), _>(anyhow!("missing action")),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("missing action"), "{error}");
+            assert!(Dispatch::current().check().is_ok());
+            assert!(
+                crate::interaction::operation_deadline(Duration::from_secs(3))
+                    > Instant::now() + Duration::from_secs(2),
+                "Wayland guarded call must not collapse operation_deadline"
+            );
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

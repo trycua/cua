@@ -528,9 +528,11 @@ pub struct GetDesktopStateInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub screenshot_out_file: Option<String>,
-    /// Optional long-edge cap for the returned PNG, in pixels. Omitted or 0
-    /// returns the full-size capture. When the cap downsizes the image,
-    /// desktop-scope x/y taken from it are mapped back automatically.
+    /// Optional long-edge cap for the returned PNG, in pixels. Pass 0 for
+    /// full-size native capture. When omitted, macOS uses the configured
+    /// default (1366 unless changed via config), while Linux and Windows return
+    /// the full-size capture. When the cap downsizes the image, desktop-scope
+    /// x/y taken from it are mapped back automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "nonnegative_integer_schema")]
     #[uniffi(default = None)]

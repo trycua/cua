@@ -61,10 +61,12 @@ tests/cmake-api/include/src/managers/input/InputManager.hpp
 tests/cmake-api/include/src/plugins/PluginAPI.hpp
 tests/cmake-api/include/src/seat/SeatManager.hpp
 tests/cmake-api/include/src/sessionLock/SessionLockManager.hpp
+tests/cmake-api/include/src/xwayland/XWayland.hpp
 tests/desktop_fault_policy_fixture.cpp
 tests/desktop_fault_policy_test.py
 tests/drag_geometry_test.cpp
 tests/external_pointer_motion_test.cpp
+tests/foreground_constraint_test.py
 tests/foreground_route_test.cpp
 tests/foreground_modifiers_test.py
 tests/input_grant_test.cpp
@@ -85,6 +87,7 @@ tests/status_test.cpp
 tests/transport_test.cpp
 tests/wheel_steps_test.cpp
 tests/user_seat_policy_test.cpp
+tests/xwayland_inert_seat_test.py
 """.split()
 
 

@@ -458,3 +458,50 @@ async fn an_action_that_waited_for_its_lane_yields_to_the_person() {
     );
     preemption::disarm();
 }
+
+#[tokio::test]
+async fn runtimes_using_the_same_label_or_none_do_not_clear_each_other() {
+    let _turn = TURN.lock().await;
+    for session in [json!("agent"), Value::Null] {
+        let args = || {
+            let mut args = json!({"pid": 42, "window_id": 7});
+            if !session.is_null() {
+                args["session"] = session.clone();
+            }
+            args
+        };
+        let controller = arm();
+        let (one, two) = (harness(), harness());
+        double_escape(&controller);
+        quiet().await;
+        told_then_read(&one, args()).await;
+        let sent = call(&one, "click", args()).await;
+        assert_ne!(sent.is_error, Some(true), "{session}: {sent:?}");
+
+        let refused = call(&two, "click", args()).await;
+        assert_eq!(
+            code(&refused).as_deref(),
+            Some("double_escape_abort"),
+            "{session}"
+        );
+        assert_eq!(two.clicks.load(Ordering::SeqCst), 0, "{session}");
+    }
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn a_session_started_again_under_an_old_label_knows_nothing() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    double_escape(&controller);
+    quiet().await;
+    told_then_read(&h, window("again")).await;
+    for tool in ["end_session", "start_session"] {
+        let result = call(&h, tool, json!({"session": "again"})).await;
+        assert_ne!(result.is_error, Some(true), "{tool}: {result:?}");
+    }
+    let refused = call(&h, "click", window("again")).await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    preemption::disarm();
+}

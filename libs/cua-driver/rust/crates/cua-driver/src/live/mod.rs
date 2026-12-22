@@ -25,12 +25,19 @@ pub(crate) use transport::to_stdio;
 use anyhow::{bail, ensure, Context, Result};
 use camera::{Camera, FrameCheck};
 use cua_driver_contract::ActionEffect;
-use cua_driver_core::desktop_state::FocusCleanupError;
+use cua_driver_core::desktop_state::{Dispatch, FocusCleanupError};
 use cua_driver_sdk::{CuaDriver, ImageContent, ToolResult};
 use journal::Journal;
 use program::{Turn, View};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::time::Instant;
 
 /// What the host granted at startup. `--pid` locks `computer` to one
@@ -54,21 +61,41 @@ struct Driver {
     /// legacy calls on the connection do, so a recording started there
     /// records them. A host-locked session has no other caller.
     transport: Option<Arc<str>>,
+    /// Who a person's double Escape stops, and what one read clears it for.
+    agent: Arc<str>,
 }
 type Windows = BTreeMap<u64, Value>;
+
+fn agent_identity() -> Arc<str> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("live:{}", NEXT.fetch_add(1, Ordering::Relaxed)).into()
+}
+
+/// The actor and the control lookup keep separate snapshots but are one agent.
+/// The preview is the viewer's: its reads answer nothing on the agent's behalf.
+fn is_agent_session(args: &Value) -> bool {
+    matches!(args["session"].as_str(), Some("live-actor" | "live-lookup"))
+}
 
 /// An SDK call outside any target, such as listing apps.
 async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResult> {
     // SDK futures contain the platform dispatch tree. Keep it out of the
     // enclosing turn, watch and select futures on the daemon worker stack.
     // The actor still owns the call and drops it synchronously on Stop.
-    Ok(match &driver.transport {
-        Some(transport) => {
-            crate::proxy::stamp_direct_session_identity(&mut args, transport);
-            Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
+    let mut dispatch = Dispatch::current();
+    if is_agent_session(&args) {
+        dispatch = dispatch.with_preemption_caller(driver.agent.clone());
+    }
+    let call = async {
+        match &driver.transport {
+            Some(transport) => {
+                crate::proxy::stamp_direct_session_identity(&mut args, transport);
+                Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await
+            }
+            None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await,
         }
-        None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
-    })
+    };
+    Ok(dispatch.scope(call).await?)
 }
 
 async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
@@ -1203,6 +1230,7 @@ fn run(Grant { pid, foreground }: Grant, grants: &[String]) -> Result<()> {
         target: Arc::new(target),
         foreground,
         transport: None,
+        agent: agent_identity(),
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1307,6 +1335,7 @@ where
         target: Arc::new(target),
         foreground,
         transport: transport.map(Into::into),
+        agent: agent_identity(),
     };
     let (mut live, viewer) = new_session(driver, scoped);
     transport::serve_io(&mut live, viewer, desktop.as_ref(), reader, writer, frames).await

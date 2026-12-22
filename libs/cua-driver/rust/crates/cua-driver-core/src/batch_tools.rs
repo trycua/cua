@@ -654,7 +654,7 @@ impl Plan {
             }
             let preempted = preemption.as_ref().and_then(|preemption| {
                 let step =
-                    preemption.check_batch_step(self.session.as_deref(), batch_start_revision);
+                    preemption.check_batch_step(dispatch.preemption_caller(), batch_start_revision);
                 dispatch.check_request(preemption).and(step).err()
             });
             let outcome = if let Some(nack) = preempted {

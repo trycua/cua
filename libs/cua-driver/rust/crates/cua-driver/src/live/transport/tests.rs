@@ -161,6 +161,7 @@ async fn a_blocked_writer_cannot_delay_actor_revocation() {
             target: Arc::new(super::super::target::Target::unbound()),
             foreground: false,
             transport: None,
+            agent: super::super::agent_identity(),
         };
         let (mut live, viewer) = super::super::new_session(driver, true);
         let (tx, rx) = mpsc::channel(8);

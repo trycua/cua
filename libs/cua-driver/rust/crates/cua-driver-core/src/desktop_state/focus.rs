@@ -276,6 +276,8 @@ pub struct Dispatch {
     /// The latest double Escape when this work began. A newer one stops it
     /// for good, whatever other sessions do meanwhile.
     aborts_seen: Option<u64>,
+    /// Who human preemption counts every call in this scope as.
+    preemption_caller: Option<Arc<str>>,
     call: Option<DesktopLease>,
     target: Window,
     pub(crate) step: Option<crate::step_pacing::StepPacing>,
@@ -292,6 +294,17 @@ impl Dispatch {
             context.call = Some(lease);
         }
         context
+    }
+
+    /// Count every call in this scope as one caller for human preemption,
+    /// whichever sessions it names: what one is told, all are told.
+    pub fn with_preemption_caller(mut self, caller: Arc<str>) -> Self {
+        self.preemption_caller = Some(caller);
+        self
+    }
+
+    pub(crate) fn preemption_caller(&self) -> Option<&str> {
+        self.preemption_caller.as_deref()
     }
 
     pub(crate) fn for_target(mut self, target: Window) -> Self {

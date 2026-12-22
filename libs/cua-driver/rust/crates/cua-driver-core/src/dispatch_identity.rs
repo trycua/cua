@@ -43,6 +43,11 @@ impl RuntimeScope {
         &self.prefix
     }
 
+    /// The session of a direct call that names none.
+    fn implicit_direct(&self) -> String {
+        format!("{}implicit-direct", self.prefix)
+    }
+
     /// The runtime-private form of a public id. An id already in this
     /// runtime's namespace is kept as is; one in another runtime's namespace
     /// is namespaced again, so it can never select that runtime's state.
@@ -109,7 +114,7 @@ impl DispatchIdentity {
         if session_selecting && lifecycle.is_none() {
             let implicit = transport
                 .clone()
-                .unwrap_or_else(|| SessionId(format!("{}implicit-direct", runtime.prefix)));
+                .unwrap_or_else(|| SessionId(runtime.implicit_direct()));
             lifecycle = Some(implicit.clone());
             transport = Some(implicit);
         }
@@ -144,6 +149,17 @@ impl DispatchIdentity {
     /// else the session itself.
     pub fn owner(&self) -> Option<&str> {
         self.transport().or(self.lifecycle())
+    }
+
+    /// Who human preemption tells about a stop. Never the shared label, which
+    /// other runtimes use too: an anonymous call counts as its transport, else
+    /// as this runtime's implicit direct session.
+    pub fn preemption_caller(&self) -> String {
+        [self.lifecycle(), self.transport()]
+            .into_iter()
+            .flatten()
+            .find(|id| !id.is_empty() && *id != SHARED_LABEL)
+            .map_or_else(|| self.runtime.implicit_direct(), str::to_owned)
     }
 
     /// Project the identity into the arguments a platform tool receives:
@@ -297,6 +313,29 @@ mod tests {
         let implicit = DispatchIdentity::resolve(runtime(), None, Some(""), &json!({}), true);
         assert_eq!(implicit.lifecycle(), Some(""));
         assert_eq!(implicit.transport(), Some(""));
+    }
+
+    #[test]
+    fn a_stop_is_told_to_one_runtimes_caller_with_or_without_a_label() {
+        let caller = |args: Value, transport, selecting| {
+            DispatchIdentity::resolve(runtime(), None, transport, &args, selecting)
+                .preemption_caller()
+        };
+        let direct = "__cua_runtime_r1:implicit-direct";
+        for args in [json!({}), json!({"session": "default"})] {
+            for selecting in [true, false] {
+                assert_eq!(caller(args.clone(), None, selecting), direct);
+                assert_eq!(caller(args.clone(), Some(""), selecting), direct);
+                assert_eq!(
+                    caller(args.clone(), Some("http-1"), selecting),
+                    "__cua_runtime_r1:http-1"
+                );
+            }
+        }
+        assert_eq!(
+            caller(json!({"session": "mine"}), Some("http-1"), true),
+            "__cua_runtime_r1:mine"
+        );
     }
 
     #[test]

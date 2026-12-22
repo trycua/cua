@@ -535,6 +535,12 @@ impl PreemptionController {
         }
     }
 
+    /// `session` ended. One that starts later under the same name was told
+    /// nothing and saw nothing.
+    pub fn forget_session(&self, session: &str) {
+        self.lock().sessions.remove(session);
+    }
+
     pub fn snapshot_at(&self, now_ms: u64) -> PreemptionSnapshot {
         let state = self.lock();
         PreemptionSnapshot {

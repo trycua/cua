@@ -966,6 +966,22 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_is_told_to_and_cleared_for_the_actor_and_its_lookup_together() {
+        use crate::live::is_agent_session;
+        let turn: Turn = serde_json::from_value(json!({"view":7,"actions":[
+            {"click":[24,52]}, {"set":[{"name":"Name"},"Ada"]}
+        ]}))
+        .unwrap();
+        let sessions: Vec<_> = turn.actions.iter().map(Action::session).collect();
+        assert_eq!(sessions, ["live-actor", "live-lookup"]);
+        for session in sessions {
+            assert!(is_agent_session(&json!({"session": session})));
+        }
+        assert!(is_agent_session(&turn.observation(78, 4)));
+        assert!(!is_agent_session(&json!({"session": "live-preview"})));
+    }
+
+    #[test]
     fn observation_options_only_change_the_returned_context() {
         let turn: Turn = serde_json::from_value(json!({"query":"Name|address"})).unwrap();
         turn.validate_observation().unwrap();

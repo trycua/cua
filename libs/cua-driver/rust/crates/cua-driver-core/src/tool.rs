@@ -2628,13 +2628,16 @@ impl ToolRegistry {
         // and dispatch is unchanged. Checked before a lane or a recording turn
         // is taken, so a refusal holds nothing.
         let preemption = crate::preemption::armed();
-        let preemption_session = public_args.get("session").and_then(Value::as_str);
-        let dispatch = crate::desktop_state::Dispatch::current();
+        let mut dispatch = crate::desktop_state::Dispatch::current();
+        if preemption.is_some() && dispatch.preemption_caller().is_none() {
+            // A nested call counts as the caller of the request it belongs to.
+            dispatch = dispatch.with_preemption_caller(identity.preemption_caller().into());
+        }
         let yield_to_person = || {
             let preemption = preemption
                 .as_ref()
                 .filter(|_| is_physical_desktop_action(name))?;
-            let action = preemption.check_action(&public_args, preemption_session);
+            let action = preemption.check_action(&public_args, dispatch.preemption_caller());
             let nack = dispatch.check_request(preemption).and(action).err()?;
             Some(nack.to_tool_result())
         };
@@ -2809,7 +2812,7 @@ impl ToolRegistry {
             .await;
         if let (Some(preemption), Some(revision)) = (preemption.as_ref(), observed_interruption) {
             if result.is_error != Some(true) {
-                preemption.record_observation(preemption_session, revision);
+                preemption.record_observation(dispatch.preemption_caller(), revision);
             }
         }
         match name {
@@ -2822,6 +2825,9 @@ impl ToolRegistry {
             "end_session" => {
                 if let Some(session) = identity.lifecycle() {
                     crate::desktop_capture_scale::forget_session(session);
+                }
+                if let Some(preemption) = preemption.as_ref() {
+                    preemption.forget_session(&identity.preemption_caller());
                 }
             }
             _ => {}

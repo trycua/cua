@@ -1163,6 +1163,22 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     })?;
                     return Ok(Some(owned.len() == 1 && owned[0] == window_id));
                 }
+                if crate::wayland::is_wayland() {
+                    let snapshot = tokio::task::spawn_blocking(move || {
+                        crate::wayland::generic_foreign_toplevel_snapshot(window_id)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    return Ok(
+                        crate::wayland_browser_cardinality::is_only_exact_native_window(
+                            pid_u32,
+                            window_id,
+                            snapshot.as_ref(),
+                            is_chromium,
+                        ),
+                    );
+                }
                 return Ok(None);
             };
             let owned = windows
@@ -1770,6 +1786,58 @@ mod tests {
         }
         assert!(!hyprland_is_only_owned_window(0, address, [(0, address)]));
         assert!(!hyprland_is_only_owned_window(42, 0, [(42, 0)]));
+    }
+
+    #[test]
+    fn generic_wayland_browser_cardinality_uses_chromium_classifier() {
+        use crate::wayland_browser_cardinality::{
+            is_only_exact_native_window, AtspiWindow, ForeignToplevel, GenericToplevelSnapshot,
+        };
+
+        let single = GenericToplevelSnapshot {
+            toplevels: vec![ForeignToplevel {
+                xid: 0xFF00_0000,
+                app_id: "chromium".to_owned(),
+                title: "New Tab - Chromium".to_owned(),
+            }],
+            atspi_windows: vec![AtspiWindow {
+                pid: Some(707),
+                app_name: "chromium".to_owned(),
+                title: "New Tab - Chromium".to_owned(),
+            }],
+        };
+        assert_eq!(
+            is_only_exact_native_window(707, 0xFF00_0000, Some(&single), is_chromium),
+            Some(true)
+        );
+        assert_eq!(
+            is_only_exact_native_window(707, 0xFF00_0000, None, is_chromium),
+            None
+        );
+
+        let with_helium_peer = GenericToplevelSnapshot {
+            toplevels: vec![
+                ForeignToplevel {
+                    xid: 0xFF00_0000,
+                    app_id: "helium".to_owned(),
+                    title: "Start".to_owned(),
+                },
+                ForeignToplevel {
+                    xid: 0xFF00_0001,
+                    app_id: "chrome-abcdef-Default".to_owned(),
+                    title: "Mail".to_owned(),
+                },
+            ],
+            atspi_windows: vec![AtspiWindow {
+                pid: Some(707),
+                app_name: "helium".to_owned(),
+                title: "Start".to_owned(),
+            }],
+        };
+        assert_eq!(
+            is_only_exact_native_window(707, 0xFF00_0000, Some(&with_helium_peer), is_chromium),
+            None
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -101,6 +101,11 @@ pub mod wayland;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod wayland_display;
 
+// Pure generic-Wayland foreign-toplevel browser cardinality rules; un-gated so
+// their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod wayland_browser_cardinality;
+
 pub mod desktop;
 
 // Pure KWin desktop-entry registration diagnostics; un-gated so their unit

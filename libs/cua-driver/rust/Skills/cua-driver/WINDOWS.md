@@ -255,17 +255,20 @@ best-effort: `SetForegroundWindow` from non-UIAccess processes is subject
 to Windows' foreground-lock and may silently no-op: failures are logged
 at `tracing::trace!` and not surfaced as errors.
 
-**Background key chords are refused on Windows.** `hotkey`, and
-`press_key` with `modifiers`, deliver background keys with
-`PostMessage(WM_KEYDOWN/UP)`. A posted modifier never updates
-`GetKeyState`, which classic Win32 controls, `TranslateAccelerator`,
-Chromium's renderer and most toolkits read, so the chord would land as its
-bare key (Ctrl+Z typing `z` into classic Notepad). A
-`delivery_mode:"background"` chord therefore returns
-`background_unavailable` (`event_kind:"key_combo"`); retry that one action
-with `delivery_mode:"foreground"`, which uses SendInput and sets real
-modifier state. XAML/UWP `hotkey` targets keep their UIA accelerator route,
-and a WPF window that already holds foreground keeps the posted route.
+**Background shortcuts on Windows.** For a classic Win32 menu shortcut,
+pass `pid` and `window_id` to `hotkey` without an element or coordinates.
+For example, `"keys":["ctrl","s"]` can invoke an enabled Save item that
+displays Ctrl+S. The driver matches Ctrl with an optional Shift and one
+ASCII letter or digit. It posts the unique menu command without opening
+the menu. Verify the effect from fresh state before retrying.
+
+Posting modifier keys leaves `GetKeyState` unchanged, so a chord can land
+as a bare key (Ctrl+Z typing `z` into classic Notepad). When no background
+route is available, `hotkey` and `press_key` with modifiers return
+`background_unavailable` (`event_kind:"key_combo"`). Retry with
+`delivery_mode:"foreground"` only if the user allows the window to come
+forward. XAML/UWP `hotkey` targets keep their UIA accelerator route, and a
+WPF window that already holds foreground keeps the posted route.
 
 **`modifier` on a _background_ click is a Windows residual.** A
 backgrounded click delivers through UIA `Invoke` or `PostMessage`, and

@@ -5,7 +5,8 @@
 #![cfg(target_os = "windows")]
 
 use cua_driver_testkit::e2e::{
-    execute_case, native_background_case, recording_evidence, DriverRoute, Observation, Targeting,
+    execute_case, native_background_case, recording_evidence, CaseSpec, DriverRoute, Evidence,
+    Observation, OracleKind, RefusalCode, Targeting,
 };
 use cua_driver_testkit::{Driver, McpDriver};
 use serde_json::json;
@@ -21,6 +22,10 @@ thread_local! {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        // A stale menu can look enabled until the app refreshes it.
+        WM_INITMENUPOPUP => {
+            let _ = EnableMenuItem(HMENU(wp.0 as *mut _), 43, MF_BYCOMMAND | MF_GRAYED);
+        }
         WM_COMMAND
         | WM_MENUCOMMAND
         | WM_ENTERMENULOOP
@@ -45,11 +50,29 @@ fn menu_window(ready: mpsc::Sender<u64>) -> Vec<(u32, usize, isize)> {
             lpszClassName: w!("CuaMenuHotkeyFixture"),
             ..Default::default()
         };
-        assert_ne!(RegisterClassW(&class), 0);
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| assert_ne!(RegisterClassW(&class), 0));
         let bar = CreateMenu().unwrap();
         let file = CreatePopupMenu().unwrap();
         AppendMenuW(file, MF_STRING, 42, w!("&Save\tCtrl+S")).unwrap();
+        AppendMenuW(file, MF_STRING, 43, w!("Stale\tCtrl+T")).unwrap();
+        AppendMenuW(file, MF_GRAYED, 44, w!("Disabled\tCtrl+D")).unwrap();
+        AppendMenuW(file, MF_STRING, 45, w!("First\tCtrl+F")).unwrap();
+        AppendMenuW(file, MF_STRING, 46, w!("Second\tCtrl+F")).unwrap();
+        AppendMenuW(file, MF_STRING, 47, w!("Reused ID\tCtrl+R")).unwrap();
+        AppendMenuW(file, MF_STRING, 47, w!("Other command")).unwrap();
+        AppendMenuW(file, MF_STRING, 48, w!("Print (Ctrl+P)")).unwrap();
+        AppendMenuW(file, MF_SEPARATOR, 0, None).unwrap();
         AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("&File")).unwrap();
+        let disabled = CreatePopupMenu().unwrap();
+        AppendMenuW(disabled, MF_STRING, 49, w!("Child\tCtrl+B")).unwrap();
+        AppendMenuW(
+            bar,
+            MF_POPUP | MF_GRAYED,
+            disabled.0 as usize,
+            w!("Blocked"),
+        )
+        .unwrap();
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class.lpszClassName,
@@ -86,15 +109,20 @@ fn cursor() -> POINT {
     point
 }
 
-#[test]
-#[ignore = "requires a Windows desktop and a built driver"]
-fn background_hotkey_posts_only_the_matching_menu_command() {
-    let case = native_background_case(
+fn menu_case(action: &str) -> CaseSpec {
+    native_background_case(
         "win32",
-        "menu_hotkey",
+        action,
         Targeting::NotApplicable,
         DriverRoute::PostMessage,
-    );
+    )
+}
+
+fn run_menu_case(
+    case: CaseSpec,
+    expected: &[(u32, usize, isize)],
+    check: impl FnOnce(&mut McpDriver, u64, Vec<OracleKind>) -> Observation,
+) {
     let id = case.cell_id.clone();
     let oracles = case.oracles.clone();
     execute_case(case, |evidence| {
@@ -108,27 +136,67 @@ fn background_hotkey_posts_only_the_matching_menu_command() {
         let foreground = unsafe { GetForegroundWindow() };
         assert_ne!(foreground, hwnd);
         let point = cursor();
-        let response = driver.call(
-            "hotkey",
-            json!({
-                "pid": std::process::id(), "window_id": window_id,
-                "keys": ["ctrl", "s"], "delivery_mode": "background"
-            }),
-        );
+        let observed = check(&mut driver, window_id, oracles);
         unsafe { PostMessageW(Some(hwnd), WM_APP, WPARAM(0), LPARAM(0)) }.unwrap();
-        let events = fixture.join().unwrap();
-        assert!(
-            !response.is_error(),
-            "{}: {:?}",
-            response.text(),
-            response.structured()
-        );
-        assert_eq!(response.action_route(), Some("synthetic_events"));
-        assert_eq!(response.action_delivery_mode(), Some("background"));
-        assert_eq!(response.action_effect(), Some("unverifiable"));
-        assert_eq!(events, [(WM_COMMAND, 42, 0)]);
+        assert_eq!(fixture.join().unwrap(), expected);
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
         assert_eq!(cursor(), point);
-        Observation::delivered_with_fixture_state(oracles)
+        observed
+    });
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a built driver"]
+fn background_hotkey_posts_only_the_matching_menu_command() {
+    run_menu_case(
+        menu_case("menu_hotkey"),
+        &[(WM_COMMAND, 42, 0)],
+        |driver, window_id, oracles| {
+            let response = driver.call(
+                "hotkey",
+                json!({
+                    "pid": std::process::id(), "window_id": window_id,
+                    "keys": ["ctrl", "s"], "delivery_mode": "background"
+                }),
+            );
+            assert!(
+                !response.is_error(),
+                "{}: {:?}",
+                response.text(),
+                response.structured()
+            );
+            assert_eq!(response.action_route(), Some("synthetic_events"));
+            assert_eq!(response.action_delivery_mode(), Some("background"));
+            assert_eq!(response.action_effect(), Some("unverifiable"));
+            Observation::delivered_with_fixture_state(oracles)
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a built driver"]
+fn unavailable_menu_shortcuts_refuse_without_a_command_or_bare_key() {
+    let case = menu_case("menu_hotkey_unavailable")
+        .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
+    run_menu_case(case, &[], |driver, window_id, oracles| {
+        for key in ["d", "b", "f", "r", "p", "z", "t"] {
+            let response = driver.call(
+                "hotkey",
+                json!({
+                    "pid": std::process::id(), "window_id": window_id,
+                    "keys": ["ctrl", key], "delivery_mode": "background"
+                }),
+            );
+            assert!(response.is_error(), "Ctrl+{key}: {}", response.text());
+            assert_eq!(response.structured()["code"], "background_unavailable");
+            assert_eq!(response.structured()["event_kind"], "key_combo");
+            assert_eq!(response.action_effect(), Some("refused"));
+        }
+        Observation::refused(
+            RefusalCode::BackgroundUnavailable,
+            oracles,
+            "no unique enabled shortcut",
+            Evidence::default(),
+        )
     });
 }

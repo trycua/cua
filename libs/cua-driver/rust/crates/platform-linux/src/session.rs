@@ -1228,6 +1228,13 @@ pub(crate) mod test_env {
         _lock: MutexGuard<'static, ()>,
     }
 
+    /// Keep snapshot fixtures on one desktop generation across a test.
+    pub(crate) fn stable_session() -> MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Point `DISPLAY` at a server that cannot exist and hide
     /// `WAYLAND_DISPLAY`, so the X11 path is taken and its connect fails
     /// regardless of the host session.
@@ -1237,9 +1244,7 @@ pub(crate) mod test_env {
 
     /// Point `DISPLAY` at `display` and hide `WAYLAND_DISPLAY`.
     pub(crate) fn x11_display(display: &str) -> DisplayOverride {
-        let lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = stable_session();
         let guard = DisplayOverride {
             display: std::env::var_os("DISPLAY"),
             wayland_display: std::env::var_os("WAYLAND_DISPLAY"),

@@ -747,6 +747,10 @@ pub(crate) fn resolve_element_local_coords(
     token: &crate::atspi::TokenElement,
     xid_hint: Option<u64>,
 ) -> anyhow::Result<(u64, f64, f64)> {
+    if crate::session::is_wayland() {
+        let (record, (x, y)) = token.observed.local_center(pid, xid_hint)?;
+        return Ok((record.key.id, x, y));
+    }
     let (bx, by, bw, bh) = crate::atspi::token_bounds(pid, xid_hint, token)?;
     let screen_cx = bx as f64 + bw as f64 / 2.0;
     let screen_cy = by as f64 + bh as f64 / 2.0;
@@ -768,14 +772,7 @@ pub(crate) fn checked_element_local_coords(
     xid_hint: Option<u64>,
 ) -> anyhow::Result<(u64, f64, f64)> {
     let (xid, lx, ly) = resolve_element_local_coords(pid, token, xid_hint)?;
-    if crate::session::is_wayland() {
-        return Ok((xid, lx, ly));
-    }
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    use x11rb::rust_connection::RustConnection;
-    let (conn, _) = RustConnection::connect(None)?;
-    let geom = conn.get_geometry(xid as u32)?.reply()?;
-    let (w, h) = (u32::from(geom.width), u32::from(geom.height));
+    let (_, _, w, h) = crate::layout::space::placement(xid)?;
     if lx < 0.0 || ly < 0.0 || lx >= f64::from(w) || ly >= f64::from(h) {
         return Err(ElementBoundsUnusable {
             idx: token.index,

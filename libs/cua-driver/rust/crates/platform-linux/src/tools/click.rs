@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::input::action::{foreground_budget, WindowCommand, WindowPoint};
-use crate::input::delivery::{foreground_hyprland_refusal, input_error_result, plugin_refusal};
+use crate::input::delivery::{input_error_result, plugin_refusal};
 use async_trait::async_trait;
 use cua_driver_contract::ClickButton;
 use cua_driver_core::{
@@ -23,14 +23,15 @@ use super::impl_::{
     emit_cursor_hook, foreground_structured, keys_refused_for_focused_app_while_action_runs,
     keys_refused_while_action_runs, non_ax_escalation, note_action_still_running,
     parse_mouse_button, prove_token_element, push_evidence, refuse_if_disabled, require_point_args,
-    resolve_cursor_key, resolve_element_local_coords, reveal_pointer_action_for,
-    reveal_pointer_action_target_for, screenshot_scale, spawn_blocking_bounded,
-    synthetic_pointer_is_dropped, unavailable_chromium_background, window_local_to_screen,
-    window_scope_unproven_refusal, with_pixel_points, x11_background_click,
-    x11_pixel_click_no_focus_steal, CoordinateContext, PointerRoute, ToolState,
+    resolve_cursor_key, reveal_pointer_action_for, reveal_pointer_action_target_for,
+    screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
+    unavailable_chromium_background, window_local_to_screen, window_scope_unproven_refusal,
+    with_pixel_points, x11_background_click, x11_pixel_click_no_focus_steal, CoordinateContext,
+    PointerRoute, ToolState,
 };
-use crate::interaction::{recorded, sent};
+use crate::interaction::{recorded, sent, Admitted, Gesture, Planned};
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
+use cua_driver_core::element_token::ResolvedElement;
 
 #[cfg(test)]
 use super::impl_::{stale_observed_element, token_element_for};
@@ -105,6 +106,7 @@ mod token_window_scope_tests {
             disabled: false,
             in_web_content: false,
             bounds: None,
+            frame: None,
         }
     }
 
@@ -173,15 +175,15 @@ mod token_window_scope_tests {
 
     #[test]
     fn a_proven_token_dispatches_to_its_own_element_while_another_window_is_retained() {
+        let _session = crate::test_env::stable_session();
         // Both windows' snapshots are retained: in the runtime store and in the
         // (pid, window) side index.
         let snapshots = Snapshots::new();
         let tokens =
             [(WINDOW_A, "/window_a/text"), (WINDOW_B, "/window_b/text")].map(|(window, path)| {
-                let payload = update_snapshot(PID, window, &[text_field(path)], &[]);
+                let payload = update_snapshot(PID, window, &[text_field(path)], &[], None);
                 (snapshots.publish(PID as i32, window, payload), window, path)
             });
-        let mut pid_only = Vec::new();
         for (snapshot, window, path) in tokens {
             let args = serde_json::json!({ "element_token": token_for(snapshot, INDEX) });
             let Ok(ResolvedElement::Element {
@@ -201,11 +203,15 @@ mod token_window_scope_tests {
             // Text, focus, value and scroll dispatch address this object.
             assert_eq!(token.object().expect("addressable").path, path);
             assert!(!token.may_reresolve, "a proven token never re-resolves");
-            pid_only.push(cached_element(PID, None, INDEX).and_then(|element| element.object_ref));
+            assert_eq!(
+                cached_element(PID, Some(window), INDEX)
+                    .unwrap()
+                    .identity
+                    .path,
+                path
+            );
         }
-        // The PID-only lookup the earlier dispatch used gives both tokens the same
-        // window's element, so it acted on the wrong window for one of them.
-        assert_eq!(pid_only[0], pid_only[1]);
+        assert!(cached_element(PID, None, INDEX).is_none());
         forget_window(PID, WINDOW_A);
         forget_window(PID, WINDOW_B);
     }
@@ -273,13 +279,10 @@ async fn attach_focused_cell(mut result: ToolResult, pid: u32) -> ToolResult {
     result
 }
 
-fn element_click_prefers_ax(
-    hyprland_foreground: bool,
-    button: u8,
-    count: usize,
-    has_modifiers: bool,
-) -> bool {
-    !has_modifiers && (!hyprland_foreground || (button == 1 && count == 1))
+// An AT-SPI default action represents one unmodified primary press. A
+// secondary button or a click train must reach a real gesture transport.
+fn plain_click(button: u8, count: usize, modifiers: &[String]) -> bool {
+    button == 1 && count == 1 && modifiers.is_empty()
 }
 
 /// The token click's AT-SPI action did not finish within [`ELEMENT_AX_BUDGET`].
@@ -392,19 +395,12 @@ fn atspi_input_that_may_have_landed_is_reported_without_a_retry_hint() {
 
 #[cfg(test)]
 #[test]
-fn hyprland_foreground_semantic_click_preserves_pointer_gestures() {
-    assert!(element_click_prefers_ax(true, 1, 1, false));
+fn a_single_semantic_action_cannot_replace_a_pointer_gesture() {
+    assert!(plain_click(1, 1, &[]));
     for (button, count) in [(2, 1), (3, 1), (1, 0), (1, 2), (1, 3), (2, 2), (3, 3)] {
-        assert!(!element_click_prefers_ax(true, button, count, false));
+        assert!(!plain_click(button, count, &[]));
     }
-    // Preserve the existing AT-SPI eligibility for all other delivery routes.
-    for button in [1, 2, 3] {
-        for count in [0, 1, 2, 3] {
-            assert!(element_click_prefers_ax(false, button, count, false));
-            assert!(!element_click_prefers_ax(false, button, count, true));
-            assert!(!element_click_prefers_ax(true, button, count, true));
-        }
-    }
+    assert!(!plain_click(1, 1, &["shift".into()]));
 }
 
 #[derive(Clone, Copy)]
@@ -580,36 +576,76 @@ fn parse_window_click_button(args: &Value) -> Result<u8, ToolResult> {
     Ok(parse_mouse_button(button_str))
 }
 
-impl ClickTool {
-    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
-        let has_pid = args.get("pid").is_some_and(|v| !v.is_null());
-        let has_window_id = args.get("window_id").is_some_and(|v| !v.is_null());
-        let has_xy = args.get("x").is_some_and(Value::is_number)
-            && args.get("y").is_some_and(Value::is_number);
-        if args.get("capture_id").is_some() && !has_xy {
+enum ClickRequest {
+    Desktop {
+        x: f64,
+        y: f64,
+        button: u8,
+        count: usize,
+    },
+    Window {
+        pid: u32,
+        button: u8,
+        count: usize,
+        resolved: Box<ResolvedElement<crate::atspi::snapshot::CachedElement>>,
+    },
+}
+
+impl ClickRequest {
+    fn parse(state: &ToolState, args: &Value) -> Result<Self, ToolResult> {
+        let xy = args["x"].is_number() && args["y"].is_number();
+        let capture = args.get("capture_id").is_some();
+        if capture && !xy {
             return Err(
                 ToolResult::error("click.capture_id requires both x and y coordinates.")
-                    .with_structured(json!({ "code": "invalid_arguments" })),
+                    .with_structured(json!({"code":"invalid_arguments"})),
             );
         }
-        if has_xy && !has_pid && !has_window_id {
-            parse_desktop_click_args(args)?;
-            return Ok(());
+        if xy && args["pid"].is_null() && args["window_id"].is_null() {
+            let (input, count) = parse_desktop_click_args(args)?;
+            let button = parse_mouse_button(input.button.unwrap_or(ClickButton::Left).as_str());
+            return Ok(Self::Desktop {
+                x: input.x,
+                y: input.y,
+                button,
+                count,
+            });
         }
         let pid = args.require_u32("pid")?;
-        parse_window_click_button(args)?;
-        self.state.snapshots.resolve(pid as i32, args)?;
-        Ok(())
+        let button = parse_window_click_button(args)?;
+        let count = click_train(args.u64_or("count", 1));
+        let resolved = state.snapshots.resolve(pid as i32, args)?;
+        if capture && matches!(resolved, ResolvedElement::Element { .. }) {
+            return Err(ToolResult::error(
+                "click.capture_id is only valid with x/y coordinates, not an element target.",
+            )
+            .with_structured(json!({"code":"invalid_arguments"})));
+        }
+        Ok(Self::Window {
+            pid,
+            button,
+            count,
+            resolved: Box::new(resolved),
+        })
     }
-    /// X11 foreground element click. Behave like a user when the element is
-    /// really on screen: activate the window and XTest-click the element's
-    /// centre. A degenerate centre — the walk answering (0,0) for a menu item
-    /// whose menu is closed used to glide the real pointer into the GNOME hot
-    /// corner — is never clicked; the observed object's AT-SPI action is fired
-    /// instead (`path: "ax_fg"`, a label the core's action record maps to
-    /// the AT-SPI transport), with the foreground activation kept, and when
-    /// that is not possible either the call is refused
-    /// (`element_bounds_unavailable`).
+}
+
+struct WindowClick {
+    plan: Admitted,
+    args: Value,
+    pid: u32,
+    button: u8,
+    count: usize,
+    modifiers: Vec<String>,
+    cursor_id: String,
+}
+
+impl ClickTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        ClickRequest::parse(&self.state, args).map(drop)
+    }
+    /// X11 foreground clicks use a real pointer only for a visible, bounded
+    /// element. A closed menu can still return a stale top-left extent.
     #[allow(clippy::too_many_arguments)]
     async fn foreground_element_click(
         &self,
@@ -1071,538 +1107,450 @@ impl Tool for ClickTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        let cursor_id = resolve_cursor_key(&args);
-        let modifiers: Vec<String> = args.str_array("modifier");
-
-        // ── Window-less screen-absolute branch (desktop target) ───────────────
-        // x,y with NO pid and NO window_id → TRUE SCREEN pixels. Foreground,
-        // desktop-scope click (the Linux peer of the Windows WindowFromPoint /
-        // macOS global-HID path). Require an explicit desktop target.
-        let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
-        let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
-        let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
-            && args.get("y").map(|v| v.is_number()).unwrap_or(false);
-        if args.get("capture_id").is_some() && !has_xy {
-            return ToolResult::error("click.capture_id requires both x and y coordinates.")
-                .with_structured(json!({ "code": "invalid_arguments" }));
-        }
-        if has_xy && !has_pid && !has_window_id {
-            let (input, n) = match parse_desktop_click_args(&args) {
-                Ok(parsed) => parsed,
-                Err(result) => return result,
-            };
-            if !modifiers.is_empty() {
-                if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
-                    return refusal;
-                }
-            }
-            let button = parse_mouse_button(input.button.unwrap_or(ClickButton::Left).as_str());
-            let plan = crate::interaction::Planned::new(
-                crate::interaction::Gesture::Click { button, count: n },
-                crate::input::delivery::DeliveryMode::Foreground,
-            )
-            .admit();
-            let space = match desktop_input_space().await {
-                Ok(space) => space,
-                Err(error) => {
-                    return ToolResult::error(format!("desktop-scope click failed: {error}"))
-                }
-            };
-            let (action_x, action_y) = if let Some(capture_id) = args.opt_str("capture_id") {
-                match crate::capture_action_frame::admit_desktop_click(
-                    &self.state.capture_service,
-                    &args,
-                    &capture_id,
-                    input.x,
-                    input.y,
-                ) {
-                    Ok(point) => point,
-                    Err(error) => return capture_admission_error(error),
-                }
-            } else {
-                (input.x, input.y)
-            };
-            let sx = action_x.round() as i32;
-            let sy = action_y.round() as i32;
-            // Glide the agent-cursor overlay to the click point first (the macOS
-            // / Windows desktop paths already do this). Without it the overlay
-            // sits idle elsewhere while only the real pointer warps, so a viewer
-            // sees the cursor "click somewhere else."
-            // The overlay draws in layout coordinates, like the input below.
-            let (overlay_x, overlay_y) = space.to_layout(sx, sy);
-            let (x, y) = (f64::from(overlay_x), f64::from(overlay_y));
-            let arrival = crate::overlay::prepare_desktop_click_cursor(&cursor_id, x, y, || {
-                self.state.cursor_registry.set_enabled(&cursor_id, true);
-                self.state.cursor_registry.update_position(&cursor_id, x, y);
-                emit_cursor_hook(&cursor_id, x, y, false);
-            })
-            .await;
-            if let Err(error) = arrival {
-                return ToolResult::error(error.to_string());
-            }
-            let r = spawn_blocking_bounded("desktop click", foreground_budget(0), move || {
-                if plan.is_native() && !modifiers.is_empty() {
-                    anyhow::bail!(
-                        "modified desktop clicks are unavailable on native Wayland: \
-                         the virtual-pointer route cannot carry keyboard modifier state"
-                    );
-                }
-                let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                crate::routes::routes().click_desktop(&space, (sx, sy), n, button, &modifier_refs)
-            })
-            .await;
-            if matches!(&r, Ok(Ok(_))) {
-                emit_cursor_hook(&cursor_id, f64::from(overlay_x), f64::from(overlay_y), true);
-                crate::overlay::send_command_for(
-                    cursor_id,
-                    cursor_overlay::OverlayCommand::ClickPulse {
-                        x: f64::from(overlay_x),
-                        y: f64::from(overlay_y),
-                    },
-                );
-            }
-            return match r {
-                // Screen-absolute click — never driver-verifiable (no
-                // read-back); the caller confirms via screenshot.
-                Ok(Ok(sender)) => sent(
-                    "click",
-                    &args,
-                    sender,
-                    ActualDelivery::NotApplicable,
-                    format!("Sent screen-absolute click at ({sx},{sy}) (desktop scope)."),
-                ),
-                Ok(Err(error)) => input_error_result(error),
-                Err(e) => ToolResult::error(format!("task error: {e}")),
-            };
-        }
-
-        let pid = match args.require_u32("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let count = click_train(args.u64_or("count", 1));
-        let button = match parse_window_click_button(&args) {
-            Ok(value) => value,
+        let (pid, button, count, resolved) = match ClickRequest::parse(&self.state, &args) {
             Err(error) => return error,
+            Ok(ClickRequest::Desktop {
+                x,
+                y,
+                button,
+                count,
+            }) => return self.desktop_click(args, (x, y), button, count).await,
+            Ok(ClickRequest::Window {
+                pid,
+                button,
+                count,
+                resolved,
+            }) => (pid, button, count, resolved),
         };
-        let plan = crate::interaction::Planned::new(
-            crate::interaction::Gesture::Click { button, count },
+        let plan = Planned::new(
+            Gesture::Click { button, count },
             crate::input::delivery::DeliveryMode::from_args(&args),
         )
         .admit();
-        let delivery = plan.delivery();
-        let isolated_background = plan.isolated();
-        // A foreground click presses its modifiers as real keys.
-        if delivery.is_foreground() && !modifiers.is_empty() {
+        let modifiers = args.str_array("modifier");
+        if plan.delivery().is_foreground() && !modifiers.is_empty() {
             if let Some(refusal) = keys_refused_while_action_runs(pid, 0).await {
                 return refusal;
             }
         }
-        let capture_id_arg = args.opt_str("capture_id");
-        let window_id_arg = args.opt_u64("window_id");
-        let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
+        let click = WindowClick {
+            plan,
+            pid,
+            button,
+            count,
+            modifiers,
+            cursor_id: resolve_cursor_key(&args),
+            args,
         };
-        let token = match prove_token_element(pid, &resolved, "click").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
-        };
-        if let Some(refusal) = refuse_if_disabled(pid, &resolved, "click").await {
-            return refusal;
-        }
-        let elem_idx_resolved: Option<usize> = match &resolved {
-            cua_driver_core::element_token::ResolvedElement::Element { element_index, .. } => {
-                Some(*element_index)
-            }
-            cua_driver_core::element_token::ResolvedElement::None => None,
-        };
-        let window_id_resolved: Option<u64> = match &resolved {
-            cua_driver_core::element_token::ResolvedElement::Element { window_id, .. } => {
-                Some(*window_id)
-            }
-            cua_driver_core::element_token::ResolvedElement::None => window_id_arg,
-        };
-
-        if capture_id_arg.is_some() && elem_idx_resolved.is_some() {
-            return ToolResult::error(
-                "click.capture_id is only valid with x/y coordinates, not an element target.",
-            )
-            .with_structured(json!({ "code": "invalid_arguments" }));
-        }
-
-        if let Some(token) = token {
-            // The observed element: its proven AT-SPI identity and the frame
-            // the snapshot recorded. Every route below acts on that identity
-            // (or its cached frame); the live ordinal `idx` is only an
-            // address within the snapshot, never used to retarget.
-            let idx = token.index;
-            let observed = token.observed.clone();
-            let xid_hint = window_id_resolved;
-            // Resolve the element's screen center + its window FIRST, so the
-            // agent cursor glides to the target *before* the click fires —
-            // matching the coordinate path below and the macOS/Windows backends.
-            // Previously perform_action ran inside this spawn_blocking, so the
-            // app updated before the cursor visibly arrived.
-            // Bounded: resolving bounds re-walks the AT-SPI tree, which on a
-            // large GTK/VCL tree can stall for minutes; a missing placement
-            // degrades to the AX action (background) or a refusal (foreground).
-            let placed = token.clone();
-            let placement = tokio::time::timeout(
-                ELEMENT_AX_BUDGET,
-                tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, f64, f64)> {
-                    let (cx, cy) = element_screen_center(pid, &placed, xid_hint)?;
-                    let xid = xid_hint
-                        .or_else(|| crate::inventory::default_window(pid))
-                        .unwrap_or(0);
-                    Ok((xid, cx, cy))
-                }),
-            )
-            .await;
-            let placement = match placement {
-                Ok(Ok(placement)) => placement,
-                Ok(Err(error)) => Err(anyhow::anyhow!("task error: {error}")),
-                Err(_elapsed) => Err(anyhow::anyhow!("element placement timed out")),
-            };
-            let placement = match element_click_placement(placement, xid_hint) {
-                Ok(placement) => placement,
-                Err(refusal) => return refusal,
-            };
-            // X11 foreground element click: behave like a user — activate the
-            // window and XTest-click the element's screen centre. No AT-SPI
-            // action, no second tree walk. Element bounds come from the
-            // (bounded) placement above.
-            if delivery.is_foreground() && !plan.is_native() {
-                return self
-                    .foreground_element_click(
-                        plan, &args, &cursor_id, pid, idx, &observed, xid_hint, placement, button,
-                        count, &modifiers,
-                    )
-                    .await;
-            }
-            if let Some((xid, sx, sy)) = placement {
-                if xid != 0 {
-                    crate::overlay::send_command_for(
-                        cursor_id.clone(),
-                        cursor_overlay::OverlayCommand::PinAbove(xid),
-                    );
-                }
-                reveal_pointer_action_target_for(
-                    &self.state,
-                    &cursor_id,
-                    sx,
-                    sy,
-                    true,
-                    frame_target_rect(observed.bounds, sx, sy),
-                )
-                .await;
-            }
-
-            // Chromium can execute a genuine AT-SPI action without focus. Try
-            // that route before applying its background synthetic-input gate.
-            // Plain Hyprland foreground clicks also retain semantic activation
-            // for offscreen controls; other pointer gestures need raw input.
-            let foreground_hyprland = plan.plugin_foreground();
-            if foreground_hyprland && window_id_resolved.is_none() {
-                return foreground_hyprland_refusal(
-                    "an exact window_id or window-bound element token is required",
-                );
-            }
-            // An AT-SPI action can open a menu or press a button, but it cannot
-            // give an entry / spin button / slider the widget focus a following
-            // type_text needs (GIMP spin scales, VS Code settings inputs). With
-            // the MPX real pointer available, click those like a user would.
-            let needs_real_click = element_needs_real_click(&observed.role);
-            // A menu / menu item's `doAction` is declined or silently ignored
-            // by LibreOffice VCL (and opens GTK menus without the pointer
-            // grab a following item click expects): with a real pointer, press
-            // it like a user would and let the popup be listed. That holds
-            // for an entry that is on screen (SHOWING: a menubar entry, an
-            // item of an open GTK3 / VCL popup). A menu item that is not
-            // showing has no point to press: gail (GTK2, GIMP) never marks
-            // menu items SHOWING, open or closed, and an item of a closed
-            // menu is still reached through its AT-SPI `click` action (the
-            // same rule the foreground route applies), so those keep the
-            // action route.
-            let real_pointer = !delivery.is_foreground()
-                && !plan.is_native()
-                && crate::input::real_pointer_input_available();
-            let menu_entry_on_screen = real_pointer && element_is_menu_role(&observed.role) && {
-                // A bounded D-Bus round-trip: off the runtime thread.
-                let observed_for_state = observed.clone();
-                let showing = tokio::task::spawn_blocking(move || {
-                    crate::atspi::element_showing_observed(&observed_for_state)
-                })
-                .await;
-                !matches!(showing, Ok(Ok(false)))
-            };
-            let real_click_role = real_pointer && (needs_real_click || menu_entry_on_screen);
-            // Without a real pointer, an editable / table cell cannot take a
-            // background click that gives it focus: refuse instead of firing
-            // an AT-SPI action whose effect is not a click.
-            if !delivery.is_foreground()
-                && !plan.is_native()
-                && needs_real_click
-                && !crate::input::real_pointer_input_available()
-            {
-                if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
+        match &*resolved {
+            ResolvedElement::None => self.coordinate_click(click).await,
+            ResolvedElement::Element { window_id, .. } => {
+                let token = match prove_token_element(pid, &resolved, "click").await {
+                    Ok(Some(token)) => token,
+                    Ok(None) => return ToolResult::error("Element token has no bound object."),
+                    Err(refusal) => return refusal,
+                };
+                if let Some(refusal) = refuse_if_disabled(pid, &resolved, "click").await {
                     return refusal;
                 }
-                return crate::input::delivery::background_unavailable_error(
-                    crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
+                self.element_click(click, *window_id, token).await
+            }
+        }
+    }
+}
+
+fn unsupported_modifiers(plan: Admitted) -> ToolResult {
+    if plan.plugin() {
+        plugin_refusal(plan, "modified clicks are unsupported")
+    } else {
+        ToolResult::error("modified clicks are unavailable on native Wayland")
+    }
+}
+
+impl ClickTool {
+    async fn desktop_click(
+        &self,
+        args: Value,
+        (px, py): (f64, f64),
+        button: u8,
+        n: usize,
+    ) -> ToolResult {
+        let modifiers = args.str_array("modifier");
+        let cursor_id = resolve_cursor_key(&args);
+        if !modifiers.is_empty() {
+            if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
+                return refusal;
+            }
+        }
+        let plan = Planned::new(
+            Gesture::Click { button, count: n },
+            crate::input::delivery::DeliveryMode::Foreground,
+        )
+        .admit();
+        let space = match desktop_input_space().await {
+            Ok(space) => space,
+            Err(error) => return ToolResult::error(format!("desktop-scope click failed: {error}")),
+        };
+        let (action_x, action_y) = if let Some(capture_id) = args.opt_str("capture_id") {
+            match crate::capture_action_frame::admit_desktop_click(
+                &self.state.capture_service,
+                &args,
+                &capture_id,
+                px,
+                py,
+            ) {
+                Ok(point) => point,
+                Err(error) => return capture_admission_error(error),
+            }
+        } else {
+            (px, py)
+        };
+        let sx = action_x.round() as i32;
+        let sy = action_y.round() as i32;
+        // The overlay and input share this layout, including negative origins.
+        let (overlay_x, overlay_y) = space.to_layout(sx, sy);
+        let (x, y) = (f64::from(overlay_x), f64::from(overlay_y));
+        let arrival = crate::overlay::prepare_desktop_click_cursor(&cursor_id, x, y, || {
+            self.state.cursor_registry.set_enabled(&cursor_id, true);
+            self.state.cursor_registry.update_position(&cursor_id, x, y);
+            emit_cursor_hook(&cursor_id, x, y, false);
+        })
+        .await;
+        if let Err(error) = arrival {
+            return ToolResult::error(error.to_string());
+        }
+        let r = spawn_blocking_bounded("desktop click", foreground_budget(0), move || {
+            if plan.is_native() && !modifiers.is_empty() {
+                anyhow::bail!(
+                    "modified desktop clicks are unavailable on native Wayland: \
+                         the virtual-pointer route cannot carry keyboard modifier state"
                 );
             }
-            if !real_click_role
-                && element_click_prefers_ax(
-                    foreground_hyprland,
-                    button,
-                    count,
-                    !modifiers.is_empty(),
+            let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+            crate::routes::routes().click_desktop(&space, (sx, sy), n, button, &modifier_refs)
+        })
+        .await;
+        if matches!(&r, Ok(Ok(_))) {
+            emit_cursor_hook(&cursor_id, f64::from(overlay_x), f64::from(overlay_y), true);
+            crate::overlay::send_command_for(
+                cursor_id,
+                cursor_overlay::OverlayCommand::ClickPulse {
+                    x: f64::from(overlay_x),
+                    y: f64::from(overlay_y),
+                },
+            );
+        }
+        match r {
+            Ok(Ok(sender)) => sent(
+                "click",
+                &args,
+                sender,
+                ActualDelivery::NotApplicable,
+                format!("Sent screen-absolute click at ({sx},{sy}) (desktop scope)."),
+            ),
+            Ok(Err(error)) => input_error_result(error),
+            Err(e) => ToolResult::error(format!("task error: {e}")),
+        }
+    }
+
+    async fn element_click(
+        &self,
+        click: WindowClick,
+        xid: u64,
+        token: crate::atspi::TokenElement,
+    ) -> ToolResult {
+        let WindowClick {
+            plan,
+            pid,
+            button,
+            count,
+            modifiers,
+            cursor_id,
+            args,
+        } = click;
+        let delivery = plan.delivery();
+        let idx = token.index;
+        let observed = token.observed.clone();
+        let xid_hint = Some(xid);
+        // This lookup is for the cursor preview. An unplaced element may
+        // still have a valid accessible action on its observed object.
+        let placed = token.clone();
+        let placement = tokio::time::timeout(
+            ELEMENT_AX_BUDGET,
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, f64, f64)> {
+                let (cx, cy) = element_screen_center(pid, &placed, xid_hint)?;
+                Ok((xid, cx, cy))
+            }),
+        )
+        .await;
+        let placement = match placement {
+            Ok(Ok(placement)) => placement,
+            Ok(Err(error)) => Err(anyhow::anyhow!("task error: {error}")),
+            Err(_elapsed) => Err(anyhow::anyhow!("element placement timed out")),
+        };
+        let placement = match element_click_placement(placement, xid_hint) {
+            Ok(placement) => placement,
+            Err(refusal) => return refusal,
+        };
+        if delivery.is_foreground() && !plan.is_native() {
+            return self
+                .foreground_element_click(
+                    plan, &args, &cursor_id, pid, idx, &observed, xid_hint, placement, button,
+                    count, &modifiers,
                 )
-            {
-                let observed_for_ax = observed.clone();
-                let guard_pid = (!plan.is_native() && !delivery.is_foreground()).then_some(pid);
-                let ax_result = match tokio::time::timeout(
-                    ELEMENT_AX_BUDGET,
-                    cua_driver_core::desktop_state::spawn_blocking(move || {
-                        // Background: an AT-SPI action can open a menu (GTK/VCL
-                        // grab the keyboard and activate the toplevel) or map a
-                        // dialog mutter then focuses. Snapshot, act, restore.
-                        match guard_pid {
-                            Some(pid) => crate::input::focus_guard::accessibility(
-                                pid,
-                                window_id_resolved.unwrap_or_default(),
-                                || crate::atspi::perform_action_observed(&observed_for_ax),
-                            ),
-                            None => crate::atspi::perform_action_observed(&observed_for_ax)
-                                .map(|value| (value, None)),
-                        }
-                    }),
-                )
-                .await
-                {
-                    Ok(joined @ Ok(_)) => joined,
-                    Ok(Err(error)) => {
-                        return atspi_click_outcome_unknown(
-                            &format!("element [{idx}]"),
-                            delivery,
-                            &error.into(),
-                        )
-                    }
-                    Err(_elapsed) => return element_ax_timeout(idx),
-                };
-                if let Ok(Ok(((_action, suspected_noop, unacknowledged), guard))) = ax_result {
-                    let mut structured = json!({
-                        "path": "ax",
-                        "verified": false,
-                        "effect": if suspected_noop { "suspected_noop" } else { "unverifiable" },
-                    });
-                    if suspected_noop {
-                        structured["escalation"] = non_ax_escalation();
-                    } else if unacknowledged {
-                        structured["note"] = json!(
-                            "no acknowledgement received for the doAction call within the \
-                             AT-SPI timeout; its effect is unknown"
-                        );
-                    }
-                    return note_action_still_running(
-                        recorded(
-                            attach_focus_guard(
-                                ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
-                                    .with_structured(structured),
-                                guard.as_ref(),
-                            ),
-                            "click",
-                            &args,
-                            ActionTransport::LinuxAtSpiAction,
-                            ActualDelivery::Background,
-                        ),
-                        pid,
-                    )
-                    .await;
-                }
-                // The observed object is gone: the snapshot is stale. Refuse
-                // rather than retarget whatever now lives at that index.
-                if let Ok(Err(error)) = &ax_result {
-                    if error.is::<crate::atspi::native::CachedElementGone>() {
-                        return ToolResult::error(format!(
-                            "AT-SPI element click failed: stale_element_token: observed \
-                             AT-SPI object [{idx}] is no longer present ({error}); \
-                             re-snapshot with get_window_state"
-                        ))
-                        .with_structured(json!({
-                            "code": "stale_element_token",
-                            "effect": "none",
-                        }));
-                    }
-                }
-                // AT-SPI errors can arrive after dispatch. Do not introduce a
-                // primary-seat replay when its semantic outcome is uncertain.
-                if foreground_hyprland {
-                    return foreground_ax_click_unknown(pid, idx);
-                }
-                // A doAction that failed after it was sent may have clicked: a
-                // pointer click on top of it would click twice.
-                if let Ok(Err(error)) = &ax_result {
-                    if crate::atspi::input_may_have_landed(error) {
-                        return atspi_click_outcome_unknown(
-                            &format!("element [{idx}] (pid {pid})"),
-                            delivery,
-                            error,
-                        );
-                    }
-                }
-            }
-            if plan.plugin() {
-                if !modifiers.is_empty() {
-                    return plugin_refusal(plan, "modified clicks are unsupported");
-                }
-                let Some(xid) = window_id_resolved else {
-                    return plugin_refusal(
-                        plan,
-                        "an exact window_id or window-bound element token is required",
-                    );
-                };
-                let point = tokio::task::spawn_blocking(move || {
-                    resolve_element_local_coords(pid, &token, Some(xid))
-                })
                 .await;
-                let (x, y) = match point {
-                    Ok(Ok((_, x, y))) => (x, y),
-                    _ => {
-                        return plugin_refusal(plan, "could not resolve exact element coordinates")
-                    }
-                };
-                let point = match WindowPoint::resolve(pid, xid, (x, y)) {
-                    Ok(point) => point,
-                    Err(error) => return input_error_result(error),
-                };
-                return plan
-                    .dispatch_pointer(
-                        &args,
-                        pid,
-                        xid,
-                        WindowCommand::Click {
-                            point,
-                            button,
-                            count,
-                        },
-                    )
-                    .await;
+        }
+        if let Some((xid, sx, sy)) = placement {
+            if xid != 0 {
+                crate::overlay::send_command_for(
+                    cursor_id.clone(),
+                    cursor_overlay::OverlayCommand::PinAbove(xid),
+                );
             }
+            reveal_pointer_action_target_for(
+                &self.state,
+                &cursor_id,
+                sx,
+                sy,
+                true,
+                frame_target_rect(observed.bounds, sx, sy),
+            )
+            .await;
+        }
+
+        // Chromium can execute a genuine AT-SPI action without focus. Try
+        // that route before applying its background synthetic-input gate.
+        // Plain Hyprland foreground clicks also retain semantic activation
+        // for offscreen controls; other pointer gestures need raw input.
+        let foreground_hyprland = plan.plugin_foreground();
+        let needs_real_click = element_needs_real_click(&observed.role);
+        // An on-screen GTK or VCL menu needs the grab of a real press.
+        // A closed or virtual menu remains an accessible action.
+        let real_pointer = !delivery.is_foreground()
+            && !plan.is_native()
+            && crate::input::real_pointer_input_available();
+        let menu_entry_on_screen = real_pointer && element_is_menu_role(&observed.role) && {
+            // A bounded D-Bus round-trip: off the runtime thread.
+            let observed_for_state = observed.clone();
+            let showing = tokio::task::spawn_blocking(move || {
+                crate::atspi::element_showing_observed(&observed_for_state)
+            })
+            .await;
+            !matches!(showing, Ok(Ok(false)))
+        };
+        let real_click_role = real_pointer && (needs_real_click || menu_entry_on_screen);
+        // Without a real pointer, an editable / table cell cannot take a
+        // background click that gives it focus: refuse instead of firing
+        // an AT-SPI action whose effect is not a click.
+        if !delivery.is_foreground()
+            && !plan.is_native()
+            && needs_real_click
+            && !crate::input::real_pointer_input_available()
+        {
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
             }
-            if plan.is_native() {
-                if !modifiers.is_empty() {
-                    return input_error_result(anyhow::anyhow!(
-                        "modified element clicks are unavailable on native Wayland: the pointer route cannot carry keyboard modifier state"
-                    ));
+            return crate::input::delivery::background_unavailable_error(
+                crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
+            );
+        }
+        if !real_click_role && plain_click(button, count, &modifiers) {
+            let observed_for_ax = observed.clone();
+            let guard_pid = (!plan.is_native() && !delivery.is_foreground()).then_some(pid);
+            let ax_result = match tokio::time::timeout(
+                ELEMENT_AX_BUDGET,
+                cua_driver_core::desktop_state::spawn_blocking(move || {
+                    // Background: an AT-SPI action can open a menu (GTK/VCL
+                    // grab the keyboard and activate the toplevel) or map a
+                    // dialog mutter then focuses. Snapshot, act, restore.
+                    match guard_pid {
+                        Some(pid) => crate::input::focus_guard::accessibility(pid, xid, || {
+                            crate::atspi::perform_action_observed(&observed_for_ax)
+                        }),
+                        None => crate::atspi::perform_action_observed(&observed_for_ax)
+                            .map(|value| (value, None)),
+                    }
+                }),
+            )
+            .await
+            {
+                Ok(joined @ Ok(_)) => joined,
+                Ok(Err(error)) => {
+                    return atspi_click_outcome_unknown(
+                        &format!("element [{idx}]"),
+                        delivery,
+                        &error.into(),
+                    )
                 }
-                if !delivery.is_foreground() {
-                    return crate::input::delivery::background_unavailable_error(
-                        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
+                Err(_elapsed) => return element_ax_timeout(idx),
+            };
+            if let Ok(Ok(((_action, suspected_noop, unacknowledged), guard))) = ax_result {
+                let mut structured = json!({
+                    "path": "ax",
+                    "verified": false,
+                    "effect": if suspected_noop { "suspected_noop" } else { "unverifiable" },
+                });
+                if suspected_noop {
+                    structured["escalation"] = non_ax_escalation();
+                } else if unacknowledged {
+                    structured["note"] = json!(
+                        "no acknowledgement received for the doAction call within the \
+                             AT-SPI timeout; its effect is unknown"
                     );
                 }
-                return input_error_result(anyhow::anyhow!(
-                    "foreground_unavailable: this Wayland element has no pointer fallback. Use invoke_menu for a menu command or click a verified pixel with x and y."
-                ));
-            }
-
-            // The AX route was unavailable. Fall back to a real MPX pointer
-            // click at the element (no focus steal), then to a target-addressed
-            // X11 event for toolkits that accept it.
-            let cursor_id_for_fallback = cursor_id.clone();
-            let result = spawn_blocking_bounded(
-                "element click",
-                foreground_budget(0),
-                move || -> anyhow::Result<PointerRoute> {
-                    let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                    let (xid2, lx, ly) = checked_element_local_coords(pid, &token, xid_hint)?;
-                    // An explicit X11 foreground request needs the real XTest path
-                    // even for a plain click. Some native widgets (notably GTK
-                    // selectable rows) expose bounds but no AT-SPI Action and
-                    // ignore a targeted XSendEvent; limiting XTest to modified
-                    // clicks made those rows addressable but not selectable.
-                    if delivery.is_foreground() {
-                        let (_, sx, sy) = placement
-                            .ok_or_else(|| anyhow::anyhow!("element screen bounds unavailable"))?;
-                        plan.x11(xid2, crate::input::ForegroundOptions::pointer(), || {
-                            crate::input::send_click_xtest_desktop_with_modifiers(
-                                sx.round() as i32,
-                                sy.round() as i32,
-                                button,
-                                count,
-                                &modifier_refs,
-                            )
-                        })
-                        .map(|((), report)| PointerRoute::Foreground {
-                            menu_open: report.menu_open,
-                        })
-                    } else {
-                        let click = || {
-                            if modifier_refs.is_empty() {
-                                x11_pixel_click_no_focus_steal(
-                                    &cursor_id_for_fallback,
-                                    xid2,
-                                    lx as i32,
-                                    ly as i32,
-                                    button,
-                                    count,
-                                )
-                            } else {
-                                crate::input::send_click_with_modifiers(
-                                    xid2,
-                                    lx as i32,
-                                    ly as i32,
-                                    count,
-                                    button,
-                                    &modifier_refs,
-                                )
-                                .map(|()| PointerRoute::Synthetic)
-                            }
-                        };
-                        x11_background_click(pid, click)
-                    }
-                },
-            )
-            .await;
-            let mode_label = if delivery.is_foreground() {
-                "foreground"
-            } else {
-                "background"
-            };
-            return match result {
-                // The MPX route reports its cheap post-checks (screen region
-                // around the element, focus untouched); the other routes stay
-                // unverifiable and the caller confirms via screenshot.
-                Ok(Ok(route)) => {
-                    attach_focused_cell(
-                        recorded(
-                            ToolResult::text(format!(
-                                "Pointer click on [{idx}] (pid {pid}) {}",
-                                route.text_suffix(mode_label)
-                            ))
-                            .with_structured(route.structured(mode_label)),
-                            "click",
-                            &args,
-                            route.transport(),
-                            plan.actual(),
+                return note_action_still_running(
+                    recorded(
+                        attach_focus_guard(
+                            ToolResult::text(format!("Clicked element [{idx}] (pid {pid})."))
+                                .with_structured(structured),
+                            guard.as_ref(),
                         ),
-                        pid,
-                    )
-                    .await
+                        "click",
+                        &args,
+                        ActionTransport::LinuxAtSpiAction,
+                        ActualDelivery::Background,
+                    ),
+                    pid,
+                )
+                .await;
+            }
+            // The observed object is gone: the snapshot is stale. Refuse
+            // rather than retarget whatever now lives at that index.
+            if let Ok(Err(error)) = &ax_result {
+                if error.is::<crate::atspi::native::CachedElementGone>() {
+                    return ToolResult::error(format!(
+                        "AT-SPI element click failed: stale_element_token: observed \
+                             AT-SPI object [{idx}] is no longer present ({error}); \
+                             re-snapshot with get_window_state"
+                    ))
+                    .with_structured(json!({
+                        "code": "stale_element_token",
+                        "effect": "none",
+                    }));
                 }
-                Ok(Err(e)) => input_error_result(e.context("AT-SPI element click failed")),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
-            };
+            }
+            // AT-SPI errors can arrive after dispatch. Do not introduce a
+            // primary-seat replay when its semantic outcome is uncertain.
+            if foreground_hyprland {
+                return foreground_ax_click_unknown(pid, idx);
+            }
+            // A doAction that failed after it was sent may have clicked: a
+            // pointer click on top of it would click twice.
+            if let Ok(Err(error)) = &ax_result {
+                if crate::atspi::input_may_have_landed(error) {
+                    return atspi_click_outcome_unknown(
+                        &format!("element [{idx}] (pid {pid})"),
+                        delivery,
+                        error,
+                    );
+                }
+            }
         }
+        if !plan.isolated() {
+            if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
+                return refusal;
+            }
+        }
+        if plan.is_native() {
+            if let Some(refusal) = plan.physical_refusal() {
+                return refusal;
+            }
+            if !modifiers.is_empty() {
+                return unsupported_modifiers(plan);
+            }
+            let point = spawn_blocking_bounded("element click", foreground_budget(0), move || {
+                anyhow::ensure!(
+                    crate::atspi::element_showing_observed(&token.observed)?,
+                    "element_bounds_unavailable: target is not showing"
+                );
+                WindowPoint::element(pid, xid, &token)
+            })
+            .await;
+            let point = match point {
+                Ok(Ok(point)) => point,
+                Ok(Err(error)) => return input_error_result(error),
+                Err(error) => return ToolResult::error(format!("Task error: {error}")),
+            };
+            return plan
+                .dispatch_pointer(
+                    &args,
+                    pid,
+                    xid,
+                    WindowCommand::Click {
+                        point,
+                        button,
+                        count,
+                    },
+                )
+                .await;
+        }
+        // Only the background X11 path is left. A dispatched AT-SPI
+        // command and every foreground gesture already returned above.
+        let result = spawn_blocking_bounded(
+            "element click",
+            foreground_budget(0),
+            move || -> anyhow::Result<PointerRoute> {
+                let (id, lx, ly) = checked_element_local_coords(pid, &token, xid_hint)?;
+                x11_background_click(pid, || {
+                    if modifiers.is_empty() {
+                        x11_pixel_click_no_focus_steal(
+                            &cursor_id, id, lx as i32, ly as i32, button, count,
+                        )
+                    } else {
+                        let modifiers: Vec<_> = modifiers.iter().map(String::as_str).collect();
+                        crate::input::send_click_with_modifiers(
+                            id, lx as i32, ly as i32, count, button, &modifiers,
+                        )?;
+                        Ok(PointerRoute::Synthetic)
+                    }
+                })
+            },
+        )
+        .await;
+        let mode_label = "background";
+        match result {
+            // The MPX route reports its cheap post-checks (screen region
+            // around the element, focus untouched); the other routes stay
+            // unverifiable and the caller confirms via screenshot.
+            Ok(Ok(route)) => {
+                attach_focused_cell(
+                    recorded(
+                        ToolResult::text(format!(
+                            "Pointer click on [{idx}] (pid {pid}) {}",
+                            route.text_suffix(mode_label)
+                        ))
+                        .with_structured(route.structured(mode_label)),
+                        "click",
+                        &args,
+                        route.transport(),
+                        plan.actual(),
+                    ),
+                    pid,
+                )
+                .await
+            }
+            Ok(Err(e)) => input_error_result(e.context("AT-SPI element click failed")),
+            Err(e) => ToolResult::error(format!("Task error: {e}")),
+        }
+    }
 
+    async fn coordinate_click(&self, click: WindowClick) -> ToolResult {
+        let WindowClick {
+            plan,
+            pid,
+            button,
+            count,
+            modifiers,
+            cursor_id,
+            args,
+        } = click;
+        let delivery = plan.delivery();
+        let capture_id_arg = args.opt_str("capture_id");
         // Chromium drops background pointer events, but on X11 the AT-SPI
         // action of the control under a plain left click still lands: that
         // route tries it first and refuses only on a miss.
-        let plain_left = button == 1 && count == 1 && modifiers.is_empty();
-        let chromium_atspi_only = match (!isolated_background)
+        let plain_left = plain_click(button, count, &modifiers);
+        let chromium_atspi_only = match (!plan.isolated())
             .then(|| unavailable_chromium_background(pid, delivery))
             .flatten()
         {
@@ -1732,16 +1680,7 @@ impl Tool for ClickTool {
             glide_target.map(|(sx, sy)| (sx.round() as i32, sy.round() as i32));
         if let Some(point) = native_point {
             if !modifiers.is_empty() {
-                return if plan.plugin() {
-                    plugin_refusal(plan, "modified clicks are unsupported")
-                } else {
-                    ToolResult::error(
-                        "modified coordinate clicks are unavailable on native Wayland",
-                    )
-                };
-            }
-            if plan.plugin() && window_id_resolved.is_none() {
-                return plugin_refusal(plan, "an exact window_id is required");
+                return unsupported_modifiers(plan);
             }
             if !delivery.is_foreground() && plain_left {
                 let (output_x, output_y) = point.xy();
@@ -1794,95 +1733,106 @@ impl Tool for ClickTool {
                 (xi, yi),
             );
         }
-        let cursor_id_for_task = cursor_id.clone();
-        let modifiers_for_task = modifiers.clone();
-        // delivery_mode: background (default) = no-focus-steal injection;
+
         enum PixelClick {
             X11(Box<PointerRoute>),
             Chromium,
             NoControl,
         }
-        let result = spawn_blocking_bounded("foreground click", foreground_budget(0), move || -> anyhow::Result<(PixelClick,Option<crate::input::ForegroundReport>, Option<crate::input::FocusGuardReport>)> {
-            let inject = |fg: bool| -> anyhow::Result<PixelClick> {
-                            if !fg && button == 1 && count == 1 && modifiers_for_task.is_empty() {
-                    // The accessible action under the point may open a menu or
-                    // a dialog that takes the focus: guard and restore. With a
-                    // real pointer available, an entry / spin button / cell
-                    // under the point is left to the MPX click below (its
-                    // `doAction` would not focus it for a following type_text).
-                    // Chromium: an editable's action does not focus it for a
-                    // following type, so leave it to the refusal.
-                    let real_click_for_focus_roles =
-                        chromium_atspi_only || crate::input::real_pointer_input_available();
-                    match crate::atspi::perform_action_at_point_in(
-                        pid, xid, xi, yi, real_click_for_focus_roles,
-                    ) {
-                        Ok(Some(hit)) => return Ok(PixelClick::X11(Box::new(PointerRoute::Atspi(hit)))),
-                        // A pointer fallback could click twice after a send.
-                        Err(error) if crate::atspi::input_may_have_landed(&error) => return Err(error),
-                        _ => {}
+        type Delivered = (
+            PixelClick,
+            Option<crate::input::ForegroundReport>,
+            Option<crate::input::FocusGuardReport>,
+        );
+        let result = spawn_blocking_bounded(
+            "X11 click",
+            foreground_budget(0),
+            move || -> anyhow::Result<Delivered> {
+                let inject = |fg: bool| -> anyhow::Result<PixelClick> {
+                    if !fg && plain_left {
+                        // The accessible action under the point may open a menu or
+                        // a dialog that takes the focus: guard and restore. With a
+                        // real pointer available, an entry / spin button / cell
+                        // under the point is left to the MPX click below (its
+                        // `doAction` would not focus it for a following type_text).
+                        // Chromium: an editable's action does not focus it for a
+                        // following type, so leave it to the refusal.
+                        let real_click_for_focus_roles =
+                            chromium_atspi_only || crate::input::real_pointer_input_available();
+                        match crate::atspi::perform_action_at_point_in(
+                            pid,
+                            xid,
+                            xi,
+                            yi,
+                            real_click_for_focus_roles,
+                        ) {
+                            Ok(Some(hit)) => {
+                                return Ok(PixelClick::X11(Box::new(PointerRoute::Atspi(hit))))
+                            }
+                            // A pointer fallback could click twice after a send.
+                            Err(error) if crate::atspi::input_may_have_landed(&error) => {
+                                return Err(error)
+                            }
+                            _ => {}
+                        }
                     }
-                }
-                if chromium_atspi_only {
-                    return Ok(PixelClick::Chromium);
-                }
-                if !fg
-                    && !crate::input::real_pointer_input_available()
-                    && synthetic_pointer_is_dropped(pid)
-                {
-                    // No accessible actuator covers the point and the only
-                    // route left is a synthetic XSendEvent that this toolkit
-                    // (GTK3/4 XInput2, LibreOffice VCL) discards. Say so
-                    // instead of reporting a click that changed nothing.
-                    return Ok(PixelClick::NoControl);
-                }
-                if fg {
-                    // Foreground: the window is already activated. Deliver a REAL
-                    // XTest warp+button click. Synthetic XSendEvent button events
-                    // are dropped by GTK/Qt/Chromium/Firefox, and the MPX uinput
-                    // path needs /dev/uinput, which headless X servers
-                    // (Xvfb/Xtigervnc) lack — so neither focuses the clicked
-                    // widget. XTest is accepted as real input and gives the
-                    // widget keyboard focus, so a following type lands.
-                    let (sx, sy) = window_local_to_screen(xid, xi as f64, yi as f64)?;
-                    let modifier_refs: Vec<&str> =
-                        modifiers_for_task.iter().map(String::as_str).collect();
-                    crate::input::send_click_xtest_desktop_with_modifiers(
-                        sx.round() as i32,
-                        sy.round() as i32,
-                        button,
-                        count,
-                        &modifier_refs,
+                    if chromium_atspi_only {
+                        return Ok(PixelClick::Chromium);
+                    }
+                    if !fg
+                        && !crate::input::real_pointer_input_available()
+                        && synthetic_pointer_is_dropped(pid)
+                    {
+                        // No accessible actuator covers the point and the only
+                        // route left is a synthetic XSendEvent that this toolkit
+                        // (GTK3/4 XInput2, LibreOffice VCL) discards. Say so
+                        // instead of reporting a click that changed nothing.
+                        return Ok(PixelClick::NoControl);
+                    }
+                    if fg {
+                        // Foreground: the window is already activated. Deliver a REAL
+                        // XTest warp+button click. Synthetic XSendEvent button events
+                        // are dropped by GTK/Qt/Chromium/Firefox, and the MPX uinput
+                        // path needs /dev/uinput, which headless X servers
+                        // (Xvfb/Xtigervnc) lack — so neither focuses the clicked
+                        // widget. XTest is accepted as real input and gives the
+                        // widget keyboard focus, so a following type lands.
+                        let (sx, sy) = window_local_to_screen(xid, xi as f64, yi as f64)?;
+                        let modifier_refs: Vec<&str> =
+                            modifiers.iter().map(String::as_str).collect();
+                        crate::input::send_click_xtest_desktop_with_modifiers(
+                            sx.round() as i32,
+                            sy.round() as i32,
+                            button,
+                            count,
+                            &modifier_refs,
+                        )?;
+                        return Ok(PixelClick::X11(Box::new(PointerRoute::Foreground {
+                            menu_open: None,
+                        })));
+                    }
+                    if modifiers.is_empty() {
+                        let route =
+                            x11_pixel_click_no_focus_steal(&cursor_id, xid, xi, yi, button, count)?;
+                        return Ok(PixelClick::X11(Box::new(route)));
+                    }
+                    let modifiers: Vec<_> = modifiers.iter().map(String::as_str).collect();
+                    crate::input::send_click_with_modifiers(
+                        xid, xi, yi, count, button, &modifiers,
                     )?;
-                    return Ok(PixelClick::X11(Box::new(PointerRoute::Foreground{menu_open:None})));
+                    Ok(PixelClick::X11(Box::new(PointerRoute::Synthetic)))
+                };
+                if delivery.is_foreground() {
+                    plan.x11(xid, crate::input::ForegroundOptions::pointer(), || {
+                        inject(true)
+                    })
+                    .map(|(route, report)| (route, Some(report), None))
+                } else {
+                    crate::input::focus_guard::guarded(Some(pid), || inject(false))
+                        .map(|(route, guard)| (route, None, guard))
                 }
-                if modifiers_for_task.is_empty() {
-                    let route = x11_pixel_click_no_focus_steal(
-                        &cursor_id_for_task,
-                        xid,
-                        xi,
-                        yi,
-                        button,
-                        count,
-                    )?;
-                    return Ok(PixelClick::X11(Box::new(route)));
-                }
-                let modifiers: Vec<_> = modifiers_for_task.iter().map(String::as_str).collect();
-                crate::input::send_click_with_modifiers(xid, xi, yi, count, button, &modifiers)?;
-                Ok(PixelClick::X11(Box::new(PointerRoute::Synthetic)))
-            };
-            if delivery.is_foreground() {
-                plan.x11(
-                    xid,
-                    crate::input::ForegroundOptions::pointer(),
-                    || inject(true),
-                )
-                .map(|(route,report)|(route,Some(report),None))
-            } else {
-                crate::input::focus_guard::guarded(Some(pid), || inject(false))
-                    .map(|(route,guard)|(route,None,guard))
-            }
-        })
+            },
+        )
         .await;
         let mode_label = if delivery.is_foreground() {
             "foreground"

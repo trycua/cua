@@ -393,26 +393,23 @@ impl Tool for ScrollTool {
                     "an exact window_id or window-bound element token is required",
                 );
             }
-            let point =
-                match spawn_blocking_bounded("scroll target", foreground_budget(0), move || {
-                    let local = match (pixel_target, token) {
-                        (Some(point), _) => Some(point),
-                        (None, Some(element)) => {
-                            let (_, x, y) = resolve_element_local_coords(pid, &element, Some(xid))?;
-                            Some((x, y))
-                        }
-                        (None, None) => None,
-                    };
-                    local.map(|p| WindowPoint::resolve(pid, xid, p)).transpose()
-                })
-                .await
-                {
-                    Ok(Ok(point)) => point,
-                    Ok(Err(error)) => return input_error_result(error),
-                    Err(error) => {
-                        return ToolResult::error(format!("Scroll target task failed: {error}"))
-                    }
-                };
+            let point = match spawn_blocking_bounded(
+                "scroll target",
+                foreground_budget(0),
+                move || match (pixel_target, token) {
+                    (Some(point), _) => WindowPoint::resolve(pid, xid, point).map(Some),
+                    (None, Some(element)) => WindowPoint::element(pid, xid, &element).map(Some),
+                    (None, None) => Ok(None),
+                },
+            )
+            .await
+            {
+                Ok(Ok(point)) => point,
+                Ok(Err(error)) => return input_error_result(error),
+                Err(error) => {
+                    return ToolResult::error(format!("Scroll target task failed: {error}"))
+                }
+            };
             return plan
                 .dispatch_pointer(
                     &args,

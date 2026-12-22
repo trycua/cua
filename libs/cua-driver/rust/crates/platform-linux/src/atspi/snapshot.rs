@@ -14,7 +14,7 @@
 //!    snapshot reported). Re-walking large trees (LibreOffice, GIMP, Nautilus)
 //!    was the multi-second stall behind every element-index click.
 //!
-//! 2. A process-global (pid, xid) side index over the same elements, so the
+//! 2. A process-global (pid, WindowKey) side index over the same elements, so the
 //!    free functions in `atspi` (perform_action, get_element_bounds,
 //!    perform_action_at_point_in, ...) can consult the last snapshot by window
 //!    without the tool state threaded through every input path.
@@ -25,18 +25,68 @@
 //! discovery-only.
 
 use super::native::{self, ObjectRef};
-use super::{AtspiIdentity, AtspiNode};
+use super::{AtspiIdentity, AtspiNode, Grounding, LocalRect};
+use crate::inventory::{self, Placement, WindowBasis, WindowKey};
+use anyhow::{ensure, Context};
 use cua_driver_core::snapshot_store::{SnapshotPayload, SnapshotStore};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CacheKey {
-    pub pid: u32,
-    pub xid: u64,
+struct CacheKey {
+    pid: u32,
+    window: WindowKey,
 }
 
-/// One indexed element as the last `get_window_state` snapshot saw it.
+#[derive(Debug, Clone)]
+pub(crate) struct ElementFrame {
+    basis: Arc<WindowBasis>,
+    local: LocalRect,
+}
+
+impl ElementFrame {
+    fn live(&self, pid: u32, xid: Option<u64>) -> anyhow::Result<inventory::WindowRecord> {
+        let key = self.basis.key;
+        ensure!(xid.is_none_or(|id| id == key.id), "window_identity_stale");
+        inventory::resolve(key, Some(pid))
+    }
+
+    fn checked(&self, basis: WindowBasis) -> anyhow::Result<LocalRect> {
+        ensure!(
+            basis == *self.basis,
+            "window_identity_stale: element belongs to a different surface or size"
+        );
+        Ok(self.local)
+    }
+
+    fn center(&self, basis: WindowBasis) -> anyhow::Result<(f64, f64)> {
+        let local = self.checked(basis)?;
+        let (x, y) = local.origin.xy();
+        let (w, h) = local.size;
+        ensure!(w != 0 && h != 0, "element_bounds_unavailable");
+        Ok((
+            f64::from(x) + f64::from(w) / 2.0,
+            f64::from(y) + f64::from(h) / 2.0,
+        ))
+    }
+
+    fn project(
+        &self,
+        basis: WindowBasis,
+        placement: Placement,
+    ) -> anyhow::Result<(i32, i32, u32, u32)> {
+        let local = self.checked(basis)?;
+        let (x, y) = local.origin.xy();
+        let (width, height) = local.size;
+        Ok((
+            placement.x.checked_add(x).context("geometry_overflow")?,
+            placement.y.checked_add(y).context("geometry_overflow")?,
+            width,
+            height,
+        ))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CachedElement {
     /// Opaque AT-SPI path hash (legacy `element_key`).
@@ -55,6 +105,40 @@ pub struct CachedElement {
     pub in_web_content: bool,
     /// Screen-space frame `(x, y, w, h)` when the snapshot resolved one.
     pub bounds: Option<(i32, i32, u32, u32)>,
+    // A native snapshot retains local coordinates, never an absolute
+    // origin that could go stale after the compositor moves the window.
+    pub(crate) frame: Option<ElementFrame>,
+}
+impl CachedElement {
+    /// A native pointer target needs local measurements tied to this exact
+    /// surface. Keep the record so aiming cannot subtract a later origin.
+    pub(crate) fn local_center(
+        &self,
+        pid: u32,
+        xid: Option<u64>,
+    ) -> anyhow::Result<(inventory::WindowRecord, (f64, f64))> {
+        let frame = self
+            .frame
+            .as_ref()
+            .context("element_bounds_unavailable: no grounded window frame")?;
+        let live = frame.live(pid, xid)?;
+        let center = frame.center(live.basis().context("surface_identity_unproven")?)?;
+        Ok((live, center))
+    }
+
+    pub(crate) fn screen_bounds(
+        &self,
+        pid: u32,
+        xid: Option<u64>,
+    ) -> anyhow::Result<Option<(i32, i32, u32, u32)>> {
+        let Some(frame) = &self.frame else {
+            return Ok(self.bounds);
+        };
+        let live = frame.live(pid, xid)?;
+        let basis = live.basis().context("surface_identity_unproven")?;
+        let placement = live.placement.context("window_unplaced")?;
+        frame.project(basis, placement).map(Some)
+    }
 }
 
 pub struct AtspiSnapshot {
@@ -87,6 +171,7 @@ impl AtspiSnapshot {
                         disabled: node.enabled == Some(false),
                         in_web_content: node.in_web_content,
                         bounds: None,
+                        frame: None,
                     },
                 ))
             })
@@ -114,7 +199,7 @@ impl SnapshotPayload for AtspiSnapshot {
 
 pub type Snapshots = SnapshotStore<AtspiSnapshot>;
 
-// -- (pid, xid) side index ----------------------------------------------------
+// -- (pid, WindowKey) side index ----------------------------------------------------
 
 type SideIndex = HashMap<CacheKey, Arc<HashMap<usize, CachedElement>>>;
 
@@ -130,35 +215,52 @@ pub(crate) fn update_snapshot(
     xid: u64,
     nodes: &[AtspiNode],
     bounds: &[(usize, i32, i32, u32, u32)],
+    grounding: Option<&Grounding>,
 ) -> AtspiSnapshot {
-    let snapshot = AtspiSnapshot::from_nodes_with_bounds(nodes, bounds);
-    store()
-        .lock()
-        .unwrap()
-        .insert(CacheKey { pid, xid }, snapshot.elements.clone());
+    let window = WindowKey::current(xid);
+    let mut snapshot = AtspiSnapshot::from_nodes_with_bounds(nodes, bounds);
+    if let Some(grounding) = grounding {
+        let basis = Arc::new(grounding.basis);
+        for (idx, element) in Arc::make_mut(&mut snapshot.elements) {
+            element.bounds = None;
+            element.frame = grounding.elements.get(idx).map(|local| ElementFrame {
+                basis: basis.clone(),
+                local: *local,
+            });
+        }
+    }
+    let mut index = store().lock().unwrap();
+    index.retain(|key, _| key.window.generation == window.generation);
+    index.insert(CacheKey { pid, window }, snapshot.elements.clone());
     snapshot
 }
 
 /// Forget the side-index entry for (pid, xid) (the runtime cache is retired
 /// separately by the owning `SnapshotStore`).
 pub(crate) fn forget_window(pid: u32, xid: u64) {
-    store().lock().unwrap().remove(&CacheKey { pid, xid });
+    let window = WindowKey::current(xid);
+    store().lock().unwrap().remove(&CacheKey { pid, window });
 }
 
 fn snapshot_for(pid: u32, xid: Option<u64>) -> Option<Arc<HashMap<usize, CachedElement>>> {
+    let generation = crate::session::current().generation;
     let store = store().lock().unwrap();
-    match xid {
-        Some(xid) => store.get(&CacheKey { pid, xid }).cloned(),
-        // Callers that lack an xid get the first snapshot found for the pid.
-        None => store
-            .iter()
-            .find(|(key, _)| key.pid == pid)
-            .map(|(_, elements)| elements.clone()),
+    if let Some(id) = xid {
+        return store
+            .get(&CacheKey {
+                pid,
+                window: WindowKey { generation, id },
+            })
+            .cloned();
     }
+    let mut windows = store
+        .iter()
+        .filter(|(key, _)| key.pid == pid && key.window.generation == generation);
+    let (_, only) = windows.next()?;
+    windows.next().is_none().then(|| only.clone())
 }
 
-/// The cached element at `idx` for (pid, xid); with `xid == None`, the first
-/// snapshot recorded for `pid`.
+/// A PID alone names a snapshot only while exactly one window matches.
 pub(crate) fn cached_element(pid: u32, xid: Option<u64>, idx: usize) -> Option<CachedElement> {
     snapshot_for(pid, xid)?.get(&idx).cloned()
 }
@@ -354,7 +456,78 @@ mod tests {
     }
 
     #[test]
+    fn same_pid_snapshots_do_not_supply_each_others_bounds() {
+        let _session = crate::test_env::stable_session();
+        let pid = 424_244;
+        for id in [11, 12] {
+            update_snapshot(pid, id, &[node(1)], &[(1, id as i32, 0, 12, 15)], None);
+        }
+        assert!(cached_element(pid, None, 1).is_none());
+        assert_eq!(
+            cached_element(pid, Some(12), 1).unwrap().bounds.unwrap().0,
+            12
+        );
+        forget_window(pid, 12);
+        assert_eq!(cached_element(pid, None, 1).unwrap().bounds.unwrap().0, 11);
+        forget_window(pid, 11);
+    }
+
+    #[test]
+    fn native_element_tracks_moves_but_refuses_siblings_and_resizes() {
+        let _session = crate::test_env::stable_session();
+        let pid = std::process::id();
+        let basis = WindowBasis {
+            key: WindowKey::current(902),
+            owner: crate::session::ProcessInstance::read(pid).unwrap(),
+            provider: crate::inventory::Provider::Sway,
+            size: (400, 240),
+            content_offset: (0, 0),
+        };
+        let local = LocalRect {
+            origin: crate::layout::space::Point::new(31, 12),
+            size: (100, 21),
+        };
+        let snapshot = update_snapshot(
+            pid,
+            902,
+            &[node(1)],
+            &[(1, 31, 12, 100, 21)],
+            Some(&Grounding {
+                basis,
+                elements: HashMap::from([(1, local)]),
+                observations: HashMap::new(),
+            }),
+        );
+        let element = snapshot.retain(1).unwrap();
+        assert!(element.bounds.is_none());
+        let frame = element.frame.unwrap();
+        let moved = Placement {
+            x: -1000,
+            y: 30,
+            width: 400,
+            height: 240,
+        };
+        assert_eq!(frame.center(basis).unwrap(), (81.0, 22.5));
+        assert_eq!(frame.project(basis, moved).unwrap(), (-969, 42, 100, 21));
+        for different in [
+            WindowBasis {
+                key: WindowKey::current(903),
+                ..basis
+            },
+            WindowBasis {
+                size: (401, 240),
+                ..basis
+            },
+        ] {
+            assert!(frame.center(different).is_err());
+            assert!(frame.project(different, moved).is_err());
+        }
+        forget_window(pid, 902);
+    }
+
+    #[test]
     fn snapshot_hit_test_never_picks_a_disabled_control() {
+        let _session = crate::test_env::stable_session();
         let pid = 424_243;
         let mut disabled = node_with_role(1, "push button");
         disabled.enabled = Some(false);
@@ -364,6 +537,7 @@ mod tests {
             77,
             &nodes,
             &[(0, 0, 0, 500, 500), (1, 100, 100, 50, 20)],
+            None,
         );
         assert!(snapshot.retain(1).unwrap().disabled);
         let (idx, _) = hit_test(pid, 77, 110, 110).expect("hit");
@@ -373,6 +547,7 @@ mod tests {
 
     #[test]
     fn snapshot_hit_test_prefers_smallest_real_actuator_and_keeps_refs() {
+        let _session = crate::test_env::stable_session();
         let pid = 424_242;
         let nodes = vec![
             node_with_role(0, "panel"),
@@ -388,6 +563,7 @@ mod tests {
                 (1, 100, 100, 50, 20),
                 (2, 105, 102, 40, 16),
             ],
+            None,
         );
         assert_eq!(snapshot.retain(1).unwrap().bounds, Some((100, 100, 50, 20)));
         let (idx, element) = hit_test(pid, 77, 110, 110).expect("hit");

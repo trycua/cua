@@ -840,7 +840,7 @@ pub fn get_element_bounds_for_window(
 /// caller re-walks.
 fn cached_bounds(pid: u32, xid: Option<u64>, idx: usize) -> Option<(i32, i32, u32, u32)> {
     let element = cache::cached_element(pid, xid, idx)?;
-    if let Some(bounds) = element.bounds {
+    if let Some(bounds) = element.screen_bounds(pid, xid).ok()? {
         return Some(bounds);
     }
     let object_ref = element.object_ref.as_ref()?;
@@ -996,7 +996,7 @@ pub fn token_bounds(
     xid: Option<u64>,
     token: &TokenElement,
 ) -> Result<(i32, i32, u32, u32)> {
-    if let Some(bounds) = token.observed.bounds {
+    if let Some(bounds) = token.observed.screen_bounds(pid, xid)? {
         return Ok(bounds);
     }
     token.act(
@@ -1359,6 +1359,7 @@ mod token_dispatch_tests {
                 disabled: false,
                 in_web_content: false,
                 bounds: None,
+                frame: None,
             },
             proof,
         )
@@ -1415,6 +1416,7 @@ mod token_dispatch_tests {
 
     #[test]
     fn a_walked_action_addresses_the_node_it_walked_not_another_window_at_its_index() {
+        let _session = crate::test_env::stable_session();
         // Window A's snapshot is retained with an element at the same index
         // as the consent control a walk of window B found.
         let pid = 515_252;
@@ -1445,7 +1447,7 @@ mod token_dispatch_tests {
                 path: path.into(),
             }),
         };
-        cache::update_snapshot(pid, 1, &[node("/window_a/button")], &[]);
+        cache::update_snapshot(pid, 1, &[node("/window_a/button")], &[], None);
         let walked = node("/window_b/button");
         let (identity, object) = walked_object(&walked).expect("walked node is addressable");
         assert_eq!(identity.path, "/window_b/button");

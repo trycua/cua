@@ -54,6 +54,18 @@ impl WindowPoint {
         })
     }
 
+    pub(crate) fn element(pid: u32, id: u64, token: &crate::atspi::TokenElement) -> Result<Self> {
+        let (record, (x, y)) = token.observed.local_center(pid, Some(id))?;
+        let aimed = Aimed::local(
+            &crate::layout::LayoutSnapshot::current()?,
+            &record,
+            Point::new(x.floor() as i32, y.floor() as i32),
+        )?;
+        Ok(Self {
+            local: Point::new(x, y),
+            aimed,
+        })
+    }
     pub(crate) fn xy(self) -> (i32, i32) {
         self.aimed.xy()
     }

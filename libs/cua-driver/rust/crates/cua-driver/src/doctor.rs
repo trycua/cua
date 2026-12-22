@@ -643,26 +643,26 @@ fn append_platform_probes(report: &mut Report) {
 
 #[cfg(target_os = "macos")]
 fn append_input_probes(report: &mut Report, monitoring: bool, secure: Option<bool>) {
-    let mut access = if monitoring {
-        Probe::ok("input monitoring", "granted")
-    } else {
-        Probe::warn(
-            "input monitoring",
-            "not granted (optional for input delivery)",
-        )
-    };
+    let mut access = Probe::ok(
+        "input monitoring",
+        if monitoring {
+            "granted"
+        } else {
+            "not granted (optional, not used for sending input)"
+        },
+    );
     access.data = Some(serde_json::json!({ "input_monitoring": monitoring }));
     report.push(access);
 
     let mut input = match secure {
         Some(false) => Probe::ok("secure event input", "inactive"),
-        Some(true) => Probe::warn(
+        Some(true) => Probe::ok(
             "secure event input",
-            "active; wait for secure entry to finish before sending keystrokes",
+            "active; macOS hides key presses from event listeners, the driver still sends keys",
         ),
         None => Probe::warn(
             "secure event input",
-            "unknown; cannot send synthetic keystrokes",
+            "unknown; the main thread did not respond",
         ),
     };
     input.data = Some(serde_json::json!({ "secure_event_input_enabled": secure }));
@@ -959,17 +959,25 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn input_warnings_are_structured_and_nonfatal() {
-        let mut report = Report::default();
-        append_input_probes(&mut report, false, Some(true));
-        let json = report.to_json();
-        assert_eq!(json["ok"], true);
-        assert_eq!(json["probes"][0]["data"]["input_monitoring"], false);
-        assert_eq!(json["probes"][1]["status"], "warn");
-        assert_eq!(
-            json["probes"][1]["data"]["secure_event_input_enabled"],
-            true
-        );
+    fn input_probes_warn_only_when_the_state_is_unknown() {
+        let probes = |monitoring, secure| {
+            let mut report = Report::default();
+            append_input_probes(&mut report, monitoring, secure);
+            let json = report.to_json();
+            assert_eq!(json["ok"], true);
+            json["probes"].clone()
+        };
+
+        let active = probes(false, Some(true));
+        assert_eq!(active[0]["status"], "ok");
+        assert_eq!(active[0]["data"]["input_monitoring"], false);
+        assert_eq!(active[1]["status"], "ok");
+        assert_eq!(active[1]["data"]["secure_event_input_enabled"], true);
+
+        let unknown = probes(true, None);
+        assert_eq!(unknown[0]["status"], "ok");
+        assert_eq!(unknown[1]["status"], "warn");
+        assert!(unknown[1]["data"]["secure_event_input_enabled"].is_null());
     }
 
     #[test]

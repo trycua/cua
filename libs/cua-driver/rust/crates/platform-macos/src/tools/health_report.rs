@@ -297,14 +297,14 @@ fn screen_recording_check(granted: bool, bundle_identifier: Option<String>) -> C
 
 fn input_monitoring_check(granted: bool) -> CheckEntry {
     // A missing optional grant must not degrade an otherwise healthy driver.
-    if granted {
-        CheckEntry::pass(NAME_TCC_INPUT_MONITORING, "Input Monitoring is granted.")
-    } else {
-        CheckEntry::skip(
-            NAME_TCC_INPUT_MONITORING,
-            "Input Monitoring is not granted. It is optional for input delivery.",
-        )
-    }
+    CheckEntry::pass(
+        NAME_TCC_INPUT_MONITORING,
+        if granted {
+            "Input Monitoring is granted."
+        } else {
+            "Input Monitoring is not granted. It is optional and not used for sending input."
+        },
+    )
     .with_data(CheckData {
         input_monitoring: Some(granted),
         ..Default::default()
@@ -312,17 +312,17 @@ fn input_monitoring_check(granted: bool) -> CheckEntry {
 }
 
 fn secure_event_input_check(enabled: Option<bool>) -> CheckEntry {
+    // Any focused password field turns this on, so it never fails the report.
     match enabled {
         Some(false) => CheckEntry::pass(NAME_SECURE_EVENT_INPUT, "Secure Event Input is inactive."),
-        Some(true) => CheckEntry::fail(
+        Some(true) => CheckEntry::pass(
             NAME_SECURE_EVENT_INPUT,
-            "Secure Event Input is active. Synthetic keystrokes are blocked.",
-            "Wait for secure entry to finish before sending keystrokes.",
+            "Secure Event Input is active. macOS hides key presses from event listeners; \
+             the driver still sends keys.",
         ),
-        None => CheckEntry::fail(
+        None => CheckEntry::skip(
             NAME_SECURE_EVENT_INPUT,
-            "Could not verify Secure Event Input state.",
-            "Retry when the main thread is responsive.",
+            "Could not read the Secure Event Input state: the main thread did not respond.",
         ),
     }
     .with_data(CheckData {
@@ -463,28 +463,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_diagnostics_preserve_false_values_and_optional_grants() {
-        let optional = input_monitoring_check(false);
-        assert_eq!(optional.status, CheckStatus::Skip);
-        assert_eq!(
-            serde_json::json!(optional)["data"]["input_monitoring"],
-            false
-        );
-        assert_eq!(input_monitoring_check(true).status, CheckStatus::Pass);
-        let inactive = secure_event_input_check(Some(false));
-        assert_eq!(inactive.status, CheckStatus::Pass);
-        assert_eq!(
-            serde_json::json!(inactive)["data"]["secure_event_input_enabled"],
-            false
-        );
-        let active = secure_event_input_check(Some(true));
-        assert_eq!(active.status, CheckStatus::Fail);
-        assert!(active.hint.is_some());
-        assert_eq!(
-            serde_json::json!(active)["data"]["secure_event_input_enabled"],
-            true
-        );
-        assert_eq!(secure_event_input_check(None).status, CheckStatus::Fail);
+    fn input_diagnostics_report_state_without_degrading_the_driver() {
+        for granted in [false, true] {
+            let check = input_monitoring_check(granted);
+            assert_eq!(check.status, CheckStatus::Pass);
+            assert_eq!(
+                serde_json::json!(check)["data"]["input_monitoring"],
+                granted
+            );
+        }
+        for enabled in [false, true] {
+            let check = secure_event_input_check(Some(enabled));
+            assert_eq!(check.status, CheckStatus::Pass);
+            assert_eq!(
+                serde_json::json!(check)["data"]["secure_event_input_enabled"],
+                enabled
+            );
+        }
+        let unknown = secure_event_input_check(None);
+        assert_eq!(unknown.status, CheckStatus::Skip);
+        assert!(serde_json::json!(unknown).get("data").is_none());
     }
 
     #[test]

@@ -423,11 +423,13 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "check_permissions".into(),
-        description: "Report TCC permission status and keyboard diagnostics. Read-only by default. \
+        description: "Report TCC permission status and Secure Event Input state. Read-only by default. \
             Only a trusted setup route can request Accessibility and Screen Recording.\n\n\
             Returns: `accessibility`, `screen_recording` and optional `input_monitoring` \
-            (TCC preflights; Input Monitoring is never requested), `secure_event_input_enabled` \
-            (session-wide; null if unavailable), `screen_recording_capturable` (a live ScreenCaptureKit \
+            (TCC preflights; Input Monitoring is not used for sending input and is never requested), \
+            `secure_event_input_enabled` (session-wide; null if unknown; true means macOS hides \
+            key presses from event listeners, and the driver still sends keys), \
+            `screen_recording_capturable` (a live ScreenCaptureKit \
             probe when `prompt` is true; null on read-only calls), \
             `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, \
             `blocked_by_screen_recording`, or `not_checked`), `direct_capture_error` (a structured \
@@ -566,12 +568,15 @@ impl Tool for CheckPermissionsTool {
         summary.push_str(if input_monitoring {
             "\n✅ Input Monitoring: granted."
         } else {
-            "\nℹ️  Input Monitoring: not granted (optional)."
+            "\nℹ️  Input Monitoring: not granted (optional, not used for sending input)."
         });
         summary.push_str(match secure_event_input_enabled {
             Some(false) => "\nSecure Event Input: inactive.",
-            Some(true) => "\n⚠️  Secure Event Input: active. Synthetic keystrokes are blocked.",
-            None => "\n⚠️  Secure Event Input: unknown. Synthetic keystrokes are blocked.",
+            Some(true) => {
+                "\nℹ️  Secure Event Input: active. macOS hides key presses from event listeners; \
+                 the driver still sends keys."
+            }
+            None => "\nℹ️  Secure Event Input: unknown.",
         });
         // Flag a preflight/probe disagreement (the false-positive tell).
         if direct_capture_verification_error.is_some() {

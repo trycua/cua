@@ -21,12 +21,12 @@ use std::{
     time::Duration,
 };
 
-use super::menu_equivalent::Combo;
+use super::menu_equivalent::{copy_cmd_modifiers, item_matches_combo, Combo, MAX_ITEMS};
 use crate::ax::bindings::{
     ax_get_window_id, copy_action_names, copy_ax_windows, copy_ax_windows_including,
-    copy_bool_attr, copy_children, copy_element_attr, copy_string_attr, kAXErrorSuccess,
-    perform_action, set_bool_attr_true, AXUIElementCreateApplication, AXUIElementRef,
-    AXUIElementSetMessagingTimeout,
+    copy_bool_attr, copy_children, copy_children_limited, copy_element_attr, copy_string_attr,
+    kAXErrorSuccess, perform_action, set_bool_attr_true, AXUIElementCreateApplication,
+    AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
 
 /// `invoke_menu` opens closed menus on purpose (that is its job), so the
@@ -194,34 +194,45 @@ unsafe fn resolve_exact_prefix(
     resolve_prefix(menu_bar, prefix, None)
 }
 
+/// Upper bound on siblings inspected when matching or verifying an
+/// ellipsis-renamed shortcut item.
+const MAX_SHORTCUT_SIBLINGS: usize = MAX_ITEMS;
+
 // AppKit can add an ellipsis while validating a document menu. Only a
 // shortcut may follow the rename, and only within the same parent menu.
-fn pick_shortcut(titles: &[String], segment: &str, matches: impl Fn(usize) -> bool) -> TitleMatch {
-    let mut hits = (0..titles.len()).filter(|&index| matches(index));
-    let Some(index) = hits.next() else {
-        return TitleMatch::None;
-    };
-    if hits.next().is_some() {
-        return TitleMatch::Ambiguous;
+// An uncertain match (`None`, from a transient modifier read failure on a
+// sibling with the same base key) makes any hit ambiguous so we fail closed.
+fn pick_shortcut(
+    titles: &[String],
+    segment: &str,
+    matches: impl Fn(usize) -> Option<bool>,
+) -> TitleMatch {
+    let mut hit = None;
+    let mut uncertain = false;
+    for index in 0..titles.len() {
+        match matches(index) {
+            Some(true) if hit.is_some() || uncertain => return TitleMatch::Ambiguous,
+            Some(true) => hit = Some(index),
+            Some(false) => {}
+            None if hit.is_some() => return TitleMatch::Ambiguous,
+            None => uncertain = true,
+        }
     }
-    if adds_ellipsis(segment, &titles[index]) {
-        TitleMatch::One(index)
-    } else {
-        TitleMatch::None
+    match hit {
+        Some(index) if adds_ellipsis(segment, &titles[index]) => TitleMatch::One(index),
+        _ => TitleMatch::None,
     }
 }
 
 fn adds_ellipsis(previous: &str, current: &str) -> bool {
     let previous = menu_title_key(previous);
-    !previous.is_empty() && menu_title_key(current).strip_suffix('…') == Some(previous.as_str())
+    !previous.is_empty()
+        && !previous.ends_with('…')
+        && menu_title_key(current).strip_suffix('…') == Some(previous.as_str())
 }
 
-unsafe fn has_shortcut(item: AXUIElementRef, combo: &Combo) -> bool {
-    let Some(key) = copy_string_attr(item, "AXMenuItemCmdChar") else {
-        return false;
-    };
-    crate::ax::bindings::copy_number_attr(item, "AXMenuItemCmdModifiers")
-        .is_some_and(|modifiers| combo.matches(&key, modifiers as i64))
+unsafe fn has_shortcut(item: AXUIElementRef, combo: &Combo) -> Option<bool> {
+    item_matches_combo(item, combo)
 }
 
 unsafe fn resolve_prefix(
@@ -243,8 +254,13 @@ unsafe fn resolve_prefix(
             .map(|&child| copy_string_attr(child, "AXTitle").unwrap_or_default())
             .collect();
         let picked = match (pick_title(&titles, segment), shortcut) {
-            (TitleMatch::None, Some(combo)) if depth + 1 == prefix.len() => {
-                pick_shortcut(&titles, segment, |i| has_shortcut(children[i], combo))
+            (TitleMatch::None, Some(combo))
+                if depth + 1 == prefix.len() && children.len() <= MAX_SHORTCUT_SIBLINGS =>
+            {
+                pick_shortcut(&titles, segment, |i| {
+                    set_messaging_timeout(children[i]);
+                    has_shortcut(children[i], combo)
+                })
             }
             (picked, _) => picked,
         };
@@ -750,6 +766,37 @@ struct PressedItem {
     opened_menus: bool,
 }
 
+const SHORTCUT_CHANGED_ERROR: &str =
+    "invoke_menu: the menu item or its shortcut changed before dispatch";
+
+/// Whether `sibling_count` stays within `max_siblings` and exactly one sibling
+/// matches the shortcut — the target item itself — with no uncertain modifier
+/// reads. Stops as soon as uniqueness is disproved.
+fn has_unique_shortcut_sibling(
+    sibling_count: usize,
+    max_siblings: usize,
+    mut inspect: impl FnMut(usize) -> (bool, Option<bool>),
+) -> bool {
+    if sibling_count > max_siblings {
+        return false;
+    }
+    let mut saw_self = false;
+    for index in 0..sibling_count {
+        let (is_self, matches) = inspect(index);
+        match matches {
+            Some(true) => {
+                if saw_self || !is_self {
+                    return false;
+                }
+                saw_self = true;
+            }
+            Some(false) => {}
+            None => return false,
+        }
+    }
+    saw_self
+}
+
 unsafe fn check_shortcut(
     item: AXUIElementRef,
     shortcut: Option<&Combo>,
@@ -758,14 +805,10 @@ unsafe fn check_shortcut(
     let Some(combo) = shortcut else {
         return Ok(());
     };
-    let changed = || {
-        BackgroundPressError::Other(
-            "invoke_menu: the menu item or its shortcut changed before dispatch".into(),
-        )
-    };
+    let changed = || BackgroundPressError::Other(SHORTCUT_CHANGED_ERROR.into());
     let last = path.last_mut().ok_or_else(changed)?;
     let title = copy_string_attr(item, "AXTitle").ok_or_else(changed)?;
-    if !has_shortcut(item, combo) {
+    if has_shortcut(item, combo) != Some(true) {
         return Err(changed());
     }
     if adds_ellipsis(last, &title) {
@@ -774,11 +817,16 @@ unsafe fn check_shortcut(
         }
         // Another item can acquire the shortcut while this one is enabling.
         let parent = copy_element_attr(item, "AXParent").ok_or_else(changed)?;
-        let siblings = copy_children(parent);
+        set_messaging_timeout(parent);
+        let siblings = copy_children_limited(parent, MAX_SHORTCUT_SIBLINGS + 1);
         CFRelease(parent as CFTypeRef);
-        let mut matches = siblings.iter().copied().filter(|&s| has_shortcut(s, combo));
-        let unique = matches.next().is_some_and(|first| {
-            CFEqual(first as CFTypeRef, item as CFTypeRef) != 0 && matches.next().is_none()
+        let unique = has_unique_shortcut_sibling(siblings.len(), MAX_SHORTCUT_SIBLINGS, |index| {
+            let sibling = siblings[index];
+            set_messaging_timeout(sibling);
+            (
+                CFEqual(sibling as CFTypeRef, item as CFTypeRef) != 0,
+                has_shortcut(sibling, combo),
+            )
         });
         for sibling in siblings {
             CFRelease(sibling as CFTypeRef);
@@ -797,8 +845,7 @@ unsafe fn check_shortcut(
 /// shortcut in every language.
 unsafe fn item_is_save(item: AXUIElementRef) -> bool {
     copy_string_attr(item, "AXMenuItemCmdChar").is_some_and(|ch| ch.eq_ignore_ascii_case("s"))
-        && crate::ax::bindings::copy_number_attr(item, "AXMenuItemCmdModifiers").unwrap_or(0.0)
-            == 0.0
+        && copy_cmd_modifiers(item) == Some(0)
 }
 
 /// How long a disabled item gets to enable after its window becomes key, and
@@ -1108,6 +1155,20 @@ fn defocus_if_still_background(pid: i32, window_id: u32) {
     }
 }
 
+/// Return `Ok(false)` when an opened menu's item stays disabled instead of
+/// running `check`, preserving `BackgroundPressError::Disabled` (and its
+/// Save / foreground fallbacks) for an ellipsis-renamed disabled item.
+fn verify_opened_item_before_press(
+    enabled: Option<bool>,
+    check: impl FnOnce() -> Result<(), BackgroundPressError>,
+) -> Result<bool, BackgroundPressError> {
+    if enabled == Some(false) {
+        return Ok(false);
+    }
+    check()?;
+    Ok(true)
+}
+
 /// Open each menu level above the final item of `path`, wait for the item to
 /// enable, and press it. `Ok(false)` when it stays disabled; the caller closes
 /// whatever menu is left open. Each opening and the press are admitted
@@ -1169,8 +1230,9 @@ unsafe fn press_in_opened_menus(
         let item = resolve(path, shortcut)?;
         wait_until_enabled(item);
         let pressed = (|| {
-            check_shortcut(item, shortcut, path)?;
-            if copy_bool_attr(item, "AXEnabled") == Some(false) {
+            if !verify_opened_item_before_press(copy_bool_attr(item, "AXEnabled"), || {
+                check_shortcut(item, shortcut, path)
+            })? {
                 return Ok(false);
             }
             let actions = copy_action_names(item);
@@ -2042,23 +2104,115 @@ mod tests {
     }
 
     #[test]
+    fn adds_ellipsis_accepts_single_append_and_rejects_strip_stack_and_other_titles() {
+        assert!(adds_ellipsis("Save", "Save…"));
+        assert!(adds_ellipsis("Save", "Save..."));
+        assert!(adds_ellipsis(" Save ", " Save… "));
+        assert!(!adds_ellipsis("Save…", "Save"));
+        assert!(!adds_ellipsis("Save…", "Save……"));
+        assert!(!adds_ellipsis("Save...", "Save......"));
+        assert!(!adds_ellipsis("Save", "Save……"));
+        assert!(!adds_ellipsis("Save", "Save As…"));
+        assert!(!adds_ellipsis("Save", "Save"));
+        assert!(!adds_ellipsis("", "…"));
+        assert!(!adds_ellipsis("…", "……"));
+    }
+
+    #[test]
     fn a_shortcut_can_follow_an_added_ellipsis_but_not_another_command() {
         let titles = ["Save As…", "Save…"].map(String::from);
         assert_eq!(pick_title(&titles, "Save"), TitleMatch::None);
         assert_eq!(
-            pick_shortcut(&titles, "Save", |i| i == 1),
+            pick_shortcut(&titles, "Save", |i| Some(i == 1)),
             TitleMatch::One(1)
         );
-        assert_eq!(pick_shortcut(&titles, "Save", |i| i == 0), TitleMatch::None);
-        assert_eq!(pick_shortcut(&titles, "Save", |_| false), TitleMatch::None);
         assert_eq!(
-            pick_shortcut(&titles, "Save", |_| true),
+            pick_shortcut(&titles, "Save", |i| Some(i == 0)),
+            TitleMatch::None
+        );
+        assert_eq!(
+            pick_shortcut(&titles, "Save", |_| Some(false)),
+            TitleMatch::None
+        );
+        assert_eq!(
+            pick_shortcut(&titles, "Save", |_| Some(true)),
             TitleMatch::Ambiguous
         );
         assert_eq!(
-            pick_shortcut(&["Save".into()], "Save…", |_| true),
+            pick_shortcut(&titles, "Save", |i| if i == 1 { Some(true) } else { None }),
+            TitleMatch::Ambiguous
+        );
+        assert_eq!(
+            pick_shortcut(&titles, "Save", |i| if i == 1 { None } else { Some(false) }),
             TitleMatch::None
         );
+        assert_eq!(
+            pick_shortcut(&["Save".into()], "Save…", |_| Some(true)),
+            TitleMatch::None
+        );
+        assert_eq!(
+            pick_shortcut(&["Save……".into()], "Save…", |_| Some(true)),
+            TitleMatch::None
+        );
+    }
+
+    #[test]
+    fn unique_shortcut_sibling_is_bounded_and_fails_closed() {
+        assert!(!has_unique_shortcut_sibling(3, 2, |_| {
+            panic!("must not inspect siblings past max_siblings");
+        }));
+        assert!(has_unique_shortcut_sibling(2, 2, |i| (
+            i == 1,
+            Some(i == 1)
+        )));
+        let mut seen = 0;
+        assert!(!has_unique_shortcut_sibling(3, 3, |i| {
+            seen += 1;
+            match i {
+                0 => (true, Some(true)),
+                1 => (false, Some(true)),
+                _ => panic!("must stop after finding duplicate sibling"),
+            }
+        }));
+        assert_eq!(seen, 2);
+        assert!(!has_unique_shortcut_sibling(2, 2, |i| {
+            if i == 0 {
+                (true, Some(true))
+            } else {
+                (false, None)
+            }
+        }));
+        assert!(!has_unique_shortcut_sibling(2, 2, |i| (
+            i == 0,
+            Some(false)
+        )));
+        assert!(!has_unique_shortcut_sibling(2, 2, |_| (true, Some(true))));
+    }
+
+    #[test]
+    fn opened_menu_disabled_item_precedes_shortcut_check() {
+        assert!(!verify_opened_item_before_press(Some(false), || {
+            panic!("shortcut check must not run when AXEnabled is false");
+        })
+        .unwrap());
+        let path = ["File".into(), "Save".into()];
+        assert!(matches!(
+            disabled_in_background(&path, true),
+            BackgroundPressError::Disabled { is_save: true, .. }
+        ));
+        assert!(verify_opened_item_before_press(Some(true), || Ok(())).unwrap());
+        assert!(matches!(
+            verify_opened_item_before_press(Some(true), || {
+                Err(BackgroundPressError::Other(SHORTCUT_CHANGED_ERROR.into()))
+            }),
+            Err(BackgroundPressError::Other(message)) if message == SHORTCUT_CHANGED_ERROR
+        ));
+        assert!(matches!(
+            verify_opened_item_before_press(None, || {
+                Err(BackgroundPressError::Other(SHORTCUT_CHANGED_ERROR.into()))
+            }),
+            Err(BackgroundPressError::Other(message)) if message == SHORTCUT_CHANGED_ERROR
+        ));
     }
 
     #[test]

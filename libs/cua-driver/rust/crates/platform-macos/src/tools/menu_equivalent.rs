@@ -17,8 +17,9 @@ use serde_json::Value;
 
 use crate::apps;
 use crate::ax::bindings::{
-    copy_bool_attr, copy_children, copy_element_attr, copy_number_attr, copy_string_attr,
-    AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
+    copy_bool_attr, copy_children, copy_element_attr, copy_number_attr_checked, copy_string_attr,
+    kAXErrorAttributeUnsupported, kAXErrorNoValue, AXError, AXUIElementCreateApplication,
+    AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
 
 /// `kAXMenuItemModifier*` bits of `AXMenuItemCmdModifiers`.
@@ -29,7 +30,7 @@ const MOD_NO_COMMAND: i64 = 1 << 3;
 
 /// Upper bound on menu items read per lookup, so a huge dynamic menu cannot
 /// stall the call.
-const MAX_ITEMS: usize = 2000;
+pub(super) const MAX_ITEMS: usize = 2000;
 
 /// A hotkey as a menu key equivalent compares it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +83,67 @@ impl Combo {
             && (modifiers & MOD_OPTION != 0) == self.option
             && (modifiers & MOD_CONTROL != 0) == self.control
     }
+
+    /// Whether `cmd_char` and a modifier read fire on this combo. Returns
+    /// `Some(false)` without calling `read_modifiers` when `cmd_char` cannot
+    /// match, `Some(true)`/`Some(false)` when modifiers were resolved, and
+    /// `None` when reading modifiers failed.
+    pub(super) fn matches_with_modifiers(
+        &self,
+        cmd_char: &str,
+        read_modifiers: impl FnOnce() -> Option<i64>,
+    ) -> Option<bool> {
+        if cmd_char.is_empty() || cmd_char.to_uppercase() != self.character {
+            return Some(false);
+        }
+        read_modifiers().map(|modifiers| self.matches(cmd_char, modifiers))
+    }
+}
+
+/// Interpret a checked read of `AXMenuItemCmdModifiers`.
+///
+/// AppKit omits `AXMenuItemCmdModifiers` (`kAXErrorNoValue` or
+/// `kAXErrorAttributeUnsupported`) for a plain Command shortcut (`0`).
+/// Other AX failures and non-integral or out-of-range values return `None` so
+/// transient errors are never mistaken for plain Command.
+pub(super) fn cmd_modifiers_from_read(read: Result<f64, AXError>) -> Option<i64> {
+    match read {
+        Ok(value)
+            if value.is_finite()
+                && value.fract() == 0.0
+                && value >= i64::MIN as f64
+                && value < i64::MAX as f64 =>
+        {
+            Some(value as i64)
+        }
+        Ok(_) => None,
+        Err(err) if err == kAXErrorNoValue || err == kAXErrorAttributeUnsupported => Some(0),
+        Err(_) => None,
+    }
+}
+
+/// Read `AXMenuItemCmdModifiers` on `item`, returning `Some(0)` when the
+/// attribute is absent (plain Command) and `None` on AX read errors.
+///
+/// # Safety
+///
+/// `item` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(super) unsafe fn copy_cmd_modifiers(item: AXUIElementRef) -> Option<i64> {
+    cmd_modifiers_from_read(copy_number_attr_checked(item, "AXMenuItemCmdModifiers"))
+}
+
+/// Whether `item` exposes `combo` as its key equivalent. Returns `None` when
+/// `AXMenuItemCmdChar` matches `combo` but reading `AXMenuItemCmdModifiers`
+/// failed with a non-absence AX error.
+///
+/// # Safety
+///
+/// `item` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(super) unsafe fn item_matches_combo(item: AXUIElementRef, combo: &Combo) -> Option<bool> {
+    let Some(cmd_char) = copy_string_attr(item, "AXMenuItemCmdChar") else {
+        return Some(false);
+    };
+    combo.matches_with_modifiers(&cmd_char, || copy_cmd_modifiers(item))
 }
 
 /// A menu item found for a combo.
@@ -154,8 +216,7 @@ unsafe fn search(
         let title = copy_string_attr(item, "AXTitle").unwrap_or_default();
         let cmd_char = copy_string_attr(item, "AXMenuItemCmdChar").unwrap_or_default();
         if !cmd_char.is_empty() {
-            let modifiers = copy_number_attr(item, "AXMenuItemCmdModifiers").unwrap_or(0.0) as i64;
-            if combo.matches(&cmd_char, modifiers) {
+            if combo.matches_with_modifiers(&cmd_char, || copy_cmd_modifiers(item)) == Some(true) {
                 let enabled = copy_bool_attr(item, "AXEnabled") != Some(false);
                 if found.is_none() || enabled {
                     let mut item_path = path.clone();
@@ -554,5 +615,66 @@ mod tests {
         let minimize_all = combo(&["cmd", "option"], "m").unwrap();
         assert!(minimize_all.matches("M", MOD_OPTION));
         assert!(!minimize_all.matches("M", MOD_OPTION | MOD_CONTROL));
+    }
+
+    #[test]
+    fn missing_cmd_modifiers_default_to_plain_command_while_errors_fail_closed() {
+        use crate::ax::bindings::{
+            kAXErrorCannotComplete, kAXErrorFailure, kAXErrorInvalidUIElement,
+        };
+
+        assert_eq!(cmd_modifiers_from_read(Ok(0.0)), Some(0));
+        assert_eq!(
+            cmd_modifiers_from_read(Ok(MOD_SHIFT as f64)),
+            Some(MOD_SHIFT)
+        );
+        assert_eq!(cmd_modifiers_from_read(Err(kAXErrorNoValue)), Some(0));
+        assert_eq!(
+            cmd_modifiers_from_read(Err(kAXErrorAttributeUnsupported)),
+            Some(0)
+        );
+        for error in [
+            kAXErrorCannotComplete,
+            kAXErrorInvalidUIElement,
+            kAXErrorFailure,
+        ] {
+            assert_eq!(cmd_modifiers_from_read(Err(error)), None, "{error}");
+        }
+        assert_eq!(cmd_modifiers_from_read(Ok(f64::NAN)), None);
+        assert_eq!(cmd_modifiers_from_read(Ok(f64::INFINITY)), None);
+        assert_eq!(cmd_modifiers_from_read(Ok(1.5)), None);
+        assert_eq!(cmd_modifiers_from_read(Ok(i64::MAX as f64)), None);
+
+        let save = combo(&["cmd"], "s").unwrap();
+        assert_eq!(
+            save.matches_with_modifiers("S", || cmd_modifiers_from_read(Err(kAXErrorNoValue))),
+            Some(true)
+        );
+        assert_eq!(
+            save.matches_with_modifiers("S", || cmd_modifiers_from_read(Err(
+                kAXErrorAttributeUnsupported
+            ))),
+            Some(true)
+        );
+        assert_eq!(
+            save.matches_with_modifiers("S", || cmd_modifiers_from_read(Err(
+                kAXErrorCannotComplete
+            ))),
+            None
+        );
+        assert_eq!(
+            save.matches_with_modifiers("S", || cmd_modifiers_from_read(Ok(MOD_SHIFT as f64))),
+            Some(false)
+        );
+        assert_eq!(
+            save.matches_with_modifiers("A", || panic!("must not read modifiers for wrong key")),
+            Some(false)
+        );
+
+        let save_as = combo(&["cmd", "shift"], "s").unwrap();
+        assert_eq!(
+            save_as.matches_with_modifiers("S", || cmd_modifiers_from_read(Err(kAXErrorNoValue))),
+            Some(false)
+        );
     }
 }

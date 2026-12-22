@@ -240,20 +240,42 @@ pub unsafe fn copy_url_attr(element: AXUIElementRef) -> Option<String> {
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn copy_number_attr(element: AXUIElementRef, attr_name: &str) -> Option<f64> {
+    copy_number_attr_checked(element, attr_name).ok()
+}
+
+/// Copy a finite numeric attribute from an AX element while preserving AX
+/// errors. Returns `Err(kAXErrorFailure)` if the attribute succeeds with a null
+/// or non-`CFNumber` value, or one that cannot convert to a finite `f64`
+/// (`NaN` / `±Inf`).
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub unsafe fn copy_number_attr_checked(
+    element: AXUIElementRef,
+    attr_name: &str,
+) -> Result<f64, AXError> {
     use core_foundation::number::CFNumber;
     let attr = CFStr::new(attr_name);
     let mut value: CFTypeRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
     if err != kAXErrorSuccess || value.is_null() {
-        return None;
+        if !value.is_null() {
+            CFRelease(value);
+        }
+        return Err(if err == kAXErrorSuccess {
+            kAXErrorFailure
+        } else {
+            err
+        });
     }
     let cf_number_type_id = CFNumber::type_id();
     if core_foundation::base::CFGetTypeID(value) != cf_number_type_id {
         CFRelease(value);
-        return None;
+        return Err(kAXErrorFailure);
     }
     let n = CFNumber::wrap_under_create_rule(value as _);
-    n.to_f64().filter(|v| v.is_finite())
+    n.to_f64().filter(|v| v.is_finite()).ok_or(kAXErrorFailure)
 }
 
 /// Copy a boolean attribute from an AX element. Returns `None` on any error

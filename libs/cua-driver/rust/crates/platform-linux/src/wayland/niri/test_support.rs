@@ -227,7 +227,7 @@ pub(super) fn fake_ipc(fake: &Arc<Mutex<Fake>>) -> Ipc<impl FnMut(Instant) -> Re
             let fake = fake.clone();
             fake.lock().unwrap().connections += 1;
             std::thread::spawn(move || {
-                let mut lines = Lines::new(server);
+                let mut lines = IpcLines::new(server);
                 while let Ok(Some(line)) = lines.next(Instant::now() + Duration::from_secs(2)) {
                     let reply = fake
                         .lock()

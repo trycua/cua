@@ -775,7 +775,7 @@ mod tests {
             |_| {
                 let (client, server) = UnixStream::pair()?;
                 std::thread::spawn(move || {
-                    let mut lines = Lines::new(server);
+                    let mut lines = IpcLines::new(server);
                     for _ in 0..2 {
                         let deadline = Instant::now() + Duration::from_secs(2);
                         if !matches!(lines.next(deadline), Ok(Some(_))) {
@@ -835,7 +835,7 @@ mod tests {
                 let (client, server) = UnixStream::pair()?;
                 let replies = replies.take().unwrap_or_default();
                 std::thread::spawn(move || {
-                    let mut lines = Lines::new(server);
+                    let mut lines = IpcLines::new(server);
                     for reply in replies {
                         let deadline = Instant::now() + Duration::from_secs(2);
                         if !matches!(lines.next(deadline), Ok(Some(_))) {
@@ -880,7 +880,7 @@ mod tests {
             |_| {
                 let (client, server) = UnixStream::pair()?;
                 std::thread::spawn(move || {
-                    let mut lines = Lines::new(server);
+                    let mut lines = IpcLines::new(server);
                     let deadline = Instant::now() + Duration::from_secs(2);
                     if matches!(lines.next(deadline), Ok(Some(_)))
                         && lines.stream.write_all(b"{\"Ok\":\"Handled\"}\n").is_ok()
@@ -896,7 +896,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             format!("{error:#}"),
-            "niri IPC Workspaces failed: niri closed the IPC connection"
+            "niri IPC Workspaces failed: compositor closed the IPC connection"
         );
     }
 

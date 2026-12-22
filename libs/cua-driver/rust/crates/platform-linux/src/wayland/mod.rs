@@ -52,6 +52,67 @@ pub(crate) mod libpipewire;
 #[cfg(feature = "portal-capture")]
 pub(crate) mod portal_screencast;
 
+/// Bounded line transport for niri requests and niri/Hyprland event
+/// streams. Incomplete input survives an idle wake without growing forever.
+pub(crate) struct IpcLines {
+    pub(crate) stream: std::os::unix::net::UnixStream,
+    buffer: Vec<u8>,
+    /// Bytes of `buffer` already known to hold no line end.
+    scanned: usize,
+}
+
+impl IpcLines {
+    pub(crate) const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+    pub(crate) fn new(stream: std::os::unix::net::UnixStream) -> Self {
+        Self {
+            stream,
+            buffer: Vec::new(),
+            scanned: 0,
+        }
+    }
+
+    pub(crate) fn next(&mut self, deadline: std::time::Instant) -> anyhow::Result<Option<Vec<u8>>> {
+        use anyhow::{bail, Context};
+        use std::io::{self, Read};
+        let mut chunk = [0u8; 8192];
+        loop {
+            if let Some(end) = self.buffer[self.scanned..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+            {
+                let mut line: Vec<u8> = self.buffer.drain(..=self.scanned + end).collect();
+                line.pop();
+                self.scanned = 0;
+                return Ok(Some(line));
+            }
+            self.scanned = self.buffer.len();
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            self.stream.set_read_timeout(Some(remaining))?;
+            match self.stream.read(&mut chunk) {
+                Ok(0) => bail!("compositor closed the IPC connection"),
+                Ok(count) => {
+                    if self.buffer.len() + count > Self::MAX_REPLY_BYTES {
+                        bail!("compositor IPC reply exceeds size limit");
+                    }
+                    self.buffer.extend_from_slice(&chunk[..count]);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None)
+                }
+                Err(error) => return Err(error).context("compositor IPC reply unavailable"),
+            }
+        }
+    }
+}
+
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.
 pub const PORTAL_INPUT_ENABLED: bool = cfg!(feature = "portal-input");
 

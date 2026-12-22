@@ -374,6 +374,24 @@ enum SessionState {
 }
 static RUNTIME: RwLock<SessionState> = RwLock::new(SessionState::Undetected);
 
+/// Event sources are generation-scoped. Holding the read lock until the
+/// publication finishes orders the final event before retirement. A late
+/// source can neither revive coverage nor disconnect its successor.
+#[cfg(target_os = "linux")]
+pub(crate) fn publish_event(
+    generation: u64,
+    event: Option<cua_driver_core::desktop_state::Event>,
+) -> bool {
+    let state = RUNTIME.read().unwrap_or_else(PoisonError::into_inner);
+    if !matches!(&*state,SessionState::Active(rt) if rt.session.generation==generation) {
+        return false;
+    }
+    if let Some(event) = event {
+        cua_driver_core::desktop_state::desktop().publish(event);
+    }
+    true
+}
+
 /// Publish the session and route table atomically. A lost desktop is never
 /// handed out again. Only the first observer builds its successor.
 pub(crate) fn runtime() -> Arc<LinuxRuntime> {

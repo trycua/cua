@@ -24,11 +24,12 @@
 //! between two reads is not seen, and IPC positions omit niri's animation
 //! offset, so a window still animating is checked at its destination.
 
+use super::IpcLines;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 
 use std::time::{Duration, Instant};

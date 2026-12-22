@@ -39,7 +39,7 @@ fn frame(kind: u32, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
+pub(crate) fn read_message(stream: &mut impl Read) -> Result<(u32, Vec<u8>)> {
     let mut header = [0u8; 14];
     stream
         .read_exact(&mut header)
@@ -48,9 +48,7 @@ fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
         bail!("Sway IPC reply has no i3-ipc header");
     }
     let length = u32::from_ne_bytes(header[6..10].try_into()?) as usize;
-    if u32::from_ne_bytes(header[10..14].try_into()?) != kind {
-        bail!("Sway IPC replied to a different request");
-    }
+    let kind = u32::from_ne_bytes(header[10..14].try_into()?);
     if length > MAX_REPLY_BYTES {
         bail!("Sway IPC reply exceeds size limit");
     }
@@ -58,7 +56,29 @@ fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
     stream
         .read_exact(&mut payload)
         .context("Sway IPC reply truncated")?;
+    Ok((kind, payload))
+}
+
+fn read_reply(stream: &mut impl Read, kind: u32) -> Result<Vec<u8>> {
+    let (received, payload) = read_message(stream)?;
+    anyhow::ensure!(received == kind, "Sway IPC replied to a different request");
     Ok(payload)
+}
+
+pub(crate) fn subscribe(
+    session: &crate::session::LinuxSession,
+) -> Result<std::os::unix::net::UnixStream> {
+    const SUBSCRIBE: u32 = 2;
+    let mut stream = session.connect_ipc(crate::session::Compositor::Sway, QUERY_CAP)?;
+    stream.set_write_timeout(Some(QUERY_CAP))?;
+    stream.set_read_timeout(Some(QUERY_CAP))?;
+    stream.write_all(&frame(SUBSCRIBE, br#"["window","workspace","shutdown"]"#))?;
+    let reply: serde_json::Value = serde_json::from_slice(&read_reply(&mut stream, SUBSCRIBE)?)?;
+    anyhow::ensure!(
+        reply["success"] == true,
+        "Sway refused the event subscription"
+    );
+    Ok(stream)
 }
 
 /// Send one `kind` request over a newly attested `SWAYSOCK` connection and

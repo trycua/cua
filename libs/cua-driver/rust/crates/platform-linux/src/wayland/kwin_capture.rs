@@ -29,6 +29,8 @@ type Properties = HashMap<String, OwnedValue>;
 
 #[derive(Default)]
 struct Windows {
+    changes: Option<Vec<Change>>,
+    manager_name: Option<u32>,
     manager: Option<OrgKdePlasmaWindowManagement>,
     uuids: Vec<String>,
     stacking: Vec<String>,
@@ -60,6 +62,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Windows {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::GlobalRemove { name } = event {
+            if state.manager_name == Some(name) {
+                state.manager = None;
+            }
+        }
         if let wl_registry::Event::Global {
             name,
             interface,
@@ -67,6 +74,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Windows {
         } = event
         {
             if interface == OrgKdePlasmaWindowManagement::interface().name && version >= 13 {
+                state.manager_name = Some(name);
                 state.manager = Some(registry.bind(name, version.min(17), qh, ()));
             }
         }
@@ -84,6 +92,11 @@ impl Dispatch<OrgKdePlasmaWindowManagement, ()> for Windows {
     ) {
         match event {
             management::Event::WindowWithUuid { uuid, .. } => state.uuids.push(uuid),
+            management::Event::StackingOrderChanged2 => {
+                if let Some(changes) = &mut state.changes {
+                    changes.push(Change::Order);
+                }
+            }
             management::Event::StackingOrderUuidChanged { uuids } => {
                 state.stacking = uuids
                     .split(';')
@@ -107,9 +120,40 @@ impl Dispatch<OrgKdePlasmaWindow, String> for Windows {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            plasma_window::Event::StateChanged { flags } => state.target_state = Some(flags),
+            plasma_window::Event::StateChanged { flags } => {
+                state.target_state = Some(flags);
+                if let Some(changes) = &mut state.changes {
+                    changes.push(Change::Active(uuid.clone(), is_active(Some(flags))));
+                }
+            }
             plasma_window::Event::PidChanged { pid } if pid != 0 => {
                 state.pids.insert(uuid.clone(), pid);
+                if let Some(changes) = &mut state.changes {
+                    changes.push(Change::Owner(uuid.clone()));
+                }
+            }
+            plasma_window::Event::Unmapped => {
+                if let Some(changes) = &mut state.changes {
+                    changes.push(Change::Closed(uuid.clone()));
+                }
+            }
+            plasma_window::Event::Geometry {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some(changes) = &mut state.changes {
+                    changes.push(Change::Geometry(
+                        uuid.clone(),
+                        (x, y, width as i32, height as i32),
+                    ));
+                }
+            }
+            plasma_window::Event::InitialState => {
+                if let Some(changes) = &mut state.changes {
+                    changes.push(Change::Owner(uuid.clone()));
+                }
             }
             _ => {}
         }
@@ -181,6 +225,127 @@ impl Plasma {
             |state| state.roundtrips == target && done(state),
         )
     }
+}
+
+/// The same Plasma objects used for listing can be kept alive as a
+/// subscription. Only structural changes are retained between dispatches.
+enum Change {
+    Owner(String),
+    Active(String, bool),
+    Geometry(String, cua_driver_core::desktop_state::filter::Bounds),
+    Closed(String),
+    Order,
+}
+
+pub(crate) fn events(
+    session: &crate::session::LinuxSession,
+    feed: &mut crate::input::focus_guard::events::NativeFeed<'_>,
+) -> anyhow::Result<()> {
+    use cua_driver_core::desktop_state::{Coverage, Event, Window};
+    use std::os::fd::AsRawFd;
+    ensure!(
+        super::kwin_access::allowed(),
+        "Plasma window access unavailable"
+    );
+    let mut plasma = Plasma::connect(crate::session::wayland_connection_with_timeout(TIMEOUT)?)?;
+    plasma.state.changes = Some(Vec::new());
+    let mut subscriptions = HashMap::new();
+    let mut order = Vec::new();
+    let mut initial = true;
+    let mut need_order = plasma.manager.version() >= 17;
+    while crate::session::publish_event(session.generation, None) {
+        ensure!(
+            plasma.state.manager.is_some(),
+            "KWin window manager disappeared"
+        );
+        let mut wait_for_sync = initial;
+        for uuid in plasma.state.uuids.drain(..) {
+            subscriptions.entry(uuid.clone()).or_insert_with(|| {
+                wait_for_sync = true;
+                plasma
+                    .manager
+                    .get_window_by_uuid(uuid.clone(), &plasma.queue.handle(), uuid)
+            });
+        }
+        if need_order {
+            plasma.state.stacking.clear();
+            plasma.state.stacking_complete = false;
+            plasma
+                .manager
+                .get_stacking_order(&plasma.queue.handle(), ());
+            need_order = false;
+            wait_for_sync = true;
+        }
+        if wait_for_sync {
+            if !initial {
+                plasma.deadline = Instant::now() + TIMEOUT;
+            }
+            plasma.roundtrip("Plasma event baseline", |state| state.stacking_complete)?;
+        }
+        for change in plasma.state.changes.as_mut().unwrap().drain(..) {
+            let uuid = match &change {
+                Change::Owner(uuid)
+                | Change::Active(uuid, _)
+                | Change::Geometry(uuid, _)
+                | Change::Closed(uuid) => uuid,
+                Change::Order => {
+                    need_order = true;
+                    continue;
+                }
+            };
+            let id = ids().lock().unwrap().id_for(uuid)?;
+            if matches!(change, Change::Closed(_)) {
+                if let Some(window) = subscriptions.remove(uuid) {
+                    window.destroy();
+                }
+                plasma.state.pids.remove(uuid);
+                feed.close(id);
+                continue;
+            }
+            if !subscriptions.contains_key(uuid) {
+                continue;
+            }
+            let pid = plasma.state.pids.get(uuid).copied().unwrap_or_default();
+            let bounds = if let Change::Geometry(_, bounds) = change {
+                Some(bounds)
+            } else {
+                None
+            };
+            feed.observe(Window { id, pid }, bounds)?;
+            if let Change::Active(_, active) = change {
+                feed.active(id, active)?;
+            }
+        }
+        if order != plasma.state.stacking {
+            order.clone_from(&plasma.state.stacking);
+            feed.notice(Event::WindowList);
+        }
+        if need_order || !plasma.state.uuids.is_empty() {
+            ensure!(
+                !initial || Instant::now() < plasma.deadline,
+                "unstable Plasma baseline"
+            );
+            continue;
+        }
+        if initial {
+            feed.connected(Coverage::FOCUS | Coverage::WINDOWS);
+            initial = false;
+        }
+        plasma.queue.flush()?;
+        if let Some(guard) = plasma.queue.prepare_read() {
+            if !crate::input::focus_guard::events::readable(guard.connection_fd().as_raw_fd())? {
+                continue;
+            }
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        plasma.queue.dispatch_pending(&mut plasma.state)?;
+    }
+    Ok(())
 }
 
 fn window_snapshot(connection: Connection) -> anyhow::Result<(Vec<String>, Vec<String>)> {
@@ -539,8 +704,12 @@ fn require_unminimized(properties: &Properties) -> anyhow::Result<()> {
 }
 
 pub fn list_windows() -> anyhow::Result<Vec<WindowInfo>> {
-    let (uuids, stacking) = window_snapshot(Connection::connect_to_env()?)?;
-    let pids = window_pids(Connection::connect_to_env()?, &uuids)?;
+    let (uuids, stacking) =
+        window_snapshot(crate::session::wayland_connection_with_timeout(TIMEOUT)?)?;
+    let pids = window_pids(
+        crate::session::wayland_connection_with_timeout(TIMEOUT)?,
+        &uuids,
+    )?;
     let stacking: HashMap<_, _> = stacking
         .into_iter()
         .enumerate()
@@ -706,7 +875,7 @@ pub(crate) fn activate(
     if popup_owner(window_id).is_some() {
         return Ok(());
     }
-    let plasma = Plasma::connect(Connection::connect_to_env()?)
+    let plasma = Plasma::connect(crate::session::wayland_connection_with_timeout(TIMEOUT)?)
         .context("foreground_unavailable: KWin window management protocol unavailable")?;
     request_active(plasma, uuid)
         .context("foreground_unavailable: KWin did not confirm the window became active")
@@ -748,9 +917,12 @@ pub fn capture(window_id: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
         let stored_popup = registry.popup_owners.get(&window_id).cloned();
         (uuid, stored_popup)
     };
-    let announced = window_pids(Connection::connect_to_env()?, std::slice::from_ref(&uuid))?
-        .get(&uuid)
-        .copied();
+    let announced = window_pids(
+        crate::session::wayland_connection_with_timeout(TIMEOUT)?,
+        std::slice::from_ref(&uuid),
+    )?
+    .get(&uuid)
+    .copied();
     run(async move {
         let connection = zbus::Connection::session().await?;
         let owner = owner(&connection).await?;

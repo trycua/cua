@@ -7,7 +7,6 @@
 use super::*;
 
 pub(super) const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
-const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LOGICAL_PIXELS: u64 = 64 * 1024 * 1024;
 
 fn attested_connection(deadline: Instant) -> Result<UnixStream> {
@@ -47,24 +46,7 @@ fn time_remaining(deadline: Instant) -> Result<Duration> {
     Ok(remaining)
 }
 
-/// niri replies one JSON line per request; the event stream sends one line
-/// per event.
-pub(super) struct Lines {
-    pub(super) stream: UnixStream,
-    buffer: Vec<u8>,
-    /// Bytes of `buffer` already known to hold no line end.
-    scanned: usize,
-}
-
-impl Lines {
-    pub(super) fn new(stream: UnixStream) -> Self {
-        Self {
-            stream,
-            buffer: Vec::new(),
-            scanned: 0,
-        }
-    }
-
+impl IpcLines {
     pub(super) fn send(&mut self, line: &str, deadline: Instant) -> Result<()> {
         self.stream
             .set_write_timeout(Some(time_remaining(deadline)?))?;
@@ -74,46 +56,6 @@ impl Lines {
     }
 
     /// The next complete line, or `None` once `deadline` passes first.
-    pub(super) fn next(&mut self, deadline: Instant) -> Result<Option<Vec<u8>>> {
-        let mut chunk = [0u8; 8192];
-        loop {
-            if let Some(end) = self.buffer[self.scanned..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-            {
-                let mut line: Vec<u8> = self.buffer.drain(..=self.scanned + end).collect();
-                line.pop();
-                self.scanned = 0;
-                return Ok(Some(line));
-            }
-            self.scanned = self.buffer.len();
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            self.stream.set_read_timeout(Some(remaining))?;
-            match self.stream.read(&mut chunk) {
-                Ok(0) => bail!("niri closed the IPC connection"),
-                Ok(count) => {
-                    if self.buffer.len() + count > MAX_REPLY_BYTES {
-                        bail!("niri IPC reply exceeds size limit");
-                    }
-                    self.buffer.extend_from_slice(&chunk[..count]);
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Ok(None)
-                }
-                Err(error) => return Err(error).context("niri IPC reply unavailable"),
-            }
-        }
-    }
-
-    /// One request and its reply line.
     fn exchange(&mut self, request: &str, deadline: Instant) -> Result<serde_json::Value> {
         self.send(request, deadline)?;
         self.reply(deadline)
@@ -169,14 +111,14 @@ pub(crate) struct Ipc<C> {
     /// peer, so it stays attested; niri answers one connection's requests
     /// in order. A failed exchange drops it, so a late reply is never read
     /// as the answer to a later request.
-    pub(super) lines: Option<Lines>,
+    pub(super) lines: Option<IpcLines>,
 }
 
 impl<C: FnMut(Instant) -> Result<UnixStream>> Ipc<C> {
-    fn connection(&mut self, deadline: Instant) -> Result<Lines> {
+    fn connection(&mut self, deadline: Instant) -> Result<IpcLines> {
         match self.lines.take() {
             Some(lines) => Ok(lines),
-            None => Ok(Lines::new((self.connect)(deadline)?)),
+            None => Ok(IpcLines::new((self.connect)(deadline)?)),
         }
     }
 
@@ -270,15 +212,15 @@ impl<C: FnMut(Instant) -> Result<UnixStream>> Ipc<C> {
 // ── Replies ──────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-pub(super) struct IpcWindow {
-    pub(super) id: u64,
+pub(crate) struct IpcWindow {
+    pub(crate) id: u64,
     #[serde(default)]
     pub(super) title: Option<String>,
     #[serde(default)]
     pub(super) app_id: Option<String>,
-    pub(super) pid: Option<i32>,
+    pub(crate) pid: Option<i32>,
     pub(super) workspace_id: Option<u64>,
-    pub(super) is_focused: bool,
+    pub(crate) is_focused: bool,
     /// Older IPC versions cannot prove that a resize leaves the tiling tree alone.
     #[serde(default)]
     pub(super) is_floating: bool,
@@ -287,7 +229,7 @@ pub(super) struct IpcWindow {
     pub(super) focus_timestamp: Option<IpcTimestamp>,
     /// Added in niri 25.08; absent on older releases.
     #[serde(default)]
-    pub(super) layout: Option<IpcLayout>,
+    pub(crate) layout: Option<IpcLayout>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -297,12 +239,12 @@ pub(super) struct IpcTimestamp {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-pub(super) struct IpcLayout {
+pub(crate) struct IpcLayout {
     pub(super) pos_in_scrolling_layout: Option<(u64, u64)>,
     pub(super) tile_size: (f64, f64),
-    pub(super) window_size: (i32, i32),
-    pub(super) tile_pos_in_workspace_view: Option<(f64, f64)>,
-    pub(super) window_offset_in_tile: (f64, f64),
+    pub(crate) window_size: (i32, i32),
+    pub(crate) tile_pos_in_workspace_view: Option<(f64, f64)>,
+    pub(crate) window_offset_in_tile: (f64, f64),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -494,7 +436,7 @@ mod tests {
                 let (client, server) = UnixStream::pair()?;
                 let fake = slow.clone();
                 std::thread::spawn(move || {
-                    let mut lines = Lines::new(server);
+                    let mut lines = IpcLines::new(server);
                     while let Ok(Some(line)) = lines.next(Instant::now() + Duration::from_secs(2)) {
                         std::thread::sleep(Duration::from_millis(40));
                         let reply = fake
@@ -588,8 +530,8 @@ mod tests {
                 .query::<Vec<IpcWindow>>(Request::Windows)
                 .unwrap_err()
         };
-        let oversize = reply(vec![b' '; MAX_REPLY_BYTES + 1]);
-        assert!(format!("{oversize:#}").contains("niri IPC reply exceeds size limit"));
+        let oversize = reply(vec![b' '; IpcLines::MAX_REPLY_BYTES + 1]);
+        assert!(format!("{oversize:#}").contains("IPC reply exceeds size limit"));
         let id_as_string =
             br#"{"Ok":{"Windows":[{"id":"7","pid":1,"workspace_id":1,"is_focused":false}]}}
 "#;

@@ -83,10 +83,8 @@ pub fn build_registry_with_provider(
         // `impl_::emit_cursor_hook`), so an embedder such as cua-spacesd can
         // publish the agent's cursor as presence without polling.
         cua_driver_core::desktop_state::desktop().install(|_| {
-            if !crate::session::is_wayland() {
-                if let Err(error) = crate::input::focus_guard::events::start() {
-                    tracing::debug!(%error, "desktop events unavailable");
-                }
+            if let Err(error) = crate::input::focus_guard::events::start() {
+                tracing::debug!(%error, "desktop events unavailable");
             }
         });
         cua_driver_core::cursor_hook::declare_cursor_hook_emitter();

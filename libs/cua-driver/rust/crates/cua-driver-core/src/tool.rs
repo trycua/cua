@@ -1533,6 +1533,13 @@ impl ToolRegistry {
                             grants.broker().revoke(&grant).await;
                         }
                     });
+                } else {
+                    tracing::warn!(
+                        session_id,
+                        revoked_count = revoked.len(),
+                        "session-end hook ran outside a Tokio runtime; \
+                         skipped async grant revocation"
+                    );
                 }
             });
         let recording = Arc::new(RecordingSession::new());

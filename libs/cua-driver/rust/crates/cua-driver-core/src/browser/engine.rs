@@ -894,25 +894,39 @@ impl BrowserEngine {
                             protected.revoke();
                         }
                     }
-                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                        let engine = engine.clone();
-                        runtime.spawn(async move {
-                            // A socket already closed or past its absolute bound
-                            // is not worth keeping for the next session.
-                            for url in parked_urls {
-                                if !engine.pool.existing_socket_is_live(&url).await {
-                                    engine.end_parked_on(&url).await;
-                                }
-                            }
-                            for grant in revoked {
-                                if grant.cleanup_remote_debugging {
-                                    engine.close_existing_profile_socket(&grant).await;
-                                }
-                                if let Some(protected) = grant.protected_consent.as_ref() {
-                                    engine.approval_broker.revoke(protected).await;
-                                }
-                            }
+                    let needs_async_cleanup = !parked_urls.is_empty()
+                        || revoked.iter().any(|grant| {
+                            grant.cleanup_remote_debugging || grant.protected_consent.is_some()
                         });
+                    if needs_async_cleanup {
+                        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                            let engine = engine.clone();
+                            runtime.spawn(async move {
+                                // A socket already closed or past its absolute bound
+                                // is not worth keeping for the next session.
+                                for url in parked_urls {
+                                    if !engine.pool.existing_socket_is_live(&url).await {
+                                        engine.end_parked_on(&url).await;
+                                    }
+                                }
+                                for grant in revoked {
+                                    if grant.cleanup_remote_debugging {
+                                        engine.close_existing_profile_socket(&grant).await;
+                                    }
+                                    if let Some(protected) = grant.protected_consent.as_ref() {
+                                        engine.approval_broker.revoke(protected).await;
+                                    }
+                                }
+                            });
+                        } else {
+                            tracing::warn!(
+                                session_id,
+                                parked_count = parked_urls.len(),
+                                revoked_count = revoked.len(),
+                                "browser session-end hook ran outside a Tokio runtime; \
+                                 skipped async cleanup"
+                            );
+                        }
                     }
                 }
                 if cleanup_errors.is_empty() {
@@ -1098,6 +1112,7 @@ impl BrowserEngine {
     /// End the parked grants whose idle bound has passed, once it can have.
     pub(crate) fn schedule_parked_reaper(&self) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!("cannot schedule parked browser socket reaper outside a Tokio runtime");
             return;
         };
         let weak = self.weak_self.clone();

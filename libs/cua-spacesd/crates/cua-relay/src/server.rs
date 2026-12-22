@@ -392,10 +392,18 @@ impl Machine {
         self.clients.lock().expect("clients").clear();
     }
 
-    /// Cuts the streams of account user `user` only, and drops it from
-    /// presence (CUA-1417: a revoke must not cut anyone else).
+    /// Cuts the streams of account user `user` (including its phones) only,
+    /// and drops it from presence (CUA-1417: a revoke must not cut anyone else).
     pub(crate) fn cut_user(&self, user: &str) {
-        if let Some(token) = self.user_cuts.lock().expect("user cuts").remove(user) {
+        let phone_key = format!("{PHONE_CUT_PREFIX}{user}");
+        let (user_token, phone_token) = {
+            let mut cuts = self.user_cuts.lock().expect("user cuts");
+            (cuts.remove(user), cuts.remove(&phone_key))
+        };
+        if let Some(token) = user_token {
+            token.cancel();
+        }
+        if let Some(token) = phone_token {
             token.cancel();
         }
         self.clients.lock().expect("clients").remove(user);
@@ -416,18 +424,19 @@ impl Machine {
         let Some(user) = user else {
             return all.clone();
         };
-        // A phone's streams hang from their own token, so they can be cut without the
-        // account's computers' streams.
-        let key = if phone {
-            format!("{PHONE_CUT_PREFIX}{user}")
-        } else {
-            user.to_owned()
-        };
-        self.user_cuts
-            .lock()
-            .expect("user cuts")
-            .entry(key)
+        let mut cuts = self.user_cuts.lock().expect("user cuts");
+        let account = cuts
+            .entry(user.to_owned())
             .or_insert_with(|| all.child_token())
+            .clone();
+        if !phone {
+            return account;
+        }
+        // A phone's streams hang from a child of the account's token, so they
+        // can be cut without the account's computers' streams while cutting
+        // the account terminates both.
+        cuts.entry(format!("{PHONE_CUT_PREFIX}{user}"))
+            .or_insert_with(|| account.child_token())
             .clone()
     }
 
@@ -1001,15 +1010,15 @@ impl Relay {
     ) -> bool {
         use crate::grants::rank;
         // A ticket dies with the device whose call minted it: a revoked, lost
-        // or expired device (a stolen phone) takes its tickets with it. With
-        // phone support on; machines that predate it mint none.
-        if let Some(push) = &self.config.push {
-            if let Some(device) = &ticket.device {
-                if !self.devices.is_enrolled(device)
-                    || (!push.phones() && self.devices.is_phone(device))
-                {
-                    return false;
-                }
+        // or expired device (a stolen phone) takes its tickets with it, and a
+        // phone's ticket is refused whenever phone support is off (including
+        // when push is disabled). Machines that predate device binding mint none.
+        if let Some(device) = &ticket.device {
+            if !self.devices.is_enrolled(device)
+                || (!self.config.push.as_ref().is_some_and(|p| p.phones())
+                    && self.devices.is_phone(device))
+            {
+                return false;
             }
         }
         if ticket.user.is_empty() {
@@ -2179,18 +2188,27 @@ impl CorsRoute {
 }
 
 fn cors_route(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Option<CorsRoute> {
-    let path = uri.path();
-    if path == "/v1/info" {
-        return Some(CorsRoute::Info);
-    }
-    if path == "/v1/machines" || path.starts_with("/v1/machines/") {
-        return Some(CorsRoute::Machines);
-    }
-    if path == "/v1/devices" || path.starts_with("/v1/devices/") {
-        return Some(CorsRoute::Devices);
-    }
-    if path == "/v1/push" || path.starts_with("/v1/push/") {
-        return Some(CorsRoute::Push);
+    let on_host_subdomain = headers.get_all(header::HOST).iter().any(|h| {
+        h.to_str()
+            .ok()
+            .is_some_and(|host| relay.host_label(host).is_some())
+    }) || uri
+        .authority()
+        .is_some_and(|a| relay.host_label(a.as_str()).is_some());
+    if !on_host_subdomain {
+        let path = uri.path();
+        if path == "/v1/info" {
+            return Some(CorsRoute::Info);
+        }
+        if path == "/v1/machines" || path.starts_with("/v1/machines/") {
+            return Some(CorsRoute::Machines);
+        }
+        if path == "/v1/devices" || path.starts_with("/v1/devices/") {
+            return Some(CorsRoute::Devices);
+        }
+        if path == "/v1/push" || path.starts_with("/v1/push/") {
+            return Some(CorsRoute::Push);
+        }
     }
     let routed = route_ex(relay, uri, headers)?;
     if routed.share.is_some() {
@@ -2260,12 +2278,13 @@ async fn cors(
     let has_origin = request.headers().contains_key(header::ORIGIN);
     let allowed = matched_origin(&relay.config.cors_origins, request.headers()).cloned();
     if *request.method() == http::Method::OPTIONS && has_origin {
-        let mut response = Response::new(Body::empty());
-        *response.status_mut() = if allowed.is_some() {
+        let status = if allowed.is_some() {
             StatusCode::NO_CONTENT
         } else {
             StatusCode::FORBIDDEN
         };
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = status;
         let h = response.headers_mut();
         h.insert(
             header::VARY,
@@ -2288,6 +2307,12 @@ async fn cors(
                 HeaderValue::from_static(CORS_MAX_AGE),
             );
         }
+        if route == CorsRoute::LiveCompanion {
+            crate::route_marker::stamp(
+                &mut response,
+                crate::route_marker::RouteMarker::of_refusal(status),
+            );
+        }
         return response;
     }
     let mut response = next.run(request).await;
@@ -2297,6 +2322,7 @@ async fn cors(
         header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
         header::ACCESS_CONTROL_ALLOW_METHODS,
         header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
         header::ACCESS_CONTROL_MAX_AGE,
     ] {
         h.remove(name);
@@ -2424,16 +2450,25 @@ fn has_forwardable_credential(
     } else if crate::grants::header_ticket_any(headers).is_some() {
         return true;
     }
+    let mut upgrades = headers.get_all(header::UPGRADE).iter();
+    let single_ws_upgrade = matches!(
+        (upgrades.next(), upgrades.next()),
+        (Some(v), None) if v.to_str().ok().is_some_and(|s| s.trim().eq_ignore_ascii_case("websocket"))
+    );
+    let has_connection_upgrade = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
     *method == http::Method::GET
-        && headers
-            .get(header::UPGRADE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        && single_ws_upgrade
+        && has_connection_upgrade
         && headers
             .get_all(header::SEC_WEBSOCKET_PROTOCOL)
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(',').map(str::trim))
+            .flat_map(|v| v.split(','))
             // `rcdp.v2.ticket.` is the legacy media ticket form.
             .any(|p| crate::grants::subprotocol_ticket(p).is_some())
 }
@@ -2854,7 +2889,16 @@ async fn authorize_account_client(
             forwarded,
         ) || (relay.config.push.is_none() && viewer_page(request.method(), forwarded)) =>
         {
-            for ticket in crate::grants::tickets_in(request.uri(), headers)
+            let tickets = crate::grants::tickets_in(request.uri(), headers);
+            if tickets.len() > 1 {
+                return Err(refuse(
+                    headers,
+                    StatusCode::BAD_REQUEST,
+                    GrpcCode::InvalidArgument,
+                    "request must carry at most one ticket",
+                ));
+            }
+            for ticket in tickets
                 .iter()
                 .filter_map(|t| crate::grants::parse_ticket(t))
             {
@@ -4167,6 +4211,7 @@ mod tests {
     fn websocket_subprotocol_ticket_requires_upgrade_get_and_exact_token() {
         let mut ws = HeaderMap::new();
         ws.insert(header::UPGRADE, "websocket".parse().unwrap());
+        ws.insert(header::CONNECTION, "Upgrade".parse().unwrap());
         ws.insert(
             header::SEC_WEBSOCKET_PROTOCOL,
             "cua.live.v1, cua.ticket.v1.payload.sig".parse().unwrap(),
@@ -4185,9 +4230,10 @@ mod tests {
             &ws,
             "/media"
         ));
-        // Separate Sec-WebSocket-Protocol header lines work too.
+        // Separate Sec-WebSocket-Protocol header lines and multi-token Connection work too.
         let mut split = HeaderMap::new();
-        split.insert(header::UPGRADE, "WebSocket".parse().unwrap());
+        split.insert(header::UPGRADE, " WebSocket ".parse().unwrap());
+        split.insert(header::CONNECTION, "keep-alive, Upgrade".parse().unwrap());
         split.append(
             header::SEC_WEBSOCKET_PROTOCOL,
             "cua.live.v1".parse().unwrap(),
@@ -4203,9 +4249,11 @@ mod tests {
             &split,
             "/live/ws"
         ));
-        // Legacy rcdp.v2.ticket. prefix still works on upgrades.
+        // Legacy rcdp.v2.ticket. prefix still works on upgrades (including split Connection).
         let mut legacy = HeaderMap::new();
         legacy.insert(header::UPGRADE, "websocket".parse().unwrap());
+        legacy.append(header::CONNECTION, "keep-alive".parse().unwrap());
+        legacy.append(header::CONNECTION, "upgrade".parse().unwrap());
         legacy.insert(
             header::SEC_WEBSOCKET_PROTOCOL,
             "rcdp.v2, rcdp.v2.ticket.v1.payload.sig".parse().unwrap(),
@@ -4227,6 +4275,7 @@ mod tests {
         ));
         // Missing Upgrade: websocket is rejected.
         let mut no_upgrade = HeaderMap::new();
+        no_upgrade.insert(header::CONNECTION, "Upgrade".parse().unwrap());
         no_upgrade.insert(
             header::SEC_WEBSOCKET_PROTOCOL,
             "cua.live.v1, cua.ticket.v1.payload.sig".parse().unwrap(),
@@ -4238,15 +4287,68 @@ mod tests {
             &no_upgrade,
             "/live/ws"
         ));
-        // Empty ticket, missing ticket, or substring-only token are rejected.
+        // Missing Connection: upgrade (or Connection without the exact `upgrade` token) is rejected.
+        for conn in [None, Some("keep-alive"), Some("close"), Some("upgraded")] {
+            let mut h = HeaderMap::new();
+            h.insert(header::UPGRADE, "websocket".parse().unwrap());
+            if let Some(c) = conn {
+                h.insert(header::CONNECTION, c.parse().unwrap());
+            }
+            h.insert(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                "cua.live.v1, cua.ticket.v1.payload.sig".parse().unwrap(),
+            );
+            assert!(
+                !has_forwardable_credential(
+                    true,
+                    &http::Method::GET,
+                    &"/m/a/live/ws".parse().unwrap(),
+                    &h,
+                    "/live/ws"
+                ),
+                "connection={conn:?}"
+            );
+        }
+        // Duplicate or multi-protocol Upgrade headers are rejected.
+        for upgrades in [
+            vec!["websocket", "h2c"],
+            vec!["websocket", "websocket"],
+            vec!["websocket, h2c"],
+            vec!["h2c"],
+        ] {
+            let mut h = HeaderMap::new();
+            for u in &upgrades {
+                h.append(header::UPGRADE, u.parse().unwrap());
+            }
+            h.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+            h.insert(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                "cua.live.v1, cua.ticket.v1.payload.sig".parse().unwrap(),
+            );
+            assert!(
+                !has_forwardable_credential(
+                    true,
+                    &http::Method::GET,
+                    &"/m/a/live/ws".parse().unwrap(),
+                    &h,
+                    "/live/ws"
+                ),
+                "upgrades={upgrades:?}"
+            );
+        }
+        // Empty ticket, missing ticket, substring-only, or embedded whitespace/tab are rejected.
         for bad in [
             "cua.live.v1",
             "cua.live.v1, cua.ticket.",
             "cua.live.v1, rcdp.v2.ticket.",
             "cua.live.v1, fake-cua.ticket.v1.payload.sig",
+            "cua.live.v1, cua.ticket.v1.payload sig",
+            "cua.live.v1, cua.ticket.v1.payload\tsig",
+            "cua.live.v1, cua.ticket. v1.payload.sig",
         ] {
             let mut h = HeaderMap::new();
             h.insert(header::UPGRADE, "websocket".parse().unwrap());
+            h.insert(header::CONNECTION, "Upgrade".parse().unwrap());
             h.insert(header::SEC_WEBSOCKET_PROTOCOL, bad.parse().unwrap());
             assert!(
                 !has_forwardable_credential(
@@ -4256,9 +4358,115 @@ mod tests {
                     &h,
                     "/live/ws"
                 ),
-                "{bad}"
+                "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn cors_route_excludes_api_paths_on_host_mode_subdomains() {
+        let r = relay(Some("m.example.test"));
+        let mut sub = HeaderMap::new();
+        sub.insert(header::HOST, "abc12345.m.example.test".parse().unwrap());
+        for path in [
+            "/v1/info",
+            "/v1/machines",
+            "/v1/machines/abc12345",
+            "/v1/devices",
+            "/v1/devices/session",
+            "/v1/push",
+            "/v1/push/preferences",
+        ] {
+            assert_eq!(cors_route(&r, &path.parse().unwrap(), &sub), None, "{path}");
+        }
+        assert_eq!(
+            cors_route(
+                &r,
+                &"/cua.live.v1.LiveCompanion/Status".parse().unwrap(),
+                &sub
+            ),
+            Some(CorsRoute::LiveCompanion)
+        );
+        // Authority-only (HTTP/2-style) machine subdomain is also guarded.
+        assert_eq!(
+            cors_route(
+                &r,
+                &"https://abc12345.m.example.test/v1/machines"
+                    .parse()
+                    .unwrap(),
+                &HeaderMap::new()
+            ),
+            None
+        );
+        // Apex domain and main relay origin still match the API routes.
+        for host in ["m.example.test", "relay.example.test"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, host.parse().unwrap());
+            assert_eq!(
+                cors_route(&r, &"/v1/info".parse().unwrap(), &h),
+                Some(CorsRoute::Info),
+                "{host}"
+            );
+            assert_eq!(
+                cors_route(&r, &"/v1/machines/abc".parse().unwrap(), &h),
+                Some(CorsRoute::Machines),
+                "{host}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cut_user_terminates_phone_streams_and_allows_fresh_reconnect() {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        let (a, _b) = tokio::io::duplex(64);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (handle, driver) = mux::spawn(
+            a.compat(),
+            yamux::Mode::Client,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        let machine = Machine {
+            id: "m1".into(),
+            registrant: Registrant::Static(0),
+            version: "0.0.0".into(),
+            phone_support: true,
+            connected_at: SystemTime::now(),
+            generation: 1,
+            handle,
+            counters: Arc::default(),
+            active: AtomicU32::new(0),
+            last_heartbeat: Mutex::new(Instant::now()),
+            abort: driver.abort_handle(),
+            clients_cut: Mutex::default(),
+            user_cuts: Mutex::default(),
+            clients: Mutex::default(),
+        };
+
+        let bob_phone = machine.cut_token(Some("bob"), true);
+        let bob_pc = machine.cut_token(Some("bob"), false);
+        let ada_phone = machine.cut_token(Some("ada"), true);
+
+        // Cutting phones only leaves bob's computer and ada's phone intact.
+        machine.cut_phones_of("bob");
+        assert!(bob_phone.is_cancelled());
+        assert!(!bob_pc.is_cancelled());
+        assert!(!ada_phone.is_cancelled());
+
+        // Cutting bob cancels both bob's phone and computer tokens, leaving ada untouched.
+        let bob_phone_2 = machine.cut_token(Some("bob"), true);
+        assert!(!bob_phone_2.is_cancelled());
+        machine.cut_user("bob");
+        assert!(bob_phone_2.is_cancelled());
+        assert!(bob_pc.is_cancelled());
+        assert!(!ada_phone.is_cancelled());
+
+        // A subsequent phone stream for bob (e.g. after re-share) gets a fresh uncancelled token.
+        let bob_phone_3 = machine.cut_token(Some("bob"), true);
+        assert!(!bob_phone_3.is_cancelled());
+
+        driver.abort();
     }
 
     #[test]

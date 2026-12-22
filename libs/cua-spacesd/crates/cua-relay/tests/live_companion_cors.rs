@@ -290,6 +290,10 @@ impl Env {
                             axum::http::HeaderValue::from_static("true"),
                         );
                         rh.insert(
+                            axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                            axum::http::HeaderValue::from_static("x-internal-secret"),
+                        );
+                        rh.insert(
                             axum::http::header::VARY,
                             axum::http::HeaderValue::from_static("Accept-Encoding"),
                         );
@@ -371,15 +375,37 @@ impl Env {
 }
 
 async fn raw_request(base: &str, method: &str, path: &str, headers: &str) -> (u16, String) {
+    raw_request_head(
+        base,
+        method,
+        path,
+        &format!("connection: close\r\n{headers}"),
+    )
+    .await
+}
+
+async fn raw_request_head(base: &str, method: &str, path: &str, headers: &str) -> (u16, String) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let addr = base.trim_start_matches("http://");
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nconnection: close\r\n{headers}content-length: 0\r\n\r\n"
-    );
+    let req = format!("{method} {path} HTTP/1.1\r\n{headers}content-length: 0\r\n\r\n");
     s.write_all(req.as_bytes()).await.unwrap();
     let mut out = Vec::new();
-    s.read_to_end(&mut out).await.unwrap();
+    let mut buf = [0u8; 1024];
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match s.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if out.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
     let text = String::from_utf8_lossy(&out).to_string();
     let (head, _) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let status = head
@@ -388,6 +414,19 @@ async fn raw_request(base: &str, method: &str, path: &str, headers: &str) -> (u1
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
     (status, head.to_string())
+}
+
+async fn ws_closes(ws: &mut Ws) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(item) = ws.next().await {
+            if matches!(item, Ok(Message::Close(_)) | Err(_)) {
+                return true;
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[tokio::test]
@@ -501,6 +540,7 @@ async fn pinned_cors_allows_only_exact_origins_and_never_emits_credentials() {
     assert_eq!(acao.len(), 1);
     assert_eq!(acao[0], LIVE_ORIGIN);
     assert!(!r.headers().contains_key("access-control-allow-credentials"));
+    assert!(!r.headers().contains_key("access-control-expose-headers"));
     assert_eq!(r.headers()["vary"], "Accept-Encoding, Origin");
 
     let r_bad = env
@@ -520,6 +560,9 @@ async fn pinned_cors_allows_only_exact_origins_and_never_emits_credentials() {
     assert!(!r_bad
         .headers()
         .contains_key("access-control-allow-credentials"));
+    assert!(!r_bad
+        .headers()
+        .contains_key("access-control-expose-headers"));
     assert_eq!(r_bad.headers()["vary"], "Accept-Encoding, Origin");
 
     // Preflights return strict per-route methods and allow headers for allowed origins.
@@ -576,8 +619,21 @@ async fn pinned_cors_allows_only_exact_origins_and_never_emits_credentials() {
         assert!(!r.headers().contains_key("access-control-allow-credentials"));
         let vary = r.headers()["vary"].to_str().unwrap().to_ascii_lowercase();
         assert!(vary.contains("origin"), "{vary}");
+        let is_live_companion = path.contains("/cua.live.v1.LiveCompanion/");
+        if is_live_companion {
+            assert_eq!(
+                r.headers()["x-cua-relay-route"],
+                "relay",
+                "{path} 204 marker"
+            );
+        } else {
+            assert!(
+                !r.headers().contains_key("x-cua-relay-route"),
+                "{path} non-client route should not carry marker"
+            );
+        }
 
-        // Disallowed origin gets 403 and no CORS allow headers.
+        // Disallowed origin gets 403, Vary: Origin, and no CORS allow headers.
         let denied = env
             .http
             .request(reqwest::Method::OPTIONS, format!("{}{path}", env.base))
@@ -587,6 +643,11 @@ async fn pinned_cors_allows_only_exact_origins_and_never_emits_credentials() {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
+        let denied_vary = denied.headers()["vary"]
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(denied_vary.contains("origin"), "{path}: {denied_vary}");
         assert!(!denied.headers().contains_key("access-control-allow-origin"));
         assert!(!denied
             .headers()
@@ -597,6 +658,13 @@ async fn pinned_cors_allows_only_exact_origins_and_never_emits_credentials() {
         assert!(!denied
             .headers()
             .contains_key("access-control-allow-credentials"));
+        if is_live_companion {
+            assert_eq!(
+                denied.headers()["x-cua-relay-route"],
+                "refused-denied",
+                "{path} 403 marker"
+            );
+        }
     }
 
     // Online and unknown machine ids produce identical preflight responses (no enumeration).
@@ -718,6 +786,99 @@ async fn cors_disabled_by_default_and_host_mode_preflight_works() {
         low.contains("access-control-allow-methods: post, options"),
         "{head}"
     );
+    assert!(low.contains("x-cua-relay-route: relay"), "{head}");
+
+    let (status, head) = raw_request(
+        &host_env.base,
+        "OPTIONS",
+        "/cua.live.v1.LiveCompanion/Status",
+        &format!(
+            "host: abc12345.m.example.test\r\norigin: {EVIL_ORIGIN}\r\naccess-control-request-method: POST\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 403, "{head}");
+    let low = head.to_ascii_lowercase();
+    assert!(!low.contains("access-control-allow-origin:"), "{head}");
+    assert!(low.contains("x-cua-relay-route: refused-denied"), "{head}");
+    assert!(low.contains("vary: origin"), "{head}");
+
+    // Host-mode machine subdomains receive NO pinned CORS on relay API paths.
+    for (method, path) in [
+        ("GET", "/v1/info"),
+        ("OPTIONS", "/v1/info"),
+        ("GET", "/v1/machines"),
+        ("OPTIONS", "/v1/machines/abc12345"),
+        ("OPTIONS", "/v1/devices"),
+        ("OPTIONS", "/v1/push/preferences"),
+    ] {
+        for host in ["abc12345.m.example.test", "ABC12345.m.example.test:443"] {
+            let (status, head) = raw_request(
+                &host_env.base,
+                method,
+                path,
+                &format!(
+                    "host: {host}\r\norigin: {LIVE_ORIGIN}\r\naccess-control-request-method: POST\r\n"
+                ),
+            )
+            .await;
+            let low = head.to_ascii_lowercase();
+            assert_ne!(status, 204, "{method} {path} on {host}: {head}");
+            assert!(
+                !low.contains("access-control-allow-origin:"),
+                "{method} {path} on {host}: {head}"
+            );
+            assert!(
+                !low.contains("access-control-allow-methods:"),
+                "{method} {path} on {host}: {head}"
+            );
+        }
+    }
+    // The relay's own origin (and apex host domain) still get pinned CORS on /v1/*.
+    for host in ["relay.example", "m.example.test"] {
+        let (status, head) = raw_request(
+            &host_env.base,
+            "OPTIONS",
+            "/v1/machines/abc12345",
+            &format!(
+                "host: {host}\r\norigin: {LIVE_ORIGIN}\r\naccess-control-request-method: GET\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 204, "{host}: {head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&format!("access-control-allow-origin: {LIVE_ORIGIN}")),
+            "{host}: {head}"
+        );
+    }
+    // Share hosts (private and public) bypass pinned CORS completely.
+    for share_host in [
+        "s0123456789abcdef-0123456789abcdef.m.example.test".to_owned(),
+        format!("p{}-0123456789abcdef.m.example.test", "a".repeat(40)),
+    ] {
+        for (method, path) in [
+            ("GET", "/v1/info"),
+            ("OPTIONS", "/v1/machines"),
+            ("OPTIONS", "/cua.live.v1.LiveCompanion/Status"),
+        ] {
+            let (status, head) = raw_request(
+                &host_env.base,
+                method,
+                path,
+                &format!(
+                    "host: {share_host}\r\norigin: {LIVE_ORIGIN}\r\naccess-control-request-method: POST\r\n"
+                ),
+            )
+            .await;
+            let low = head.to_ascii_lowercase();
+            assert_ne!(status, 204, "{method} {path} on {share_host}: {head}");
+            assert!(
+                !low.contains("access-control-allow-origin:"),
+                "{method} {path} on {share_host}: {head}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -876,7 +1037,7 @@ async fn live_ws_forwards_subprotocol_ticket_and_rejects_revoked_tickets() {
         assert_eq!(err, 401, "{bad_proto:?}");
     }
 
-    // Plain HTTP GET without Upgrade: websocket is rejected even with a ticket subprotocol.
+    // Plain HTTP GET without a proper Upgrade: websocket + Connection: upgrade handshake is rejected.
     let plain = env
         .http
         .get(format!("{}/m/{id}{LIVE_COMPANION_WS_PATH}", env.base))
@@ -888,6 +1049,96 @@ async fn live_ws_forwards_subprotocol_ticket_and_rejects_revoked_tickets() {
         .await
         .unwrap();
     assert_eq!(plain.status(), StatusCode::UNAUTHORIZED);
+
+    let addr = env.base.trim_start_matches("http://");
+    for extra in [
+        "upgrade: websocket\r\n",
+        "upgrade: websocket\r\nconnection: keep-alive\r\n",
+        "upgrade: websocket\r\nconnection: close\r\n",
+        "upgrade: websocket\r\nupgrade: h2c\r\nconnection: upgrade\r\n",
+    ] {
+        let (status, head) = raw_request_head(
+            &env.base,
+            "GET",
+            &format!("/m/{id}{LIVE_COMPANION_WS_PATH}"),
+            &format!(
+                "host: {addr}\r\n{extra}sec-websocket-protocol: cua.live.v1, cua.ticket.{ticket}\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status, 401, "{extra:?}: {head}");
+    }
+
+    // Embedded whitespace in a subprotocol ticket is rejected.
+    let (status, head) = raw_request_head(
+        &env.base,
+        "GET",
+        &format!("/m/{id}{LIVE_COMPANION_WS_PATH}"),
+        &format!(
+            "host: {addr}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-protocol: cua.live.v1, cua.ticket.v1.bad tok\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 401, "{head}");
+
+    // Duplicate ticket tokens (any carrier combination) are rejected with 400 before forwarding.
+    let forged = live_ticket("mallory", None, Some(iat));
+    for dup_proto in [
+        format!("cua.live.v1, cua.ticket.{ticket}, cua.ticket.{forged}"),
+        format!("cua.live.v1, cua.ticket.{forged}, cua.ticket.{ticket}"),
+        format!("cua.live.v1, cua.ticket.{ticket}, rcdp.v2.ticket.{forged}"),
+    ] {
+        assert_eq!(
+            env.connect_live_ws(&id, Some(&dup_proto), Some(LIVE_ORIGIN))
+                .await
+                .unwrap_err(),
+            400,
+            "{dup_proto}"
+        );
+    }
+    let (status, head) = raw_request_head(
+        &env.base,
+        "GET",
+        &format!("/m/{id}{LIVE_COMPANION_WS_PATH}"),
+        &format!(
+            "host: {addr}\r\nupgrade: websocket\r\nconnection: keep-alive, Upgrade\r\nsec-websocket-protocol: cua.ticket.{ticket}\r\nsec-websocket-protocol: cua.ticket.{forged}\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 400, "split subprotocol headers: {head}");
+
+    let (status, head) = raw_request_head(
+        &env.base,
+        "GET",
+        &format!("/m/{id}{LIVE_COMPANION_WS_PATH}?ticket={forged}"),
+        &format!(
+            "host: {addr}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-protocol: cua.live.v1, cua.ticket.{ticket}\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 400, "query + subprotocol ticket: {head}");
+
+    let (status, head) = raw_request(
+        &env.base,
+        "GET",
+        &format!("/m/{id}/media?ticket={ticket}&ticket={forged}"),
+        &format!("host: {addr}\r\n"),
+    )
+    .await;
+    assert_eq!(status, 400, "duplicate query tickets: {head}");
+
+    let vt = viewer_ticket("ada", &phone.id);
+    let vt_forged = viewer_ticket("mallory", &phone.id);
+    let (status, head) = raw_request(
+        &env.base,
+        "POST",
+        &format!("/m/{id}/cua.env.v1.SystemService/GetCapabilities"),
+        &format!(
+            "host: {addr}\r\nx-cua-env-authorization: Bearer {vt}\r\nx-cua-env-authorization: Bearer {vt_forged}\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 400, "duplicate viewer header tickets: {head}");
 
     // A viewer header ticket cannot open /live/ws.
     let viewer = env
@@ -951,17 +1202,10 @@ async fn live_ws_forwards_subprotocol_ticket_and_rejects_revoked_tickets() {
         .unwrap();
     assert!(rev.status().is_success(), "{}", rev.status());
 
-    let closed = tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(item) = ws.next().await {
-            if matches!(item, Ok(Message::Close(_)) | Err(_)) {
-                return true;
-            }
-        }
-        true
-    })
-    .await
-    .unwrap_or(false);
-    assert!(closed, "revoking phone closed active /live/ws stream");
+    assert!(
+        ws_closes(&mut ws).await,
+        "revoking phone closed active /live/ws stream"
+    );
 
     let before = reached.load(Ordering::SeqCst);
     assert_eq!(
@@ -970,6 +1214,19 @@ async fn live_ws_forwards_subprotocol_ticket_and_rejects_revoked_tickets() {
             .unwrap_err(),
         403
     );
+    // Valid + revoked duplicate subprotocol tickets are rejected with 400 before forwarding.
+    for dup in [
+        format!("cua.live.v1, cua.ticket.{other_ticket}, cua.ticket.{ticket}"),
+        format!("cua.live.v1, cua.ticket.{ticket}, cua.ticket.{other_ticket}"),
+    ] {
+        assert_eq!(
+            env.connect_live_ws(&id, Some(&dup), Some(LIVE_ORIGIN))
+                .await
+                .unwrap_err(),
+            400,
+            "{dup}"
+        );
+    }
     assert_eq!(
         reached.load(Ordering::SeqCst),
         before,
@@ -1013,12 +1270,17 @@ async fn live_ws_forwards_subprotocol_ticket_and_rejects_revoked_tickets() {
 
 #[tokio::test]
 async fn live_ws_rejects_unshared_account_and_phones_off_tickets() {
-    // Account-level grant revocation (unsharing a guest) blocks /live/ws before forwarding.
+    // Account-level grant revocation (unsharing a guest) closes an already-open
+    // phone-bound /live/ws stream and blocks subsequent ones before forwarding.
     let env = start(LIVE_ORIGIN, true, true, None).await;
     let ada_pc = Device::new("cua-cli", "macos");
+    let ada_phone = Device::new("cua-live-web", "web");
     let bob_pc = Device::new("cua-cli", "macos");
+    let bob_phone = Device::new("cua-live-web", "web");
     let ada_s = env.enroll("ada", &ada_pc).await;
+    let _ada_ps = env.enroll("ada", &ada_phone).await;
     let bob_s = env.enroll("bob", &bob_pc).await;
+    let _bob_ps = env.enroll("bob", &bob_phone).await;
     let (id, reached) = env.machine("ada", &ada_pc, &ada_s, true).await;
 
     let share = env
@@ -1043,17 +1305,30 @@ async fn live_ws_rejects_unshared_account_and_phones_off_tickets() {
         .unwrap();
     assert_eq!(probe.status(), StatusCode::OK);
 
-    let bob_ticket = live_ticket(
-        "bob",
-        Some(&bob_pc.id),
-        Some(cua_relay::assertion::now_secs()),
-    );
+    let iat = cua_relay::assertion::now_secs();
+    let bob_ticket = live_ticket("bob", Some(&bob_phone.id), Some(iat));
     let bob_proto = format!("cua.live.v1, cua.ticket.{bob_ticket}");
-    let (mut ws, _) = env
-        .connect_live_ws(&id, Some(&bob_proto), None)
+    let (mut bob_ws, _) = env
+        .connect_live_ws(&id, Some(&bob_proto), Some(LIVE_ORIGIN))
         .await
-        .expect("bob ticket works before unshare");
-    let _ = ws.close(None).await;
+        .expect("bob phone ticket works before unshare");
+    let _ = tokio::time::timeout(Duration::from_secs(2), bob_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let ada_ticket = live_ticket("ada", Some(&ada_phone.id), Some(iat));
+    let ada_proto = format!("cua.live.v1, cua.ticket.{ada_ticket}");
+    let (mut ada_ws, _) = env
+        .connect_live_ws(&id, Some(&ada_proto), Some(LIVE_ORIGIN))
+        .await
+        .expect("ada phone ticket works");
+    let _ = tokio::time::timeout(Duration::from_secs(2), ada_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     let unshare = env
         .http
@@ -1066,22 +1341,51 @@ async fn live_ws_rejects_unshared_account_and_phones_off_tickets() {
         .unwrap();
     assert!(unshare.status().is_success());
 
+    assert!(
+        ws_closes(&mut bob_ws).await,
+        "unsharing bob closed active phone-bound /live/ws stream"
+    );
+    // Ada's active phone-bound /live/ws stream remains open.
+    ada_ws
+        .send(Message::Text("still-open".into()))
+        .await
+        .unwrap();
+    let echo = tokio::time::timeout(Duration::from_secs(2), ada_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo.to_text().unwrap(), "still-open");
+    let _ = ada_ws.close(None).await;
+
     let before = reached.load(Ordering::SeqCst);
     assert_eq!(
-        env.connect_live_ws(&id, Some(&bob_proto), None)
+        env.connect_live_ws(&id, Some(&bob_proto), Some(LIVE_ORIGIN))
             .await
             .unwrap_err(),
         403
     );
     assert_eq!(reached.load(Ordering::SeqCst), before);
 
-    // CUA_RELAY_PHONES=off blocks phone-bound /live/ws tickets while leaving computers working.
+    // CUA_RELAY_PUSH=on, CUA_RELAY_PHONES=off blocks all 4 LiveCompanion RPCs and
+    // phone-bound /live/ws tickets for a cua-live-web phone, while allowing computers.
     let off = start(LIVE_ORIGIN, true, false, None).await;
     let pc = Device::new("cua-cli", "macos");
     let phone = Device::new("cua-live-web", "web");
     let pcs = off.enroll("ada", &pc).await;
-    let _ps = off.enroll("ada", &phone).await;
+    let ps = off.enroll("ada", &phone).await;
     let (off_id, off_reached) = off.machine("ada", &pc, &pcs, true).await;
+    for path in LIVE_COMPANION_METHODS {
+        let r = off
+            .http
+            .post(format!("{}/m/{off_id}{path}", off.base))
+            .bearer_auth(off.token("ada", phone.client))
+            .header("x-cua-device-session", &ps)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "phones=off {path}");
+    }
     let phone_ticket = live_ticket(
         "ada",
         Some(&phone.id),
@@ -1095,4 +1399,62 @@ async fn live_ws_rejects_unshared_account_and_phones_off_tickets() {
         403
     );
     assert_eq!(off_reached.load(Ordering::SeqCst), 0);
+
+    let pc_ticket = live_ticket("ada", Some(&pc.id), Some(cua_relay::assertion::now_secs()));
+    let pc_proto = format!("cua.live.v1, cua.ticket.{pc_ticket}");
+    let (mut pc_ws, _) = off
+        .connect_live_ws(&off_id, Some(&pc_proto), None)
+        .await
+        .expect("computer /live/ws ticket still works when phones=off");
+    let _ = pc_ws.close(None).await;
+
+    // CUA_RELAY_PUSH=off blocks phone-bound /live/ws tickets and revoked-device tickets,
+    // while still allowing an enrolled computer's ticket.
+    let no_push = start(LIVE_ORIGIN, false, false, None).await;
+    let np_pc = Device::new("cua-cli", "macos");
+    let np_pc_revoked = Device::new("cua-cli", "macos");
+    let np_phone = Device::new("cua-spaces-mobile", "ios");
+    let np_pcs = no_push.enroll("ada", &np_pc).await;
+    let _np_pc2s = no_push.enroll("ada", &np_pc_revoked).await;
+    let _np_ps = no_push.enroll("ada", &np_phone).await;
+    let (np_id, np_reached) = no_push.machine("ada", &np_pc, &np_pcs, true).await;
+
+    let np_phone_ticket = live_ticket("ada", Some(&np_phone.id), Some(iat));
+    let np_phone_proto = format!("cua.live.v1, cua.ticket.{np_phone_ticket}");
+    assert_eq!(
+        no_push
+            .connect_live_ws(&np_id, Some(&np_phone_proto), Some(LIVE_ORIGIN))
+            .await
+            .unwrap_err(),
+        403
+    );
+    assert_eq!(np_reached.load(Ordering::SeqCst), 0);
+
+    let rev = no_push
+        .http
+        .delete(format!("{}/v1/devices/{}", no_push.base, np_pc_revoked.id))
+        .bearer_auth(no_push.token("ada", np_pc.client))
+        .header("x-cua-device-session", &np_pcs)
+        .send()
+        .await
+        .unwrap();
+    assert!(rev.status().is_success(), "{}", rev.status());
+    let np_rev_ticket = live_ticket("ada", Some(&np_pc_revoked.id), Some(iat));
+    let np_rev_proto = format!("cua.live.v1, cua.ticket.{np_rev_ticket}");
+    assert_eq!(
+        no_push
+            .connect_live_ws(&np_id, Some(&np_rev_proto), None)
+            .await
+            .unwrap_err(),
+        403
+    );
+    assert_eq!(np_reached.load(Ordering::SeqCst), 0);
+
+    let np_pc_ticket = live_ticket("ada", Some(&np_pc.id), Some(iat));
+    let np_pc_proto = format!("cua.live.v1, cua.ticket.{np_pc_ticket}");
+    let (mut np_pc_ws, _) = no_push
+        .connect_live_ws(&np_id, Some(&np_pc_proto), None)
+        .await
+        .expect("enrolled computer ticket still works when push=off");
+    let _ = np_pc_ws.close(None).await;
 }

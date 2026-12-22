@@ -194,10 +194,7 @@ pub fn parse_ticket(ticket: &str) -> Option<TicketInfo> {
 /// `cua_proto::metadata::ENV_AUTHORIZATION`).
 pub const VIEWER_TICKET_HEADER: &str = "x-cua-env-authorization";
 
-/// The viewer ticket in `x-cua-env-authorization: Bearer v1.<claims>.<sig>`,
-/// if that header holds a ticket (a machine's static token never looks
-/// like one). The machine checks its signature, scope and expiry.
-pub fn header_ticket_any(headers: &axum::http::HeaderMap) -> Option<String> {
+fn bearer_tickets(headers: &axum::http::HeaderMap) -> impl Iterator<Item = &str> {
     headers
         .get_all(VIEWER_TICKET_HEADER)
         .iter()
@@ -206,46 +203,41 @@ pub fn header_ticket_any(headers: &axum::http::HeaderMap) -> Option<String> {
             let (scheme, rest) = v.split_once(' ')?;
             scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
         })
-        .find(|t| t.starts_with("v1.") && parse_ticket(t).is_some())
-        .map(str::to_owned)
+        .filter(|t| t.starts_with("v1.") && parse_ticket(t).is_some())
+}
+
+/// The viewer ticket in `x-cua-env-authorization: Bearer v1.<claims>.<sig>`,
+/// if that header holds a ticket (a machine's static token never looks
+/// like one). The machine checks its signature, scope and expiry.
+pub fn header_ticket_any(headers: &axum::http::HeaderMap) -> Option<String> {
+    bearer_tickets(headers).next().map(str::to_owned)
 }
 
 /// [`header_ticket_any`] for a relay with phone support on: only a viewer
 /// ticket that has not expired and is of a sane size (a machine's static
 /// token never looks like one). The machine checks its signature.
 pub fn header_ticket(headers: &axum::http::HeaderMap) -> Option<String> {
-    headers
-        .get_all(VIEWER_TICKET_HEADER)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .filter_map(|v| {
-            let (scheme, rest) = v.split_once(' ')?;
-            scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
-        })
-        .find(|t| {
-            t.starts_with("v1.") && parse_ticket(t).is_some() && viewer_ticket_live(t, now_ms())
-        })
+    bearer_tickets(headers)
+        .find(|t| viewer_ticket_live(t, now_ms()))
         .map(str::to_owned)
 }
 
 /// Extracts the ticket from a single `Sec-WebSocket-Protocol` token
 /// (`cua.ticket.<ticket>` or legacy `rcdp.v2.ticket.<ticket>`), ignoring empty
-/// values.
+/// values and tokens containing ASCII whitespace or control characters.
 pub fn subprotocol_ticket(protocol: &str) -> Option<&str> {
+    let protocol = protocol.trim_matches([' ', '\t']);
     protocol
         .strip_prefix("cua.ticket.")
         .or_else(|| protocol.strip_prefix("rcdp.v2.ticket."))
-        .filter(|t| !t.is_empty())
+        .filter(|t| !t.is_empty() && !t.bytes().any(|b| b <= 0x20 || b == 0x7f))
 }
 
 /// Every ticket a request carries: the `ticket` query parameter,
 /// `cua.ticket.` / legacy `rcdp.v2.ticket.` WebSocket subprotocols and the
 /// viewer's `x-cua-env-authorization` bearer.
 pub fn tickets_in(uri: &axum::http::Uri, headers: &axum::http::HeaderMap) -> Vec<String> {
-    let mut found = Vec::new();
-    if let Some(t) = header_ticket_any(headers) {
-        found.push(t);
-    }
+    let mut found: Vec<String> = bearer_tickets(headers).map(str::to_owned).collect();
     for pair in uri.query().unwrap_or("").split('&') {
         if let Some(v) = pair.strip_prefix("ticket=") {
             found.push(percent_decode(v));
@@ -253,7 +245,7 @@ pub fn tickets_in(uri: &axum::http::Uri, headers: &axum::http::HeaderMap) -> Vec
     }
     for value in headers.get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL) {
         let Ok(value) = value.to_str() else { continue };
-        for protocol in value.split(',').map(str::trim) {
+        for protocol in value.split(',') {
             if let Some(t) = subprotocol_ticket(protocol) {
                 found.push(t.to_owned());
             }
@@ -652,9 +644,44 @@ mod tests {
         );
         assert_eq!(subprotocol_ticket("cua.live.v1"), None);
         assert_eq!(subprotocol_ticket("cua.ticket."), None);
+        assert_eq!(subprotocol_ticket("cua.ticket.   "), None);
         assert_eq!(subprotocol_ticket("rcdp.v2.ticket."), None);
         assert_eq!(subprotocol_ticket("x-cua.ticket.v1.a.b"), None);
         assert_eq!(subprotocol_ticket("cua.ticket.v1.a.b"), Some("v1.a.b"));
+        assert_eq!(subprotocol_ticket("  cua.ticket.v1.a.b  "), Some("v1.a.b"));
+        assert_eq!(
+            subprotocol_ticket("\trcdp.v2.ticket.v1.a.b\t"),
+            Some("v1.a.b")
+        );
+        for bad in [
+            "cua.ticket. v1.a.b",
+            "cua.ticket.v1.a b",
+            "cua.ticket.v1.a\tb",
+            "cua.ticket.v1.a\nb",
+            "cua.ticket.v1.a\rb",
+            "cua.ticket.v1.a.b\r\n",
+            "\ncua.ticket.v1.a.b",
+            "cua.ticket.v1.a\x00b",
+            "cua.ticket.v1.a\x1fb",
+            "cua.ticket.v1.a\x7fb",
+            "rcdp.v2.ticket.v1.a b",
+            "rcdp.v2.ticket.v1.a\x7f",
+        ] {
+            assert_eq!(subprotocol_ticket(bad), None, "{bad:?}");
+        }
+        // Multiple x-cua-env-authorization bearer tickets are all collected.
+        let t1 = ticket("ada", Some(1));
+        let t2 = ticket("bob", Some(2));
+        let mut multi = axum::http::HeaderMap::new();
+        multi.append(
+            VIEWER_TICKET_HEADER,
+            format!("Bearer {t1}").parse().unwrap(),
+        );
+        multi.append(
+            VIEWER_TICKET_HEADER,
+            format!("Bearer {t2}").parse().unwrap(),
+        );
+        assert_eq!(tickets_in(&"/media".parse().unwrap(), &multi), vec![t1, t2]);
     }
 
     #[test]

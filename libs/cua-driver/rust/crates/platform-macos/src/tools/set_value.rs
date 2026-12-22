@@ -2380,6 +2380,12 @@ fn select_appkit_popup_by_type_select(
             return Err(TypeSelectMiss::NotFocused);
         }
     };
+    // A background press can leave its app active with no key window. AppKit
+    // ignores type-select then, while Accessibility still names the window as
+    // focused.
+    if activation.is_none() && !scope.as_ref().is_some_and(|scope| scope.posted_records()) {
+        crate::input::skylight::post_window_key_records(pid, None, window_id);
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
     loop {
         let _ = crate::input::ax_actions::focus_element(popup_address);

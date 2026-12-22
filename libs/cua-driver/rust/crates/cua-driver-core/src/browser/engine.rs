@@ -456,7 +456,7 @@ fn is_semantic_document_timeout_error(error: &anyhow::Error) -> bool {
 }
 
 const SEMANTIC_DOM_FALLBACK_DEPTHS: &[i64] = &[256, 128, 64, 32, 16, 8, 4, 2, 1];
-const SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTHS: &[i64] = &[8, 4, 2, 1];
+const SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTH: i64 = 8;
 const SEMANTIC_DOM_HYDRATION_DEPTH: i64 = 8;
 const MAX_SEMANTIC_DOM_HYDRATION_CALLS: usize = 64;
 const MAX_SEMANTIC_DOM_SCAN_NODES: usize = 50_000;
@@ -2895,12 +2895,15 @@ impl BrowserEngine {
         {
             Ok(document) => Ok((document, true)),
             Err(error) if is_semantic_document_fallback_error(&error) => {
-                let mut last_size_error = error.to_string();
-                let fallback_depths = if is_semantic_document_timeout_error(&error) {
-                    SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTHS
+                // Size refusals come back at once, so a shallower read is cheap to try.
+                // A timeout means the renderer is not answering, and every further read
+                // would wait out the same call deadline, so the walk ends there.
+                let fallback_depths: &[i64] = if is_semantic_document_timeout_error(&error) {
+                    &[SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTH]
                 } else {
                     SEMANTIC_DOM_FALLBACK_DEPTHS
                 };
+                let mut last_error = error.to_string();
                 for depth in fallback_depths {
                     match conn
                         .call(
@@ -2916,17 +2919,20 @@ impl BrowserEngine {
                                 .await?;
                             return Ok((document, false));
                         }
-                        Err(error) if is_semantic_document_fallback_error(&error) => {
-                            last_size_error = error.to_string();
+                        Err(fallback) if is_semantic_document_size_error(&fallback) => {
+                            last_error = fallback.to_string();
                         }
-                        Err(error) => {
-                            return Err(route_err("bounded DOM.getDocument fallback failed", error))
+                        Err(fallback) => {
+                            return Err(route_err(
+                                "bounded DOM.getDocument fallback failed",
+                                format!("{fallback} (after full-depth: {error})"),
+                            ))
                         }
                     }
                 }
                 Err(route_err(
                     "bounded DOM.getDocument fallback exhausted every accepted depth",
-                    last_size_error,
+                    last_error,
                 ))
             }
             Err(error) => Err(route_err("DOM.getDocument failed", error)),

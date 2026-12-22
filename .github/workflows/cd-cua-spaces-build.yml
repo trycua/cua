@@ -363,7 +363,7 @@ jobs:
       - name: Build the web UI
         working-directory: apps/cua-spaces-web
         run: |
-          pnpm install --ignore-workspace --frozen-lockfile
+          pnpm install --frozen-lockfile
           pnpm build
       - uses: actions/upload-artifact@v4
         with:

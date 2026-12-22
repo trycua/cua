@@ -55,9 +55,10 @@ test = [
 [tool.uv]
 package = false
 constraint-dependencies = [
+    "docutils>=0.23.1",
     "fastmcp>=3.4.10,<4",
     "pytest>=9.0.3",
-    "transformers>=5.10.1",
+    "transformers>=5.25.0",
 ]
 
 [tool.uv.workspace]

@@ -57,3 +57,15 @@ the ID, markers, configuration, cache, and VMs.
 
 See [Telemetry and privacy](../../docs/content/docs/reference/lume/telemetry.mdx)
 for the exact schema-v3 events, integrity controls, and excluded data.
+
+## Linux clipboard in the native window
+
+Run `spice-vdagent` in the Linux desktop session for clipboard sharing.
+Command-C and Command-V, the Edit menu, and the toolbar send Ctrl-C and Ctrl-V
+to the focused application. These actions use the default SPICE clipboard device
+and work without SSH or a VNC listener.
+
+**Before copying in a terminal**, select **Edit → Use Terminal Shortcuts**
+to send Ctrl-Shift-C and Ctrl-Shift-V. Plain Ctrl-C can interrupt a running
+command. This option applies to the whole VM window until you turn it off
+or restart the viewer. Lume cannot detect which guest application has focus.

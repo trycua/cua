@@ -24,7 +24,9 @@
     "spacesd_version": "latest",
     "record_ledger": "false",
     "cli_source": "local",
-    "cli_version": ""
+    "cli_version": "",
+    "driver_source": "local",
+    "driver_version": ""
   },
   "steps": [
     {
@@ -53,6 +55,20 @@
       ],
       "produces": [
         "{root}/libs/images/linux/dist/{arch}/cua"
+      ]
+    },
+    {
+      "id": "driver/{arch}",
+      "phase": "prepare",
+      "per_arch": true,
+      "description": "the standalone cua-driver binary for the image (cached in dist/; CI hands over the one it built from this commit)",
+      "unless_exists": "{root}/libs/images/linux/dist/{arch}/cua-driver",
+      "run": [
+        "{root}/libs/images/linux/build-cua-driver-linux.sh",
+        "{arch}"
+      ],
+      "produces": [
+        "{root}/libs/images/linux/dist/{arch}/cua-driver"
       ]
     },
     {
@@ -86,7 +102,11 @@
         "--build-arg",
         "CUA_CLI_SOURCE={cli_source}",
         "--build-arg",
-        "CUA_CLI_VERSION={cli_version}"
+        "CUA_CLI_VERSION={cli_version}",
+        "--build-arg",
+        "CUA_DRIVER_SOURCE={driver_source}",
+        "--build-arg",
+        "CUA_DRIVER_VERSION={driver_version}"
       ],
       "produces": [
         "{out}/{name}-{tier}/{arch}/disk.img"
@@ -298,13 +318,13 @@
       "tiers": [
         "slim"
       ],
-      "description": "the slim tier stays bounded: the unpacked image (docker's Size) is at most 1.55 GB per arch. Before the cua CLI joined it, slim was 1.23 GB (amd64) and 1.27 GB (arm64) unpacked and 0.49 GB compressed; the released CLI archive adds about 200 MB unpacked (85 MB compressed on x64, 78 MB on arm64), 1.43 GB on amd64 measured in CI. A smaller in-Space CLI is the way to cut it.",
+      "description": "the slim tier stays bounded: the unpacked image (docker's Size) is at most 1.60 GB per arch. Before the cua CLI joined it, slim was 1.23 GB (amd64) and 1.27 GB (arm64) unpacked and 0.49 GB compressed; the released CLI archive added about 200 MB unpacked (1.44 GB amd64 / 1.47 GB arm64), and the standalone cua-driver binary adds about 39 MB (amd64) / 34 MB (arm64) unpacked.",
       "run": [
         "bash",
         "-c",
         "size=$(docker image inspect \"$0\" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0][\"Size\"])') && echo \"unpacked image: $size bytes (budget $1)\" && [ \"$size\" -le \"$1\" ]",
         "{repo}:docker-{tag}-{arch}",
-        "1550000000"
+        "1600000000"
       ]
     },
     {

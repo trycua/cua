@@ -11,12 +11,14 @@
 //! that distance below the visible area, and reveal it. Up, left and right
 //! mirror this. No event is posted and nothing is fronted.
 
+use std::time::{Duration, Instant};
+
 use core_foundation::base::{CFRelease, CFRetain, CFType, CFTypeRef, TCFType};
 
 use super::bindings::{
-    ax_get_window_id, copy_children, copy_element_attr, copy_string_attr,
-    element_at_screen_position, element_screen_frame, element_screen_rect, perform_action,
-    AXUIElementRef,
+    ax_get_window_id, copy_children, copy_element_attr, copy_string_attr, element_screen_frame,
+    element_screen_rect, kAXErrorSuccess, perform_action, AXUIElementCopyElementAtPosition,
+    AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
 
 /// Roles that scroll their content.
@@ -25,9 +27,20 @@ const CONTAINER_ROLES: &[&str] = &["AXScrollArea", "AXWebArea"];
 const MAX_ASCENT: usize = 40;
 /// Descendants visited when looking for the element to reveal.
 const MAX_NODES: usize = 4_000;
-/// Frames read in one walk, with the scrolled-out rows it passes over.
+/// Frames read across one scroll (candidate checks, all containers, and both
+/// walk passes), with the scrolled-out rows passed over.
 const MAX_FRAMES: usize = 40_000;
 const MAX_DEPTH: usize = 80;
+/// Shared wall-clock budget for one [`reveal_scroll`] search across hit-test,
+/// candidate discovery, all candidate containers, and both walk passes.
+const SCROLL_BUDGET: Duration = Duration::from_secs(3);
+/// Per-element AX messaging timeout, in seconds, matching other bounded AX
+/// probes (`web_effect`, `fast_path_guard`, `security_prompt`) so a stalled
+/// renderer cannot block an IPC for the system default (~6 s).
+const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 0.25;
+/// Positive floor for `AXUIElementSetMessagingTimeout`: macOS treats `0.0` as
+/// "reset to the system default (~6 s)".
+const MIN_AX_MESSAGING_TIMEOUT_SECONDS: f32 = 0.01;
 
 /// What a reveal scroll did.
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +193,94 @@ struct Node<E> {
     leaf: bool,
 }
 
+/// Shared frame and wall-clock budget for one [`reveal_scroll`] call across
+/// candidate discovery, every candidate container, and both walk passes.
+struct SearchBudget {
+    remaining_frames: usize,
+    deadline: Instant,
+    expired: bool,
+    #[cfg(test)]
+    clock: Option<std::rc::Rc<std::cell::Cell<Instant>>>,
+}
+
+impl SearchBudget {
+    fn new(max_frames: usize, deadline: Instant) -> Self {
+        Self {
+            remaining_frames: max_frames,
+            deadline,
+            expired: Instant::now() >= deadline,
+            #[cfg(test)]
+            clock: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_clock(
+        max_frames: usize,
+        deadline: Instant,
+        clock: std::rc::Rc<std::cell::Cell<Instant>>,
+    ) -> Self {
+        let expired = clock.get() >= deadline;
+        Self {
+            remaining_frames: max_frames,
+            deadline,
+            expired,
+            clock: Some(clock),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock.get();
+        }
+        Instant::now()
+    }
+
+    fn is_expired(&mut self) -> bool {
+        if !self.expired && self.now() >= self.deadline {
+            self.expired = true;
+        }
+        self.expired
+    }
+
+    fn is_exhausted(&mut self) -> bool {
+        self.remaining_frames == 0 || self.is_expired()
+    }
+
+    fn take_frame(&mut self) -> bool {
+        if self.is_exhausted() {
+            return false;
+        }
+        self.remaining_frames -= 1;
+        true
+    }
+}
+
+/// Per-element AX timeout in seconds clamped to the remaining deadline while
+/// staying strictly positive so macOS never resets to the ~6 s default.
+fn messaging_timeout_seconds(deadline: Instant, now: Instant) -> f32 {
+    deadline.saturating_duration_since(now).as_secs_f32().clamp(
+        MIN_AX_MESSAGING_TIMEOUT_SECONDS,
+        AX_MESSAGING_TIMEOUT_SECONDS,
+    )
+}
+
+unsafe fn set_messaging_timeout(element: AXUIElementRef, deadline: Instant) {
+    let _ = AXUIElementSetMessagingTimeout(
+        element,
+        messaging_timeout_seconds(deadline, Instant::now()),
+    );
+}
+
+/// Result of one [`walk`] pass.
+struct Walked<E> {
+    nodes: Vec<Node<E>>,
+    /// Whether at least one non-`behind` node was skipped solely because it was
+    /// a repeated sliver clamped to another edge (only set when `!from_top`).
+    skipped_repeated: bool,
+}
+
 /// The descendants under `roots` that can matter for a scroll in
 /// `direction`, in document order.
 ///
@@ -193,9 +294,10 @@ fn walk<E>(
     viewport: Rect,
     direction: &str,
     from_top: bool,
+    budget: &mut SearchBudget,
     frame: impl Fn(&E) -> Option<Rect>,
     children: impl Fn(&E) -> Vec<E>,
-) -> Vec<Node<E>> {
+) -> Walked<E> {
     enum Step<E> {
         Visit(E, usize),
         Keep(Node<E>),
@@ -219,13 +321,22 @@ fn walk<E>(
     // Per depth, whether the sibling before was clamped to another edge.
     let mut passed = [false; MAX_DEPTH];
     let mut visited = 0usize;
-    let mut frames = 0usize;
+    let mut skipped_repeated = false;
+    let mut stopped = false;
     while let Some(step) = stack.pop() {
         let (element, depth) = match step {
-            Step::Visit(element, depth) if visited < MAX_NODES && frames < MAX_FRAMES => {
+            Step::Visit(element, depth)
+                if !stopped && visited < MAX_NODES && budget.take_frame() =>
+            {
                 (element, depth)
             }
-            Step::Visit(..) => continue,
+            Step::Visit(..) => {
+                stopped = true;
+                if !backward {
+                    break;
+                }
+                continue;
+            }
             Step::Keep(node) => {
                 nodes.push(node);
                 continue;
@@ -233,7 +344,6 @@ fn walk<E>(
         };
         // Keep empty frames: Chromium's off-screen content is zero-height slivers.
         let rect = frame(&element);
-        frames += 1;
         // Only a frame with size on both axes can rule out its subtree: a
         // zero-height wrapper (floats, absolutely positioned children) can
         // report a position the content does not have. Clamped siblings in a
@@ -254,19 +364,28 @@ fn walk<E>(
                     _ => false,
                 }
         });
-        if behind || repeated {
+        if behind {
+            continue;
+        }
+        if repeated {
+            skipped_repeated = true;
             continue;
         }
         visited += 1;
-        let below = if depth + 1 < MAX_DEPTH {
-            children(&element)
+        let (below, leaf) = if depth + 1 >= MAX_DEPTH {
+            (Vec::new(), true)
+        } else if budget.is_exhausted() {
+            stopped = true;
+            (Vec::new(), false)
         } else {
-            Vec::new()
+            let below = children(&element);
+            let leaf = below.is_empty();
+            (below, leaf)
         };
         let node = rect.map(|rect| Node {
             element,
             rect,
-            leaf: below.is_empty(),
+            leaf,
         });
         // Backward, a parent comes after its children; the final reverse
         // puts both in document order.
@@ -283,7 +402,10 @@ fn walk<E>(
     if backward {
         nodes.reverse();
     }
-    nodes
+    Walked {
+        nodes,
+        skipped_repeated,
+    }
 }
 
 /// What `search` found: the nodes, and the index of the row to reveal among
@@ -301,11 +423,26 @@ fn search<E>(
     viewport: Rect,
     direction: &str,
     distance: f64,
+    budget: &mut SearchBudget,
     frame: impl Fn(&E) -> Option<Rect>,
     children: impl Fn(&E) -> Vec<E>,
 ) -> Option<Found<E>> {
-    [false, true].into_iter().find_map(|from_top| {
-        let nodes = walk(roots(), viewport, direction, from_top, &frame, &children);
+    for from_top in [false, true] {
+        if budget.is_exhausted() {
+            return None;
+        }
+        let Walked {
+            nodes,
+            skipped_repeated,
+        } = walk(
+            roots(),
+            viewport,
+            direction,
+            from_top,
+            budget,
+            &frame,
+            &children,
+        );
         let rects: Vec<Rect> = nodes.iter().map(|node| node.rect).collect();
         let rows: Vec<(Rect, bool)> = nodes.iter().map(|node| (node.rect, node.leaf)).collect();
         let beyond = pick_reveal_target(viewport, direction, distance, &rects);
@@ -318,12 +455,20 @@ fn search<E>(
                     || matches!(direction, "down" | "right")
                     || nodes[index..].iter().any(|node| in_view(viewport, node))
             });
-        (beyond.is_some() || clamped.is_some()).then_some(Found {
-            nodes,
-            beyond,
-            clamped,
-        })
-    })
+        if beyond.is_some() || clamped.is_some() {
+            return Some(Found {
+                nodes,
+                beyond,
+                clamped,
+            });
+        }
+        // A forward first pass that never skipped a repeated node visits the
+        // exact same nodes as `from_top = true`, so a second pass is redundant.
+        if !from_top && !matches!(direction, "up" | "left") && !skipped_repeated {
+            return None;
+        }
+    }
+    None
 }
 
 fn in_view<E>(viewport: Rect, node: &Node<E>) -> bool {
@@ -354,34 +499,60 @@ pub unsafe fn reveal_scroll(
     direction: &str,
     distance: f64,
 ) -> Option<RevealOutcome> {
-    let hit = element_at_screen_position(pid, point.0, point.1)?;
+    super::responsiveness::install_default_messaging_timeout();
+    let deadline = Instant::now() + SCROLL_BUDGET;
+    let mut budget = SearchBudget::new(MAX_FRAMES, deadline);
+    let hit = hit_element(pid, point, deadline)?;
+    if budget.is_exhausted() {
+        CFRelease(hit as CFTypeRef);
+        return None;
+    }
+    set_messaging_timeout(hit, deadline);
     // The point must land in the requested window, not another window of the
     // app stacked over it there (a second browser window, say).
     if let Some(window_id) = window_id {
         let in_window = copy_element_attr(hit, "AXWindow").map(|window| {
+            set_messaging_timeout(window, deadline);
             let id = ax_get_window_id(window);
             CFRelease(window as CFTypeRef);
             id == Some(window_id)
         });
-        if in_window != Some(true) {
+        if in_window != Some(true) || budget.is_exhausted() {
             CFRelease(hit as CFTypeRef);
             return None;
         }
     }
-    let candidates = scroll_candidates(hit, direction);
+    let candidates = scroll_candidates(hit, direction, &mut budget);
     CFRelease(hit as CFTypeRef);
     let mut candidates = candidates.into_iter();
     while let Some((container, role)) = candidates.next() {
-        let outcome = reveal_in(container, &role, window, direction, distance);
+        let outcome = (!budget.is_exhausted())
+            .then(|| reveal_in(container, &role, window, direction, distance, &mut budget))
+            .flatten();
         CFRelease(container as CFTypeRef);
-        if let Some(outcome) = outcome {
+        if outcome.is_some() || budget.is_exhausted() {
             for (rest, _) in candidates {
                 CFRelease(rest as CFTypeRef);
             }
-            return Some(outcome);
+            return outcome;
         }
     }
     None
+}
+
+/// Hit-test one process's accessibility tree at a screen point with a bounded
+/// messaging timeout so a hung app cannot stall the system default (~6 s).
+unsafe fn hit_element(pid: i32, point: (f64, f64), deadline: Instant) -> Option<AXUIElementRef> {
+    let application = AXUIElementCreateApplication(pid);
+    if application.is_null() {
+        return None;
+    }
+    set_messaging_timeout(application, deadline);
+    let mut element = std::ptr::null_mut();
+    let error =
+        AXUIElementCopyElementAtPosition(application, point.0 as f32, point.1 as f32, &mut element);
+    CFRelease(application as CFTypeRef);
+    (error == kAXErrorSuccess && !element.is_null()).then_some(element)
 }
 
 /// The elements at or above `element` to try, innermost first and retained:
@@ -390,11 +561,16 @@ pub unsafe fn reveal_scroll(
 unsafe fn scroll_candidates(
     element: AXUIElementRef,
     direction: &str,
+    budget: &mut SearchBudget,
 ) -> Vec<(AXUIElementRef, String)> {
     let mut candidates = Vec::new();
     CFRetain(element as CFTypeRef);
     let mut current = element;
     for _ in 0..MAX_ASCENT {
+        if budget.is_exhausted() {
+            break;
+        }
+        set_messaging_timeout(current, budget.deadline);
         let role = copy_string_attr(current, "AXRole");
         match role.as_deref() {
             Some(role) if CONTAINER_ROLES.contains(&role) => {
@@ -403,12 +579,16 @@ unsafe fn scroll_candidates(
             }
             Some("AXWindow") | Some("AXApplication") | None => break,
             Some(role) => {
-                if clips_past_edge(current, direction) {
+                if clips_past_edge(current, direction, budget) {
                     CFRetain(current as CFTypeRef);
                     candidates.push((current, role.to_owned()));
                 }
             }
         }
+        if budget.is_exhausted() {
+            break;
+        }
+        set_messaging_timeout(current, budget.deadline);
         let Some(parent) = copy_element_attr(current, "AXParent") else {
             CFRelease(current as CFTypeRef);
             current = std::ptr::null_mut();
@@ -428,13 +608,26 @@ unsafe fn scroll_candidates(
 
 /// Whether `element` holds content past its edge in `direction`: a direct
 /// child lies beyond it, or is a sliver clamped to it.
-unsafe fn clips_past_edge(element: AXUIElementRef, direction: &str) -> bool {
+unsafe fn clips_past_edge(
+    element: AXUIElementRef,
+    direction: &str,
+    budget: &mut SearchBudget,
+) -> bool {
+    if !budget.take_frame() {
+        return false;
+    }
+    set_messaging_timeout(element, budget.deadline);
     let Some(frame) = element_screen_rect(element).filter(|frame| real_size(*frame)) else {
         return false;
     };
+    if budget.is_exhausted() {
+        return false;
+    }
+    set_messaging_timeout(element, budget.deadline);
     let mut clips = false;
     for child in copy_children(element) {
-        if !clips {
+        if !clips && budget.take_frame() {
+            set_messaging_timeout(child, budget.deadline);
             clips = sliver_frame(child).is_some_and(|rect| past_edge(frame, direction, rect));
         }
         CFRelease(child as CFTypeRef);
@@ -464,23 +657,41 @@ unsafe fn reveal_in(
     window: Option<Rect>,
     direction: &str,
     distance: f64,
+    budget: &mut SearchBudget,
 ) -> Option<RevealOutcome> {
+    if !budget.take_frame() {
+        return None;
+    }
+    let deadline = budget.deadline;
+    set_messaging_timeout(container, deadline);
     let frame = element_screen_rect(container)?;
     let viewport = match window {
         Some(window) => intersect(frame, window)?,
         None => frame,
     };
     let found = search(
-        || owned_children(container),
+        || owned_children(container, deadline),
         viewport,
         direction,
         distance,
-        |element| sliver_frame(ax(element)),
-        |element| owned_children(ax(element)),
+        budget,
+        |element| {
+            set_messaging_timeout(ax(element), deadline);
+            sliver_frame(ax(element))
+        },
+        |element| owned_children(ax(element), deadline),
     )?;
     let reference = found.nodes.iter().find(|node| in_view(viewport, node));
-    let reveal = |index: usize| {
+    let mut revealed = false;
+    let mut try_reveal = |index: usize| {
+        if revealed && budget.is_expired() {
+            return None;
+        }
+        revealed = true;
         let node = &found.nodes[index];
+        // Give the single chosen reveal a full short timeout so a row found
+        // right before the walk deadline does not fail spuriously at 10 ms.
+        let _ = AXUIElementSetMessagingTimeout(ax(&node.element), AX_MESSAGING_TIMEOUT_SECONDS);
         perform_action(ax(&node.element), "AXScrollToVisible");
         std::thread::sleep(std::time::Duration::from_millis(150));
         assess_reveal(
@@ -488,15 +699,19 @@ unsafe fn reveal_in(
             viewport,
             node.rect,
             sliver_frame(ax(&node.element)),
-            reference.map(|node| (node.rect, sliver_frame(ax(&node.element)))),
+            reference.map(|node| {
+                let _ =
+                    AXUIElementSetMessagingTimeout(ax(&node.element), AX_MESSAGING_TIMEOUT_SECONDS);
+                (node.rect, sliver_frame(ax(&node.element)))
+            }),
         )
     };
     // A partially visible row can already count as visible to Chromium.
     // Only try a clamped row when the first reveal had no observed effect.
     found
         .beyond
-        .and_then(reveal)
-        .or_else(|| found.clamped.and_then(reveal))
+        .and_then(&mut try_reveal)
+        .or_else(|| found.clamped.and_then(&mut try_reveal))
         .map(|effect| RevealOutcome {
             container_role: role.to_owned(),
             moved: effect.distance,
@@ -508,11 +723,17 @@ fn ax(element: &CFType) -> AXUIElementRef {
     element.as_CFTypeRef() as AXUIElementRef
 }
 
-/// The element's children, each released when dropped.
-unsafe fn owned_children(element: AXUIElementRef) -> Vec<CFType> {
+/// The element's children, each with a bounded messaging timeout and released
+/// when dropped.
+unsafe fn owned_children(element: AXUIElementRef, deadline: Instant) -> Vec<CFType> {
+    let timeout = messaging_timeout_seconds(deadline, Instant::now());
+    let _ = AXUIElementSetMessagingTimeout(element, timeout);
     copy_children(element)
         .into_iter()
-        .map(|child| CFType::wrap_under_create_rule(child as CFTypeRef))
+        .map(|child| {
+            let _ = AXUIElementSetMessagingTimeout(child, timeout);
+            CFType::wrap_under_create_rule(child as CFTypeRef)
+        })
         .collect()
 }
 
@@ -845,12 +1066,30 @@ mod tests {
             _ => Vec::new(),
         };
         let roots = || vec![HEADER, LIST, COMPOSER];
-        let found = search(roots, VIEWPORT, direction, 300.0, frame, children).unwrap();
+        let found = search(
+            roots,
+            VIEWPORT,
+            direction,
+            300.0,
+            &mut full_budget(),
+            frame,
+            children,
+        )
+        .unwrap();
         let row = (found.nodes[found.clamped.unwrap()].element - FIRST_ROW) % rows;
         match direction {
             "up" => above - row,
             _ => row + 1 - above - PER_PAGE,
         }
+    }
+
+    fn full_budget() -> SearchBudget {
+        let now = Instant::now();
+        SearchBudget::with_clock(
+            MAX_FRAMES,
+            now + SCROLL_BUDGET,
+            std::rc::Rc::new(std::cell::Cell::new(now)),
+        )
     }
 
     #[test]
@@ -883,7 +1122,16 @@ mod tests {
             _ => Vec::new(),
         };
         let roots = || vec![HEADING, WRAPPER];
-        let found = search(roots, VIEWPORT, "down", 120.0, frame, children).unwrap();
+        let found = search(
+            roots,
+            VIEWPORT,
+            "down",
+            120.0,
+            &mut full_budget(),
+            frame,
+            children,
+        )
+        .unwrap();
         assert_eq!(found.nodes[found.beyond.unwrap()].rect, row(700.0));
     }
 
@@ -912,7 +1160,16 @@ mod tests {
         };
         let revealed = |direction| {
             let roots = || (0..COLUMNS).collect();
-            let found = search(roots, VIEWPORT, direction, 300.0, frame, children).unwrap();
+            let found = search(
+                roots,
+                VIEWPORT,
+                direction,
+                300.0,
+                &mut full_budget(),
+                frame,
+                children,
+            )
+            .unwrap();
             found.nodes[found.clamped.unwrap()].element % COLUMNS
         };
         assert_eq!(revealed("left"), 2);
@@ -930,7 +1187,368 @@ mod tests {
             })
         };
         let roots = || (0..10_000).collect();
-        let found = search(roots, VIEWPORT, "up", 300.0, frame, |_| Vec::new());
+        let found = search(
+            roots,
+            VIEWPORT,
+            "up",
+            300.0,
+            &mut full_budget(),
+            frame,
+            |_| Vec::new(),
+        );
         assert!(found.is_none());
+    }
+
+    #[test]
+    fn shared_frame_budget_halts_traversal_across_passes_and_containers() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let now = Instant::now();
+        let clock = Rc::new(Cell::new(now));
+
+        // Container 1 walks "up" (two passes): 6 frames in pass 1 leave 4 for pass 2.
+        let mut budget = SearchBudget::with_clock(10, now + SCROLL_BUDGET, Rc::clone(&clock));
+        let roots_calls = Cell::new(0);
+        let frame_calls = Cell::new(0);
+        let found = search(
+            || {
+                roots_calls.set(roots_calls.get() + 1);
+                (0..6).collect()
+            },
+            VIEWPORT,
+            "up",
+            300.0,
+            &mut budget,
+            |_| {
+                frame_calls.set(frame_calls.get() + 1);
+                Some(row(300.0))
+            },
+            |_| Vec::new(),
+        );
+        assert!(found.is_none());
+        assert_eq!(roots_calls.get(), 2);
+        assert_eq!(frame_calls.get(), 10);
+        assert_eq!(budget.remaining_frames, 0);
+
+        // Container 2 shares the exhausted budget and does not even read roots.
+        let c2_roots = Cell::new(0);
+        let c2_frames = Cell::new(0);
+        let found = search(
+            || {
+                c2_roots.set(c2_roots.get() + 1);
+                vec![0]
+            },
+            VIEWPORT,
+            "down",
+            300.0,
+            &mut budget,
+            |_| {
+                c2_frames.set(c2_frames.get() + 1);
+                Some(row(700.0))
+            },
+            |_| Vec::new(),
+        );
+        assert!(found.is_none());
+        assert_eq!(c2_roots.get(), 0);
+        assert_eq!(c2_frames.get(), 0);
+
+        // Exhausting the budget in pass 1 skips pass 2 without calling roots again.
+        let mut exact = SearchBudget::with_clock(6, now + SCROLL_BUDGET, Rc::clone(&clock));
+        let exact_roots = Cell::new(0);
+        let exact_frames = Cell::new(0);
+        let found = search(
+            || {
+                exact_roots.set(exact_roots.get() + 1);
+                (0..6).collect()
+            },
+            VIEWPORT,
+            "up",
+            300.0,
+            &mut exact,
+            |_| {
+                exact_frames.set(exact_frames.get() + 1);
+                Some(row(300.0))
+            },
+            |_| Vec::new(),
+        );
+        assert!(found.is_none());
+        assert_eq!(exact_roots.get(), 1);
+        assert_eq!(exact_frames.get(), 6);
+
+        // Partial budget carries from container 1 into container 2.
+        let mut shared = SearchBudget::with_clock(5, now + SCROLL_BUDGET, clock);
+        let total_frames = Cell::new(0);
+        assert!(search(
+            || (0..3).collect(),
+            VIEWPORT,
+            "down",
+            300.0,
+            &mut shared,
+            |_| {
+                total_frames.set(total_frames.get() + 1);
+                Some(row(300.0))
+            },
+            |_| Vec::new(),
+        )
+        .is_none());
+        assert_eq!(total_frames.get(), 3);
+        assert_eq!(shared.remaining_frames, 2);
+
+        assert!(search(
+            || (0..5).collect(),
+            VIEWPORT,
+            "down",
+            300.0,
+            &mut shared,
+            |_| {
+                total_frames.set(total_frames.get() + 1);
+                Some(row(300.0))
+            },
+            |_| Vec::new(),
+        )
+        .is_none());
+        assert_eq!(total_frames.get(), 5);
+        assert_eq!(shared.remaining_frames, 0);
+    }
+
+    #[test]
+    fn shared_deadline_halts_traversal_mid_walk_and_across_containers() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let start = Instant::now();
+        let deadline = start + SCROLL_BUDGET;
+        let clock = Rc::new(Cell::new(start));
+        let mut budget = SearchBudget::with_clock(100, deadline, Rc::clone(&clock));
+
+        let roots_calls = Cell::new(0);
+        let frame_calls = Cell::new(0);
+        let children_calls = Cell::new(0);
+        let found = search(
+            || {
+                roots_calls.set(roots_calls.get() + 1);
+                (0..10).collect()
+            },
+            VIEWPORT,
+            "up",
+            300.0,
+            &mut budget,
+            |_| {
+                let n = frame_calls.get() + 1;
+                frame_calls.set(n);
+                if n == 3 {
+                    clock.set(deadline);
+                }
+                Some(row(300.0))
+            },
+            |_| {
+                children_calls.set(children_calls.get() + 1);
+                Vec::new()
+            },
+        );
+        assert!(found.is_none());
+        assert_eq!(roots_calls.get(), 1, "pass 2 must not run after deadline");
+        assert_eq!(frame_calls.get(), 3);
+        assert_eq!(
+            children_calls.get(),
+            2,
+            "children must not be queried after the frame call expires the deadline"
+        );
+        assert_eq!(budget.remaining_frames, 97);
+        assert!(budget.is_expired());
+
+        // Subsequent container sharing the expired budget is skipped immediately.
+        let c2_roots = Cell::new(0);
+        let c2_frames = Cell::new(0);
+        assert!(search(
+            || {
+                c2_roots.set(c2_roots.get() + 1);
+                vec![0]
+            },
+            VIEWPORT,
+            "down",
+            300.0,
+            &mut budget,
+            |_| {
+                c2_frames.set(c2_frames.get() + 1);
+                Some(row(700.0))
+            },
+            |_| Vec::new(),
+        )
+        .is_none());
+        assert_eq!(c2_roots.get(), 0);
+        assert_eq!(c2_frames.get(), 0);
+
+        // Real-clock budget already at its deadline reads nothing.
+        let mut expired = SearchBudget::new(100, Instant::now());
+        let expired_roots = Cell::new(0);
+        let expired_frames = Cell::new(0);
+        assert!(search(
+            || {
+                expired_roots.set(expired_roots.get() + 1);
+                vec![0]
+            },
+            VIEWPORT,
+            "down",
+            300.0,
+            &mut expired,
+            |_| {
+                expired_frames.set(expired_frames.get() + 1);
+                Some(row(700.0))
+            },
+            |_| Vec::new(),
+        )
+        .is_none());
+        assert_eq!(expired_roots.get(), 0);
+        assert_eq!(expired_frames.get(), 0);
+    }
+
+    #[test]
+    fn forward_pass_without_repeated_nodes_skips_pass_two() {
+        use std::cell::Cell;
+
+        let visible = |_: &usize| Some(row(300.0));
+        for direction in ["down", "right"] {
+            let roots_calls = Cell::new(0);
+            assert!(search(
+                || {
+                    roots_calls.set(roots_calls.get() + 1);
+                    (0..4).collect()
+                },
+                VIEWPORT,
+                direction,
+                300.0,
+                &mut full_budget(),
+                visible,
+                |_| Vec::new(),
+            )
+            .is_none());
+            assert_eq!(roots_calls.get(), 1, "{direction}: visible-only rows");
+
+            // A single clamped sliver on the opposite edge is searched, not skipped.
+            let single_clamped = |id: &usize| {
+                Some(if *id == 0 {
+                    if direction == "down" {
+                        [0.0, 100.0, 800.0, 0.0]
+                    } else {
+                        [0.0, 100.0, 0.0, 500.0]
+                    }
+                } else {
+                    row(300.0)
+                })
+            };
+            let roots_calls = Cell::new(0);
+            assert!(search(
+                || {
+                    roots_calls.set(roots_calls.get() + 1);
+                    (0..3).collect()
+                },
+                VIEWPORT,
+                direction,
+                300.0,
+                &mut full_budget(),
+                single_clamped,
+                |_| Vec::new(),
+            )
+            .is_none());
+            assert_eq!(roots_calls.get(), 1, "{direction}: single opposite sliver");
+
+            // Two thin rows strictly behind the viewport are skipped by `behind`,
+            // which `from_top = true` also skips, so pass 2 stays redundant.
+            let behind_sliver = if direction == "down" {
+                [0.0, 50.0, 800.0, 1.0]
+            } else {
+                [-50.0, 100.0, 1.0, 500.0]
+            };
+            let roots_calls = Cell::new(0);
+            assert!(search(
+                || {
+                    roots_calls.set(roots_calls.get() + 1);
+                    vec![0, 1]
+                },
+                VIEWPORT,
+                direction,
+                300.0,
+                &mut full_budget(),
+                |_| Some(behind_sliver),
+                |_| Vec::new(),
+            )
+            .is_none());
+            assert_eq!(roots_calls.get(), 1, "{direction}: behind-viewport slivers");
+        }
+    }
+
+    #[test]
+    fn pass_two_still_runs_after_repeated_skip_or_backward_pass() {
+        use std::cell::Cell;
+
+        // Forward pass that skips a repeated opposite-edge sliver runs pass 2.
+        for direction in ["down", "right"] {
+            let opposite = if direction == "down" {
+                [0.0, 100.0, 800.0, 0.0]
+            } else {
+                [0.0, 100.0, 0.0, 500.0]
+            };
+            let roots_calls = Cell::new(0);
+            assert!(search(
+                || {
+                    roots_calls.set(roots_calls.get() + 1);
+                    vec![0, 1]
+                },
+                VIEWPORT,
+                direction,
+                300.0,
+                &mut full_budget(),
+                |_| Some(opposite),
+                |_| Vec::new(),
+            )
+            .is_none());
+            assert_eq!(roots_calls.get(), 2, "{direction}: repeated sliver skipped");
+        }
+
+        // Backward pass (up/left) still runs pass 2 even with zero repeated skips.
+        for direction in ["up", "left"] {
+            let roots_calls = Cell::new(0);
+            assert!(search(
+                || {
+                    roots_calls.set(roots_calls.get() + 1);
+                    (0..4).collect()
+                },
+                VIEWPORT,
+                direction,
+                300.0,
+                &mut full_budget(),
+                |_| Some(row(300.0)),
+                |_| Vec::new(),
+            )
+            .is_none());
+            assert_eq!(roots_calls.get(), 2, "{direction}: backward first pass");
+        }
+    }
+
+    #[test]
+    fn messaging_timeout_stays_bounded_and_nonzero() {
+        let start = Instant::now();
+        assert_eq!(
+            messaging_timeout_seconds(start + Duration::from_secs(3), start),
+            AX_MESSAGING_TIMEOUT_SECONDS
+        );
+        assert!(
+            (messaging_timeout_seconds(start + Duration::from_millis(100), start) - 0.1).abs()
+                < 1e-6
+        );
+        assert_eq!(
+            messaging_timeout_seconds(start + Duration::from_millis(1), start),
+            MIN_AX_MESSAGING_TIMEOUT_SECONDS
+        );
+        assert_eq!(
+            messaging_timeout_seconds(start, start),
+            MIN_AX_MESSAGING_TIMEOUT_SECONDS
+        );
+        assert_eq!(
+            messaging_timeout_seconds(start, start + Duration::from_secs(1)),
+            MIN_AX_MESSAGING_TIMEOUT_SECONDS
+        );
     }
 }

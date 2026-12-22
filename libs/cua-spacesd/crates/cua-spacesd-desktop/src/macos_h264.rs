@@ -25,6 +25,11 @@ const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 const CODEC_H264: u32 = u32::from_be_bytes(*b"avc1");
 const CM_TIME_VALID: u32 = 1;
 const CF_NUMBER_SINT32: isize = 3;
+// From VideoToolbox/VTErrors.h: property or profile value unsupported by the
+// selected encoder (for example, macOS VM encoders rejecting
+// ConstrainedBaseline_AutoLevel).
+const VT_PROPERTY_NOT_SUPPORTED_ERR: i32 = -12900;
+const VT_PARAMETER_ERR: i32 = -12902;
 
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
@@ -103,6 +108,8 @@ extern "C" {
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: *const c_void;
     static kVTCompressionPropertyKey_ProfileLevel: *const c_void;
     static kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel: *const c_void;
+    static kVTProfileLevel_H264_Baseline_AutoLevel: *const c_void;
+    static kVTProfileLevel_H264_Main_AutoLevel: *const c_void;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: *const c_void;
 }
 
@@ -447,6 +454,12 @@ impl NativeEncoder {
         target_bitrate_kbps: Option<u32>,
         sink: Arc<dyn CaptureSink>,
     ) -> Result<Self, String> {
+        let mut encoder = Self::create(width, height, sink)?;
+        encoder.configure(max_fps, target_bitrate_kbps)?;
+        Ok(encoder)
+    }
+
+    fn create(width: u32, height: u32, sink: Arc<dyn CaptureSink>) -> Result<Self, String> {
         let mut context = Box::new(CallbackContext {
             sink,
             failed: AtomicBool::new(false),
@@ -469,14 +482,12 @@ impl NativeEncoder {
         let session = NonNull::new(session)
             .filter(|_| status == 0)
             .ok_or_else(|| format!("VTCompressionSessionCreate returned {status}"))?;
-        let mut encoder = Self {
+        Ok(Self {
             session,
             context,
             width,
             height,
-        };
-        encoder.configure(max_fps, target_bitrate_kbps)?;
-        Ok(encoder)
+        })
     }
 
     const fn dimensions(&self) -> (u32, u32) {
@@ -484,6 +495,12 @@ impl NativeEncoder {
     }
 
     fn configure(&mut self, fps: u16, target_bitrate_kbps: Option<u32>) -> Result<(), String> {
+        self.configure_common(fps, target_bitrate_kbps)?;
+        self.configure_profile_level()?;
+        self.prepare()
+    }
+
+    fn configure_common(&self, fps: u16, target_bitrate_kbps: Option<u32>) -> Result<(), String> {
         self.set_property_bool(unsafe { kVTCompressionPropertyKey_RealTime }, true)?;
         self.set_property_bool(
             unsafe { kVTCompressionPropertyKey_AllowFrameReordering },
@@ -505,14 +522,38 @@ impl NativeEncoder {
         self.set_property_i32(
             unsafe { kVTCompressionPropertyKey_MaxKeyFrameInterval },
             i32::from(fps).saturating_mul(2),
-        )?;
-        self.set_property_raw(unsafe { kVTCompressionPropertyKey_ProfileLevel }, unsafe {
-            kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel
-        })?;
+        )
+    }
+
+    fn prepare(&self) -> Result<(), String> {
         let status = unsafe { VTCompressionSessionPrepareToEncodeFrames(self.session.as_ptr()) };
         (status == 0)
             .then_some(())
             .ok_or_else(|| format!("VTCompressionSessionPrepareToEncodeFrames returned {status}"))
+    }
+
+    fn configure_profile_level(&self) -> Result<(), String> {
+        let key = unsafe { kVTCompressionPropertyKey_ProfileLevel };
+        let selection = select_profile_level(|profile| unsafe {
+            VTSessionSetProperty(self.session.as_ptr(), key, profile.as_cf_value())
+        })?;
+        match selection.selected {
+            Some(H264ProfileLevel::ConstrainedBaseline) => {}
+            Some(profile) => {
+                tracing::warn!(
+                    selected = profile.name(),
+                    rejected = %format_rejected_profiles(&selection.rejected),
+                    "VideoToolbox rejected preferred H.264 profile; using fallback"
+                );
+            }
+            None => {
+                tracing::warn!(
+                    rejected = %format_rejected_profiles(&selection.rejected),
+                    "VideoToolbox rejected all explicit H.264 profiles; using encoder default"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn set_property_bool(&self, key: *const c_void, value: bool) -> Result<(), String> {
@@ -647,6 +688,102 @@ impl Drop for NativeEncoder {
         }
         let _ = &self.context;
     }
+}
+
+/// Candidate H.264 profile levels ordered from widest decoder compatibility to
+/// broadest VideoToolbox encoder support.
+///
+/// `kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel` (macOS 12+) is
+/// rejected with `kVTParameterErr` (`-12902`) or `kVTPropertyNotSupportedErr`
+/// (`-12900`) by some macOS VM encoders. Falling back to `Baseline_AutoLevel`
+/// and then `Main_AutoLevel` (both macOS 10.9+), and finally leaving the
+/// optional `ProfileLevel` property at VideoToolbox's default, restores stream
+/// setup while `AllowFrameReordering = false` keeps output free of B-frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum H264ProfileLevel {
+    ConstrainedBaseline,
+    Baseline,
+    Main,
+}
+
+impl H264ProfileLevel {
+    const FALLBACK_ORDER: [Self; 3] = [Self::ConstrainedBaseline, Self::Baseline, Self::Main];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::ConstrainedBaseline => "H264_ConstrainedBaseline_AutoLevel",
+            Self::Baseline => "H264_Baseline_AutoLevel",
+            Self::Main => "H264_Main_AutoLevel",
+        }
+    }
+
+    fn as_cf_value(self) -> *const c_void {
+        unsafe {
+            match self {
+                Self::ConstrainedBaseline => kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
+                Self::Baseline => kVTProfileLevel_H264_Baseline_AutoLevel,
+                Self::Main => kVTProfileLevel_H264_Main_AutoLevel,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProfileSelection {
+    /// Accepted profile, or `None` when every candidate was rejected as
+    /// unsupported/invalid parameter and VideoToolbox's default is left in
+    /// place.
+    selected: Option<H264ProfileLevel>,
+    /// Earlier candidates rejected as unsupported/invalid parameter, in order.
+    rejected: Vec<(H264ProfileLevel, i32)>,
+}
+
+const fn is_profile_rejection(status: i32) -> bool {
+    matches!(status, VT_PROPERTY_NOT_SUPPORTED_ERR | VT_PARAMETER_ERR)
+}
+
+fn select_profile_level(
+    mut try_set: impl FnMut(H264ProfileLevel) -> i32,
+) -> Result<ProfileSelection, String> {
+    let mut rejected = Vec::new();
+    for profile in H264ProfileLevel::FALLBACK_ORDER {
+        let status = try_set(profile);
+        if status == 0 {
+            return Ok(ProfileSelection {
+                selected: Some(profile),
+                rejected,
+            });
+        }
+        if is_profile_rejection(status) {
+            rejected.push((profile, status));
+            continue;
+        }
+        let message = if rejected.is_empty() {
+            format!(
+                "VTSessionSetProperty(ProfileLevel={}) returned {status}",
+                profile.name()
+            )
+        } else {
+            format!(
+                "VTSessionSetProperty(ProfileLevel={}) returned {status} (after rejecting {})",
+                profile.name(),
+                format_rejected_profiles(&rejected)
+            )
+        };
+        return Err(message);
+    }
+    Ok(ProfileSelection {
+        selected: None,
+        rejected,
+    })
+}
+
+fn format_rejected_profiles(rejected: &[(H264ProfileLevel, i32)]) -> String {
+    rejected
+        .iter()
+        .map(|(profile, status)| format!("{} ({status})", profile.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn force_keyframe_dictionary(force: bool) -> Option<*const c_void> {
@@ -801,9 +938,210 @@ fn avcc_to_annex_b(avcc: &[u8], nal_header_length: usize) -> Option<(Vec<u8>, bo
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn profile_selection_keeps_constrained_baseline_when_accepted() {
+        let mut tried = Vec::new();
+        let selection = select_profile_level(|profile| {
+            tried.push(profile);
+            0
+        })
+        .unwrap();
+        assert_eq!(tried, [H264ProfileLevel::ConstrainedBaseline]);
+        assert_eq!(
+            selection,
+            ProfileSelection {
+                selected: Some(H264ProfileLevel::ConstrainedBaseline),
+                rejected: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn profile_selection_falls_back_to_baseline_on_parameter_error() {
+        let mut tried = Vec::new();
+        let selection = select_profile_level(|profile| {
+            tried.push(profile);
+            match profile {
+                H264ProfileLevel::ConstrainedBaseline => VT_PARAMETER_ERR,
+                H264ProfileLevel::Baseline => 0,
+                H264ProfileLevel::Main => unreachable!("should stop once Baseline succeeds"),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            tried,
+            [
+                H264ProfileLevel::ConstrainedBaseline,
+                H264ProfileLevel::Baseline,
+            ]
+        );
+        assert_eq!(
+            selection,
+            ProfileSelection {
+                selected: Some(H264ProfileLevel::Baseline),
+                rejected: vec![(H264ProfileLevel::ConstrainedBaseline, VT_PARAMETER_ERR)],
+            }
+        );
+    }
+
+    #[test]
+    fn profile_selection_falls_back_to_main_after_parameter_and_unsupported_errors() {
+        let mut tried = Vec::new();
+        let selection = select_profile_level(|profile| {
+            tried.push(profile);
+            match profile {
+                H264ProfileLevel::ConstrainedBaseline => VT_PARAMETER_ERR,
+                H264ProfileLevel::Baseline => VT_PROPERTY_NOT_SUPPORTED_ERR,
+                H264ProfileLevel::Main => 0,
+            }
+        })
+        .unwrap();
+        assert_eq!(tried, H264ProfileLevel::FALLBACK_ORDER);
+        assert_eq!(
+            selection,
+            ProfileSelection {
+                selected: Some(H264ProfileLevel::Main),
+                rejected: vec![
+                    (H264ProfileLevel::ConstrainedBaseline, VT_PARAMETER_ERR),
+                    (H264ProfileLevel::Baseline, VT_PROPERTY_NOT_SUPPORTED_ERR),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn profile_selection_uses_default_when_all_candidates_are_rejected() {
+        let mut tried = Vec::new();
+        let selection = select_profile_level(|profile| {
+            tried.push(profile);
+            match profile {
+                H264ProfileLevel::ConstrainedBaseline => VT_PARAMETER_ERR,
+                H264ProfileLevel::Baseline => VT_PROPERTY_NOT_SUPPORTED_ERR,
+                H264ProfileLevel::Main => VT_PARAMETER_ERR,
+            }
+        })
+        .unwrap();
+        assert_eq!(tried, H264ProfileLevel::FALLBACK_ORDER);
+        assert_eq!(
+            selection,
+            ProfileSelection {
+                selected: None,
+                rejected: vec![
+                    (H264ProfileLevel::ConstrainedBaseline, VT_PARAMETER_ERR),
+                    (H264ProfileLevel::Baseline, VT_PROPERTY_NOT_SUPPORTED_ERR),
+                    (H264ProfileLevel::Main, VT_PARAMETER_ERR),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn profile_selection_fails_immediately_on_fatal_error() {
+        for fatal in [-12901, -12903, -12911, -12912] {
+            let mut tried = Vec::new();
+            let error = select_profile_level(|profile| {
+                tried.push(profile);
+                fatal
+            })
+            .unwrap_err();
+            assert_eq!(tried, [H264ProfileLevel::ConstrainedBaseline]);
+            assert!(
+                error.contains(&fatal.to_string()),
+                "error {error:?} omitted status {fatal}"
+            );
+            assert!(
+                error.contains(H264ProfileLevel::ConstrainedBaseline.name()),
+                "error {error:?} omitted profile name"
+            );
+        }
+
+        // Fatal failure after an earlier rejection reports both and stops before Main.
+        let mut tried = Vec::new();
+        let error = select_profile_level(|profile| {
+            tried.push(profile);
+            match profile {
+                H264ProfileLevel::ConstrainedBaseline => VT_PARAMETER_ERR,
+                H264ProfileLevel::Baseline => -12911,
+                H264ProfileLevel::Main => unreachable!("must not swallow fatal Baseline error"),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(
+            tried,
+            [
+                H264ProfileLevel::ConstrainedBaseline,
+                H264ProfileLevel::Baseline,
+            ]
+        );
+        assert!(error.contains("-12911"), "error: {error}");
+        assert!(error.contains("-12902"), "error: {error}");
+        assert!(error.contains("H264_Baseline_AutoLevel"), "error: {error}");
+        assert!(
+            error.contains("H264_ConstrainedBaseline_AutoLevel"),
+            "error: {error}"
+        );
+    }
+
+    #[test]
+    fn low_latency_sps_rewrites_baseline_and_main_profiles() {
+        // Valid VideoToolbox SPS layouts without VUI (1920x1080) and with
+        // BT.709 VUI (320x240, bitstream_restriction_flag = 0). Per H.264
+        // 7.3.2.1.1, Baseline (66 = 0x42) and Main (77 = 0x4d) share the same
+        // syntax after profile_idc and constraint_flags.
+        const NO_VUI: [u8; 11] = [
+            0x27, 0x42, 0xc0, 0x28, 0xab, 0x40, 0x3c, 0x01, 0x13, 0xf2, 0xa0,
+        ];
+        const WITH_VUI: [u8; 13] = [
+            0x27, 0x42, 0xc0, 0x0d, 0xab, 0x40, 0xa0, 0xfd, 0x35, 0x01, 0x01, 0x01, 0x02,
+        ];
+        for (label, profile_idc, constraints) in [
+            ("Baseline (0x00)", 0x42, 0x00),
+            ("Baseline (0x80)", 0x42, 0x80),
+            ("Main (0x00)", 0x4d, 0x00),
+            ("Main (0x40)", 0x4d, 0x40),
+        ] {
+            for (kind, template) in [
+                ("no-vui", NO_VUI.as_slice()),
+                ("with-vui", WITH_VUI.as_slice()),
+            ] {
+                let mut sps = template.to_vec();
+                sps[1] = profile_idc;
+                sps[2] = constraints;
+                assert_eq!(
+                    cua_media_codec::bitstream::h264_sps_max_num_reorder_frames(&sps),
+                    None,
+                    "{label} {kind}"
+                );
+                let patched = cua_media_codec::bitstream::h264_low_latency_sps(&sps);
+                assert!(
+                    matches!(patched, Cow::Owned(_)),
+                    "{label} {kind}: expected SPS rewrite"
+                );
+                assert_eq!(
+                    &patched[..4],
+                    &sps[..4],
+                    "{label} {kind}: profile/constraint/level header changed"
+                );
+                assert_eq!(
+                    cua_media_codec::bitstream::h264_sps_max_num_reorder_frames(&patched),
+                    Some(0),
+                    "{label} {kind}"
+                );
+                assert!(
+                    matches!(
+                        cua_media_codec::bitstream::h264_low_latency_sps(&patched),
+                        Cow::Borrowed(_)
+                    ),
+                    "{label} {kind}: rewrite should be idempotent"
+                );
+            }
+        }
+    }
 
     #[test]
     fn avcc_conversion_marks_idr_and_rejects_truncation() {
@@ -964,6 +1302,70 @@ mod tests {
                     return;
                 }
                 Err(error) => panic!("frame {timestamp} still in flight: {error:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn videotoolbox_candidate_profiles_link_and_emit_low_latency_sps() {
+        let key = unsafe { kVTCompressionPropertyKey_ProfileLevel };
+        assert!(!key.is_null());
+        for profile in H264ProfileLevel::FALLBACK_ORDER {
+            let value = profile.as_cf_value();
+            assert!(!value.is_null(), "{} symbol was null", profile.name());
+            let (tx, rx) = mpsc::channel();
+            let mut encoder = NativeEncoder::create(64, 64, Arc::new(Sink(tx))).unwrap();
+            encoder.configure_common(15, None).unwrap();
+            let status = unsafe { VTSessionSetProperty(encoder.session.as_ptr(), key, value) };
+            if is_profile_rejection(status) {
+                continue;
+            }
+            assert_eq!(
+                status,
+                0,
+                "{} returned unexpected status {status}",
+                profile.name()
+            );
+            encoder.prepare().unwrap();
+            let input = frame(1, 64, 64);
+            let metadata = FrameMetadata {
+                codec_epoch: 1,
+                width_px: 64,
+                height_px: 64,
+                capture_timestamp_us: 1,
+                presentation_timestamp_us: 1,
+                encode_started_at: Instant::now(),
+            };
+            encoder
+                .encode_bgra(&input.bytes, 256, metadata, true, 15)
+                .unwrap();
+            let encoded = match rx.try_recv() {
+                Ok(encoded) => encoded,
+                Err(_) if std::env::var_os("CI").is_some() => {
+                    eprintln!(
+                        "VideoToolbox produced no output for {} on the headless CI runner",
+                        profile.name()
+                    );
+                    continue;
+                }
+                Err(error) => panic!("{} emitted no output: {error:?}", profile.name()),
+            };
+            assert!(encoded.keyframe, "{} did not emit IDR", profile.name());
+            let sps_nals: Vec<&[u8]> = cua_media_codec::bitstream::annex_b_nals(&encoded.bytes)
+                .into_iter()
+                .filter(|nal| {
+                    cua_media_codec::bitstream::nal_type(cua_media_codec::VideoCodec::H264, nal)
+                        == Some(7)
+                })
+                .collect();
+            assert!(!sps_nals.is_empty(), "{} omitted SPS", profile.name());
+            for nal in sps_nals {
+                assert_eq!(
+                    cua_media_codec::bitstream::h264_sps_max_num_reorder_frames(nal),
+                    Some(0),
+                    "{} SPS did not declare max_num_reorder_frames = 0",
+                    profile.name()
+                );
             }
         }
     }

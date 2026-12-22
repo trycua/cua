@@ -296,7 +296,12 @@ fn should_route_background_menu_equivalent(
 
 /// A background key for a sheet the Open and Save Panel Service draws goes to
 /// that service, as on the foreground path; any other window takes it itself.
-fn press_background_key(pid: i32, wid: u32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
+pub(super) fn press_background_key(
+    pid: i32,
+    wid: u32,
+    key: &str,
+    modifiers: &[&str],
+) -> anyhow::Result<()> {
     let Some(route) = crate::windows::PanelRoute::find(pid, Some(wid), true) else {
         return crate::input::keyboard::press_key(pid, key, modifiers);
     };

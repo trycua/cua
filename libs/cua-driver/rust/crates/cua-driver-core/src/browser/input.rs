@@ -14,10 +14,36 @@ use serde_json::{json, Value};
 use super::cdp_ws::CdpConnection;
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 
-/// Walks from the hit node up through parents and shadow hosts. `this` is the
-/// ref's node; nodes from another frame's JavaScript world fail to pass in,
-/// which the caller treats as a miss.
+/// Checks whether the node returned by `DOM.getNodeForLocation` proves a hit on
+/// `this` (the ref's node). Nodes from another frame's JavaScript world fail to
+/// pass in, which the caller treats as a miss.
+///
+/// Chromium's `DOM.getNodeForLocation` never returns a `Text` node
+/// (`nodeType === 3`): it steps off text nodes via `node = node->parentNode()`
+/// (after `SetToShadowHostIfInUAShadowRoot()` retargets user-agent shadow hits
+/// to their shadow host). Because a `Text` node is a leaf, we require an exact
+/// match against its direct parent—or, for a `ShadowRoot` (`nodeType === 11`
+/// with a `host`), against the shadow root itself or its host. Detached text
+/// nodes and hostless `DocumentFragment`s fail closed. Walking ancestors from
+/// the hit node would falsely accept a sibling overlay inside the same parent
+/// (for example `<div>text<button style="position:absolute;inset:0">`) as if it
+/// were the text itself. Because `DOM.getNodeForLocation` reads
+/// `InnerPossiblyPseudoNode()`, a covering `::before`/`::after` resolves to the
+/// pseudo-element rather than the owning element and also fails closed.
+///
+/// For non-text refs (elements), walks from the hit node up through parents and
+/// shadow hosts so clicking a `<button>` ref still matches when the point lands
+/// on a descendant `<span>`.
 const REF_HIT_ANCESTRY_CHECK: &str = "function(node) { /* cua_trusted_ref_hit */ \
+    if (!node) return false; \
+    if (this && this.nodeType === 3) { \
+        const parent = this.parentNode; \
+        if (!parent) return false; \
+        if (parent.nodeType === 11) { \
+            return Boolean(parent.host && (node === parent || node === parent.host)); \
+        } \
+        return node === parent; \
+    } \
     while (node) { \
         if (node === this) return true; \
         const root = node.getRootNode ? node.getRootNode() : null; \
@@ -402,5 +428,212 @@ mod tests {
     fn viewport_metrics_without_a_size_are_unusable() {
         assert_eq!(FrameViewport::parse(&json!({})), None);
         assert_eq!(FrameViewport::parse(&metrics(0.0, 0.0, 0.0)), None);
+    }
+
+    #[cfg(feature = "script")]
+    fn eval_ref_hit_check(declaration: &str, body: &str) -> Value {
+        let runtime = rquickjs::Runtime::new().expect("quickjs runtime");
+        let context = rquickjs::Context::full(&runtime).expect("quickjs context");
+        context.with(|ctx| {
+            let script =
+                format!("const check = ({declaration}); JSON.stringify((() => {{ {body} }})())");
+            let encoded: String = ctx
+                .eval(script)
+                .expect("evaluate REF_HIT_ANCESTRY_CHECK in QuickJS");
+            serde_json::from_str(&encoded).expect("decode QuickJS JSON result")
+        })
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn ref_hit_check_accepts_only_direct_parent_for_text_nodes() {
+        let out = eval_ref_hit_check(
+            REF_HIT_ANCESTRY_CHECK,
+            "const div = { nodeType: 1, parentNode: null }; \
+             const text = { nodeType: 3, parentNode: div }; \
+             const span = { nodeType: 1, parentNode: div }; \
+             const nestedText = { nodeType: 3, parentNode: span }; \
+             const siblingButton = { nodeType: 1, parentNode: div }; \
+             const nestedOverlay = { nodeType: 1, parentNode: siblingButton }; \
+             const externalOverlay = { nodeType: 1, parentNode: null }; \
+             const detachedText = { nodeType: 3, parentNode: null }; \
+             return { \
+                 directParent: check.call(text, div), \
+                 nestedInlineParent: check.call(nestedText, span), \
+                 siblingOverlay: check.call(text, siblingButton), \
+                 nestedSiblingOverlay: check.call(text, nestedOverlay), \
+                 externalOverlay: check.call(text, externalOverlay), \
+                 ancestorOfParent: check.call(nestedText, div), \
+                 detachedWithElement: check.call(detachedText, div), \
+                 detachedWithNull: check.call(detachedText, null), \
+                 detachedWithSelf: check.call(detachedText, detachedText), \
+                 nullHit: check.call(text, null), \
+                 undefinedHit: check.call(text, undefined), \
+             };",
+        );
+        assert_eq!(
+            out,
+            json!({
+                "directParent": true,
+                "nestedInlineParent": true,
+                "siblingOverlay": false,
+                "nestedSiblingOverlay": false,
+                "externalOverlay": false,
+                "ancestorOfParent": false,
+                "detachedWithElement": false,
+                "detachedWithNull": false,
+                "detachedWithSelf": false,
+                "nullHit": false,
+                "undefinedHit": false,
+            })
+        );
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn ref_hit_check_handles_text_nodes_in_shadow_roots_and_fragments() {
+        let out = eval_ref_hit_check(
+            REF_HIT_ANCESTRY_CHECK,
+            "const body = { nodeType: 1, parentNode: null }; \
+             const host = { nodeType: 1, parentNode: body }; \
+             const shadow = { nodeType: 11, parentNode: null, host }; \
+             const directShadowText = { nodeType: 3, parentNode: shadow }; \
+             const shadowButton = { nodeType: 1, parentNode: shadow }; \
+             const shadowNested = { nodeType: 1, parentNode: shadowButton }; \
+             const shadowSpan = { nodeType: 1, parentNode: shadow }; \
+             const nestedShadowText = { nodeType: 3, parentNode: shadowSpan }; \
+             const external = { nodeType: 1, parentNode: null }; \
+             const fragmentNoHost = { nodeType: 11, parentNode: null }; \
+             const fragmentNullHost = { nodeType: 11, parentNode: null, host: null }; \
+             const textInFragNoHost = { nodeType: 3, parentNode: fragmentNoHost }; \
+             const textInFragNullHost = { nodeType: 3, parentNode: fragmentNullHost }; \
+             return { \
+                 shadowHostHit: check.call(directShadowText, host), \
+                 shadowRootHit: check.call(directShadowText, shadow), \
+                 shadowChildOverlay: check.call(directShadowText, shadowButton), \
+                 shadowNestedOverlay: check.call(directShadowText, shadowNested), \
+                 shadowHostParentHit: check.call(directShadowText, body), \
+                 shadowExternalOverlay: check.call(directShadowText, external), \
+                 nestedShadowSpanHit: check.call(nestedShadowText, shadowSpan), \
+                 nestedShadowRootHit: check.call(nestedShadowText, shadow), \
+                 nestedShadowHostHit: check.call(nestedShadowText, host), \
+                 fragmentNoHostHitSelf: check.call(textInFragNoHost, fragmentNoHost), \
+                 fragmentNoHostHitOther: check.call(textInFragNoHost, external), \
+                 fragmentNoHostHitNull: check.call(textInFragNoHost, null), \
+                 fragmentNullHostHitSelf: check.call(textInFragNullHost, fragmentNullHost), \
+                 fragmentNullHostHitOther: check.call(textInFragNullHost, host), \
+             };",
+        );
+        assert_eq!(
+            out,
+            json!({
+                "shadowHostHit": true,
+                "shadowRootHit": true,
+                "shadowChildOverlay": false,
+                "shadowNestedOverlay": false,
+                "shadowHostParentHit": false,
+                "shadowExternalOverlay": false,
+                "nestedShadowSpanHit": true,
+                "nestedShadowRootHit": false,
+                "nestedShadowHostHit": false,
+                "fragmentNoHostHitSelf": false,
+                "fragmentNoHostHitOther": false,
+                "fragmentNoHostHitNull": false,
+                "fragmentNullHostHitSelf": false,
+                "fragmentNullHostHitOther": false,
+            })
+        );
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn ref_hit_check_preserves_ancestry_walk_for_element_refs() {
+        let out = eval_ref_hit_check(
+            REF_HIT_ANCESTRY_CHECK,
+            "const parent = { nodeType: 1, parentNode: null }; \
+             const button = { nodeType: 1, parentNode: parent }; \
+             const span = { nodeType: 1, parentNode: button }; \
+             const icon = { nodeType: 1, parentNode: span }; \
+             const shadow = { nodeType: 11, parentNode: null, host: button }; \
+             shadow.getRootNode = () => shadow; \
+             const shadowChild = { nodeType: 1, parentNode: shadow, getRootNode: () => shadow }; \
+             const overlay = { nodeType: 1, parentNode: parent }; \
+             return { \
+                 self: check.call(button, button), \
+                 child: check.call(button, span), \
+                 grandchild: check.call(button, icon), \
+                 shadowRoot: check.call(button, shadow), \
+                 shadowChild: check.call(button, shadowChild), \
+                 parent: check.call(button, parent), \
+                 overlay: check.call(button, overlay), \
+                 nullHit: check.call(button, null), \
+             };",
+        );
+        assert_eq!(
+            out,
+            json!({
+                "self": true,
+                "child": true,
+                "grandchild": true,
+                "shadowRoot": true,
+                "shadowChild": true,
+                "parent": false,
+                "overlay": false,
+                "nullHit": false,
+            })
+        );
+    }
+
+    #[cfg(feature = "script")]
+    #[tokio::test]
+    async fn ref_hit_accepts_parent_and_rejects_sibling_overlay_for_text_ref() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        use std::sync::Arc;
+
+        use crate::browser::mock_cdp::{MockCdpServer, MockReply};
+
+        // Backend IDs: 1 = <div>, 2 = Text inside <div>, 3 = sibling <button> inside <div>.
+        let hit_backend = Arc::new(AtomicI64::new(1));
+        let hit_for_server = hit_backend.clone();
+        let server = MockCdpServer::start(Arc::new(move |call| match call.method.as_str() {
+            "Page.getLayoutMetrics" => MockReply::ok(metrics(0.0, 600.0, 0.0)),
+            "DOM.getNodeForLocation" => {
+                MockReply::ok(json!({ "backendNodeId": hit_for_server.load(Ordering::SeqCst) }))
+            }
+            "DOM.resolveNode" => {
+                let backend = call.params["backendNodeId"].as_i64().unwrap();
+                MockReply::ok(json!({ "object": { "objectId": format!("obj-{backend}") } }))
+            }
+            "Runtime.callFunctionOn" => {
+                let declaration = call.params["functionDeclaration"].as_str().unwrap();
+                let target_id = call.params["objectId"].as_str().unwrap();
+                let arg_id = call.params["arguments"][0]["objectId"].as_str().unwrap();
+                let value = eval_ref_hit_check(
+                    declaration,
+                    &format!(
+                        "const div = {{ nodeType: 1, parentNode: null }}; \
+                         const text = {{ nodeType: 3, parentNode: div }}; \
+                         const sibling = {{ nodeType: 1, parentNode: div }}; \
+                         const nodes = {{ 'obj-1': div, 'obj-2': text, 'obj-3': sibling }}; \
+                         return check.call(nodes[{target_id:?}], nodes[{arg_id:?}]);"
+                    ),
+                );
+                MockReply::ok(json!({ "result": { "value": value } }))
+            }
+            other => panic!("unexpected CDP method: {other}"),
+        }))
+        .await;
+        let conn = CdpConnection::connect(&server.ws_url()).await.unwrap();
+
+        assert_eq!(
+            ref_hit(&conn, "tab-1", 2, (50.0, 50.0)).await.unwrap(),
+            None
+        );
+
+        hit_backend.store(3, Ordering::SeqCst);
+        assert_eq!(
+            ref_hit(&conn, "tab-1", 2, (50.0, 50.0)).await.unwrap(),
+            Some(RefHitMiss::Covered)
+        );
     }
 }

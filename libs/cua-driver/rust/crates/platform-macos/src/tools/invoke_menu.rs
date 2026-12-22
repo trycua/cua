@@ -28,7 +28,8 @@ use crate::ax::bindings::{
     kAXErrorSuccess, perform_action, set_bool_attr_true, AXUIElementCreateApplication,
     AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
-use crate::ax::exact_target::{owning_window_id, AxWindowId};
+use crate::ax::exact_target::{owning_window_id_with_timeout, AxWindowId};
+use crate::ax::snapshot::RetainedElement;
 
 /// `invoke_menu` opens closed menus on purpose (that is its job), so the
 /// closed-menu read-gating in `may_read_children` does not apply here.
@@ -671,8 +672,11 @@ enum BackgroundPressError {
     Other(String),
     UnboundWindow {
         requested: u32,
-        focused: Option<AxWindowId>,
+        focused: Option<u32>,
         main: Option<u32>,
+        /// The confirmed menu-context window (either `focused == main`, or a
+        /// focused attached sheet whose root window is `main`), when one exists.
+        confirmed: Option<u32>,
     },
     /// The requested window could not be confirmed as the app's key window
     /// before the command; `key` is the app's focused window then.
@@ -690,10 +694,28 @@ fn make_menu_window_key(
     window_id: u32,
     admission: &PressAdmission,
 ) -> Result<Option<crate::input::skylight::WindowKeyScope>, BackgroundPressError> {
-    if live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid)
-        || unsafe { menu_window_is_key(pid, window_id) }
-    {
+    if live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid) {
         return Ok(None);
+    }
+    if let Some((focused, main)) = unsafe { read_live_menu_window_pair(pid) } {
+        match classify_menu_window(window_id, focused, main) {
+            MenuWindowStatus::Confirmed { .. } => return Ok(None),
+            MenuWindowStatus::BlockedBySheet {
+                focused: sheet,
+                main: main_id,
+            } => {
+                // An attached modal sheet holds focus over this window; refuse
+                // without posting key-window records that cannot move key off
+                // the sheet.
+                return Err(BackgroundPressError::UnboundWindow {
+                    requested: window_id,
+                    focused: Some(sheet),
+                    main: Some(main_id),
+                    confirmed: Some(sheet),
+                });
+            }
+            MenuWindowStatus::Other => {}
+        }
     }
     match admission.admit(|| super::key_scope(pid, Some(window_id)))? {
         Ok(scope) => Ok(scope),
@@ -854,71 +876,178 @@ unsafe fn item_is_save(item: AXUIElementRef) -> bool {
 const ENABLE_WAIT: Duration = Duration::from_millis(600);
 const ENABLE_POLL: Duration = Duration::from_millis(40);
 
-/// `resolved` when it names the focused window by the id read from it. For a
-/// sheet whose own id cannot be read, `owning_window_id` answers with its
-/// parent, and a command aimed at the parent would then act on the sheet.
-fn focused_window_by_own_id(own: Option<u32>, resolved: Option<AxWindowId>) -> Option<AxWindowId> {
-    resolved.filter(|window| Some(window.own) == own)
+/// How a requested window compares with the app's live focused/main context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MenuWindowStatus {
+    /// `requested` is both `AXFocusedWindow` and `AXMainWindow`, or it is the
+    /// focused attached `AXSheet` whose enclosing root `AXWindow` is
+    /// `AXMainWindow`.
+    Confirmed { is_sheet: bool },
+    /// `requested` is the parent window or an enclosing sheet modal-blocked by
+    /// the focused attached `AXSheet` of `AXMainWindow`.
+    BlockedBySheet { focused: u32, main: u32 },
+    /// Another window holds focus, focused/main disagree without a verified
+    /// sheet-to-main parent chain, or either attribute could not be read.
+    Other,
 }
 
-/// The window the app's menus act on, if the focused and main windows prove
-/// one. A sheet takes key while the window it is attached to stays main, so
-/// a focused sheet over the main window is that window (issue #10054).
-fn menu_context_window(focused: Option<AxWindowId>, main: Option<u32>) -> Option<u32> {
+/// The single confirmed menu-context window for `(focused, main)`:
+/// - normally the window that is both `AXFocusedWindow` and `AXMainWindow`;
+/// - while a modal sheet is attached to `AXMainWindow`, the focused sheet
+///   itself (`focused.own`), because AppKit keeps `AXMainWindow` on the parent
+///   document (`focused.root == main`).
+///
+/// Any other mismatch (two separate document windows, an orphan sheet, a sheet
+/// attached to a different window, or unreadable focus/main) returns `None`.
+fn confirmed_menu_window(focused: Option<AxWindowId>, main: Option<u32>) -> Option<u32> {
     let (focused, main) = (focused?, main?);
-    (focused.own == main || focused.root == main).then_some(focused.own)
+    (focused.root == main).then_some(focused.own)
+}
+
+fn classify_menu_window(
+    requested: u32,
+    focused: Option<AxWindowId>,
+    main: Option<u32>,
+) -> MenuWindowStatus {
+    let (Some(focused), Some(main)) = (focused, main) else {
+        return MenuWindowStatus::Other;
+    };
+    let Some(confirmed) = confirmed_menu_window(Some(focused), Some(main)) else {
+        return MenuWindowStatus::Other;
+    };
+    let is_sheet = focused.own != focused.root;
+    if confirmed == requested {
+        MenuWindowStatus::Confirmed { is_sheet }
+    } else if is_sheet && focused.is(requested) {
+        MenuWindowStatus::BlockedBySheet {
+            focused: focused.own,
+            main,
+        }
+    } else {
+        MenuWindowStatus::Other
+    }
 }
 
 /// AppKit resolves document menus against its key/main window, not the ID
-/// supplied by a caller. Unknown or sibling context must fail before lookup.
+/// supplied by a caller. Unknown, sibling, or modal-blocked parent context
+/// must fail before lookup; a focused attached sheet whose root is `main` is
+/// the active key context for its own ID (#10054).
 fn require_menu_window(
     requested: u32,
     focused: Option<AxWindowId>,
     main: Option<u32>,
 ) -> Result<(), BackgroundPressError> {
-    if menu_context_window(focused, main) == Some(requested) {
+    let confirmed = confirmed_menu_window(focused, main);
+    if confirmed == Some(requested) {
         Ok(())
     } else {
         Err(BackgroundPressError::UnboundWindow {
             requested,
-            focused,
+            focused: focused.map(|window| window.own),
             main,
+            confirmed,
         })
     }
 }
 
-/// Whether `window_id` already is the menu context `invoke_path_in_background`
-/// requires (see [`menu_context_window`]).
-///
-/// # Safety
-/// Calls the accessibility API for `pid`.
-unsafe fn menu_window_is_key(pid: i32, window_id: u32) -> bool {
+/// Adopt an already-retained (`+1`) `AXUIElementRef` into a [`RetainedElement`]
+/// so every exit path releases it.
+unsafe fn adopt_ax(element: AXUIElementRef) -> RetainedElement {
+    let retained = RetainedElement::retain(element as usize);
+    CFRelease(element as CFTypeRef);
+    retained
+}
+
+/// Resolve `AXFocusedWindow` against `AXMainWindow`, returning `None` when
+/// `own` is unreadable and keeping `own` intact so an unmapped `AXSheet` never
+/// collapses into its parent window's ID.
+fn resolve_focused_menu_window(
+    own: Option<u32>,
+    main: Option<u32>,
+    resolve_owner: impl FnOnce() -> Option<AxWindowId>,
+) -> Option<AxWindowId> {
+    let own = own?;
+    if main.is_none() || main == Some(own) {
+        return Some(AxWindowId::window(own));
+    }
+    // Only walk AXSheet ancestry when focused and main disagree, and keep
+    // `own` intact so an unreadable sheet CGWindowID never collapses into
+    // its parent window's ID.
+    let resolved = resolve_owner()
+        .filter(|id| id.own == own)
+        .unwrap_or_else(|| AxWindowId::window(own));
+    Some(resolved)
+}
+
+/// Read `AXFocusedWindow` (with verified sheet ancestry when it differs from
+/// `AXMainWindow`) and `AXMainWindow` from `app` under bounded AX timeouts.
+unsafe fn read_live_menu_window_pair_from_app(
+    app: AXUIElementRef,
+) -> (Option<AxWindowId>, Option<u32>) {
+    let main = copy_element_attr(app, "AXMainWindow").and_then(|window| {
+        let retained = adopt_ax(window);
+        let ptr = retained.as_ptr() as AXUIElementRef;
+        set_messaging_timeout(ptr);
+        ax_get_window_id(ptr)
+    });
+    let focused = copy_element_attr(app, "AXFocusedWindow").and_then(|window| {
+        let retained = adopt_ax(window);
+        let ptr = retained.as_ptr() as AXUIElementRef;
+        set_messaging_timeout(ptr);
+        resolve_focused_menu_window(ax_get_window_id(ptr), main, || {
+            owning_window_id_with_timeout(ptr, AX_MESSAGING_TIMEOUT_SECONDS)
+        })
+    });
+    (focused, main)
+}
+
+unsafe fn read_live_menu_window_pair(pid: i32) -> Option<(Option<AxWindowId>, Option<u32>)> {
     let app = AXUIElementCreateApplication(pid);
     if app.is_null() {
-        return false;
+        return None;
     }
-    set_messaging_timeout(app);
-    let bound = require_live_menu_window(app, window_id).is_ok();
-    CFRelease(app as CFTypeRef);
-    bound
+    let retained = adopt_ax(app);
+    let ptr = retained.as_ptr() as AXUIElementRef;
+    set_messaging_timeout(ptr);
+    Some(read_live_menu_window_pair_from_app(ptr))
+}
+
+/// Inspect `pid`'s live focused/main menu context for `window_id` under
+/// bounded AX timeouts.
+pub(super) fn live_menu_window_status(pid: i32, window_id: u32) -> MenuWindowStatus {
+    unsafe { read_live_menu_window_pair(pid) }.map_or(MenuWindowStatus::Other, |(focused, main)| {
+        classify_menu_window(window_id, focused, main)
+    })
+}
+
+/// Build the `window_not_key` refusal for a window modal-blocked by a focused
+/// attached sheet without issuing key-window or focus mutations first.
+pub(super) async fn refuse_blocked_by_sheet(
+    pid: i32,
+    requested: u32,
+    focused_sheet: u32,
+    main: u32,
+) -> ToolResult {
+    let off_space = tokio::task::spawn_blocking(move || {
+        crate::windows::window_on_current_space_by_id(requested) == Some(false)
+    })
+    .await
+    .unwrap_or(false);
+    unbound_menu_window(
+        pid,
+        requested,
+        Some(focused_sheet),
+        Some(main),
+        Some(focused_sheet),
+        off_space,
+    )
 }
 
 unsafe fn require_live_menu_window(
     app: AXUIElementRef,
     requested: u32,
 ) -> Result<(), BackgroundPressError> {
-    let focused = copy_element_attr(app, "AXFocusedWindow").and_then(|window| {
-        // Resolving a sheet reads its role and parents.
-        set_messaging_timeout(window);
-        let id = focused_window_by_own_id(ax_get_window_id(window), owning_window_id(window));
-        CFRelease(window as CFTypeRef);
-        id
-    });
-    let main = copy_element_attr(app, "AXMainWindow").and_then(|window| {
-        let id = ax_get_window_id(window);
-        CFRelease(window as CFTypeRef);
-        id
-    });
+    let (focused, main) = read_live_menu_window_pair_from_app(app);
     require_menu_window(requested, focused, main)
 }
 
@@ -929,16 +1058,23 @@ unsafe fn require_live_menu_window(
 fn unbound_menu_window(
     pid: i32,
     requested: u32,
-    focused: Option<AxWindowId>,
+    focused: Option<u32>,
     main: Option<u32>,
+    confirmed: Option<u32>,
     off_space: bool,
 ) -> ToolResult {
-    let key = menu_context_window(focused, main);
-    let focused = focused.map(|window| window.own);
     let mut reason = format!(
         "invoke_menu: requested window {requested} is not the confirmed document menu context \
          (focused={focused:?}, main={main:?}); no menu action was dispatched"
     );
+    if let (Some(sheet), Some(main_id)) = (confirmed, main) {
+        if sheet != main_id && sheet != requested {
+            reason.push_str(&format!(
+                ". Window {sheet} is an attached sheet of window {main_id} holding key focus; \
+                 retry with window_id {sheet} to target the sheet, or dismiss it first"
+            ));
+        }
+    }
     if off_space {
         reason.push_str(&format!(
             ". Window {requested} is on another Space, and making it the menu context would \
@@ -955,7 +1091,7 @@ fn unbound_menu_window(
             advice: (!off_space).then_some("foreground"),
         },
     );
-    add_key_window(&mut result, key);
+    add_key_window(&mut result, confirmed);
     result
 }
 
@@ -1193,6 +1329,19 @@ fn verify_opened_item_before_press(
     Ok(true)
 }
 
+/// Whether a non-final menu level should report `Disabled` (`Ok(false)`) rather
+/// than failing as an unopenable menu path: inside an already-opened parent
+/// menu (`depth > 0`) AppKit has already validated the submenu, and at the top
+/// level (`depth == 0`) a disabled item counts once opening it fails.
+fn submenu_level_is_disabled(
+    is_menu: bool,
+    depth: usize,
+    enabled: Option<bool>,
+    open_failed: bool,
+) -> bool {
+    is_menu && enabled == Some(false) && (depth > 0 || open_failed)
+}
+
 /// Open each menu level above the final item of `path`, wait for the item to
 /// enable, and press it. `Ok(false)` when it stays disabled; the caller closes
 /// whatever menu is left open. Each opening and the press are admitted
@@ -1229,11 +1378,29 @@ unsafe fn press_in_opened_menus(
     let result = (|| {
         for depth in 0..path.len().saturating_sub(1) {
             let level = resolve(&path[..=depth], None)?;
+            let is_menu = opens_menu(level);
+            // Inside an already-opened parent menu (`depth > 0`), AppKit has
+            // validated `level`. Check the window context before treating a
+            // disabled submenu (such as Edit > Find while a modal sheet is
+            // open) as `Disabled`, so a focus mismatch still fails with
+            // `window_not_key`.
+            if depth > 0
+                && submenu_level_is_disabled(
+                    is_menu,
+                    depth,
+                    copy_bool_attr(level, "AXEnabled"),
+                    false,
+                )
+            {
+                CFRelease(level as CFTypeRef);
+                require_live_menu_window(app, window_id)?;
+                return Ok(false);
+            }
             let actions = copy_action_names(level);
             // Opening a menu can replace its children: only open an item
             // that still opens a menu, so a same-titled command that took
             // its place is never pressed, and only for the requested window.
-            let opened = if opens_menu(level) {
+            let opened = if is_menu {
                 require_live_menu_window(app, window_id).and_then(|()| {
                     admission.admit(|| {
                         choose_action(&actions, false)
@@ -1243,8 +1410,18 @@ unsafe fn press_in_opened_menus(
             } else {
                 Ok(false)
             };
+            let disabled = matches!(opened, Ok(false))
+                && submenu_level_is_disabled(
+                    is_menu,
+                    depth,
+                    copy_bool_attr(level, "AXEnabled"),
+                    true,
+                );
             CFRelease(level as CFTypeRef);
             if !opened? {
+                if disabled {
+                    return Ok(false);
+                }
                 return Err(BackgroundPressError::Other(format!(
                     "invoke_menu: path segment {depth} could not be opened in the background"
                 )));
@@ -1501,13 +1678,14 @@ pub(super) async fn run_in_background(
             requested,
             focused,
             main,
+            confirmed,
         })) => {
             let off_space = tokio::task::spawn_blocking(move || {
                 crate::windows::window_on_current_space_by_id(requested) == Some(false)
             })
             .await
             .unwrap_or(false);
-            unbound_menu_window(pid, requested, focused, main, off_space)
+            unbound_menu_window(pid, requested, focused, main, confirmed, off_space)
         }
         Ok(Err(BackgroundPressError::KeyNotConfirmed { .. }))
             if crate::input::skylight::windowserver_connection_invalid() =>
@@ -1750,26 +1928,80 @@ mod tests {
     }
 
     #[test]
-    fn a_focused_sheet_with_no_readable_id_does_not_pass_as_its_parent() {
-        // What `owning_window_id` answers for such a sheet over window 91.
-        let focused = focused_window_by_own_id(None, window(91));
-        assert!(require_menu_window(91, focused, Some(91)).is_err());
-
-        assert_eq!(
-            focused_window_by_own_id(Some(102), sheet(102, 91)),
-            sheet(102, 91)
-        );
-    }
-
-    #[test]
     fn a_window_refused_under_its_sheet_names_the_sheet_for_a_background_retry() {
-        let result = unbound_menu_window(42, 91, sheet(102, 91), Some(91), false);
+        let result = unbound_menu_window(42, 91, Some(102), Some(91), Some(102), false);
         let data = result.structured_content.unwrap();
         assert_eq!(data["code"], "window_not_key");
         assert_eq!(data["window_id"], 91);
         assert_eq!(data["key_window_id"], 102);
         let reason = data["reason"].as_str().unwrap();
         assert!(reason.contains("focused=Some(102), main=Some(91)"));
+    }
+
+    #[test]
+    fn unmapped_focused_sheet_fails_closed_without_collapsing_to_parent() {
+        // An unmapped AXSheet (own == None) attached to main window 91 would
+        // collapse to AxWindowId::window(91) inside owning_window_id; fail
+        // closed instead of walking its parent or accepting the parent as key.
+        let unmapped = resolve_focused_menu_window(None, Some(91), || {
+            panic!("must not walk AXParent when AXFocusedWindow has no window ID")
+        });
+        assert_eq!(unmapped, None);
+        assert!(matches!(
+            require_menu_window(91, unmapped, Some(91)),
+            Err(BackgroundPressError::UnboundWindow {
+                requested: 91,
+                focused: None,
+                main: Some(91),
+                confirmed: None,
+            })
+        ));
+        assert_eq!(
+            classify_menu_window(91, unmapped, Some(91)),
+            MenuWindowStatus::Other
+        );
+
+        // If a sheet's own ID (102) was read initially but owning_window_id
+        // transiently collapsed onto the parent window (91), the id.own == own
+        // guard rejects the collapse so neither 91 nor 102 is confirmed.
+        let collapsed = resolve_focused_menu_window(Some(102), Some(91), || window(91));
+        assert_eq!(collapsed, window(102));
+        for requested in [91, 102] {
+            assert!(matches!(
+                require_menu_window(requested, collapsed, Some(91)),
+                Err(BackgroundPressError::UnboundWindow {
+                    requested: r,
+                    focused: Some(102),
+                    main: Some(91),
+                    confirmed: None,
+                }) if r == requested
+            ));
+        }
+
+        // A verified sheet keeps its own ID and parent root; an unreadable
+        // ancestry walk keeps own without claiming main as root.
+        assert_eq!(
+            resolve_focused_menu_window(Some(102), Some(91), || sheet(102, 91)),
+            sheet(102, 91)
+        );
+        assert_eq!(
+            resolve_focused_menu_window(Some(102), Some(91), || None),
+            window(102)
+        );
+
+        // Matching main or absent main skips the parent walk entirely.
+        assert_eq!(
+            resolve_focused_menu_window(Some(91), Some(91), || {
+                panic!("must not walk AXParent when focused matches main")
+            }),
+            window(91)
+        );
+        assert_eq!(
+            resolve_focused_menu_window(Some(102), None, || {
+                panic!("must not walk AXParent when main is absent")
+            }),
+            window(102)
+        );
     }
 
     #[test]
@@ -1783,17 +2015,140 @@ mod tests {
             (window(7), None),
             (None, None),
         ] {
+            let expected_focused = focused.map(|window| window.own);
             assert!(matches!(
                 require_menu_window(7, focused, main),
-                Err(BackgroundPressError::UnboundWindow { requested: 7, focused: f, main: m })
-                    if f == focused && m == main
+                Err(BackgroundPressError::UnboundWindow { requested: 7, focused: f, main: m, .. })
+                    if f == expected_focused && m == main
             ));
         }
     }
 
     #[test]
+    fn focused_attached_sheet_of_main_is_confirmed_while_blocked_parent_and_siblings_fail_closed() {
+        // Focused attached sheet 102 whose parent window is main 91 (#10054).
+        let sheet = Some(AxWindowId::sheet(102, 91));
+        assert!(require_menu_window(102, sheet, Some(91)).is_ok());
+        assert_eq!(
+            classify_menu_window(102, sheet, Some(91)),
+            MenuWindowStatus::Confirmed { is_sheet: true }
+        );
+
+        // Modal-blocked parent document 91 is refused with sheet 102 confirmed
+        // as the active key window so callers do not retarget document menus
+        // onto the sheet.
+        assert!(matches!(
+            require_menu_window(91, sheet, Some(91)),
+            Err(BackgroundPressError::UnboundWindow {
+                requested: 91,
+                focused: Some(102),
+                main: Some(91),
+                confirmed: Some(102),
+            })
+        ));
+        assert_eq!(
+            classify_menu_window(91, sheet, Some(91)),
+            MenuWindowStatus::BlockedBySheet {
+                focused: 102,
+                main: 91,
+            }
+        );
+
+        // Unrelated third window 99 while sheet 102 is open over 91 stays Other
+        // so background invoke_menu may still attempt switching key to it.
+        assert_eq!(
+            classify_menu_window(99, sheet, Some(91)),
+            MenuWindowStatus::Other
+        );
+        assert!(matches!(
+            require_menu_window(99, sheet, Some(91)),
+            Err(BackgroundPressError::UnboundWindow {
+                requested: 99,
+                focused: Some(102),
+                main: Some(91),
+                confirmed: Some(102),
+            })
+        ));
+
+        // Nested sheet 110 (e.g. Go to Folder) over sheet 102 over main 91.
+        let nested = Some(AxWindowId::nested_sheet(110, 102, 91));
+        assert!(require_menu_window(110, nested, Some(91)).is_ok());
+        assert_eq!(
+            classify_menu_window(110, nested, Some(91)),
+            MenuWindowStatus::Confirmed { is_sheet: true }
+        );
+        for blocked in [102, 91] {
+            assert_eq!(
+                classify_menu_window(blocked, nested, Some(91)),
+                MenuWindowStatus::BlockedBySheet {
+                    focused: 110,
+                    main: 91,
+                }
+            );
+            assert!(require_menu_window(blocked, nested, Some(91)).is_err());
+        }
+
+        // Unrelated second document window (or orphan sheet whose parent did
+        // not resolve to main, so `own == root == 102`) must still fail closed.
+        let unrelated = Some(AxWindowId::window(102));
+        assert!(matches!(
+            require_menu_window(102, unrelated, Some(91)),
+            Err(BackgroundPressError::UnboundWindow {
+                requested: 102,
+                focused: Some(102),
+                main: Some(91),
+                confirmed: None,
+            })
+        ));
+        assert_eq!(
+            classify_menu_window(102, unrelated, Some(91)),
+            MenuWindowStatus::Other
+        );
+
+        // Sheet attached to a different window (80) than main (91), or with
+        // missing main, fails closed.
+        let wrong_parent = Some(AxWindowId::sheet(102, 80));
+        assert!(matches!(
+            require_menu_window(102, wrong_parent, Some(91)),
+            Err(BackgroundPressError::UnboundWindow {
+                confirmed: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            require_menu_window(102, sheet, None),
+            Err(BackgroundPressError::UnboundWindow {
+                confirmed: None,
+                ..
+            })
+        ));
+
+        // Normal single-window case reports non-sheet Confirmed.
+        assert_eq!(
+            classify_menu_window(91, Some(AxWindowId::window(91)), Some(91)),
+            MenuWindowStatus::Confirmed { is_sheet: false }
+        );
+    }
+
+    #[test]
+    fn disabled_submenu_level_reports_disabled_instead_of_open_error() {
+        // Inside an already-opened parent menu (`depth > 0`), a disabled
+        // submenu is reported before attempting to open it.
+        assert!(submenu_level_is_disabled(true, 1, Some(false), false));
+        assert!(!submenu_level_is_disabled(true, 1, Some(true), false));
+        assert!(!submenu_level_is_disabled(true, 1, None, false));
+        // Top-level menu bar items (`depth == 0`) are only treated as disabled
+        // once opening them fails.
+        assert!(!submenu_level_is_disabled(true, 0, Some(false), false));
+        assert!(submenu_level_is_disabled(true, 0, Some(false), true));
+        // A node that no longer opens a menu is never treated as disabled here.
+        assert!(!submenu_level_is_disabled(false, 1, Some(false), false));
+        assert!(!submenu_level_is_disabled(false, 0, Some(false), true));
+    }
+
+    #[test]
     fn unbound_menu_refuses_before_dispatch_with_the_exact_target() {
-        let result = unbound_menu_window(42, 7, window(8), None, false);
+        let result = unbound_menu_window(42, 7, Some(8), None, None, false);
         assert_eq!(result.is_error, Some(true));
         let data = result.structured_content.unwrap();
         assert_eq!(data["code"], "window_not_key");
@@ -1810,8 +2165,28 @@ mod tests {
     }
 
     #[test]
+    fn unbound_menu_names_blocking_attached_sheet_only_when_verified() {
+        let blocked = unbound_menu_window(42, 91, Some(102), Some(91), Some(102), false);
+        let data = blocked.structured_content.as_ref().unwrap();
+        assert_eq!(data["code"], "window_not_key");
+        assert_eq!(data["key_window_id"], 102);
+        let reason = data["reason"].as_str().unwrap();
+        assert!(reason.contains("no menu action was dispatched"), "{reason}");
+        assert!(
+            reason.contains("Window 102 is an attached sheet of window 91"),
+            "{reason}"
+        );
+
+        let unrelated = unbound_menu_window(42, 102, Some(102), Some(91), None, false);
+        let data = unrelated.structured_content.as_ref().unwrap();
+        assert_eq!(data["code"], "window_not_key");
+        assert!(data.get("key_window_id").is_none());
+        assert!(!data["reason"].as_str().unwrap().contains("attached sheet"));
+    }
+
+    #[test]
     fn unbound_menu_names_the_key_window_for_a_background_retry() {
-        let result = unbound_menu_window(42, 7, window(8), Some(8), false);
+        let result = unbound_menu_window(42, 7, Some(8), Some(8), Some(8), false);
         let data = result.structured_content.as_ref().unwrap();
         assert_eq!(data["code"], "window_not_key");
         assert_eq!(data["key_window_id"], 8);
@@ -1861,7 +2236,7 @@ mod tests {
     fn a_key_window_is_named_only_on_window_not_key_for_another_window() {
         // The requested window is the focused one but was not confirmed key:
         // retrying with the same id would not help.
-        let result = unbound_menu_window(42, 8, window(8), Some(8), false);
+        let result = unbound_menu_window(42, 8, Some(8), Some(8), Some(8), false);
         assert!(result
             .structured_content
             .unwrap()
@@ -1883,7 +2258,7 @@ mod tests {
     /// that window, so the refusal must not recommend it.
     #[test]
     fn an_unbound_off_space_window_is_refused_with_the_space_named() {
-        let result = unbound_menu_window(42, 7, window(8), Some(8), true);
+        let result = unbound_menu_window(42, 7, Some(8), Some(8), Some(8), true);
         assert_eq!(result.is_error, Some(true));
         let data = result.structured_content.unwrap();
         assert_eq!(data["code"], "window_not_key");

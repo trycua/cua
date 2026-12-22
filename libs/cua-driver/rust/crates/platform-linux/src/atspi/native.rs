@@ -714,6 +714,7 @@ struct Visited<'a> {
     enabled: Option<bool>,
     selected: Option<bool>,
     selectable: bool,
+    editable_state: bool,
     /// False when the toolkit's state set is known and marks the widget
     /// neither `Showing` nor `Visible`: it exists in the tree but is hidden
     /// (a widget on an unmapped page). Unknown state sets count as showing.
@@ -3290,6 +3291,10 @@ async fn collect_visited_bounded_opts<'a>(
             .as_ref()
             .and_then(|state| state.as_ref().ok())
             .is_some_and(|state| state.contains(State::Selectable));
+        let editable_state = state_r
+            .as_ref()
+            .and_then(|state| state.as_ref().ok())
+            .is_some_and(|state| state.contains(State::Editable));
         let (showing, offscreen) = state_r
             .as_ref()
             .and_then(|state| state.as_ref().ok())
@@ -3424,6 +3429,7 @@ async fn collect_visited_bounded_opts<'a>(
                 has_editable,
                 has_value,
                 selectable,
+                editable_state,
                 has_component,
                 enabled,
             );
@@ -3570,6 +3576,7 @@ async fn collect_visited_bounded_opts<'a>(
             enabled,
             selected,
             selectable,
+            editable_state,
             showing,
             offscreen,
             collapsed_children,
@@ -4185,9 +4192,13 @@ fn is_enabled_state(state: &StateSet) -> bool {
 /// no Action even though a coordinate click on their bounds is operable. Keep
 /// every such control in the shared index space so physical-input fallbacks can
 /// address it without inventing pixels in the caller. Some GTK4 buttons expose
-/// only Component plus their control role; include those too. Passive
-/// component-backed labels and containers remain outside the index, and so does
-/// a node whose state set could not be read.
+/// only Component plus their control role; include those too. AccessKit text
+/// inputs (`entry` and `password text`) likewise expose Component plus
+/// `State::Editable` without `Interface::EditableText` or `Interface::Action`;
+/// include those while keeping read-only text roles, `State::Editable`
+/// rich-text descendants (such as `paragraph` and `section`), passive
+/// component-backed labels and containers, and nodes whose state set could not
+/// be read outside the index.
 ///
 /// A disabled control is indexed and published with `enabled: false`, as on
 /// macOS: enablement is state the caller needs to read (a form's Save button),
@@ -4206,23 +4217,28 @@ fn is_indexable(v: &Visited) -> bool {
             v.has_editable,
             v.has_value,
             v.selectable,
+            v.editable_state,
             v.has_component,
             v.enabled,
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_indexable_capabilities(
     role: &str,
     has_action: bool,
     has_editable: bool,
     has_value: bool,
     has_selectable_state: bool,
+    has_editable_state: bool,
     has_component: bool,
     enabled: Option<bool>,
 ) -> bool {
     let normalized_role = role.trim().to_ascii_lowercase();
-    let pixel_addressable_control =
-        has_component && matches!(normalized_role.as_str(), "button" | "push button");
+    let pixel_addressable_control = has_component
+        && (matches!(normalized_role.as_str(), "button" | "push button")
+            || (has_editable_state
+                && matches!(normalized_role.as_str(), "entry" | "password text")));
     !is_passive_role(&normalized_role)
         && (has_action
             || has_editable
@@ -10425,6 +10441,178 @@ fn rebase_renderer_window_offset(
     offset
 }
 
+/// Maximum display scale accepted when inferring Chromium/Electron web-content
+/// scaling on KWin/Wayland (400%, an exact multiple of 1/120).
+const MAX_WEB_CONTENT_SCALE: f64 = 4.0;
+/// Minimum logical width and height (in pixels) of the enclosing view before a
+/// document-to-view ratio can be treated as a display scale.
+const MIN_WEB_CONTENT_VIEW_PX: i32 = 16;
+
+/// The display scale at which a page is reported larger than the `view` that
+/// shows it. Chromium on Wayland gives its window and controls in logical
+/// pixels but web content in physical ones, and a page's `document` fills its
+/// view. `None` when the page isn't larger than its view by one of Wayland's
+/// scales, which are multiples of 1/120, or when the extents are implausible,
+/// have negative origins, are smaller than [`MIN_WEB_CONTENT_VIEW_PX`], or
+/// imply a scale above [`MAX_WEB_CONTENT_SCALE`].
+fn web_content_scale(view: (i32, i32, i32, i32), document: (i32, i32, i32, i32)) -> Option<f64> {
+    if !crate::snapshot_queries::plausible_raw_extents(view)
+        || !crate::snapshot_queries::plausible_raw_extents(document)
+        || view.0 < 0
+        || view.1 < 0
+        || document.0 < 0
+        || document.1 < 0
+        || view.2 < MIN_WEB_CONTENT_VIEW_PX
+        || view.3 < MIN_WEB_CONTENT_VIEW_PX
+    {
+        return None;
+    }
+    let rounding = [
+        (view.0, document.0),
+        (view.1, document.1),
+        (view.2, document.2),
+        (view.3, document.3),
+    ]
+    .iter()
+    .all(|(logical, physical)| logical.abs_diff(*physical) <= 1);
+    if rounding {
+        return None;
+    }
+    // The longer side has the least rounding in it.
+    let (logical, physical) = if view.2 >= view.3 {
+        (view.2, document.2)
+    } else {
+        (view.3, document.3)
+    };
+    let scale = (f64::from(physical) / f64::from(logical) * 120.0).round() / 120.0;
+    if !scale.is_finite() || scale <= 1.0 || scale > MAX_WEB_CONTENT_SCALE {
+        return None;
+    }
+    let fits = |logical: i32, physical: i32| {
+        (f64::from(physical) / scale - f64::from(logical)).abs() <= 1.0
+    };
+    (fits(view.0, document.0)
+        && fits(view.1, document.1)
+        && fits(view.2, document.2)
+        && fits(view.3, document.3))
+    .then_some(scale)
+}
+
+fn unscale_extents((x, y, w, h): (i32, i32, i32, i32), scale: f64) -> Option<(i32, i32, i32, i32)> {
+    if !crate::snapshot_queries::plausible_raw_extents((x, y, w, h))
+        || !scale.is_finite()
+        || scale <= 1.0
+        || scale > MAX_WEB_CONTENT_SCALE
+    {
+        return None;
+    }
+    let logical = |value: i32| -> Option<i32> {
+        let scaled = (f64::from(value) / scale).round();
+        if !scaled.is_finite() || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&scaled) {
+            return None;
+        }
+        Some(scaled as i32)
+    };
+    Some((logical(x)?, logical(y)?, logical(w)?, logical(h)?))
+}
+
+fn project_scaled_screen_extents(
+    raw: (i32, i32, i32, i32),
+    scale: Option<f64>,
+    offset: (i32, i32),
+    document_origin: Option<(i32, i32)>,
+) -> Option<(i32, i32, u32, u32)> {
+    // Reject unrealized-widget sentinels before unscaling so values such as
+    // `(-32768, -32768, ..)` cannot shrink inside the plausible range;
+    // `project_screen_extents` still checks the unscaled size (`w <= 1 || h <= 1`).
+    if !crate::snapshot_queries::plausible_raw_extents(raw) {
+        return None;
+    }
+    let raw = match scale {
+        Some(scale) => unscale_extents(raw, scale)?,
+        None => raw,
+    };
+    project_screen_extents(raw, offset, document_origin)
+}
+
+fn web_content_scale_allowed(
+    kwin_surface: Option<(i32, i32)>,
+    xid: u64,
+    scoped_frame: Option<usize>,
+) -> bool {
+    kwin_surface.is_some() && xid != 0 && scoped_frame.is_some()
+}
+
+/// [`web_content_scale`] of the scoped window's visible pages. Only for native
+/// Wayland windows on KWin with an attested surface origin: an XWayland one is
+/// measured in X11 pixels, which its pages already use, and unattested or
+/// revoked windows stay on the unscaled path.
+async fn web_content_scale_for_visited(
+    visited: &[Visited<'_>],
+    xid: u64,
+    scoped_frame: Option<usize>,
+    kwin_surface: Option<(i32, i32)>,
+) -> Option<f64> {
+    use crate::wayland::kwin_capture;
+    if !web_content_scale_allowed(kwin_surface, xid, scoped_frame) {
+        return None;
+    }
+    let scope = scoped_frame?;
+    if !bounded_blocking(move || {
+        kwin_capture::knows_window(xid)
+            && kwin_capture::popup_owner(xid).is_none()
+            && kwin_capture::is_native_wayland(xid)
+    })
+    .await
+    .unwrap_or(false)
+    {
+        return None;
+    }
+    // One surface has one scale, and its largest visible page has the least rounding.
+    let mut largest = None;
+    for node in visited.iter().filter(|node| {
+        node.frame_ordinal == scope
+            && node.showing
+            && node.has_component
+            && !node.in_web_doc
+            && is_web_document_role(&node.role)
+    }) {
+        let Some(extents) = window_extents(&node.acc).await else {
+            continue;
+        };
+        if !crate::snapshot_queries::plausible_raw_extents(extents)
+            || extents.0 < 0
+            || extents.1 < 0
+        {
+            continue;
+        }
+        let size = i64::from(extents.2) * i64::from(extents.3);
+        if largest.is_none_or(|(_, _, most)| size > most) {
+            largest = Some((node, extents, size));
+        }
+    }
+    let (document, extents, _) = largest?;
+    let view = RawObjectRef::from_atspi(&call(document.acc.parent()).await?.ok()?)?;
+    if document.object_ref.bus.is_empty()
+        || view.name != document.object_ref.bus
+        || view.path.ends_with("/null")
+    {
+        return None;
+    }
+    let conn = shared_connection().await.ok()?;
+    let view = call(accessible_for(conn, &view)).await?.ok()?;
+    let scale = web_content_scale(window_extents(&view).await?, extents)?;
+    dlog!("element bounds: web content is reported at {scale} times its size");
+    Some(scale)
+}
+
+async fn window_extents(acc: &AccessibleProxy<'_>) -> Option<(i32, i32, i32, i32)> {
+    let component = call(call(acc.proxies()).await?.ok()?.component())
+        .await?
+        .ok()?;
+    call(component.get_extents(CoordType::Window)).await?.ok()
+}
+
 fn project_screen_extents(
     (x, y, w, h): (i32, i32, i32, i32),
     (offset_x, offset_y): (i32, i32),
@@ -11068,30 +11256,48 @@ async fn element_and_display_bounds(
         || bounded_blocking(move || native_wayland_origin_attested(pid, xid))
             .await
             .unwrap_or(false);
+    let web_scale = if kwin_surface.is_some() {
+        within_half_budget(web_content_scale_for_visited(
+            visited,
+            xid,
+            scoped_frame,
+            kwin_surface,
+        ))
+        .await
+        .flatten()
+    } else {
+        None
+    };
     let queries = scoped_component_nodes(&action_nodes, scoped_frame, |node| {
         (node.frame_ordinal, node.has_component)
     })
     .map(|(idx, node)| async move {
+        let scale = web_scale.filter(|_| node.in_web_doc || is_web_document_role(&node.role));
         let proxies = call(node.acc.proxies()).await?.ok()?;
         let comp = call(proxies.component()).await?.ok()?;
         // A trustworthy Screen answer wins over the Window reconstruction
         // (see `screen_extents_trusted`); web content keeps its document
         // origin path.
-        if coord == CoordType::Window && !node.in_web_doc {
+        if coord == CoordType::Window && !node.in_web_doc && scale.is_none() {
             if let Some(Ok(raw)) = call(comp.get_extents(CoordType::Screen)).await {
                 if screen_answer_overrides_window(raw, display, origin_attested) {
                     return project_screen_extents(raw, (0, 0), None).map(|bounds| (idx, bounds));
                 }
             }
         }
-        if let Some(Ok((x, y, w, h))) = call(comp.get_extents(coord)).await {
+        if let Some(Ok(raw)) = call(comp.get_extents(coord)).await {
             let document_origin = if node.in_web_doc {
                 web_document_origin
             } else {
                 None
             };
-            return project_screen_extents((x, y, w, h), (offset_x, offset_y), document_origin)
-                .map(|bounds| (idx, bounds));
+            return project_scaled_screen_extents(
+                raw,
+                scale,
+                (offset_x, offset_y),
+                document_origin,
+            )
+            .map(|bounds| (idx, bounds));
         }
         None
     });
@@ -11112,6 +11318,231 @@ async fn element_and_display_bounds(
         }
     }
     (actions, display, complete, None)
+}
+
+#[cfg(test)]
+mod web_content_scale_tests {
+    use super::{
+        project_scaled_screen_extents, unscale_extents, web_content_scale,
+        web_content_scale_allowed, web_content_scale_for_visited, MAX_WEB_CONTENT_SCALE,
+        MIN_WEB_CONTENT_VIEW_PX,
+    };
+
+    #[test]
+    fn a_page_reported_in_physical_pixels_gives_the_display_scale() {
+        // Chromium 159 and Electron 39 at 125%.
+        assert_eq!(
+            web_content_scale((16, 97, 668, 371), (20, 121, 835, 464)),
+            Some(1.25)
+        );
+        assert_eq!(
+            web_content_scale((0, 29, 600, 371), (0, 36, 750, 464)),
+            Some(1.25)
+        );
+        // 1.1 is 132/120; the sizes alone would give 1.1002.
+        assert_eq!(
+            web_content_scale((0, 0, 1897, 900), (0, 0, 2087, 990)),
+            Some(1.1)
+        );
+        assert_eq!(
+            web_content_scale((0, 0, 300, 700), (0, 0, 600, 1400)),
+            Some(2.0)
+        );
+        assert_eq!(
+            unscale_extents((50, 86, 250, 75), 1.25),
+            Some((40, 69, 200, 60))
+        );
+    }
+
+    #[test]
+    fn a_page_that_does_not_fill_its_view_at_one_scale_is_left_alone() {
+        let view = (16, 97, 668, 371);
+        for document in [
+            view,
+            // Within rounding of the same size.
+            (16, 97, 669, 372),
+            // A page as tall as its content.
+            (16, 97, 668, 2400),
+            // The right size in the wrong place, and the reverse.
+            (16, 97, 835, 464),
+            (20, 121, 835, 480),
+            (20, 121, 0, 0),
+            // Smaller than its view.
+            (8, 49, 334, 186),
+        ] {
+            assert_eq!(web_content_scale(view, document), None, "{document:?}");
+        }
+        // A pixel of rounding is most of 1% in a small view.
+        assert_eq!(
+            web_content_scale((16, 97, 100, 80), (16, 97, 101, 81)),
+            None
+        );
+        assert_eq!(
+            web_content_scale((16, 97, 371, 668), (16, 97, 371, 2400)),
+            None
+        );
+        assert_eq!(web_content_scale((0, 0, 0, 0), (0, 0, 835, 464)), None);
+    }
+
+    #[test]
+    fn web_content_scale_rejects_tiny_huge_negative_and_sentinel_extents() {
+        // Boundary acceptance at the minimum view size and maximum scale.
+        assert_eq!(
+            web_content_scale(
+                (0, 0, MIN_WEB_CONTENT_VIEW_PX, MIN_WEB_CONTENT_VIEW_PX),
+                (
+                    0,
+                    0,
+                    MIN_WEB_CONTENT_VIEW_PX * 2,
+                    MIN_WEB_CONTENT_VIEW_PX * 2
+                ),
+            ),
+            Some(2.0)
+        );
+        assert_eq!(
+            web_content_scale((0, 0, 120, 120), (0, 0, 480, 480)),
+            Some(MAX_WEB_CONTENT_SCALE)
+        );
+
+        for (view, document) in [
+            // Tiny views cannot reliably infer a scale.
+            ((0, 0, 1, 1), (0, 0, 800, 600)),
+            ((0, 0, 1, 1), (0, 0, 2, 2)),
+            (
+                (0, 0, MIN_WEB_CONTENT_VIEW_PX - 1, 100),
+                (0, 0, (MIN_WEB_CONTENT_VIEW_PX - 1) * 2, 200),
+            ),
+            (
+                (0, 0, 100, MIN_WEB_CONTENT_VIEW_PX - 1),
+                (0, 0, 200, (MIN_WEB_CONTENT_VIEW_PX - 1) * 2),
+            ),
+            // Implied scale above MAX_WEB_CONTENT_SCALE (481/120, 5.0, huge).
+            ((0, 0, 120, 120), (0, 0, 481, 481)),
+            ((0, 0, 300, 200), (0, 0, 1500, 1000)),
+            ((0, 0, 16, 16), (0, 0, i32::MAX, i32::MAX)),
+            // Negative origins and unrealized-widget sentinels.
+            ((-1, 0, 600, 400), (-2, 0, 1200, 800)),
+            ((0, -1, 600, 400), (0, -2, 1200, 800)),
+            ((-16384, -16384, 600, 400), (-32768, -32768, 1200, 800)),
+            ((0, 0, 600, 400), (i32::MIN, 0, 1200, 800)),
+            ((i32::MIN, 0, 600, 400), (0, 0, 1200, 800)),
+        ] {
+            assert_eq!(
+                web_content_scale(view, document),
+                None,
+                "view={view:?} document={document:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unscale_extents_rejects_invalid_scales_and_sentinels() {
+        for bad_scale in [
+            0.0,
+            -0.0,
+            -1.0,
+            -2.5,
+            0.5,
+            1.0 - f64::EPSILON,
+            1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            MAX_WEB_CONTENT_SCALE + 0.01,
+            100.0,
+        ] {
+            assert_eq!(
+                unscale_extents((50, 86, 250, 75), bad_scale),
+                None,
+                "scale={bad_scale:?}"
+            );
+        }
+        assert_eq!(
+            unscale_extents((40, 80, 200, 60), MAX_WEB_CONTENT_SCALE),
+            Some((10, 20, 50, 15))
+        );
+        assert_eq!(
+            unscale_extents((-16384, -16384, 100, 100), 2.0),
+            Some((-8192, -8192, 50, 50))
+        );
+        assert_eq!(
+            unscale_extents((i32::MAX, i32::MAX, 100, 100), 2.0),
+            Some((1_073_741_824, 1_073_741_824, 50, 50))
+        );
+    }
+
+    #[test]
+    fn project_scaled_screen_extents_rejects_sentinels_before_unscaling() {
+        for sentinel in [
+            (-32768, -32768, 100, 100),
+            (-16385, 0, 100, 100),
+            (0, -16385, 100, 100),
+            (i32::MIN, 0, 100, 100),
+            (0, i32::MIN, 100, 100),
+        ] {
+            assert_eq!(
+                unscale_extents(sentinel, 2.0),
+                None,
+                "sentinel={sentinel:?}"
+            );
+            assert_eq!(
+                project_scaled_screen_extents(sentinel, Some(2.0), (100, 200), None),
+                None,
+                "sentinel={sentinel:?}"
+            );
+        }
+        // Still rejects extents whose size shrinks to <= 1 after unscaling.
+        assert_eq!(
+            project_scaled_screen_extents((10, 20, 2, 2), Some(2.0), (0, 0), None),
+            None
+        );
+        // Invalid scale fails closed instead of passing unscaled coordinates through.
+        assert_eq!(
+            project_scaled_screen_extents((50, 86, 250, 75), Some(f64::NAN), (0, 0), None),
+            None
+        );
+        assert_eq!(
+            project_scaled_screen_extents((50, 86, 250, 75), Some(1.0), (0, 0), None),
+            None
+        );
+        // Valid scaled and unscaled extents project with the supplied offset.
+        assert_eq!(
+            project_scaled_screen_extents((50, 86, 250, 75), Some(1.25), (100, 200), None),
+            Some((140, 269, 200, 60))
+        );
+        assert_eq!(
+            project_scaled_screen_extents((50, 86, 250, 75), None, (100, 200), None),
+            Some((150, 286, 250, 75))
+        );
+    }
+
+    #[tokio::test]
+    async fn web_content_scale_requires_attested_kwin_surface() {
+        assert!(!web_content_scale_allowed(None, 0xE000_0001, Some(0)));
+        assert!(!web_content_scale_allowed(Some((10, 20)), 0, Some(0)));
+        assert!(!web_content_scale_allowed(
+            Some((10, 20)),
+            0xE000_0001,
+            None
+        ));
+        assert!(web_content_scale_allowed(
+            Some((10, 20)),
+            0xE000_0001,
+            Some(0)
+        ));
+        assert_eq!(
+            web_content_scale_for_visited(&[], 0xE000_0001, Some(0), None).await,
+            None
+        );
+        assert_eq!(
+            web_content_scale_for_visited(&[], 0, Some(0), Some((10, 20))).await,
+            None
+        );
+        assert_eq!(
+            web_content_scale_for_visited(&[], 0xE000_0001, None, Some((10, 20))).await,
+            None
+        );
+    }
 }
 
 #[cfg(test)]
@@ -11639,12 +12070,14 @@ mod coord_tests {
             true,
             false,
             false,
+            false,
             true,
             Some(true)
         ));
         assert!(is_indexable_capabilities(
             "button",
             true,
+            false,
             false,
             false,
             false,
@@ -11657,6 +12090,7 @@ mod coord_tests {
             false,
             true,
             false,
+            false,
             true,
             Some(true)
         ));
@@ -11666,11 +12100,13 @@ mod coord_tests {
             false,
             false,
             true,
+            false,
             true,
             Some(true)
         ));
         assert!(!is_indexable_capabilities(
             "label",
+            false,
             false,
             false,
             false,
@@ -11684,15 +12120,17 @@ mod coord_tests {
             false,
             false,
             false,
+            false,
             true,
             Some(false)
         ));
         assert!(!is_indexable_capabilities(
-            "button", true, false, false, false, true, None
+            "button", true, false, false, false, false, true, None
         ));
         assert!(!is_indexable_capabilities(
             "label",
             true,
+            false,
             false,
             false,
             false,
@@ -11866,6 +12304,7 @@ mod coord_tests {
                 false,
                 false,
                 false,
+                false,
                 true,
                 Some(true)
             ));
@@ -11875,12 +12314,13 @@ mod coord_tests {
     #[test]
     fn component_role_fallback_rejects_unverified_or_passive_nodes() {
         assert!(!is_indexable_capabilities(
-            "button", false, false, false, false, true, None
+            "button", false, false, false, false, false, true, None
         ));
         // A disabled component-only button is indexed so its `enabled: false`
         // can be read.
         assert!(is_indexable_capabilities(
             "button",
+            false,
             false,
             false,
             false,
@@ -11895,6 +12335,7 @@ mod coord_tests {
             false,
             false,
             false,
+            false,
             Some(true)
         ));
         for role in ["label", "application", "panel", "frame", "window"] {
@@ -11904,9 +12345,115 @@ mod coord_tests {
                 false,
                 false,
                 false,
+                false,
                 true,
                 Some(true)
             ));
+        }
+    }
+
+    #[test]
+    fn editable_state_component_text_inputs_are_indexed() {
+        for role in ["entry", "password text", " Entry ", "Password Text"] {
+            assert!(
+                is_indexable_capabilities(role, false, false, false, false, true, true, Some(true)),
+                "{role}"
+            );
+            // Disabled editable text inputs stay indexed so callers can read
+            // `enabled: false`, matching component-only buttons.
+            assert!(
+                is_indexable_capabilities(
+                    role,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    true,
+                    Some(false)
+                ),
+                "{role} disabled"
+            );
+        }
+    }
+
+    #[test]
+    fn editable_state_fallback_rejects_readonly_non_input_and_boundless_nodes() {
+        for role in ["entry", "password text"] {
+            // Read-only inputs without State::Editable, EditableText, or Action.
+            assert!(
+                !is_indexable_capabilities(
+                    role,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    Some(true)
+                ),
+                "{role} read-only"
+            );
+            // Without Component, EditableText, or Action, the node has no route.
+            assert!(
+                !is_indexable_capabilities(
+                    role,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    Some(true)
+                ),
+                "{role} without component"
+            );
+            // Unreadable state set.
+            assert!(
+                !is_indexable_capabilities(role, false, false, false, false, true, true, None),
+                "{role} missing enabled"
+            );
+        }
+        // Read-only text nodes without State::Editable or EditableText.
+        assert!(!is_indexable_capabilities(
+            "text",
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            Some(true)
+        ));
+        // Passive nodes and rich-text containers stay outside the index even
+        // when they carry Component and inherit State::Editable.
+        for role in [
+            "label",
+            "static",
+            "static text",
+            "separator",
+            "filler",
+            "image",
+            "icon",
+            "paragraph",
+            "section",
+            "panel",
+        ] {
+            for has_editable_state in [false, true] {
+                assert!(
+                    !is_indexable_capabilities(
+                        role,
+                        false,
+                        false,
+                        false,
+                        false,
+                        has_editable_state,
+                        true,
+                        Some(true)
+                    ),
+                    "{role} editable_state={has_editable_state}"
+                );
+            }
         }
     }
 

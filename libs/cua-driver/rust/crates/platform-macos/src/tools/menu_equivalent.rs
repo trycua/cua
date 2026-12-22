@@ -245,15 +245,71 @@ pub(super) fn menu_allows_key_fallback(result: &ToolResult) -> bool {
         && data.and_then(|v| v["menu_may_be_open"].as_bool()) != Some(true)
 }
 
+/// How `try_run_background_menu_equivalent` should handle a parsed Command
+/// chord before touching the host app's menu bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuEquivalentPlan {
+    /// Skip the host app's menu bar and send the chord as key events.
+    FallThrough,
+    /// Look up the chord in the host app's menu bar. When `blocked_by_sheet` is
+    /// `Some((focused_sheet, main))`, a matching menu item is refused directly
+    /// without posting key-window records or writing element focus.
+    Lookup {
+        blocked_by_sheet: Option<(u32, u32)>,
+    },
+}
+
+fn plan_menu_equivalent(
+    native: bool,
+    in_front: bool,
+    status: super::invoke_menu::MenuWindowStatus,
+    remote_panel: bool,
+) -> MenuEquivalentPlan {
+    if !native || in_front {
+        return MenuEquivalentPlan::FallThrough;
+    }
+    match status {
+        // A focused attached sheet hosted by the Open and Save Panel Service
+        // lives in that process and handles panel shortcuts (such as
+        // Cmd+Shift+G for Go to Folder, Cmd+Shift+D for Desktop, and
+        // Cmd+Shift+N for New Folder) directly. Routing them through the host
+        // app's menu bar can collide with unrelated host items (such as
+        // Edit > Find > Find Previous) (#10054).
+        super::invoke_menu::MenuWindowStatus::Confirmed { is_sheet: true } if remote_panel => {
+            MenuEquivalentPlan::FallThrough
+        }
+        super::invoke_menu::MenuWindowStatus::BlockedBySheet { focused, main } => {
+            MenuEquivalentPlan::Lookup {
+                blocked_by_sheet: Some((focused, main)),
+            }
+        }
+        _ => MenuEquivalentPlan::Lookup {
+            blocked_by_sheet: None,
+        },
+    }
+}
+
+/// Whether a disabled background menu item (`background_unavailable`) may fall
+/// through to key events: LibreOffice's VCL handles shortcuts from key events
+/// (#5306), and a focused attached sheet can handle its own key equivalents
+/// (such as Go to Folder or Don't Save) independently of the host app's menu
+/// bar (#10054).
+fn allows_disabled_menu_key_fallback(
+    vcl: bool,
+    status: super::invoke_menu::MenuWindowStatus,
+) -> bool {
+    vcl || status == super::invoke_menu::MenuWindowStatus::Confirmed { is_sheet: true }
+}
+
 /// The result of a background combo whose menu route answered `result`, or
 /// `None` when the combo goes out as keys.
 fn menu_route_result(
     mut result: ToolResult,
-    vcl: bool,
+    allow_disabled_key_fallback: bool,
     focused: Option<&str>,
 ) -> Option<ToolResult> {
     let unavailable = menu_allows_key_fallback(&result);
-    if unavailable && vcl {
+    if unavailable && allow_disabled_key_fallback {
         return None;
     }
     if let Some(focused) = focused.filter(|_| result.is_error == Some(true)) {
@@ -386,18 +442,32 @@ where
         let native = !super::type_text::is_browser_pid(pid)
             && !crate::browser::electron_js::ElectronJs::is_electron(pid);
         let in_front = apps::frontmost_pid() == Some(pid);
-        if native && !in_front {
-            find(pid, &combo).map(|item| (item, combo))
-        } else {
-            None
+        if !native || in_front {
+            return None;
+        }
+        let status = super::invoke_menu::live_menu_window_status(pid, wid);
+        let remote_panel = matches!(
+            status,
+            super::invoke_menu::MenuWindowStatus::Confirmed { is_sheet: true }
+        ) && crate::windows::panel_key_recipient(pid, wid).is_some();
+        match plan_menu_equivalent(native, in_front, status, remote_panel) {
+            MenuEquivalentPlan::FallThrough => None,
+            MenuEquivalentPlan::Lookup { blocked_by_sheet } => {
+                find(pid, &combo).map(|item| (item, combo, blocked_by_sheet))
+            }
         }
     })
     .await
     .ok()
     .flatten();
-    let Some((item, combo)) = menu_item else {
+    let Some((item, combo, blocked_by_sheet)) = menu_item else {
         return BackgroundMenuDispatch::FallThrough(None);
     };
+    if let Some((focused_sheet, main_window)) = blocked_by_sheet {
+        return BackgroundMenuDispatch::Handled(
+            super::invoke_menu::refuse_blocked_by_sheet(pid, wid, focused_sheet, main_window).await,
+        );
+    }
 
     // The menu command acts on the app's key window. Make the addressed window
     // key first, confirmed, or refuse: never act on another window (CUA-1767).
@@ -481,16 +551,24 @@ where
         false,
     )
     .await;
-    // Only LibreOffice's VCL takes a disabled item's shortcut as keys (#5306);
-    // target-safety refusals survive unchanged.
-    let vcl = menu_allows_key_fallback(&menu_result)
+    // LibreOffice's VCL (#5306) and focused attached sheets (#10054) can take
+    // a disabled item's shortcut as keys (e.g. a panel's own key equivalent);
+    // re-read live status so a sheet that closed during menu inspection fails
+    // closed. Target-safety refusals survive unchanged.
+    let fallback_to_keys = menu_allows_key_fallback(&menu_result)
         && tokio::task::spawn_blocking(move || {
-            crate::input::pointer_toolkit::detect(pid)
-                == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl)
+            let vcl = crate::input::pointer_toolkit::detect(pid)
+                == Some(crate::input::pointer_toolkit::PointerReadingToolkit::Vcl);
+            let status = if vcl {
+                super::invoke_menu::MenuWindowStatus::Other
+            } else {
+                super::invoke_menu::live_menu_window_status(pid, wid)
+            };
+            allows_disabled_menu_key_fallback(vcl, status)
         })
         .await
         .unwrap_or(false);
-    match menu_route_result(menu_result, vcl, focused.as_deref()) {
+    match menu_route_result(menu_result, fallback_to_keys, focused.as_deref()) {
         Some(result) => BackgroundMenuDispatch::Handled(result),
         None => BackgroundMenuDispatch::FallThrough(key_scope),
     }
@@ -552,6 +630,80 @@ mod tests {
             .with_structured(serde_json::json!({ "code": "window_not_key" }));
         assert!(menu_route_result(unbound, true, None).is_some());
         assert!(menu_route_result(ToolResult::text("done"), true, None).is_some());
+        let open_menu = ToolResult::error("refused").with_structured(serde_json::json!({
+            "code": "background_unavailable",
+            "menu_may_be_open": true,
+        }));
+        assert!(menu_route_result(open_menu, true, None).is_some());
+    }
+
+    #[test]
+    fn remote_panel_sheets_bypass_host_menu_and_in_process_sheets_fall_back_when_disabled() {
+        use super::super::invoke_menu::MenuWindowStatus;
+
+        let sheet = MenuWindowStatus::Confirmed { is_sheet: true };
+        let window = MenuWindowStatus::Confirmed { is_sheet: false };
+        let blocked = MenuWindowStatus::BlockedBySheet {
+            focused: 102,
+            main: 91,
+        };
+
+        // Focused remote Open/Save panel sheet skips the host app's menu bar
+        // so panel shortcuts like Cmd+Shift+G go straight to the panel service.
+        assert_eq!(
+            plan_menu_equivalent(true, false, sheet, true),
+            MenuEquivalentPlan::FallThrough
+        );
+        // Focused in-process sheet still checks the host menu bar first (so
+        // enabled Edit > Select All / Paste runs), then falls back to keys if
+        // the menu item is disabled.
+        assert_eq!(
+            plan_menu_equivalent(true, false, sheet, false),
+            MenuEquivalentPlan::Lookup {
+                blocked_by_sheet: None
+            }
+        );
+        assert!(allows_disabled_menu_key_fallback(false, sheet));
+        // Normal document windows never bypass the menu bar or fall back on a
+        // disabled item unless the app is LibreOffice VCL.
+        assert_eq!(
+            plan_menu_equivalent(true, false, window, false),
+            MenuEquivalentPlan::Lookup {
+                blocked_by_sheet: None
+            }
+        );
+        assert!(!allows_disabled_menu_key_fallback(false, window));
+        assert!(allows_disabled_menu_key_fallback(true, window));
+        // A modal-blocked parent document refuses matching menu shortcuts
+        // without bypassing to keys or falling back on disabled items.
+        assert_eq!(
+            plan_menu_equivalent(true, false, blocked, true),
+            MenuEquivalentPlan::Lookup {
+                blocked_by_sheet: Some((102, 91))
+            }
+        );
+        assert!(!allows_disabled_menu_key_fallback(false, blocked));
+        // Unrelated focused/main mismatch stays on the normal lookup path and
+        // does not fall back when disabled.
+        assert_eq!(
+            plan_menu_equivalent(true, false, MenuWindowStatus::Other, false),
+            MenuEquivalentPlan::Lookup {
+                blocked_by_sheet: None
+            }
+        );
+        assert!(!allows_disabled_menu_key_fallback(
+            false,
+            MenuWindowStatus::Other
+        ));
+        // Non-native or frontmost apps keep their existing key-event route.
+        assert_eq!(
+            plan_menu_equivalent(false, false, window, false),
+            MenuEquivalentPlan::FallThrough
+        );
+        assert_eq!(
+            plan_menu_equivalent(true, true, window, false),
+            MenuEquivalentPlan::FallThrough
+        );
     }
 
     #[test]

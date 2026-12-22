@@ -204,6 +204,13 @@ impl AxWindowId {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn nested_sheet(own: u32, enclosing: u32, root: u32) -> Self {
+        let mut id = Self::sheet(own, root);
+        id.enclosing_sheets[0] = enclosing;
+        id
+    }
+
     /// Whether a request addressed to `window_id` covers this window.
     pub fn is(self, window_id: u32) -> bool {
         self.own == window_id
@@ -225,6 +232,35 @@ pub(crate) unsafe fn owning_window_id(window: AXUIElementRef) -> Option<AxWindow
         MAX_SHEET_NESTING,
         role_of,
         parent_of,
+        |element| ax_get_window_id(element.as_ptr() as AXUIElementRef),
+    )
+}
+
+/// Like [`owning_window_id`], applying `timeout_seconds` to `window` and each
+/// freshly copied `AXParent` along the sheet chain so direct callers remain
+/// bounded without altering a process-wide timeout.
+///
+/// # Safety
+///
+/// `window` must be a valid `AXUIElementRef` for the duration of the call and
+/// owned exclusively by the caller (its messaging timeout is updated in place).
+pub(crate) unsafe fn owning_window_id_with_timeout(
+    window: AXUIElementRef,
+    timeout_seconds: f32,
+) -> Option<AxWindowId> {
+    let _ = super::bindings::AXUIElementSetMessagingTimeout(window, timeout_seconds);
+    resolve_owning_window(
+        RetainedElement::retain(window as usize),
+        MAX_SHEET_NESTING,
+        role_of,
+        |element| {
+            let parent = parent_of(element)?;
+            let _ = super::bindings::AXUIElementSetMessagingTimeout(
+                parent.as_ptr() as AXUIElementRef,
+                timeout_seconds,
+            );
+            Some(parent)
+        },
         |element| ax_get_window_id(element.as_ptr() as AXUIElementRef),
     )
 }

@@ -234,8 +234,8 @@ pub(crate) fn keyboard_routes(session: &LinuxSession) -> Vec<KeyboardRoute> {
     }
 }
 
-/// Pointer input at desktop-frame points (`scope: "desktop"`). Window-targeted
-/// pointer input still chooses its route in each tool.
+/// Desktop-frame entry points to the same dispatcher as window gestures.
+/// The returned transport is the sender that acknowledged this action.
 #[cfg(target_os = "linux")]
 pub(crate) trait LinuxPointer {
     /// `count` presses of `button` at `at`. Only X11 carries `modifiers`: the
@@ -247,7 +247,7 @@ pub(crate) trait LinuxPointer {
         count: usize,
         button: u8,
         modifiers: &[&str],
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<cua_driver_core::action_record::ActionTransport>;
     /// Wayland sends `ticks` wheel ticks, X11 `amount` wheel buttons.
     fn scroll_desktop(
         &self,
@@ -256,12 +256,12 @@ pub(crate) trait LinuxPointer {
         direction: &str,
         ticks: u32,
         amount: usize,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<cua_driver_core::action_record::ActionTransport>;
     fn drag_desktop(
         &self,
         space: &crate::layout::LayoutSnapshot,
         drag: DesktopDrag<'_>,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<cua_driver_core::action_record::ActionTransport>;
     fn move_cursor_desktop(
         &self,
         space: &crate::layout::LayoutSnapshot,
@@ -284,11 +284,9 @@ pub(crate) struct DesktopDrag<'a> {
 /// A desktop pointer route. The bodies are in `wayland/mod.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DesktopPointerRoute {
-    /// The nested cua-compositor's control socket, while `CUA_INJECT_SOCKET`
-    /// is set. Clicks and scrolls only; terminal.
+    /// Nested compositor control socket. A move needs the virtual pointer.
     Injected,
-    /// zwlr_virtual_pointer_v1. A compositor without it passes on to libei,
-    /// except under niri, which refuses.
+    /// Only an attested display advertising zwlr_virtual_pointer_manager_v1.
     VirtualPointer,
     /// libei through its EIS socket or the portal (`portal-input` builds).
     Libei,
@@ -298,19 +296,26 @@ pub(crate) enum DesktopPointerRoute {
 
 pub(crate) fn desktop_pointer_routes(session: &LinuxSession) -> Vec<DesktopPointerRoute> {
     use DesktopPointerRoute::*;
-    match session.native() {
-        None => vec![X11],
-        Some(_) if session.unproven().is_some() => vec![],
-        Some(Compositor::Injected) => vec![Injected, VirtualPointer],
-        Some(Compositor::Niri) => vec![VirtualPointer],
-        Some(_)
-            if cfg!(feature = "portal-input")
-                && session.endpoints.text("CUA_WAYLAND_NEST").is_none() =>
-        {
-            vec![VirtualPointer, Libei]
-        }
-        Some(_) => vec![VirtualPointer],
+    let Some(native) = session.native() else {
+        return vec![X11];
+    };
+    if session.unproven().is_some() {
+        return Vec::new();
     }
+    let mut routes = Vec::new();
+    if native == Compositor::Injected {
+        routes.push(Injected);
+    }
+    if session.supports("zwlr_virtual_pointer_manager_v1") {
+        routes.push(VirtualPointer);
+    }
+    if cfg!(feature = "portal-input")
+        && !matches!(native, Compositor::Injected | Compositor::Niri)
+        && session.endpoints.text("CUA_WAYLAND_NEST").is_none()
+    {
+        routes.push(Libei);
+    }
+    routes
 }
 
 /// The overlay routes for `desktop`, in the order they are tried. XWayland
@@ -345,7 +350,7 @@ pub(crate) struct LinuxRoutes {
     display_capture: Vec<DisplayRoute>,
     window_capture: Vec<WindowRoute>,
     pub(crate) keyboard: Vec<KeyboardRoute>,
-    desktop_pointer: Vec<DesktopPointerRoute>,
+    pub(crate) desktop_pointer: Vec<DesktopPointerRoute>,
     overlay: Vec<OverlayRoute>,
     cursor_readout: Vec<CursorReadoutRoute>,
 }
@@ -374,55 +379,6 @@ impl LinuxCapture for LinuxRoutes {
         preview: Option<u32>,
     ) -> anyhow::Result<WindowFrame> {
         request.run(&self.window_capture, preview)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl LinuxPointer for LinuxRoutes {
-    fn click_desktop(
-        &self,
-        space: &crate::layout::LayoutSnapshot,
-        at: (i32, i32),
-        count: usize,
-        button: u8,
-        modifiers: &[&str],
-    ) -> anyhow::Result<()> {
-        first_route("desktop pointer", &self.desktop_pointer, |route| {
-            route.click(space, at, count, button, modifiers)
-        })
-    }
-
-    fn scroll_desktop(
-        &self,
-        space: &crate::layout::LayoutSnapshot,
-        at: (i32, i32),
-        direction: &str,
-        ticks: u32,
-        amount: usize,
-    ) -> anyhow::Result<()> {
-        first_route("desktop pointer", &self.desktop_pointer, |route| {
-            route.scroll(space, at, direction, ticks, amount)
-        })
-    }
-
-    fn drag_desktop(
-        &self,
-        space: &crate::layout::LayoutSnapshot,
-        drag: DesktopDrag<'_>,
-    ) -> anyhow::Result<()> {
-        first_route("desktop pointer", &self.desktop_pointer, |route| {
-            route.drag(space, drag)
-        })
-    }
-
-    fn move_cursor_desktop(
-        &self,
-        space: &crate::layout::LayoutSnapshot,
-        at: (i32, i32),
-    ) -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
-        first_route("desktop pointer", &self.desktop_pointer, |route| {
-            route.move_cursor(space, at)
-        })
     }
 }
 
@@ -509,6 +465,22 @@ mod tests {
                 r.desktop_pointer.contains(&DesktopPointerRoute::Libei),
                 cfg!(feature = "portal-input") && !matches!(compositor, Injected | Niri)
             );
+            assert!(!r
+                .desktop_pointer
+                .contains(&DesktopPointerRoute::VirtualPointer));
+            session
+                .protocols
+                .insert("zwlr_virtual_pointer_manager_v1".into());
+            let with_pointer = LinuxRoutes::new(&session);
+            assert!(with_pointer
+                .desktop_pointer
+                .contains(&DesktopPointerRoute::VirtualPointer));
+            if compositor == Niri {
+                assert_eq!(
+                    with_pointer.desktop_pointer,
+                    [DesktopPointerRoute::VirtualPointer]
+                );
+            }
             session.attestation = crate::session::Attestation::Unproven {
                 claimed: Some(compositor),
                 reason: "bad peer",

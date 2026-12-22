@@ -19,11 +19,12 @@ use super::impl_::{
     input_error_result, invalid_pointer_arguments, is_webkitgtk_embedder, keyboard_window_center,
     named_session_cursor_key, plugin_action, plugin_refusal, prove_token_element,
     resolve_cursor_key, resolve_element_local_coords, reveal_pointer_action_for, screenshot_scale,
-    spawn_blocking_bounded, stale_observed_element, synthetic_pointer_is_dropped,
-    unavailable_chromium_background, unavailable_synthetic_pointer_background,
-    unavailable_wayland_focused_input_background, unavailable_webkit_background,
-    window_local_to_screen, window_screen_center, ToolState,
+    spawn_blocking_bounded, stale_observed_element, unavailable_chromium_background,
+    unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
+    unavailable_webkit_background, window_local_to_screen, window_screen_center, ToolState,
 };
+use crate::interaction::sent;
+use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 
 /// Wheel detents for a compositor scroll: one per line. On niri a page is
 /// the detent approximation the Hyprland route documents; other compositors
@@ -282,8 +283,6 @@ impl Tool for ScrollTool {
                 crate::session::native_is(crate::session::Compositor::Niri),
             );
             let display = direction.clone();
-            let wayland = crate::session::is_wayland();
-            let path = if wayland { "wayland_desktop" } else { "xtest" };
             let space = match desktop_input_space().await {
                 Ok(space) => space,
                 Err(error) => return ToolResult::error(error.to_string()),
@@ -314,14 +313,14 @@ impl Tool for ScrollTool {
             )
             .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!("Scrolled desktop {display} × {amount}."))
-                    .with_structured(
-                        json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
-                    ),
-                Ok(Err(error)) if crate::input::foreground::error_code(&error).is_some() => {
-                    input_error_result(error)
-                }
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
+                Ok(Ok(sender)) => sent(
+                    "scroll",
+                    &args,
+                    sender,
+                    ActualDelivery::NotApplicable,
+                    format!("Scrolled desktop {display} × {amount}."),
+                ),
+                Ok(Err(error)) => input_error_result(error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
@@ -570,15 +569,14 @@ impl Tool for ScrollTool {
             })
             .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Scrolled {direction} {amount} ticks (focus-free via cua-compositor)."
-                ))
-                .with_structured(json!({
-                    "verified": false,
-                    "delivery_mode": if delivery.is_foreground() { "foreground" } else { "background" },
-                    "route": "cua_compositor_inject"
-                })),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
+                Ok(Ok(())) => sent(
+                    "scroll",
+                    &args,
+                    ActionTransport::LinuxCuaCompositorInject,
+                    ActualDelivery::Background,
+                    format!("Scrolled {direction} {amount} ticks."),
+                ),
+                Ok(Err(error)) => input_error_result(error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
@@ -634,11 +632,14 @@ impl Tool for ScrollTool {
                 })
                 .await;
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Scrolled {direction} {ticks} ticks (delivery_mode=foreground)."
-                ))
-                .with_structured(json!({ "verified": false, "delivery_mode": "foreground" })),
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
+                Ok(Ok(sender)) => sent(
+                    "scroll",
+                    &args,
+                    sender,
+                    ActualDelivery::Foreground,
+                    format!("Scrolled {direction} {ticks} ticks (delivery_mode=foreground)."),
+                ),
+                Ok(Err(error)) => input_error_result(error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
@@ -693,94 +694,59 @@ impl Tool for ScrollTool {
             _ => 5,
         };
         let cursor_id_for_task = cursor_id.clone();
-        let direction_for_wayland = direction.clone();
-        let amount_u32 = amount as u32;
-        let result = spawn_blocking_bounded(
-            "scroll",
-            foreground_budget(amount_u32 as usize),
-            move || -> anyhow::Result<()> {
-                if plan.is_native() {
-                    return plan.foreground(pid, xid, || {
-                        crate::wayland::scroll(xid, &direction_for_wayland, amount_u32)
-                    });
-                }
-                // foreground: activate the window, then scroll, then restore — for
-                // surfaces that only route wheel events to the active window.
-                let x11_scroll = || -> anyhow::Result<()> {
-                    // X11: synthetic Button4-7 XSendEvents are dropped by XInput2
-                    // toolkits (GTK never scrolls). On a real Xorg host, drive a real
-                    // wheel detent through the MPX uinput pointer over the window's
-                    // center — libinput turns it into the XI2 smooth-scroll GTK reads —
-                    // without stealing focus. Falls back to the legacy XSendEvent
-                    // Button4-7 path on Xvfb / unsupported servers.
-                    // Button → axis/sign: 4=up(+v) 5=down(-v) 6=left(-h) 7=right(+h).
-                    if crate::input::real_pointer_input_available() {
-                        let pointer_point = element_point
-                            .and_then(|(_, screen)| screen)
-                            .map(|(x, y)| (x as i32, y as i32))
-                            .or_else(|| window_screen_center(xid).ok());
-                        if let Some((cx, cy)) = pointer_point {
-                            let horizontal = matches!(button, 6 | 7);
-                            let ticks = match button {
-                                4 | 7 => amount as i32,
-                                _ => -(amount as i32), // 5 (down) and 6 (left)
-                            };
-                            match crate::input::send_virtual_pointer_scroll(
-                                &cursor_id_for_task,
-                                &crate::input::VirtualPointerScroll {
-                                    target_window: xid,
-                                    x: cx,
-                                    y: cy,
-                                    horizontal,
-                                    ticks,
-                                },
-                            ) {
-                                Ok(()) => return Ok(()),
-                                Err(error) if crate::input::is_uinput_unavailable(&error) => {
-                                    return Err(error)
-                                }
-                                // GTK, Qt and VCL drop the synthetic Button4-7
-                                // fallback: report the failed wheel instead of
-                                // a scroll that moved nothing (#7369).
-                                Err(error) if synthetic_pointer_is_dropped(pid) => {
-                                    return Err(error.context(
-                                        "the agent pointer's wheel was not delivered, and this \
-                                         app drops synthetic wheel events",
-                                    ))
-                                }
-                                Err(e) => tracing::warn!("MPX scroll fell back to XSendEvent: {e}"),
-                            }
-                        }
-                    }
-                    let (local_x, local_y) =
-                        element_point.map(|(local, _)| local).unwrap_or((0.0, 0.0));
-                    crate::input::send_click(xid, local_x as i32, local_y as i32, amount, button)
-                };
-                if delivery.is_foreground() {
-                    let point = element_point
+        let result = spawn_blocking_bounded("scroll", foreground_budget(amount), move || {
+            let x11_scroll = || -> anyhow::Result<ActionTransport> {
+                if crate::input::real_pointer_input_available() {
+                    let pointer_point = element_point
                         .and_then(|(_, screen)| screen)
-                        .or_else(|| {
-                            window_screen_center(xid)
-                                .ok()
-                                .map(|(x, y)| (x as f64, y as f64))
-                        })
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("could not resolve foreground scroll point")
-                        })?;
-                    plan.x11(xid, crate::input::ForegroundOptions::pointer(), || {
-                        crate::input::send_click_xtest_desktop(
-                            point.0 as i32,
-                            point.1 as i32,
-                            button,
-                            amount,
-                        )
-                    })
-                    .map(|(value, _report)| value)
-                } else {
-                    crate::input::focus_guard::guarded(Some(pid), x11_scroll).map(|((), _)| ())
+                        .map(|(x, y)| (x as i32, y as i32))
+                        .or_else(|| window_screen_center(xid).ok());
+                    if let Some((cx, cy)) = pointer_point {
+                        let horizontal = matches!(button, 6 | 7);
+                        let ticks = match button {
+                            4 | 7 => amount as i32,
+                            _ => -(amount as i32), // 5 (down) and 6 (left)
+                        };
+                        crate::input::send_virtual_pointer_scroll(
+                            &cursor_id_for_task,
+                            &crate::input::VirtualPointerScroll {
+                                target_window: xid,
+                                x: cx,
+                                y: cy,
+                                horizontal,
+                                ticks,
+                            },
+                        )?;
+                        return Ok(ActionTransport::LinuxX11MpxUinput);
+                    }
                 }
-            },
-        )
+                let (local_x, local_y) =
+                    element_point.map(|(local, _)| local).unwrap_or((0.0, 0.0));
+                crate::input::send_click(xid, local_x as i32, local_y as i32, amount, button)
+                    .map(|()| ActionTransport::LinuxXSendEvent)
+            };
+            if delivery.is_foreground() {
+                let point = element_point
+                    .and_then(|(_, screen)| screen)
+                    .or_else(|| {
+                        window_screen_center(xid)
+                            .ok()
+                            .map(|(x, y)| (x as f64, y as f64))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("could not resolve foreground scroll point"))?;
+                plan.x11(xid, crate::input::ForegroundOptions::pointer(), || {
+                    crate::input::send_click_xtest_desktop(
+                        point.0 as i32,
+                        point.1 as i32,
+                        button,
+                        amount,
+                    )
+                })
+                .map(|((), _report)| ActionTransport::LinuxXTest)
+            } else {
+                crate::input::focus_guard::guarded(Some(pid), x11_scroll).map(|(sender, _)| sender)
+            }
+        })
         .await;
         let mode_label = if delivery.is_foreground() {
             "foreground"
@@ -788,15 +754,7 @@ impl Tool for ScrollTool {
             "background"
         };
         match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "Sent {amount} wheel detent(s) {direction} (delivery_mode={mode_label}); the \
-                 scroll position is not verified, so confirm it from fresh state."
-            ))
-            .with_structured(json!({
-                "verified": false,
-                "effect": "unverifiable",
-                "delivery_mode": mode_label,
-            })),
+            Ok(Ok(sender))=>sent("scroll",&args,sender,plan.actual(),format!("Sent {amount} wheel detent(s) {direction} (delivery_mode={mode_label}). Check the scroll position in fresh state.")),
             Ok(Err(e)) => input_error_result(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }

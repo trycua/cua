@@ -381,6 +381,7 @@ fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
                 1,
                 1,
             )
+            .map(drop)
         } else {
             crate::input::send_click_xtest_desktop(center_x, center_y, 1, 1)
         }

@@ -123,7 +123,11 @@ impl Owner for Pointers {
         let mut sess = open_vptr_session(None)?;
         let (w, h) = (sess.output_w, sess.output_h);
         let (px, py) = sess.abs(at.xy().0, at.xy().1);
-        let mut gate = super::pointer_gate(Some(window_id), None, &sess, &[at])?;
+        anyhow::ensure!(
+            at.window_id() == Some(window_id),
+            "geometry_changed: held pointer target changed"
+        );
+        let mut gate = super::pointer_gate(&sess, &[at])?;
         let btn = evdev_pointer_button(button);
         sess.motion(px, py)?;
         // A press whose round trip fails is released when `sess` drops.

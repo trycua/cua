@@ -1385,14 +1385,22 @@ pub(crate) fn atspi_outcome_unknown(
     delivery: crate::input::delivery::DeliveryMode,
     detail: Option<String>,
 ) -> ToolResult {
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionExecutionRecord, ActualDelivery, RequestedDelivery,
-    };
+    use cua_driver_core::action_record::RequestedDelivery;
     let requested = if delivery.is_foreground() {
         RequestedDelivery::Foreground
     } else {
         RequestedDelivery::Background
     };
+    dispatch_unknown(summary, transport, requested, detail)
+}
+
+fn dispatch_unknown(
+    summary: String,
+    transport: cua_driver_core::action_record::ActionTransport,
+    requested: cua_driver_core::action_record::RequestedDelivery,
+    detail: Option<String>,
+) -> ToolResult {
+    use cua_driver_core::action_record::{ActionEffect, ActionExecutionRecord, ActualDelivery};
     let mut record =
         ActionExecutionRecord::builder(ActionEffect::Unverifiable, transport, requested)
             .actual_delivery(ActualDelivery::Unknown);
@@ -1465,6 +1473,9 @@ pub(crate) fn with_cleanup_warning(mut result: ToolResult, warning: Option<Strin
 /// foreground `code` (`foreground_unavailable` / `foreground_timeout`) when the
 /// message carries one so the caller can branch instead of parsing prose.
 pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
+    if let Some(sent) = e.downcast_ref::<crate::interaction::DeliveryUnknown>() {
+        return dispatch_unknown(e.to_string(), sent.0, sent.2, Some(e.to_string()));
+    }
     let text = e.to_string();
     if crate::input::is_uinput_unavailable(&e) {
         // The focus-free real-input route exists but this process cannot open
@@ -2881,6 +2892,16 @@ pub(crate) enum PointerRoute {
 }
 
 impl PointerRoute {
+    pub(crate) fn transport(&self) -> cua_driver_core::action_record::ActionTransport {
+        use cua_driver_core::action_record::ActionTransport::*;
+        match self {
+            Self::Mpx(_) => LinuxX11MpxUinput,
+            Self::Atspi(_) => LinuxAtSpiAction,
+            Self::Synthetic => LinuxXSendEvent,
+            Self::Foreground { .. } => LinuxXTest,
+        }
+    }
+
     pub(crate) fn path(&self) -> &'static str {
         match self {
             Self::Mpx(_) => crate::input::MPX_POINTER_PATH,
@@ -3254,7 +3275,7 @@ pub(crate) fn x11_pixel_click_no_focus_steal(
                     }
                     .into());
                 }
-                Err(e) => tracing::warn!("MPX click fell back to XSendEvent: {e:#}"),
+                Err(error) => return Err(error),
             }
         }
     }

@@ -25,6 +25,8 @@ use super::impl_::{
     unavailable_webkit_background, window_local_to_screen, CoordinateContext, PointerRoute,
     ToolState,
 };
+use crate::interaction::{recorded, sent};
+use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
 
 fn coordinate_drag_context(
     native_refusal: Option<ToolResult>,
@@ -257,7 +259,6 @@ impl Tool for DragTool {
                     return refusal;
                 }
             }
-            let path = if wayland { "wayland_desktop" } else { "xtest" };
             let space = match desktop_input_space().await {
                 Ok(space) => space,
                 Err(error) => return ToolResult::error(error.to_string()),
@@ -295,19 +296,20 @@ impl Tool for DragTool {
                 steps,
             );
             let (result, ()) = tokio::join!(result, visual_drag);
-            if matches!(&result, Ok(Ok(()))) {
+            if matches!(&result, Ok(Ok(_))) {
                 self.state
                     .cursor_registry
                     .update_position(&cursor_id, overlay_to.0, overlay_to.1);
             }
             return match result {
-                Ok(Ok(())) => ToolResult::text("Dragged on the desktop.").with_structured(
-                    json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
+                Ok(Ok(sender)) => sent(
+                    "drag",
+                    &args,
+                    sender,
+                    ActualDelivery::NotApplicable,
+                    "Dragged on the desktop.",
                 ),
-                Ok(Err(error)) if crate::input::foreground::error_code(&error).is_some() => {
-                    input_error_result(error)
-                }
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
+                Ok(Err(error)) => input_error_result(error),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
@@ -559,17 +561,11 @@ impl Tool for DragTool {
                             (to_x, to_y),
                             steps,
                             button as u32,
-                        );
+                        )
+                        .map(|()| ActionTransport::LinuxCuaCompositorInject);
                     }
                     plan.foreground(pid, xid, || {
-                        crate::wayland::drag(
-                            xid,
-                            from_aimed,
-                            to_aimed,
-                            steps_u32,
-                            duration_ms,
-                            button,
-                        )
+                        crate::wayland::drag(from_aimed, to_aimed, steps_u32, duration_ms, button)
                     })
                 },
             );
@@ -583,7 +579,7 @@ impl Tool for DragTool {
                 steps,
             );
             let (drag_result, ()) = tokio::join!(drag_result, visual_drag);
-            if matches!(&drag_result, Ok(Ok(()))) {
+            if matches!(&drag_result, Ok(Ok(_))) {
                 self.state.cursor_registry.update_position(
                     &cursor_id,
                     f64::from(to_output_x),
@@ -591,11 +587,21 @@ impl Tool for DragTool {
                 );
             }
             return match drag_result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Posted drag ({button_str}) to pid {pid} \
+                Ok(Ok(sender)) => sent(
+                    "drag",
+                    &args,
+                    sender,
+                    if inject {
+                        ActualDelivery::Background
+                    } else {
+                        ActualDelivery::Foreground
+                    },
+                    format!(
+                        "Posted drag ({button_str}) to pid {pid} \
                      from ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) \
                      in {duration_ms}ms / {steps} steps."
-                )),
+                    ),
+                ),
                 Ok(Err(e)) => input_error_result(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
@@ -648,16 +654,17 @@ impl Tool for DragTool {
                     .update_position(&cursor_id, screen_to_x, screen_to_y);
             }
             return match drag_result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Dragged ({button_str}) to pid {pid} from ({from_x:.0}, {from_y:.0}) \
+                Ok(Ok(())) => sent(
+                    "drag",
+                    &args,
+                    ActionTransport::LinuxXTest,
+                    ActualDelivery::Foreground,
+                    format!(
+                        "Dragged ({button_str}) to pid {pid} from ({from_x:.0}, {from_y:.0}) \
                      to ({to_x:.0}, {to_y:.0}) in {duration_ms}ms / {steps} steps \
                      (delivery_mode=foreground)."
-                ))
-                .with_structured(json!({
-                    "path": "x11_xtest_fg",
-                    "verified": false,
-                    "delivery_mode": "foreground"
-                })),
+                    ),
+                ),
                 Ok(Err(e)) => input_error_result(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
@@ -728,13 +735,19 @@ impl Tool for DragTool {
             return match drag_result {
                 Ok(Ok(effect)) => {
                     let route = PointerRoute::Mpx(effect);
-                    ToolResult::text(format!(
-                        "Dragged ({button_str}) pid {pid} from ({from_x:.0}, {from_y:.0}) to \
+                    recorded(
+                        ToolResult::text(format!(
+                            "Dragged ({button_str}) pid {pid} from ({from_x:.0}, {from_y:.0}) to \
                          ({to_x:.0}, {to_y:.0}) in {duration_ms}ms / {steps} steps with a real \
                          held pointer gesture {}",
-                        route.text_suffix("background")
-                    ))
-                    .with_structured(route.structured("background"))
+                            route.text_suffix("background")
+                        ))
+                        .with_structured(route.structured("background")),
+                        "drag",
+                        &args,
+                        route.transport(),
+                        ActualDelivery::Background,
+                    )
                 }
                 Ok(Err(e)) => input_error_result(e),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -863,13 +876,19 @@ impl Tool for DragTool {
 
         let route = PointerRoute::Synthetic;
         match result {
-            Ok(()) => ToolResult::text(format!(
-                "Posted drag ({button_str}) to pid {pid} \
+            Ok(()) => recorded(
+                ToolResult::text(format!(
+                    "Posted drag ({button_str}) to pid {pid} \
                  from ({from_x:.0}, {from_y:.0}) → ({to_x:.0}, {to_y:.0}) \
                  in {duration_ms}ms / {steps} steps {}",
-                route.text_suffix("background")
-            ))
-            .with_structured(route.structured("background")),
+                    route.text_suffix("background")
+                ))
+                .with_structured(route.structured("background")),
+                "drag",
+                &args,
+                route.transport(),
+                ActualDelivery::Background,
+            ),
             Err(e) => input_error_result(e),
         }
     }

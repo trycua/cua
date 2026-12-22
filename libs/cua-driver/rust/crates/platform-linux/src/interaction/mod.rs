@@ -19,7 +19,9 @@ use crate::session::Compositor;
 pub mod facts;
 pub mod policy;
 
-use cua_driver_core::action_record::{ActionExecutionRecord, ActionTransport, ActualDelivery};
+use cua_driver_core::action_record::{
+    ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
+};
 use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
 
@@ -199,6 +201,13 @@ impl Admitted {
         }
     }
 
+    pub(crate) fn actual(self) -> ActualDelivery {
+        if self.delivery().is_foreground() {
+            ActualDelivery::Foreground
+        } else {
+            ActualDelivery::Background
+        }
+    }
     pub(crate) fn is_native(self) -> bool {
         !matches!(
             self.route,
@@ -300,7 +309,7 @@ pub(crate) enum Dispatched<T> {
 }
 
 #[derive(Debug)]
-pub(crate) struct DeliveryUnknown(pub ActionTransport, String);
+pub(crate) struct DeliveryUnknown(pub ActionTransport, String, pub RequestedDelivery);
 
 impl std::fmt::Display for DeliveryUnknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -330,14 +339,41 @@ impl<'a, T> Prepared<'a, T> {
 
 impl<T> Dispatched<T> {
     pub(crate) fn finish(self) -> Result<(ActionTransport, T)> {
+        self.finish_for(RequestedDelivery::Foreground)
+    }
+    pub(crate) fn finish_for(self, request: RequestedDelivery) -> Result<(ActionTransport, T)> {
         match self {
             Self::Sent(transport, value) => Ok((transport, value)),
             Self::Unknown(transport, error) => {
                 let detail = error.to_string();
-                Err(error.context(DeliveryUnknown(transport, detail)))
+                Err(error.context(DeliveryUnknown(transport, detail, request)))
             }
         }
     }
+}
+
+/// Publish sender evidence even for gestures without a visual readback.
+pub(crate) fn sent(
+    tool: &str,
+    args: &Value,
+    transport: ActionTransport,
+    delivery: ActualDelivery,
+    summary: impl Into<String>,
+) -> ToolResult {
+    let mut value = serde_json::json!({"verified":false, "effect":"unverifiable"});
+    match delivery {
+        ActualDelivery::NotApplicable => value["scope"] = "desktop".into(),
+        ActualDelivery::Foreground => value["delivery_mode"] = "foreground".into(),
+        ActualDelivery::Background => value["delivery_mode"] = "background".into(),
+        ActualDelivery::Unknown => {}
+    }
+    recorded(
+        ToolResult::text(summary.into()).with_structured(value),
+        tool,
+        args,
+        transport,
+        delivery,
+    )
 }
 
 pub(crate) fn recorded(

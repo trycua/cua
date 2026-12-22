@@ -98,7 +98,7 @@ const BTN_LEFT: u32 = 0x110;
 
 use crate::routes::{
     CursorReadout, CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, DisplayRoute,
-    KeyboardRoute, Outcome, WindowRoute,
+    KeyboardRoute, LinuxPointer, LinuxRoutes, Outcome, WindowRoute,
 };
 use crate::x11::WindowInfo;
 
@@ -1428,70 +1428,6 @@ fn portal_route(portal: impl FnOnce() -> anyhow::Result<Option<Vec<u8>>>) -> Out
 
 // ── Input session helper ─────────────────────────────────────────────────────
 
-/// Sentinel substring carried by the `open_vptr_session` error when the
-/// compositor exposes no `zwlr_virtual_pointer_manager_v1` (KWin/Plasma,
-/// Mutter/GNOME). The input dispatch matches on this to decide whether the
-/// libei/portal fallback ([`libei`]) can recover the call. Kept as a string
-/// marker (rather than a typed error) so the existing `anyhow::Result`
-/// signatures of every input fn are unchanged. See #1982.
-pub const NO_VPTR_MARKER: &str = "no-zwlr-virtual-pointer";
-
-/// True when `err` is the "compositor has no wlroots virtual-pointer" failure
-/// from [`open_vptr_session`] — i.e. the point where a non-wlroots compositor
-/// needs the libei fallback rather than a hard error.
-fn is_no_vptr(err: &anyhow::Error) -> bool {
-    err.to_string().contains(NO_VPTR_MARKER)
-}
-
-/// Run the wlroots virtual-pointer closure `f`; if it fails specifically
-/// because the compositor exposes no `zwlr_virtual_pointer_manager_v1` and this
-/// binary carries the `portal-input` feature, run the libei `fallback` instead.
-/// Any other wlroots error (and the no-vptr error in a build without the
-/// feature) propagates unchanged. This is the single seam through which #1982's
-/// KDE/GNOME input recovery flows.
-fn with_libei_fallback<T>(
-    f: impl FnOnce() -> anyhow::Result<T>,
-    fallback: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    libei_recovery(
-        crate::session::native_is(crate::session::Compositor::Niri),
-        f,
-        fallback,
-    )
-}
-
-/// [`with_libei_fallback`] for a session known to be (or not be) niri.
-/// libei finds its own EIS socket or portal, which nothing ties to the
-/// attested niri, so under niri the failure is refused instead.
-fn libei_recovery<T>(
-    on_niri: bool,
-    f: impl FnOnce() -> anyhow::Result<T>,
-    fallback: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    match virtual_pointer_outcome(on_niri, f()) {
-        Outcome::Done(value) => Ok(value),
-        Outcome::Refused(error) => Err(error),
-        Outcome::NotApplicable => fallback(),
-    }
-}
-
-/// A virtual-pointer result as a route outcome: a compositor without the
-/// virtual pointer passes on to libei in a `portal-input` build, and is
-/// refused under niri or without the feature.
-fn virtual_pointer_outcome<T>(on_niri: bool, result: anyhow::Result<T>) -> Outcome<T> {
-    match result {
-        Err(e) if on_niri && is_no_vptr(&e) => Outcome::Refused(niri_refuses_libei(e.to_string())),
-        #[cfg(feature = "portal-input")]
-        Err(e) if is_no_vptr(&e) => {
-            tracing::info!(
-                "wlroots virtual-pointer unavailable ({e}); falling back to libei/portal"
-            );
-            Outcome::NotApplicable
-        }
-        result => result.into(),
-    }
-}
-
 /// Live virtual-pointer session: connection + queue + the bound objects every
 /// pointer op (click, scroll, drag) needs. Returned by [`open_vptr_session`].
 pub struct VptrSession {
@@ -1698,39 +1634,8 @@ fn open_vptr_session(snapshot: Option<&LayoutSnapshot>) -> anyhow::Result<VptrSe
         sync_by(&conn, &mut queue, &mut state, deadline)?;
     }
 
-    // Evaluate the virtual-pointer / NO_VPTR_MARKER path FIRST: on compositors
-    // that expose neither zwlr_virtual_pointer nor zwlr_foreign_toplevel
-    // (KWin/Plasma, Mutter/GNOME) we must surface the marker so
-    // `with_libei_fallback` re-routes through libei/portal. Requiring
-    // foreign-toplevel up front would mask the marker and leave the libei
-    // fallback dead. See #1982.
-    // KWin's input gate sees only libei input, so the virtual pointer stands
-    // down while one is armed.
-    let vptr_manager = state.vptr_manager.clone().filter(|_| !kwin_gate::armed());
-    let mgr = vptr_manager.ok_or_else(|| {
-        if PORTAL_INPUT_ENABLED {
-            // The caller (via `with_libei_fallback`) recognises NO_VPTR_MARKER
-            // and re-routes the op through the libei/portal backend, which DOES
-            // reach KWin/Plasma and Mutter/GNOME. Keep the marker in the text.
-            anyhow::anyhow!(
-                "compositor does not expose zwlr_virtual_pointer_manager_v1 \
-                 ({NO_VPTR_MARKER})"
-            )
-        } else {
-            // KWin/Plasma and Mutter/GNOME don't implement zwlr_virtual_pointer,
-            // and this build has no libei/portal fallback — so input has no
-            // backend at all rather than silently no-op'ing. The marker still
-            // lets the dispatch layer classify the failure uniformly. See #1982.
-            anyhow::anyhow!(
-                "no input backend for this compositor ({NO_VPTR_MARKER}): it \
-                 exposes no zwlr_virtual_pointer_manager_v1 and this build was \
-                 compiled without libei/portal support (#1982). Use the \
-                 portal-enabled Linux build for input on KDE Plasma / GNOME, or \
-                 a wlroots compositor (sway, labwc, hyprland)."
-            )
-        }
-    })?;
-
+    let mgr = state.vptr_manager.clone().filter(|_|!kwin_gate::armed())
+        .ok_or_else(||anyhow::anyhow!("foreground_unavailable: virtual pointer is no longer available on the attested display"))?;
     let seat = state.seats.selected().ok_or_else(|| {
         anyhow::anyhow!("compositor exposed no wl_seat for virtual-pointer input")
     })?;
@@ -1769,20 +1674,6 @@ pub(crate) fn refuse_kwin_input(window_id: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Run `body`, the input for `window`, with KWin's input gate armed for it
-/// when it is a KWin handle: then the input reaches that window or nothing.
-fn kwin_bound<T>(
-    window: Option<u64>,
-    body: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    match window {
-        Some(window_id) if kwin_capture::knows_window(window_id) => {
-            kwin_gate::gated(window_id, body)
-        }
-        _ => body(),
-    }
-}
-
 pub(crate) fn activate_injected(
     permit: &crate::interaction::ForegroundPermit,
     pid: u32,
@@ -1817,22 +1708,15 @@ fn event_time_ms() -> u32 {
         .clamp(1, u32::MAX as u128) as u32
 }
 
-/// Called inside a foreground transaction. An EIS ticket revalidates
-/// focus and geometry after any readiness wait.
-#[cfg(feature = "portal-input")]
-pub(crate) fn click_focused(at: Aimed, count: u32, button: u8) -> anyhow::Result<()> {
-    with_libei_fallback(
-        || click_vptr(None, at, count, button, None),
-        || {
-            libei_wait_pointer_ready()?;
-            libei_click(at, count, button)
-        },
-    )
-}
-
-#[cfg(not(feature = "portal-input"))]
-pub(crate) fn click_focused(at: Aimed, count: u32, button: u8) -> anyhow::Result<()> {
-    click_vptr(None, at, count, button, None)
+/// The transaction already owns focus. EIS revalidates the aim after consent.
+pub(crate) fn click_focused(at: Aimed, count: u32, button: u8) -> anyhow::Result<ActionTransport> {
+    Pointer::Click {
+        at,
+        count,
+        button,
+        modifiers: &[],
+    }
+    .dispatch(&crate::routes::routes(), None)
 }
 
 /// The niri pointer space now, read on an attested connection, or `None`
@@ -1937,22 +1821,13 @@ impl PointerGate {
     }
 }
 
-fn pointer_gate(
-    window_id: Option<u64>,
-    desktop: Option<&LayoutSnapshot>,
-    sess: &VptrSession,
-    points: &[Aimed],
-) -> anyhow::Result<PointerGate> {
-    let id = if desktop.is_some() {
-        None
-    } else {
-        window_id.or_else(|| current_foreground_target().map(|(_, id)| id))
-    };
+fn pointer_gate(sess: &VptrSession, points: &[Aimed]) -> anyhow::Result<PointerGate> {
     let at = *points
         .first()
         .ok_or_else(|| anyhow::anyhow!("pointer input has no aim"))?;
+    let id = at.window_id();
     anyhow::ensure!(
-        at.window_id() == id && points.iter().all(|&p| at.same_target(p)),
+        points.iter().all(|&p| at.same_target(p)),
         "geometry_changed: pointer target or layout changed"
     );
     let space = (sess.origin_x, sess.origin_y, sess.output_w, sess.output_h);
@@ -1976,20 +1851,11 @@ fn pointer_gate(
     Ok(PointerGate { at, niri })
 }
 
-/// A click via the virtual pointer. Falls back to libei via
-/// [`with_libei_fallback`] when the compositor exposes no virtual-pointer.
-fn click_vptr(
-    window_id: Option<u64>,
-    at: Aimed,
-    count: u32,
-    button: u8,
-    desktop: Option<&LayoutSnapshot>,
-) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session(desktop)?;
+fn click_vptr(mut sess: VptrSession, at: Aimed, count: u32, button: u8) -> anyhow::Result<()> {
     crate::interaction::pause(std::time::Duration::from_millis(40));
     let (x, y) = at.xy();
     let (px, py) = sess.abs(x, y);
-    let mut gate = pointer_gate(window_id, desktop, &sess, &[at])?;
+    let mut gate = pointer_gate(&sess, &[at])?;
     let btn = evdev_pointer_button(button);
     sess.point_at(px, py)?;
     crate::interaction::pause(std::time::Duration::from_millis(15));
@@ -2016,14 +1882,6 @@ fn click_vptr(
     sess.finish()
 }
 
-/// Synthesize a vertical or horizontal scroll on the activated toplevel. Each
-/// tick emits an `axis_source(wheel)` + `axis_discrete(1)` pair through the
-/// virtual-pointer protocol, mirroring how a real wheel notch decomposes. The
-/// magnitude follows wl_pointer convention: ±10 (in wl_fixed = ×256) per tick.
-pub fn scroll(window_id: u64, direction: &str, amount: u32) -> anyhow::Result<()> {
-    scroll_at(window_id, None, direction, amount)
-}
-
 /// Only an exact, live key may establish a window's logical placement.
 pub fn window_geometry(window_id: u64) -> Option<(i32, i32, u32, u32)> {
     let record =
@@ -2040,7 +1898,7 @@ pub(crate) fn scroll_at(
     point: Option<Aimed>,
     direction: &str,
     amount: u32,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ActionTransport> {
     let at = match point {
         Some(p) => p,
         None => {
@@ -2053,30 +1911,25 @@ pub(crate) fn scroll_at(
             )?
         }
     };
-    let direction = direction.to_string();
-    kwin_bound(Some(window_id), || {
-        with_libei_fallback(
-            || scroll_vptr(Some(window_id), at, &direction, amount, None),
-            || {
-                libei_wait_scroll_ready()?;
-                libei_scroll(at, &direction, amount)
-            },
-        )
-    })
+    anyhow::ensure!(at.window_id() == Some(window_id), "scroll target changed");
+    Pointer::Scroll {
+        at,
+        direction,
+        ticks: amount,
+        amount: amount as usize,
+    }
+    .dispatch(&crate::routes::routes(), None)
 }
 
-/// wlroots virtual-pointer implementation of [`scroll`].
 fn scroll_vptr(
-    window_id: Option<u64>,
+    mut sess: VptrSession,
     at: Aimed,
     direction: &str,
     amount: u32,
-    desktop: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session(desktop)?;
     let (x, y) = at.xy();
     let (px, py) = sess.abs(x, y);
-    let mut gate = pointer_gate(window_id, desktop, &sess, &[at])?;
+    let mut gate = pointer_gate(&sess, &[at])?;
     sess.point_at(px, py)?;
     record_synth_cursor(x, y);
     crate::interaction::pause(std::time::Duration::from_millis(15));
@@ -2195,38 +2048,31 @@ fn x11_pointer_position() -> anyhow::Result<(i32, i32)> {
     Ok((reply.root_x as i32, reply.root_y as i32))
 }
 
-fn move_cursor_absolute_vptr(at: Aimed, desktop: &LayoutSnapshot) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session(Some(desktop))?;
+fn move_cursor_absolute_vptr(mut sess: VptrSession, at: Aimed) -> anyhow::Result<()> {
     let (x, y) = at.xy();
     let (px, py) = sess.abs(x, y);
-    pointer_gate(None, Some(desktop), &sess, &[at])?;
+    pointer_gate(&sess, &[at])?;
     sess.motion(px, py)?;
     record_synth_cursor(x, y);
     sess.finish()
 }
 
-/// Press-drag-release on a native Wayland toplevel. Emits one button press at
-/// `(from_x, from_y)`, then `steps` interpolated motion events along the
-/// straight segment to `(to_x, to_y)`, then a release. Coordinates are
-/// output-relative; window-local coords need the nested cua-compositor
-/// injection socket (`CUA_INJECT_SOCKET`).
 pub(crate) fn drag(
-    window_id: u64,
     from: Aimed,
     to: Aimed,
     steps: u32,
     duration_ms: u64,
     button: u8,
-) -> anyhow::Result<()> {
-    kwin_bound(Some(window_id), || {
-        with_libei_fallback(
-            || drag_vptr(Some(window_id), from, to, steps, button, None),
-            || {
-                libei_wait_pointer_ready()?;
-                libei_drag(from, to, steps, duration_ms, button)
-            },
-        )
-    })
+) -> anyhow::Result<ActionTransport> {
+    Pointer::Drag {
+        from,
+        to,
+        steps,
+        duration_ms,
+        button,
+        modifiers: &[],
+    }
+    .dispatch(&crate::routes::routes(), None)
 }
 
 /// The most intermediate motions a drag sends: the `steps` maximum the drag
@@ -2258,14 +2104,12 @@ fn drag_path(
 
 /// wlroots virtual-pointer implementation of [`drag`].
 fn drag_vptr(
-    window_id: Option<u64>,
+    mut sess: VptrSession,
     from: Aimed,
     to: Aimed,
     steps: u32,
     button: u8,
-    desktop: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session(desktop)?;
     crate::interaction::pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let btn = evdev_pointer_button(button);
@@ -2274,7 +2118,7 @@ fn drag_vptr(
     let ((from_x, from_y), (to_x, to_y)) = (from.xy(), to.xy());
     let (fx, fy) = clamp_xy(from_x, from_y);
     let (tx, ty) = clamp_xy(to_x, to_y);
-    let mut gate = pointer_gate(window_id, desktop, &sess, &[from, to])?;
+    let mut gate = pointer_gate(&sess, &[from, to])?;
     sess.motion(fx, fy)?;
     crate::interaction::pause(std::time::Duration::from_millis(15));
     gate.holds()?;
@@ -2298,87 +2142,278 @@ fn drag_vptr(
     sess.finish()
 }
 
-impl DesktopPointerRoute {
-    /// Click a desktop-frame point without selecting or activating a
-    /// toplevel: the Wayland peer of an XTest root-window click.
-    pub(crate) fn click(
+/// A desktop tool supplies a capture layout. A window tool supplies a
+/// foreground transaction and an aim bound to its exact owner and placement.
+#[derive(Clone, Copy)]
+enum Pointer<'a> {
+    Click {
+        at: Aimed,
+        count: u32,
+        button: u8,
+        modifiers: &'a [&'a str],
+    },
+    Scroll {
+        at: Aimed,
+        direction: &'a str,
+        ticks: u32,
+        amount: usize,
+    },
+    Drag {
+        from: Aimed,
+        to: Aimed,
+        steps: u32,
+        duration_ms: u64,
+        button: u8,
+        modifiers: &'a [&'a str],
+    },
+    Move(Aimed),
+}
+
+impl<'a> Pointer<'a> {
+    fn dispatch(
         self,
+        routes: &LinuxRoutes,
+        desktop: Option<&'a LayoutSnapshot>,
+    ) -> anyhow::Result<ActionTransport> {
+        let at = match self {
+            Self::Click { at, .. } | Self::Scroll { at, .. } | Self::Move(at) => at,
+            Self::Drag { from, to, .. } => {
+                anyhow::ensure!(
+                    from.same_target(to),
+                    "geometry_changed: drag endpoints are in different frames"
+                );
+                from
+            }
+        };
+        if desktop.is_none() {
+            let id = at
+                .window_id()
+                .ok_or_else(|| anyhow::anyhow!("window input requires a window aim"))?;
+            anyhow::ensure!(
+                current_foreground_target().is_some_and(|(_, target)| target == id),
+                "foreground_unavailable: pointer target is not held by this transaction"
+            );
+        }
+        let prepared = crate::routes::first_route("pointer", &routes.desktop_pointer, |route| {
+            self.prepare(route, desktop)
+        })?;
+        let requested = if desktop.is_some() {
+            cua_driver_core::action_record::RequestedDelivery::NotApplicable
+        } else {
+            cua_driver_core::action_record::RequestedDelivery::Foreground
+        };
+        let (transport, ()) = prepared.dispatch()?.finish_for(requested)?;
+        Ok(transport)
+    }
+
+    fn prepare(
+        self,
+        route: DesktopPointerRoute,
+        desktop: Option<&'a LayoutSnapshot>,
+    ) -> Outcome<Prepared<'a>> {
+        use ActionTransport::*;
+        use DesktopPointerRoute::*;
+        if matches!(route, Injected) && matches!(self, Self::Move(_))
+            || route == VirtualPointer && kwin_gate::armed()
+        {
+            return Outcome::NotApplicable;
+        }
+        let prepare = || -> anyhow::Result<Prepared<'a>> {
+            if let Self::Click { modifiers, .. } | Self::Drag { modifiers, .. } = self {
+                anyhow::ensure!(
+                    modifiers.is_empty() || route == X11,
+                    "pointer modifiers require X11"
+                );
+            }
+            Ok(match route {
+                Injected => {
+                    anyhow::ensure!(
+                        desktop.is_some() && is_inject_mode(),
+                        "desktop injection unavailable"
+                    );
+                    Prepared::new(LinuxCuaCompositorInject, move || match self {
+                        Self::Click {
+                            at, count, button, ..
+                        } => {
+                            let (x, y) = at.xy();
+                            let btn = evdev_button(u32::from(button));
+                            inject_send(&[format!("d {x} {y} {} {btn}", count.max(1))])
+                        }
+                        Self::Scroll {
+                            at,
+                            direction,
+                            ticks,
+                            ..
+                        } => {
+                            let (x, y) = at.xy();
+                            inject_scroll_desktop(x, y, direction, ticks)
+                        }
+                        Self::Drag {
+                            from,
+                            to,
+                            steps,
+                            duration_ms,
+                            button,
+                            ..
+                        } => inject_drag_desktop(
+                            from.xy(),
+                            to.xy(),
+                            steps,
+                            duration_ms,
+                            evdev_button(u32::from(button)),
+                        ),
+                        Self::Move(_) => unreachable!(),
+                    })
+                }
+                X11 => {
+                    anyhow::ensure!(desktop.is_some(), "XTest requires a desktop frame");
+                    Prepared::new(LinuxXTest, move || match self {
+                        Self::Click {
+                            at,
+                            count,
+                            button,
+                            modifiers,
+                        } => {
+                            let (x, y) = at.xy();
+                            crate::input::send_click_xtest_desktop_with_modifiers(
+                                x,
+                                y,
+                                button,
+                                count as usize,
+                                modifiers,
+                            )
+                        }
+                        Self::Scroll {
+                            at,
+                            direction,
+                            amount,
+                            ..
+                        } => {
+                            let (x, y) = at.xy();
+                            crate::input::send_scroll_xtest_desktop(x, y, direction, amount)
+                        }
+                        Self::Drag {
+                            from,
+                            to,
+                            button,
+                            duration_ms,
+                            steps,
+                            modifiers,
+                        } => {
+                            let ((x, y), (tx, ty)) = (from.xy(), to.xy());
+                            crate::input::send_drag_xtest_desktop_with_modifiers(
+                                x,
+                                y,
+                                tx,
+                                ty,
+                                button,
+                                duration_ms,
+                                steps as usize,
+                                modifiers,
+                            )
+                        }
+                        Self::Move(at) => {
+                            let (x, y) = at.xy();
+                            crate::input::send_move_xtest_desktop(x, y)
+                        }
+                    })
+                }
+                VirtualPointer => {
+                    let session = open_vptr_session(desktop)?;
+                    Prepared::new(LinuxWaylandVirtualPointer, move || match self {
+                        Self::Click {
+                            at, count, button, ..
+                        } => click_vptr(session, at, count, button),
+                        Self::Scroll {
+                            at,
+                            direction,
+                            ticks,
+                            ..
+                        } => scroll_vptr(session, at, direction, ticks),
+                        Self::Drag {
+                            from,
+                            to,
+                            steps,
+                            button,
+                            ..
+                        } => drag_vptr(session, from, to, steps, button),
+                        Self::Move(at) => move_cursor_absolute_vptr(session, at),
+                    })
+                }
+                #[cfg(feature = "portal-input")]
+                Libei => {
+                    if matches!(self, Self::Scroll { .. }) {
+                        libei::wait_scroll_ready()?;
+                    } else {
+                        libei::wait_pointer_ready()?;
+                    }
+                    Prepared::new(LinuxLibei, move || match self {
+                        Self::Click {
+                            at, count, button, ..
+                        } => libei_click(at, count, button),
+                        Self::Scroll {
+                            at,
+                            direction,
+                            ticks,
+                            ..
+                        } => libei_scroll(at, direction, ticks),
+                        Self::Drag {
+                            from,
+                            to,
+                            steps,
+                            duration_ms,
+                            button,
+                            ..
+                        } => libei_drag(from, to, steps, duration_ms, button),
+                        Self::Move(at) => libei_move_absolute(at),
+                    })
+                }
+                #[cfg(not(feature = "portal-input"))]
+                Libei => anyhow::bail!("native portal input is not compiled"),
+            })
+        };
+        prepare().into()
+    }
+}
+
+impl LinuxPointer for LinuxRoutes {
+    fn click_desktop(
+        &self,
         space: &LayoutSnapshot,
         (x, y): (i32, i32),
         count: usize,
         button: u8,
         modifiers: &[&str],
-    ) -> Outcome<()> {
-        match self {
-            DesktopPointerRoute::Injected => {
-                if !is_inject_mode() {
-                    return Outcome::NotApplicable;
-                }
-                let btn = evdev_button(button as u32);
-                inject_send(&[format!("d {x} {y} {} {btn}", (count as u32).max(1))]).into()
-            }
-            DesktopPointerRoute::VirtualPointer => {
-                let at = match Aimed::desktop(space, x, y) {
-                    Ok(point) => point,
-                    Err(error) => return Outcome::Refused(error),
-                };
-                let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
-                virtual_pointer_outcome(
-                    on_niri,
-                    click_vptr(None, at, count as u32, button, Some(space)),
-                )
-            }
-            DesktopPointerRoute::Libei => Aimed::desktop(space, x, y)
-                .and_then(|at| libei_click(at, count as u32, button))
-                .into(),
-            DesktopPointerRoute::X11 => crate::input::send_click_xtest_desktop_with_modifiers(
-                x, y, button, count, modifiers,
-            )
-            .into(),
+    ) -> anyhow::Result<ActionTransport> {
+        Pointer::Click {
+            at: Aimed::desktop(space, x, y)?,
+            count: count.try_into()?,
+            button,
+            modifiers,
         }
+        .dispatch(self, Some(space))
     }
-
-    /// Scroll at a desktop-frame point without activating a named toplevel.
-    pub(crate) fn scroll(
-        self,
+    fn scroll_desktop(
+        &self,
         space: &LayoutSnapshot,
         (x, y): (i32, i32),
         direction: &str,
         ticks: u32,
         amount: usize,
-    ) -> Outcome<()> {
-        match self {
-            DesktopPointerRoute::Injected => {
-                if !is_inject_mode() {
-                    return Outcome::NotApplicable;
-                }
-                inject_scroll_desktop(x, y, direction, ticks).into()
-            }
-            DesktopPointerRoute::VirtualPointer => {
-                let at = match Aimed::desktop(space, x, y) {
-                    Ok(point) => point,
-                    Err(error) => return Outcome::Refused(error),
-                };
-                let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
-                virtual_pointer_outcome(
-                    on_niri,
-                    scroll_vptr(None, at, direction, ticks, Some(space)),
-                )
-            }
-            DesktopPointerRoute::Libei => Aimed::desktop(space, x, y)
-                .and_then(|at| {
-                    libei_wait_scroll_ready()?;
-                    libei_scroll(at, direction, ticks)
-                })
-                .into(),
-            DesktopPointerRoute::X11 => {
-                crate::input::send_scroll_xtest_desktop(x, y, direction, amount).into()
-            }
+    ) -> anyhow::Result<ActionTransport> {
+        Pointer::Scroll {
+            at: Aimed::desktop(space, x, y)?,
+            direction,
+            ticks,
+            amount,
         }
+        .dispatch(self, Some(space))
     }
-
-    /// Drag through desktop-frame points without activating a named toplevel.
-    pub(crate) fn drag(self, space: &LayoutSnapshot, drag: DesktopDrag<'_>) -> Outcome<()> {
+    fn drag_desktop(
+        &self,
+        space: &LayoutSnapshot,
+        drag: DesktopDrag<'_>,
+    ) -> anyhow::Result<ActionTransport> {
         let DesktopDrag {
             from,
             to,
@@ -2387,86 +2422,22 @@ impl DesktopPointerRoute {
             button,
             modifiers,
         } = drag;
-        let layout = || -> anyhow::Result<_> {
-            Ok((
-                Aimed::desktop(space, from.0, from.1)?,
-                Aimed::desktop(space, to.0, to.1)?,
-            ))
-        };
-        match self {
-            DesktopPointerRoute::Injected => {
-                if !is_inject_mode() {
-                    return Outcome::NotApplicable;
-                }
-                inject_drag_desktop(
-                    from,
-                    to,
-                    steps as u32,
-                    duration_ms,
-                    evdev_button(button as u32),
-                )
-                .into()
-            }
-            DesktopPointerRoute::VirtualPointer => {
-                let (from, to) = match layout() {
-                    Ok(points) => points,
-                    Err(error) => return Outcome::Refused(error),
-                };
-                let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
-                virtual_pointer_outcome(
-                    on_niri,
-                    drag_vptr(None, from, to, steps as u32, button, Some(space)),
-                )
-            }
-            DesktopPointerRoute::Libei => layout()
-                .and_then(|(from, to)| {
-                    libei_wait_pointer_ready()?;
-                    libei_drag(from, to, steps as u32, duration_ms, button)
-                })
-                .into(),
-            DesktopPointerRoute::X11 => crate::input::send_drag_xtest_desktop_with_modifiers(
-                from.0,
-                from.1,
-                to.0,
-                to.1,
-                button,
-                duration_ms,
-                steps,
-                modifiers,
-            )
-            .into(),
+        Pointer::Drag {
+            from: Aimed::desktop(space, from.0, from.1)?,
+            to: Aimed::desktop(space, to.0, to.1)?,
+            steps: steps.try_into()?,
+            duration_ms,
+            button,
+            modifiers,
         }
+        .dispatch(self, Some(space))
     }
-
-    /// Warp the cursor to a desktop-frame point (the `get_desktop_state`
-    /// frame), returning the transport that moved it.
-    pub(crate) fn move_cursor(
-        self,
+    fn move_cursor_desktop(
+        &self,
         space: &LayoutSnapshot,
         (x, y): (i32, i32),
-    ) -> Outcome<ActionTransport> {
-        match self {
-            DesktopPointerRoute::Injected => Outcome::NotApplicable,
-            DesktopPointerRoute::VirtualPointer => {
-                let at = match Aimed::desktop(space, x, y) {
-                    Ok(point) => point,
-                    Err(error) => return Outcome::Refused(error),
-                };
-                let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
-                virtual_pointer_outcome(
-                    on_niri,
-                    move_cursor_absolute_vptr(at, space)
-                        .map(|()| ActionTransport::LinuxWaylandVirtualPointer),
-                )
-            }
-            DesktopPointerRoute::Libei => Aimed::desktop(space, x, y)
-                .and_then(libei_move_absolute)
-                .map(|()| ActionTransport::LinuxLibei)
-                .into(),
-            DesktopPointerRoute::X11 => crate::input::send_move_xtest_desktop(x, y)
-                .map(|()| ActionTransport::LinuxXTest)
-                .into(),
-        }
+    ) -> anyhow::Result<ActionTransport> {
+        Pointer::Move(Aimed::desktop(space, x, y)?).dispatch(self, Some(space))
     }
 }
 
@@ -2752,39 +2723,6 @@ fn key_to_keysym(key: &str) -> String {
     .to_string()
 }
 
-/// Under niri, input goes only to the attested compositor: a failed
-/// attested route is refused, keeping its detail, rather than recovered.
-fn niri_refuses_libei(detail: String) -> anyhow::Error {
-    anyhow::anyhow!(
-        "foreground_unavailable: {}; under niri the libei/portal fallback is refused because it is not attested",
-        detail.trim_end()
-    )
-}
-
-#[cfg(not(feature = "portal-input"))]
-fn libei_wait_pointer_ready() -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_wait_scroll_ready() -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_click(_: Aimed, _: u32, _: u8) -> anyhow::Result<()> {
-    anyhow::bail!("native portal input is not compiled")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_scroll(_: Aimed, _: &str, _: u32) -> anyhow::Result<()> {
-    anyhow::bail!("native portal input is not compiled")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_move_absolute(_: Aimed) -> anyhow::Result<()> {
-    anyhow::bail!("native portal input is not compiled")
-}
-#[cfg(not(feature = "portal-input"))]
-fn libei_drag(_: Aimed, _: Aimed, _: u32, _: u64, _: u8) -> anyhow::Result<()> {
-    anyhow::bail!("native portal input is not compiled")
-}
 #[cfg(feature = "portal-input")]
 fn cua_button_to_libei(button: u8) -> libei::Button {
     match button {
@@ -2792,16 +2730,6 @@ fn cua_button_to_libei(button: u8) -> libei::Button {
         3 => libei::Button::Right,
         _ => libei::Button::Left,
     }
-}
-
-#[cfg(feature = "portal-input")]
-fn libei_wait_pointer_ready() -> anyhow::Result<()> {
-    libei::wait_pointer_ready()
-}
-
-#[cfg(feature = "portal-input")]
-fn libei_wait_scroll_ready() -> anyhow::Result<()> {
-    libei::wait_scroll_ready()
 }
 
 #[cfg(feature = "portal-input")]
@@ -3991,22 +3919,6 @@ mod tests {
         assert!(!super::pointer_reaches(0, 0, 1280, 720, 100, 750));
         assert!(!super::pointer_reaches(0, 0, 1280, 720, -1, 10));
         assert!(super::pointer_reaches(-100, 0, 2773, 1080, -100, 0));
-    }
-
-    #[test]
-    fn niri_never_recovers_input_through_libei() {
-        let pointed: anyhow::Result<()> = super::libei_recovery(
-            true,
-            || anyhow::bail!("{}: none bound", super::NO_VPTR_MARKER),
-            || panic!("libei must not run under niri"),
-        );
-        assert_eq!(
-            pointed.unwrap_err().to_string(),
-            format!(
-                "foreground_unavailable: {}: none bound; under niri the libei/portal fallback is refused because it is not attested",
-                super::NO_VPTR_MARKER
-            )
-        );
     }
 
     #[test]

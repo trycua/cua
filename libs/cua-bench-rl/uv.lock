@@ -436,7 +436,7 @@ provides-extras = ["test", "sandbox", "all"]
 
 [[package]]
 name = "cua-bench"
-version = "0.4.46"
+version = "0.4.47"
 source = { editable = "../cua-bench" }
 dependencies = [
     { name = "aiohttp" },

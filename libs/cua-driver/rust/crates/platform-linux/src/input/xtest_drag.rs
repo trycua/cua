@@ -219,7 +219,11 @@ fn lease(cursor_id: &str) -> Result<Lease> {
     let mut minor = 3;
     let status = unsafe { x11::xinput2::XIQueryVersion(display, &mut major, &mut minor) };
     let pair = if status == 0 {
-        MasterEvents::XiOnly.take(display, &master_pointer_name(cursor_id))
+        MasterEvents::XiOnly.take(
+            display,
+            &master_pointer_name(cursor_id),
+            PairPreference::Any,
+        )
     } else {
         Err(anyhow!("XIQueryVersion failed with status {status}"))
     };

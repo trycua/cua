@@ -135,6 +135,10 @@ pub fn background_unavailable_error(
     reason: BackgroundUnavailable,
 ) -> cua_driver_core::protocol::ToolResult {
     let detail = reason.detail();
+    let mut fields = serde_json::json!({"detail":detail});
+    if matches!(reason, BackgroundUnavailable::MenuOpenGrabsKeyboard) {
+        fields["reason"] = "menu_open_grabs_keyboard".into();
+    }
     cua_driver_core::delivery::background_unavailable_result(
         format!(
             "Background delivery is not available: {detail}. Retry this action with \
@@ -144,7 +148,7 @@ pub fn background_unavailable_error(
         reason.code(),
         "background input is unavailable on this surface; retry this \
          action with delivery_mode:\"foreground\".",
-        serde_json::json!({ "detail": detail }),
+        fields,
     )
 }
 

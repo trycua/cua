@@ -977,6 +977,11 @@ fn background_unavailable(c: &Ctx) -> RecoveryHint {
              set_value, and run menu commands with invoke_menu. {foreground}"
         ))
         .call(c.read_window()),
+        ("invoke_menu", Some("menu_open_grabs_keyboard")) => RecoveryHint::new(format!(
+            "Opening the menu can take the keyboard and pointer. Look for the same control \
+             in get_window_state and click it by element_token. {foreground}"
+        ))
+        .call(c.read_window()),
         ("invoke_menu", _) => RecoveryHint::new(format!(
             "macOS keeps this menu item disabled while the app is behind the user's window. Use the same \
              control in the window (get_window_state, then click by element_token). bring_to_front first \

@@ -337,7 +337,18 @@ fn a_desktop_point_over_a_background_app_points_at_the_window_target() {
 }
 
 #[test]
-fn a_menu_item_disabled_in_the_background_points_at_the_control_in_the_window() {
+fn a_menu_refusal_explains_how_to_avoid_opening_the_menu() {
+    let keyboard = hint_for(
+        "invoke_menu",
+        &window_seed(),
+        true,
+        json!({"code":"background_unavailable","reason":"menu_open_grabs_keyboard"}),
+    );
+    assert!(keyboard.hint.contains("keyboard and pointer"));
+    assert!(keyboard.hint.contains("delivery_mode"));
+    assert!(!keyboard.hint.contains("macOS"));
+    assert_eq!(call_value(&keyboard)["tool"], "get_window_state");
+
     let hint = hint_for(
         "invoke_menu",
         &window_seed(),

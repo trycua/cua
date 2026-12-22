@@ -63,10 +63,7 @@ impl Owner {
                     .as_mut()
                     .filter(|l| Arc::ptr_eq(self, &l.owner))
                 {
-                    loan.expire(Instant::now());
-                    if loan.busy && loan.release == Release::Interrupted {
-                        loan.revoke("target closed");
-                    }
+                    loan.check_worker(Instant::now());
                 }
             }
         }
@@ -158,6 +155,14 @@ impl Loan {
             && self.deadline().is_some_and(|limit| now >= limit)
         {
             self.revoke("borrowed focus expired");
+        }
+    }
+
+    /// A closed target stops the request only through a worker still using it.
+    fn check_worker(&mut self, now: Instant) {
+        self.expire(now);
+        if self.busy && self.release == Release::Interrupted {
+            self.revoke("target closed");
         }
     }
 
@@ -470,7 +475,7 @@ impl Dispatch {
         let now = Instant::now();
         let state = &mut *state;
         if let Some(loan) = state.loan.as_mut().filter(|l| Arc::ptr_eq(owner, &l.owner)) {
-            loan.expire(now);
+            loan.check_worker(now);
             if loan.phase != Phase::Holding || !loan.busy {
                 loan.revoke("no checked worker owns the desktop");
             } else if loan.ticket != epoch {
@@ -758,10 +763,7 @@ impl Worker {
         let current = state.view.epoch;
         let loan = state.loan.as_mut().expect("the worker owns a loan");
         let now = Instant::now();
-        loan.expire(now);
-        if loan.release == Release::Interrupted {
-            loan.revoke("target closed");
-        }
+        loan.check_worker(now);
         if let Some(why) = self.owner.stopped.get() {
             bail!("input interrupted: {why}");
         }
@@ -1575,6 +1577,20 @@ mod tests {
             desktop().publish(Event::Close(other));
             assert!(worker.checked(desktop().snapshot().epoch).is_err());
             assert!(Dispatch::current().check().is_err());
+        })
+        .await
+        .unwrap();
+
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            let error = worker
+                .run(|| {
+                    desktop().publish(Event::Close(TARGET));
+                    Dispatch::current().admit()
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "input interrupted: target closed");
         })
         .await
         .unwrap();

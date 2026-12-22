@@ -22,9 +22,11 @@ thread_local! {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        // A stale menu can look enabled until the app refreshes it.
+        // Until the app refreshes it, a stale menu can show either state.
         WM_INITMENUPOPUP => {
-            let _ = EnableMenuItem(HMENU(wp.0 as *mut _), 43, MF_BYCOMMAND | MF_GRAYED);
+            let popup = HMENU(wp.0 as *mut _);
+            let _ = EnableMenuItem(popup, 43, MF_BYCOMMAND | MF_GRAYED);
+            let _ = EnableMenuItem(popup, 50, MF_BYCOMMAND | MF_ENABLED);
         }
         WM_COMMAND
         | WM_MENUCOMMAND
@@ -62,6 +64,7 @@ fn menu_window(ready: mpsc::Sender<u64>) -> Vec<(u32, usize, isize)> {
         AppendMenuW(file, MF_STRING, 47, w!("Reused ID\tCtrl+R")).unwrap();
         AppendMenuW(file, MF_STRING, 47, w!("Other command")).unwrap();
         AppendMenuW(file, MF_STRING, 48, w!("Print (Ctrl+P)")).unwrap();
+        AppendMenuW(file, MF_GRAYED, 50, w!("Late\tCtrl+L")).unwrap();
         AppendMenuW(file, MF_SEPARATOR, 0, None).unwrap();
         AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("&File")).unwrap();
         let disabled = CreatePopupMenu().unwrap();
@@ -145,18 +148,16 @@ fn run_menu_case(
     });
 }
 
-#[test]
-#[ignore = "requires a Windows desktop and a built driver"]
-fn background_hotkey_posts_only_the_matching_menu_command() {
+fn assert_posts_only(action: &str, key: &str, command: usize) {
     run_menu_case(
-        menu_case("menu_hotkey"),
-        &[(WM_COMMAND, 42, 0)],
+        menu_case(action),
+        &[(WM_COMMAND, command, 0)],
         |driver, window_id, oracles| {
             let response = driver.call(
                 "hotkey",
                 json!({
                     "pid": std::process::id(), "window_id": window_id,
-                    "keys": ["ctrl", "s"], "delivery_mode": "background"
+                    "keys": ["ctrl", key], "delivery_mode": "background"
                 }),
             );
             assert!(
@@ -175,11 +176,24 @@ fn background_hotkey_posts_only_the_matching_menu_command() {
 
 #[test]
 #[ignore = "requires a Windows desktop and a built driver"]
+fn background_hotkey_posts_only_the_matching_menu_command() {
+    assert_posts_only("menu_hotkey", "s", 42);
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a built driver"]
+fn background_hotkey_posts_a_command_enabled_only_when_its_popup_initializes() {
+    assert_posts_only("menu_hotkey_late_enabled", "l", 50);
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a built driver"]
 fn unavailable_menu_shortcuts_refuse_without_a_command_or_bare_key() {
     let case = menu_case("menu_hotkey_unavailable")
         .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]);
     run_menu_case(case, &[], |driver, window_id, oracles| {
-        for key in ["d", "b", "f", "r", "p", "z", "t"] {
+        // Ctrl+T comes first: a later refresh would gray it before its own call.
+        for key in ["t", "d", "b", "f", "r", "p", "z"] {
             let response = driver.call(
                 "hotkey",
                 json!({

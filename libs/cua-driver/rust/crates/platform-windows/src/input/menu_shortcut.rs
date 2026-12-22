@@ -53,15 +53,17 @@ struct Command {
 
 struct Search {
     shortcut: Shortcut,
+    require_enabled: bool,
     remaining: u32,
     ids: Vec<u16>,
     command: Option<Command>,
 }
 
 impl Search {
-    fn resolve(menu: HMENU, shortcut: Shortcut) -> Option<Command> {
+    fn resolve(menu: HMENU, shortcut: Shortcut, require_enabled: bool) -> Option<Command> {
         let mut search = Self {
             shortcut,
+            require_enabled,
             remaining: 512,
             ids: Vec::new(),
             command: None,
@@ -120,7 +122,10 @@ impl Search {
             self.ids.push(item.wID as u16);
             let label = String::from_utf16(&text[..item.cch as usize]).ok()?;
             if self.shortcut.advertised_by(&label) {
-                if !enabled || self.command.is_some() || !(1..0xf000).contains(&item.wID) {
+                if (self.require_enabled && !enabled)
+                    || self.command.is_some()
+                    || !(1..0xf000).contains(&item.wID)
+                {
                     return None;
                 }
                 self.command = Some(Command {
@@ -197,11 +202,13 @@ pub(crate) fn try_post(pid: u32, hwnd: u64, keys: &[String]) -> Option<()> {
     {
         return None;
     }
-    let command = Search::resolve(menu, shortcut)?;
+    // An app can leave an available command grayed until its popup handler
+    // runs, so the enabled state only counts after the refresh.
+    let command = Search::resolve(menu, shortcut, false)?;
     refresh(pid, target, menu, &command)?;
     // A handler can disable, replace or duplicate the binding. Require the
     // same unique, enabled command on the same live bar after all callbacks.
-    if Search::resolve(menu, shortcut)? != command || window_menu(pid, target)? != menu {
+    if Search::resolve(menu, shortcut, true)? != command || window_menu(pid, target)? != menu {
         return None;
     }
     // The request may have ended while the target processed a menu callback.
@@ -254,10 +261,35 @@ mod tests {
         unsafe {
             let menu = CreatePopupMenu().unwrap();
             AppendMenuW(menu, MF_STRING, 42, w!("Save\tCtrl+S")).unwrap();
-            assert_eq!(Search::resolve(menu, shortcut).unwrap().id, 42);
+            assert_eq!(Search::resolve(menu, shortcut, true).unwrap().id, 42);
             AppendMenuW(menu, MF_STRING, 0x1002a, w!("Other")).unwrap();
-            assert!(Search::resolve(menu, shortcut).is_none());
+            assert!(Search::resolve(menu, shortcut, true).is_none());
             DestroyMenu(menu).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_disabled_match_is_located_but_not_accepted_until_enabled() {
+        let shortcut = Shortcut::parse(["ctrl", "c"].into_iter()).unwrap();
+        unsafe {
+            let bar = CreateMenu().unwrap();
+            let edit = CreatePopupMenu().unwrap();
+            AppendMenuW(edit, MF_GRAYED, 42, w!("&Copy\tCtrl+C")).unwrap();
+            AppendMenuW(bar, MF_POPUP, edit.0 as usize, w!("&Edit")).unwrap();
+            let located = Search::resolve(bar, shortcut, false);
+            assert!(located.is_some());
+            assert!(Search::resolve(bar, shortcut, true).is_none());
+
+            let _ = EnableMenuItem(edit, 42, MF_BYCOMMAND | MF_ENABLED);
+            assert!(Search::resolve(bar, shortcut, true) == located);
+
+            let _ = EnableMenuItem(bar, 0, MF_BYPOSITION | MF_GRAYED);
+            assert!(Search::resolve(bar, shortcut, false) == located);
+            assert!(Search::resolve(bar, shortcut, true).is_none());
+
+            AppendMenuW(edit, MF_GRAYED, 43, w!("Copy all\tCtrl+C")).unwrap();
+            assert!(Search::resolve(bar, shortcut, false).is_none());
+            DestroyMenu(bar).unwrap();
         }
     }
 
@@ -274,13 +306,13 @@ mod tests {
                 ..Default::default()
             };
             SetMenuInfo(menu, &info).unwrap();
-            assert!(Search::resolve(menu, shortcut).is_none());
+            assert!(Search::resolve(menu, shortcut, true).is_none());
             DestroyMenu(menu).unwrap();
 
             let menu = CreatePopupMenu().unwrap();
             AppendMenuW(menu, MF_STRING, 42, w!("Save\tCtrl+S")).unwrap();
             AppendMenuW(menu, MF_OWNERDRAW, 43, None).unwrap();
-            assert!(Search::resolve(menu, shortcut).is_none());
+            assert!(Search::resolve(menu, shortcut, true).is_none());
             DestroyMenu(menu).unwrap();
         }
     }

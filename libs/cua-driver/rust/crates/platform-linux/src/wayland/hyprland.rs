@@ -13,9 +13,12 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::compositor_peer::{peer_pid, wayland_connection_with_timeout};
+use super::compositor_peer::{
+    peer_pid, wayland_connection_with_timeout, wayland_socket_with_timeout,
+};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
 const QUERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -229,8 +232,97 @@ pub struct Window {
     pub focus_order: i64,
 }
 
+static RECOGNIZED: OnceLock<()> = OnceLock::new();
+static UNRELATED: OnceLock<()> = OnceLock::new();
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionProbe {
+    Hyprland(libc::pid_t),
+    Unknown,
+    Unrelated,
+}
+
+fn is_hyprland_desktop() -> bool {
+    desktop_names_hyprland(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref())
+}
+
+fn desktop_names_hyprland(desktops: Option<&str>) -> bool {
+    desktops.is_some_and(|desktops| {
+        desktops
+            .split(':')
+            .any(|desktop| desktop.trim().eq_ignore_ascii_case("hyprland"))
+    })
+}
+
+fn classify_session_probe(
+    declared_hyprland: bool,
+    ipc_peer: std::result::Result<libc::pid_t, Option<io::ErrorKind>>,
+    wayland_peer: Option<libc::pid_t>,
+) -> SessionProbe {
+    match ipc_peer {
+        Ok(ipc) => match wayland_peer {
+            Some(wayland) if ipc == wayland => SessionProbe::Hyprland(ipc),
+            // Two live sockets served by different processes prove the
+            // signature came from another compositor (for example a host
+            // Hyprland around a nested session), even if XDG_CURRENT_DESKTOP
+            // was inherited.
+            Some(_) => SessionProbe::Unrelated,
+            None => SessionProbe::Unknown,
+        },
+        Err(Some(io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused))
+            if !declared_hyprland =>
+        {
+            SessionProbe::Unrelated
+        }
+        Err(_) => SessionProbe::Unknown,
+    }
+}
+
+/// Whether this session is Hyprland. Attests once that the Hyprland IPC socket
+/// and `WAYLAND_DISPLAY` are served by the same compositor process so a stale
+/// or inherited `HYPRLAND_INSTANCE_SIGNATURE` does not hijack or hard-error a
+/// different Wayland compositor. Once recognised, stays `true` so later socket
+/// loss or peer mismatch fails closed.
 pub fn is_session() -> bool {
-    crate::desktop::desktop().compositor() == Some(crate::desktop::Compositor::Hyprland)
+    if crate::desktop::desktop().compositor() != Some(crate::desktop::Compositor::Hyprland) {
+        return false;
+    }
+    if RECOGNIZED.get().is_some() {
+        return true;
+    }
+    if UNRELATED.get().is_some() {
+        return false;
+    }
+    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let ipc = query_time_remaining(deadline).and_then(ipc_connection_with_timeout);
+    let ipc_peer = match &ipc {
+        Ok(stream) => peer_pid(stream.as_raw_fd()).map_err(|_| None),
+        Err(error) => Err(error.downcast_ref::<io::Error>().map(io::Error::kind)),
+    };
+    let wayland_peer = ipc_peer.ok().and_then(|_| {
+        query_time_remaining(deadline)
+            .and_then(wayland_socket_with_timeout)
+            .and_then(|wayland| peer_pid(wayland.as_raw_fd()))
+            .ok()
+    });
+    match classify_session_probe(is_hyprland_desktop(), ipc_peer, wayland_peer) {
+        SessionProbe::Hyprland(pid) => {
+            let _ = RECOGNIZED.set(());
+            tracing::info!(pid, "Hyprland session recognised");
+            true
+        }
+        SessionProbe::Unrelated => {
+            tracing::warn!(
+                "HYPRLAND_INSTANCE_SIGNATURE does not match this Wayland session; ignoring Hyprland adapter"
+            );
+            let _ = UNRELATED.set(());
+            false
+        }
+        SessionProbe::Unknown => {
+            tracing::warn!("Hyprland session probe inconclusive; keeping Hyprland adapter active");
+            true
+        }
+    }
 }
 
 fn ipc_path() -> Result<PathBuf> {
@@ -2050,5 +2142,242 @@ mod tests {
         // not hide windows on a special workspace.
         let with_id: Vec<Monitor> = serde_json::from_str(MONITORS_WITH_SPECIAL_ID).unwrap();
         assert_eq!(active_workspaces(with_id), HashSet::from([1, -99]));
+    }
+
+    #[test]
+    fn desktop_name_matches_hyprland_tokens_only() {
+        for (value, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("sway"), false),
+            (Some("ubuntu:GNOME"), false),
+            (Some("Hyprland"), true),
+            (Some("hyprland"), true),
+            (Some("wlroots: Hyprland "), true),
+        ] {
+            assert_eq!(desktop_names_hyprland(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn session_probe_distinguishes_attested_stale_and_unknown_peers() {
+        assert_eq!(
+            classify_session_probe(false, Ok(42), Some(42)),
+            SessionProbe::Hyprland(42)
+        );
+        assert_eq!(
+            classify_session_probe(true, Ok(42), Some(42)),
+            SessionProbe::Hyprland(42)
+        );
+        // Live peer mismatch is unrelated even when XDG_CURRENT_DESKTOP was inherited.
+        assert_eq!(
+            classify_session_probe(false, Ok(10), Some(20)),
+            SessionProbe::Unrelated
+        );
+        assert_eq!(
+            classify_session_probe(true, Ok(10), Some(20)),
+            SessionProbe::Unrelated
+        );
+        // Missing or dead sockets are unrelated unless the session declares Hyprland.
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused] {
+            assert_eq!(
+                classify_session_probe(false, Err(Some(kind)), None),
+                SessionProbe::Unrelated
+            );
+            assert_eq!(
+                classify_session_probe(true, Err(Some(kind)), None),
+                SessionProbe::Unknown
+            );
+        }
+        // Transient, permission, config, and Wayland-peer failures fail closed.
+        for ipc_err in [
+            Err(Some(io::ErrorKind::TimedOut)),
+            Err(Some(io::ErrorKind::PermissionDenied)),
+            Err(None),
+        ] {
+            assert_eq!(
+                classify_session_probe(false, ipc_err, None),
+                SessionProbe::Unknown
+            );
+        }
+        assert_eq!(
+            classify_session_probe(false, Ok(42), None),
+            SessionProbe::Unknown
+        );
+    }
+
+    #[test]
+    fn hyprland_session_attestation_skips_stale_and_foreign_sockets() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::process::{Child, Command, Stdio};
+
+        const CASE_ENV: &str = "CUA_TEST_HYPRLAND_CASE";
+        const TEST_PATH: &str =
+            "wayland::hyprland::tests::hyprland_session_attestation_skips_stale_and_foreign_sockets";
+
+        if let Ok(case) = std::env::var(CASE_ENV) {
+            match case.as_str() {
+                "foreign_listener" => {
+                    let socket = std::env::var_os("CUA_TEST_HYPRLAND_SOCKET").unwrap();
+                    let _listener = UnixListener::bind(socket).unwrap();
+                    println!("\nCUA_HYPRLAND_LISTENER_READY");
+                    let _ = io::stdout().flush();
+                    let mut buf = [0u8; 1];
+                    let _ = io::stdin().read(&mut buf);
+                }
+                "stale_missing_other_desktop" => {
+                    assert!(!is_session());
+                }
+                "stale_missing_unset_desktop_missing_wayland" => {
+                    assert!(!is_session());
+                    let err = crate::wayland::list_windows_checked(None).unwrap_err();
+                    assert!(
+                        err.to_string()
+                            .contains("wlroots window enumeration unavailable"),
+                        "{err:#}"
+                    );
+                }
+                "missing_declared_hyprland" => {
+                    assert!(is_session());
+                    let err = crate::wayland::list_windows_checked(None).unwrap_err();
+                    assert!(
+                        err.to_string()
+                            .contains("Hyprland window enumeration unavailable"),
+                        "{err:#}"
+                    );
+                }
+                "foreign_live_peer" => {
+                    assert!(!is_session());
+                }
+                "attested_and_pinned" => {
+                    let socket = std::env::var_os("CUA_TEST_HYPRLAND_SOCKET").unwrap();
+                    assert!(is_session());
+                    std::fs::remove_file(socket).unwrap();
+                    // Recognition stays pinned so later socket loss fails closed.
+                    assert!(is_session());
+                    let err = crate::wayland::list_windows_checked(None).unwrap_err();
+                    assert!(
+                        err.to_string()
+                            .contains("Hyprland window enumeration unavailable"),
+                        "{err:#}"
+                    );
+                }
+                other => panic!("unexpected test case: {other}"),
+            }
+            return;
+        }
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                drop(self.0.stdin.take());
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path();
+        let _display = UnixListener::bind(runtime.join("wayland-7")).unwrap();
+
+        let make_cmd = |case: &str| {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", TEST_PATH, "--nocapture"])
+                .env_clear()
+                .env("HOME", runtime)
+                .env(CASE_ENV, case)
+                .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
+                .env("XDG_RUNTIME_DIR", runtime);
+            if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
+                child.env("LD_LIBRARY_PATH", ld_library_path);
+            }
+            child
+        };
+        let run = |case: &str,
+                   display: &str,
+                   sig: &str,
+                   desktop: Option<&str>,
+                   socket: Option<&std::path::Path>| {
+            let mut child = make_cmd(case);
+            child
+                .env("WAYLAND_DISPLAY", display)
+                .env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+            if let Some(desktop) = desktop {
+                child.env("XDG_CURRENT_DESKTOP", desktop);
+            }
+            if let Some(socket) = socket {
+                child.env("CUA_TEST_HYPRLAND_SOCKET", socket);
+            }
+            let result = child.output().unwrap();
+            assert!(result.status.success(), "case={case}: {result:?}");
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "case={case}: {result:?}"
+            );
+        };
+
+        run(
+            "stale_missing_other_desktop",
+            "wayland-7",
+            "stale",
+            Some("sway"),
+            None,
+        );
+        run(
+            "stale_missing_unset_desktop_missing_wayland",
+            "missing-wayland",
+            "stale",
+            None,
+            None,
+        );
+        run(
+            "missing_declared_hyprland",
+            "wayland-7",
+            "stale",
+            Some("Hyprland"),
+            None,
+        );
+
+        let foreign_dir = runtime.join("hypr").join("foreign");
+        std::fs::create_dir_all(&foreign_dir).unwrap();
+        let foreign_socket = foreign_dir.join(".socket.sock");
+        let mut helper_cmd = make_cmd("foreign_listener");
+        helper_cmd
+            .env("CUA_TEST_HYPRLAND_SOCKET", &foreign_socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut helper = ChildGuard(helper_cmd.spawn().unwrap());
+        let mut reader = BufReader::new(helper.0.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line).unwrap();
+            assert!(read > 0, "foreign listener exited before binding socket");
+            if line.trim() == "CUA_HYPRLAND_LISTENER_READY" {
+                break;
+            }
+        }
+        run(
+            "foreign_live_peer",
+            "wayland-7",
+            "foreign",
+            Some("Hyprland"),
+            None,
+        );
+        drop(helper);
+
+        let live_dir = runtime.join("hypr").join("live");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let live_socket = live_dir.join(".socket.sock");
+        let _live = UnixListener::bind(&live_socket).unwrap();
+        run(
+            "attested_and_pinned",
+            "wayland-7",
+            "live",
+            None,
+            Some(&live_socket),
+        );
     }
 }

@@ -1574,10 +1574,15 @@ impl DisplayRoute {
             // The desktop action frame spans every powered output. The routes
             // after this copy only the first output, so a multi-monitor layout
             // is composed per output; a single output passes on.
-            DisplayRoute::HyprlandOutputs => match hyprland::composite_desktop_capture() {
-                Some(capture) => capture.into(),
-                None => Outcome::NotApplicable,
-            },
+            DisplayRoute::HyprlandOutputs => {
+                if !hyprland::is_session() {
+                    return Outcome::NotApplicable;
+                }
+                match hyprland::composite_desktop_capture() {
+                    Some(capture) => capture.into(),
+                    None => Outcome::NotApplicable,
+                }
+            }
             // The opt-in GNOME compositor helper avoids probing wlroots-only
             // protocols and captures the Shell stage without consent. If the
             // helper is present but capture fails, do not fall through to
@@ -4852,6 +4857,19 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<Windo
     use anyhow::Context as _;
 
     if is_wayland() {
+        // Check niri before Hyprland (matching `Desktop::attested` and
+        // `display_routes`): a niri session launched from Hyprland can inherit
+        // `HYPRLAND_INSTANCE_SIGNATURE`.
+        if niri::is_session() {
+            // niri IPC attests PIDs and its own window ids. Once niri is
+            // recognised, an IPC failure must not fall back to the
+            // foreign-toplevel title join, which loses that id namespace.
+            let windows = niri::list_windows().context("niri window enumeration unavailable")?;
+            return Ok(listed_windows(apply_pid_filter(
+                windows.into_iter().map(niri_window_info).collect(),
+                filter_pid,
+            )));
+        }
         if hyprland::is_session() {
             // Hyprland IPC already attests PID and full native identity. A
             // foreign-toplevel title join only makes that identity weaker.
@@ -4873,16 +4891,6 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<Windo
                         height: w.height,
                     })
                     .collect(),
-                filter_pid,
-            )));
-        }
-        if niri::is_session() {
-            // niri IPC attests PIDs and its own window ids. Once niri is
-            // recognised, an IPC failure must not fall back to the
-            // foreign-toplevel title join, which loses that id namespace.
-            let windows = niri::list_windows().context("niri window enumeration unavailable")?;
-            return Ok(listed_windows(apply_pid_filter(
-                windows.into_iter().map(niri_window_info).collect(),
                 filter_pid,
             )));
         }

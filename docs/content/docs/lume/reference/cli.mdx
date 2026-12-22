@@ -624,7 +624,7 @@ lume setup my-vm --unattended sequoia
 
 Connect to a VM via SSH or execute commands remotely.
 
-Opens an interactive shell, or runs one command and exits with its status. Password authentication is handled for you (no sshpass needed). Requires Remote Login in the guest; VMs created with --unattended have it enabled with credentials lume/lume.
+Opens an interactive shell, or runs one command and exits with its status. OpenSSH handles key authentication when HostName matches the guest IP or &lt;name&gt;.local, or HostKeyAlias matches the VM name. Otherwise Lume uses password authentication (lume/lume for unattended guests). An explicit password selects password authentication.
 
 ```text output
 lume ssh [OPTIONS] <name> [<command>...]
@@ -637,16 +637,21 @@ lume ssh [OPTIONS] <name> [<command>...]
 
 | Flag | Short | Type | Default | Description |
 | --- | --- | --- | --- | --- |
-| <span id="lume-ssh--user"></span>`--user` | `-u` | string | `lume` | SSH username. |
+| <span id="lume-ssh--user"></span>`--user` | `-u` | string |  | SSH username (defaults to OpenSSH settings for keys and lume for passwords). |
 | <span id="lume-ssh--password"></span>`--password` | `-p` | string | `lume` | SSH password. |
+| <span id="lume-ssh--identity-file"></span>`--identity-file` | `-i` | string |  | Use an OpenSSH identity file. |
 | <span id="lume-ssh--storage"></span>`--storage` |  | string |  | Storage location name or path. |
 | <span id="lume-ssh--timeout"></span>`--timeout` | `-t` | integer | `60` | Command timeout in seconds (0 for no timeout). |
+| <span id="lume-ssh--ssh-agent"></span>`--ssh-agent` |  | boolean | `false` | Use OpenSSH keys or the SSH agent. |
 
 **Examples**
 
 ```bash test="cli-shape" id="ref-lume-ssh"
 # Interactive shell
 lume ssh my-vm
+
+# Use an SSH key
+lume ssh my-vm -u linux -i ~/.ssh/id_ed25519
 
 # Run one command
 lume ssh my-vm "ls -la"

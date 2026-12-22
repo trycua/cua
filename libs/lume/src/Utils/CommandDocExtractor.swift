@@ -554,21 +554,25 @@ enum CommandDocExtractor {
         CommandDoc(
             name: "ssh",
             abstract: "Connect to a VM via SSH or execute commands remotely",
-            discussion: "Opens an interactive shell, or runs one command and exits with its status. Password authentication is handled for you (no sshpass needed). Requires Remote Login in the guest; VMs created with --unattended have it enabled with credentials lume/lume.",
+            discussion: "Opens an interactive shell, or runs one command and exits with its status. OpenSSH handles key authentication when HostName matches the guest IP or <name>.local, or HostKeyAlias matches the VM name. Otherwise Lume uses password authentication (lume/lume for unattended guests). An explicit password selects password authentication.",
             arguments: [
                 ArgumentDoc(name: "name", help: "Name of the virtual machine", type: "String", isOptional: false),
                 ArgumentDoc(name: "command", help: "Command to execute (omit for an interactive shell)", type: "[String]", isOptional: true),
             ],
             options: [
-                OptionDoc(name: "user", shortName: "u", help: "SSH username", type: "String", defaultValue: "lume", isOptional: true),
+                OptionDoc(name: "user", shortName: "u", help: "SSH username (defaults to OpenSSH settings for keys and lume for passwords)", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "password", shortName: "p", help: "SSH password", type: "String", defaultValue: "lume", isOptional: true),
+                OptionDoc(name: "identity-file", shortName: "i", help: "Use an OpenSSH identity file", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "storage", shortName: nil, help: "Storage location name or path", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "timeout", shortName: "t", help: "Command timeout in seconds (0 for no timeout)", type: "Int", defaultValue: "60", isOptional: true),
             ],
-            flags: [],
+            flags: [
+                FlagDoc(name: "ssh-agent", shortName: nil, help: "Use OpenSSH keys or the SSH agent", defaultValue: false),
+            ],
             subcommands: [],
             examples: [
                 ExampleDoc("lume ssh my-vm", "Interactive shell"),
+                ExampleDoc("lume ssh my-vm -u linux -i ~/.ssh/id_ed25519", "Use an SSH key"),
                 ExampleDoc("lume ssh my-vm \"ls -la\"", "Run one command"),
                 ExampleDoc("lume ssh my-vm --timeout 0 \"cd /app && npm test\"", "A long-running command with no timeout"),
             ]

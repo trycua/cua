@@ -146,8 +146,9 @@ impl Tool for ScrollTool {
     fn def(&self) -> &ToolDef {
         SCROLL_DEF.get_or_init(|| ToolDef {
             name: "scroll".into(),
-            description: "Scroll the target pid's focused region via XSendEvent Button4/5. \
-                direction required; by defaults to line, amount defaults to 3.".into(),
+            description: "Scroll an accessible region or send wheel events at the requested point. Native Wayland shared \
+                pointer input needs foreground delivery. The default is three lines. Pass direction and optional \
+                by and amount.".into(),
             input_schema: json!({
                 // `pid` is conditionally required (validated in code), so only
                 // `direction` is pinned — matches the scroll→["direction"] canon

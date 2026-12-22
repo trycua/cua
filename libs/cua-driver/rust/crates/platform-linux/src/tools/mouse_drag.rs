@@ -62,9 +62,9 @@ impl Tool for MouseButtonDownTool {
     fn def(&self) -> &ToolDef {
         MDOWN_DEF.get_or_init(|| ToolDef {
             name: "mouse_button_down".into(),
-            description: "Press and hold a mouse button at (x,y) via background X11 delivery. \
-                Does not release the button; pair with mouse_drag / mouse_button_up. \
-                Returns the current held-button state.".into(),
+            description: "Press and hold a button at a window point. Pair with mouse_drag and mouse_button_up in the same \
+                session. X11 uses background events. Native Wayland requires a persistent wlr virtual pointer \
+                and can move the shared pointer. A portal input grant alone cannot hold a button across calls.".into(),
             input_schema: json!({"type":"object","required":["pid","window_id","x","y"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema_with(
                     "When both are present, session takes precedence over cursor_id."
@@ -72,7 +72,7 @@ impl Tool for MouseButtonDownTool {
                 "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},
                 "pid":{"type":"integer","description":"Target process ID."},
                 "window_id":{"type":"integer","description":"Window id from list_windows."},
-                "x":{"type":"number","description":"Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\")."},
+                "x":{"type":"number","description":"Window-local x in the target window screenshot."},
                 "y":{"type":"number","description":"Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x."},
                 "coordinate_frame": coordinate_frame_schema(),
                 "button": cua_driver_core::tool_schema::button_schema(),
@@ -244,9 +244,8 @@ impl Tool for MouseDragTool {
     fn def(&self) -> &ToolDef {
         MDRAG_DEF.get_or_init(|| ToolDef {
             name: "mouse_drag".into(),
-            description: "Move a previously-held mouse button to a new point via background X11 delivery. \
-                Requires an active mouse_button_down state; does not release the button. \
-                Returns the updated held-button state.".into(),
+            description: "Move the button held by mouse_button_down without releasing it. Reuse the same session and \
+                target. X11 uses background events. Native Wayland moves the shared virtual pointer.".into(),
             input_schema: json!({"type":"object","required":["x","y"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema_with(
                     "When both are present, session takes precedence over cursor_id."
@@ -254,10 +253,10 @@ impl Tool for MouseDragTool {
                 "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},
                 "pid":{"type":"integer","description":"Optional process ID; must match the held button's target."},
                 "window_id":{"type":"integer","description":"Optional window id; must match the held button's target."},
-                "x":{"type":"number","description":"Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\")."},
+                "x":{"type":"number","description":"Window-local x in the target window screenshot."},
                 "y":{"type":"number","description":"Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x."},
                 "duration_ms":{"type":"integer","minimum":0,"maximum":10000,"description":"Total drag duration. Default: 500."},
-                "steps":{"type":"integer","minimum":1,"maximum":200,"description":"Intermediate MotionNotify events. Default: 20."},
+                "steps":{"type":"integer","minimum":1,"maximum":200,"description":"Intermediate motion steps. Default 20."},
                 "from_zoom":{"type":"boolean","description":"Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space."}
             },"additionalProperties":false}),
             read_only: false, destructive: true, idempotent: false, open_world: true,
@@ -536,8 +535,8 @@ impl Tool for MouseButtonUpTool {
     fn def(&self) -> &ToolDef {
         MUP_DEF.get_or_init(|| ToolDef {
             name: "mouse_button_up".into(),
-            description: "Release a previously-held mouse button via background X11 delivery. \
-                If x/y are omitted, releases at the last held position. Returns the current held-button state.".into(),
+            description: "Release this session's held button at x/y or at the last held point if both are omitted. Uses \
+                the same X11 background or native Wayland virtual pointer route as mouse_button_down.".into(),
             input_schema: json!({"type":"object","properties":{
                 "session": cua_driver_core::tool_schema::session_schema_with(
                     "When both are present, session takes precedence over cursor_id."
@@ -545,7 +544,7 @@ impl Tool for MouseButtonUpTool {
                 "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},
                 "pid":{"type":"integer","description":"Optional process ID; must match the held button's target."},
                 "window_id":{"type":"integer","description":"Optional window id; must match the held button's target."},
-                "x":{"type":"number","description":"Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\")."},
+                "x":{"type":"number","description":"Window-local x in the target window screenshot."},
                 "y":{"type":"number","description":"Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x."},
                 "coordinate_frame": coordinate_frame_schema(),
                 "from_zoom":{"type":"boolean","description":"Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space."}

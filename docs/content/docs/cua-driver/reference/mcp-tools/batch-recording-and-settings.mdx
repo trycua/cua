@@ -314,13 +314,13 @@ Returns: `accessibility` + `screen_recording` (booleans from the TCC preflight A
 </Tab>
 <Tab value="Linux">
 
-Check required permissions for cua-driver-rs on Linux. How to get them granted: `get_guide({topic:"permissions"})`.
+Read the current Linux session, compiled features, helpers and operation readiness without requesting consent. The prompt parameter is ignored. Actual capture, ScreenCast or RemoteDesktop input can still open a portal dialog. How to get them granted: `get_guide({topic:"permissions"})`.
 
 **Linux parameters**
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="check_permissions--linux--prompt"></span>`prompt` | `boolean` |  | Accepted and ignored: Linux has no permission prompts, so the call only reports state. |
+| <span id="check_permissions--linux--prompt"></span>`prompt` | `boolean` |  | Accepted and ignored. This check never opens a consent dialog. |
 
 </Tab>
 <Tab value="Windows">

@@ -1030,7 +1030,7 @@ impl cua_driver_core::tool::Tool for CheckPermissionsTool {
         static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
         DEF.get_or_init(|| ToolDef{
             name:"check_permissions".into(),
-            description:"Check required permissions for cua-driver-rs on Linux.".into(),
+            description:"Read the current Linux session, compiled features, helpers and operation readiness without requesting consent. The prompt parameter is ignored. Actual capture, ScreenCast or RemoteDesktop input can still open a portal dialog.".into(),
             input_schema:serde_json::json!({"type":"object","properties":{"prompt":{"type":"boolean","description":"Accepted and ignored. This check never opens a consent dialog."}},"additionalProperties":false}),
             read_only:true,destructive:false,idempotent:true,open_world:false,
         })

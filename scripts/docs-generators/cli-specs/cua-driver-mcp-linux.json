@@ -18,7 +18,7 @@
    "read_only": true
   },
   {
-   "description": "List top-level windows. Each record includes z_index (integer or null; higher values are closer to the front; null means stacking order is unavailable and callers must not infer one). To select a frontmost candidate, take the maximum integer z_index; if every value is null, use an explicit fallback instead of relying on array order. Filter with `app` or `pid`: an unfiltered call lists every window on the host.",
+   "description": "List top-level windows with owner and geometry_status. Filter by app or pid. Higher z_index means closer to the front. A null index means unknown stacking. Check inventory.completeness and inventory.reason before treating an empty result as conclusive. On Wayland the default XWayland backend can hide native windows. Start the driver with CUA_DRIVER_RS_ENABLE_WAYLAND=1 to include them. A failed enumeration returns window_enumeration_failed.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -47,7 +47,7 @@
    "read_only": true
   },
   {
-   "description": "Read a window's AT-SPI tree and screenshot. Compare both. For row [N] use element_token `<snapshot_id>:N`. Each tree read replaces this session's tokens for that window. Use `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are partial.\n\n`@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px and 1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface cannot be identified. window_minimized omits stale KWin images.\n\nFor an open context menu or popover, read the click result's `popup.window_id` to get its item tokens. These windows are absent from list_windows.",
+   "description": "Read a window's AT-SPI tree and optional screenshot. For row [N] use element_token `<snapshot_id>:N`. Each tree read replaces this session's tokens for that window. Use `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are partial. On X11 and native Wayland, `@(cx,cy) WxH` and screenshot_frame use delivered image pixels. Use capture_id with those pixels. frame uses desktop coordinates and geometry_status reports placement. Check frame_suppressed_reason when projection is unavailable. frame_scale reports resizing (default cap 1568 px and 1.15 MP). capture_provenance.scope distinguishes exact_window from verified_crop. An unverified surface or minimized KWin window returns screenshot_error without an image. Use the tree when available or refresh after making the window fully visible on one output. For a context menu or popover, read popup.window_id from the click result.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -125,7 +125,7 @@
       "type": "boolean"
      },
      "window_id": {
-      "description": "ID from list_windows or popup.window_id from a click. Defaults to the open popup, then the focused, active or largest window of pid.",
+      "description": "ID from list_windows or popup.window_id from a click. Supply it to disambiguate same-process windows.",
       "type": "integer"
      }
     },
@@ -343,7 +343,7 @@
    "read_only": false
   },
   {
-   "description": "Persistently activate a window so subsequent input lands on it. This deliberately breaks the no-foreground contract and is not part of the normal input ladder. For an ordinary `background_unavailable` response, retry only the refused action with `delivery_mode:\"foreground\"`; the input tool performs its own activate, act, and restore sequence. Use `bring_to_front` only for a focus-proxy surface that must remain foreground across multiple calls, such as a remote desktop session, or when repeated action-scoped activation prevents the remote surface from accepting input. X11: EWMH _NET_ACTIVE_WINDOW activation (the `wmctrl -a` equivalent, with proper timestamp handling to beat focus-stealing prevention). Wayland: activates through a target-addressable compositor adapter (wlroots foreign-toplevel or the GNOME Shell helper) and refuses when the compositor offers no safe adapter. Matches the macOS / Windows bring_to_front rung.",
+   "description": "Activate a specific window and leave it focused. Use this when the next calls require persistent focus, such as a remote desktop. For an authorized one-off foreground action, request `delivery_mode:\"foreground\"` on that action instead. Native Wayland requires a compositor that can target and confirm this window.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -358,7 +358,7 @@
       "type": "string"
      },
      "window_id": {
-      "description": "X11 window id (xid) to activate. If omitted, the first window of `pid` is used.",
+      "description": "ID from list_windows. Required for the Hyprland plugin or when the target is ambiguous.",
       "type": "integer"
      }
     },
@@ -371,7 +371,7 @@
    "read_only": false
   },
   {
-   "description": "Set one exact top-level window's frame in the desktop-coordinate space reported by list_windows and verify the resulting geometry through an independent readback.",
+   "description": "Move or resize one exact top-level window in the desktop coordinates reported by list_windows. Check the returned readback. X11 and XWayland support move and resize. Native Wayland supports moving a GNOME WinRects API 13+ window at unchanged size and managing supported floating windows on Sway, Hyprland and niri. Unsupported compositors, tiled targets and unverified geometry refuse.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -424,7 +424,7 @@
    "read_only": false
   },
   {
-   "description": "Resolve an exact application-menu path one live native level at a time and normally invoke its final item through accessibility APIs. Missing, ambiguous, structurally mismatched, and other disabled segments fail closed; this tool never falls back to pixels. On macOS, a disabled Save (⌘S) in a background document window with a known document path is saved through the app’s scripting interface using Apple Events instead, without activating the app. This requires per-app Automation consent and may show macOS’s first-use consent prompt; denied permission refuses the save. Menu paths and refusals: `get_guide({topic:\"menus\"})`.",
+   "description": "Invoke an exact path of live AT-SPI menu labels. Missing, ambiguous or disabled items refuse without a pixel fallback. X11 background delivery uses only exposed items. Native Wayland refuses omitted and explicit background delivery with background_unavailable (menu_open_grabs_keyboard), before activating any window. Explicit foreground delivery may activate the target and open menus. It attempts to restore previous focus unless focus changed independently. Verify the command in fresh state. Menu paths and refusals: `get_guide({topic:\"menus\"})`.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -476,14 +476,14 @@
    "read_only": false
   },
   {
-   "description": "Prefer `pid` and `element_token` from the latest window tree. For a missing or custom-drawn target, use window_id and window screenshot x/y (from_zoom:true for zoom pixels). Out-of-window points are refused. Check window_point and screen_point in the result.\n\nBackground pixel clicks try the accessible action or container selection first, then the virtual pointer. A newly opened menu returns popup.window_id for get_window_state. X11 supports left, middle, right and modifiers. Native Wayland accepts only unmodified left clicks. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
+   "description": "Prefer `pid` and `element_token` from the latest window tree. For a custom-drawn target, use window_id and screenshot x/y with capture_id (`from_zoom:true` for zoom pixels). (0, 0) is the top left. Check window_point and screen_point. Only an unmodified single left click can use the accessible-action shortcut. X11 supports modifiers. Native Wayland pointer routes can deliver left, middle and right clicks where supported, without modifiers. A shared seat needs explicit foreground delivery for window input. Use popup.window_id to inspect a newly opened menu. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
      "button": {
-      "description": "Mouse button. Default: \"left\" (legacy back-compat). X11: routed via ButtonPress/Release with the matching evdev code. Native Wayland: only left-button is supported via the virtual-pointer protocol; right/middle return an error.",
+      "description": "Mouse button. Default left. Native Wayland virtual-pointer and libei routes support right and middle buttons when available. Modified clicks require X11.",
       "enum": [
        "left",
        "right",
@@ -515,7 +515,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
+      "description": "Omit for preferred background. Explicit background never activates a window and refuses unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on native Wayland except on niri.",
       "enum": [
        "background",
        "foreground"
@@ -628,7 +628,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
+      "description": "Omit for preferred background. Explicit background never activates a window and refuses unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on native Wayland except on niri.",
       "enum": [
        "background",
        "foreground"
@@ -697,7 +697,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
+      "description": "Omit for preferred background. Explicit background never activates a window and refuses unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on native Wayland except on niri.",
       "enum": [
        "background",
        "foreground"
@@ -753,7 +753,7 @@
    "read_only": false
   },
   {
-   "description": "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds the button through the path. A covering app causes target_occluded. A dialog in this app can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. Unsupported background input returns background_unavailable. Limits and fallbacks: `get_guide({topic:\"drag\"})`.",
+   "description": "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds the button through the path. A covering app causes target_occluded. A dialog in this app can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. Unsupported background input returns background_unavailable. Native Wayland shared pointer input needs foreground delivery. A foreground drag normally leaves the target focused except on niri. Limits and fallbacks: `get_guide({topic:\"drag\"})`.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -782,7 +782,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
+      "description": "Omit for preferred background. Explicit background never activates a window and refuses unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on native Wayland except on niri.",
       "enum": [
        "background",
        "foreground"
@@ -879,7 +879,7 @@
       "type": "integer"
      },
      "window_id": {
-      "description": "Target window XID. Required.",
+      "description": "ID from list_windows. Required for a window drag.",
       "type": "integer"
      }
     },
@@ -895,7 +895,7 @@
    "read_only": false
   },
   {
-   "description": "Press and hold a mouse button at (x,y) via background X11 delivery. Does not release the button; pair with mouse_drag / mouse_button_up. Returns the current held-button state.",
+   "description": "Press and hold a button at a window point. Pair with mouse_drag and mouse_button_up in the same session. X11 uses background events. Native Wayland requires a persistent wlr virtual pointer and can move the shared pointer. A portal input grant alone cannot hold a button across calls.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -939,7 +939,7 @@
       "type": "integer"
      },
      "x": {
-      "description": "Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\").",
+      "description": "Window-local x in the target window screenshot.",
       "type": "number"
      },
      "y": {
@@ -959,7 +959,7 @@
    "read_only": false
   },
   {
-   "description": "Move a previously-held mouse button to a new point via background X11 delivery. Requires an active mouse_button_down state; does not release the button. Returns the updated held-button state.",
+   "description": "Move the button held by mouse_button_down without releasing it. Reuse the same session and target. X11 uses background events. Native Wayland moves the shared virtual pointer.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -988,7 +988,7 @@
       "type": "string"
      },
      "steps": {
-      "description": "Intermediate MotionNotify events. Default: 20.",
+      "description": "Intermediate motion steps. Default 20.",
       "maximum": 200,
       "minimum": 1,
       "type": "integer"
@@ -998,7 +998,7 @@
       "type": "integer"
      },
      "x": {
-      "description": "Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\").",
+      "description": "Window-local x in the target window screenshot.",
       "type": "number"
      },
      "y": {
@@ -1016,7 +1016,7 @@
    "read_only": false
   },
   {
-   "description": "Release a previously-held mouse button via background X11 delivery. If x/y are omitted, releases at the last held position. Returns the current held-button state.",
+   "description": "Release this session's held button at x/y or at the last held point if both are omitted. Uses the same X11 background or native Wayland virtual pointer route as mouse_button_down.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -1051,7 +1051,7 @@
       "type": "integer"
      },
      "x": {
-      "description": "Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:\"desktop\" (or coordinate_frame:\"desktop\").",
+      "description": "Window-local x in the target window screenshot.",
       "type": "number"
      },
      "y": {
@@ -1065,14 +1065,14 @@
    "read_only": false
   },
   {
-   "description": "Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. Each drag item runs on its own session-scoped master pointer (true same-window concurrent draws on X11). Each item presses once, glides continuously through its whole path, and releases once — one smooth held drag, not a chain of clicks. A path is given either as a straight segment (from_x/from_y → to_x/to_y) or as a function `fn` = y(x) sampled over [x_from, x_to] in window-local pixels (e.g. fn:\"x\" is a diagonal, fn:\"300+120*sin(x/40)\" a sine wave). Functions support + - * / ^, sin/cos/tan, sqrt, abs, exp, ln, pi, e.",
+   "description": "Run two or more drags concurrently. X11 uses a separate MPX/XI2 master pointer per session. Native Wayland supports this through the private cua-compositor inject socket. Other Wayland sessions refuse parallel drags. Each item presses once, follows a window-local path and releases once. Supply a path, a straight segment or a function fn = y(x) sampled over [x_from, x_to]. Expressions support + - * / ^, sin/cos/tan, sqrt, abs, exp, ln, pi and e.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
      "drags": {
-      "description": "Two or more drag gestures to run concurrently, each on its own virtual master pointer.",
+      "description": "Two or more concurrent drags. X11 needs a distinct session for each.",
       "items": {
        "additionalProperties": false,
        "properties": {
@@ -1120,7 +1120,7 @@
          "type": "integer"
         },
         "session": {
-         "description": "Session/cursor id; also keys the virtual master pointer.",
+         "description": "Session or cursor ID. Selects the virtual master pointer on X11.",
          "type": "string"
         },
         "steps": {
@@ -1195,7 +1195,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
+      "description": "Omit for preferred background. Explicit background never activates a window and refuses unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on native Wayland except on niri.",
       "enum": [
        "background",
        "foreground"
@@ -1303,7 +1303,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
+      "description": "Omit for preferred background. Explicit background never activates a window and refuses unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on native Wayland except on niri.",
       "enum": [
        "background",
        "foreground"
@@ -1406,7 +1406,7 @@
     "properties": {
      "delivery_mode": {
       "default": "background",
-      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
+      "description": "Omit for preferred background. Explicit background never activates a window and refuses unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on native Wayland except on niri.",
       "enum": [
        "background",
        "foreground"
@@ -1506,7 +1506,7 @@
     "properties": {
      "delivery_mode": {
       "default": "background",
-      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
+      "description": "Omit for preferred background. Explicit background never activates a window and refuses unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on native Wayland except on niri.",
       "enum": [
        "background",
        "foreground"
@@ -1549,7 +1549,7 @@
    "read_only": false
   },
   {
-   "description": "Scroll the target pid's focused region via XSendEvent Button4/5. direction required; by defaults to line, amount defaults to 3.",
+   "description": "Scroll an accessible region or send wheel events at the requested point. Native Wayland shared pointer input needs foreground delivery. The default is three lines. Pass direction and optional by and amount.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -1583,7 +1583,7 @@
      },
      "delivery_mode": {
       "default": "background",
-      "description": "Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus.",
+      "description": "Omit for preferred background. Explicit background never activates a window and refuses unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on native Wayland except on niri.",
       "enum": [
        "background",
        "foreground"
@@ -1730,7 +1730,7 @@
    "read_only": false
   },
   {
-   "description": "Return the logical size of the main display in points plus its backing scale factor. Agents click in points; Retina displays have scale_factor 2.0. Requires no TCC permissions.",
+   "description": "Read logical desktop width, height and scale_factor without capturing pixels. On native Wayland, monitors lists powered and standby outputs. The frame spans powered outputs and frame_origin maps its top left to desktop layout coordinates, which can be negative. Use the largest output scale only as metadata. Use the delivered screenshot and capture_id to aim actions.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -1747,7 +1747,7 @@
    "read_only": true
   },
   {
-   "description": "Capture the full display in the desktop action coordinate frame. Use the returned PNG directly as the coordinate source for actions whose target is {kind:\"desktop\",display_id:\"primary\"}. No AT-SPI walk.",
+   "description": "Capture the desktop action frame. Use the delivered PNG with scope:\"desktop\" and its one-shot capture_id. Check capture_provenance, capture_coverage and inventory before targeting. A partial image or XWayland list can omit native windows. A layout change invalidates the capture, even when the dimensions stay the same. No AT-SPI walk.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -2107,14 +2107,14 @@
    "read_only": false
   },
   {
-   "description": "Check required permissions for cua-driver-rs on Linux. How to get them granted: `get_guide({topic:\"permissions\"})`.",
+   "description": "Read the current Linux session, compiled features, helpers and operation readiness without requesting consent. The prompt parameter is ignored. Actual capture, ScreenCast or RemoteDesktop input can still open a portal dialog. How to get them granted: `get_guide({topic:\"permissions\"})`.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
      "prompt": {
-      "description": "Accepted and ignored: Linux has no permission prompts, so the call only reports state.",
+      "description": "Accepted and ignored. This check never opens a consent dialog.",
       "type": "boolean"
      },
      "session": {

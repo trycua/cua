@@ -16,10 +16,10 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`drag`](#drag) | Drag between window screenshot points. | macOS, Linux, Windows |
 | [`scroll`](#scroll) | Scroll the target pid. | macOS, Linux, Windows |
 | [`move_cursor`](#move_cursor) | Move a cursor to (x, y). | macOS, Linux, Windows |
-| [`mouse_button_down`](#mouse_button_down) | Press and hold a mouse button at (x,y) via background X11 delivery. | Linux |
-| [`mouse_button_up`](#mouse_button_up) | Release a previously-held mouse button via background X11 delivery. | Linux |
-| [`mouse_drag`](#mouse_drag) | Move a previously-held mouse button to a new point via background X11 delivery. | Linux |
-| [`parallel_mouse_drag`](#parallel_mouse_drag) | Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. | Linux |
+| [`mouse_button_down`](#mouse_button_down) | Press and hold a button at a window point. | Linux |
+| [`mouse_button_up`](#mouse_button_up) | Release this session's held button at x/y or at the last held point if both are omitted. | Linux |
+| [`mouse_drag`](#mouse_drag) | Move the button held by mouse_button_down without releasing it. | Linux |
+| [`parallel_mouse_drag`](#parallel_mouse_drag) | Run two or more drags concurrently. | Linux |
 | [`set_agent_cursor_enabled`](#set_agent_cursor_enabled) | Show or hide the agent cursor owned by a session. | macOS, Linux, Windows |
 | [`set_agent_cursor_motion`](#set_agent_cursor_motion) | Configure the movement style, timing, effects and visibility timing for a session cursor. | macOS, Linux, Windows |
 | [`set_agent_cursor_theme`](#set_agent_cursor_theme) | Select an already-installed cursor theme for a session. | macOS, Linux, Windows |
@@ -77,7 +77,7 @@ Background window drags leave the physical pointer and frontmost window in place
 </Tab>
 <Tab value="Linux">
 
-Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds the button through the path. A covering app causes target_occluded. A dialog in this app can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. Unsupported background input returns background_unavailable. Limits and fallbacks: `get_guide({topic:"drag"})`.
+Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds the button through the path. A covering app causes target_occluded. A dialog in this app can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. Unsupported background input returns background_unavailable. Native Wayland shared pointer input needs foreground delivery. A foreground drag normally leaves the target focused except on niri. Limits and fallbacks: `get_guide({topic:"drag"})`.
 
 **Linux parameters**
 
@@ -86,7 +86,7 @@ Drag between window screenshot points. The X11 background virtual pointer (mpx_p
 | <span id="drag--linux--button"></span>`button` | `"left" \| "right" \| "middle"` |  | Mouse button. Default "left". |
 | <span id="drag--linux--coordinate_frame"></span>`coordinate_frame` | `"window" \| "desktop"` |  | Use get_window_state pixels (default) or "desktop" for get_desktop_state pixels translated to the target window. scope:"desktop" with pid/window_id also translates. |
 | <span id="drag--linux--cursor_id"></span>`cursor_id` | `string` |  | Optional multi-cursor instance id. Default: 'default'. |
-| <span id="drag--linux--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` | `"background"` | Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus. |
+| <span id="drag--linux--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` | `"background"` | Omit for preferred background. Explicit background never activates a window and refuses unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on native Wayland except on niri. |
 | <span id="drag--linux--duration_ms"></span>`duration_ms` | `integer` |  | Total drag duration. Default: 500. Range: 0 to 10000. |
 | <span id="drag--linux--from_x"></span>`from_x` | `number` | required | Drag start X: window-local pixels of the target window's own get_window_state screenshot; pass scope:"desktop" for get_desktop_state pixels. |
 | <span id="drag--linux--from_y"></span>`from_y` | `number` | required | Drag start Y (same frame as from_x). |
@@ -97,7 +97,7 @@ Drag between window screenshot points. The X11 background virtual pointer (mpx_p
 | <span id="drag--linux--steps"></span>`steps` | `integer` |  | Intermediate MotionNotify events. Default: 20. Range: 1 to 200. |
 | <span id="drag--linux--to_x"></span>`to_x` | `number` | required | Drag end X (same frame as from_x). |
 | <span id="drag--linux--to_y"></span>`to_y` | `number` | required | Drag end Y (same frame as from_x). |
-| <span id="drag--linux--window_id"></span>`window_id` | `integer` |  | Target window XID. Required. |
+| <span id="drag--linux--window_id"></span>`window_id` | `integer` |  | ID from list_windows. Required for a window drag. |
 
 </Tab>
 <Tab value="Windows">
@@ -173,7 +173,7 @@ Electron/Chromium windows drop background wheel events: there a background scrol
 </Tab>
 <Tab value="Linux">
 
-Scroll the target pid's focused region via XSendEvent Button4/5. direction required; by defaults to line, amount defaults to 3.
+Scroll an accessible region or send wheel events at the requested point. Native Wayland shared pointer input needs foreground delivery. The default is three lines. Pass direction and optional by and amount.
 
 **Linux parameters**
 
@@ -182,7 +182,7 @@ Scroll the target pid's focused region via XSendEvent Button4/5. direction requi
 | <span id="scroll--linux--amount"></span>`amount` | `integer` |  | Number of scroll steps. Default: 3. Range: 1 to 50. |
 | <span id="scroll--linux--coordinate_frame"></span>`coordinate_frame` | `"window" \| "desktop"` |  | Use get_window_state pixels (default) or "desktop" for get_desktop_state pixels translated to the target window. scope:"desktop" with pid/window_id also translates. |
 | <span id="scroll--linux--cursor_id"></span>`cursor_id` | `string` |  | Optional multi-cursor instance id. Default: 'default'. |
-| <span id="scroll--linux--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` | `"background"` | Background (default) avoids raising the window. X11 uses XTEST or a separate XInput2 pointer. Wayland portal input goes to compositor focus and cannot target an unfocused window. Missing libei returns background_unavailable. Explicit foreground activates the target, sends input and attempts to restore prior focus. |
+| <span id="scroll--linux--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` | `"background"` | Omit for preferred background. Explicit background never activates a window and refuses unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on native Wayland except on niri. |
 | <span id="scroll--linux--pid"></span>`pid` | `integer` |  | Target process ID. Required unless scope is "desktop" or element_token is supplied (the token carries the pid). |
 | <span id="scroll--linux--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | Use "desktop" with x,y and no pid/window_id for get_desktop_state screen coordinates; it always uses the real pointer, so it refuses an explicit delivery_mode "background" (omit delivery_mode or pass "foreground"). Default "window". |
 | <span id="scroll--linux--window_id"></span>`window_id` | `integer` |  | Window id from list_windows. Required with x/y; optional with element_token (the token carries it). |
@@ -304,7 +304,7 @@ Move the agent cursor overlay to (x, y). Does NOT move the real mouse cursor.
 
 ### `mouse_button_down`
 
-Press and hold a mouse button at (x,y) via background X11 delivery. Does not release the button; pair with mouse_drag / mouse_button_up. Returns the current held-button state.
+Press and hold a button at a window point. Pair with mouse_drag and mouse_button_up in the same session. X11 uses background events. Native Wayland requires a persistent wlr virtual pointer and can move the shared pointer. A portal input grant alone cannot hold a button across calls.
 
 Effect: destructive. Platforms: Linux.
 
@@ -317,7 +317,7 @@ Effect: destructive. Platforms: Linux.
 | <span id="mouse_button_down--pid"></span>`pid` | `integer` | required | Target process ID. |
 | <span id="mouse_button_down--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. When both are present, session takes precedence over cursor_id. |
 | <span id="mouse_button_down--window_id"></span>`window_id` | `integer` | required | Window id from list_windows. |
-| <span id="mouse_button_down--x"></span>`x` | `number` | required | Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:"desktop" (or coordinate_frame:"desktop"). |
+| <span id="mouse_button_down--x"></span>`x` | `number` | required | Window-local x in the target window screenshot. |
 | <span id="mouse_button_down--y"></span>`y` | `number` | required | Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x. |
 
 **Example arguments**
@@ -328,7 +328,7 @@ Effect: destructive. Platforms: Linux.
 
 ### `mouse_button_up`
 
-Release a previously-held mouse button via background X11 delivery. If x/y are omitted, releases at the last held position. Returns the current held-button state.
+Release this session's held button at x/y or at the last held point if both are omitted. Uses the same X11 background or native Wayland virtual pointer route as mouse_button_down.
 
 Effect: destructive. Platforms: Linux.
 
@@ -340,12 +340,12 @@ Effect: destructive. Platforms: Linux.
 | <span id="mouse_button_up--pid"></span>`pid` | `integer` |  | Optional process ID; must match the held button's target. |
 | <span id="mouse_button_up--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. When both are present, session takes precedence over cursor_id. |
 | <span id="mouse_button_up--window_id"></span>`window_id` | `integer` |  | Optional window id; must match the held button's target. |
-| <span id="mouse_button_up--x"></span>`x` | `number` |  | Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:"desktop" (or coordinate_frame:"desktop"). |
+| <span id="mouse_button_up--x"></span>`x` | `number` |  | Window-local x in the target window screenshot. |
 | <span id="mouse_button_up--y"></span>`y` | `number` |  | Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x. |
 
 ### `mouse_drag`
 
-Move a previously-held mouse button to a new point via background X11 delivery. Requires an active mouse_button_down state; does not release the button. Returns the updated held-button state.
+Move the button held by mouse_button_down without releasing it. Reuse the same session and target. X11 uses background events. Native Wayland moves the shared virtual pointer.
 
 Effect: destructive. Platforms: Linux.
 
@@ -356,9 +356,9 @@ Effect: destructive. Platforms: Linux.
 | <span id="mouse_drag--from_zoom"></span>`from_zoom` | `boolean` |  | Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space. |
 | <span id="mouse_drag--pid"></span>`pid` | `integer` |  | Optional process ID; must match the held button's target. |
 | <span id="mouse_drag--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. When both are present, session takes precedence over cursor_id. |
-| <span id="mouse_drag--steps"></span>`steps` | `integer` |  | Intermediate MotionNotify events. Default: 20. Range: 1 to 200. |
+| <span id="mouse_drag--steps"></span>`steps` | `integer` |  | Intermediate motion steps. Default 20. Range: 1 to 200. |
 | <span id="mouse_drag--window_id"></span>`window_id` | `integer` |  | Optional window id; must match the held button's target. |
-| <span id="mouse_drag--x"></span>`x` | `number` | required | Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:"desktop" (or coordinate_frame:"desktop"). |
+| <span id="mouse_drag--x"></span>`x` | `number` | required | Window-local x in the target window screenshot. |
 | <span id="mouse_drag--y"></span>`y` | `number` | required | Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x. |
 
 **Example arguments**
@@ -369,13 +369,13 @@ Effect: destructive. Platforms: Linux.
 
 ### `parallel_mouse_drag`
 
-Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. Each drag item runs on its own session-scoped master pointer (true same-window concurrent draws on X11). Each item presses once, glides continuously through its whole path, and releases once: one smooth held drag, not a chain of clicks. A path is given either as a straight segment (from_x/from_y → to_x/to_y) or as a function `fn` = y(x) sampled over [x_from, x_to] in window-local pixels (e.g. fn:"x" is a diagonal, fn:"300+120*sin(x/40)" a sine wave). Functions support + - * / ^, sin/cos/tan, sqrt, abs, exp, ln, pi, e.
+Run two or more drags concurrently. X11 uses a separate MPX/XI2 master pointer per session. Native Wayland supports this through the private cua-compositor inject socket. Other Wayland sessions refuse parallel drags. Each item presses once, follows a window-local path and releases once. Supply a path, a straight segment or a function fn = y(x) sampled over [x_from, x_to]. Expressions support + - * / ^, sin/cos/tan, sqrt, abs, exp, ln, pi and e.
 
 Effect: destructive. Platforms: Linux.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="parallel_mouse_drag--drags"></span>`drags` | `object[]` | required | Two or more drag gestures to run concurrently, each on its own virtual master pointer. Items: 2 to any. |
+| <span id="parallel_mouse_drag--drags"></span>`drags` | `object[]` | required | Two or more concurrent drags. X11 needs a distinct session for each. Items: 2 to any. |
 | <span id="parallel_mouse_drag--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 
 **Example arguments**

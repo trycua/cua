@@ -125,7 +125,7 @@ Per record: window_id, pid, app_name, title, bounds, layer, z_index, is_on_scree
 </Tab>
 <Tab value="Linux">
 
-List top-level windows. Each record includes z_index (integer or null; higher values are closer to the front; null means stacking order is unavailable and callers must not infer one). To select a frontmost candidate, take the maximum integer z_index; if every value is null, use an explicit fallback instead of relying on array order. Filter with `app` or `pid`: an unfiltered call lists every window on the host.
+List top-level windows with owner and geometry_status. Filter by app or pid. Higher z_index means closer to the front. A null index means unknown stacking. Check inventory.completeness and inventory.reason before treating an empty result as conclusive. On Wayland the default XWayland backend can hide native windows. Start the driver with CUA_DRIVER_RS_ENABLE_WAYLAND=1 to include them. A failed enumeration returns window_enumeration_failed.
 
 **Linux parameters**
 
@@ -302,14 +302,14 @@ Persistently activate an app and leave it in the foreground. Most input does not
 </Tab>
 <Tab value="Linux">
 
-Persistently activate a window so subsequent input lands on it. This deliberately breaks the no-foreground contract and is not part of the normal input ladder. For an ordinary `background_unavailable` response, retry only the refused action with `delivery_mode:"foreground"`; the input tool performs its own activate, act, and restore sequence. Use `bring_to_front` only for a focus-proxy surface that must remain foreground across multiple calls, such as a remote desktop session, or when repeated action-scoped activation prevents the remote surface from accepting input. X11: EWMH _NET_ACTIVE_WINDOW activation (the `wmctrl -a` equivalent, with proper timestamp handling to beat focus-stealing prevention). Wayland: activates through a target-addressable compositor adapter (wlroots foreign-toplevel or the GNOME Shell helper) and refuses when the compositor offers no safe adapter. Matches the macOS / Windows bring_to_front rung.
+Activate a specific window and leave it focused. Use this when the next calls require persistent focus, such as a remote desktop. For an authorized one-off foreground action, request `delivery_mode:"foreground"` on that action instead. Native Wayland requires a compositor that can target and confirm this window.
 
 **Linux parameters**
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="bring_to_front--linux--pid"></span>`pid` | `integer` | required | Process ID of the app to activate. |
-| <span id="bring_to_front--linux--window_id"></span>`window_id` | `integer` |  | X11 window id (xid) to activate. If omitted, the first window of `pid` is used. |
+| <span id="bring_to_front--linux--window_id"></span>`window_id` | `integer` |  | ID from list_windows. Required for the Hyprland plugin or when the target is ambiguous. |
 
 </Tab>
 <Tab value="Windows">
@@ -344,9 +344,27 @@ Implementation uses the `AttachThreadInput` trick to bypass Windows' foreground-
 
 ### `set_window_frame`
 
+Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
+
+<Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
+<Tab value="macOS">
+
 Set one exact top-level window's frame in the desktop-coordinate space reported by list_windows and verify the resulting geometry through an independent readback.
 
-Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
+</Tab>
+<Tab value="Linux">
+
+Move or resize one exact top-level window in the desktop coordinates reported by list_windows. Check the returned readback. X11 and XWayland support move and resize. Native Wayland supports moving a GNOME WinRects API 13+ window at unchanged size and managing supported floating windows on Sway, Hyprland and niri. Unsupported compositors, tiled targets and unverified geometry refuse.
+
+</Tab>
+<Tab value="Windows">
+
+Set one exact top-level window's frame in the desktop-coordinate space reported by list_windows and verify the resulting geometry through an independent readback.
+
+</Tab>
+</Tabs>
+
+**Parameters on every platform**
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -366,9 +384,27 @@ Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 
 ### `invoke_menu`
 
+Effect: destructive. Platforms: macOS, Linux, Windows.
+
+<Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
+<Tab value="macOS">
+
 Resolve an exact application-menu path one live native level at a time and normally invoke its final item through accessibility APIs. Missing, ambiguous, structurally mismatched, and other disabled segments fail closed; this tool never falls back to pixels. On macOS, a disabled Save (⌘S) in a background document window with a known document path is saved through the app’s scripting interface using Apple Events instead, without activating the app. This requires per-app Automation consent and may show macOS’s first-use consent prompt; denied permission refuses the save. Menu paths and refusals: `get_guide({topic:"menus"})`.
 
-Effect: destructive. Platforms: macOS, Linux, Windows.
+</Tab>
+<Tab value="Linux">
+
+Invoke an exact path of live AT-SPI menu labels. Missing, ambiguous or disabled items refuse without a pixel fallback. X11 background delivery uses only exposed items. Native Wayland refuses omitted and explicit background delivery with background_unavailable (menu_open_grabs_keyboard), before activating any window. Explicit foreground delivery may activate the target and open menus. It attempts to restore previous focus unless focus changed independently. Verify the command in fresh state. Menu paths and refusals: `get_guide({topic:"menus"})`.
+
+</Tab>
+<Tab value="Windows">
+
+Resolve an exact application-menu path one live native level at a time and normally invoke its final item through accessibility APIs. Missing, ambiguous, structurally mismatched, and other disabled segments fail closed; this tool never falls back to pixels. On macOS, a disabled Save (⌘S) in a background document window with a known document path is saved through the app’s scripting interface using Apple Events instead, without activating the app. This requires per-app Automation consent and may show macOS’s first-use consent prompt; denied permission refuses the save. Menu paths and refusals: `get_guide({topic:"menus"})`.
+
+</Tab>
+</Tabs>
+
+**Parameters on every platform**
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -434,11 +470,7 @@ For app_unresponsive wait and read again. For screen_locked wake and unlock the 
 </Tab>
 <Tab value="Linux">
 
-Read a window's AT-SPI tree and screenshot. Compare both. For row [N] use element_token `<snapshot_id>:N`. Each tree read replaces this session's tokens for that window. Use `since:"latest"` for changes or `query` to narrow a large tree. Truncated results are partial.
-
-`@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px and 1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface cannot be identified. window_minimized omits stale KWin images.
-
-For an open context menu or popover, read the click result's `popup.window_id` to get its item tokens. These windows are absent from list_windows.
+Read a window's AT-SPI tree and optional screenshot. For row [N] use element_token `<snapshot_id>:N`. Each tree read replaces this session's tokens for that window. Use `since:"latest"` for changes or `query` to narrow a large tree. Truncated results are partial. On X11 and native Wayland, `@(cx,cy) WxH` and screenshot_frame use delivered image pixels. Use capture_id with those pixels. frame uses desktop coordinates and geometry_status reports placement. Check frame_suppressed_reason when projection is unavailable. frame_scale reports resizing (default cap 1568 px and 1.15 MP). capture_provenance.scope distinguishes exact_window from verified_crop. An unverified surface or minimized KWin window returns screenshot_error without an image. Use the tree when available or refresh after making the window fully visible on one output. For a context menu or popover, read popup.window_id from the click result.
 
 **Linux parameters**
 
@@ -449,7 +481,7 @@ For an open context menu or popover, read the click result's `popup.window_id` t
 | <span id="get_window_state--linux--max_elements"></span>`max_elements` | `integer` |  | Walk limit (default 250 or saved setting, 5000 with full_output). With query, limits matching rows instead (default 5000). timeout_ms bounds the search. Minimum: 1. |
 | <span id="get_window_state--linux--pid"></span>`pid` | `integer` | required | Process ID that owns the window. |
 | <span id="get_window_state--linux--screenshot_out_file"></span>`screenshot_out_file` | `string` |  | When set, write the PNG to this file path (~ expanded) instead of embedding base64 in the response. The structured output carries screenshot_file_path instead. |
-| <span id="get_window_state--linux--window_id"></span>`window_id` | `integer` |  | ID from list_windows or popup.window_id from a click. Defaults to the open popup, then the focused, active or largest window of pid. |
+| <span id="get_window_state--linux--window_id"></span>`window_id` | `integer` |  | ID from list_windows or popup.window_id from a click. Supply it to disambiguate same-process windows. |
 
 </Tab>
 <Tab value="Windows">
@@ -552,7 +584,7 @@ Capture the full display. The long edge is capped at `max_image_dimension` (the 
 </Tab>
 <Tab value="Linux">
 
-Capture the full display in the desktop action coordinate frame. Use the returned PNG directly as the coordinate source for actions whose target is &#123;kind:"desktop",display_id:"primary"&#125;. No AT-SPI walk.
+Capture the desktop action frame. Use the delivered PNG with scope:"desktop" and its one-shot capture_id. Check capture_provenance, capture_coverage and inventory before targeting. A partial image or XWayland list can omit native windows. A layout change invalidates the capture, even when the dimensions stay the same. No AT-SPI walk.
 
 </Tab>
 <Tab value="Windows">
@@ -582,7 +614,7 @@ Return the logical size of the main display in points plus its backing scale fac
 </Tab>
 <Tab value="Linux">
 
-Return the logical size of the main display in points plus its backing scale factor. Agents click in points; Retina displays have scale_factor 2.0. Requires no TCC permissions.
+Read logical desktop width, height and scale_factor without capturing pixels. On native Wayland, monitors lists powered and standby outputs. The frame spans powered outputs and frame_origin maps its top left to desktop layout coordinates, which can be negative. Use the largest output scale only as metadata. Use the delivered screenshot and capture_id to aim actions.
 
 </Tab>
 <Tab value="Windows">

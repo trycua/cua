@@ -431,22 +431,20 @@ impl Tool for GetWindowStateTool {
     fn def(&self) -> &ToolDef {
         GWS_DEF.get_or_init(|| ToolDef {
             name: "get_window_state".into(),
-            description: "Read a window's AT-SPI tree and screenshot. Compare both. For row [N] use element_token \
+            description: "Read a window's AT-SPI tree and optional screenshot. For row [N] use element_token \
                 `<snapshot_id>:N`. Each tree read replaces this session's tokens for that window. Use \
-                `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are \
-                partial.\n\
-                \n\
-                `@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and \
-                hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px \
-                and 1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface \
-                cannot be identified. window_minimized omits stale KWin images.\n\
-                \n\
-                For an open context menu or popover, read the click result's `popup.window_id` to get its \
-                item tokens. These windows are absent from list_windows.".into(),
+                `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are partial. \
+                On X11 and native Wayland, `@(cx,cy) WxH` and screenshot_frame use delivered image pixels. Use \
+                capture_id with those pixels. frame uses desktop coordinates and geometry_status reports \
+                placement. Check frame_suppressed_reason when projection is unavailable. frame_scale reports \
+                resizing (default cap 1568 px and 1.15 MP). capture_provenance.scope distinguishes exact_window \
+                from verified_crop. An unverified surface or minimized KWin window returns screenshot_error \
+                without an image. Use the tree when available or refresh after making the window fully visible \
+                on one output. For a context menu or popover, read popup.window_id from the click result.".into(),
             input_schema: cua_driver_core::window_state_view::extend_input_schema(json!({"type":"object","required":["pid"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "pid":{"type":"integer","description":"Process ID that owns the window."},
-                "window_id":{"type":"integer","description":"ID from list_windows or popup.window_id from a click. Defaults to the open popup, then the focused, active or largest window of pid."},
+                "window_id":{"type":"integer","description":"ID from list_windows or popup.window_id from a click. Supply it to disambiguate same-process windows."},
                 "include_accessibility_tree":{"type":"boolean",
                     "description":"Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required."},
                 "include_screenshot":{"type":"boolean",

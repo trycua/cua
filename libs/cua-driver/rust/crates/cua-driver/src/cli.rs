@@ -5083,7 +5083,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {
                 "name": "doctor",
                 "abstract": "Run platform-aware diagnostic probes.",
-                "discussion": "Exit code is non-zero when any probe is an error. On macOS it warns about other copies of CuaDriver.app that macOS can launch instead of the installed one, and about permission rows tied to a different path or version.",
+                "discussion": "Errors cause a nonzero exit. With --strict, warnings also cause a nonzero exit and set JSON ok to false. On Linux, run this command in the same environment as the server. The JSON capabilities report includes the selected backend, compositor, helpers, compiled portal features and readiness by operation. The probes check AT-SPI and FFmpeg without requesting portal consent. On macOS it warns about other copies of CuaDriver.app that macOS can launch instead of the installed one, and about permission rows tied to a different path or version.",
                 "arguments": no_args,
                 "options": no_options,
                 "flags": [{"name":"json","short_name":null,"help":"Emit the probe report as JSON.","default_value":false},{"name":"strict","short_name":null,"help":"Exit nonzero on warnings as well as errors.","default_value":false},{"name":"fix","short_name":null,"help":"macOS: make LaunchServices forget every other copy of CuaDriver.app. No files are deleted.","default_value":false}],
@@ -5092,7 +5092,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {
                 "name": "test",
                 "abstract": "Check that Cua Driver works on this computer.",
-                "discussion": "Checks the macOS permissions (Linux and Windows have none to check), a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
+                "discussion": "Checks macOS permissions, a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
                 "arguments": no_args,
                 "options": no_options,
                 "flags": [{"name":"json","short_name":null,"help":"Emit the result as JSON.","default_value":false}],

@@ -26,9 +26,10 @@ impl Tool for GetDesktopStateTool {
     fn def(&self) -> &ToolDef {
         GDS_DEF.get_or_init(|| ToolDef {
             name: "get_desktop_state".into(),
-            description: "Capture the full display in the desktop action coordinate frame. \
-                Use the returned PNG directly as the coordinate source for actions whose target is \
-                {kind:\"desktop\",display_id:\"primary\"}. No AT-SPI walk.".into(),
+            description: "Capture the desktop action frame. Use the delivered PNG with scope:\"desktop\" and its one-shot \
+                capture_id. Check capture_provenance, capture_coverage and inventory before targeting. A partial \
+                image or XWayland list can omit native windows. A layout change invalidates the capture, even \
+                when the dimensions stay the same. No AT-SPI walk.".into(),
             input_schema: json!({"type":"object","properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "screenshot_out_file":{"type":"string","description":"Write PNG here instead of base64."},

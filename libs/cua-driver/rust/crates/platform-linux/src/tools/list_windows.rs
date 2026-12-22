@@ -50,12 +50,11 @@ impl Tool for ListWindowsTool {
     fn def(&self) -> &ToolDef {
         LIST_WINDOWS_DEF.get_or_init(|| ToolDef {
             name: "list_windows".into(),
-            description: "List top-level windows. Each record includes z_index (integer or null; \
-                higher values are closer to the front; null means stacking order is unavailable \
-                and callers must not infer one). To select a frontmost candidate, take the maximum \
-                integer z_index; if every value is null, use an explicit fallback instead of \
-                relying on array order. Filter with `app` or `pid`: an unfiltered call lists \
-                every window on the host.".into(),
+            description: "List top-level windows with owner and geometry_status. Filter by app or pid. Higher z_index \
+                means closer to the front. A null index means unknown stacking. Check inventory.completeness and \
+                inventory.reason before treating an empty result as conclusive. On Wayland the default XWayland \
+                backend can hide native windows. Start the driver with CUA_DRIVER_RS_ENABLE_WAYLAND=1 to include \
+                them. A failed enumeration returns window_enumeration_failed.".into(),
             input_schema: json!({"type":"object","properties":{
                 "pid":{"type":"integer","description":"Only list windows owned by this process ID."},
                 "app":{"type":"string","description":cua_driver_core::tool_args::LIST_WINDOWS_APP_FILTER_DESCRIPTION},

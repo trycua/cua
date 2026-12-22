@@ -1070,15 +1070,12 @@ impl Tool for ClickTool {
     fn def(&self) -> &ToolDef {
         CLICK_DEF.get_or_init(|| ToolDef {
             name: "click".into(),
-            description: "Prefer `pid` and `element_token` from the latest window tree. For a missing or \
-                custom-drawn target, use window_id and window screenshot x/y (from_zoom:true for zoom \
-                pixels). Out-of-window points are refused. Check window_point and screen_point in the \
-                result.\n\
-                \n\
-                Background pixel clicks try the accessible action or container selection first, then the \
-                virtual pointer. A newly opened menu returns popup.window_id for get_window_state. X11 \
-                supports left, middle, right and modifiers. Native Wayland accepts only unmodified left \
-                clicks.".into(),
+            description: "Prefer `pid` and `element_token` from the latest window tree. For a custom-drawn target, use \
+                window_id and screenshot x/y with capture_id (`from_zoom:true` for zoom pixels). (0, 0) is the \
+                top left. Check window_point and screen_point. Only an unmodified single left click can use the \
+                accessible-action shortcut. X11 supports modifiers. Native Wayland pointer routes can deliver \
+                left, middle and right clicks where supported, without modifiers. A shared seat needs explicit \
+                foreground delivery for window input. Use popup.window_id to inspect a newly opened menu.".into(),
             input_schema: json!({
                 // `pid` is conditionally required (validated in code: needed for
                 // window/element clicks, omitted for windowless scope="desktop"),
@@ -1093,10 +1090,7 @@ impl Tool for ClickTool {
                     "y":{"type":"number","description":"Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x."},
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
                     "capture_id":{"type":"string","description":"Optional one-shot binding to the exact PNG returned by get_window_state or get_desktop_state. When present, x/y are interpreted in that capture and admitted before native dispatch."},
-                    // Shape matches the shared button_schema() canon (string +
-                    // [left,right,middle]); kept inline to carry the Linux/Wayland
-                    // back-compat prose the click button-schema test asserts on.
-                    "button":{"type":"string","enum":["left","right","middle"],"description":"Mouse button. Default: \"left\" (legacy back-compat). X11: routed via ButtonPress/Release with the matching evdev code. Native Wayland: only left-button is supported via the virtual-pointer protocol; right/middle return an error."},
+                    "button":{"type":"string","enum":["left","right","middle"],"description":"Mouse button. Default left. Native Wayland virtual-pointer and libei routes support right and middle buttons when available. Modified clicks require X11."},
                     "count":{"type":"integer","minimum":1,"maximum":3,"description":"Number of clicks in one press train: 1 (default), 2 = double-click, 3 = triple-click (line/paragraph selection). There is no separate triple_click tool — pass count: 3 here."},
                     "modifier": cua_driver_core::tool_schema::modifier_schema(),
                     "from_zoom":{"type":"boolean","description":"Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space."},

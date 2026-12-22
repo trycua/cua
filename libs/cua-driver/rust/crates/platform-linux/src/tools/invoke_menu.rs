@@ -165,7 +165,12 @@ impl Tool for InvokeMenuTool {
                 cua_driver_contract::tool_contract("invoke_menu").expect("invoke_menu contract");
             ToolDef {
                 name: contract.name,
-                description: contract.description,
+                description: "Invoke an exact path of live AT-SPI menu labels. Missing, ambiguous or disabled items refuse \
+                without a pixel fallback. X11 background delivery uses only exposed items. Native Wayland \
+                refuses omitted and explicit background delivery with background_unavailable \
+                (menu_open_grabs_keyboard), before activating any window. Explicit foreground delivery may \
+                activate the target and open menus. It attempts to restore previous focus unless focus changed \
+                independently. Verify the command in fresh state.".into(),
                 input_schema: contract.input_schema,
                 read_only: contract.annotations.read_only,
                 destructive: contract.annotations.destructive,

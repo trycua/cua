@@ -20,10 +20,10 @@ impl Tool for GetScreenSizeTool {
     fn def(&self) -> &ToolDef {
         GSS_DEF.get_or_init(|| ToolDef {
             name: "get_screen_size".into(),
-            description: "Return the logical size of the main display in points plus its backing \
-                scale factor. Agents click in points; Retina displays have scale_factor 2.0. \
-                Requires no TCC permissions."
-                .into(),
+            description: "Read logical desktop width, height and scale_factor without capturing pixels. On native Wayland, \
+                monitors lists powered and standby outputs. The frame spans powered outputs and frame_origin \
+                maps its top left to desktop layout coordinates, which can be negative. Use the largest output \
+                scale only as metadata. Use the delivered screenshot and capture_id to aim actions.".into(),
             input_schema: json!({"type":"object","properties":{
                 "session": cua_driver_core::tool_schema::session_schema()
             },"additionalProperties":false}),

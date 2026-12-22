@@ -175,12 +175,12 @@ impl Tool for DragTool {
             description: "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) \
                 holds the button through the path. A covering app causes target_occluded. A dialog in this app \
                 can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. \
-                Unsupported background input returns background_unavailable.".into(),
+                Unsupported background input returns background_unavailable. Native Wayland shared pointer input needs foreground delivery. A foreground drag normally leaves the target focused except on niri.".into(),
             input_schema: json!({"type":"object","required":["from_x","from_y","to_x","to_y"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},
                 "pid":{"type":"integer","description":"Target process ID. Required unless scope is \"desktop\"."},
-                "window_id":{"type":"integer","description":"Target window XID. Required."},
+                "window_id":{"type":"integer","description":"ID from list_windows. Required for a window drag."},
                 "from_x":{"type":"number","description":"Drag start X: window-local pixels of the target window's own get_window_state screenshot; pass scope:\"desktop\" for get_desktop_state pixels."},
                 "from_y":{"type":"number","description":"Drag start Y (same frame as from_x)."},
                 "to_x":{"type":"number","description":"Drag end X (same frame as from_x)."},

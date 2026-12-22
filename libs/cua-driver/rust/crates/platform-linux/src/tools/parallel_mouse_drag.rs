@@ -25,15 +25,14 @@ impl Tool for ParallelMouseDragTool {
     fn def(&self) -> &ToolDef {
         PMDRAG_DEF.get_or_init(|| ToolDef {
             name: "parallel_mouse_drag".into(),
-            description: "Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. \
-                Each drag item runs on its own session-scoped master pointer (true same-window concurrent draws on X11). \
-                Each item presses once, glides continuously through its whole path, and releases once — one smooth held \
-                drag, not a chain of clicks. A path is given either as a straight segment (from_x/from_y → to_x/to_y) or \
-                as a function `fn` = y(x) sampled over [x_from, x_to] in window-local pixels (e.g. fn:\"x\" is a diagonal, \
-                fn:\"300+120*sin(x/40)\" a sine wave). Functions support + - * / ^, sin/cos/tan, sqrt, abs, exp, ln, pi, e.".into(),
+            description: "Run two or more drags concurrently. X11 uses a separate MPX/XI2 master pointer per session. \
+                Native Wayland supports this through the private cua-compositor inject socket. Other Wayland \
+                sessions refuse parallel drags. Each item presses once, follows a window-local path and releases \
+                once. Supply a path, a straight segment or a function fn = y(x) sampled over [x_from, x_to]. \
+                Expressions support + - * / ^, sin/cos/tan, sqrt, abs, exp, ln, pi and e.".into(),
             input_schema: json!({"type":"object","required":["drags"],"properties":{
-                "drags":{"type":"array","minItems":2,"description":"Two or more drag gestures to run concurrently, each on its own virtual master pointer.","items":{"type":"object","required":["session","window_id"],"properties":{
-                    "session":{"type":"string","description":"Session/cursor id; also keys the virtual master pointer."},
+                "drags":{"type":"array","minItems":2,"description":"Two or more concurrent drags. X11 needs a distinct session for each.","items":{"type":"object","required":["session","window_id"],"properties":{
+                    "session":{"type":"string","description":"Session or cursor ID. Selects the virtual master pointer on X11."},
                     "window_id":{"type":"integer","description":"Window id from list_windows."},
                     "path":{"type":"array","items":{"type":"array","items":{"type":"number"}},"description":"Explicit window-local waypoints [[x,y],...] (>=2); pressed once, glided through, released once. Takes precedence over fn/from-to."},
                     "fn":{"type":"string","description":"Expression y(x) in window-local pixels; sampled over [x_from,x_to]. Mutually exclusive with from_x/to_x."},

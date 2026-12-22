@@ -241,10 +241,11 @@ pub fn delivery_mode_schema() -> Value {
     // (the gate compares shape only — descriptions may vary per platform). The
     // `default` advertisement is additive on top of the canon shape.
     let mut v = cua_driver_core::tool_schema::delivery_mode_schema_with(
-        "Background (default) avoids raising the window. Shared Wayland input \
-         requires foreground. Background calls need an accessible action or an \
-         exact window-targeted sender. Explicit foreground can activate the \
-         target and attempts to restore prior focus.",
+        "Omit for preferred background. Explicit background never activates a window and refuses \
+                unavailable delivery. Shared Wayland window input requires foreground. Foreground can activate \
+                the target. Keys, typing and ordinary single clicks attempt focus restoration. Right clicks and \
+                set_value can leave focus on the target. Double clicks, drags and scrolls usually leave focus on \
+                native Wayland except on niri.",
     );
     v["default"] = serde_json::json!("background");
     v

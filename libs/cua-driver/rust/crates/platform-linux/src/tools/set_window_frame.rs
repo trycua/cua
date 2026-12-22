@@ -22,7 +22,11 @@ impl Tool for SetWindowFrameTool {
                 .expect("set_window_frame contract");
             ToolDef {
                 name: contract.name,
-                description: contract.description,
+                description: "Move or resize one exact top-level window in the desktop coordinates reported by list_windows. \
+                Check the returned readback. X11 and XWayland support move and resize. Native Wayland supports \
+                moving a GNOME WinRects API 13+ window at unchanged size and managing supported floating windows \
+                on Sway, Hyprland and niri. Unsupported compositors, tiled targets and unverified geometry \
+                refuse.".into(),
                 input_schema: contract.input_schema,
                 read_only: contract.annotations.read_only,
                 destructive: contract.annotations.destructive,

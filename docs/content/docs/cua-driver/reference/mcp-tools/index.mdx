@@ -109,10 +109,10 @@ Drag, scroll, move the pointer, and press or release buttons. [Reference](/cua-d
 | <span id="drag"></span>[`drag`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#drag) | Drag between window screenshot points. | macOS, Linux, Windows |
 | <span id="scroll"></span>[`scroll`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#scroll) | Scroll the target pid. | macOS, Linux, Windows |
 | <span id="move_cursor"></span>[`move_cursor`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#move_cursor) | Move a cursor to (x, y). | macOS, Linux, Windows |
-| <span id="mouse_button_down"></span>[`mouse_button_down`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#mouse_button_down) | Press and hold a mouse button at (x,y) via background X11 delivery. | Linux |
-| <span id="mouse_button_up"></span>[`mouse_button_up`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#mouse_button_up) | Release a previously-held mouse button via background X11 delivery. | Linux |
-| <span id="mouse_drag"></span>[`mouse_drag`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#mouse_drag) | Move a previously-held mouse button to a new point via background X11 delivery. | Linux |
-| <span id="parallel_mouse_drag"></span>[`parallel_mouse_drag`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#parallel_mouse_drag) | Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. | Linux |
+| <span id="mouse_button_down"></span>[`mouse_button_down`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#mouse_button_down) | Press and hold a button at a window point. | Linux |
+| <span id="mouse_button_up"></span>[`mouse_button_up`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#mouse_button_up) | Release this session's held button at x/y or at the last held point if both are omitted. | Linux |
+| <span id="mouse_drag"></span>[`mouse_drag`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#mouse_drag) | Move the button held by mouse_button_down without releasing it. | Linux |
+| <span id="parallel_mouse_drag"></span>[`parallel_mouse_drag`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#parallel_mouse_drag) | Run two or more drags concurrently. | Linux |
 
 ## Typing tools
 

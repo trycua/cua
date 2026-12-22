@@ -1298,7 +1298,7 @@
   {
    "abstract": "Run platform-aware diagnostic probes.",
    "arguments": [],
-   "discussion": "Exit code is non-zero when any probe is an error. On macOS it warns about other copies of CuaDriver.app that macOS can launch instead of the installed one, and about permission rows tied to a different path or version.",
+   "discussion": "Errors cause a nonzero exit. With --strict, warnings also cause a nonzero exit and set JSON ok to false. On Linux, run this command in the same environment as the server. The JSON capabilities report includes the selected backend, compositor, helpers, compiled portal features and readiness by operation. The probes check AT-SPI and FFmpeg without requesting portal consent. On macOS it warns about other copies of CuaDriver.app that macOS can launch instead of the installed one, and about permission rows tied to a different path or version.",
    "examples": [
     {
      "command": "cua-driver doctor",
@@ -1307,6 +1307,10 @@
     {
      "command": "cua-driver doctor --json",
      "description": "Emit the probe report as JSON"
+    },
+    {
+     "command": "cua-driver doctor --strict",
+     "description": "Exit nonzero on warnings and errors"
     },
     {
      "command": "cua-driver doctor --fix",
@@ -1318,6 +1322,12 @@
      "default_value": false,
      "help": "Emit the probe report as JSON.",
      "name": "json",
+     "short_name": null
+    },
+    {
+     "default_value": false,
+     "help": "Exit nonzero on warnings as well as errors.",
+     "name": "strict",
      "short_name": null
     },
     {
@@ -1334,7 +1344,7 @@
   {
    "abstract": "Check that Cua Driver works on this computer.",
    "arguments": [],
-   "discussion": "Checks the macOS permissions (Linux and Windows have none to check), a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
+   "discussion": "Checks macOS permissions, a screen read, Cua Driver's own pointer, and (macOS) typing in a background TextEdit window that is closed without saving. Exit code is 0 when everything works and 1 when something needs fixing.",
    "examples": [
     {
      "command": "cua-driver test",

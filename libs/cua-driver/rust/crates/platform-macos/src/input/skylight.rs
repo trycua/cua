@@ -1616,9 +1616,9 @@ pub fn with_foreground_assist(
 
 /// Like [`with_foreground_assist`], running post-activation preparation
 /// (enablement checks, element focus, settle waits) while the focus loan is
-/// still `Acquiring` (bounded by `MAX_BORROW_DURATION` rather than the
-/// 250 ms post-validation idle gap), then re-validating target focus right
-/// before running `body`.
+/// still `Acquiring` (bounded by `MAX_BORROW_DURATION`; the idle gap runs
+/// only between workers), then re-validating target focus right before
+/// running `body`.
 pub fn with_foreground_assist_prepared(
     target_pid: libc::pid_t,
     target_wid: u32,

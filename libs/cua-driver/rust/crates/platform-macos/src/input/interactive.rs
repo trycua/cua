@@ -29,7 +29,7 @@ use std::{
 
 use core_graphics::{
     event::{CGEvent, CGEventFlags, CGEventType, CGMouseButton, EventField, ScrollEventUnit},
-    event_source::{CGEventSource, CGEventSourceStateID},
+    event_source::CGEventSource,
     geometry::CGPoint,
 };
 use foreign_types::ForeignType;
@@ -218,12 +218,10 @@ fn run_worker(
     receiver: Receiver<WorkItem>,
     ready: mpsc::Sender<Result<()>>,
 ) {
-    let source = match CGEventSource::new(CGEventSourceStateID::HIDSystemState) {
+    let source = match super::source::agent_event_source() {
         Ok(source) => source,
-        Err(_) => {
-            let _ = ready.send(Err(InteractiveInputError::Native(
-                "CGEventSource::new failed".to_owned(),
-            )));
+        Err(error) => {
+            let _ = ready.send(Err(InteractiveInputError::Native(error.to_string())));
             return;
         }
     };
@@ -682,7 +680,7 @@ mod tests {
         // A secondary display left of the main one, at 1440x900 points.
         let config = InteractiveInputConfig::display(-1440.0, 0.0, 1440.0, 900.0);
         let bounds = target_window_bounds(&config).unwrap();
-        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let source = crate::input::source::agent_event_source().unwrap();
         let state = NativeInputState::new(config, source, bounds);
         let (point, local) = state.resolve_point(0.5, 0.25).unwrap();
         assert_eq!((point.x, point.y), (-720.0, 225.0));

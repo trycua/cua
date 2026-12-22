@@ -22,7 +22,6 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventType, CGMouseButton};
-use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,7 +181,7 @@ impl ReleasePoster for HidReleasePoster {
             HeldMouseButton::Right => (CGEventType::RightMouseUp, CGMouseButton::Right),
             HeldMouseButton::Middle => (CGEventType::OtherMouseUp, CGMouseButton::Center),
         };
-        let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        let Ok(source) = super::source::agent_event_source() else {
             return;
         };
         let point = CGPoint::new(point.0, point.1);
@@ -192,7 +191,7 @@ impl ReleasePoster for HidReleasePoster {
     }
 
     fn key_up(&self, key_code: u16) {
-        let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        let Ok(source) = super::source::agent_event_source() else {
             return;
         };
         if let Ok(event) = CGEvent::new_keyboard_event(source, key_code, false) {
@@ -221,6 +220,7 @@ pub fn release_all_held_inputs() -> Vec<HeldInput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use std::cell::{Cell, RefCell};
 
     const COMMAND: HeldInput = HeldInput::Key(55);

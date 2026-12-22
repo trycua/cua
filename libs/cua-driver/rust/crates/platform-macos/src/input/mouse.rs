@@ -15,7 +15,7 @@
 
 use core_graphics::{
     event::{CGEvent, CGEventFlags, CGEventType, CGMouseButton},
-    event_source::{CGEventSource, CGEventSourceStateID},
+    event_source::CGEventSource,
     geometry::CGPoint,
 };
 use cua_driver_core::{desktop_state::Dispatch, security_prompt::PromptInput};
@@ -228,8 +228,7 @@ fn click_at_xy_desktop_inner(
     before_down: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_point(prompt, point.x, point.y)?;
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let prior = if preserve_cursor {
         Some(
             CGEvent::new(source.clone())
@@ -388,8 +387,7 @@ fn move_cursor_desktop_while(
 /// Post one `MouseMoved` at `point` through the global HID tap, so AppKit
 /// re-evaluates tracking areas under the (already warped) pointer.
 fn post_pointer_moved(point: CGPoint) -> anyhow::Result<()> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let moved =
         CGEvent::new_mouse_event(source, CGEventType::MouseMoved, point, CGMouseButton::Left)
             .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(move) failed"))?;
@@ -436,6 +434,7 @@ pub fn scroll_wheel_desktop(
             return Err(anyhow::anyhow!("CGEventCreateScrollWheelEvent2 failed"));
         }
         let event = unsafe { CGEvent::from_ptr(event_ref) };
+        super::source::stamp_agent_event(&event);
         dispatch_mouse_event(PostRoute::Hid, 0, &event);
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
@@ -587,8 +586,7 @@ fn click_at_xy_inner_if(
     let (x, y) = screen;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let point = CGPoint::new(x, y);
     let flags = parse_modifier_flags(modifiers);
 
@@ -992,8 +990,7 @@ fn post_background_click_route_plan_if(
 ) -> anyhow::Result<bool> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let flags = parse_modifier_flags(modifiers);
     let window_id = wid as i64;
 
@@ -1341,8 +1338,7 @@ where
     use std::time::{SystemTime, UNIX_EPOCH};
     use BackgroundDragEventKind::*;
 
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let flags = parse_modifier_flags(modifiers);
     let (cg_button, down_type, dragged_type, up_type, button_number) = match button {
         DragButton::Left => (
@@ -1895,7 +1891,9 @@ fn new_global_mouse_event(
     if event_ref.is_null() {
         Err(())
     } else {
-        Ok(unsafe { CGEvent::from_ptr(event_ref) })
+        let event = unsafe { CGEvent::from_ptr(event_ref) };
+        super::source::stamp_agent_event(&event);
+        Ok(event)
     }
 }
 
@@ -2008,8 +2006,7 @@ fn right_click_at_xy_inner(
         _ => (CGEventType::RightMouseDown, CGEventType::RightMouseUp, 1),
     };
 
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = super::source::agent_event_source()?;
     let point = CGPoint::new(x, y);
     let flags = parse_modifier_flags(modifiers);
 
@@ -2248,8 +2245,7 @@ pub fn scroll_wheel_at_xy(
     // gesture. Background windows can retain a stale hit-test location; a
     // nested overflow scroller then receives the wheel nowhere even though
     // the event is successfully posted to the target pid.
-    let primer_source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let primer_source = super::source::agent_event_source()?;
     Dispatch::current().admit()?;
     post_mouse_moved_primer(
         pid,
@@ -2271,8 +2267,7 @@ pub fn scroll_wheel_at_xy(
     for _ in 0..ticks.max(1) {
         Dispatch::current().admit()?;
         // Fresh source per event, matching the click primitives.
-        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-            .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+        let source = super::source::agent_event_source()?;
         // wheel_count = 2 → both axes carried (vertical = wheel1/axis-1,
         // horizontal = wheel2/axis-2). Convert the driver's pixel-tuned step
         // into a bounded line delta for the event API.
@@ -2882,6 +2877,7 @@ mod tests {
     #[test]
     fn global_drag_events_use_hardware_like_source_and_button_fields() {
         use core_graphics::event::EventField;
+        use core_graphics::event_source::CGEventSourceStateID;
 
         let point = CGPoint::new(10.0, 20.0);
         let cases = [
@@ -2891,6 +2887,10 @@ mod tests {
         ];
         for (event_type, click_state, pressure) in cases {
             let event = new_global_mouse_event(event_type, point, CGMouseButton::Left).unwrap();
+            assert_eq!(
+                event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA),
+                crate::input::AGENT_EVENT_SOURCE_USER_DATA
+            );
             assert_eq!(
                 event.get_integer_value_field(EventField::EVENT_SOURCE_STATE_ID),
                 CGEventSourceStateID::CombinedSessionState as i64

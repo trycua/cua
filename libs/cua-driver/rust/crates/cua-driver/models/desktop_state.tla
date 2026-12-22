@@ -4,8 +4,9 @@
 \* One desktop lane, one admitted target, at most two native sends. Start
 \* with the native activation proof (or an armed background guard). A second
 \* send can be a new SDK operation, a loop iteration or a caught-error retry.
-\* Workers may outlive their caller. Time advances even while native code
-\* runs. Expiry revokes permission immediately. Physical cleanup must drain.
+\* Workers may outlive their caller. Wall time advances while native code
+\* runs. Idle time pauses then. Expiry revokes permission immediately.
+\* Physical cleanup must drain.
 EXTENDS Naturals
 CONSTANT Mutation
 VARIABLES mode, phase, worker, sends, age, idle, reaction, cause,
@@ -18,6 +19,7 @@ audit == <<used, delivered, request, result>>
 proof == <<ticket, valid>>
 vars == <<lane, desktop, proof, audit>>
 Busy == worker # "none"
+Working == worker = "busy"
 Open == phase \in {"Ready", "Checked", "Sent"}
 Prior == IF mode = "active" THEN "target" ELSE "prior"
 BackgroundOwner == focus \in {"target","dialog"}
@@ -87,7 +89,8 @@ Damage ==
     /\ UNCHANGED <<lane, published, epoch, focus, menu, priorSafe, proof, used, request, result>>
 
 \* Check is a fresh native read. Queuing is deliberately separate from
-\* sending. Only a native send resets idle. Neither checks nor paints do.
+\* sending. A native send or the end of a busy worker resets idle.
+\* Neither checks nor paints do.
 Check ==
     /\ phase = "Ready" /\ phase' = "Checked" /\ worker' = "busy"
     /\ ticket' = epoch /\ valid' = TRUE
@@ -105,12 +108,13 @@ Refuse ==
 \* A failed key or button release can outlive its original worker. The
 \* recovery worker inherits the same drain obligation until it sends up.
 Handoff ==
-    /\ worker = "busy" /\ phase \in {"Sent","Yield"} /\ worker' = "up"
-    /\ UNCHANGED <<mode, phase, sends, clock, cause, desktop, proof, audit>>
+    /\ worker = "busy" /\ phase \in {"Sent","Yield"} /\ worker' = "up" /\ idle' = 0
+    /\ UNCHANGED <<mode, phase, sends, age, reaction, cause, desktop, proof, audit>>
 Drain ==
     /\ Busy /\ phase \in {"Sent","Yield"} /\ worker' = "none"
+    /\ idle' = IF Working THEN 0 ELSE idle
     /\ phase' = IF phase = "Yield" \/ sends = 2 THEN "Yield" ELSE "Ready"
-    /\ UNCHANGED <<mode, sends, clock, cause, desktop, proof, audit>>
+    /\ UNCHANGED <<mode, sends, age, reaction, cause, desktop, proof, audit>>
 Stop(reason) ==
     /\ Open /\ cause = "" /\ cause' = reason
     /\ phase' = IF Mutation = reason THEN phase
@@ -145,7 +149,7 @@ Retire ==
                    used, delivered, request>>
 Tick ==
     /\ Open /\ mode = "borrowed" /\ age < Wall
-    /\ age' = age + 1 /\ idle' = idle + 1
+    /\ age' = age + 1 /\ idle' = IF Working THEN idle ELSE idle + 1
     /\ phase' = IF (age' >= Wall /\ Mutation # "reset_clock")
                    \/ (idle' >= Gap /\ Mutation # "heartbeat")
                 THEN "Yield" ELSE phase
@@ -201,7 +205,7 @@ MonotoneEpoch == epoch = published
 FreshAtSend == used # "stale"
 DamageIsNotDelivery == delivered # "paint"
 WallBound == Open /\ mode = "borrowed" => age < Wall
-IdleBound == Open /\ mode = "borrowed" => idle < Gap
+IdleBound == Open /\ mode = "borrowed" /\ ~Working => idle < Gap
 InterruptionLatched == cause # "" => ~Open
 NoLateInput == used # "revoked"
 DrainBeforeCleanup == phase \in {"Watching","Restoring","Done"} => ~Busy

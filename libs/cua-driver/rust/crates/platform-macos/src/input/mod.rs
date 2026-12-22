@@ -13,6 +13,7 @@
 
 pub mod appkit_activation;
 pub mod ax_actions;
+pub mod diagnostics;
 pub mod electron_drag;
 pub mod held_inputs;
 pub mod hover;
@@ -34,3 +35,4 @@ pub use interactive::{
 };
 pub use keyboard::{hotkey, press_key, type_text};
 pub use mouse::click_at_xy;
+pub use source::AGENT_EVENT_SOURCE_USER_DATA;

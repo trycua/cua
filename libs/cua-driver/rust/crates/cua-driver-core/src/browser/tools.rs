@@ -2390,12 +2390,13 @@ const EDITABLE_AND_FOCUSED_CHECK: &str = "function() { \
 }";
 
 /// Typing readback, evaluated ON the ref's node (`this`): does the field, or
-/// the element inside it that took focus, contain the text? Null when its
-/// content is not the raw typed text: an input type whose value is sanitized
-/// (email trims, number drops a partial entry) or an element with no value.
+/// the element inside it that took focus, contain the text? Null when the
+/// field is a password input (never probe a password input's value, so
+/// readback cannot act as a substring oracle against an autofilled secret),
+/// when its content is not the raw typed text (email trims, number drops a
+/// partial entry), or when the element has no value.
 /// A contenteditable's innerText collapses runs of spaces and turns some into
 /// non-breaking spaces, so whitespace runs compare as one space there.
-/// Only the boolean leaves the page, never the content (it may be a password).
 const TYPED_TEXT_PRESENT_CHECK: &str = r#"function(text) {
   const root = this.getRootNode && this.getRootNode();
   const active = root && root.activeElement;
@@ -2404,7 +2405,9 @@ const TYPED_TEXT_PRESENT_CHECK: &str = r#"function(text) {
   let plain = (s) => s;
   if (el.tagName === 'TEXTAREA') content = el.value;
   else if (el.tagName === 'INPUT') {
-    if (['text', 'search', 'tel', 'password'].includes(el.type)) content = el.value;
+    const type = typeof el.type === 'string' ? el.type.toLowerCase() : '';
+    if (type === 'password') return null;
+    if (['text', 'search', 'tel'].includes(type)) content = el.value;
   } else if (el.isContentEditable) {
     content = el.innerText;
     plain = (s) => s.replace(/[\s\u00a0]+/g, ' ');
@@ -2413,14 +2416,22 @@ const TYPED_TEXT_PRESENT_CHECK: &str = r#"function(text) {
   return plain(content).includes(plain(text));
 }"#;
 
-/// Whether the field contains `text`, or None when it cannot say.
+/// Bounded deadlines for best-effort `browser_type` readback, matching the
+/// click readback budgets so a stalled renderer cannot hold typing for the
+/// full CDP call timeout.
+pub(super) const TYPED_TEXT_BASELINE_DEADLINE: Duration = DOM_CLICK_BASELINE_DEADLINE;
+const TYPED_TEXT_READBACK_DEADLINE: Duration = DOM_CLICK_READBACK_DEADLINE;
+
+/// Whether the field contains `text`, or None when it cannot say within
+/// `deadline`.
 async fn typed_text_present(
     conn: &CdpConnection,
     cdp: &str,
     object_id: &str,
     text: &str,
+    deadline: Duration,
 ) -> Option<bool> {
-    conn.call(
+    conn.call_with_timeout(
         Some(cdp),
         "Runtime.callFunctionOn",
         json!({
@@ -2429,6 +2440,7 @@ async fn typed_text_present(
             "arguments": [{ "value": text }],
             "returnByValue": true,
         }),
+        deadline,
     )
     .await
     .ok()
@@ -2892,9 +2904,11 @@ impl BrowserTypeTool {
 
         // A field that already holds the text would read back the same whether
         // or not this call typed it, so only an absent text can be confirmed.
-        let read_back = !submit_enter
-            && !text.is_empty()
-            && typed_text_present(conn, cdp, &object_id, &text).await == Some(false);
+        // Run the baseline inside each branch after focus emulation and
+        // selection succeed, right before text delivery, so refused calls do
+        // not probe the field and focus handlers cannot skew the baseline.
+        let should_read_back = !submit_enter && !text.is_empty();
+        let read_back;
 
         // Give the recording a visual target before text delivery. Keep this
         // best-effort: editability/input semantics never depend on the overlay.
@@ -2946,6 +2960,10 @@ impl BrowserTypeTool {
                     }
                 }
             }
+            read_back = should_read_back
+                && typed_text_present(conn, cdp, &object_id, &text, TYPED_TEXT_BASELINE_DEADLINE)
+                    .await
+                    == Some(false);
             // An empty insertText is a no-op, so "clear the field" needs an
             // explicit deletion of the selection we just made. Delete keeps the
             // same event path as typing; it is not a value assignment.
@@ -3126,6 +3144,10 @@ impl BrowserTypeTool {
                     }
                 }
             }
+            read_back = should_read_back
+                && typed_text_present(conn, cdp, &object_id, &text, TYPED_TEXT_BASELINE_DEADLINE)
+                    .await
+                    == Some(false);
             let mut result = Ok(());
             let mut delivered = 0;
             // No characters to type means the selection has to go away by
@@ -3218,7 +3240,7 @@ impl BrowserTypeTool {
         // text landed without a separate page read. Not after Enter: the page
         // may already be submitting, and the field may be gone or cleared.
         let text_present = if typed.is_ok() && read_back {
-            typed_text_present(conn, cdp, &object_id, &text).await
+            typed_text_present(conn, cdp, &object_id, &text, TYPED_TEXT_READBACK_DEADLINE).await
         } else {
             None
         };
@@ -3961,6 +3983,20 @@ impl Tool for BrowserSetInputFilesTool {
             .to_tool_result(),
         }
     }
+}
+
+#[cfg(all(test, feature = "script"))]
+pub(super) fn eval_typed_text_check_in_js(declaration: &str, body: &str) -> Value {
+    let runtime = rquickjs::Runtime::new().expect("quickjs runtime");
+    let context = rquickjs::Context::full(&runtime).expect("quickjs context");
+    context.with(|ctx| {
+        let script =
+            format!("const check = ({declaration}); JSON.stringify((() => {{ {body} }})())");
+        let encoded: String = ctx
+            .eval(script)
+            .expect("evaluate typed_text_present check in QuickJS");
+        serde_json::from_str(&encoded).expect("decode QuickJS JSON result")
+    })
 }
 
 #[cfg(test)]
@@ -5683,5 +5719,130 @@ mod tests {
             other => panic!("expected text content, got {other:?}"),
         };
         assert_eq!(empty_text, "bound target bt-empty (exact) with 0 tab(s)");
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn typed_text_present_check_skips_password_inputs_and_reads_plain_fields() {
+        let check_input = |type_expr: &str, value: &str, probe: &str| {
+            let value_js = serde_json::to_string(value).unwrap();
+            let probe_js = serde_json::to_string(probe).unwrap();
+            eval_typed_text_check_in_js(
+                TYPED_TEXT_PRESENT_CHECK,
+                &format!(
+                    "let readValue = false; \
+                     const el = {{ tagName: 'INPUT', {type_expr} \
+                     get value() {{ readValue = true; return {value_js}; }} }}; \
+                     return {{ result: check.call(el, {probe_js}), readValue }};"
+                ),
+            )
+        };
+
+        for input_type in ["password", "PASSWORD", "Password"] {
+            let type_expr = format!("type: {},", serde_json::to_string(input_type).unwrap());
+            for probe in ["hunter", "2", "zzz"] {
+                let out = check_input(&type_expr, "hunter2", probe);
+                assert_eq!(
+                    out,
+                    json!({ "result": Value::Null, "readValue": false }),
+                    "type={input_type} probe={probe:?}"
+                );
+            }
+        }
+
+        let nested_password = eval_typed_text_check_in_js(
+            TYPED_TEXT_PRESENT_CHECK,
+            "let readValue = false; \
+             const child = { tagName: 'INPUT', type: 'password', \
+             get value() { readValue = true; return 'hunter2'; } }; \
+             const root = { activeElement: child }; \
+             const host = { tagName: 'DIV', getRootNode: () => root, contains: (n) => n === child }; \
+             return { result: check.call(host, 'hunter'), readValue };",
+        );
+        assert_eq!(
+            nested_password,
+            json!({ "result": Value::Null, "readValue": false })
+        );
+
+        for input_type in ["text", "TEXT", "search", "tel"] {
+            let type_expr = format!("type: {},", serde_json::to_string(input_type).unwrap());
+            assert_eq!(
+                check_input(&type_expr, "hello world", "hello"),
+                json!({ "result": true, "readValue": true }),
+                "type={input_type}"
+            );
+            assert_eq!(
+                check_input(&type_expr, "hello world", "bye"),
+                json!({ "result": false, "readValue": true }),
+                "type={input_type}"
+            );
+        }
+
+        for type_expr in ["type: 'email',", "type: 'number',", "type: null,", ""] {
+            assert_eq!(
+                check_input(type_expr, "value", "val"),
+                json!({ "result": Value::Null, "readValue": false }),
+                "type_expr={type_expr}"
+            );
+        }
+
+        let textarea = eval_typed_text_check_in_js(
+            TYPED_TEXT_PRESENT_CHECK,
+            "const el = { tagName: 'TEXTAREA', value: 'line one' }; \
+             return [check.call(el, 'one'), check.call(el, 'two')];",
+        );
+        assert_eq!(textarea, json!([true, false]));
+
+        let contenteditable = eval_typed_text_check_in_js(
+            TYPED_TEXT_PRESENT_CHECK,
+            "const el = { tagName: 'DIV', isContentEditable: true, innerText: 'a\\u00a0\\u00a0b ' }; \
+             return [check.call(el, 'a  b '), check.call(el, 'a b '), check.call(el, 'c')];",
+        );
+        assert_eq!(contenteditable, json!([true, true, false]));
+    }
+
+    #[tokio::test]
+    async fn typed_text_present_degrades_to_none_on_null_and_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::browser::mock_cdp::{MockCdpServer, MockReply};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_handler = calls.clone();
+        let server = MockCdpServer::start(Arc::new(move |call| {
+            assert_eq!(call.method, "Runtime.callFunctionOn");
+            match calls_for_handler.fetch_add(1, Ordering::SeqCst) {
+                0 => MockReply::ok(json!({ "result": { "value": Value::Null } })),
+                1 => MockReply::hang(),
+                _ => MockReply::ok(json!({ "result": { "value": true } })),
+            }
+        }))
+        .await;
+        let conn = CdpConnection::connect(&server.ws_url()).await.unwrap();
+
+        assert_eq!(
+            typed_text_present(&conn, "tab-sess-1", "obj-1", "hi", Duration::from_secs(1)).await,
+            None
+        );
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_secs(1),
+            typed_text_present(
+                &conn,
+                "tab-sess-1",
+                "obj-1",
+                "hi",
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("timed-out readback must return within its bounded deadline");
+        assert_eq!(timed_out, None);
+
+        assert_eq!(
+            typed_text_present(&conn, "tab-sess-1", "obj-1", "hi", Duration::from_secs(1)).await,
+            Some(true)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

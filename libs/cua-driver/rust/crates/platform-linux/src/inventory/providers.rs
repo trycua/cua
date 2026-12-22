@@ -35,6 +35,7 @@ pub(super) fn read(session: &LinuxSession, filter: Option<u32>) -> Result<Listin
             let windows = sway_ipc::list_windows_checked()
                 .context("Sway IPC window enumeration unavailable")?
                 .context("Sway control socket disappeared")?;
+            let incomplete = windows.iter().any(|w| !w.visibility_known || w.pid == 0);
             let records = windows
                 .into_iter()
                 .map(|w| {
@@ -42,7 +43,7 @@ pub(super) fn read(session: &LinuxSession, filter: Option<u32>) -> Result<Listin
                         Provider::Sway,
                         WindowInfo {
                             xid: w.id,
-                            pid: Some(w.pid),
+                            pid: (w.pid != 0).then_some(w.pid),
                             app_name: w.app_id,
                             title: w.title,
                             is_on_screen: w.visible,
@@ -55,11 +56,17 @@ pub(super) fn read(session: &LinuxSession, filter: Option<u32>) -> Result<Listin
                     );
                     r.focused = Some(w.focused);
                     r.content_offset = (w.content_x, w.content_y);
+                    r.floating = w.floating;
                     r.xwayland = w.xwayland;
                     r
                 })
                 .collect();
-            Listing::new(Provider::Sway, records)
+            let mut listing = Listing::new(Provider::Sway, records);
+            if incomplete {
+                listing.partial_reason =
+                    Some("Sway did not report every surface's owner and visibility");
+            }
+            listing
         }
         Some(Compositor::Hyprland) => {
             let windows =
@@ -82,6 +89,7 @@ pub(super) fn read(session: &LinuxSession, filter: Option<u32>) -> Result<Listin
                             height: w.height,
                         },
                     );
+                    r.floating = w.floating;
                     r.xwayland = w.xwayland;
                     r
                 })
@@ -94,10 +102,12 @@ pub(super) fn read(session: &LinuxSession, filter: Option<u32>) -> Result<Listin
                 .into_iter()
                 .map(|w| {
                     let size = w.size;
+                    let floating = w.floating;
                     let focused = w.focused;
                     let mut r = record(Provider::Niri, wayland::niri_window_info(w));
                     r.focused = Some(focused);
                     r.size = size.or(r.size);
+                    r.floating = floating;
                     r
                 })
                 .collect();

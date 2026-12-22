@@ -5,6 +5,7 @@
 //! demand, including the process start time. A title or application-name join
 //! is useful for discovery but never grants permission to send or crop.
 
+pub(crate) mod manage;
 mod providers;
 use crate::session::{self, Backend, ProcessInstance};
 use crate::x11::WindowInfo;
@@ -91,6 +92,8 @@ pub struct WindowRecord {
     pub size: Option<(u32, u32)>,
     pub content_offset: (i32, i32),
     pub focused: Option<bool>,
+    /// True only for a confirmed floating window outside fullscreen.
+    pub floating: bool,
     pub xwayland: Option<bool>,
     pub info: WindowInfo,
 }
@@ -150,6 +153,7 @@ impl WindowRecord {
             size,
             content_offset: (0, 0),
             focused: None,
+            floating: false,
             xwayland: None,
             info,
         }

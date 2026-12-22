@@ -116,6 +116,7 @@ async fn invoke(
             [value],
         ) => send!((value.as_str(),)),
         ("GetRects" | "GetVersion" | "Capture" | "HideCursor", []) => send!(()),
+        ("Move", [id, x, y]) => send!((parse_u32(id)?, parse_i32(x)?, parse_i32(y)?)),
         ("Activate", [id]) => send!((parse_u32(id)?,)),
         ("MoveCursor" | "ClickPulse", [x, y]) => {
             send!((parse_i32(x)?, parse_i32(y)?))
@@ -147,7 +148,7 @@ async fn invoke(
             .deserialize::<(String, u32, u32)>()
             .ok()
             .map(|(png, width, height)| format!("('{png}', uint32 {width}, uint32 {height})")),
-        "Activate" => body
+        "Activate" | "Move" => body
             .deserialize::<bool>()
             .ok()
             .map(|value| format!("({value},)")),
@@ -204,6 +205,10 @@ mod tests {
                 return Err(zbus::fdo::Error::InvalidArgs("wrong target".into()));
             }
             Ok(("cG5n".into(), 1600, 900))
+        }
+        #[zbus(name = "Move")]
+        fn move_window(&self, id: u32, x: i32, y: i32) -> bool {
+            (id, x, y) == (7, -450, 83)
         }
         fn activate(&self, id: u32) -> bool {
             id == 7
@@ -323,6 +328,18 @@ mod tests {
         // The helper refusing another process's window is an error reply.
         assert_eq!(
             call("CaptureWindow", vec!["7".into(), "43".into()]).await,
+            Err(Failure::Reply)
+        );
+        for (x, expected) in [("-450", "(true,)"), ("450", "(false,)")] {
+            assert_eq!(
+                call("Move", vec!["7".into(), x.into(), "83".into()])
+                    .await
+                    .as_deref(),
+                Ok(expected)
+            );
+        }
+        assert_eq!(
+            call("Move", vec!["7".into(), "2147483648".into(), "83".into()]).await,
             Err(Failure::Reply)
         );
         assert_eq!(

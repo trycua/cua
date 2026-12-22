@@ -99,6 +99,10 @@ pub enum ActionTransport {
     LinuxHyprlandIsolatedInput,
     LinuxHyprlandForegroundInput,
     LinuxX11ConfigureWindow,
+    LinuxGnomeShell,
+    LinuxSwayIpc,
+    LinuxHyprlandIpc,
+    LinuxNiriIpc,
     BrowserCdpInputMouse,
     BrowserCdpInputKey,
     BrowserCdpRuntimeFunction,
@@ -139,6 +143,10 @@ impl ActionTransport {
         Self::LinuxHyprlandIsolatedInput,
         Self::LinuxHyprlandForegroundInput,
         Self::LinuxX11ConfigureWindow,
+        Self::LinuxGnomeShell,
+        Self::LinuxSwayIpc,
+        Self::LinuxHyprlandIpc,
+        Self::LinuxNiriIpc,
         Self::BrowserCdpInputMouse,
         Self::BrowserCdpInputKey,
         Self::BrowserCdpRuntimeFunction,
@@ -176,9 +184,13 @@ impl ActionTransport {
             | Self::LinuxWaylandVirtualPointer
             | Self::LinuxHyprlandForegroundInput
             | Self::LinuxCuaCompositorInject => ActionRoute::GlobalInput,
-            Self::WindowsSetWindowPos | Self::LinuxX11ConfigureWindow | Self::MacosAppleEvent => {
-                ActionRoute::SystemApi
-            }
+            Self::WindowsSetWindowPos
+            | Self::LinuxX11ConfigureWindow
+            | Self::LinuxGnomeShell
+            | Self::LinuxSwayIpc
+            | Self::LinuxHyprlandIpc
+            | Self::LinuxNiriIpc
+            | Self::MacosAppleEvent => ActionRoute::SystemApi,
             Self::BrowserCdpRuntimeFunction => ActionRoute::Dom,
             Self::BrowserCdpInputMouse | Self::BrowserCdpInputKey => ActionRoute::TrustedInput,
         }
@@ -1092,6 +1104,11 @@ fn transport_name(transport: ActionTransport) -> &'static str {
         ActionTransport::LinuxHyprlandIsolatedInput => "linux_hyprland_isolated_input",
         ActionTransport::LinuxHyprlandForegroundInput => "linux_hyprland_foreground_input",
         ActionTransport::LinuxX11ConfigureWindow => "linux_x11_configure_window",
+        ActionTransport::LinuxGnomeShell => "linux_gnome_shell",
+        ActionTransport::LinuxSwayIpc => "linux_sway_ipc",
+        ActionTransport::LinuxHyprlandIpc => "linux_hyprland_ipc",
+        ActionTransport::LinuxNiriIpc => "linux_niri_ipc",
+
         ActionTransport::BrowserCdpInputMouse => "browser_cdp_input_mouse",
         ActionTransport::BrowserCdpInputKey => "browser_cdp_input_key",
         ActionTransport::BrowserCdpRuntimeFunction => "browser_cdp_runtime_function",

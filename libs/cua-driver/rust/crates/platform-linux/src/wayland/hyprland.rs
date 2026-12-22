@@ -41,6 +41,10 @@ struct Client {
     address: String,
     mapped: bool,
     hidden: bool,
+    #[serde(default)]
+    floating: bool,
+    #[serde(default)]
+    fullscreen: Option<serde_json::Value>,
     pid: i64,
     title: String,
     class: String,
@@ -161,6 +165,7 @@ pub struct Window {
     /// Id of the output Hyprland puts the window on, when it reports one.
     pub monitor: Option<i64>,
     pub visible: bool,
+    pub floating: bool,
     /// `Some(true)` for XWayland, `Some(false)` for native Wayland, `None`
     /// when the compositor did not report the flag.
     pub xwayland: Option<bool>,
@@ -363,6 +368,10 @@ fn windows_from_clients(clients: Vec<Client>, active: &HashSet<i64>) -> Result<V
             visible: !c.hidden && active.contains(&c.workspace.id),
             xwayland: c.xwayland,
             hidden: c.hidden,
+            floating: c.floating
+                && c.fullscreen
+                    .as_ref()
+                    .is_some_and(|f| f.as_u64() == Some(0) || f.as_bool() == Some(false)),
             focus_order: c.focus_history,
         });
     }
@@ -633,6 +642,44 @@ pub fn cursor_position() -> Result<(f64, f64)> {
     Ok((pos.x, pos.y))
 }
 
+pub(crate) fn set_frame(
+    target: &crate::inventory::WindowRecord,
+    before: crate::inventory::Placement,
+    frame: crate::inventory::Placement,
+    deadline: Instant,
+) -> Result<()> {
+    let selector = format!("address:0x{:x}", target.key.id);
+    let (x, y, w, h) = frame.tuple();
+    let dispatch = |command: String| -> Result<()> {
+        anyhow::ensure!(
+            target.refresh()?.floating,
+            "Hyprland window is no longer floating"
+        );
+        let mut stream = ipc_connection_with_timeout(query_time_remaining(deadline)?)?;
+        let wayland = wayland_connection_with_timeout(query_time_remaining(deadline)?)?;
+        anyhow::ensure!(
+            peer_pid(stream.as_raw_fd())? == peer_pid(wayland.backend().poll_fd().as_raw_fd())?,
+            "Hyprland IPC peer changed"
+        );
+        let reply = read_reply(
+            &mut stream,
+            command.as_bytes(),
+            query_time_remaining(deadline)?,
+        )?;
+        anyhow::ensure!(
+            reply.trim_ascii() == b"ok",
+            "Hyprland refused to configure this window"
+        );
+        Ok(())
+    };
+    if (w, h) != (before.width, before.height) {
+        dispatch(format!(
+            "dispatch resizewindowpixel exact {w} {h},{selector}"
+        ))?;
+    }
+    dispatch(format!("dispatch movewindowpixel exact {x} {y},{selector}"))
+}
+
 /// Move the pointer (`dispatch movecursor`), no button state. For the
 /// presence shape probe only.
 pub fn move_cursor(x: f64, y: f64) -> Result<()> {
@@ -873,6 +920,7 @@ mod tests {
             visible: true,
             xwayland: Some(false),
             hidden: false,
+            floating: false,
             focus_order: 0,
         }
     }

@@ -173,6 +173,7 @@ pub struct Window {
     pub app_id: String,
     pub workspace: Option<u64>,
     pub focused: bool,
+    pub floating: bool,
     /// Focus recency among all windows, higher is more recent and the
     /// focused window highest. niri reports no stacking order; this is the
     /// best available "which of a process's windows is in use".
@@ -315,6 +316,11 @@ impl Scene {
                 app_id: window.app_id.clone().unwrap_or_default(),
                 workspace: window.workspace_id,
                 focused: window.is_focused,
+                floating: window.is_floating
+                    && window.layout.as_ref().is_some_and(|l| {
+                        l.pos_in_scrolling_layout.is_none()
+                            && l.tile_pos_in_workspace_view.is_some()
+                    }),
                 focus_rank: self
                     .windows
                     .iter()

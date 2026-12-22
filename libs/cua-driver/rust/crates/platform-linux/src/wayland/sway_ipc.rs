@@ -141,18 +141,13 @@ struct Node {
     deco_rect: Rect,
     #[serde(default)]
     focused: bool,
-    #[serde(default = "default_visible")]
-    visible: bool,
+    visible: Option<bool>,
     #[serde(default)]
     fullscreen_mode: i32,
     #[serde(default)]
     nodes: Vec<Node>,
     #[serde(default)]
     floating_nodes: Vec<Node>,
-}
-
-fn default_visible() -> bool {
-    true
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -169,12 +164,17 @@ pub struct Window {
     pub content_y: i32,
     pub focused: bool,
     pub visible: bool,
+    pub visibility_known: bool,
     pub fullscreen: bool,
+    pub floating: bool,
     pub xwayland: Option<bool>,
 }
 
-fn collect(node: &Node, windows: &mut Vec<Window>) {
-    if let Some(pid) = node.pid {
+fn collect(node: &Node, floating: bool, windows: &mut Vec<Window>) {
+    if node.pid.is_some() || node.shell.is_some() || node.app_id.is_some() {
+        // A client with no local pid is still relevant to occlusion and
+        // must not silently vanish from the geometry used for a crop.
+        let pid = node.pid.unwrap_or(0);
         // Untitled clients can still obstruct a crop. Sway legitimately uses
         // null for name or app_id, in particular for XWayland windows.
         if node.id != 0 {
@@ -210,21 +210,26 @@ fn collect(node: &Node, windows: &mut Vec<Window>) {
                 content_x: node.window_rect.x,
                 content_y,
                 focused: node.focused,
-                visible: node.visible,
+                visible: node.visible.unwrap_or(true),
+                visibility_known: node.visible.is_some(),
                 fullscreen: node.fullscreen_mode != 0,
+                floating: floating && node.fullscreen_mode == 0,
                 xwayland: node.shell.as_deref().map(|shell| shell == "xwayland"),
             });
         }
     }
-    for child in node.nodes.iter().chain(&node.floating_nodes) {
-        collect(child, windows);
+    for child in &node.nodes {
+        collect(child, floating, windows);
+    }
+    for child in &node.floating_nodes {
+        collect(child, true, windows);
     }
 }
 
 fn parse_tree(bytes: &[u8]) -> Option<Vec<Window>> {
     let root: Node = serde_json::from_slice(bytes).ok()?;
     let mut windows = Vec::new();
-    collect(&root, &mut windows);
+    collect(&root, false, &mut windows);
     Some(windows)
 }
 
@@ -311,6 +316,34 @@ pub fn focus(pid: u32, id: u64, deadline: Instant) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn set_frame(
+    id: u64,
+    before: crate::inventory::Placement,
+    frame: crate::inventory::Placement,
+    deadline: Instant,
+) -> Result<()> {
+    // Scope both clauses to the same floating container. Sway reevaluates
+    // the selector, so a now-tiled window cannot resize a whole split.
+    let command = configure_command(id, before, frame);
+    let reply = request(RUN_COMMAND, command.as_bytes(), deadline)?;
+    command_outcome(&command, &reply)
+}
+
+fn configure_command(
+    id: u64,
+    before: crate::inventory::Placement,
+    frame: crate::inventory::Placement,
+) -> String {
+    let (x, y, w, h) = frame.tuple();
+    let mut commands = Vec::new();
+    if (w, h) != (before.width, before.height) {
+        commands.push(format!("resize set width {w} px height {h} px"));
+    }
+    // Resizing may move the origin to preserve the previous centre.
+    commands.push(format!("move absolute position {x} px {y} px"));
+    format!("[con_id={id} floating] {}", commands.join(", "))
+}
+
 pub fn window_origin_for_pid(pid: u32) -> Option<(i32, i32)> {
     window_for_pid(pid).map(|window| (window.x, window.y))
 }
@@ -353,6 +386,35 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_surface_is_not_discarded_as_a_possible_obstruction() {
+        let window =
+            parse_tree(br#"{"id":1,"nodes":[{"id":2,"shell":"xwayland","visible":true}]}"#)
+                .unwrap()
+                .pop()
+                .unwrap();
+        assert!(window.visible);
+        assert_eq!(window.pid, 0);
+    }
+
+    #[test]
+    fn moving_a_floating_window_never_implicitly_targets_the_focused_split() {
+        use crate::inventory::Placement;
+        let before = Placement {
+            x: 57,
+            y: 70,
+            width: 202,
+            height: 320,
+        };
+        let moved = Placement { x: -450, ..before };
+        assert_eq!(
+            configure_command(33, before, moved),
+            "[con_id=33 floating] move absolute position -450 px 70 px"
+        );
+        assert_eq!(configure_command(33,before,Placement{width:270,..moved}),
+            "[con_id=33 floating] resize set width 270 px height 320 px, move absolute position -450 px 70 px");
+    }
+
+    #[test]
     fn parses_nested_and_floating_windows() {
         let tree = br#"{
           "id": 1,
@@ -379,6 +441,10 @@ mod tests {
         }"#;
         let windows = parse_tree(tree).expect("parse Sway tree");
         assert_eq!(windows.len(), 2);
+        assert!(!windows[0].floating);
+        assert!(windows[0].visibility_known);
+        assert!(windows[1].floating);
+        assert!(!windows[1].visibility_known);
         assert_eq!(windows[0].pid, 123);
         assert_eq!((windows[0].x, windows[0].y), (20, 30));
         assert_eq!((windows[0].content_x, windows[0].content_y), (0, 47));

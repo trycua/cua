@@ -87,6 +87,70 @@ fn pick_window_in_use(windows: &[Window], pid: u32) -> Option<u64> {
         .map(|window| window.id)
 }
 
+pub(crate) fn validate_move(
+    target: &crate::inventory::WindowRecord,
+    frame: crate::inventory::Placement,
+) -> Result<()> {
+    let window = window_for_id(target.key.id)?;
+    let placed = window
+        .placement
+        .as_ref()
+        .map_err(|_| crate::inventory::manage::Unsupported("niri window is not placed"))?;
+    let area = placed.area;
+    let fits = |p: i32, len: u32, origin: i32, total: u32| {
+        p >= origin && i64::from(p) + i64::from(len) <= i64::from(origin) + i64::from(total)
+    };
+    anyhow::ensure!(
+        window.floating
+            && window.pid == target.info.pid
+            && fits(frame.x, frame.width, area.x, area.width)
+            && fits(frame.y, frame.height, area.y, area.height),
+        crate::inventory::manage::Unsupported(
+            "niri requires a floating window within its current output"
+        )
+    );
+    Ok(())
+}
+
+pub(crate) fn set_frame(
+    target: &crate::inventory::WindowRecord,
+    before: crate::inventory::Placement,
+    frame: crate::inventory::Placement,
+    deadline: Instant,
+) -> Result<()> {
+    use serde_json::json;
+    let id = target.key.id;
+    let mut connection = ipc();
+    let mut action = |value| -> Result<()> {
+        let live = target.refresh()?;
+        anyhow::ensure!(
+            live.floating && Instant::now() < deadline,
+            "niri floating window is no longer available"
+        );
+        connection.action(value)
+    };
+    if before.width != frame.width {
+        action(json!({"SetWindowWidth":{"id":id,"change":{"SetFixed":frame.width}}}))?;
+    }
+    if before.height != frame.height {
+        action(json!({"SetWindowHeight":{"id":id,"change":{"SetFixed":frame.height}}}))?;
+    }
+    // A relative adjustment works across outputs with negative origins,
+    // server decorations, and non-zero working-area offsets.
+    let current = target
+        .refresh()?
+        .placement
+        .context("niri window lost its placement")?;
+    let dx = i64::from(frame.x) - i64::from(current.x);
+    let dy = i64::from(frame.y) - i64::from(current.y);
+    if (dx, dy) != (0, 0) {
+        action(
+            json!({"MoveFloatingWindow":{"id":id,"x":{"AdjustFixed":dx},"y":{"AdjustFixed":dy}}}),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn version() -> Result<String> {
     ipc().query(Request::Version)
 }

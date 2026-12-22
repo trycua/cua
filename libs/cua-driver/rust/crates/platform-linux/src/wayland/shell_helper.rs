@@ -680,6 +680,29 @@ fn focus_confirmed(deadline: Instant, mut focused: impl FnMut(Instant) -> bool) 
         .unwrap_or(false)
 }
 
+const MOVE_API_VERSION: u32 = 13;
+pub(crate) fn can_move(deadline: Instant) -> bool {
+    shell_owner_with_min_version(Some(MOVE_API_VERSION), deadline).is_some()
+}
+pub(crate) fn move_window(window_id: u64, x: i32, y: i32, deadline: Instant) -> anyhow::Result<()> {
+    let id =
+        shell_sequence_id(window_id).ok_or_else(|| anyhow::anyhow!("invalid GNOME window id"))?;
+    let owner = shell_owner_with_min_version(Some(MOVE_API_VERSION), deadline)
+        .ok_or_else(|| anyhow::anyhow!("GNOME helper unavailable"))?;
+    let reply = transport::call(
+        &owner,
+        PATH,
+        &format!("{IFACE}.Move"),
+        &[id.to_string(), x.to_string(), y.to_string()],
+        deadline,
+    );
+    anyhow::ensure!(
+        reply.is_some_and(|s| s.trim_start().starts_with("(true,")),
+        "GNOME Shell refused to move window {id}"
+    );
+    Ok(())
+}
+
 /// Activate exact window `window_id` of `pid` through the verified Shell
 /// owner and read the focus back by `deadline`.
 pub fn trusted_focus_window(pid: u32, window_id: u64, deadline: Instant) -> anyhow::Result<()> {

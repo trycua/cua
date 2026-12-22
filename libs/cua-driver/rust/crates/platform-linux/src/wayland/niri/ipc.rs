@@ -390,6 +390,9 @@ pub(super) struct IpcWindow {
     pub(super) pid: Option<i32>,
     pub(super) workspace_id: Option<u64>,
     pub(super) is_focused: bool,
+    /// Older IPC versions cannot prove that a resize leaves the tiling tree alone.
+    #[serde(default)]
+    pub(super) is_floating: bool,
     /// When the window last had focus; absent on older releases.
     #[serde(default)]
     pub(super) focus_timestamp: Option<IpcTimestamp>,

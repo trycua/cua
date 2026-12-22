@@ -337,7 +337,7 @@ pub fn is_session() -> bool {
     }
 }
 
-fn ipc_path() -> Result<PathBuf> {
+pub(super) fn ipc_path() -> Result<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?;
     let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
         .context("missing HYPRLAND_INSTANCE_SIGNATURE")?;
@@ -360,8 +360,16 @@ fn ipc_connection() -> Result<UnixStream> {
 }
 
 fn ipc_connection_with_timeout(timeout: Duration) -> Result<UnixStream> {
+    let path = ipc_path()?;
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    socket.connect_timeout(&socket2::SockAddr::unix(ipc_path()?)?, timeout)?;
+    let addr = socket2::SockAddr::unix(&path)
+        .with_context(|| format!("invalid Hyprland IPC socket path {}", path.display()))?;
+    socket.connect_timeout(&addr, timeout).with_context(|| {
+        format!(
+            "could not connect to Hyprland IPC socket {}",
+            path.display()
+        )
+    })?;
     Ok(socket.into())
 }
 
@@ -389,10 +397,13 @@ fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
         QUERY_TOTAL_TIMEOUT,
         QUERY_RETRY_BACKOFF,
         |deadline| {
-            let ipc = ipc_connection_with_timeout(query_time_remaining(deadline)?)?;
-            // A stale inherited instance signature must not supply geometry for
-            // a different nested desktop. Re-attest both sockets on every try.
+            // Re-attest both sockets on every try: a stale inherited instance
+            // signature must not supply geometry for a different nested
+            // desktop. Validate and open WAYLAND_DISPLAY first so a missing,
+            // empty, invalid, or unreachable WAYLAND_DISPLAY is reported
+            // directly instead of being masked by a missing IPC socket.
             let wayland = wayland_connection_with_timeout(query_time_remaining(deadline)?)?;
+            let ipc = ipc_connection_with_timeout(query_time_remaining(deadline)?)?;
             let peer = peer_pid(ipc.as_raw_fd())?;
             if peer != peer_pid(wayland.backend().poll_fd().as_raw_fd())? {
                 bail!("Hyprland IPC and WAYLAND_DISPLAY name different compositor processes");
@@ -2646,5 +2657,171 @@ mod tests {
             None,
             Some(&live_socket),
         );
+    }
+
+    #[test]
+    fn hyprland_list_windows_requires_valid_wayland_display_and_keeps_empty_desktop() {
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        const CASE_ENV: &str = "CUA_TEST_HYPRLAND_LIST_CASE";
+        const TEST_PATH: &str =
+            "wayland::hyprland::tests::hyprland_list_windows_requires_valid_wayland_display_and_keeps_empty_desktop";
+
+        if let Ok(case) = std::env::var(CASE_ENV) {
+            match case.as_str() {
+                "unset"
+                | "unset_with_x11_display"
+                | "empty"
+                | "missing_socket"
+                | "declared_missing_socket" => {
+                    let err = crate::wayland::list_windows_checked(None).unwrap_err();
+                    let message = format!("{err:#}");
+                    assert!(
+                        message.contains("Hyprland window enumeration unavailable")
+                            && message.contains("WAYLAND_DISPLAY"),
+                        "case={case}: {message}"
+                    );
+                }
+                "parent_dir" | "traversal" => {
+                    let err = crate::wayland::list_windows_checked(None).unwrap_err();
+                    let message = format!("{err:#}");
+                    assert!(
+                        message.contains("Hyprland window enumeration unavailable")
+                            && message.contains("invalid WAYLAND_DISPLAY socket name"),
+                        "case={case}: {message}"
+                    );
+                }
+                "stale_sig_other_desktop_x11" => {
+                    let err = crate::wayland::list_windows_checked(None).unwrap_err();
+                    let message = format!("{err:#}");
+                    assert!(
+                        message.contains("X11 window enumeration unavailable"),
+                        "case={case}: {message}"
+                    );
+                }
+                "valid_empty_desktop" => {
+                    let windows = crate::wayland::list_windows_checked(None).unwrap();
+                    assert!(windows.is_empty(), "{windows:?}");
+                }
+                other => panic!("unexpected test case: {other}"),
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path();
+        let _display = UnixListener::bind(runtime.join("wayland-7")).unwrap();
+        let live_dir = runtime.join("hypr").join("live");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let _live = UnixListener::bind(live_dir.join(".socket.sock")).unwrap();
+
+        let run = |case: &str, display: Option<&str>, sig: &str, extra: &[(&str, &str)]| {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", TEST_PATH, "--nocapture"])
+                .env_clear()
+                .env("HOME", runtime)
+                .env(CASE_ENV, case)
+                .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
+                .env("XDG_RUNTIME_DIR", runtime)
+                .env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+            if let Some(display) = display {
+                child.env("WAYLAND_DISPLAY", display);
+            }
+            for (key, value) in extra {
+                child.env(key, value);
+            }
+            if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
+                child.env("LD_LIBRARY_PATH", ld_library_path);
+            }
+            child.output().unwrap()
+        };
+        let assert_passed = |case: &str, result: std::process::Output| {
+            assert!(result.status.success(), "case={case}: {result:?}");
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "case={case}: {result:?}"
+            );
+        };
+
+        for (case, display, sig, extra) in [
+            ("unset", None, "live", &[][..]),
+            (
+                "unset_with_x11_display",
+                None,
+                "live",
+                &[("DISPLAY", ":9999999")][..],
+            ),
+            ("empty", Some(""), "live", &[][..]),
+            ("parent_dir", Some(".."), "live", &[][..]),
+            ("traversal", Some("../wayland-7"), "live", &[][..]),
+            ("missing_socket", Some("missing-wayland"), "live", &[][..]),
+            (
+                "declared_missing_socket",
+                Some("missing-wayland"),
+                "stale",
+                &[("XDG_CURRENT_DESKTOP", "Hyprland")][..],
+            ),
+            (
+                "stale_sig_other_desktop_x11",
+                None,
+                "stale",
+                &[("DISPLAY", ":9999999"), ("XDG_CURRENT_DESKTOP", "XFCE")][..],
+            ),
+        ] {
+            assert_passed(case, run(case, display, sig, extra));
+        }
+
+        let empty_dir = runtime.join("hypr").join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty_socket = empty_dir.join(".socket.sock");
+        let empty_listener = UnixListener::bind(&empty_socket).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_thread = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            let mut served = 0usize;
+            for stream in empty_listener.incoming() {
+                if done_thread.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut stream = stream.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = [0u8; 64];
+                let count = match stream.read(&mut request) {
+                    Ok(count) => count,
+                    Err(_) if done_thread.load(Ordering::SeqCst) => break,
+                    Err(_) => continue,
+                };
+                if count == 0 {
+                    // Peer-attestation probes connect without sending a command.
+                    if done_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    continue;
+                }
+                let command = std::str::from_utf8(&request[..count]).unwrap();
+                assert!(
+                    command == "j/monitors" || command == "j/clients",
+                    "unexpected Hyprland IPC command: {command}"
+                );
+                stream.write_all(b"[]").unwrap();
+                served += 1;
+                if served == 2 {
+                    break;
+                }
+            }
+        });
+        let output = run("valid_empty_desktop", Some("wayland-7"), "empty", &[]);
+        done.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&empty_socket);
+        server.join().unwrap();
+        assert_passed("valid_empty_desktop", output);
     }
 }

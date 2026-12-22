@@ -225,4 +225,46 @@ mod tests {
             "{result:?}"
         );
     }
+
+    #[tokio::test]
+    async fn reports_wayland_display_error_when_hyprland_has_no_wayland_display() {
+        const CHILD: &str = "CUA_TEST_LIST_WINDOWS_HYPRLAND_NO_WAYLAND";
+        if std::env::var_os(CHILD).is_some() {
+            let result = ListWindowsTool.invoke(json!({})).await;
+            assert_eq!(result.is_error, Some(true), "{result:?}");
+            assert!(result.structured_content.is_none());
+            let text = serde_json::to_value(result).unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                text.contains("Hyprland window enumeration unavailable")
+                    && text.contains("WAYLAND_DISPLAY"),
+                "{text}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "tools::list_windows::tests::reports_wayland_display_error_when_hyprland_has_no_wayland_display",
+            ])
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
+            .env("HYPRLAND_INSTANCE_SIGNATURE", "test_sig")
+            .env(CHILD, "1");
+        if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
+            child.env("LD_LIBRARY_PATH", ld_library_path);
+        }
+        let result = child.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+    }
 }

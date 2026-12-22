@@ -390,7 +390,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             libs/cua-driver/rust/target
-          key: rust-cua-driver-rs-linux-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml') }}
+          key: rust-cua-driver-rs-linux-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml', 'libs/cua-driver/scripts/node-runtime-Cargo.lock') }}
           restore-keys: |
             rust-cua-driver-rs-linux-${{ matrix.arch }}-
       - name: Build (release)
@@ -509,7 +509,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             libs/cua-driver/rust/target
-          key: rust-cua-driver-rs-windows-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml') }}
+          key: rust-cua-driver-rs-windows-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml', 'libs/cua-driver/scripts/node-runtime-Cargo.lock') }}
           restore-keys: |
             rust-cua-driver-rs-windows-${{ matrix.arch }}-
       - name: Build (release)
@@ -772,7 +772,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             libs/cua-driver/rust/target
-          key: rust-cua-driver-rs-darwin-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml') }}
+          key: rust-cua-driver-rs-darwin-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml', 'libs/cua-driver/scripts/node-runtime-Cargo.lock') }}
           restore-keys: |
             rust-cua-driver-rs-darwin-${{ matrix.arch }}-
       - name: Build (release)

@@ -23,6 +23,9 @@ on:
       - "libs/cua-driver/rust/crates/platform-linux/**"
       - "libs/cua-driver/rust/crates/platform-macos/**"
       - "libs/cua-driver/rust/crates/platform-windows/**"
+      - "libs/cua-driver/scripts/build-node-runtime.mjs"
+      - "libs/cua-driver/scripts/node-runtime-Cargo.lock"
+      - "libs/cua-driver/scripts/node-runtime-trampoline-cache.rs"
       - "libs/cua-driver/scripts/generate-uniffi-bindings.mjs"
       - "libs/cua-driver/scripts/stage-uniffi-library.mjs"
       - "libs/cua-driver/scripts/build-npm-packages.mjs"
@@ -55,6 +58,9 @@ on:
       - "libs/cua-driver/rust/crates/platform-linux/**"
       - "libs/cua-driver/rust/crates/platform-macos/**"
       - "libs/cua-driver/rust/crates/platform-windows/**"
+      - "libs/cua-driver/scripts/build-node-runtime.mjs"
+      - "libs/cua-driver/scripts/node-runtime-Cargo.lock"
+      - "libs/cua-driver/scripts/node-runtime-trampoline-cache.rs"
       - "libs/cua-driver/scripts/generate-uniffi-bindings.mjs"
       - "libs/cua-driver/scripts/stage-uniffi-library.mjs"
       - "libs/cua-driver/scripts/build-npm-packages.mjs"
@@ -343,6 +349,10 @@ jobs:
       - name: Install TypeScript SDK dependencies
         working-directory: libs/cua-driver/typescript
         run: npm ci
+
+      - name: Verify Node runtime Cargo lockfile
+        working-directory: libs/cua-driver
+        run: node scripts/build-node-runtime.mjs --check
 
       - name: Verify generated files
         working-directory: libs/cua-driver/rust

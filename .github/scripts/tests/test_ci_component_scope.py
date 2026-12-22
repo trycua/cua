@@ -38,6 +38,16 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(run_)
         self.assertEqual(len(labels), 3)
 
+    def test_node_runtime_inputs_run_contract_clients(self):
+        for path in (
+            "libs/cua-driver/scripts/build-node-runtime.mjs",
+            "libs/cua-driver/scripts/node-runtime-Cargo.lock",
+            "libs/cua-driver/scripts/node-runtime-trampoline-cache.rs",
+        ):
+            run_, labels, _ = run("contract-clients", [path])
+            self.assertTrue(run_, path)
+            self.assertEqual(len(labels), 3, path)
+
     def test_driver_crate_outside_closure_skips_spacesd(self):
         self.assertFalse(run("spacesd", [D + "cua-driver-e2e/tests/a.rs"])[0])
         self.assertFalse(run("spacesd", [D + "cua-driver/src/main.rs"])[0])

@@ -225,8 +225,12 @@ is available under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/
 To obtain the changes for this binary, select the matching
 `cua-driver-rs-v<version>` tag in the [Cua repository](https://github.com/trycua/cua/tags).
 Under `libs/cua-driver/scripts/`, `build-node-runtime.mjs` contains the source
-patches and copies `node-runtime-trampoline-cache.rs` into
-`runtimes/napi/src/callback/cache.rs` before compilation.
+patches, copies `node-runtime-trampoline-cache.rs` into
+`runtimes/napi/src/callback/cache.rs`, and builds with `cargo build --locked`
+against `node-runtime-Cargo.lock`. Upstream `runtimes/napi/Cargo.toml` in
+0.31.0-3 omits a `license` field in Cargo metadata; its source headers,
+`runtimes/napi/package.json`, `runtimes/core/Cargo.toml`, and the upstream
+`LICENSE` file declare MPL-2.0.
 
 ### libffi
 

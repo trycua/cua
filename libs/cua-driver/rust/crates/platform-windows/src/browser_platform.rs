@@ -1135,21 +1135,10 @@ async fn browser_command_line(pid: u32) -> Result<String, BrowserRefusal> {
 mod command_line;
 
 async fn browser_command_line_via_cim(pid: u32) -> Result<String, BrowserRefusal> {
-    let powershell = system_powershell_path()?;
     let script = format!(
         "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); (Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction Stop).CommandLine"
     );
-    let output = tokio::process::Command::new(powershell)
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &script,
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
+    let output = browser_command_line_powershell_command(&script)?
         .output()
         .await
         .map_err(|error| {
@@ -1172,6 +1161,26 @@ async fn browser_command_line_via_cim(pid: u32) -> Result<String, BrowserRefusal
         ));
     }
     Ok(command_line)
+}
+
+fn browser_command_line_powershell_command(
+    script: &str,
+) -> Result<tokio::process::Command, BrowserRefusal> {
+    let mut command = tokio::process::Command::new(system_powershell_path()?);
+    command
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        // Cancelling the owning browser request must not strand its CIM child.
+        .kill_on_drop(true);
+    Ok(command)
 }
 
 async fn active_port_endpoint(
@@ -3126,6 +3135,81 @@ impl BrowserPlatform for WindowsBrowserPlatform {
 mod tests {
     use super::*;
     use windows::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE_LISTEN;
+
+    #[tokio::test]
+    async fn cim_command_preserves_normal_output() {
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            browser_command_line_powershell_command("Write-Output 'fixture'")
+                .unwrap()
+                .output(),
+        )
+        .await
+        .expect("fixture deadline")
+        .expect("fixture output");
+        assert!(
+            output.status.success(),
+            "fixture exited with {:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "fixture");
+    }
+
+    #[tokio::test]
+    async fn cim_command_cancellation_terminates_owned_child() {
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{
+            TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        };
+
+        struct TestHandle(HANDLE);
+        impl Drop for TestHandle {
+            fn drop(&mut self) {
+                // SAFETY: `TestHandle` owns the handle returned by `OpenProcess`.
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+
+        let mut command =
+            browser_command_line_powershell_command("Start-Sleep -Seconds 30").unwrap();
+        assert!(
+            command.get_kill_on_drop(),
+            "CIM helper command must enable kill_on_drop"
+        );
+        // Mirror `tokio::process::Command::output()` piping both streams so
+        // cancellation also exercises dropping `wait_with_output()` readers.
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = command.spawn().expect("spawn isolated child");
+        let pid = child.id().expect("child PID");
+        // SAFETY: `child` holds its process handle open, so `pid` cannot be
+        // reused before `OpenProcess` returns a distinct handle we own.
+        let handle = TestHandle(
+            unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) }
+                .expect("open exact child process"),
+        );
+        let outcome =
+            tokio::time::timeout(Duration::from_millis(500), child.wait_with_output()).await;
+        assert!(
+            outcome.is_err(),
+            "child must still be running at the caller deadline, got {outcome:?}"
+        );
+        // Allow generous headroom for asynchronous `TerminateProcess` teardown
+        // on loaded runners while remaining well below the 30s sleep duration.
+        // SAFETY: `handle.0` is an open process handle with `PROCESS_SYNCHRONIZE`.
+        let after_kill = unsafe { WaitForSingleObject(handle.0, 10_000) };
+        if after_kill != WAIT_OBJECT_0 {
+            // Reap the exact owned child on failure so a regression cannot
+            // strand a long-running process after the test finishes.
+            // SAFETY: `handle.0` grants `PROCESS_TERMINATE | PROCESS_SYNCHRONIZE`.
+            let _ = unsafe { TerminateProcess(handle.0, 1) };
+            let _ = unsafe { WaitForSingleObject(handle.0, 5_000) };
+        }
+        assert_eq!(
+            after_kill, WAIT_OBJECT_0,
+            "cancellation must terminate the exact owned child before its natural exit"
+        );
+    }
 
     fn display(left: i32, top: i32, right: i32, bottom: i32, scale: f64) -> PhysicalDisplay {
         PhysicalDisplay {

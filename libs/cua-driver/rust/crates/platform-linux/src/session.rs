@@ -151,6 +151,36 @@ impl Endpoints {
         Ok(Some(runtime.join(path)))
     }
 
+    // niri names its socket after the Wayland display and peer. Derive one
+    // exact candidate once per generation. It still has to pass the same
+    // peer check as an explicitly configured endpoint.
+    #[cfg(target_os = "linux")]
+    fn discover_niri(&mut self, peer: ProcessInstance) {
+        use std::os::unix::fs::FileTypeExt;
+        if self.0.contains_key("NIRI_SOCKET") {
+            return;
+        }
+        let Some(runtime) = self.path("XDG_RUNTIME_DIR").filter(|dir| dir.is_absolute()) else {
+            return;
+        };
+        let Some(display) = self.wayland_path() else {
+            return;
+        };
+        let Some(name) = display.file_name() else {
+            return;
+        };
+        let mut socket = OsString::from("niri.");
+        socket.push(name);
+        socket.push(format!(".{}.sock", peer.pid));
+        let path = runtime.join(socket);
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_socket())
+        {
+            self.0.insert("NIRI_SOCKET", path.into_os_string());
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn ipc_path(&self, kind: Compositor) -> Option<PathBuf> {
         use Compositor::*;
@@ -271,10 +301,9 @@ impl LinuxSession {
         path: PathBuf,
         timeout: Duration,
     ) -> Result<std::os::unix::net::UnixStream> {
-        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-        socket.connect_timeout(&socket2::SockAddr::unix(path)?, timeout)?;
+        let socket = attest::connect(&path, timeout)?;
         self.verify_peer(socket.as_raw_fd())?;
-        Ok(socket.into())
+        Ok(socket)
     }
 
     #[cfg(target_os = "linux")]
@@ -499,6 +528,7 @@ pub(crate) fn wayland_socket_with_timeout(
 mod attest {
     use super::*;
     use crate::proc_fs;
+    use std::io::{self, ErrorKind};
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
@@ -524,16 +554,39 @@ mod attest {
         ProcessInstance::read(proc_fs::peer_pid(fd).ok()?.try_into().ok()?)
     }
 
-    pub(super) fn connect(path: &Path, timeout: Duration) -> Option<UnixStream> {
-        if !path.is_absolute() || timeout.is_zero() {
-            return None;
+    pub(super) fn connect(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+        if !path.is_absolute() {
+            return Err(ErrorKind::InvalidInput.into());
         }
-        let socket =
-            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).ok()?;
-        socket
-            .connect_timeout(&socket2::SockAddr::unix(path).ok()?, timeout)
-            .ok()?;
-        Some(socket.into())
+        if timeout.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        socket.connect_timeout(&socket2::SockAddr::unix(path)?, timeout)?;
+        Ok(socket.into())
+    }
+
+    // Ignore only positive evidence of an unrelated inherited environment.
+    // A timeout, inaccessible socket, or unknown peer remains a claim, so
+    // it cannot silently open a different fallback route.
+    fn unrelated(
+        kind: Compositor,
+        desktop: Option<&str>,
+        display: Option<ProcessInstance>,
+        probe: Result<ProcessInstance, ErrorKind>,
+    ) -> bool {
+        use Compositor::{Hyprland, Niri};
+        let Some(display) = display else { return false };
+        let declared = desktop.is_some_and(|names| {
+            names
+                .split(':')
+                .any(|token| token.trim().eq_ignore_ascii_case(kind.name()))
+        });
+        match (kind, probe) {
+            (Hyprland | Niri, Ok(owner)) => display != owner,
+            (Hyprland | Niri, Err(ErrorKind::NotFound | ErrorKind::ConnectionRefused)) => !declared,
+            _ => false,
+        }
     }
 
     fn bus_owner(compositor: Compositor, deadline: Instant) -> Option<ProcessInstance> {
@@ -634,13 +687,16 @@ mod attest {
     }
 
     pub(super) fn detect(session: &mut LinuxSession) {
-        let endpoints = &session.endpoints;
+        let endpoints = &mut session.endpoints;
         let deadline = Instant::now() + PROBE;
         let display = endpoints
             .wayland_path()
             .filter(|_| std::env::var_os("WAYLAND_SOCKET").is_none())
-            .and_then(|path| connect(&path, PROBE));
+            .and_then(|path| connect(&path, PROBE).ok());
         let peer = display.as_ref().and_then(|s| instance(s.as_raw_fd()));
+        if let Some(peer) = peer {
+            endpoints.discover_niri(peer);
+        }
         let mut claims = Vec::new();
         for (kind, key) in [
             (Compositor::Hyprland, "HYPRLAND_INSTANCE_SIGNATURE"),
@@ -652,11 +708,17 @@ mod attest {
             if !endpoints.0.contains_key(key) {
                 continue;
             }
-            let path = endpoints.ipc_path(kind);
-            let owner = path
-                .and_then(|p| connect(&p, deadline.saturating_duration_since(Instant::now())))
-                .and_then(|sock| instance(sock.as_raw_fd()));
-            claims.push((kind, owner, Proof::Ipc));
+            let probe = endpoints
+                .ipc_path(kind)
+                .ok_or(ErrorKind::InvalidInput)
+                .and_then(|path| {
+                    connect(&path, deadline.saturating_duration_since(Instant::now()))
+                        .map_err(|error| error.kind())
+                })
+                .and_then(|sock| instance(sock.as_raw_fd()).ok_or(ErrorKind::PermissionDenied));
+            if !unrelated(kind, endpoints.text("XDG_CURRENT_DESKTOP"), peer, probe) {
+                claims.push((kind, probe.ok(), Proof::Ipc));
+            }
         }
         if let (Some(socket), Some(peer)) = (display, peer) {
             if let Ok(conn) = wayland_client::Connection::from_socket(socket) {
@@ -769,6 +831,80 @@ mod attest {
         }
 
         #[test]
+        fn only_stale_or_foreign_ipc_can_be_ignored_before_recognition() {
+            let peer = Some(process(7));
+            for kind in [Hyprland, Niri] {
+                for stale in [ErrorKind::NotFound, ErrorKind::ConnectionRefused] {
+                    for desktop in [None, Some("ubuntu:GNOME"), Some("sway")] {
+                        assert!(unrelated(kind, desktop, peer, Err(stale)));
+                    }
+                    assert!(!unrelated(kind, Some(kind.name()), peer, Err(stale)));
+                }
+                assert!(!unrelated(kind, None, None, Ok(process(8))));
+                assert!(!unrelated(kind, None, peer, Ok(process(7))));
+                assert!(unrelated(kind, Some(kind.name()), peer, Ok(process(8))));
+                for error in [
+                    ErrorKind::InvalidInput,
+                    ErrorKind::TimedOut,
+                    ErrorKind::PermissionDenied,
+                ] {
+                    assert!(!unrelated(kind, None, peer, Err(error)));
+                }
+            }
+            assert!(!unrelated(
+                Hyprland,
+                Some("wlroots: Hyprland "),
+                peer,
+                Err(ErrorKind::NotFound)
+            ));
+        }
+
+        #[test]
+        fn hyprland_stays_pinned_after_ipc_socket_loss() {
+            use std::os::unix::net::UnixListener;
+            const CHILD: &str = "CUA_TEST_HYPRLAND_SOCKET";
+            if let Some(socket) = std::env::var_os(CHILD) {
+                assert!(native_is(Hyprland));
+                std::fs::remove_file(socket).unwrap();
+                assert!(native_is(Hyprland));
+                let err = crate::inventory::list(None).err().unwrap();
+                assert!(
+                    format!("{err:#}").contains("Hyprland window enumeration unavailable"),
+                    "{err:#}"
+                );
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = dir.path();
+            let _display = UnixListener::bind(runtime.join("wayland-7")).unwrap();
+            let ipc = runtime.join("hypr/live/.socket.sock");
+            std::fs::create_dir_all(ipc.parent().unwrap()).unwrap();
+            let _ipc = UnixListener::bind(&ipc).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "session::attest::tests::hyprland_stays_pinned_after_ipc_socket_loss",
+                ])
+                .env_clear()
+                .env("HOME", runtime)
+                .env("XDG_RUNTIME_DIR", runtime)
+                .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
+                .env("WAYLAND_DISPLAY", "wayland-7")
+                .env("HYPRLAND_INSTANCE_SIGNATURE", "live")
+                .env(CHILD, &ipc);
+            if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+                child.env("LD_LIBRARY_PATH", path);
+            }
+            let result = child.output().unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+        }
+
+        #[test]
         fn a_real_socket_peer_is_pinned_to_its_process_instance() {
             let (client, _server) = UnixStream::pair().unwrap();
             let proc = instance(client.as_raw_fd()).unwrap();
@@ -841,6 +977,7 @@ pub(crate) mod nested {
         pub(crate) fn check(&self) -> Result<()> {
             if !self.peer.alive()
                 || attest::connect(&self.socket, Duration::from_millis(150))
+                    .ok()
                     .and_then(|s| attest::instance(s.as_raw_fd()))
                     != Some(self.peer)
             {
@@ -873,6 +1010,7 @@ pub(crate) mod nested {
                 let timeout = Duration::from_millis(50)
                     .min(deadline.saturating_duration_since(Instant::now()));
                 if attest::connect(&entry.path(), timeout)
+                    .ok()
                     .and_then(|s| attest::instance(s.as_raw_fd()))
                     == Some(peer)
                 {

@@ -48,7 +48,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, RGBQUAD, SRCCOPY,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    RGBQUAD, SRCCOPY,
 };
 use windows::Win32::Graphics::Gdi::{GetWindowDC, ReleaseDC};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
@@ -154,6 +155,7 @@ mod frame_geometry {
     }
 }
 
+use crate::capture_scale::{checked_bgra_byte_len, scale_logical_dims};
 use crate::capture_source::CaptureSource;
 use frame_geometry::FrameGeometry;
 
@@ -871,6 +873,188 @@ unsafe fn window_is_opaque(window: HWND) -> bool {
         && GetWindowRgnBox(window, &mut region) == RGN_ERROR
 }
 
+/// Owns the GDI window DC, compatible memory DC, and selected bitmap for a
+/// single `PrintWindow` / `BitBlt` capture so every early return or error path
+/// deselects and releases handles in reverse acquisition order.
+struct WindowCaptureDc {
+    hwnd: HWND,
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bitmap: Option<HBITMAP>,
+    old_bitmap: Option<HGDIOBJ>,
+}
+
+impl WindowCaptureDc {
+    unsafe fn new(hwnd: HWND, w: i32, h: i32) -> Result<Self> {
+        let screen_dc = GetWindowDC(Some(hwnd));
+        if screen_dc.is_invalid() {
+            bail!("window capture: GetWindowDC returned an invalid window DC");
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            ReleaseDC(Some(hwnd), screen_dc);
+            bail!("window capture: CreateCompatibleDC returned an invalid memory DC");
+        }
+        let mut capture = Self {
+            hwnd,
+            screen_dc,
+            mem_dc,
+            bitmap: None,
+            old_bitmap: None,
+        };
+        capture.replace_bitmap(w, h)?;
+        Ok(capture)
+    }
+
+    unsafe fn replace_bitmap(&mut self, w: i32, h: i32) -> Result<()> {
+        self.release_bitmap();
+        let bitmap = CreateCompatibleBitmap(self.screen_dc, w, h);
+        if bitmap.is_invalid() {
+            bail!("window capture: CreateCompatibleBitmap returned an invalid bitmap ({w}x{h})");
+        }
+        let old_bitmap = SelectObject(self.mem_dc, bitmap.into());
+        if old_bitmap.is_invalid() {
+            let _ = DeleteObject(bitmap.into());
+            bail!("window capture: SelectObject failed to select capture bitmap ({w}x{h})");
+        }
+        self.bitmap = Some(bitmap);
+        self.old_bitmap = Some(old_bitmap);
+        Ok(())
+    }
+
+    unsafe fn read_dibits(
+        &mut self,
+        height: i32,
+        pixels: &mut [u8],
+        bmi: &mut BITMAPINFO,
+    ) -> Result<i32> {
+        // GetDIBits requires the bitmap to be deselected from every DC first.
+        self.deselect_bitmap();
+        let Some(bitmap) = self.bitmap else {
+            bail!("window capture: no compatible bitmap allocated");
+        };
+        Ok(GetDIBits(
+            self.mem_dc,
+            bitmap,
+            0,
+            u32::try_from(height)?,
+            Some(pixels.as_mut_ptr() as *mut _),
+            bmi,
+            DIB_RGB_COLORS,
+        ))
+    }
+
+    unsafe fn deselect_bitmap(&mut self) {
+        if let Some(old_bitmap) = self.old_bitmap.take() {
+            SelectObject(self.mem_dc, old_bitmap);
+        }
+    }
+
+    unsafe fn release_bitmap(&mut self) {
+        self.deselect_bitmap();
+        if let Some(bitmap) = self.bitmap.take() {
+            let _ = DeleteObject(bitmap.into());
+        }
+    }
+}
+
+impl Drop for WindowCaptureDc {
+    fn drop(&mut self) {
+        unsafe {
+            self.release_bitmap();
+            let _ = DeleteDC(self.mem_dc);
+            ReleaseDC(Some(self.hwnd), self.screen_dc);
+        }
+    }
+}
+
+/// Logical `(width, height)` that `PrintWindow` renders into for a DPI-virtualized
+/// window (`DPI_AWARENESS_UNAWARE`, including `UNAWARE_GDISCALED`, or
+/// `DPI_AWARENESS_SYSTEM_AWARE` with `window_dpi != monitor_dpi`) when called from
+/// a Per-Monitor aware thread.
+unsafe fn print_window_logical_size(hwnd: HWND, w: i32, h: i32) -> Option<(i32, i32)> {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{
+        GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetDpiForWindow,
+        GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
+        DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
+        MDT_EFFECTIVE_DPI,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+
+    if GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())
+        != DPI_AWARENESS_PER_MONITOR_AWARE
+    {
+        return None;
+    }
+    if !matches!(
+        GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd)),
+        DPI_AWARENESS_UNAWARE | DPI_AWARENESS_SYSTEM_AWARE
+    ) {
+        return None;
+    }
+    let root = GetAncestor(hwnd, GA_ROOT);
+    let monitor = MonitorFromWindow(
+        if root.is_invalid() { hwnd } else { root },
+        MONITOR_DEFAULTTONEAREST,
+    );
+    if monitor.is_invalid() {
+        return None;
+    }
+    let (mut mon_x, mut mon_y) = (0u32, 0u32);
+    GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut mon_x, &mut mon_y).ok()?;
+    scale_logical_dims(w, h, GetDpiForWindow(hwnd), (mon_x, mon_y))
+}
+
+/// Rescale a DPI-virtualized `PrintWindow` BGRA buffer to physical `GetWindowRect`
+/// dimensions before applying the physical DWM extended-frame crop.
+fn rescale_and_crop_print_window_bgra(
+    pixels: Vec<u8>,
+    cap_w: i32,
+    cap_h: i32,
+    geometry: FrameGeometry,
+    cropped: FrameGeometry,
+) -> Result<(Vec<u8>, i32, i32)> {
+    let (pixels, w, h) = if cap_w != geometry.width || cap_h != geometry.height {
+        checked_bgra_byte_len(geometry.width, geometry.height).ok_or_else(|| {
+            anyhow::anyhow!(
+                "window dimensions {}x{} exceed BGRA buffer limit",
+                geometry.width,
+                geometry.height
+            )
+        })?;
+        // Bilinear (`Triangle`) matches DWM scaling without border ringing and
+        // interpolates all four BGRA bytes independently (even with GDI A=0).
+        let src = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
+            u32::try_from(cap_w)?,
+            u32::try_from(cap_h)?,
+            pixels,
+        )
+        .ok_or_else(|| anyhow::anyhow!("invalid BGRA buffer ({cap_w}x{cap_h})"))?;
+        let resized = image::imageops::resize(
+            &src,
+            u32::try_from(geometry.width)?,
+            u32::try_from(geometry.height)?,
+            image::imageops::FilterType::Triangle,
+        );
+        (resized.into_raw(), geometry.width, geometry.height)
+    } else {
+        (pixels, geometry.width, geometry.height)
+    };
+    if cropped == geometry {
+        return Ok((pixels, w, h));
+    }
+    let out = crop_bgra(
+        &pixels,
+        u32::try_from(w)?,
+        u32::try_from(h)?,
+        geometry,
+        cropped,
+    )
+    .ok_or_else(|| anyhow::anyhow!("DWM crop outside captured window frame"))?;
+    Ok((out, cropped.width, cropped.height))
+}
+
 /// True when `window` is visible, not minimized and not cloaked by DWM.
 unsafe fn window_is_shown(window: HWND) -> bool {
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -994,28 +1178,42 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
     // correctly.
     //
     // Under Per-Monitor V2 DPI awareness, GetWindowRect returns PHYSICAL
-    // pixels — the same unit GetWindowDC and PrintWindow/BitBlt work in.
-    // Use the dimensions as-is; scaling by DPI/96 would allocate an
-    // oversized bitmap with the content in its top-left corner and a
-    // black margin around it (issue #1879). It also kept the
-    // DWMWA_EXTENDED_FRAME_BOUNDS crop below (physical pixels) from
-    // matching the bitmap.
+    // pixels — the same unit GetWindowDC and PrintWindow/BitBlt work in for
+    // non-virtualized windows. Use those dimensions as-is for non-virtualized
+    // windows; scaling by DPI/96 would allocate an oversized bitmap with the
+    // content in its top-left corner and a black margin around it (issue #1879).
+    // It also kept the DWMWA_EXTENDED_FRAME_BOUNDS crop below (physical pixels)
+    // from matching the bitmap.
+    // For DPI-virtualized windows (issue #9832), PrintWindow renders at
+    // window_dpi rather than monitor_dpi; capture at logical dimensions and
+    // rescale to physical GetWindowRect pixels before the physical DWM crop.
     let mut win_rect = RECT::default();
     GetWindowRect(hwnd, &mut win_rect)?;
     let geometry =
         FrameGeometry::from_bounds((win_rect.left, win_rect.top, win_rect.right, win_rect.bottom))
             .ok_or_else(|| anyhow::anyhow!("Window has invalid bounds"))?;
-    let w = geometry.width;
-    let h = geometry.height;
+    let physical_byte_len =
+        checked_bgra_byte_len(geometry.width, geometry.height).ok_or_else(|| {
+            anyhow::anyhow!(
+                "window dimensions {}x{} exceed BGRA buffer limit",
+                geometry.width,
+                geometry.height
+            )
+        })?;
+    let (mut w, mut h, mut byte_len) =
+        print_window_logical_size(hwnd, geometry.width, geometry.height)
+            .and_then(|(lw, lh)| checked_bgra_byte_len(lw, lh).map(|len| (lw, lh, len)))
+            .unwrap_or((geometry.width, geometry.height, physical_byte_len));
 
-    let screen_dc = GetWindowDC(Some(hwnd));
-    let mem_dc = CreateCompatibleDC(Some(screen_dc));
-    let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
-    let old_bitmap = SelectObject(mem_dc, bitmap.into());
+    let mut gdi = WindowCaptureDc::new(hwnd, w, h)?;
 
-    let pw_ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+    let pw_ok = PrintWindow(hwnd, gdi.mem_dc, PW_RENDERFULLCONTENT);
     if !pw_ok.as_bool() {
-        BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY)?;
+        if w != geometry.width || h != geometry.height {
+            (w, h, byte_len) = (geometry.width, geometry.height, physical_byte_len);
+            gdi.replace_bitmap(w, h)?;
+        }
+        BitBlt(gdi.mem_dc, 0, 0, w, h, Some(gdi.screen_dc), 0, 0, SRCCOPY)?;
     }
 
     // Compute the DWM-extended-frame bounds. On Win10+ the OS draws an
@@ -1050,28 +1248,15 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
-            biSizeImage: (w * h * 4) as u32,
+            biSizeImage: byte_len,
             ..Default::default()
         },
         bmiColors: [RGBQUAD::default(); 1],
     };
 
-    let pixel_count = (w * h) as usize;
-    let mut pixels = vec![0u8; pixel_count * 4];
-    SelectObject(mem_dc, old_bitmap);
-    let ok = GetDIBits(
-        mem_dc,
-        bitmap,
-        0,
-        h as u32,
-        Some(pixels.as_mut_ptr() as *mut _),
-        &mut bmi,
-        DIB_RGB_COLORS,
-    );
-
-    let _ = DeleteObject(bitmap.into());
-    let _ = DeleteDC(mem_dc);
-    ReleaseDC(Some(hwnd), screen_dc);
+    let mut pixels = vec![0u8; byte_len as usize];
+    let ok = gdi.read_dibits(h, &mut pixels, &mut bmi)?;
+    drop(gdi);
 
     if ok != h {
         bail!("window capture: GetDIBits copied {ok} of {h} scanlines");
@@ -1092,24 +1277,8 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
     // edge is window-frame chrome, not content.
     let cropped_geometry =
         geometry.cropped(dwm_rect.map(|dwm| (dwm.left, dwm.top, dwm.right, dwm.bottom)));
-    let (pixels, w, h) = if cropped_geometry != geometry {
-        let off_x = cropped_geometry.left - geometry.left;
-        let off_y = cropped_geometry.top - geometry.top;
-        let crop_w = cropped_geometry.width;
-        let crop_h = cropped_geometry.height;
-        let stride_full = (w * 4) as usize;
-        let stride_crop = (crop_w * 4) as usize;
-        let mut cropped = vec![0u8; (crop_w * crop_h * 4) as usize];
-        for row in 0..crop_h as usize {
-            let src_row = (off_y as usize + row) * stride_full + (off_x as usize) * 4;
-            let dst_row = row * stride_crop;
-            cropped[dst_row..dst_row + stride_crop]
-                .copy_from_slice(&pixels[src_row..src_row + stride_crop]);
-        }
-        (cropped, crop_w, crop_h)
-    } else {
-        (pixels, w, h)
-    };
+    let (pixels, w, h) =
+        rescale_and_crop_print_window_bgra(pixels, w, h, geometry, cropped_geometry)?;
 
     // CUA-542: detect the all-black bitmap PrintWindow returns for
     // DirectComposition-backed UWP / WinUI3 surfaces. Recovery order:
@@ -1482,5 +1651,54 @@ mod wgc_validation_tests {
             error.to_string(),
             "WGC returned an entirely RGB-black frame"
         );
+    }
+}
+
+#[cfg(test)]
+mod dpi_virtualized_capture_tests {
+    use super::{rescale_and_crop_print_window_bgra, scale_logical_dims, FrameGeometry};
+
+    #[test]
+    fn logical_dims_scale_for_mismatched_dpi() {
+        assert_eq!(
+            scale_logical_dims(1100, 575, 96, (120, 120)),
+            Some((880, 460))
+        );
+        assert_eq!(
+            scale_logical_dims(800, 600, 144, (96, 96)),
+            Some((1200, 900))
+        );
+        assert_eq!(scale_logical_dims(1080, 564, 120, (120, 120)), None);
+        assert_eq!(scale_logical_dims(i32::MAX, 575, 192, (96, 96)), None);
+    }
+
+    #[test]
+    fn dpi_virtualized_capture_aligns_after_rescale_and_dwm_crop() {
+        // 125% normal window (#9832): 1100x575 physical, 880x460 logical, 1080x564 DWM-cropped.
+        let geometry = FrameGeometry::from_bounds((100, 100, 1200, 675)).unwrap();
+        let cropped = geometry.cropped(Some((109, 100, 1191, 666)));
+        let (lw, lh) = scale_logical_dims(geometry.width, geometry.height, 96, (120, 120)).unwrap();
+        let mut bgra = vec![20u8; (lw * lh * 4) as usize];
+        let marker = [30, 180, 240, 0]; // A=0 matches GDI PrintWindow output.
+        for y in 160..180 {
+            for x in 80..120 {
+                let off = (y * lw as usize + x) * 4;
+                bgra[off..off + 4].copy_from_slice(&marker);
+            }
+        }
+        let (out, w, h) =
+            rescale_and_crop_print_window_bgra(bgra, lw, lh, geometry, cropped).unwrap();
+        assert_eq!((w, h), (1080, 564));
+        let (sx, sy) = cropped.local_point(225, 312).unwrap();
+        let off = (sy as usize * w as usize + sx as usize) * 4;
+        assert_eq!(&out[off..off + 4], &marker);
+
+        // Non-virtualized capture passes through without resampling.
+        let g = FrameGeometry::from_bounds((10, 20, 18, 26)).unwrap();
+        let c = g.cropped(Some((11, 20, 17, 25)));
+        let raw: Vec<u8> = (0..48u8).flat_map(|i| [i, i * 2, i * 3, 255]).collect();
+        let (out, w, h) = rescale_and_crop_print_window_bgra(raw.clone(), 8, 6, g, c).unwrap();
+        assert_eq!((w, h), (4, 3));
+        assert_eq!(&out[..4], &raw[10 * 4..10 * 4 + 4]);
     }
 }

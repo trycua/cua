@@ -1571,6 +1571,193 @@ fn niri_frame_fits(frame: Option<(i32, i32, i32, i32)>, window: Option<(u32, u32
         && (i64::from(height) - i64::from(window_height)).abs() <= 1
 }
 
+/// Whether KWin's window geometry explains a toolkit frame whose Screen extents
+/// start at (0,0): a native Wayland client does not know its place on screen and
+/// reports positions relative to its own surface. Returns that surface's screen
+/// origin, inside the title bar and equal side and bottom borders KWin draws.
+/// `None` when the sizes don't fit, as with client-side shadows.
+fn kwin_surface_origin(
+    (x, y, width, height): (i32, i32, u32, u32),
+    (frame_width, frame_height): (i32, i32),
+) -> Option<(i32, i32)> {
+    if frame_width <= 0 || frame_height <= 0 {
+        return None;
+    }
+    let sides = i32::try_from(width).ok()?.checked_sub(frame_width)?;
+    let border = sides / 2;
+    let title_bar = i32::try_from(height)
+        .ok()?
+        .checked_sub(frame_height)?
+        .checked_sub(border)?;
+    if sides % 2 != 0 || !(0..=32).contains(&border) || !(0..=128).contains(&title_bar) {
+        return None;
+    }
+    Some((x.checked_add(border)?, y.checked_add(title_bar)?))
+}
+
+/// Only the consent-gated KWin inventory can attest a native, non-popup
+/// top level. Match both toolkit coordinate systems at the same root before
+/// applying server-side decorations. Desktop placement is added by ground().
+fn kwin_content_offset(
+    target: &crate::inventory::WindowRecord,
+    pid: u32,
+    xid: u64,
+    screen: Option<(i32, i32, i32, i32)>,
+    local: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32)> {
+    if target.provider != crate::inventory::Provider::KWin
+        || target.xwayland != Some(false)
+        || !target.exact()
+        || xid == 0
+        || pid == 0
+        || target.key.id != xid
+        || target.info.pid != Some(pid)
+    {
+        return None;
+    }
+    let (0, 0, w, h) = screen? else { return None };
+    let (_, _, width, height) = local?;
+    if (w, h) != (width, height) {
+        return None;
+    }
+    let bounds = target.placement?;
+    let (x, y) = kwin_surface_origin((bounds.x, bounds.y, bounds.width, bounds.height), (w, h))?;
+    Some((x.checked_sub(bounds.x)?, y.checked_sub(bounds.y)?))
+}
+
+#[cfg(test)]
+mod kwin_surface_origin_tests {
+    use super::{kwin_content_offset, kwin_surface_origin};
+    use crate::inventory::{Provider, WindowRecord};
+    use crate::x11::WindowInfo;
+
+    fn sample_window(
+        xid: u64,
+        pid: Option<u32>,
+        (x, y, width, height): (i32, i32, u32, u32),
+    ) -> WindowInfo {
+        WindowInfo {
+            xid,
+            pid,
+            app_name: "app".into(),
+            title: "title".into(),
+            is_on_screen: true,
+            z_index: Some(0),
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_surface_starts_below_the_title_bar() {
+        let window = (140, 32, 1000, 736);
+        assert_eq!(kwin_surface_origin(window, (1000, 700)), Some((140, 68)));
+        // Side and bottom borders of 4.
+        assert_eq!(kwin_surface_origin(window, (992, 696)), Some((144, 68)));
+        // Client-side decorations: KWin draws nothing.
+        assert_eq!(kwin_surface_origin(window, (1000, 736)), Some((140, 32)));
+    }
+
+    #[test]
+    fn a_frame_that_does_not_fit_has_no_origin() {
+        let window = (140, 32, 1000, 736);
+        for frame in [(1052, 788), (999, 700), (500, 350), (1000, 400), (0, 0)] {
+            assert_eq!(kwin_surface_origin(window, frame), None, "{frame:?}");
+        }
+        // An unrealized frame reports no size, which a small window would fit.
+        assert_eq!(kwin_surface_origin((10, 10, 60, 100), (0, 0)), None);
+    }
+
+    #[test]
+    fn extreme_bounds_never_overflow() {
+        for (window, frame) in [
+            // Guard-false extremes that would panic under eager addition.
+            ((i32::MAX, 0, 1000, 736), (1, 700)),
+            ((i32::MIN, 0, 100, 736), (200, 700)),
+            ((0, i32::MAX, 1000, 1000), (1000, 1)),
+            ((0, i32::MIN, 1000, 100), (1000, 200)),
+            // Guard-true offsets that overflow i32.
+            ((i32::MAX, 32, 1000, 736), (992, 696)),
+            ((i32::MAX - 3, 32, 1000, 736), (992, 696)),
+            ((140, i32::MAX, 1000, 736), (1000, 700)),
+            ((140, i32::MAX - 35, 1000, 736), (1000, 700)),
+            // Unrepresentable sizes and negative frames.
+            ((0, 0, u32::MAX, 736), (1000, 700)),
+            ((0, 0, 1000, u32::MAX), (1000, 700)),
+            ((0, 0, 1000, 736), (i32::MIN, i32::MIN)),
+            ((i32::MAX, i32::MAX, 1000, 736), (i32::MAX, i32::MAX)),
+        ] {
+            assert_eq!(
+                kwin_surface_origin(window, frame),
+                None,
+                "{window:?} / {frame:?}"
+            );
+        }
+        assert_eq!(
+            kwin_surface_origin((i32::MAX - 4, 32, 1000, 736), (992, 696)),
+            Some((i32::MAX, 68))
+        );
+        assert_eq!(
+            kwin_surface_origin((140, i32::MAX - 36, 1000, 736), (1000, 700)),
+            Some((140, i32::MAX))
+        );
+        assert_eq!(
+            kwin_surface_origin((i32::MAX, i32::MAX, 1000, 736), (1000, 736)),
+            Some((i32::MAX, i32::MAX))
+        );
+        assert_eq!(
+            kwin_surface_origin((i32::MIN, i32::MIN, 1000, 736), (992, 696)),
+            Some((i32::MIN + 4, i32::MIN + 36))
+        );
+    }
+
+    #[test]
+    fn native_surface_needs_exact_attested_owner_and_matching_root_extents() {
+        let xid = 0xE000_0001;
+        let pid = std::process::id();
+        let mut target = WindowRecord::new(
+            1,
+            Provider::KWin,
+            sample_window(xid, Some(pid), (140, 32, 1000, 736)),
+        );
+        let surface = Some((0, 0, 992, 696));
+        let resolve =
+            |target: &WindowRecord| kwin_content_offset(target, pid, xid, surface, surface);
+        for unknown in [None, Some(true)] {
+            target.xwayland = unknown;
+            assert_eq!(resolve(&target), None);
+        }
+        target.xwayland = Some(false);
+        assert_eq!(resolve(&target), Some((4, 36)));
+        for (owner, id) in [(0, xid), (pid + 1, xid), (pid, 0), (pid, xid + 1)] {
+            assert_eq!(
+                kwin_content_offset(&target, owner, id, surface, surface),
+                None
+            );
+        }
+        for screen in [None, Some((140, 32, 992, 696)), Some((0, 0, 1000, 736))] {
+            assert_eq!(
+                kwin_content_offset(&target, pid, xid, screen, surface),
+                None
+            );
+        }
+        target.placement.as_mut().unwrap().x = 0;
+        target.placement.as_mut().unwrap().y = 0;
+        let csd = Some((0, 0, 1000, 736));
+        assert_eq!(
+            kwin_content_offset(&target, pid, xid, csd, csd),
+            Some((0, 0))
+        );
+        target.provider = Provider::KWinHelper;
+        assert_eq!(resolve(&target), None);
+        target.provider = Provider::KWin;
+        target.info.pid = None;
+        assert_eq!(resolve(&target), None);
+    }
+}
+
 #[cfg(test)]
 mod hyprland_frame_tests {
     use super::*;
@@ -9883,7 +10070,7 @@ async fn element_and_display_bounds(
     } else {
         None
     };
-    let offset = match &native {
+    let mut offset = match &native {
         Some((record, _)) if record.provider == crate::inventory::Provider::Injected => {
             Some(record.content_offset)
         }
@@ -9952,6 +10139,10 @@ async fn element_and_display_bounds(
     // title-bar offset). Normalize that frame to the compositor window origin
     // before adding the screen offset. Native GTK reports (0,0), so this is a
     // no-op there.
+    let native_kwin = native.as_ref().is_some_and(|(record, _)| {
+        record.provider == crate::inventory::Provider::KWin && record.xwayland == Some(false)
+    });
+    let mut root_screen = None;
     let window_frame_extents = if offset.is_some() {
         let frame = visited.iter().find(|node| {
             scoped_frame.is_none_or(|scope| node.frame_ordinal == scope)
@@ -9965,6 +10156,11 @@ async fn element_and_display_bounds(
             match call(frame.acc.proxies()).await {
                 Some(Ok(proxies)) => match call(proxies.component()).await {
                     Some(Ok(component)) => {
+                        if native_kwin && frame.depth == 0 {
+                            root_screen = call(component.get_extents(CoordType::Screen))
+                                .await
+                                .and_then(Result::ok);
+                        }
                         match call(component.get_extents(CoordType::Window)).await {
                             Some(Ok(extents)) => Some(extents),
                             _ => None,
@@ -9999,7 +10195,11 @@ async fn element_and_display_bounds(
                 && (i64::from(h) + i64::from(cy) + i64::from(cx) - i64::from(basis.size.1)).abs()
                     <= 1
         });
-        if !fits && !decorated {
+        if let Some(content) =
+            kwin_content_offset(record, pid, xid, root_screen, window_frame_extents)
+        {
+            offset = Some(content);
+        } else if !fits && !decorated {
             return Measured::suppressed("accessible_frame_size_mismatch");
         }
     }

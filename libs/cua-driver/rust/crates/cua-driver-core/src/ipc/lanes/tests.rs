@@ -429,3 +429,215 @@ async fn killed_consumer_releases_the_mapping() {
     .await
     .unwrap();
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_pipe_transfers_read_only_mapping_and_keeps_buffered_records() {
+    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+    let pipe_name = format!(
+        r"\\.\pipe\cua-driver-lanes-transfer-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    );
+    let server_pipe = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe_name)
+        .unwrap();
+
+    let server = async move {
+        server_pipe.connect().await.unwrap();
+        let (read, mut write) = tokio::io::split(server_pipe);
+        let mut commands = Lines::new(BufReader::new(read), MAX_COMMAND);
+        let hello = commands.next().await.unwrap().unwrap();
+        let hello: Value = serde_json::from_slice(&hello).unwrap();
+        assert_eq!(hello["method"], "session_begin");
+        let mut frames = FrameWriter::new().unwrap();
+        acknowledge(&mut write, &WindowSessionId("win-test".into()), &frames)
+            .await
+            .unwrap();
+        let frame = publish(&mut frames, b"win-frame");
+        let msg = Message::Frame {
+            frame,
+            window: 99,
+            sample: 42,
+        };
+        let line = Sequence::default().encode(msg).unwrap();
+        write.write_all(&line).await.unwrap();
+        write.flush().await.unwrap();
+        assert!(commands.next().await.unwrap().is_none());
+    };
+
+    let client = async move {
+        let pipe = ClientOptions::new().open(&pipe_name).unwrap();
+        let mut client = Client::open(LocalIpcStream(pipe), Surface::Tools { text_only: false })
+            .await
+            .unwrap()
+            .unwrap();
+        let msg = client.reader.receive().await.unwrap().unwrap();
+        let Message::Frame { frame, .. } = msg.message else {
+            panic!("frame expected")
+        };
+        let mut dst = Vec::new();
+        assert!(client.frames.unwrap().copy_into(frame, &mut dst).unwrap());
+        assert_eq!(dst, b"win-frame");
+    };
+
+    tokio::join!(server, client);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_only_a_legacy_success_can_downgrade() {
+    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+    let missing_mapping = uuid::Uuid::new_v4().to_string();
+    for (reply, legacy, check_session_context) in [
+        (
+            json!({"ok":true,"result":{"session_begin":true}}),
+            true,
+            false,
+        ),
+        (
+            json!({"ok":false,"error":"permission denied"}),
+            false,
+            false,
+        ),
+        (
+            json!({"ok":true,"result":{"session_begin":true,"version":2}}),
+            false,
+            false,
+        ),
+        (
+            json!({"ok":true,"result":{"session_begin":"true"}}),
+            false,
+            false,
+        ),
+        (
+            json!({"ok":true,"result":{"session_begin":true,"version":1,"session":"s","mapping":missing_mapping}}),
+            false,
+            true,
+        ),
+    ] {
+        let pipe_name = format!(
+            r"\\.\pipe\cua-driver-lanes-legacy-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let server_pipe = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_name)
+            .unwrap();
+        let server_reply = reply.clone();
+        let server = tokio::spawn(async move {
+            server_pipe.connect().await.unwrap();
+            let (read, mut write) = tokio::io::split(server_pipe);
+            let mut commands = Lines::new(BufReader::new(read), MAX_COMMAND);
+            let _ = commands.next().await.unwrap();
+            send(&mut write, &server_reply).await.unwrap();
+        });
+        let pipe = ClientOptions::new().open(&pipe_name).unwrap();
+        let result = Client::open(LocalIpcStream(pipe), Surface::Tools { text_only: false }).await;
+        server.await.unwrap();
+        if legacy {
+            assert!(
+                matches!(result, Ok(None)),
+                "expected legacy downgrade for {reply}: err={:?}",
+                result.err()
+            );
+        } else {
+            let error = result
+                .err()
+                .unwrap_or_else(|| panic!("expected error for {reply}, got Ok"));
+            if check_session_context {
+                let text = format!("{error}");
+                assert!(
+                    text.contains("client session ") && text.contains("daemon session "),
+                    "missing session context in Client::open error: {text}"
+                );
+                assert!(
+                    text.contains("0x80070002"),
+                    "missing Win32 HRESULT in Client::open error: {text}"
+                );
+                assert!(
+                    !text.contains(&missing_mapping),
+                    "Client::open error leaked mapping UUID: {text}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cross_session_alias_round_trips_published_frames() {
+    let own = os::current_session_id().unwrap();
+    let simulated_other_session = if own == 0 { 1 } else { 0 };
+    let mut writer = FrameWriter::new().unwrap();
+    let handle = os::ReadHandle::for_session(writer.handle.wire_id(), own);
+    let reader = FrameReader::open_from_session(&handle, simulated_other_session).unwrap();
+    let payload = b"cross-session-frame-bytes";
+    let frame = publish(&mut writer, payload);
+    let mut dst = Vec::new();
+    assert!(reader.copy_into(frame, &mut dst).unwrap());
+    assert_eq!(dst, payload);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_session_query_error_allows_legacy_downgrade_but_fails_v1() {
+    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+    let live_frames = FrameWriter::new().unwrap();
+    let live_id = live_frames.handle.wire_id().to_string();
+
+    for (reply, expect_legacy) in [
+        (json!({"ok":true,"result":{"session_begin":true}}), true),
+        (
+            json!({"ok":true,"result":{"session_begin":true,"version":1,"session":"s","mapping":live_id}}),
+            false,
+        ),
+    ] {
+        let pipe_name = format!(
+            r"\\.\pipe\cua-driver-lanes-sesserr-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let server_pipe = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_name)
+            .unwrap();
+        let server_reply = reply.clone();
+        let server = tokio::spawn(async move {
+            server_pipe.connect().await.unwrap();
+            let (read, mut write) = tokio::io::split(server_pipe);
+            let mut commands = Lines::new(BufReader::new(read), MAX_COMMAND);
+            let _ = commands.next().await.unwrap();
+            send(&mut write, &server_reply).await.unwrap();
+        });
+        let pipe = ClientOptions::new().open(&pipe_name).unwrap();
+        let result = Client::open_with_session(
+            LocalIpcStream(pipe),
+            Surface::Tools { text_only: false },
+            Err(anyhow::anyhow!("simulated session lookup failure")),
+        )
+        .await;
+        server.await.unwrap();
+        if expect_legacy {
+            assert!(
+                matches!(result, Ok(None)),
+                "legacy ack must still downgrade when session lookup fails: err={:?}",
+                result.err()
+            );
+        } else {
+            let error = result
+                .err()
+                .expect("v1 ack must fail closed when session lookup fails");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("could not resolve daemon session id"),
+                "unexpected v1 session lookup error: {text}"
+            );
+        }
+    }
+}

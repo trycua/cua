@@ -1068,6 +1068,9 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "PROGRAMDATA"
                 | "DISPLAY"
                 | "WAYLAND_DISPLAY"
+                | "NIRI_SOCKET"
+                | "SWAYSOCK"
+                | "HYPRLAND_INSTANCE_SIGNATURE"
                 | "CUA_DRIVER_RS_ENABLE_WAYLAND"
                 | "XDG_RUNTIME_DIR"
                 | "XDG_SESSION_TYPE"
@@ -1605,15 +1608,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_session_endpoints_are_inherited_but_cannot_be_redirected_by_options() {
+    fn linux_session_inherits_sensitive_endpoints_without_allowing_new_overrides() {
         use cua_driver_core::session_env::LINUX_SESSION_ENV;
         let inherited = LINUX_SESSION_ENV
             .iter()
             .map(|&key| (key.to_owned(), "host".into()));
         let overrides: Vec<_> = [
-            "HYPRLAND_INSTANCE_SIGNATURE",
-            "NIRI_SOCKET",
-            "SWAYSOCK",
             "UMBRIEL_SOCKET",
             "CUA_INJECT_SOCKET",
             "LIBEI_SOCKET",
@@ -1709,6 +1709,9 @@ mod tests {
     #[test]
     fn desktop_identity_and_accessibility_controls_reach_the_child() {
         for name in [
+            "NIRI_SOCKET",
+            "SWAYSOCK",
+            "HYPRLAND_INSTANCE_SIGNATURE",
             "XDG_CURRENT_DESKTOP",
             "XDG_SESSION_DESKTOP",
             "DESKTOP_SESSION",

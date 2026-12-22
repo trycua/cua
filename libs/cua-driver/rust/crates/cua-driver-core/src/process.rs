@@ -293,9 +293,30 @@ impl DetachedBuilder {
         program: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = S>,
     ) -> io::Result<u32> {
+        self.spawn_with_env(program, args, std::iter::empty::<(&OsStr, &OsStr)>())
+    }
+
+    /// [`spawn`](Self::spawn), with `envs` set in the child's environment
+    /// only. The owner's environment is not changed.
+    pub fn spawn_with_env<S, I, K, V>(
+        self,
+        program: impl AsRef<OsStr>,
+        args: impl IntoIterator<Item = S>,
+        envs: I,
+    ) -> io::Result<u32>
+    where
+        S: AsRef<OsStr>,
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
         let args = args
             .into_iter()
             .map(|arg| arg.as_ref().to_owned())
+            .collect::<Vec<_>>();
+        let envs = envs
+            .into_iter()
+            .map(|(key, value)| (key.as_ref().to_owned(), value.as_ref().to_owned()))
             .collect::<Vec<_>>();
         #[cfg(unix)]
         {
@@ -304,6 +325,7 @@ impl DetachedBuilder {
             let mut command = Command::new(program);
             command
                 .args(&args)
+                .envs(envs)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -312,7 +334,7 @@ impl DetachedBuilder {
         }
         #[cfg(windows)]
         {
-            win::spawn_detached(program.as_ref(), &args, self.no_window)
+            win::spawn_detached(program.as_ref(), &args, self.no_window, &envs)
         }
     }
 }
@@ -357,6 +379,9 @@ mod win {
 
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Globalization::{
+        CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN,
+    };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
@@ -366,8 +391,9 @@ mod win {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::Threading::{
-        CreateProcessW, OpenThread, ResumeThread, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
-        PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW, THREAD_SUSPEND_RESUME,
+        CreateProcessW, OpenThread, ResumeThread, CREATE_NEW_PROCESS_GROUP,
+        CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+        STARTUPINFOW, THREAD_SUSPEND_RESUME,
     };
 
     pub(super) const CREATE_NO_WINDOW: u32 = windows::Win32::System::Threading::CREATE_NO_WINDOW.0;
@@ -456,12 +482,18 @@ mod win {
         program: &OsStr,
         args: &[OsString],
         no_window: bool,
+        envs: &[(OsString, OsString)],
     ) -> io::Result<u32> {
         let wide_program = program
             .encode_wide()
             .chain(std::iter::once(0))
             .collect::<Vec<_>>();
         let mut command_line = command_line(program, args);
+        let env_block = if envs.is_empty() {
+            None
+        } else {
+            Some(build_environment_block(std::env::vars_os(), envs)?)
+        };
         let startup = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
             ..Default::default()
@@ -470,6 +502,12 @@ mod win {
         if no_window {
             flags |= PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW);
         }
+        if env_block.is_some() {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+        let env_ptr = env_block
+            .as_ref()
+            .map(|block| block.as_ptr().cast::<core::ffi::c_void>());
         let mut process = PROCESS_INFORMATION::default();
         // Rust's Command::output gives a short-lived owner inheritable capture
         // handles. Command::spawn can leak those unrelated handles into the
@@ -483,7 +521,7 @@ mod win {
                 None,
                 false,
                 flags,
-                None,
+                env_ptr,
                 PCWSTR::null(),
                 &startup,
                 &mut process,
@@ -492,6 +530,99 @@ mod win {
             let _ = CloseHandle(process.hProcess);
         }
         Ok(process.dwProcessId)
+    }
+
+    /// Compare two UTF-16 Windows environment variable keys using the OS
+    /// case-insensitive ordinal rule (`CompareStringOrdinal`), so distinct
+    /// Windows keys such as `CUA_ß` and `CUA_SS` never collide and unpaired
+    /// surrogates round-trip without loss.
+    fn compare_env_keys(left: &[u16], right: &[u16]) -> io::Result<std::cmp::Ordering> {
+        // SAFETY: `left` and `right` are valid UTF-16 slices.
+        let cmp = unsafe { CompareStringOrdinal(left, right, true) };
+        match cmp {
+            CSTR_LESS_THAN => Ok(std::cmp::Ordering::Less),
+            CSTR_EQUAL => Ok(std::cmp::Ordering::Equal),
+            CSTR_GREATER_THAN => Ok(std::cmp::Ordering::Greater),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// Build a sorted, double-NUL-terminated UTF-16 Windows environment block
+    /// from `base` plus child-only `overrides`.
+    fn build_environment_block(
+        base: impl IntoIterator<Item = (OsString, OsString)>,
+        overrides: &[(OsString, OsString)],
+    ) -> io::Result<Vec<u16>> {
+        let mut entries: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+
+        let mut upsert = |key_wide: Vec<u16>, value_wide: Vec<u16>| -> io::Result<()> {
+            for (existing_key, existing_val) in &mut entries {
+                if compare_env_keys(existing_key, &key_wide)? == std::cmp::Ordering::Equal {
+                    *existing_key = key_wide;
+                    *existing_val = value_wide;
+                    return Ok(());
+                }
+            }
+            entries.push((key_wide, value_wide));
+            Ok(())
+        };
+
+        for (key, value) in base {
+            let key_wide: Vec<u16> = key.encode_wide().collect();
+            let value_wide: Vec<u16> = value.encode_wide().collect();
+            if key_wide.is_empty() || key_wide.contains(&0) || value_wide.contains(&0) {
+                continue;
+            }
+            upsert(key_wide, value_wide)?;
+        }
+
+        for (key, value) in overrides {
+            let key_wide: Vec<u16> = key.encode_wide().collect();
+            let value_wide: Vec<u16> = value.encode_wide().collect();
+            if key_wide.is_empty()
+                || key_wide.contains(&0)
+                || key_wide.contains(&(b'=' as u16))
+                || value_wide.contains(&0)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid Windows environment override (empty key, '=' in key, or embedded NUL)",
+                ));
+            }
+            upsert(key_wide, value_wide)?;
+        }
+
+        let mut sort_err: Option<io::Error> = None;
+        entries.sort_by(|(left, _), (right, _)| {
+            if sort_err.is_some() {
+                return std::cmp::Ordering::Equal;
+            }
+            match compare_env_keys(left, right) {
+                Ok(ordering) => ordering,
+                Err(err) => {
+                    sort_err = Some(err);
+                    std::cmp::Ordering::Equal
+                }
+            }
+        });
+        if let Some(err) = sort_err {
+            return Err(err);
+        }
+
+        let mut block = Vec::new();
+        if entries.is_empty() {
+            block.push(0);
+            block.push(0);
+            return Ok(block);
+        }
+        for (key_wide, value_wide) in entries {
+            block.extend_from_slice(&key_wide);
+            block.push(b'=' as u16);
+            block.extend_from_slice(&value_wide);
+            block.push(0);
+        }
+        block.push(0);
+        Ok(block)
     }
 
     fn command_line(program: &OsStr, args: &[OsString]) -> Vec<u16> {
@@ -621,6 +752,63 @@ mod win {
                 line,
                 "\"C:\\Program Files\\cua\\cua-driver.exe\" serve \"\" \"a \\\"b\\\"\" \"c d\\\\\" e\\f plain\0"
             );
+        }
+
+        #[test]
+        fn environment_block_handles_windows_keys_and_rejects_invalid_overrides() {
+            use std::os::windows::ffi::OsStringExt as _;
+
+            let surrogate_val = OsString::from_wide(&[b'x' as u16, 0xD800, b'y' as u16]);
+            let base = vec![
+                (OsString::from("=C:"), OsString::from(r"C:\작업폴더")),
+                (OsString::from("CUA_ß"), OsString::from("one")),
+                (OsString::from("CUA_SS"), OsString::from("two")),
+                (
+                    OsString::from("Path"),
+                    OsString::from(r"C:\Windows\System32"),
+                ),
+                (OsString::from("USER_DIR"), OsString::from(r"C:\Users\우진")),
+                (OsString::from("Z_RAW"), surrogate_val.clone()),
+            ];
+            let overrides = vec![
+                (OsString::from("PATH"), OsString::from(r"C:\Custom\Bin")),
+                (OsString::from("CHILD_ONLY"), OsString::from("한글-값")),
+                (OsString::from("child_only"), OsString::from("최종-값")),
+            ];
+            let block = build_environment_block(base, &overrides).expect("build env block");
+            assert!(block.ends_with(&[0, 0]), "must be double-NUL terminated");
+
+            let raw_entries: Vec<Vec<u16>> = block[..block.len() - 2]
+                .split(|&unit| unit == 0)
+                .map(|slice| slice.to_vec())
+                .collect();
+            let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+            let mut expected_surrogate = wide("Z_RAW=");
+            expected_surrogate.extend_from_slice(&[b'x' as u16, 0xD800, b'y' as u16]);
+            assert_eq!(
+                raw_entries,
+                vec![
+                    wide(r"=C:=C:\작업폴더"),
+                    wide("child_only=최종-값"),
+                    wide("CUA_SS=two"),
+                    wide("CUA_ß=one"),
+                    wide(r"PATH=C:\Custom\Bin"),
+                    wide(r"USER_DIR=C:\Users\우진"),
+                    expected_surrogate,
+                ]
+            );
+
+            let nul_os = OsString::from_wide(&[b'A' as u16, 0, b'B' as u16]);
+            for (k, v) in [
+                (OsString::from(""), OsString::from("v")),
+                (OsString::from("A=B"), OsString::from("v")),
+                (OsString::from("=C:"), OsString::from(r"C:\")),
+                (nul_os.clone(), OsString::from("v")),
+                (OsString::from("VALID"), nul_os),
+            ] {
+                let err = build_environment_block(Vec::new(), &[(k, v)]).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
         }
     }
 }
@@ -771,6 +959,38 @@ mod tests {
         assert_eq!(process_group_target(0), None);
         assert_eq!(process_group_target(1), None);
         assert_eq!(process_group_target(u32::MAX), None);
+    }
+
+    #[test]
+    fn detached_spawn_with_env_sets_the_child_env_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("env.txt");
+        ManagedChild::builder()
+            .detached()
+            .spawn_with_env(
+                "/bin/sh",
+                [
+                    OsStr::new("-c"),
+                    OsStr::new("printf '%s|%s' \"$CUA_DETACHED_ENV_TEST\" \"$HOME\" > \"$1\""),
+                    OsStr::new("sh"),
+                    out.as_os_str(),
+                ],
+                [("CUA_DETACHED_ENV_TEST", "child-only")],
+            )
+            .expect("spawn detached sh");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let observed = loop {
+            if let Ok(text) = std::fs::read_to_string(&out) {
+                if text.contains('|') {
+                    break text;
+                }
+            }
+            assert!(Instant::now() < deadline, "detached child never wrote env");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert_eq!(observed, format!("child-only|{home}"));
+        assert!(std::env::var_os("CUA_DETACHED_ENV_TEST").is_none());
     }
 
     #[test]

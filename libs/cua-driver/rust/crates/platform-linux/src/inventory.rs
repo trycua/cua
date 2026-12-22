@@ -485,13 +485,9 @@ pub(crate) fn native_origin_attested(pid: u32, id: u64) -> bool {
     exact(pid, id).is_ok_and(|r| {
         r.placement.is_some()
             && match r.provider {
-                Provider::Hyprland => r.xwayland == Some(false),
+                Provider::Hyprland | Provider::KWin => r.xwayland == Some(false),
                 Provider::Niri | Provider::Injected => true,
-                Provider::Sway
-                | Provider::KWin
-                | Provider::KWinHelper
-                | Provider::Mutter
-                | Provider::Umbriel => r.xwayland != Some(true),
+                Provider::Sway | Provider::Mutter | Provider::Umbriel => r.xwayland != Some(true),
                 _ => false,
             }
     })
@@ -644,7 +640,18 @@ fn read(session: &LinuxSession, filter: Option<u32>) -> Result<Listing> {
         Some(Compositor::KWin) => {
             let workspace = kwin_access::allowed().then(kwin_capture::list_windows);
             match workspace {
-                Some(Ok(windows)) => plain(Provider::KWin, windows),
+                Some(Ok(windows)) => Listing::new(
+                    Provider::KWin,
+                    windows
+                        .into_iter()
+                        .map(|observed| {
+                            let mut target = record(Provider::KWin, observed.info);
+                            // A popup, XWayland client or unknown property is never a native proof.
+                            target.xwayland = observed.native_wayland.then_some(false);
+                            target
+                        })
+                        .collect(),
+                ),
                 result => match kwin_helper::list_window_infos_checked()? {
                     Some(windows) => plain(Provider::KWinHelper, windows),
                     None => {

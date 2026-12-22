@@ -380,6 +380,112 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
+    #[tokio::test]
+    async fn niri_socket_discovery_and_window_enumeration() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        // Run each case with a fresh desktop classification and compositor pin.
+        if let Ok(expected) = std::env::var("CUA_TEST_NIRI_EXPECTED") {
+            assert_eq!(
+                crate::session::native_is(crate::session::Compositor::Niri),
+                expected == "niri"
+            );
+            if expected == "niri" {
+                let tools = crate::tools::build_registry();
+                let empty = tools.invoke("list_windows", json!({})).await;
+                assert_ne!(empty.is_error, Some(true), "{empty:?}");
+                assert_eq!(
+                    empty.structured_content.as_ref().unwrap()["windows"],
+                    json!([]),
+                    "{empty:?}"
+                );
+                let failed = tools.invoke("list_windows", json!({})).await;
+                assert_eq!(failed.is_error, Some(true), "{failed:?}");
+                let error = failed.structured_content.unwrap();
+                assert_eq!(error["error"], "window_enumeration_failed");
+                assert_eq!(
+                    error["message"],
+                    "niri window enumeration unavailable: niri refused Windows: unavailable"
+                );
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path();
+        let _display = UnixListener::bind(runtime.join("wayland-7")).unwrap();
+        let _decoy = UnixListener::bind(runtime.join("niri.wayland-7.0.sock")).unwrap();
+        let run = |expected: &str, explicit: Option<&str>, extra: &[(&str, &str)]| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "wayland::niri::ipc::tests::niri_socket_discovery_and_window_enumeration",
+                ])
+                .env_clear()
+                .env("HOME", runtime)
+                .env("CUA_TEST_NIRI_EXPECTED", expected)
+                .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
+                .env("WAYLAND_DISPLAY", "wayland-7")
+                .env("XDG_RUNTIME_DIR", runtime);
+            if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
+                child.env("LD_LIBRARY_PATH", ld_library_path);
+            }
+            if let Some(name) = explicit {
+                child.env("NIRI_SOCKET", runtime.join(name));
+            }
+            for (key, value) in extra {
+                child.env(key, value);
+            }
+            let result = child.output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(
+                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+        };
+        run("other", None, &[]);
+        let ipc =
+            UnixListener::bind(runtime.join(format!("niri.wayland-7.{}.sock", std::process::id())))
+                .unwrap();
+        run("other", Some("missing.sock"), &[]);
+
+        // Let the discovered compositor report an empty scene, then refuse,
+        // including when a stale Hyprland signature and desktop name are set.
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let mut fake = Fake::default();
+                for stream in ipc.incoming() {
+                    let stream = stream.unwrap();
+                    let mut refused = false;
+                    // Peer checks connect without sending a request.
+                    for request in BufReader::new(&stream).lines() {
+                        let request = request.unwrap();
+                        if fake.requests.contains(&request) {
+                            writeln!(&stream, "{}", json!({"Err":"unavailable"})).unwrap();
+                            refused = true;
+                            break;
+                        }
+                        writeln!(&stream, "{}", fake.reply(&request)).unwrap();
+                    }
+                    if refused {
+                        break;
+                    }
+                }
+            }
+        });
+        run("niri", None, &[]);
+        run(
+            "niri",
+            None,
+            &[
+                ("HYPRLAND_INSTANCE_SIGNATURE", "stale_sig"),
+                ("XDG_CURRENT_DESKTOP", "Hyprland"),
+            ],
+        );
+        server.join().unwrap();
+    }
+
     /// A connection whose peer sends `reply` (raw bytes) and then holds it open.
     fn replying(reply: Vec<u8>) -> UnixStream {
         let (client, mut server) = UnixStream::pair().unwrap();

@@ -3,7 +3,7 @@ name: "E2E: Cua Driver release gate"
 # Desktop E2E for stable releases (Linux, Windows, hosted macOS and standalone
 # browsers). This workflow never publishes. Three sizes:
 #
-#   full   Linux, Windows and macOS full matrices and the standalone browser
+#   full   X11, Sway, niri, Windows, macOS and standalone browser
 #          lanes (26 to 47 min per lane). Runs after merge and at release:
 #            - nightly 06:00 UTC against main's HEAD,
 #            - every push to main that touches the gated paths (runs queue, a
@@ -220,6 +220,22 @@ jobs:
       lane: ${{ needs.decide.outputs.lanes == 'quick' && 'shared' || needs.decide.outputs.lanes == 'verify' && 'verify' || 'all' }}
       harness_filter: ${{ needs.decide.outputs.lanes == 'quick' && 'electron' || '' }}
 
+  wayland:
+    name: "gate / Linux Wayland / ${{ matrix.environment }}"
+    needs: [quick, decide]
+    if: ${{ !failure() && !cancelled() && needs.decide.outputs.run == 'true' && needs.quick.outputs.skip != 'true' && needs.decide.outputs.lanes == 'full' && needs.decide.outputs.platform == 'all' }}
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [sway, niri]
+    uses: ./.github/workflows/e2e-rust-linux-wayland.yml
+    with:
+      ref: ${{ github.sha }}
+      environment: ${{ matrix.environment }}
+
   windows:
     name: "gate / Windows E2E"
     needs: [quick, decide]
@@ -351,7 +367,7 @@ jobs:
   result:
     name: "E2E gate / result"
     if: ${{ always() && needs.quick.outputs.skip != 'true' }}
-    needs: [quick, decide, linux, windows, macos, macos-pr, browsers]
+    needs: [quick, decide, linux, wayland, windows, macos, macos-pr, browsers]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -383,7 +399,7 @@ jobs:
             merge_group/verify/linux|merge_group/queue/linux|merge_group/queue/windows)
               required=(quick "$PLATFORM") ;;
             push/full/all|schedule/full/all|workflow_dispatch/full/all)
-              required=(linux windows macos browsers) ;;
+              required=(linux wayland windows macos browsers) ;;
             *) echo "::error::unexpected E2E selection"; exit 1 ;;
           esac
           for lane in "${required[@]}"; do
@@ -413,7 +429,7 @@ jobs:
     # A post-merge push without gated paths runs no lanes (decide.run == false): every lane
     # is then `skipped`, which is not a failure, so there is nothing to report.
     if: ${{ always() && needs.decide.outputs.run == 'true' && (needs.decide.outputs.mode == 'nightly' || needs.decide.outputs.mode == 'post-merge') && needs.quick.outputs.skip != 'true' }}
-    needs: [quick, decide, linux, windows, macos, macos-pr, browsers]
+    needs: [quick, decide, linux, wayland, windows, macos, macos-pr, browsers]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

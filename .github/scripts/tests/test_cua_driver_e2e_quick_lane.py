@@ -513,9 +513,33 @@ class PlatformGate(unittest.TestCase):
         self.assertIn("needs.decide.outputs.lanes == 'quick'", proof)
         self.assertIn("needs.quick.outputs.driver_proof == 'true'", proof)
         self.assertIn("needs.decide.outputs.lanes == 'verify' && 'verify'", jobs["linux"]["with"]["lane"])
-        for lane in ("macos", "browsers"):
+        for lane in ("macos", "browsers", "wayland"):
             self.assertIn("needs.decide.outputs.lanes == 'full'", jobs[lane]["if"])
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", jobs["macos-pr"]["if"])
+
+    def test_wayland_pr_diagnostics_are_advisory_but_full_runs_gate_both_compositors(self):
+        import yaml
+
+        gate = yaml.safe_load(GATE)["jobs"]
+        certification = gate["wayland"]
+        self.assertEqual(certification["strategy"]["matrix"]["environment"], ["sway", "niri"])
+        self.assertEqual(certification["with"]["ref"], "${{ github.sha }}")
+        self.assertIn("wayland", gate["result"]["needs"])
+        self.assertNotIn("continue-on-error", certification)
+        workflow = yaml.safe_load((WF / "e2e-rust-linux-wayland.yml").read_text())
+        self.assertIn("pull_request", workflow[True])
+        jobs = workflow["jobs"]
+        for job in ("wayland", "summary"):
+            self.assertEqual(jobs[job]["continue-on-error"], "${{ github.event_name == 'pull_request' }}")
+        resolver = jobs["source"]["steps"][0]["run"]
+        for event, expected in (("pull_request", ["native", "capture"]), ("push", ["shared", "native", "capture"])):
+            with tempfile.NamedTemporaryFile() as output:
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=output.name,
+                           REQUESTED_SHA="", DISPATCH_SHA="a" * 40, SESSION="sway", LANE="all")
+                subprocess.run(["bash", "-euc", resolver], env=env, check=True)
+                result = dict(line.split("=", 1) for line in output.read().decode().splitlines())
+                self.assertEqual(json.loads(result["lanes"]), expected)
+                self.assertEqual(result["sha"], "a" * 40)
 
     def test_mac_dispatch_cannot_reuse_a_live_smoke_for_the_same_head(self):
         import yaml
@@ -528,7 +552,7 @@ class PlatformGate(unittest.TestCase):
     def test_deferred_pr_has_a_successful_result_and_no_desktop_jobs(self):
         import yaml
         jobs = yaml.safe_load(GATE)["jobs"]
-        for name in ("linux", "windows", "macos", "macos-pr", "browsers"):
+        for name in ("linux", "windows", "macos", "macos-pr", "browsers", "wayland"):
             self.assertIn("needs.decide.outputs.run == 'true'", jobs[name]["if"])
         result = jobs["result"]
         self.assertEqual(result["name"], "E2E gate / result")
@@ -547,11 +571,11 @@ class PlatformGate(unittest.TestCase):
             ("pull_request", "quick", "all", ["quick", "linux", "windows", "macos-pr"]),
             ("merge_group", "queue", "windows", ["quick", "windows"]),
             ("merge_group", "queue", "all", ["quick", "linux", "windows"]),
-            ("push", "full", "all", ["linux", "windows", "macos", "browsers"]),
-            ("schedule", "full", "all", ["linux", "windows", "macos", "browsers"]),
+            ("push", "full", "all", ["linux", "wayland", "windows", "macos", "browsers"]),
+            ("schedule", "full", "all", ["linux", "wayland", "windows", "macos", "browsers"]),
         ):
             lanes = {key: {"result": "success" if key in required else "skipped"}
-                     for key in ("linux", "windows", "quick", "macos", "macos-pr", "browsers")}
+                     for key in ("linux", "wayland", "windows", "quick", "macos", "macos-pr", "browsers")}
 
             def check():
                 env = dict(os.environ, EVENT=event, LANES_SIZE=size, PLATFORM=platform, SAME_REPO="true",

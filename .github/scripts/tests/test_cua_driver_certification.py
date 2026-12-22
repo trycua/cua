@@ -220,7 +220,7 @@ def test_gate_marker_and_queue_checks_are_on_existing_trusted_jobs():
     assert result_job["name"] == "E2E gate / result"
     evaluate, marker = result_job["steps"]
     assert evaluate["name"] == "Evaluate lanes" and not evaluate.get("continue-on-error")
-    assert "required=(linux windows macos browsers)" in evaluate["run"]
+    assert "required=(linux wayland windows macos browsers)" in evaluate["run"]
     assert marker["name"] == gate.FULL_STEP and not marker.get("continue-on-error")
     assert marker["if"] == (
         "success() && github.ref == 'refs/heads/main' && needs.decide.outputs.run == 'true' && "

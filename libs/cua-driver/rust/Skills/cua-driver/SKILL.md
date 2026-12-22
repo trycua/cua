@@ -45,6 +45,15 @@ When an MCP tool list starts with `apps` and `computer`, the server packs its to
 
 The other tools in this pack stay callable by name on that connection, unlisted. A recording started there without a `session` label also keeps `computer`'s actions. `cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `--legacy-mcp`, `--socket`, `--text-only`, and embedded hosts serve the full tool list that the rest of this file uses.
 
+## Linux preflight
+
+On a Wayland desktop the default XWayland backend sees only X11 clients.
+Set `CUA_DRIVER_RS_ENABLE_WAYLAND=1` on the **runtime** before launch to
+include native clients. Check `check_permissions` and `list_windows.inventory`
+on that runtime. Keep WinRects disabled on GNOME Shell 50+. For the current
+[Linux routes and limits](LINUX.md#wayland), distinguish an accessible
+control, a verified image and permission to send input.
+
 ## Efficient loop
 
 The MCP server instructions carry the same rules, so they apply even when this file is not opened.
@@ -99,7 +108,7 @@ Check the installed version and advertised schema before using unfamiliar parame
 | Stale token or ambiguous window                           | Refresh `list_windows` / `get_window_state`; choose the intended live target                                                                                        |
 | Large, truncated, or sparse tree; repeated reads          | [Bounded observation and `since` diffs](WORKFLOW.md#observe)                                                                                                        |
 | `surface_identity_unproven` or screenshot permission wait | [Wayland capture recovery](LINUX.md#capture-recovery)                                                                                                               |
-| `background_unavailable`                                  | Not a stop: that input route is closed, the task is not. Read `get_window_state` and act by element (`element_token`, `invoke_menu`); foreground only if authorized |
+| `background_unavailable` | Stop that route. Reobserve and use an exposed control by `element_token`. Native Wayland `invoke_menu` needs explicit foreground authorization. |
 | `window_scope_unproven`                                   | The driver could not prove the element belongs to that window, and sent nothing. Read that exact window again; on GNOME, see [GNOME notes](LINUX.md#gnomemutter)    |
 | Web page in a browser                                     | Refs from `get_browser_state` with `browser_click` / `browser_type`; pixel clicks only when no ref exists                                                           |
 | LibreOffice, Preview and other macOS editors              | [macOS recipes](MACOS.md#libreoffice-numbers-and-other-editors-in-the-background)                                                                                   |

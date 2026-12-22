@@ -669,20 +669,31 @@ change can orphan the old row. Reset and re-grant:
 
 ## Platform notes (Windows / Linux)
 
-Embedding also works on Windows and Linux (X11) with **no per-app permission
-ceremony**. The host still spawns a daemon in the intended interactive session
-or desktop, then points MCP and CLI adapters at its private socket. The
-one-grant inheritance story in this guide is macOS-specific because macOS is
-the platform where Accessibility and Screen Recording grants follow the
-responsibility chain.
-
-Two known exceptions:
+Run the host or its worker in the intended desktop session. On macOS grants
+can follow the responsibility chain. On Windows and Linux check the actual
+runtime and its OS access separately.
 
 - **Windows, elevated / UWP targets**: pixel or SendInput delivery into a
   higher-integrity target requires an interactively launched High-IL daemon
   (the installed autostart task uses `RunLevel=Highest`). The
   `cua-driver-uia` pipe is a reserved, default-off daemon-internal boundary;
   embedding hosts and other public clients must not launch or connect to it.
-- **Linux Wayland** (compositor-specific): capture goes through XDG desktop
-  portals, which prompt per-session at capture time and cannot be
-  pre-granted by the host. X11 has no portal gate.
+- **Linux** uses X11 or XWayland by default. Set
+  `CUA_DRIVER_RS_ENABLE_WAYLAND=1` before initializing the process that
+  actually owns the desktop. Standalone MCP, an in-process SDK, a private
+  worker and a socket-connected daemon can have different environments
+  and compiled features. Check `check_permissions` on the chosen host.
+
+The Linux worker inherits display, session D-Bus and XDG runtime, config
+and data variables plus `HYPRLAND_INSTANCE_SIGNATURE`, `SWAYSOCK`,
+`NIRI_SOCKET`, `UMBRIEL_SOCKET`, `CUA_INJECT_SOCKET` and `LIBEI_SOCKET`.
+Use only sockets from the intended graphical login. The worker allowlist excludes `AT_SPI_BUS_ADDRESS`. Use the session
+bus for discovery. For an existing daemon, restart it after environment
+changes. Configuring the client alone cannot change the daemon.
+
+GNOME actor capture, KWin authorization, wlr screencopy, ext toplevel
+capture and nested injection depend on the compositor. Keep WinRects
+disabled on Shell 50+. RemoteDesktop input, Screenshot and ScreenCast
+can prompt separately. Restore tokens belong to the requesting host.
+A successful passive check cannot grant input or recording. See
+[Linux routes](LINUX.md#wayland) and [recording](RECORDING.md).

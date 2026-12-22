@@ -52,13 +52,22 @@ assuming the convenience command supports every raw-tool argument.
   responsible runtime's grant. Permission status is not proof of live capture.
 - Windows video uses ffmpeg `gdigrab`; the runtime must be in the interactive
   desktop session.
-- Linux X11 video uses ffmpeg `x11grab`. Native Wayland routes by compositor:
-  GNOME uses the trusted Shell helper frames, wlroots compositors use
-  `wf-recorder`, and compositors without wlr-screencopy (KDE/KWin) use the
-  xdg-desktop-portal ScreenCast, which needs a `portal-capture` build, the
-  PipeWire client library (`libpipewire-0.3-0`), and a one-time monitor grant
-  in the portal dialog; see [LINUX.md](LINUX.md).
-  A successful desktop PNG does not establish video availability.
+- Linux X11 video uses FFmpeg `x11grab`. On native Wayland, GNOME
+  Shell 45–49 can supply verified WinRects desktop frames to FFmpeg.
+  Keep WinRects disabled on 50+. A compositor advertising wlr screencopy
+  uses `wf-recorder`. Portal-only desktops such as KWin need a
+  `portal-capture` build, PipeWire, FFmpeg and a ScreenCast monitor grant.
+  The standard release's `portal-input` is separate. Inspect
+  `cua-driver manifest` and `cua-driver doctor --json` on the recording host.
+
+**Check the authorized scope.** Video covers a display and can show other
+applications. Leave `record_video` off for window-only evidence. A desktop
+action can also have desktop screenshots. A Linux window-scoped screenshot
+uses the target's own content or a verified crop. An ambiguous owner,
+unverified overlap, spanning window or scale mismatch can leave that image
+unavailable. The driver never replaces it with full-display pixels. Inspect
+the turn's `evidence.json` and any remaining accessibility state. Do a short
+test recording and check the saved artifacts before relying on a route.
 
 ## What each turn folder contains
 
@@ -78,8 +87,8 @@ Each action writes to `turn-NNNNN/` (five-digit zero-padded counter):
   the classification `action_refused_before_dispatch`. Pass
   `include_accessibility_tree: false` to record without state.
 - `before.png` and `after.png`: target-window images immediately before
-  and after the action. Window capture remains scoped to the target when
-  another window covers it.
+  and after the action when available. Exact window capture can survive
+  occlusion. A display crop must prove the target is visible.
 - `evidence.json`: capture status for each phase. Missing expected capture
   has an explicit classification instead of disappearing from the turn.
 - `app_state.json` and `screenshot.png`: compatibility aliases for

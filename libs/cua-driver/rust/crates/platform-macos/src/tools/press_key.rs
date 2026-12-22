@@ -309,7 +309,7 @@ fn press_background_key(pid: i32, wid: u32, key: &str, modifiers: &[&str]) -> an
 }
 
 fn delivery_failed(error: anyhow::Error) -> ToolResult {
-    if let Some(refusal) = crate::security_prompt::tool_result(&error) {
+    if let Some(refusal) = crate::input::diagnostics::keyboard_refusal(&error, "key_events") {
         return refusal;
     }
     if let Some(refusal) = super::key_focus_unconfirmed_error(&error) {
@@ -396,11 +396,10 @@ impl Tool for PressKeyTool {
                         "path": "hid",
                         "effect": "unverifiable"
                     })),
-                Ok(Err(error)) => {
-                    crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
+                Ok(Err(error)) => crate::input::diagnostics::keyboard_refusal(&error, "hid")
+                    .unwrap_or_else(|| {
                         ToolResult::error(format!("desktop press_key failed: {error}"))
-                    })
-                }
+                    }),
                 Err(error) => ToolResult::error(format!("desktop press_key task failed: {error}")),
             };
         }
@@ -563,6 +562,10 @@ impl Tool for PressKeyTool {
         } else {
             (None, false)
         };
+
+        if let Err(error) = crate::input::diagnostics::check_keystrokes() {
+            return error.result(if fg { "key_events_fg" } else { "key_events" });
+        }
 
         // The addressed window must be the app's confirmed key window before
         // any key (or focus click) goes out; otherwise refuse (window_not_key).

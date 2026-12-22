@@ -16,11 +16,14 @@ use async_trait::async_trait;
 use cua_driver_core::health_report::{
     CheckData, CheckEntry, HealthCheckProvider, NAME_AX_CAPABILITY, NAME_BINARY_VERSION,
     NAME_BUNDLE_IDENTITY, NAME_PLATFORM_SUPPORTED, NAME_SCREEN_CAPTURE_CAPABILITY,
-    NAME_SESSION_ACTIVE, NAME_TCC_ACCESSIBILITY, NAME_TCC_SCREEN_RECORDING,
-    NAME_WINDOWSERVER_CONNECTION,
+    NAME_SECURE_EVENT_INPUT, NAME_SESSION_ACTIVE, NAME_TCC_ACCESSIBILITY,
+    NAME_TCC_INPUT_MONITORING, NAME_TCC_SCREEN_RECORDING, NAME_WINDOWSERVER_CONNECTION,
 };
 
-use crate::permissions::status::{accessibility_granted, current_status, screen_recording_granted};
+use crate::input::diagnostics::secure_event_input_enabled;
+use crate::permissions::status::{
+    accessibility_granted, current_status, input_monitoring_granted, screen_recording_granted,
+};
 
 /// macOS run order, in the order consumers see them reflected back in
 /// `report.checks[]`. Matches the Swift PR #1905 contract.
@@ -34,6 +37,8 @@ pub const MACOS_CHECK_NAMES: &[&str] = &[
     NAME_AX_CAPABILITY,
     NAME_SCREEN_CAPTURE_CAPABILITY,
     NAME_WINDOWSERVER_CONNECTION,
+    NAME_TCC_INPUT_MONITORING,
+    NAME_SECURE_EVENT_INPUT,
 ];
 
 /// The canonical bundle identifier whose TCC grants matter for the
@@ -64,6 +69,8 @@ impl HealthCheckProvider for MacosHealthProvider {
             NAME_AX_CAPABILITY => check_ax_capability(),
             NAME_SCREEN_CAPTURE_CAPABILITY => check_screen_capture_capability(),
             NAME_WINDOWSERVER_CONNECTION => check_windowserver_connection(),
+            NAME_TCC_INPUT_MONITORING => input_monitoring_check(input_monitoring_granted()),
+            NAME_SECURE_EVENT_INPUT => secure_event_input_check(secure_event_input_enabled()),
             // Defensive: the dispatcher only forwards names in
             // `check_names()`, so this branch should be unreachable.
             other => CheckEntry::skip(
@@ -288,6 +295,42 @@ fn screen_recording_check(granted: bool, bundle_identifier: Option<String>) -> C
     .with_data(data)
 }
 
+fn input_monitoring_check(granted: bool) -> CheckEntry {
+    // A missing optional grant must not degrade an otherwise healthy driver.
+    if granted {
+        CheckEntry::pass(NAME_TCC_INPUT_MONITORING, "Input Monitoring is granted.")
+    } else {
+        CheckEntry::skip(
+            NAME_TCC_INPUT_MONITORING,
+            "Input Monitoring is not granted. It is optional for input delivery.",
+        )
+    }
+    .with_data(CheckData {
+        input_monitoring: Some(granted),
+        ..Default::default()
+    })
+}
+
+fn secure_event_input_check(enabled: Option<bool>) -> CheckEntry {
+    match enabled {
+        Some(false) => CheckEntry::pass(NAME_SECURE_EVENT_INPUT, "Secure Event Input is inactive."),
+        Some(true) => CheckEntry::fail(
+            NAME_SECURE_EVENT_INPUT,
+            "Secure Event Input is active. Synthetic keystrokes are blocked.",
+            "Wait for secure entry to finish before sending keystrokes.",
+        ),
+        None => CheckEntry::fail(
+            NAME_SECURE_EVENT_INPUT,
+            "Could not verify Secure Event Input state.",
+            "Retry when the main thread is responsive.",
+        ),
+    }
+    .with_data(CheckData {
+        secure_event_input_enabled: enabled,
+        ..Default::default()
+    })
+}
+
 fn check_ax_capability() -> CheckEntry {
     // The AX trust gate is the same kAXIsProcessTrusted probe
     // `tcc_accessibility` runs, but ax_capability is the consumer-
@@ -418,6 +461,31 @@ fn arch_label() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_diagnostics_preserve_false_values_and_optional_grants() {
+        let optional = input_monitoring_check(false);
+        assert_eq!(optional.status, CheckStatus::Skip);
+        assert_eq!(
+            serde_json::json!(optional)["data"]["input_monitoring"],
+            false
+        );
+        assert_eq!(input_monitoring_check(true).status, CheckStatus::Pass);
+        let inactive = secure_event_input_check(Some(false));
+        assert_eq!(inactive.status, CheckStatus::Pass);
+        assert_eq!(
+            serde_json::json!(inactive)["data"]["secure_event_input_enabled"],
+            false
+        );
+        let active = secure_event_input_check(Some(true));
+        assert_eq!(active.status, CheckStatus::Fail);
+        assert!(active.hint.is_some());
+        assert_eq!(
+            serde_json::json!(active)["data"]["secure_event_input_enabled"],
+            true
+        );
+        assert_eq!(secure_event_input_check(None).status, CheckStatus::Fail);
+    }
 
     #[test]
     fn unbundled_detection_follows_embedding_and_bundle_path() {

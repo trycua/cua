@@ -200,11 +200,10 @@ impl Tool for HotkeyTool {
                         "path": "hid",
                         "effect": "unverifiable"
                     })),
-                Ok(Err(error)) => {
-                    crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
+                Ok(Err(error)) => crate::input::diagnostics::keyboard_refusal(&error, "hid")
+                    .unwrap_or_else(|| {
                         ToolResult::error(format!("desktop hotkey failed: {error}"))
-                    })
-                }
+                    }),
                 Err(error) => ToolResult::error(format!("desktop hotkey task failed: {error}")),
             };
         }
@@ -382,6 +381,10 @@ impl Tool for HotkeyTool {
         } else {
             None
         };
+
+        if let Err(error) = crate::input::diagnostics::check_keystrokes() {
+            return error.result(if fg { "key_events_fg" } else { "key_events" });
+        }
 
         // Key post: the addressed window must be the confirmed key window.
         if key_scope.is_none() {
@@ -584,8 +587,11 @@ impl Tool for HotkeyTool {
                 ))
                 .with_structured(structured)
             }
-            Ok(Err(e)) => crate::security_prompt::tool_result(&e)
-                .unwrap_or_else(|| ToolResult::error(format!("hotkey failed: {e}"))),
+            Ok(Err(e)) => crate::input::diagnostics::keyboard_refusal(
+                &e,
+                if fg { "key_events_fg" } else { "key_events" },
+            )
+            .unwrap_or_else(|| ToolResult::error(format!("hotkey failed: {e}"))),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }

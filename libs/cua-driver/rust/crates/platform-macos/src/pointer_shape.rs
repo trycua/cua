@@ -35,7 +35,6 @@ use std::ffi::c_void;
 
 use core_foundation::base::{CFRelease, CFTypeRef};
 use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
-use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use cua_driver_core::pointer_shape::{
     edge_resize_shape, BackendNames, HitTest, PointerShapeBackend, ScreenRect,
@@ -260,7 +259,7 @@ impl PointerShapeBackend for MacPointerShapes {
     }
 
     fn warp_pointer(&self, x: f64, y: f64) -> bool {
-        let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        let Ok(source) = crate::input::source::agent_event_source() else {
             return false;
         };
         let Ok(event) = CGEvent::new_mouse_event(

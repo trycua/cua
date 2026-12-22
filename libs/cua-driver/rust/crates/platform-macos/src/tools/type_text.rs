@@ -43,6 +43,7 @@ use crate::ax::bindings::{
     copy_string_attr, focused_element_of_pid, kAXErrorSuccess, set_string_attr, AXUIElementRef,
 };
 use crate::focus_guard;
+use crate::input::diagnostics::{check_keystrokes, keyboard_refusal, SecureInputError};
 use crate::input::keyboard::KeyForwarder;
 use crate::window_change_detector::WindowChangeDetector;
 use core_foundation::base::CFRelease;
@@ -192,11 +193,9 @@ impl Tool for TypeTextTool {
                             "effect": "unverifiable"
                         }))
                 }
-                Ok(Err(error)) => {
-                    crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
-                        ToolResult::error(format!("desktop type_text failed: {error}"))
-                    })
-                }
+                Ok(Err(error)) => keyboard_refusal(&error, "hid").unwrap_or_else(|| {
+                    ToolResult::error(format!("desktop type_text failed: {error}"))
+                }),
                 Err(error) => ToolResult::error(format!("desktop type_text task failed: {error}")),
             };
         }
@@ -287,6 +286,18 @@ impl Tool for TypeTextTool {
         let used_pixel_focus = px.is_some() && py.is_some();
         if let (true, Some(wid), true) = (under_lock, window_id, used_pixel_focus) {
             return super::locked_pixel_refusal(pid, wid);
+        }
+        let key_path = if delivery_mode.is_foreground() && window_id.is_some() {
+            PATH_KEY_EVENTS_FG
+        } else {
+            PATH_KEY_EVENTS
+        };
+        // These routes would click or activate the target before typing. A
+        // background AX insert, by contrast, needs no keyboard preflight.
+        if used_pixel_focus || delivery_mode.is_foreground() {
+            if let Err(error) = check_keystrokes() {
+                return error.result(key_path);
+            }
         }
         if let (Some(cx), Some(cy)) = (px, py) {
             // The px form has no exact element for a semantic-only write; when
@@ -455,6 +466,9 @@ impl Tool for TypeTextTool {
                 refusal,
                 ax_attempt,
             })) => return synthesis_refusal_result(path, &refusal, ax_attempt),
+            Ok(Ok(TypeTextDelivery::UnverifiedAxBeforeRefusal(error))) => {
+                return unverified_ax_refusal(error);
+            }
             Ok(Ok(TypeTextDelivery::Typed(outcome))) => Ok(Ok(outcome)),
             Ok(Err(error)) => Ok(Err(error)),
             Err(error) => Err(error),
@@ -620,7 +634,7 @@ impl Tool for TypeTextTool {
                     s
                 })
             }
-            Ok(Err(e)) => crate::security_prompt::tool_result(&e)
+            Ok(Err(e)) => keyboard_refusal(&e, key_path)
                 .or_else(|| super::key_focus_unconfirmed_error(&e))
                 .or_else(|| {
                     window_id.and_then(|wid| {
@@ -767,6 +781,19 @@ fn synthesis_preflight(
         per_character_ms,
         max_chunk_chars,
     })
+}
+
+/// As with a synthesis-budget refusal, an unreadable AX write is not proof
+/// of zero delivery. Only the subsequent key events are known not to have run.
+fn unverified_ax_refusal(error: SecureInputError) -> ToolResult {
+    ToolResult::error(format!(
+        "{error} The AX write could not be verified. Re-read the target before retrying."
+    ))
+    .with_structured(serde_json::json!({
+        "code": error.code(), "path": PATH_KEY_EVENTS, "effect": "indeterminate",
+        "atomic_ax_effect": AxAttempt::Unverifiable.as_str(), "synthesized_chars": 0,
+        "retryable": false,
+    }))
 }
 
 fn synthesis_refusal_result(
@@ -984,6 +1011,7 @@ enum BackgroundKeyboardPolicy {
 enum TypeTextDelivery {
     Typed(TypeTextOutcome),
     Refused(BackgroundRefusal),
+    UnverifiedAxBeforeRefusal(SecureInputError),
     SynthesisRefused {
         path: &'static str,
         refusal: SynthesisRefusal,
@@ -1546,6 +1574,7 @@ fn cgevent_type_verified(
             || Ok(()),
         )
     };
+    check_keystrokes()?;
     confirm_key_focus()?;
     // First-keystroke settle (foreground rung only — caller passes `settle_ms > 0`).
     // Even once the window is front and the element focused, the surface isn't
@@ -1600,7 +1629,11 @@ fn cgevent_type_verified(
                 return Ok(outcome);
             }
             let tail: String = text.chars().skip(done).collect();
-            let sent = send(&tail, RETYPE_TAIL_DELAY_MS)?;
+            let sent = match send(&tail, RETYPE_TAIL_DELAY_MS) {
+                // The first batch already landed in part. Never report not_sent.
+                Err(error) if error.is::<SecureInputError>() => return Ok(outcome),
+                result => result?,
+            };
             if let Some(wid) = exact_keys_window.filter(|_| sent < tail.chars().count()) {
                 return Err(crate::input::skylight::sibling_focus_refusal(
                     pid, wid, true,
@@ -1820,6 +1853,15 @@ fn type_text_blocking(
         if let KittyDelivery::Ax(outcome) = kitty_delivery(view.as_ref(), text) {
             return Ok(TypeTextDelivery::Typed(outcome));
         }
+    }
+    // After kitty's AX-only route, a terminal needs keys. Refuse before
+    // changing its key window, not just at the eventual keyboard post.
+    if is_terminal_target
+        && route.window_id.is_some()
+        && !route.delivery_mode.is_foreground()
+        && matches!(route.keyboard_policy, BackgroundKeyboardPolicy::Allowed)
+    {
+        check_keystrokes()?;
     }
     // A window-addressed background insert first makes that window the app's
     // key window, proven by re-reading the app's focused window, BEFORE the
@@ -2227,6 +2269,12 @@ fn type_text_in_key_window(
         let submit_body = matches!(keyboard_policy, BackgroundKeyboardPolicy::Allowed)
             .then(|| single_line_submit_body(&role, text))
             .flatten();
+        let _element = AxElement { element, owns };
+        // A single-line submit is a mixed operation: refuse before inserting
+        // the body if we already know the synthetic Return cannot be sent.
+        if submit_body.is_some() {
+            check_keystrokes()?;
+        }
         let ax_text = submit_body.unwrap_or(text);
         // What a full insert of the line must leave in the field, from the
         // value and selection read just before the write.
@@ -2299,17 +2347,23 @@ fn type_text_in_key_window(
             let _ = crate::input::ax_actions::focus_element(element as usize);
             crate::input::ax_actions::element_has_keyboard_focus(pid, element as usize)
         };
-        if owns {
-            unsafe {
-                CFRelease(element as _);
-            }
-        }
         if ax_progress == Some(TypedProgress::Complete) {
             let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
             let submitted = match submit_body {
-                Some(_) if return_reaches_field => {
-                    crate::input::keyboard::type_text_with_delay(pid, "\n", 0)?;
-                    ", then pressed Return"
+                Some(body) if return_reaches_field => {
+                    match crate::input::keyboard::type_text_with_delay(pid, "\n", 0) {
+                        Ok(()) => ", then pressed Return",
+                        Err(error) if error.is::<SecureInputError>() => {
+                            // Secure entry began after the AX insert.
+                            return Ok(TypeTextDelivery::Typed(TypeTextOutcome {
+                                detail: format!(" via AX; Return was not sent: {error}"),
+                                path: PATH_AX,
+                                verified: false,
+                                delivered_chars: Some(body.chars().count()),
+                            }));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 Some(body) => {
                     let reason = if insert_observed {
@@ -2409,7 +2463,7 @@ fn type_text_in_key_window(
     // --- Background rung 2: CGEvent keystrokes with read-back. ---
     // Never clear here: a partial AX write is rare, and clearing would violate
     // insert-at-cursor semantics.
-    let (verified, delivered_chars) = cgevent_type_verified(
+    let (verified, delivered_chars) = match cgevent_type_verified(
         pid,
         text,
         delay_ms,
@@ -2419,7 +2473,14 @@ fn type_text_in_key_window(
         window_id,
         false,
         None,
-    )?;
+    ) {
+        Err(error) if ax_attempt == AxAttempt::Unverifiable => {
+            return error
+                .downcast::<SecureInputError>()
+                .map(TypeTextDelivery::UnverifiedAxBeforeRefusal);
+        }
+        result => result?,
+    };
     Ok(TypeTextDelivery::Typed(TypeTextOutcome {
         detail: format!(" via CGEvent ({delay_ms}ms delay)"),
         path: PATH_KEY_EVENTS,
@@ -3258,6 +3319,37 @@ mod tests {
             TypedProgress::Complete,
             "a successful one-call AX insertion remains eligible regardless of size"
         );
+    }
+
+    #[test]
+    fn secure_input_allows_ax_writes_but_stops_pid_typing_before_dispatch() {
+        use crate::input::keyboard::{hid_sink, type_text_while};
+
+        let _capture = hid_sink::Capture::start(true);
+        let view = fake(kAXErrorSuccess);
+        assert!(matches!(
+            kitty_delivery(Some(&view), "abc"),
+            KittyDelivery::Ax(_)
+        ));
+        assert_eq!(view.writes.get(), 1);
+        for delay in [0, 10] {
+            let error = type_text_while(-1, "abc", delay, || false).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<SecureInputError>(),
+                Some(&SecureInputError::Active)
+            );
+        }
+    }
+
+    #[test]
+    fn secure_input_after_unverified_ax_does_not_claim_zero_delivery() {
+        let result = unverified_ax_refusal(SecureInputError::Active);
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["code"], "secure_event_input_active");
+        assert_eq!(data["effect"], "indeterminate");
+        assert_eq!(data["synthesized_chars"], 0);
+        assert_eq!(data["retryable"], false);
+        assert!(data.get("delivered_chars").is_none());
     }
 
     #[test]

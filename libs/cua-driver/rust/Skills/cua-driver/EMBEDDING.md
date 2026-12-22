@@ -283,6 +283,37 @@ change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
   load. Read the field back after typing before relying on a low value for a
   new target. The 2 ms floor exists because `0` posts events with no gap at all.
 
+## Yielding to the person at the machine (macOS)
+
+Set `CUA_DRIVER_HUMAN_PREEMPTION=1` at trusted launch to make agent input give
+way to the person using the Mac, and to let them stop the agent by pressing
+Escape twice. It is off by default. `EmbeddedCuaDriverHost` admits it. Linux
+and Windows ignore it.
+
+The driver needs Input Monitoring to see the person's input. It only checks for
+the permission and never prompts, so your app has to request it. Without the
+permission, input is delivered as if the variable were unset.
+
+While it is on, an action the driver refuses has sent nothing. The result's
+`code` says why:
+
+| `code`                                  | Meaning                                                                                   | What to do                                                      |
+| --------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `human_preempted`                       | The person used the pointer in the last 350 ms, or clicked, scrolled or typed in the last 500 ms. | Wait `quiet_period_remaining_ms`, then retry.                   |
+| `reobserve_required_after_interruption` | The person used the machine since this session last read the window, and the action is addressed by pixel or is a later step of a `run_steps` batch. | Read the window, then plan again.                               |
+| `double_escape_abort`                   | The person pressed Escape twice within 400 ms.                                            | Read the window and check with the person before acting again.   |
+
+- **What a double Escape stops.** Every session. A gesture in progress stops at
+  its next event, and the driver releases the keys and buttons it holds down. A
+  request that was running, including a `run_steps` batch or a script, sends
+  nothing more.
+- **How a session continues.** It has to be refused with `double_escape_abort`
+  and then read the window with `get_window_state` or `get_desktop_state`. Each
+  session does this for itself.
+- **Secure input.** While an app has macOS secure input on, for example in a
+  password field, macOS does not report key presses to the driver. A double
+  Escape is not seen then.
+
 ## The `screencapture` fallback (macOS)
 
 When ScreenCaptureKit cannot capture a window, the driver can fall back to

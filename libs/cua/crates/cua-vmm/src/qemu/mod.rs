@@ -5376,7 +5376,11 @@ mod tests {
     #[tokio::test]
     async fn windows_env_is_refused_before_anything_is_created() {
         let tmp = tempfile::tempdir().unwrap();
-        let r = rt(tmp.path());
+        let r = QemuRuntime::new(QemuConfig {
+            root: tmp.path().to_path_buf(),
+            preflight_tools: false,
+            ..Default::default()
+        });
         let disk = tmp.path().join("win.qcow2");
         std::fs::write(&disk, b"not really a disk").unwrap();
         let mut spec = StartSpec::new("w1", ImageSource::disk(&disk));
@@ -5388,6 +5392,19 @@ mod tests {
             matches!(r.load("w1"), Err(VmmError::NotFound(_))),
             "no state left"
         );
+        // Host-injected CUA_MESH alone passes the preboot env guard (reaching
+        // the missing-instance lookup instead of Unsupported), while adding an
+        // explicit workload variable is still refused before anything is created.
+        let mut infra = StartSpec::new("w-mesh", ImageSource::Existing)
+            .os(GuestOs::Windows)
+            .arch(Arch::X86_64);
+        infra.env.insert("CUA_ENV_TOKEN".into(), "tok".into());
+        infra.env.insert("CUA_MESH".into(), "prefer".into());
+        let err = r.start(&infra).await.unwrap_err();
+        assert!(matches!(err, VmmError::NotFound(_)), "{err}");
+        infra.env.insert("FOO".into(), "bar".into());
+        let err = r.start(&infra).await.unwrap_err();
+        assert!(matches!(err, VmmError::Unsupported { .. }), "{err}");
     }
 
     #[tokio::test]

@@ -48,7 +48,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, RGBQUAD, SRCCOPY,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    RGBQUAD, SRCCOPY,
 };
 use windows::Win32::Graphics::Gdi::{GetWindowDC, ReleaseDC};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
@@ -154,6 +155,7 @@ mod frame_geometry {
     }
 }
 
+use crate::capture_scale::{checked_bgra_byte_len, scale_logical_dims};
 use crate::capture_source::CaptureSource;
 use frame_geometry::FrameGeometry;
 
@@ -842,28 +844,99 @@ unsafe fn window_is_opaque(window: HWND) -> bool {
         && GetWindowRgnBox(window, &mut region) == RGN_ERROR
 }
 
-fn scale_logical_dims(
-    w: i32,
-    h: i32,
-    window_dpi: u32,
-    monitor_dpi: (u32, u32),
-) -> Option<(i32, i32)> {
-    let (mon_x, mon_y) = monitor_dpi;
-    if w <= 0
-        || h <= 0
-        || window_dpi == 0
-        || mon_x == 0
-        || mon_y == 0
-        || (window_dpi == mon_x && window_dpi == mon_y)
-    {
-        return None;
+/// Owns the GDI window DC, compatible memory DC, and selected bitmap for a
+/// single `PrintWindow` / `BitBlt` capture so every early return or error path
+/// deselects and releases handles in reverse acquisition order.
+struct WindowCaptureDc {
+    hwnd: HWND,
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bitmap: Option<HBITMAP>,
+    old_bitmap: Option<HGDIOBJ>,
+}
+
+impl WindowCaptureDc {
+    unsafe fn new(hwnd: HWND, w: i32, h: i32) -> Result<Self> {
+        let screen_dc = GetWindowDC(Some(hwnd));
+        if screen_dc.is_invalid() {
+            bail!("window capture: GetWindowDC returned an invalid window DC");
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            ReleaseDC(Some(hwnd), screen_dc);
+            bail!("window capture: CreateCompatibleDC returned an invalid memory DC");
+        }
+        let mut capture = Self {
+            hwnd,
+            screen_dc,
+            mem_dc,
+            bitmap: None,
+            old_bitmap: None,
+        };
+        capture.replace_bitmap(w, h)?;
+        Ok(capture)
     }
-    let scale = |v: i32, den: u32| -> Option<i32> {
-        let s = (u64::from(v as u32) * u64::from(window_dpi) + u64::from(den) / 2) / u64::from(den);
-        i32::try_from(s.max(1)).ok()
-    };
-    let (lw, lh) = (scale(w, mon_x)?, scale(h, mon_y)?);
-    (lw != w || lh != h).then_some((lw, lh))
+
+    unsafe fn replace_bitmap(&mut self, w: i32, h: i32) -> Result<()> {
+        self.release_bitmap();
+        let bitmap = CreateCompatibleBitmap(self.screen_dc, w, h);
+        if bitmap.is_invalid() {
+            bail!("window capture: CreateCompatibleBitmap returned an invalid bitmap ({w}x{h})");
+        }
+        let old_bitmap = SelectObject(self.mem_dc, bitmap.into());
+        if old_bitmap.is_invalid() {
+            let _ = DeleteObject(bitmap.into());
+            bail!("window capture: SelectObject failed to select capture bitmap ({w}x{h})");
+        }
+        self.bitmap = Some(bitmap);
+        self.old_bitmap = Some(old_bitmap);
+        Ok(())
+    }
+
+    unsafe fn read_dibits(
+        &mut self,
+        height: i32,
+        pixels: &mut [u8],
+        bmi: &mut BITMAPINFO,
+    ) -> Result<i32> {
+        // GetDIBits requires the bitmap to be deselected from every DC first.
+        self.deselect_bitmap();
+        let Some(bitmap) = self.bitmap else {
+            bail!("window capture: no compatible bitmap allocated");
+        };
+        Ok(GetDIBits(
+            self.mem_dc,
+            bitmap,
+            0,
+            u32::try_from(height)?,
+            Some(pixels.as_mut_ptr() as *mut _),
+            bmi,
+            DIB_RGB_COLORS,
+        ))
+    }
+
+    unsafe fn deselect_bitmap(&mut self) {
+        if let Some(old_bitmap) = self.old_bitmap.take() {
+            SelectObject(self.mem_dc, old_bitmap);
+        }
+    }
+
+    unsafe fn release_bitmap(&mut self) {
+        self.deselect_bitmap();
+        if let Some(bitmap) = self.bitmap.take() {
+            let _ = DeleteObject(bitmap.into());
+        }
+    }
+}
+
+impl Drop for WindowCaptureDc {
+    fn drop(&mut self) {
+        unsafe {
+            self.release_bitmap();
+            let _ = DeleteDC(self.mem_dc);
+            ReleaseDC(Some(self.hwnd), self.screen_dc);
+        }
+    }
 }
 
 /// Logical `(width, height)` that `PrintWindow` renders into for a DPI-virtualized
@@ -914,6 +987,13 @@ fn rescale_and_crop_print_window_bgra(
     cropped: FrameGeometry,
 ) -> Result<(Vec<u8>, i32, i32)> {
     let (pixels, w, h) = if cap_w != geometry.width || cap_h != geometry.height {
+        checked_bgra_byte_len(geometry.width, geometry.height).ok_or_else(|| {
+            anyhow::anyhow!(
+                "window dimensions {}x{} exceed BGRA buffer limit",
+                geometry.width,
+                geometry.height
+            )
+        })?;
         // Bilinear (`Triangle`) matches DWM scaling without border ringing and
         // interpolates all four BGRA bytes independently (even with GDI A=0).
         let src = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
@@ -1083,24 +1163,28 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
     let geometry =
         FrameGeometry::from_bounds((win_rect.left, win_rect.top, win_rect.right, win_rect.bottom))
             .ok_or_else(|| anyhow::anyhow!("Window has invalid bounds"))?;
-    let (mut w, mut h) = print_window_logical_size(hwnd, geometry.width, geometry.height)
-        .unwrap_or((geometry.width, geometry.height));
+    let physical_byte_len =
+        checked_bgra_byte_len(geometry.width, geometry.height).ok_or_else(|| {
+            anyhow::anyhow!(
+                "window dimensions {}x{} exceed BGRA buffer limit",
+                geometry.width,
+                geometry.height
+            )
+        })?;
+    let (mut w, mut h, mut byte_len) =
+        print_window_logical_size(hwnd, geometry.width, geometry.height)
+            .and_then(|(lw, lh)| checked_bgra_byte_len(lw, lh).map(|len| (lw, lh, len)))
+            .unwrap_or((geometry.width, geometry.height, physical_byte_len));
 
-    let screen_dc = GetWindowDC(Some(hwnd));
-    let mem_dc = CreateCompatibleDC(Some(screen_dc));
-    let mut bitmap = CreateCompatibleBitmap(screen_dc, w, h);
-    let mut old_bitmap = SelectObject(mem_dc, bitmap.into());
+    let mut gdi = WindowCaptureDc::new(hwnd, w, h)?;
 
-    let pw_ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+    let pw_ok = PrintWindow(hwnd, gdi.mem_dc, PW_RENDERFULLCONTENT);
     if !pw_ok.as_bool() {
         if w != geometry.width || h != geometry.height {
-            SelectObject(mem_dc, old_bitmap);
-            let _ = DeleteObject(bitmap.into());
-            (w, h) = (geometry.width, geometry.height);
-            bitmap = CreateCompatibleBitmap(screen_dc, w, h);
-            old_bitmap = SelectObject(mem_dc, bitmap.into());
+            (w, h, byte_len) = (geometry.width, geometry.height, physical_byte_len);
+            gdi.replace_bitmap(w, h)?;
         }
-        BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY)?;
+        BitBlt(gdi.mem_dc, 0, 0, w, h, Some(gdi.screen_dc), 0, 0, SRCCOPY)?;
     }
 
     // Compute the DWM-extended-frame bounds. On Win10+ the OS draws an
@@ -1135,28 +1219,15 @@ unsafe fn screenshot_window_bytes_with_occlusion_unsafe(
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
-            biSizeImage: (w * h * 4) as u32,
+            biSizeImage: byte_len,
             ..Default::default()
         },
         bmiColors: [RGBQUAD::default(); 1],
     };
 
-    let pixel_count = (w * h) as usize;
-    let mut pixels = vec![0u8; pixel_count * 4];
-    SelectObject(mem_dc, old_bitmap);
-    let ok = GetDIBits(
-        mem_dc,
-        bitmap,
-        0,
-        h as u32,
-        Some(pixels.as_mut_ptr() as *mut _),
-        &mut bmi,
-        DIB_RGB_COLORS,
-    );
-
-    let _ = DeleteObject(bitmap.into());
-    let _ = DeleteDC(mem_dc);
-    ReleaseDC(Some(hwnd), screen_dc);
+    let mut pixels = vec![0u8; byte_len as usize];
+    let ok = gdi.read_dibits(h, &mut pixels, &mut bmi)?;
+    drop(gdi);
 
     if ok != h {
         bail!("window capture: GetDIBits copied {ok} of {h} scanlines");

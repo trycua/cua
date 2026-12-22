@@ -478,6 +478,7 @@ impl Tool for GetWindowStateTool {
                 let mut budget =
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements);
                 let iconic_before = crate::input::window_is_iconic(hwnd);
+                let chromium_occluded = crate::input::delivery::chromium_window_is_occluded(hwnd);
                 let mut tree =
                     crate::uia::walk_window_state(pid, hwnd, q.as_deref(), max_depth, &mut budget);
                 let kind = if tree.nodes.iter().any(|node| node.msaa_role.is_some()) {
@@ -489,7 +490,7 @@ impl Tool for GetWindowStateTool {
                     .with_read_while_minimized(
                         iconic_before || crate::input::window_is_iconic(hwnd),
                     );
-                (tree, payload, budget.outcome())
+                (tree, payload, budget.outcome(), chromium_occluded)
             });
             match tree_task.await {
                 Ok(Some(tree)) => Ok(Some(tree)),
@@ -514,7 +515,7 @@ impl Tool for GetWindowStateTool {
                         &mut [],
                         crate::uia::snapshot::SnapshotKind::Uia,
                     );
-                    Ok(Some((tree, payload, walk)))
+                    Ok(Some((tree, payload, walk, false)))
                 }
             }
         };
@@ -596,7 +597,7 @@ impl Tool for GetWindowStateTool {
                 let mut published_snapshot = false;
                 let mut invalidated = Vec::new();
 
-                if let Some((tr, payload, walk)) = tree_result {
+                if let Some((tr, payload, walk, chromium_occluded)) = tree_result {
                     let is_msaa = tr.nodes.iter().any(|node| node.msaa_role.is_some());
                     let count = tr
                         .nodes
@@ -607,6 +608,12 @@ impl Tool for GetWindowStateTool {
                     if let Some(note) = walk.note() {
                         header.push_str(&note);
                         header.push('\n');
+                    }
+                    if chromium_occluded {
+                        header.push_str(
+                            "Note: this Chromium window is occluded, so its UIA tree may be stale; \
+                             uncover it before re-snapshotting for fresh values or sending UIA writes.\n",
+                        );
                     }
                     header.push('\n');
                     content.push(cua_driver_core::protocol::Content::text(
@@ -703,6 +710,14 @@ impl Tool for GetWindowStateTool {
                     } else if let (0, Some(note)) = (count, walk.note()) {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] = json!(note);
+                    } else if chromium_occluded {
+                        structured["degraded"] = json!(true);
+                        structured["degraded_reason"] = json!(
+                            "chromium_occluded_possibly_stale: this Chromium/Electron window is \
+                             occluded (covered, minimized, hidden, or off-monitor), so Chromium \
+                             may serve a stale UIA tree. Uncover the window before re-snapshotting \
+                             for fresh values or sending UIA writes."
+                        );
                     } else if count == 0 {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] = json!(

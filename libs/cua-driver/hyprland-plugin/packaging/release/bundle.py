@@ -26,6 +26,7 @@ include/cua_hyprland/status.hpp
 src/drag_geometry.hpp
 src/external_pointer_motion.hpp
 src/foreground_route.hpp
+src/hyprland_managers.hpp
 src/ime_popup_guard.cpp
 src/ime_popup_guard.hpp
 src/inject_server.cpp
@@ -52,8 +53,14 @@ src/wheel_steps.hpp
 tests/agent_key_repeat_test.py
 tests/cmake-api/CMakeLists.txt
 tests/cmake-api/include/src/Compositor.hpp
+tests/cmake-api/include/src/input/InputManager.hpp
+tests/cmake-api/include/src/layout/LayoutManager.hpp
+tests/cmake-api/include/src/managers/SeatManager.hpp
+tests/cmake-api/include/src/managers/SessionLockManager.hpp
 tests/cmake-api/include/src/managers/input/InputManager.hpp
 tests/cmake-api/include/src/plugins/PluginAPI.hpp
+tests/cmake-api/include/src/seat/SeatManager.hpp
+tests/cmake-api/include/src/sessionLock/SessionLockManager.hpp
 tests/desktop_fault_policy_fixture.cpp
 tests/desktop_fault_policy_test.py
 tests/drag_geometry_test.cpp

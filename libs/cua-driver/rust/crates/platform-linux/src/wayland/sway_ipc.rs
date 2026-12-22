@@ -128,9 +128,10 @@ struct Rect {
 struct Node {
     id: u64,
     #[serde(default)]
-    name: String,
+    name: Option<String>,
     #[serde(default)]
-    app_id: String,
+    app_id: Option<String>,
+    shell: Option<String>,
     pid: Option<u32>,
     #[serde(default)]
     rect: Rect,
@@ -169,11 +170,14 @@ pub struct Window {
     pub focused: bool,
     pub visible: bool,
     pub fullscreen: bool,
+    pub xwayland: Option<bool>,
 }
 
 fn collect(node: &Node, windows: &mut Vec<Window>) {
     if let Some(pid) = node.pid {
-        if !node.name.is_empty() || !node.app_id.is_empty() {
+        // Untitled clients can still obstruct a crop. Sway legitimately uses
+        // null for name or app_id, in particular for XWayland windows.
+        if node.id != 0 {
             // Sway normally reports the client surface origin in
             // `window_rect`. Some server-decorated Wayland clients instead
             // leave that origin at zero and expose the title-bar inset only
@@ -197,8 +201,8 @@ fn collect(node: &Node, windows: &mut Vec<Window>) {
             windows.push(Window {
                 id: node.id,
                 pid,
-                title: node.name.clone(),
-                app_id: node.app_id.clone(),
+                title: node.name.clone().unwrap_or_default(),
+                app_id: node.app_id.clone().unwrap_or_default(),
                 x: node.rect.x,
                 y: node.rect.y,
                 width: node.rect.width.max(0) as u32,
@@ -208,6 +212,7 @@ fn collect(node: &Node, windows: &mut Vec<Window>) {
                 focused: node.focused,
                 visible: node.visible,
                 fullscreen: node.fullscreen_mode != 0,
+                xwayland: node.shell.as_deref().map(|shell| shell == "xwayland"),
             });
         }
     }

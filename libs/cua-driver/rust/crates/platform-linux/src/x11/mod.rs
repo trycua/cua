@@ -671,7 +671,7 @@ pub fn window_info(xid: u64) -> Option<WindowInfo> {
         .ok()?
         .reply()
         .ok()?;
-    let pid = get_window_pid(&conn, window).ok().flatten();
+    let pid = OwnerResolver::new(&conn).owner_pid(window);
     let title = get_window_title(&conn, window).unwrap_or_default();
     let app_name = get_window_class(&conn, window)
         .map(|(instance, class)| if class.is_empty() { instance } else { class })

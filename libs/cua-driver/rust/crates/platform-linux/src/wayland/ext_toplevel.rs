@@ -68,6 +68,10 @@ struct State {
     toplevels: HashMap<u32, ToplevelRecord>,
 }
 
+use super::Answered;
+use wayland_client::protocol::wl_callback::WlCallback;
+wayland_client::delegate_dispatch!(State: [WlCallback: Answered] => Answered);
+
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(
         state: &mut Self,
@@ -234,13 +238,16 @@ pub fn list_capturable_windows() -> anyhow::Result<Option<Vec<WindowInfo>>> {
 }
 
 fn enumerate(require_capture: bool) -> anyhow::Result<Option<Vec<WindowInfo>>> {
-    let conn = Connection::connect_to_env()?;
+    let deadline = crate::interaction::operation_deadline(std::time::Duration::from_secs(2));
+    let conn = super::compositor_peer::wayland_connection_with_timeout(
+        deadline.saturating_duration_since(std::time::Instant::now()),
+    )?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
 
     let mut state = State::default();
-    queue.roundtrip(&mut state)?;
+    super::bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
     if state.manager.is_none() {
         return Err(super::ProtocolUnsupported("ext_foreign_toplevel_list_v1").into());
     }
@@ -248,7 +255,7 @@ fn enumerate(require_capture: bool) -> anyhow::Result<Option<Vec<WindowInfo>>> {
         return Ok(None);
     }
     for _ in 0..3 {
-        queue.roundtrip(&mut state)?;
+        super::bounded_roundtrip(&conn, &mut queue, &mut state, deadline)?;
     }
 
     let mut native = Vec::with_capacity(state.toplevels.len());

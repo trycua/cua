@@ -69,10 +69,21 @@ impl Tool for ListWindowsTool {
         use cua_driver_core::tool_args::ArgsExt;
         let filter_pid = args.opt_u64("pid").map(|v| v as u32);
         let on_screen_only = args.bool_or("on_screen_only", false);
-        let mut windows =
-            tokio::task::spawn_blocking(move || crate::wayland::list_windows_dispatch(filter_pid))
-                .await
-                .unwrap_or_default();
+        let listing = match tokio::task::spawn_blocking(move || crate::inventory::list(filter_pid))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+        {
+            Ok(listing) => listing,
+            Err(error) => {
+                return ToolResult::error(format!("Window enumeration failed: {error:#}"))
+                    .with_structured(
+                        json!({"error":"window_enumeration_failed","message":format!("{error:#}")}),
+                    )
+            }
+        };
+        let status = listing.status();
+        let (mut windows, geometry) = listing.into_report();
         let none_listed = windows.is_empty();
         retain_listed(
             &mut windows,
@@ -80,10 +91,10 @@ impl Tool for ListWindowsTool {
             args.opt_str("app").as_deref(),
             crate::proc_fs::is_process_live,
         );
-        if crate::session::is_wayland() {
-            crate::wayland::remember_observed_window_origins(&windows);
-        }
         let mut lines = vec![format!("Found {} windows:", windows.len())];
+        if status["reason"] == "xwayland_only" {
+            lines.push(crate::inventory::XWAYLAND_NOTE.into());
+        }
         for w in &windows {
             lines.push(format!(
                 "  window_id={} pid={} \"{}\" {}x{}+{}+{}{}",
@@ -101,16 +112,13 @@ impl Tool for ListWindowsTool {
                 }
             ));
         }
-        // Only in the text: a structured field would change the cross-platform
-        // output record and its generated bindings.
         if let (true, Some(note)) = (
             none_listed,
             filter_pid.and_then(crate::atspi::unlisted_window_note),
         ) {
             lines.push(note);
         }
-        let structured =
-            json!({ "windows": windows.iter().map(window_record_json).collect::<Vec<_>>() });
+        let structured = json!({ "inventory": status, "windows": windows.iter().map(|w|geometry.describe(w,window_record_json(w))).collect::<Vec<_>>() });
         ToolResult::text(lines.join("\n")).with_structured(structured)
     }
 }

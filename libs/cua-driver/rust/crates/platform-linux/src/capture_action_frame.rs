@@ -148,7 +148,7 @@ fn live_action_dimensions(target: &CaptureTarget) -> anyhow::Result<NativeAction
     let dimensions = match target {
         CaptureTarget::Window { pid, window_id } => {
             let identity_matches = if crate::session::is_wayland() {
-                crate::wayland::window_was_listed_for_pid(*pid, *window_id)
+                crate::inventory::exact(*pid, *window_id).is_ok()
             } else {
                 crate::x11::window_belongs_to_pid(*window_id, *pid)
             };

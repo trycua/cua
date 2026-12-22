@@ -478,29 +478,19 @@ fn append_platform_probes(report: &mut Report) {
         wayland.as_deref(),
     ));
 
-    // Window enumeration probe, over the route `list_windows` takes. An empty
-    // result could mean either an unreachable display or a healthy display
-    // with no top-level windows open — `list_windows` doesn't distinguish the
-    // two — so the warning hedges instead of asserting a connection failure.
-    if matches!(desktop, platform_linux::session::Backend::Wayland) {
-        report.push(native_wayland_windows_probe(
-            platform_linux::wayland::list_windows_dispatch(None).len(),
-        ));
-    } else {
-        match platform_linux::x11::list_windows(None) {
-            v if v.is_empty() => report.push(Probe::warn(
-                "X11 connection",
-                "no top-level windows returned (possible disconnected or inaccessible X11 display)",
-            )),
-            v => report.push(Probe::ok(
-                "X11 connection",
-                format!(
-                    "connected, {} visible top-level window{}",
-                    v.len(),
-                    if v.len() == 1 { "" } else { "s" }
-                ),
-            )),
+    match platform_linux::inventory::list(None) {
+        Err(error) => report.push(Probe::err("Window inventory", format!("{error:#}"))),
+        Ok(listing) if listing.partial_reason == Some("xwayland_only") => report.push(Probe::warn(
+            "XWayland",
+            platform_linux::inventory::XWAYLAND_NOTE,
+        )),
+        Ok(listing) if matches!(desktop, platform_linux::session::Backend::Wayland) => {
+            report.push(native_wayland_windows_probe(listing.windows.len()))
         }
+        Ok(listing) => report.push(Probe::ok(
+            "X11 connection",
+            format!("connected, {} top-level windows", listing.windows.len()),
+        )),
     }
 
     // AT-SPI bus probe. We don't link D-Bus directly — instead, check for

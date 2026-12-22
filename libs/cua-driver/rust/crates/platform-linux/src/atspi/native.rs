@@ -1215,7 +1215,7 @@ async fn resolve_app_for_pid<'a>(
     if xid != 0
         && crate::session::is_wayland()
         && (is_registration_window(xid)
-            || (selection.populated.len() > 1 && crate::wayland::kwin_capture::listed(xid)))
+            || (selection.populated.len() > 1 && crate::inventory::is_kwin(xid)))
     {
         let count = selection.populated.len();
         if count == 0 {
@@ -1497,65 +1497,30 @@ fn correlate_hyprland_frame(
     Some(frame.ordinal)
 }
 
-/// A niri window as a correlation client: its title and size. Tiled windows
-/// have a size but no placement; an unknown size (0x0) never matches.
-fn niri_client(window: &crate::wayland::niri::Window) -> (String, u32, u32, bool) {
-    let (width, height) = window.size.unwrap_or((0, 0));
-    (
-        window.title.clone(),
-        width,
-        height,
-        is_chromium_web_app_id(&window.app_id),
-    )
-}
-
-/// A process's native windows as correlation clients (title, width, height,
-/// Chromium web app), and the position of the requested window among them.
+/// A compositor can supply a size without a position. An unknown size
+/// never matches. Title matching is constrained to this process's live ids.
 type OwnedClients = (Vec<(String, u32, u32, bool)>, usize);
 
-/// Sway's windows of `pid` as correlation clients, and where container `id`
-/// sits among them. `None` when Sway lists no such container for the process,
-/// as for an X11 window id.
-fn sway_clients(
-    windows: &[crate::wayland::sway_ipc::Window],
+fn frame_clients(
+    windows: &[crate::inventory::WindowRecord],
     pid: u32,
     id: u64,
 ) -> Option<OwnedClients> {
-    let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
-    let target = owned.iter().position(|window| window.id == id)?;
-    let owned = owned
-        .iter()
-        .map(|window| {
+    let owned: Vec<_> = windows.iter().filter(|r| r.info.pid == Some(pid)).collect();
+    let target = owned.iter().position(|r| r.key.id == id)?;
+    let clients = owned
+        .into_iter()
+        .map(|r| {
+            let (width, height) = r.size.unwrap_or_default();
             (
-                window.title.clone(),
-                window.width,
-                window.height,
-                is_chromium_web_app_id(&window.app_id),
+                r.info.title.clone(),
+                width,
+                height,
+                is_chromium_web_app_id(&r.info.app_name),
             )
         })
         .collect();
-    Some((owned, target))
-}
-
-fn umbriel_clients(
-    windows: &[crate::wayland::umbriel_ipc::Window],
-    pid: u32,
-    id: u64,
-) -> Option<OwnedClients> {
-    let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
-    let target = owned.iter().position(|window| window.id == id)?;
-    let owned = owned
-        .iter()
-        .map(|window| {
-            (
-                window.title.clone(),
-                window.width,
-                window.height,
-                is_chromium_web_app_id(&window.app_id),
-            )
-        })
-        .collect();
-    Some((owned, target))
+    Some((clients, target))
 }
 
 /// [`correlate_hyprland_frame`] for niri and Sway, which also keeps the
@@ -1700,22 +1665,22 @@ mod hyprland_frame_tests {
     fn niri_binds_a_tiled_chromium_root_by_size() {
         // niri reports no position for tiled windows, but their size still
         // identifies the BrowserRootView whose title carries the profile.
-        let tiled = |id, title: &str, size| crate::wayland::niri::Window {
-            id,
-            pid: Some(42),
-            title: title.into(),
-            app_id: "chromium".into(),
-            workspace: Some(1),
-            focused: false,
-            focus_rank: 0,
-            on_screen: true,
-            size: Some(size),
-            placement: Err(crate::wayland::niri::Unplaced::Tiled),
+        let tiled = |id, title: &str, size| {
+            let mut record = fixture_client(id, 42, title);
+            record.provider = crate::inventory::Provider::Niri;
+            record.size = Some(size);
+            record.placement = None;
+            record
         };
-        let owned = [
-            niri_client(&tiled(1, "Page - Google Chrome", (800, 600))),
-            niri_client(&tiled(2, "Other - Google Chrome", (640, 480))),
-        ];
+        let (owned, _) = frame_clients(
+            &[
+                tiled(1, "Page - Google Chrome", (800, 600)),
+                tiled(2, "Other - Google Chrome", (640, 480)),
+            ],
+            42,
+            1,
+        )
+        .unwrap();
         let clients = owned
             .iter()
             .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
@@ -1807,35 +1772,40 @@ mod hyprland_frame_tests {
         );
     }
 
+    fn fixture_client(id: u64, pid: u32, title: &str) -> crate::inventory::WindowRecord {
+        crate::inventory::WindowRecord::new(
+            1,
+            crate::inventory::Provider::Sway,
+            crate::x11::WindowInfo {
+                xid: id,
+                pid: Some(pid),
+                title: title.into(),
+                app_name: "google-chrome".into(),
+                x: 0,
+                y: 0,
+                width: 1600,
+                height: 1000,
+                is_on_screen: true,
+                z_index: None,
+            },
+        )
+    }
+
     #[test]
     fn sway_binds_only_the_requested_containers_root() {
         // Measured on headless Sway 1.12 with Chrome 157: beside the
         // BrowserRootView titled as Sway names the container, Chrome exports
         // an untitled RootView popup, and its root is larger than the
         // container, so the title is what correlates.
-        let window = |id, pid, title: &str| crate::wayland::sway_ipc::Window {
-            id,
-            pid,
-            title: title.into(),
-            app_id: "google-chrome".into(),
-            x: 0,
-            y: 0,
-            width: 1600,
-            height: 1000,
-            content_x: 2,
-            content_y: 2,
-            focused: false,
-            visible: true,
-            fullscreen: false,
-        };
+        let window = fixture_client;
         let windows = [
             window(5, 42, "Page - Google Chrome"),
             window(6, 43, "Page - Google Chrome"),
             window(9, 42, "Other - Google Chrome"),
         ];
         // Another process's container, or an X11 window id, keeps its route.
-        assert_eq!(sway_clients(&windows, 42, 6), None);
-        assert_eq!(sway_clients(&windows, 42, 0x1a0_0003), None);
+        assert_eq!(frame_clients(&windows, 42, 6), None);
+        assert_eq!(frame_clients(&windows, 42, 0x1a0_0003), None);
         let mut root = frame("Page - Google Chrome");
         root.size = Some((1616, 1016));
         let popup = HyprlandFrame {
@@ -1846,7 +1816,7 @@ mod hyprland_frame_tests {
         };
         let frames = [root, popup];
         let correlate = |id| {
-            let (owned, target) = sway_clients(&windows, 42, id)?;
+            let (owned, target) = frame_clients(&windows, 42, id)?;
             let clients = owned
                 .iter()
                 .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
@@ -2150,19 +2120,16 @@ async fn resolve_window_frame(
     xid: u64,
     seeds: &[RawObjectRef],
 ) -> Option<usize> {
-    if crate::wayland::kwin_capture::listed(xid) {
-        use crate::wayland::kwin_capture;
-        if !kwin_capture::knows_window(xid) {
+    if crate::inventory::is_kwin(xid) {
+        if crate::inventory::is_popup(xid) {
             return None;
         }
-        // Plasma gives exact window IDs, but Qt may expose client-local frames.
-        // Match a unique caption on both sides instead of guessing by position.
-        if kwin_capture::popup_owner(xid).is_some() {
-            return None;
-        }
-        let windows = bounded_blocking(kwin_capture::list_windows).await?.ok()?;
-        let owned =
-            kwin_owned_top_levels(&windows, pid, |id| kwin_capture::popup_owner(id).is_some());
+        // A unique Plasma caption must match on both the workspace and the
+        // bus. A vanished workspace id must not bind any other Qt root.
+        let windows = bounded_blocking(move || crate::inventory::infos(Some(pid)))
+            .await?
+            .ok()?;
+        let owned = kwin_owned_top_levels(&windows, pid, crate::inventory::is_popup);
         let mut frames = Vec::new();
         for (ordinal, oref) in seeds.iter().enumerate() {
             let acc = call(accessible_for(conn, oref)).await?.ok()?;
@@ -2179,57 +2146,22 @@ async fn resolve_window_frame(
             .collect();
         return correlate_kwin_frame(&borrowed, &owned, xid);
     }
-    let hyprland = crate::session::is_wayland()
-        && crate::session::native_is(crate::session::Compositor::Hyprland);
-    // Before the single-root shortcut: niri may list a window whose root is
-    // not exported yet, and the one root then belongs to another window.
-    let niri = !hyprland
-        && crate::session::is_wayland()
-        && crate::session::native_is(crate::session::Compositor::Niri);
-    // Sway names a native window by its container id. An id Sway does not
-    // list for this pid keeps the routes below.
-    let sway = if hyprland || niri || !crate::session::is_wayland() {
-        None
-    } else {
-        crate::wayland::sway_ipc::list_windows()
-            .and_then(|windows| sway_clients(&windows, pid, xid))
-            .or_else(|| {
-                crate::wayland::umbriel_ipc::list_windows()
-                    .and_then(|windows| umbriel_clients(&windows, pid, xid))
-            })
-    };
-    let on_sway = sway.is_some();
-    if hyprland || niri || on_sway {
-        let (owned, target): OwnedClients = if let Some(sway) = sway {
-            sway
-        } else if hyprland {
-            let windows = crate::wayland::hyprland::list_windows().ok()?;
-            let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
-            let target = owned.iter().position(|window| window.address == xid)?;
-            let owned = owned
-                .iter()
-                .map(|window| {
-                    (
-                        window.title.clone(),
-                        window.width,
-                        window.height,
-                        is_chromium_web_app_id(&window.app_id),
-                    )
-                })
-                .collect();
-            (owned, target)
-        } else {
-            // An X11 client's niri pid is xwayland-satellite's, so it never
-            // matches and its walk stays unscoped.
-            let windows = crate::wayland::niri::list_windows().ok()?;
-            let owned: Vec<_> = windows
-                .iter()
-                .filter(|window| window.pid == Some(pid))
-                .collect();
-            let target = owned.iter().position(|window| window.id == xid)?;
-            let owned = owned.iter().map(|window| niri_client(window)).collect();
-            (owned, target)
-        };
+    use crate::session::Compositor;
+    if matches!(
+        crate::session::current().native(),
+        Some(
+            Compositor::Niri
+                | Compositor::Sway
+                | Compositor::Umbriel
+                | Compositor::Hyprland
+                | Compositor::Injected
+        )
+    ) {
+        let listing = bounded_blocking(move || crate::inventory::list(Some(pid)))
+            .await?
+            .ok()?;
+        let (owned, target) = frame_clients(&listing.windows, pid, xid)?;
+        let hyprland = listing.provider == crate::inventory::Provider::Hyprland;
         let chromium = std::fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .and_then(|path| {
@@ -2274,7 +2206,7 @@ async fn resolve_window_frame(
             .iter()
             .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
             .collect::<Vec<_>>();
-        return if niri || on_sway {
+        return if !hyprland {
             correlate_niri_frame(&frames, &clients, target, seeds.len())
         } else {
             correlate_hyprland_frame(&frames, &clients, target)
@@ -2461,7 +2393,7 @@ async fn collect_visited_bounded_opts<'a>(
     } else {
         resolve_window_frame(conn, pid, xid, &seeds).await
     };
-    if scoped_frame.is_none() && crate::wayland::kwin_capture::listed(xid) {
+    if scoped_frame.is_none() && crate::inventory::is_kwin(xid) {
         return Ok(Some(Collected {
             visited: Vec::new(),
             scoped_frame: None,
@@ -4060,18 +3992,10 @@ pub(super) fn walk_tree_bounded_with_timeout(
     })
 }
 
-/// Enumerate top-level windows from the AT-SPI registry — the window-listing
-/// fallback for Wayland compositors that DON'T implement
-/// `zwlr_foreign_toplevel_management` (GNOME Mutter, KDE KWin). Native Wayland
-/// apps have no X11 XID and Mutter/KWin expose no foreign-toplevel list, so
-/// `wayland::list_windows` comes back empty there and the whole element flow
-/// (get_window_state -> click by element_index) is unreachable — even though the
-/// AT-SPI tree itself is keyed by PID and works fine (see `walk_tree_bounded`,
-/// whose walk ignores the xid). This bridges that gap: it returns one
-/// [`WindowInfo`] per application top-level frame, with a SYNTHETIC but stable
-/// `xid`. Downstream `get_window_state` / `click` walk the tree by PID and never
-/// dereference the xid against X11, so the synthetic value only needs to be
-/// non-zero and to round-trip back from the caller.
+/// Query registrations without calling a compositor. This is the discovery
+/// fallback for Wayland compositors that do not implement
+/// foreign toplevel protocols. A synthetic id associates a tree with a
+/// registration. It establishes neither native ownership nor placement.
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo> {
     list_windows_checked(filter_pid).unwrap_or_default()
 }
@@ -4191,9 +4115,15 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> anyhow::Result<Vec<crate::x
                         .unwrap_or_else(|| app_name.clone());
                     let geometry = match call(frame.proxies()).await {
                         Some(Ok(proxies)) => match call(proxies.component()).await {
-                            Some(Ok(component)) => call(component.get_extents(CoordType::Screen))
+                            Some(Ok(component)) => {
+                                call(component.get_extents(if crate::session::is_wayland() {
+                                    CoordType::Window
+                                } else {
+                                    CoordType::Screen
+                                }))
                                 .await
-                                .and_then(|result| result.ok()),
+                                .and_then(|result| result.ok())
+                            }
                             _ => None,
                         },
                         _ => None,
@@ -4204,16 +4134,13 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> anyhow::Result<Vec<crate::x
                             (x, y, width.max(0) as u32, height.max(0) as u32)
                         })
                         .unwrap_or((0, 0, 0, 0));
-                    // On native Wayland, AT-SPI frame extents can be a stale
-                    // toolkit default even when the compositor has already
-                    // placed the window elsewhere. Prefer compositor metadata
-                    // by pid/title so list_windows and later element geometry
-                    // share the same screen origin.
-                    let (x, y) = prefer_authoritative_wayland_origin(
-                        authoritative_wayland_origin(cpid, 0, Some(&title)),
-                        Some((observed_x, observed_y)),
-                    )
-                    .unwrap_or((observed_x, observed_y));
+                    // Discovery can supply an accessible title and size. Only
+                    // the inventory may place this record on a Wayland desktop.
+                    let (x, y) = if crate::session::is_wayland() {
+                        (0, 0)
+                    } else {
+                        (observed_x, observed_y)
+                    };
                     let xid = if counts[&cpid] > 1 && crate::session::is_wayland() {
                         registration_window_id(cpid, &app_ref.name, &frame_ref)
                     } else {
@@ -9183,12 +9110,9 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
 }
 
 pub fn get_element_bounds(pid: u32, idx: usize) -> Result<(i32, i32, u32, u32)> {
-    if crate::session::is_wayland()
-        && crate::session::native_is(crate::session::Compositor::Hyprland)
-    {
-        let window = crate::wayland::hyprland::window_for_pid(pid)
-            .context("Hyprland bounds require an exact window for multi-window apps")?;
-        return get_element_bounds_for_window(pid, window.address, idx);
+    if crate::session::is_wayland() {
+        let record = crate::inventory::for_pid(pid)?;
+        return get_element_bounds_for_window(pid, record.key.id, idx);
     }
     element_bounds_by_walk(pid, 0, idx)
 }
@@ -9221,9 +9145,7 @@ pub(crate) fn walk_bounds_usable(
 
 fn require_exact_origin(offset: Option<(i32, i32)>, xid: u64, required: bool) -> Result<()> {
     if offset.is_none() && required {
-        return Err(anyhow!(
-            "window {xid} has no exact frame from the GNOME Shell helper"
-        ));
+        return Err(anyhow!("window {xid} has no exact compositor frame"));
     }
     Ok(())
 }
@@ -9405,30 +9327,7 @@ fn screen_answer_overrides_window(
     !native_origin_attested && screen_extents_trusted(raw, display)
 }
 
-/// True only when the compositor identifies this exact client (nonzero
-/// window id `xid` AND `pid`) as native Wayland, not XWayland, with an origin.
-/// Hyprland reports XWayland per client; under niri an X11 client belongs to
-/// xwayland-satellite's pid, so a matching pid on a placed niri window is a
-/// native client. The nested cua-compositor runs no XWayland, so a window
-/// listed for this process whose origin the compositor reports is native.
-/// Missing, mismatched, or unreported clients fail closed, so
-/// `Screen` extents keep winning, which is correct for XWayland GTK and
-/// LibreOffice. Performs blocking compositor IPC: async callers must use
-/// `bounded_blocking`.
-fn native_wayland_origin_attested(pid: u32, xid: u64) -> bool {
-    xid != 0
-        && crate::session::is_wayland()
-        && if crate::wayland::is_inject_mode() {
-            crate::wayland::window_was_listed_for_pid(pid, xid)
-                && crate::wayland::inject_accessibility_offset(pid).is_some()
-        } else if crate::session::native_is(crate::session::Compositor::Hyprland) {
-            crate::wayland::hyprland::native_client_attested(xid, pid)
-        } else {
-            crate::session::native_is(crate::session::Compositor::Niri)
-                && crate::wayland::niri::window_for_id(xid)
-                    .is_ok_and(|window| window.pid == Some(pid) && window.placement.is_ok())
-        }
-}
+use crate::inventory::native_origin_attested as native_wayland_origin_attested;
 
 pub(crate) fn x11_window_origin(xid: u64) -> Option<(i32, i32)> {
     x11_window_geometry(xid).map(|(x, y, _, _)| (x, y))
@@ -9532,49 +9431,10 @@ fn parse_gtk_frame_extents(vals: &[u32]) -> Option<(i32, i32)> {
 /// toolkits (Qt, etc.) have no such property *and* report correct Screen
 /// extents, so we return `None` for them — callers keep the unchanged Screen
 /// path and the WINDOW reconstruction can never regress a toolkit that was
-/// already correct. Also returns `None` on native Wayland (clients may not
-/// query screen origins, by design) or when no X11 window resolves.
-fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<(i32, i32)> {
+/// already correct. On native Wayland the inventory supplies exact origins.
+fn window_to_screen_offset(pid: u32, xid: u64, _title: Option<&str>) -> Option<(i32, i32)> {
     if crate::session::is_wayland() {
-        if crate::session::native_is(crate::session::Compositor::Hyprland) {
-            // Never promote toolkit-local coordinates or a stale PID origin
-            // to screen coordinates when native target geometry is missing.
-            let window = if xid != 0 {
-                crate::wayland::hyprland::window_for_address(xid)
-            } else {
-                crate::wayland::hyprland::window_for_pid(pid)
-            }?;
-            return (window.pid == pid).then_some((window.x, window.y));
-        }
-        if crate::session::native_is(crate::session::Compositor::Niri) {
-            // Only a placed floating niri window has an origin. A tiled one
-            // has none, and no observed or default origin may stand in.
-            let window = if xid != 0 {
-                crate::wayland::niri::window_for_id(xid).ok()
-            } else {
-                crate::wayland::niri::window_for_pid(pid)
-            }?;
-            let placed = window.placement.ok()?;
-            return (window.pid == Some(pid)).then_some((placed.rect.x, placed.rect.y));
-        }
-        // Native Wayland: clients can't query a window's screen origin, and
-        // AT-SPI CoordType::Screen collapses to (0,0) on Mutter. The bundled
-        // `org.cua.WinRects` GNOME Shell extension supplies the window's screen
-        // origin (`meta_window.get_frame_rect()`); combined with the per-widget
-        // CoordType::Window coords (which GTK4 reports correctly on Wayland too)
-        // this reconstructs real screen coords — the GNOME analogue of the X11
-        // `_GTK_FRAME_EXTENTS` path below. `None` (no extension) keeps the
-        // legacy Screen path (still (0,0), but no worse than before).
-        let authoritative = authoritative_wayland_origin(pid, xid, title);
-        // AT-SPI discovery can only guess a native Wayland origin when the
-        // compositor exposes no geometry. Keep that observation as the final
-        // fallback so stale default placement cannot override Sway IPC or a
-        // shell helper's authoritative frame.
-        return wayland_window_origin(
-            authoritative,
-            || crate::wayland::observed_window_origin(pid),
-            crate::wayland::shell_helper::available,
-        );
+        return crate::inventory::origin(pid, xid);
     }
     // Resolve a usable window xid. `xid == 0` means "no hint" (get_element_bounds
     // has no window context); fall back to this pid's first window — the same
@@ -9592,76 +9452,9 @@ fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<(i
     Some((ox + fl, oy + ft))
 }
 
-/// Resolve a native Wayland window origin from compositor-owned metadata.
-/// These sources are authoritative over AT-SPI's observed frame location,
-/// which can remain at a toolkit default after Sway places the real window.
-fn authoritative_wayland_origin(pid: u32, xid: u64, title: Option<&str>) -> Option<(i32, i32)> {
-    if !crate::session::is_wayland() {
-        return None;
-    }
-    crate::wayland::inject_accessibility_offset(pid)
-        .or_else(|| crate::wayland::sway_ipc::window_origin_for_pid(pid))
-        .or_else(|| crate::wayland::umbriel_ipc::window_origin_for_pid(pid))
-        .or_else(|| {
-            (xid != 0)
-                .then(|| crate::wayland::sway_ipc::window_for_id(xid))
-                .flatten()
-                .map(|window| (window.x, window.y))
-        })
-        .or_else(|| {
-            (xid != 0)
-                .then(|| crate::wayland::umbriel_ipc::window_for_id(xid))
-                .flatten()
-                .map(|window| (window.x, window.y))
-        })
-        .or_else(|| {
-            (xid != 0)
-                .then(|| {
-                    crate::wayland::sway_ipc::list_windows()
-                        .map(|_| ())
-                        .or_else(|| crate::wayland::umbriel_ipc::list_windows().map(|_| ()))
-                        .and_then(|()| {
-                            crate::wayland::window_geometry(xid)
-                                .map(|(window_x, window_y, _, _)| (window_x, window_y))
-                        })
-                })
-                .flatten()
-        })
-        .or_else(|| crate::wayland::shell_helper::window_origin(pid, xid))
-        .or_else(|| title.and_then(crate::wayland::sway_ipc::window_origin_for_title))
-        .or_else(|| title.and_then(crate::wayland::umbriel_ipc::window_origin_for_title))
-}
-
-fn prefer_authoritative_wayland_origin(
-    authoritative: Option<(i32, i32)>,
-    observed: Option<(i32, i32)>,
-) -> Option<(i32, i32)> {
-    authoritative.or(observed)
-}
-
-/// [`prefer_authoritative_wayland_origin`] for one window's element geometry.
-/// The observation is keyed by PID alone, so it may be a sibling window's
-/// origin. An attested GNOME Shell helper reports every window's exact frame;
-/// when it has none for this window, the observation must not stand in.
-fn wayland_window_origin(
-    authoritative: Option<(i32, i32)>,
-    observed: impl FnOnce() -> Option<(i32, i32)>,
-    shell_reports_exact_frames: impl FnOnce() -> bool,
-) -> Option<(i32, i32)> {
-    if authoritative.is_some() || shell_reports_exact_frames() {
-        return authoritative;
-    }
-    observed()
-}
-
-/// A window-bound geometry query that must refuse instead of falling back to
-/// `CoordType::Screen`: the attested GNOME Shell helper reports exact frames,
-/// and Mutter's Screen extents are not screen coordinates.
-fn exact_wayland_origin_required(xid: u64) -> bool {
-    xid != 0
-        && crate::session::is_wayland()
-        && !crate::session::native_is(crate::session::Compositor::Hyprland)
-        && crate::wayland::shell_helper::available()
+/// Toolkit Screen coordinates cannot establish a native compositor origin.
+fn exact_wayland_origin_required(_xid: u64) -> bool {
+    crate::session::is_wayland()
 }
 
 fn combine_wayland_content_offsets(
@@ -9725,10 +9518,29 @@ async fn web_document_origin_for_visited(
     if !crate::session::is_wayland() {
         return None;
     }
-    let sway_window = crate::wayland::sway_ipc::window_for_pid(pid);
-    let compositor = sway_window
-        .as_ref()
-        .map(|window| (window.content_x, window.content_y));
+    let record = bounded_blocking(move || {
+        let listing = crate::inventory::list(Some(pid)).ok()?;
+        let target = listing
+            .windows
+            .iter()
+            .find(|w| w.key.id == xid && w.exact())?;
+        if target.provider == crate::inventory::Provider::Hyprland
+            && (target.info.title.is_empty()
+                || listing
+                    .windows
+                    .iter()
+                    .filter(|w| w.info.title == target.info.title)
+                    .count()
+                    != 1)
+        {
+            return None;
+        }
+        Some(target.clone())
+    })
+    .await
+    .flatten()?;
+    let sway_window = (record.provider == crate::inventory::Provider::Sway).then_some(&record.info);
+    let compositor = sway_window.map(|_| record.content_offset);
     let document_is_separate = visited.iter().any(|node| {
         scoped_frame.is_none_or(|scope| node.frame_ordinal == scope) && node.on_web_process_bus
     });
@@ -9739,8 +9551,7 @@ async fn web_document_origin_for_visited(
         && xid != 0
         && crate::session::native_is(crate::session::Compositor::Hyprland)
     {
-        crate::wayland::hyprland::accessibility_window(xid, pid)
-            .map(|window| (window.address, window.pid, window.width, window.height))
+        Some((xid, pid, record.info.width, record.info.height))
     } else {
         None
     };
@@ -9952,7 +9763,7 @@ fn lone_top_level_proves_window(pid: u32, xid: u64) -> bool {
         pid,
         xid,
         || crate::session::native_is(crate::session::Compositor::Mutter),
-        || crate::wayland::shell_helper::trusted_window_ids_for_pid(pid),
+        || crate::inventory::shell_ids(pid),
     )
 }
 
@@ -9985,7 +9796,7 @@ fn window_scope_proven(pid: u32, xid: u64, scoped_frame: Option<usize>) -> bool 
         scoped_frame,
         false,
         || crate::session::native_is(crate::session::Compositor::Mutter),
-        || crate::wayland::shell_helper::trusted_window_ids_for_pid(pid),
+        || crate::inventory::shell_ids(pid),
     )
 }
 
@@ -10019,7 +9830,7 @@ fn gnome_window_bound_element(
     {
         return Ok(());
     }
-    let shell_windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
+    let shell_windows = crate::inventory::shell_ids(pid);
     if shell_windows.is_none() && !crate::session::native_is(crate::session::Compositor::Mutter) {
         return Ok(());
     }
@@ -10067,7 +9878,19 @@ pub(crate) fn snapshot_binds_window(
 }
 
 fn requires_frame_identity(xid: u64) -> bool {
-    is_registration_window(xid) || crate::wayland::kwin_capture::listed(xid)
+    is_registration_window(xid)
+        || crate::inventory::is_kwin(xid)
+        || (xid != 0
+            && matches!(
+                crate::session::current().native(),
+                Some(
+                    crate::session::Compositor::Sway
+                        | crate::session::Compositor::Hyprland
+                        | crate::session::Compositor::Niri
+                        | crate::session::Compositor::Umbriel
+                        | crate::session::Compositor::Injected
+                )
+            ))
 }
 
 /// Whether a menu walk may act for the requested window. KWin and registration
@@ -10156,7 +9979,7 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
         {
             return Ok(WindowProof::NotRequired);
         }
-        let windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
+        let windows = crate::inventory::shell_ids(pid);
         if windows.is_none() && !crate::session::native_is(crate::session::Compositor::Mutter) {
             return Ok(WindowProof::NotRequired);
         }
@@ -10381,18 +10204,17 @@ async fn element_and_display_bounds(
     // window starts inside such a frame is not on the bus. Publish no frames
     // rather than shifted ones.
     if crate::session::is_wayland() && crate::session::native_is(crate::session::Compositor::Niri) {
-        let window = bounded_blocking(move || {
-            if xid != 0 {
-                crate::wayland::niri::window_for_id(xid).ok()
+        let window_size = bounded_blocking(move || {
+            let record = if xid == 0 {
+                crate::inventory::for_pid(pid)
             } else {
-                crate::wayland::niri::window_for_pid(pid)
+                crate::inventory::exact(pid, xid)
             }
+            .ok()?;
+            record.placement.map(|rect| (rect.width, rect.height))
         })
         .await
         .flatten();
-        let window_size = window
-            .and_then(|window| window.placement.ok())
-            .map(|placed| (placed.rect.width, placed.rect.height));
         if !niri_frame_fits(window_frame_extents, window_size) {
             dlog!(
                 "element bounds: niri window {xid} is {window_size:?} but its accessible frame \
@@ -10876,8 +10698,8 @@ mod coord_tests {
         hyprland_document_top_inset, indexed_row_attrs, indexed_row_body, indexed_row_line,
         is_activation_action, is_anonymous_wrapper, is_indexable_capabilities, listing_state,
         project_screen_extents, rebase_renderer_window_offset, scoped_component_nodes,
-        screen_extent_rebase, select_click_target, select_web_document, wayland_window_origin,
-        ApplicationSelection, ParentChain,
+        screen_extent_rebase, select_click_target, select_web_document, ApplicationSelection,
+        ParentChain,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
@@ -11416,26 +11238,6 @@ mod coord_tests {
         assert_eq!(
             scoped_component_nodes(&nodes, Some(2), |node| (node.0, node.1)).count(),
             0
-        );
-    }
-
-    #[test]
-    fn an_attested_shell_without_the_exact_frame_admits_no_pid_observation() {
-        let observed = || Some((120, 120));
-        assert_eq!(
-            wayland_window_origin(Some((600, 0)), observed, || true),
-            Some((600, 0))
-        );
-        assert_eq!(wayland_window_origin(None, observed, || true), None);
-        // Without a Shell helper (Sway, KDE, GNOME without it) the
-        // observation stays the last fallback.
-        assert_eq!(
-            wayland_window_origin(None, observed, || false),
-            Some((120, 120))
-        );
-        assert_eq!(
-            wayland_window_origin(Some((0, 0)), observed, || false),
-            Some((0, 0))
         );
     }
 

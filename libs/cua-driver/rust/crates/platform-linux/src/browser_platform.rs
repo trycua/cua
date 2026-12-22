@@ -50,6 +50,9 @@ impl Default for LinuxBrowserPlatform {
 }
 
 async fn x11_native_window(pid: i64, window_id: u64) -> Option<(NativeWindowInfo, bool)> {
+    if crate::session::is_wayland() {
+        return None;
+    }
     let pid_u32 = u32::try_from(pid).ok()?;
     tokio::task::spawn_blocking(move || {
         select_x11_window(pid, window_id, crate::x11::list_windows(Some(pid_u32)))
@@ -101,11 +104,11 @@ fn is_helium(name: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("helium"))
 }
 
-fn hyprland_identity_matches(pid: u32, window_id: u64, owner_pid: u32, address: u64) -> bool {
+fn native_identity_matches(pid: u32, window_id: u64, owner_pid: u32, address: u64) -> bool {
     pid != 0 && window_id != 0 && owner_pid == pid && address == window_id
 }
 
-fn hyprland_is_only_owned_window(
+fn only_owned_window(
     pid: u32,
     window_id: u64,
     identities: impl IntoIterator<Item = (u32, u64)>,
@@ -114,7 +117,7 @@ fn hyprland_is_only_owned_window(
     let Some((owner, address)) = owned.next() else {
         return false;
     };
-    hyprland_identity_matches(pid, window_id, owner, address) && owned.next().is_none()
+    native_identity_matches(pid, window_id, owner, address) && owned.next().is_none()
 }
 
 fn run_existing_profile_cleanup<T: Send + 'static>(
@@ -937,7 +940,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 format!("pid {pid} is outside the Linux process-id range"),
             )
         })?;
-        if crate::session::backend() != crate::session::Backend::X11 {
+        if crate::session::is_wayland() {
             if crate::session::native_is(crate::session::Compositor::Hyprland) {
                 let (window, bounds) = tokio::task::spawn_blocking(move || {
                     crate::wayland::hyprland::browser_window(window_id)
@@ -951,7 +954,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                         "Hyprland could not attest the exact mapped browser window",
                     )
                 })?;
-                if !hyprland_identity_matches(pid_u32, window_id, window.pid, window.address) {
+                if !native_identity_matches(pid_u32, window_id, window.pid, window.address) {
                     return Err(BrowserRefusal::new(
                         BrowserRefusalCode::BrowserWrongTargetRefused,
                         "Hyprland browser window does not match the requested pid and full address",
@@ -1028,97 +1031,27 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     });
                 }
             }
-            if let Some(window) = crate::wayland::sway_ipc::window_for_id(window_id) {
-                if window.pid != pid_u32 {
-                    return Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!("Sway window {window_id} is not owned by pid {pid}"),
-                    ));
-                }
-                return Ok(NativeWindowInfo {
-                    pid,
-                    window_id,
-                    title: window.title,
-                    bounds: Rect::new(
-                        f64::from(window.x),
-                        f64::from(window.y),
-                        f64::from(window.width),
-                        f64::from(window.height),
-                    ),
-                    geometry_exact: true,
-                    ownership: NativeOwnershipProof {
-                        method: NativeOwnershipMethod::WindowServerOwner,
-                        owner_pid: pid,
-                        detail: Some("Sway IPC pid and rect".to_owned()),
-                    },
-                    title_shape: NativeTitleShape::Full,
-                });
-            }
-            if let Some(window) = crate::wayland::umbriel_ipc::window_for_id(window_id) {
-                if window.pid != pid_u32 {
-                    return Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!("Umbriel window {window_id} is not owned by pid {pid}"),
-                    ));
-                }
-                return Ok(NativeWindowInfo {
-                    pid,
-                    window_id,
-                    title: window.title,
-                    bounds: Rect::new(
-                        f64::from(window.x),
-                        f64::from(window.y),
-                        f64::from(window.width),
-                        f64::from(window.height),
-                    ),
-                    geometry_exact: true,
-                    ownership: NativeOwnershipProof {
-                        method: NativeOwnershipMethod::WindowServerOwner,
-                        owner_pid: pid,
-                        detail: Some("Umbriel IPC pid and rect".to_owned()),
-                    },
-                    title_shape: NativeTitleShape::Full,
-                });
-            }
-            if let Some(window) =
-                crate::wayland::shell_helper::trusted_window_for_id(pid_u32, window_id)
-            {
-                return Ok(NativeWindowInfo {
-                    pid,
-                    window_id,
-                    title: window.title,
-                    bounds: Rect::new(
-                        f64::from(window.x),
-                        f64::from(window.y),
-                        f64::from(window.width),
-                        f64::from(window.height),
-                    ),
-                    geometry_exact: true,
-                    ownership: NativeOwnershipProof {
-                        method: NativeOwnershipMethod::PlatformAttested,
-                        owner_pid: pid,
-                        detail: Some(
-                            "verified GNOME Shell helper owner, stable window id, pid, and frame rect"
-                                .to_owned(),
-                        ),
-                    },
-                    title_shape: NativeTitleShape::Full,
-                });
-            }
-            let window = tokio::task::spawn_blocking(move || {
-                crate::wayland::list_windows_dispatch(Some(pid_u32))
-                    .into_iter()
-                    .find(|window| window.xid == window_id)
+            let record = tokio::task::spawn_blocking(move || {
+                crate::inventory::resolve(
+                    crate::inventory::WindowKey::current(window_id),
+                    Some(pid_u32),
+                )
             })
             .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| {
+            .map_err(|error| {
                 BrowserRefusal::new(
                     BrowserRefusalCode::BrowserRouteUnavailable,
-                    "the active Wayland compositor cannot prove this window's pid and geometry",
+                    error.to_string(),
                 )
+            })?
+            .map_err(|error| {
+                BrowserRefusal::new(BrowserRefusalCode::BrowserBindingStale, error.to_string())
             })?;
+            let geometry_exact = record.placement.is_some()
+                && record.require_exact().is_ok()
+                && !crate::inventory::is_popup(window_id);
+            let provider = record.provider.name();
+            let window = record.info;
             return Ok(NativeWindowInfo {
                 pid,
                 window_id,
@@ -1129,14 +1062,19 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     f64::from(window.width),
                     f64::from(window.height),
                 ),
-                geometry_exact: false,
+                geometry_exact,
                 ownership: NativeOwnershipProof {
-                    method: NativeOwnershipMethod::PlatformAttested,
+                    method: if geometry_exact {
+                        NativeOwnershipMethod::WindowServerOwner
+                    } else {
+                        NativeOwnershipMethod::PlatformAttested
+                    },
                     owner_pid: pid,
-                    detail: Some(
-                        "Wayland shell/AT-SPI metadata; geometry may be unavailable, so core permits read-only heuristic binding only"
-                            .to_owned(),
-                    ),
+                    detail: Some(if geometry_exact {
+                        format!("{provider} window id, process and placement")
+                    } else {
+                        format!("{provider} discovery metadata only, geometry unavailable")
+                    }),
                 },
                 title_shape: NativeTitleShape::Full,
             });
@@ -1164,89 +1102,31 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 format!("pid {pid} is outside the Linux process-id range"),
             )
         })?;
-        if crate::session::backend() != crate::session::Backend::X11 {
-            if crate::session::native_is(crate::session::Compositor::Hyprland) {
-                let windows = tokio::task::spawn_blocking(crate::wayland::hyprland::list_windows)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .ok_or_else(|| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
-                            "Hyprland could not attest browser window cardinality",
-                        )
-                    })?;
-                // Count every mapped client owned by the PID, including hidden
-                // and off-workspace clients; visibility cannot prove uniqueness.
-                return Ok(Some(hyprland_is_only_owned_window(
-                    pid_u32,
-                    window_id,
-                    windows
-                        .into_iter()
-                        .map(|window| (window.pid, window.address)),
-                )));
-            }
-            if crate::session::native_is(crate::session::Compositor::Niri) {
-                let windows = tokio::task::spawn_blocking(crate::wayland::niri::list_windows)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .ok_or_else(|| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
-                            "niri could not attest browser window cardinality",
-                        )
-                    })?;
-                let owned: Vec<_> = windows
-                    .iter()
-                    .filter(|window| window.pid == Some(pid_u32))
-                    .collect();
-                return Ok(Some(owned.len() == 1 && owned[0].id == window_id));
-            }
-            if let Some(windows) = crate::wayland::umbriel_ipc::list_windows() {
-                let owned = windows
-                    .into_iter()
-                    .filter(|window| window.pid == pid_u32)
-                    .map(|window| window.id)
-                    .collect::<Vec<_>>();
-                return Ok(Some(owned.len() == 1 && owned[0] == window_id));
-            }
-            let Some(windows) = crate::wayland::sway_ipc::list_windows() else {
-                if let Some(owned) =
-                    crate::wayland::shell_helper::trusted_window_ids_for_pid(pid_u32)
-                {
-                    return Ok(Some(owned.len() == 1 && owned[0] == window_id));
-                }
-                if crate::wayland::is_inject_mode() {
-                    // The private cua-compositor route owns both the native
-                    // toplevel enumeration and its PID correlation. Unlike a
-                    // generic AT-SPI-only Wayland session, that is sufficient
-                    // to attest singleton native-window cardinality for an
-                    // embedded Chromium endpoint.
-                    let owned = tokio::task::spawn_blocking(move || {
-                        crate::wayland::list_windows_dispatch(Some(pid_u32))
-                            .into_iter()
-                            .filter(|window| window.pid == Some(pid_u32))
-                            .map(|window| window.xid)
-                            .collect::<Vec<_>>()
-                    })
+        if crate::session::is_wayland() {
+            let listing =
+                tokio::task::spawn_blocking(move || crate::inventory::list(Some(pid_u32)))
                     .await
                     .map_err(|error| {
                         BrowserRefusal::new(
                             BrowserRefusalCode::BrowserRouteUnavailable,
-                            format!("could not enumerate cua-compositor browser windows: {error}"),
+                            error.to_string(),
+                        )
+                    })?
+                    .map_err(|error| {
+                        BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserRouteUnavailable,
+                            error.to_string(),
                         )
                     })?;
-                    return Ok(Some(owned.len() == 1 && owned[0] == window_id));
-                }
+            if listing.partial_reason.is_some() || listing.windows.iter().any(|r| !r.exact()) {
                 return Ok(None);
-            };
-            let owned = windows
-                .into_iter()
-                .filter(|window| window.pid == pid_u32)
-                .map(|window| window.id)
-                .collect::<Vec<_>>();
-            return Ok(Some(owned.len() == 1 && owned[0] == window_id));
+            }
+            let owners = listing
+                .windows
+                .iter()
+                .filter(|r| !crate::inventory::is_popup(r.key.id))
+                .filter_map(|r| Some((r.owner?.pid, r.key.id)));
+            return Ok(Some(only_owned_window(pid_u32, window_id, owners)));
         }
         Ok(Some(false))
     }
@@ -1810,19 +1690,19 @@ mod tests {
     #[test]
     fn hyprland_browser_identity_requires_exact_pid_and_full_native_address() {
         let address = 0x1234_0000_0042;
-        assert!(hyprland_identity_matches(42, address, 42, address));
-        assert!(!hyprland_identity_matches(43, address, 42, address));
-        assert!(!hyprland_identity_matches(42, 0x42, 42, address));
-        assert!(!hyprland_identity_matches(42, address + 1, 42, address));
-        assert!(!hyprland_identity_matches(0, address, 0, address));
-        assert!(!hyprland_identity_matches(42, 0, 42, 0));
+        assert!(native_identity_matches(42, address, 42, address));
+        assert!(!native_identity_matches(43, address, 42, address));
+        assert!(!native_identity_matches(42, 0x42, 42, address));
+        assert!(!native_identity_matches(42, address + 1, 42, address));
+        assert!(!native_identity_matches(0, address, 0, address));
+        assert!(!native_identity_matches(42, 0, 42, 0));
     }
 
     #[test]
     fn hyprland_browser_cardinality_requires_one_exact_owned_surface() {
         let address = 0x1234_0000_0042;
-        assert!(hyprland_is_only_owned_window(42, address, [(42, address)]));
-        assert!(hyprland_is_only_owned_window(
+        assert!(only_owned_window(42, address, [(42, address)]));
+        assert!(only_owned_window(
             42,
             address,
             [(7, address + 1), (42, address)],
@@ -1835,10 +1715,10 @@ mod tests {
             vec![(42, address), (42, address + 1)],
             vec![(42, address), (42, address)],
         ] {
-            assert!(!hyprland_is_only_owned_window(42, address, identities));
+            assert!(!only_owned_window(42, address, identities));
         }
-        assert!(!hyprland_is_only_owned_window(0, address, [(0, address)]));
-        assert!(!hyprland_is_only_owned_window(42, 0, [(42, 0)]));
+        assert!(!only_owned_window(0, address, [(0, address)]));
+        assert!(!only_owned_window(42, 0, [(42, 0)]));
     }
 
     #[tokio::test(flavor = "multi_thread")]

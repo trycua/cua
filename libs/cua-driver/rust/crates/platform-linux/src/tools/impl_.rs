@@ -78,7 +78,13 @@ pub(crate) fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidat
     let Ok(pid) = u32::try_from(pid) else {
         return Vec::new();
     };
-    window_target_candidates_for_pid(crate::wayland::list_windows_dispatch(Some(pid)), pid)
+    match crate::inventory::infos(Some(pid)) {
+        Ok(windows) => window_target_candidates_for_pid(windows, pid),
+        Err(error) => {
+            tracing::debug!(%error,"window candidates unavailable");
+            Vec::new()
+        }
+    }
 }
 
 /// Topmost on-screen window of `pid` covering a desktop-frame point.
@@ -90,21 +96,29 @@ fn desktop_point_window_resolver() -> cua_driver_core::window_target::DesktopPoi
             .input_layout(x.round() as i32, y.round() as i32)
             .ok()?;
         let (x, y) = (f64::from(lx), f64::from(ly));
-        topmost_window_at(&crate::wayland::list_windows_dispatch(Some(pid)), pid, x, y)
+        let listing = crate::inventory::list(Some(pid)).ok()?;
+        // Unplaced siblings could cover the same point.
+        if listing
+            .windows
+            .iter()
+            .any(|w| w.info.is_on_screen && w.placement.is_none())
+        {
+            return None;
+        }
+        topmost_window_at(&listing.into_infos(), pid, x, y)
     })
 }
 
 /// The pid's topmost on-screen window containing screen point `(sx, sy)`:
 /// the highest `z_index` (bottom-to-top stacking position) wins, so an
-/// app's own dialog beats the main window it covers. Windows without a
-/// stacking position rank lowest.
+/// app's own dialog beats the main window it covers. An overlap with unknown or tied stacking is ambiguous.
 fn topmost_window_at(
     windows: &[crate::x11::WindowInfo],
     pid: u32,
     sx: f64,
     sy: f64,
 ) -> Option<u64> {
-    windows
+    let mut candidates = windows
         .iter()
         .filter(|w| w.pid == Some(pid) && w.is_on_screen && w.width > 0 && w.height > 0)
         .filter(|w| {
@@ -112,9 +126,21 @@ fn topmost_window_at(
                 && sy >= f64::from(w.y)
                 && sx < f64::from(w.x) + f64::from(w.width)
                 && sy < f64::from(w.y) + f64::from(w.height)
-        })
-        .max_by_key(|w| w.z_index.map(|z| z as i64).unwrap_or(-1))
-        .map(|w| w.xid)
+        });
+    let first = candidates.next()?;
+    let mut best = first;
+    let mut tied = false;
+    for candidate in candidates {
+        match candidate.z_index?.cmp(&best.z_index?) {
+            std::cmp::Ordering::Greater => {
+                best = candidate;
+                tied = false;
+            }
+            std::cmp::Ordering::Equal => tied = true,
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    (!tied).then_some(best.xid)
 }
 
 /// The window a pid-only keyboard action means in a multi-window app: the
@@ -127,31 +153,10 @@ pub(crate) fn pid_fallback_window_resolver(
 ) -> cua_driver_core::window_target::PidFallbackWindowResolver {
     Arc::new(|pid| {
         let pid = u32::try_from(pid).ok()?;
-        if crate::session::is_wayland()
-            && crate::session::native_is(crate::session::Compositor::Niri)
-        {
-            return crate::wayland::niri::window_in_use(pid);
-        }
-        if crate::session::is_wayland()
-            && crate::session::native_is(crate::session::Compositor::Hyprland)
-        {
-            return crate::wayland::hyprland::window_in_use(pid);
-        }
-        if crate::session::is_wayland()
-            && crate::session::native_is(crate::session::Compositor::Umbriel)
-        {
-            return crate::wayland::umbriel_ipc::window_for_pid(pid).map(|w| w.id);
-        }
-        // A tooltip stacks highest but never takes the keyboard.
-        let windows: Vec<crate::x11::WindowInfo> = crate::wayland::kwin_capture::without_popups(
-            crate::wayland::list_windows_dispatch(Some(pid)),
-        )
-        .into_iter()
-        .filter(|w| w.pid == Some(pid))
-        .collect();
         if crate::session::is_wayland() {
-            return topmost_on_screen_window(&windows);
+            return crate::inventory::for_pid(pid).ok().map(|r| r.key.id);
         }
+        let windows = crate::inventory::infos(Some(pid)).ok()?;
         let ids: Vec<u64> = windows.iter().map(|w| w.xid).collect();
         crate::x11::pick_pid_window(
             &windows,
@@ -164,6 +169,7 @@ pub(crate) fn pid_fallback_window_resolver(
 
 /// The only on-screen window, else the highest stacking position. Without one,
 /// several on-screen windows stay unresolved: list order is not stacking.
+#[cfg(test)]
 fn topmost_on_screen_window(windows: &[crate::x11::WindowInfo]) -> Option<u64> {
     let on_screen: Vec<_> = windows.iter().filter(|w| w.is_on_screen).collect();
     if let [only] = on_screen.as_slice() {
@@ -215,13 +221,23 @@ mod pid_window_resolver_tests {
     }
 
     #[test]
-    fn point_resolver_ignores_windows_without_a_stacking_position_when_one_has_it() {
+    fn point_resolver_refuses_overlap_with_unknown_or_tied_stacking() {
         let ranked = win(2, Some(0), true, 400, 300);
         let unranked = win(1, None, true, 1920, 1080);
         assert_eq!(
-            topmost_window_at(&[ranked, unranked], 7, 10.0, 10.0),
-            Some(2)
+            topmost_window_at(&[ranked.clone(), unranked], 7, 10.0, 10.0),
+            None
         );
+        assert_eq!(
+            topmost_window_at(
+                &[ranked.clone(), win(3, Some(0), true, 800, 800)],
+                7,
+                10.0,
+                10.0
+            ),
+            None
+        );
+        assert_eq!(topmost_window_at(&[ranked], 7, 10.0, 10.0), Some(2));
     }
 
     #[test]
@@ -813,11 +829,7 @@ pub(crate) fn resolve_element_local_coords(
     let xid = if let Some(x) = xid_hint {
         x
     } else if crate::session::is_wayland() {
-        crate::wayland::list_windows_dispatch(Some(pid))
-            .into_iter()
-            .next()
-            .map(|window| window.xid)
-            .ok_or_else(|| anyhow::anyhow!("No Wayland windows for pid {pid}"))?
+        crate::inventory::for_pid(pid)?.key.id
     } else {
         crate::x11::list_windows(Some(pid))
             .into_iter()

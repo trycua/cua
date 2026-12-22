@@ -339,10 +339,7 @@ fn exact_cancel_button(
 }
 
 fn prove_window_owner(pid: u32, window_id: u64) -> Result<(), BrowserRefusal> {
-    let owned = crate::wayland::list_windows_dispatch(Some(pid))
-        .into_iter()
-        .any(|window| window.xid == window_id);
-    if !owned {
+    if crate::inventory::exact(pid, window_id).is_err() {
         return Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserBindingStale,
             "the approved browser window changed ownership before consent",

@@ -189,10 +189,7 @@ impl Tool for InvokeMenuTool {
             Ok(parsed) => parsed,
             Err(result) => return result,
         };
-        if !crate::wayland::list_windows_dispatch(Some(pid))
-            .iter()
-            .any(|window| window.xid == window_id && window.pid == Some(pid))
-        {
+        if crate::inventory::exact(pid, window_id).is_err() {
             return menu_refusal("invoke_menu: window_id does not belong to pid".into());
         }
 

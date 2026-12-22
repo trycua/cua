@@ -170,11 +170,9 @@ fn unique_listed_pid(xid: u64, windows: &[crate::x11::WindowInfo]) -> Result<u32
 pub(super) fn capture(xid: u64, pid: Option<u32>) -> Result<Vec<u8>> {
     let pid = match pid {
         Some(pid) => pid,
-        None => unique_listed_pid(xid, &super::list_windows_dispatch(None))?,
+        None => unique_listed_pid(xid, &crate::inventory::infos(None)?)?,
     };
-    if !super::window_was_listed_for_pid(pid, xid) {
-        bail!("window {xid} was not listed for process {pid}");
-    }
+    crate::inventory::exact(pid, xid)?;
     let compositor = peer_pid(wayland_socket_with_timeout(TIMEOUT)?.as_raw_fd())?;
     let socket = super::inject_socket_path().context("CUA_INJECT_SOCKET is not set")?;
     let (image, fd) = request(UnixStream::connect(socket)?, compositor, pid)?;

@@ -115,7 +115,7 @@ fn active_prompt_owner(windows: &[WindowInfo]) -> Option<String> {
 /// helpers) while any Linux polkit or credential prompt is visible on screen,
 /// or when window enumeration fails.
 pub fn refuse_active_prompt() -> Result<(), PromptProtected> {
-    refuse_active_prompt_in(crate::wayland::list_windows_checked(None))
+    refuse_active_prompt_in(crate::inventory::infos(None))
 }
 
 fn refuse_active_prompt_in(
@@ -143,7 +143,7 @@ fn refuse_active_prompt_in(
 /// ignored, and transient window-enumeration errors fail open (`false`) so an
 /// unrelated compositor IPC error does not trip the browser circuit breaker.
 pub fn credential_prompt_on_screen() -> bool {
-    credential_prompt_on_screen_in(crate::wayland::list_windows_checked(None))
+    credential_prompt_on_screen_in(crate::inventory::infos(None))
 }
 
 fn credential_prompt_on_screen_in(windows: anyhow::Result<Vec<WindowInfo>>) -> bool {
@@ -248,7 +248,7 @@ pub fn check_input_args(args: &Value) -> Option<ToolResult> {
 }
 
 fn check_windows_for_input(args: &Value) -> Option<ToolResult> {
-    let windows = crate::wayland::list_windows_checked(None);
+    let windows = crate::inventory::infos(None);
     check_input_args_with_windows(args, windows, false)
 }
 

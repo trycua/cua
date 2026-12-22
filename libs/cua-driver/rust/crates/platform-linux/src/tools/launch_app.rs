@@ -315,12 +315,22 @@ impl Tool for LaunchAppTool {
         // Snapshot the top-levels before spawning so a window created by an
         // already-running service (D-Bus activation) can be told apart.
         let windows_before: std::collections::HashSet<u64> =
-            tokio::task::spawn_blocking(|| crate::wayland::list_windows_dispatch(None))
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|w| w.xid)
-                .collect();
+            match tokio::task::spawn_blocking(|| crate::inventory::infos(None)).await {
+                Ok(Ok(windows)) => windows,
+                Ok(Err(error)) => {
+                    return ToolResult::error(format!(
+                        "Cannot observe windows before launch: {error:#}"
+                    ))
+                }
+                Err(error) => {
+                    return ToolResult::error(format!(
+                        "Cannot observe windows before launch: {error}"
+                    ))
+                }
+            }
+            .into_iter()
+            .map(|w| w.xid)
+            .collect();
         let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let spawned_flag = std::sync::Arc::clone(&spawned);
         let result = tokio::task::spawn_blocking(
@@ -424,11 +434,23 @@ impl Tool for LaunchAppTool {
                 // query, Exec=) for a desktop-entry launch.
                 let query = name.clone();
                 let name = name.split('\u{0}').next().unwrap_or("").to_owned();
-                let resolved = tokio::task::spawn_blocking(move || {
+                let resolved = match tokio::task::spawn_blocking(move || {
                     resolve_launched_windows(launcher_pid, &query, &windows_before)
                 })
                 .await
-                .unwrap_or_else(|_| LaunchedWindows::default());
+                {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(error)) => {
+                        return ToolResult::error(format!(
+                            "App was launched, but window discovery failed: {error:#}"
+                        ))
+                    }
+                    Err(error) => {
+                        return ToolResult::error(format!(
+                            "App was launched, but window discovery failed: {error}"
+                        ))
+                    }
+                };
                 let has_windows = !resolved.windows.is_empty();
                 let windows: Vec<Value> = resolved.windows.iter().map(window_record_json).collect();
                 let mut text = message;
@@ -700,7 +722,7 @@ fn resolve_launched_windows(
     launcher_pid: u32,
     query: &str,
     before: &std::collections::HashSet<u64>,
-) -> LaunchedWindows {
+) -> anyhow::Result<LaunchedWindows> {
     let started = std::time::Instant::now();
     let watch = (!crate::session::is_wayland())
         .then(crate::x11::ClientListWatch::open)
@@ -708,18 +730,16 @@ fn resolve_launched_windows(
     loop {
         // A popup of a running app is new and carries the app's class, but
         // no launch opened it.
-        let all = crate::wayland::kwin_capture::without_popups(
-            crate::wayland::list_windows_dispatch(None),
-        );
+        let all = crate::wayland::kwin_capture::without_popups(crate::inventory::infos(None)?);
         if let Some(launched) = settle_launch(
             &all,
             launcher_pid,
             query,
             before,
-            |w| crate::x11::window_is_splash(w.xid),
+            |w| !crate::session::is_wayland() && crate::x11::window_is_splash(w.xid),
             |pid| descends_from(pid, launcher_pid),
         ) {
-            return launched;
+            return Ok(launched);
         }
         let launcher_exited = process_exited(launcher_pid);
         let budget = if launcher_exited {
@@ -728,11 +748,11 @@ fn resolve_launched_windows(
             LAUNCH_STARTING_BUDGET
         };
         if started.elapsed() >= budget {
-            return LaunchedWindows {
+            return Ok(LaunchedWindows {
                 pid: (!launcher_exited).then_some(launcher_pid),
                 windows: Vec::new(),
                 handed_off: launcher_exited,
-            };
+            });
         }
         // the timeout catches a change that sends no X event, such as a launcher exit
         let tick = std::time::Duration::from_millis(100);

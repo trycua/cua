@@ -888,13 +888,26 @@ impl Tool for GetWindowStateTool {
             }
         };
         let popup_meta = probe.as_ref().and_then(|x| x.popup_info(xid));
-        let wayland_meta = if probe.is_none() {
-            crate::wayland::list_windows_dispatch(Some(pid))
-                .into_iter()
-                .find(|w| w.xid == xid)
+        let wayland_record = if probe.is_none() {
+            match tokio::task::spawn_blocking(move || {
+                crate::inventory::resolve(crate::inventory::WindowKey::current(xid), Some(pid))
+            })
+            .await
+            {
+                Ok(Ok(record)) => Some(record),
+                Ok(Err(error)) => {
+                    return ToolResult::error(format!(
+                        "Window {xid} for pid {pid} is unavailable: {error:#}"
+                    ))
+                }
+                Err(error) => {
+                    return ToolResult::error(format!("Window enumeration failed: {error}"))
+                }
+            }
         } else {
             None
         };
+        let wayland_meta = wayland_record.as_ref().map(|r| r.info.clone());
         let window_matches = if let Some(x) = &probe {
             crate::x11::window_belongs_to_pid_on(&x.conn, xid, pid)
                 || popup_meta.as_ref().is_some_and(|popup| popup.pid == Some(pid))
@@ -905,7 +918,6 @@ impl Tool for GetWindowStateTool {
                     .any(|w| w.xid == xid)
         } else {
             wayland_meta.as_ref().is_some_and(|w| w.pid == Some(pid))
-                || crate::wayland::window_was_listed_for_pid(pid, xid)
         };
         if !process_is_live || !window_matches {
             return ToolResult::error(format!(

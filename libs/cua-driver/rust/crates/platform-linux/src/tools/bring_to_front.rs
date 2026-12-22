@@ -54,13 +54,9 @@ impl Tool for BringToFrontTool {
         if crate::session::is_wayland() {
             let window_id = match args.opt_u64("window_id") {
                 Some(window_id) => window_id,
-                None => match crate::wayland::list_windows_dispatch(Some(pid)).first() {
-                    Some(window) => window.xid,
-                    None => {
-                        return ToolResult::error(format!(
-                            "bring_to_front: no window_id given and no Wayland windows found for pid {pid}."
-                        ))
-                    }
+                None => match crate::inventory::for_pid(pid) {
+                    Ok(record) => record.key.id,
+                    Err(error) => return ToolResult::error(format!("bring_to_front: {error:#}")),
                 },
             };
             if crate::session::is_wayland()

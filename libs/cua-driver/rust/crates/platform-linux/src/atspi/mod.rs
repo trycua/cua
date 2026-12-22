@@ -240,7 +240,7 @@ pub(crate) fn walk_tree_for_recording(
             return AtspiTreeResult::from_walked(walked, None, None);
         }
     }
-    if crate::wayland::kwin_capture::listed(xid) {
+    if crate::inventory::is_kwin(xid) {
         return AtspiTreeResult::kwin_unavailable(started.elapsed());
     }
     walk_via_x11_properties(xid, None)
@@ -304,9 +304,9 @@ pub fn walk_tree_bounded_within(
     const MAX_ATTEMPTS: usize = 4;
     const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(150);
     let started = std::time::Instant::now();
-    let kwin = crate::wayland::kwin_capture::listed(xid);
+    let kwin = crate::inventory::is_kwin(xid);
     // A popup never matches a frame, so there is nothing to wait for.
-    if crate::wayland::kwin_capture::popup_owner(xid).is_some() {
+    if crate::inventory::is_popup(xid) {
         return AtspiTreeResult::kwin_unavailable(started.elapsed());
     }
     let mut native_failure = None;
@@ -442,7 +442,7 @@ pub fn unlisted_window_note(pid: u32) -> Option<String> {
 /// async runtime.
 pub fn no_windows_error(pid: u32) -> String {
     let note = unlisted_window_note(pid)
-        .filter(|_| crate::wayland::list_windows_dispatch(Some(pid)).is_empty());
+        .filter(|_| crate::inventory::infos(Some(pid)).is_ok_and(|ws| ws.is_empty()));
     no_windows_message(pid, note)
 }
 

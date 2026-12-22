@@ -1,4 +1,4 @@
-# Hyprland plugin requalification, 2026-12-22T18:49:54Z
+# Hyprland plugin requalification, 2026-12-22T22:49:33Z
 
 CI requalification of the Cua Hyprland plugin per Hyprland build. Not native certification and not a package: the reviewed kit/profile process stays the release gate.
 
@@ -9,9 +9,9 @@ CI requalification of the Cua Hyprland plugin per Hyprland build. Not native cer
 | arch | 0.57.2-5 | `7060960c88d1df56` | main (`5582d5d5f7cf`) | pass | pass (24/24) | pass | pass | pass |
 | arch | 0.57.2-5 | `7060960c88d1df56` | cua-driver-rs-v0.47.8 (`99899b60460b`) | pass | pass (21/21) | pass | pass | pass |
 | arch | 0.57.2-5 | `7060960c88d1df56` | main, cua-driver-rs-v0.81.0 (`4a18eda833e0`) | pass | pass (24/24) | pass | pass | pass |
-| omarchy-edge | 0.57.2-26 | `de84ef0f3753d4a3` | main (`ca39875535ea`) | pass | **FAIL** (26/27) | pass | pass | **FAIL** |
-| omarchy-edge | 0.57.2-26 | `de84ef0f3753d4a3` | cua-driver-rs-v0.84.1 (`eadabaf0e24a`) | pass | pass (25/25) | pass | pass | pass |
-| omarchy-edge | 0.57.2-26 | `de84ef0f3753d4a3` | cua-driver-rs-v0.47.8 (`99899b60460b`) | pass | pass (21/21) | pass | pass | pass |
+| omarchy-edge | 0.57.2-27 | `d3e04b2ef2e6e89e` | main (`ca39875535ea`) | pass | **FAIL** (26/27) | pass | pass | **FAIL** |
+| omarchy-edge | 0.57.2-27 | `d3e04b2ef2e6e89e` | cua-driver-rs-v0.84.1 (`eadabaf0e24a`) | pass | pass (25/25) | pass | pass | pass |
+| omarchy-edge | 0.57.2-27 | `d3e04b2ef2e6e89e` | cua-driver-rs-v0.47.8 (`99899b60460b`) | pass | pass (21/21) | pass | pass | pass |
 | omarchy-rc | 0.57.2-12.1 | `22c5514103f552f2` | main (`ca39875535ea`) | pass | **FAIL** (26/27) | pass | pass | **FAIL** |
 | omarchy-rc | 0.57.2-12.1 | `22c5514103f552f2` | main (`eadabaf0e24a`) | pass | pass (25/25) | pass | pass | pass |
 | omarchy-rc | 0.57.2-12.1 | `22c5514103f552f2` | main (`5582d5d5f7cf`) | pass | pass (24/24) | pass | pass | pass |
@@ -31,11 +31,13 @@ CI requalification of the Cua Hyprland plugin per Hyprland build. Not native cer
 | --- | --- | --- | --- | --- | --- |
 | 0.57.2-12.1 | `f6acb61b76ed051f023435a11a304596669b5baa7f2e0894d50f4b8c7ae14749` | `51daf766bd83c034cd1bc59734548112511b69e1cff807794d6f42b4eeecbdf5` | 16.2.1 20260810 | `686e3736df6ad1024651d7238e21c1faa77a57339ddc337ec0308534228df280` | `ca39875535ea` |
 | 0.57.2-5 | `ea127b5f57f4adc41b9a4151033042107300e9292cd21f95d05b007ef33af4a4` | `1280d3094b02d78c1cae9006de849f2c103e4e0ded8509b43c73f96f67783749` | 16.2.1 20260810 | `6ad9cc82855818ef1c5dc0debe55c966fd091579ba0525765b01e21928e7013f` | `ca39875535ea` |
-| 0.57.2-26 | `2ef160f130bbc7843ba6f91b27c35af369f1564947cf96bd2f652ba9d08a9f18` | `b8e3cdee5f8b96743ed762fcd1a57fff640e88ad071f3fe1107bb3efed85f350` | 16.2.1 20260810 | `6ad9cc82855818ef1c5dc0debe55c966fd091579ba0525765b01e21928e7013f` | `ca39875535ea` |
+| 0.57.2-27 | `fdb596ff587e927e9c27a163fc599c1d09edfefa987b060efd30e959bb48df6b` | `b8e3cdee5f8b96743ed762fcd1a57fff640e88ad071f3fe1107bb3efed85f350` | 16.2.1 20260810 | `b5e6ed4e1702d5b5973c3d30a24b7bc040584f5eac7d24478510143babc99110` | `99899b60460b` |
+| 0.57.2-27 | `fdb596ff587e927e9c27a163fc599c1d09edfefa987b060efd30e959bb48df6b` | `b8e3cdee5f8b96743ed762fcd1a57fff640e88ad071f3fe1107bb3efed85f350` | 16.2.1 20260810 | `6ad9cc82855818ef1c5dc0debe55c966fd091579ba0525765b01e21928e7013f` | `ca39875535ea` |
+| 0.57.2-27 | `fdb596ff587e927e9c27a163fc599c1d09edfefa987b060efd30e959bb48df6b` | `b8e3cdee5f8b96743ed762fcd1a57fff640e88ad071f3fe1107bb3efed85f350` | 16.2.1 20260810 | `57fef4904bd70c3bdaad6c31cf9de1cab6b5ee52a32eafe81f24713cbf082c88` | `eadabaf0e24a` |
 
 Upstream Hyprland: [v0.57.2](https://github.com/hyprwm/Hyprland/releases/tag/v0.57.2) (packaged).
 
-Omarchy `cua-hyprland-plugin 0.47.8-37` on omarchy-edge: installable.
+Omarchy `cua-hyprland-plugin 0.47.8-38` on omarchy-edge: installable.
 
 Omarchy `cua-hyprland-plugin 0.47.8-24` on omarchy-rc: installable.
 

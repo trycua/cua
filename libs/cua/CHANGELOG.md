@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.33.3](https://github.com/trycua/cua/compare/cua-sdk-v0.33.2...cua-sdk-v0.33.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-host:** guard unix mode assertions in host unit test for Windows ([#10003](https://github.com/trycua/cua/issues/10003)) ([ab545e4](https://github.com/trycua/cua/commit/ab545e446afd923f2c56ad902bacadb2a3cff0cf))
+* **teleport:** read cookies from Chrome profiles in a custom folder on macOS ([#9825](https://github.com/trycua/cua/issues/9825)) ([1ccf4cf](https://github.com/trycua/cua/commit/1ccf4cfc9a54ce6f09dc531047d6a0df92cca6fd))
+
 ## [0.33.2](https://github.com/trycua/cua/compare/cua-sdk-v0.33.1...cua-sdk-v0.33.2) (2026-12-22)
 
 

@@ -9,9 +9,12 @@ import sys
 from importlib import metadata
 from pathlib import Path
 
-# The static Linux cua-spacesd every `cua` wheel ships (cua/bin/, where the
-# in-process SDK finds it); the CLI lives in another package, so it is told.
+# The static Linux cua-spacesd and network gateway every `cua` wheel ships
+# (cua/bin/, where the in-process SDK finds them); the CLI lives in another
+# package, so it is told.
 SPACESD_ENV = "CUA_SPACESD_STATIC"
+NETGW_ENV = "CUA_NETGW"
+NETGW_EXE = "cua-netgw.exe" if os.name == "nt" else "cua-netgw"
 
 
 def binary() -> Path | None:
@@ -34,6 +37,12 @@ def spacesd() -> Path | None:
         if p.is_file():
             return p
     return None
+
+
+def netgw() -> Path | None:
+    """The cua-netgw network gateway in this wheel, if any."""
+    p = Path(__file__).resolve().parent / "bin" / NETGW_EXE
+    return p if p.is_file() else None
 
 
 def install_hint() -> str:
@@ -76,6 +85,9 @@ def main() -> int:
     sd = spacesd()
     if sd is not None and not os.environ.get(SPACESD_ENV):
         os.environ[SPACESD_ENV] = str(sd)
+    gw = netgw()
+    if gw is not None and not os.environ.get(NETGW_ENV) and not (exe.parent / gw.name).is_file():
+        os.environ[NETGW_ENV] = str(gw)
     argv = [str(exe), *sys.argv[1:]]
     if os.name == "nt":
         return subprocess.call(argv)

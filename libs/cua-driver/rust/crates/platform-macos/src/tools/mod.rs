@@ -960,6 +960,50 @@ pub(crate) async fn finish_window_observation(
     snapshot.detect_async().await
 }
 
+/// Outcome of focusing a target before dispatching a keyboard tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PixelFocusOutcome {
+    /// The target already held keyboard focus, so no focus action or click ran.
+    AlreadyFocused,
+    /// Focus was requested through accessibility without posting a real click.
+    FocusedAx,
+    /// The explicit foreground real-click fallback ran.
+    Clicked,
+}
+
+impl PixelFocusOutcome {
+    /// Whether any focus action ran (`false` when the target already held focus).
+    pub(crate) fn acted(self) -> bool {
+        !matches!(self, Self::AlreadyFocused)
+    }
+}
+
+/// Next step after issuing a direct `AXFocused = true` write on a resolved
+/// target element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AxFocusFollowup {
+    /// Poll the target element for focus confirmation; if confirmation times
+    /// out in foreground mode, escalate to the real pixel-click fallback.
+    AwaitConfirmation { escalate_on_timeout: bool },
+    /// The AX write was rejected in foreground mode; escalate immediately to
+    /// the real pixel-click fallback without waiting out the settle window.
+    ClickNow,
+    /// Background mode cannot escalate to a real foreground click; finish now.
+    DoneBackground,
+}
+
+fn decide_ax_focus_followup(ax_written: bool, foreground: bool) -> AxFocusFollowup {
+    if ax_written {
+        AxFocusFollowup::AwaitConfirmation {
+            escalate_on_timeout: foreground,
+        }
+    } else if foreground {
+        AxFocusFollowup::ClickNow
+    } else {
+        AxFocusFollowup::DoneBackground
+    }
+}
+
 /// px-focus for the keyboard family (type_text / press_key / hotkey): focus the
 /// element at (x,y) before a keystroke — the *element px action* form of a
 /// keyboard tool. When the exact window's focused element already covers the
@@ -982,18 +1026,96 @@ pub(crate) async fn focus_by_pixel(
     native_pixels: bool,
     mutation_lease: Option<&BackgroundMutationLease>,
 ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    focus_target_with_pixel(
+        state,
+        pid,
+        window_id,
+        x,
+        y,
+        foreground,
+        session,
+        session_id,
+        from_zoom,
+        native_pixels,
+        mutation_lease,
+        None,
+    )
+    .await
+    .map(PixelFocusOutcome::acted)
+}
+
+/// Like [`focus_by_pixel`] when the caller already holds the resolved web
+/// `AXUIElement` (from `element_token`) alongside its native-window-pixel
+/// center. Checks and writes `AXFocused` directly on `target` instead of
+/// round-tripping through `AXUIElementCopyElementAtPosition`, which Chromium's
+/// `CachingAsyncHitTest` can satisfy with a cached `AXWebArea` spanning the
+/// entire viewport after `flush_pending_web_updates` hit-tests empty page
+/// space (#9747). Falls back to a real foreground click at `(x, y)` only when
+/// `foreground` is true and direct AX focus is rejected or does not land on
+/// `target`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn focus_element_with_pixel_fallback(
+    state: &Arc<ToolState>,
+    pid: i32,
+    window_id: Option<u32>,
+    target: &crate::ax::snapshot::RetainedElement,
+    x: f64,
+    y: f64,
+    foreground: bool,
+    session: Option<String>,
+    session_id: Option<String>,
+    from_zoom: bool,
+    native_pixels: bool,
+    mutation_lease: Option<&BackgroundMutationLease>,
+) -> Result<PixelFocusOutcome, cua_driver_core::protocol::ToolResult> {
+    focus_target_with_pixel(
+        state,
+        pid,
+        window_id,
+        x,
+        y,
+        foreground,
+        session,
+        session_id,
+        from_zoom,
+        native_pixels,
+        mutation_lease,
+        Some(target),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn focus_target_with_pixel(
+    state: &Arc<ToolState>,
+    pid: i32,
+    window_id: Option<u32>,
+    x: f64,
+    y: f64,
+    foreground: bool,
+    session: Option<String>,
+    session_id: Option<String>,
+    from_zoom: bool,
+    native_pixels: bool,
+    mutation_lease: Option<&BackgroundMutationLease>,
+    target: Option<&crate::ax::snapshot::RetainedElement>,
+) -> Result<PixelFocusOutcome, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::tool::Tool;
     let mut click_args = focus_click_args(pid, x, y, "background", "focus", native_pixels);
     if let Some(wid) = window_id {
         click_args["window_id"] = serde_json::json!(wid);
         if let Some(lease) = mutation_lease {
-            lease
-                .gate_again(
-                    wid,
+            let (gate_element, gate_action) = match target {
+                Some(element) => (
+                    Some(element.as_ptr()),
+                    cua_driver_core::background_input::BackgroundAction::AxSemantic,
+                ),
+                None => (
                     None,
                     cua_driver_core::background_input::BackgroundAction::WindowPointer,
-                )
-                .await?;
+                ),
+            };
+            lease.gate_again(wid, gate_element, gate_action).await?;
         }
     }
     // The requested field may already hold keyboard focus, for example after
@@ -1001,40 +1123,93 @@ pub(crate) async fn focus_by_pixel(
     // click fallback would be destructive: Chromium's omnibox hit-tests to an
     // enclosing AXGroup that rejects AXFocused, so the fallback click moved
     // the caret and dropped the selection (#4125).
-    if focused_element_holds_point(pid, window_id, x, y, true).await {
-        return Ok(false);
-    }
-    if let Some(ref s) = session {
-        click_args["session"] = serde_json::json!(s);
-    }
-    if let Some(ref s) = session_id {
-        click_args["_session_id"] = serde_json::json!(s);
-    }
-    if from_zoom {
-        click_args["from_zoom"] = serde_json::json!(true);
-    }
-    let click_tool = click::ClickTool::new(state.clone());
-    let click = click_tool.invoke(click_args);
-    let focus = if let Some(lease) = mutation_lease {
-        crate::background_mutation::with_held_lease(lease.pid, click).await
-    } else {
-        click.await
-    };
-    if focus.is_error != Some(true) {
-        // AXFocused is non-destructive: unlike a second real click, it keeps a
-        // Cmd+A selection intact before a follow-up type_text or Cmd+V.
-        // A background focus-click is `effect:"unverifiable"` by construction:
-        // it cannot prove the renderer moved its first responder. Returning on
-        // "it didn't error" therefore skipped the real-click fallback below
-        // whenever the click was a silent no-op — advancing on transport
-        // success alone, which is exactly what the ladder forbids. Confirm the
-        // focus actually moved before claiming this rung worked.
-        if await_pixel_focus(pid, window_id, x, y).await || !foreground {
-            return Ok(true);
+    let already_focused = match target {
+        Some(element) => {
+            element_holds_keyboard_focus(pid, window_id, element, true, foreground).await
         }
-    } else if !foreground {
-        // Keep ClickTool's refusal code, reason, and recovery guidance.
-        return Err(focus);
+        None => focused_element_holds_point(pid, window_id, x, y, true).await,
+    };
+    if already_focused {
+        return Ok(PixelFocusOutcome::AlreadyFocused);
+    }
+
+    if let Some(element) = target {
+        // Suppress any reflexive self-activation during the background AX focus
+        // write so a subsequent foreground activation still records the true
+        // prior frontmost app and restores it afterward (matching
+        // `ClickTool`'s background hit-test focus rung).
+        let prior_front = crate::apps::frontmost_pid();
+        let write_target = element.clone();
+        let ax_written = crate::focus_guard::with_focus_suppressed(
+            Some(pid),
+            prior_front,
+            "focus_by_pixel.AXFocused",
+            || async move {
+                cua_driver_core::desktop_state::spawn_blocking(move || {
+                    let err = unsafe {
+                        crate::ax::bindings::set_bool_attr_true(
+                            write_target.as_ptr() as crate::ax::bindings::AXUIElementRef,
+                            "AXFocused",
+                        )
+                    };
+                    if err == crate::ax::bindings::kAXErrorSuccess {
+                        true
+                    } else {
+                        tracing::warn!("AXSetAttribute(AXFocused) returned {err}");
+                        false
+                    }
+                })
+                .await
+                .unwrap_or(false)
+            },
+        )
+        .await;
+        match decide_ax_focus_followup(ax_written, foreground) {
+            AxFocusFollowup::AwaitConfirmation {
+                escalate_on_timeout,
+            } => {
+                if await_element_focus(pid, window_id, element, foreground).await
+                    || !escalate_on_timeout
+                {
+                    return Ok(PixelFocusOutcome::FocusedAx);
+                }
+            }
+            AxFocusFollowup::DoneBackground => return Ok(PixelFocusOutcome::FocusedAx),
+            AxFocusFollowup::ClickNow => {}
+        }
+    } else {
+        if let Some(ref s) = session {
+            click_args["session"] = serde_json::json!(s);
+        }
+        if let Some(ref s) = session_id {
+            click_args["_session_id"] = serde_json::json!(s);
+        }
+        if from_zoom {
+            click_args["from_zoom"] = serde_json::json!(true);
+        }
+        let click_tool = click::ClickTool::new(state.clone());
+        let click = click_tool.invoke(click_args);
+        let focus = if let Some(lease) = mutation_lease {
+            crate::background_mutation::with_held_lease(lease.pid, click).await
+        } else {
+            click.await
+        };
+        if focus.is_error != Some(true) {
+            // AXFocused is non-destructive: unlike a second real click, it keeps a
+            // Cmd+A selection intact before a follow-up type_text or Cmd+V.
+            // A background focus-click is `effect:"unverifiable"` by construction:
+            // it cannot prove the renderer moved its first responder. Returning on
+            // "it didn't error" therefore skipped the real-click fallback below
+            // whenever the click was a silent no-op — advancing on transport
+            // success alone, which is exactly what the ladder forbids. Confirm the
+            // focus actually moved before claiming this rung worked.
+            if await_pixel_focus(pid, window_id, x, y).await || !foreground {
+                return Ok(PixelFocusOutcome::FocusedAx);
+            }
+        } else if !foreground {
+            // Keep ClickTool's refusal code, reason, and recovery guidance.
+            return Err(focus);
+        }
     }
 
     // Some renderer surfaces do not expose a usable AX focus action. The
@@ -1060,8 +1235,15 @@ pub(crate) async fn focus_by_pixel(
         return Err(focus);
     }
     // Let the renderer register focus before the keystrokes.
-    await_pixel_focus(pid, window_id, x, y).await;
-    Ok(true)
+    match target {
+        Some(element) => {
+            await_element_focus(pid, window_id, element, foreground).await;
+        }
+        None => {
+            await_pixel_focus(pid, window_id, x, y).await;
+        }
+    }
+    Ok(PixelFocusOutcome::Clicked)
 }
 
 /// The ClickTool arguments for one rung of [`focus_by_pixel`]. A point that is
@@ -1398,6 +1580,122 @@ mod pixel_focus_refusal_tests {
 const PX_FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 const PX_FOCUS_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// Wait up to [`PX_FOCUS_SETTLE`] for `target` (or a descendant of it) to
+/// acquire keyboard focus without issuing a coordinate hit-test; whether it did.
+async fn await_element_focus(
+    pid: i32,
+    window_id: Option<u32>,
+    target: &crate::ax::snapshot::RetainedElement,
+    foreground: bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + PX_FOCUS_SETTLE;
+    loop {
+        tokio::time::sleep(PX_FOCUS_POLL).await;
+        if element_holds_keyboard_focus(pid, window_id, target, false, foreground).await {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
+/// Async wrapper around [`element_ptr_holds_keyboard_focus_sync`].
+async fn element_holds_keyboard_focus(
+    pid: i32,
+    window_id: Option<u32>,
+    target: &crate::ax::snapshot::RetainedElement,
+    require_window: bool,
+    foreground: bool,
+) -> bool {
+    let target = target.clone();
+    cua_driver_core::desktop_state::spawn_blocking(move || unsafe {
+        element_ptr_holds_keyboard_focus_sync(
+            pid,
+            window_id,
+            target.as_ptr(),
+            require_window,
+            foreground,
+        )
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Whether `target_ptr` (or a descendant of it) currently holds keyboard focus
+/// for `pid`, without issuing a coordinate hit-test.
+///
+/// With `require_window`, a focused element belonging to another window is
+/// rejected and `target_ptr` itself must belong to `window_id` when its own
+/// `AXFocused` attribute is accepted. In foreground mode (`require_app_focus`),
+/// only the app's `AXFocusedUIElement` counts so a stale or background-only
+/// `AXFocused` attribute on a web node cannot suppress the foreground click
+/// fallback or post-activation re-focus. In background mode, `target_ptr`'s own
+/// `AXFocused == true` is also accepted for WebKit/Tauri views whose
+/// `AXFocusedUIElement` omits the DOM control while inactive.
+///
+/// # Safety
+///
+/// `target_ptr` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
+    pid: i32,
+    window_id: Option<u32>,
+    target_ptr: usize,
+    require_window: bool,
+    require_app_focus: bool,
+) -> bool {
+    use core_foundation::base::{CFRelease, CFTypeRef};
+    let target = target_ptr as crate::ax::bindings::AXUIElementRef;
+    let in_window = |element| match window_id {
+        Some(wid) if require_window => {
+            crate::ax::exact_target::element_window_id(element).is_some_and(|window| window.is(wid))
+        }
+        _ => true,
+    };
+    let focused = crate::ax::bindings::focused_element_of_pid(pid);
+    let (focused_in_other_window, focused_is_target_or_descendant) = match focused {
+        Some(focused) => {
+            let same_window = in_window(focused);
+            let matches =
+                same_window && crate::fast_path_guard::is_self_or_ancestor(focused, target);
+            CFRelease(focused as CFTypeRef);
+            (!same_window, matches)
+        }
+        None => (false, false),
+    };
+    let target_reports_focus = !focused_in_other_window
+        && !focused_is_target_or_descendant
+        && !require_app_focus
+        && in_window(target)
+        && crate::ax::bindings::copy_bool_attr(target, "AXFocused") == Some(true);
+    element_focus_matches(ElementFocusEvidence {
+        focused_in_other_window,
+        focused_is_target_or_descendant,
+        target_reports_focus,
+        require_app_focus,
+    })
+}
+
+/// What the accessibility tree says about keyboard focus on a resolved target element.
+#[derive(Clone, Copy, Debug)]
+struct ElementFocusEvidence {
+    /// The app's `AXFocusedUIElement` belongs to a different window than requested.
+    focused_in_other_window: bool,
+    /// The app's `AXFocusedUIElement` is the target element or a descendant of it.
+    focused_is_target_or_descendant: bool,
+    /// The target element itself belongs to the requested window (when required)
+    /// and reports `AXFocused == true`.
+    target_reports_focus: bool,
+    /// Require the app's `AXFocusedUIElement` rather than `target.AXFocused` alone.
+    require_app_focus: bool,
+}
+
+fn element_focus_matches(evidence: ElementFocusEvidence) -> bool {
+    !evidence.focused_in_other_window
+        && (evidence.focused_is_target_or_descendant
+            || (!evidence.require_app_focus && evidence.target_reports_focus))
+}
+
 /// Wait up to [`PX_FOCUS_SETTLE`] for the focus-click to land on the point;
 /// whether it did.
 async fn await_pixel_focus(pid: i32, window_id: Option<u32>, x: f64, y: f64) -> bool {
@@ -1465,21 +1763,33 @@ async fn focused_element_holds_point(
                 CFRelease(focused as CFTypeRef);
                 return false;
             }
+            let focused_role = crate::ax::bindings::copy_string_attr(focused, "AXRole");
             let hit = crate::ax::bindings::element_at_screen_position(pid, screen_x, screen_y);
             let hit_in_window = hit.is_some_and(in_window);
+            let focused_within_hit = hit_in_window
+                && hit.is_some_and(|hit| crate::fast_path_guard::is_self_or_ancestor(focused, hit));
+            let hit_reports_focus = hit_in_window
+                && hit.is_some_and(|hit| {
+                    crate::ax::bindings::copy_bool_attr(hit, "AXFocused") == Some(true)
+                });
+            let hit_is_web_document = (focused_within_hit || hit_reports_focus)
+                && hit.is_some_and(|hit| {
+                    crate::ax::bindings::copy_string_attr(hit, "AXRole")
+                        .as_deref()
+                        .is_some_and(crate::ax::tree::is_web_content_role)
+                });
             let evidence = PixelFocusEvidence {
                 focused_covers_point: crate::ax::bindings::element_screen_rect(focused)
                     .is_some_and(|rect| point_within_rect(rect, screen_x, screen_y)),
-                focused_within_hit: hit_in_window
-                    && hit.is_some_and(|hit| {
-                        crate::fast_path_guard::is_self_or_ancestor(focused, hit)
-                    }),
-                focused_is_text_input: crate::ax::bindings::copy_string_attr(focused, "AXRole")
-                    .is_some_and(|role| type_text::is_text_input_role(&role)),
-                hit_reports_focus: hit_in_window
-                    && hit.is_some_and(|hit| {
-                        crate::ax::bindings::copy_bool_attr(hit, "AXFocused") == Some(true)
-                    }),
+                focused_within_hit,
+                focused_is_text_input: focused_role
+                    .as_deref()
+                    .is_some_and(type_text::is_text_input_role),
+                focused_is_web_document: focused_role
+                    .as_deref()
+                    .is_some_and(crate::ax::tree::is_web_content_role),
+                hit_reports_focus,
+                hit_is_web_document,
             };
             if let Some(hit) = hit {
                 CFRelease(hit as CFTypeRef);
@@ -1502,8 +1812,17 @@ struct PixelFocusEvidence {
     focused_within_hit: bool,
     /// The focused element has a text input role.
     focused_is_text_input: bool,
+    /// The focused element is a web document root (`AXWebArea` /
+    /// `AXDocumentWeb`), which Chromium reports when `document.activeElement`
+    /// is `body`.
+    focused_is_web_document: bool,
     /// The element hit-tested at the point reports `AXFocused` itself.
     hit_reports_focus: bool,
+    /// The element hit-tested at the point is a web document root
+    /// (`AXWebArea` / `AXDocumentWeb`), e.g. Chromium's `CachingAsyncHitTest`
+    /// returning a cached `AXWebArea` whose bounds cover the viewport after
+    /// `flush_pending_web_updates` hit-tests empty space (#9747).
+    hit_is_web_document: bool,
 }
 
 /// Keyboard focus holds a pixel when the field there has it. A focused element
@@ -1513,10 +1832,18 @@ struct PixelFocusEvidence {
 /// also be the hit-tested element (or inside it), or itself be a text input
 /// (whose hit-test can return one of its own text runs). The hit-tested
 /// element reporting `AXFocused` is enough on its own.
+///
+/// A web document root (`AXWebArea` / `AXDocumentWeb`) never satisfies either
+/// side on its own: when `document.activeElement` is `body`, Chromium reports
+/// `AXWebArea` as both `AXFocusedUIElement` and `AXFocused=true`, and its
+/// `CachingAsyncHitTest` returns that same `AXWebArea` for any point inside the
+/// viewport while `last_hover_bounds_` holds a prior midpoint hit-test (#9747).
 fn focus_holds_pixel(evidence: PixelFocusEvidence) -> bool {
-    evidence.hit_reports_focus
+    (evidence.hit_reports_focus && !evidence.hit_is_web_document)
         || (evidence.focused_covers_point
-            && (evidence.focused_within_hit || evidence.focused_is_text_input))
+            && !evidence.focused_is_web_document
+            && ((evidence.focused_within_hit && !evidence.hit_is_web_document)
+                || evidence.focused_is_text_input))
 }
 
 /// Whether `[x, y, width, height]` (screen coordinates, top-left origin)
@@ -2366,7 +2693,10 @@ mod focus_click_args_tests {
 // binary has no CoreGraphics linkage.
 #[cfg(test)]
 mod pixel_focus_readback_tests {
-    use super::{focus_holds_pixel, point_within_rect, PixelFocusEvidence};
+    use super::{
+        decide_ax_focus_followup, element_focus_matches, focus_holds_pixel, point_within_rect,
+        AxFocusFollowup, ElementFocusEvidence, PixelFocusEvidence, PixelFocusOutcome,
+    };
 
     #[test]
     fn a_focused_container_around_the_point_does_not_hold_it() {
@@ -2377,7 +2707,43 @@ mod pixel_focus_readback_tests {
             focused_covers_point: true,
             focused_within_hit: false,
             focused_is_text_input: false,
+            focused_is_web_document: true,
             hit_reports_focus: false,
+            hit_is_web_document: false,
+        }));
+    }
+
+    #[test]
+    fn a_focused_web_document_and_cached_web_area_hit_do_not_hold_the_point() {
+        // Chromium (#9747): after blur(), AXFocusedUIElement is AXWebArea with
+        // AXFocused=true, and CachingAsyncHitTest returns that same AXWebArea
+        // for any point inside the viewport after flush_pending_web_updates
+        // hit-tests empty page space. That must not short-circuit focusing.
+        assert!(!focus_holds_pixel(PixelFocusEvidence {
+            focused_covers_point: true,
+            focused_within_hit: true,
+            focused_is_text_input: false,
+            focused_is_web_document: true,
+            hit_reports_focus: true,
+            hit_is_web_document: true,
+        }));
+        // Same if the hit-test stops at an ancestor of AXWebArea (e.g. AXScrollArea).
+        assert!(!focus_holds_pixel(PixelFocusEvidence {
+            focused_covers_point: true,
+            focused_within_hit: true,
+            focused_is_text_input: false,
+            focused_is_web_document: true,
+            hit_reports_focus: false,
+            hit_is_web_document: false,
+        }));
+        // A coarse AXWebArea hit must not vouch for an enclosing non-text AXGroup either.
+        assert!(!focus_holds_pixel(PixelFocusEvidence {
+            focused_covers_point: true,
+            focused_within_hit: true,
+            focused_is_text_input: false,
+            focused_is_web_document: false,
+            hit_reports_focus: false,
+            hit_is_web_document: true,
         }));
     }
 
@@ -2387,7 +2753,9 @@ mod pixel_focus_readback_tests {
             focused_covers_point: true,
             focused_within_hit: true,
             focused_is_text_input: true,
+            focused_is_web_document: false,
             hit_reports_focus: false,
+            hit_is_web_document: false,
         };
         assert!(focus_holds_pixel(field));
         // Chromium's omnibox: the hit-test returns an enclosing group.
@@ -2400,13 +2768,21 @@ mod pixel_focus_readback_tests {
             focused_within_hit: false,
             ..field
         }));
+        // An already-focused web text input (e.g. right after Cmd+A) still
+        // preserves its selection even if Chromium's cached hit-test returns AXWebArea.
+        assert!(focus_holds_pixel(PixelFocusEvidence {
+            hit_is_web_document: true,
+            ..field
+        }));
         // Background web content (Tauri): AXFocusedUIElement does not name
         // the DOM control, but the control reports AXFocused.
         assert!(focus_holds_pixel(PixelFocusEvidence {
             focused_covers_point: false,
             focused_within_hit: false,
             focused_is_text_input: false,
+            focused_is_web_document: true,
             hit_reports_focus: true,
+            hit_is_web_document: false,
         }));
     }
 
@@ -2417,8 +2793,78 @@ mod pixel_focus_readback_tests {
             focused_covers_point: false,
             focused_within_hit: false,
             focused_is_text_input: true,
+            focused_is_web_document: false,
             hit_reports_focus: false,
+            hit_is_web_document: false,
         }));
+    }
+
+    #[test]
+    fn element_focus_matches_requires_exact_target_and_window() {
+        // Matching AXFocusedUIElement in the same window counts in both modes.
+        for require_app_focus in [false, true] {
+            assert!(element_focus_matches(ElementFocusEvidence {
+                focused_in_other_window: false,
+                focused_is_target_or_descendant: true,
+                target_reports_focus: false,
+                require_app_focus,
+            }));
+            // Focus on an enclosing AXWebArea or sibling never matches.
+            assert!(!element_focus_matches(ElementFocusEvidence {
+                focused_in_other_window: false,
+                focused_is_target_or_descendant: false,
+                target_reports_focus: false,
+                require_app_focus,
+            }));
+            // Focus in a sibling window is rejected even if target reports AXFocused.
+            assert!(!element_focus_matches(ElementFocusEvidence {
+                focused_in_other_window: true,
+                focused_is_target_or_descendant: false,
+                target_reports_focus: true,
+                require_app_focus,
+            }));
+        }
+        // Background mode accepts target.AXFocused when AXFocusedUIElement omits
+        // the DOM control (WebKit/Tauri); foreground mode requires AXFocusedUIElement.
+        assert!(element_focus_matches(ElementFocusEvidence {
+            focused_in_other_window: false,
+            focused_is_target_or_descendant: false,
+            target_reports_focus: true,
+            require_app_focus: false,
+        }));
+        assert!(!element_focus_matches(ElementFocusEvidence {
+            focused_in_other_window: false,
+            focused_is_target_or_descendant: false,
+            target_reports_focus: true,
+            require_app_focus: true,
+        }));
+    }
+
+    #[test]
+    fn ax_focus_followup_escalates_in_foreground_and_stops_in_background() {
+        assert_eq!(
+            decide_ax_focus_followup(true, true),
+            AxFocusFollowup::AwaitConfirmation {
+                escalate_on_timeout: true,
+            }
+        );
+        assert_eq!(
+            decide_ax_focus_followup(true, false),
+            AxFocusFollowup::AwaitConfirmation {
+                escalate_on_timeout: false,
+            }
+        );
+        assert_eq!(
+            decide_ax_focus_followup(false, true),
+            AxFocusFollowup::ClickNow
+        );
+        assert_eq!(
+            decide_ax_focus_followup(false, false),
+            AxFocusFollowup::DoneBackground
+        );
+        assert!(!PixelFocusOutcome::AlreadyFocused.acted());
+        assert!(PixelFocusOutcome::FocusedAx.acted());
+        assert!(PixelFocusOutcome::Clicked.acted());
     }
 
     #[test]

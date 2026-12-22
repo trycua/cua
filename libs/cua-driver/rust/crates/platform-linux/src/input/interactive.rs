@@ -223,7 +223,7 @@ impl InteractiveInputSession {
         match event {
             InteractiveInputEvent::TextCommit { text } => {
                 if self.is_foreground() {
-                    x::type_xtest(&state.conn, state.root, &state.keymap, text)
+                    x::type_xtest(&state.conn, text)
                 } else {
                     super::send_type_text(u64::from(self.window()?), text).map_err(x::failed)
                 }

@@ -139,22 +139,6 @@ impl InteractiveInputSession {
     /// state verification.
     pub fn dispatch(&self, batch: InteractiveInputBatch) -> Result<InteractiveInputReceipt> {
         validate_batch(&batch)?;
-        // Check the whole batch before enqueueing any pointer or key events.
-        // Release-only batches must still be able to unwind held keys.
-        if batch.events.iter().any(|event| {
-            matches!(
-                event,
-                InteractiveInputEvent::TextCommit { .. }
-                    | InteractiveInputEvent::Key {
-                        state: KeyState::Down,
-                        ..
-                    }
-            )
-        }) {
-            super::diagnostics::check_keystrokes().map_err(|error| {
-                InteractiveInputError::Native(format!("{}: {error}", error.code()))
-            })?;
-        }
         let (reply, receipt) = mpsc::channel();
         let item = WorkItem { batch, reply };
         let sender = self.sender.as_ref().ok_or(InteractiveInputError::Closed)?;

@@ -700,17 +700,13 @@ fn set_remote_debugging(
                             let center_y = y
                                 .checked_add(i32::try_from(height / 2)?)
                                 .ok_or_else(|| anyhow::anyhow!("checkbox center y overflowed"))?;
-                            // AT-SPI screen bounds are layout coordinates, as in
-                            // browser_consent_ui's click_focused path, not
-                            // desktop-frame points, so no frame conversion applies.
+                            // AT-SPI screen bounds are logical. The desktop route
+                            // consumes a point relative to the visible frame.
+                            let layout = crate::layout::LayoutSnapshot::current()?;
+                            let at = layout.frame.from_layout(center_x, center_y);
+                            layout.input_layout(at.0, at.1)?;
                             crate::security_prompt::refuse_active_prompt()?;
-                            crate::routes::routes().click_desktop(
-                                &crate::wayland::DesktopInputSpace::default(),
-                                (center_x, center_y),
-                                1,
-                                1,
-                                &[],
-                            )?;
+                            crate::routes::routes().click_desktop(&layout, at, 1, 1, &[])?;
                             Ok(true)
                         },
                     );

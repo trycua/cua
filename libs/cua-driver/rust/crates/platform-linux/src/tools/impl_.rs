@@ -85,26 +85,11 @@ pub(crate) fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidat
 fn desktop_point_window_resolver() -> cua_driver_core::window_target::DesktopPointWindowResolver {
     Arc::new(move |pid, x, y| {
         let pid = u32::try_from(pid).ok()?;
-        // Window geometry is in layout coordinates; on Hyprland the desktop
-        // frame starts at the top-left powered output, not the layout origin.
-        let (x, y) = if crate::session::is_wayland()
-            && crate::session::native_is(crate::session::Compositor::Hyprland)
-        {
-            let frame = crate::wayland::hyprland::desktop_frame().ok()?;
-            (x + f64::from(frame.x), y + f64::from(frame.y))
-        } else if crate::session::is_wayland()
-            && crate::session::native_is(crate::session::Compositor::Niri)
-        {
-            let frame = crate::wayland::niri::desktop_snapshot().ok()?.frame;
-            (x + f64::from(frame.x), y + f64::from(frame.y))
-        } else if crate::session::is_wayland()
-            && crate::session::native_is(crate::session::Compositor::Umbriel)
-        {
-            let frame = crate::wayland::umbriel_ipc::desktop_snapshot().ok()?.frame;
-            (x + f64::from(frame.x), y + f64::from(frame.y))
-        } else {
-            (x, y)
-        };
+        let layout = crate::layout::LayoutSnapshot::current().ok()?;
+        let (lx, ly) = layout
+            .input_layout(x.round() as i32, y.round() as i32)
+            .ok()?;
+        let (x, y) = (f64::from(lx), f64::from(ly));
         topmost_window_at(&crate::wayland::list_windows_dispatch(Some(pid)), pid, x, y)
     })
 }
@@ -855,16 +840,9 @@ pub(crate) fn resolve_element_local_coords(
         ));
     }
 
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    use x11rb::rust_connection::RustConnection;
-    let (conn, screen_num) = RustConnection::connect(None)?;
-    let root = conn.setup().roots[screen_num].root;
-    let reply = conn
-        .translate_coordinates(xid as u32, root, 0, 0)?
-        .reply()?;
-    let local_x = screen_cx - reply.dst_x as f64;
-    let local_y = screen_cy - reply.dst_y as f64;
+    let (ox, oy, _, _) = crate::x11::XWindow::target(xid)?.geometry()?;
+    let local_x = screen_cx - f64::from(ox);
+    let local_y = screen_cy - f64::from(oy);
     Ok((xid, local_x, local_y))
 }
 
@@ -1067,35 +1045,16 @@ pub(crate) fn stale_observed_element(
         })
 }
 
-pub(crate) fn window_local_to_screen(xid: u64, x: f64, y: f64) -> anyhow::Result<(f64, f64)> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    use x11rb::rust_connection::RustConnection;
-
-    let (conn, screen_num) = RustConnection::connect(None)?;
-    let root = conn.setup().roots[screen_num].root;
-    let reply = conn
-        .translate_coordinates(xid as u32, root, 0, 0)?
-        .reply()?;
-    Ok((reply.dst_x as f64 + x, reply.dst_y as f64 + y))
-}
+pub(crate) use crate::layout::space::{
+    desktop_to_local as desktop_to_window_local, local_to_screen as window_local_to_screen,
+    window_center as window_screen_center,
+};
 
 /// Either `coordinate_frame:"desktop"` or `scope:"desktop"` marks `x,y` as
 /// desktop (screen) pixels; both are translated exactly once by the caller.
 pub(crate) fn desktop_frame_requested(args: &Value) -> bool {
     coordinate_frame_is_desktop(args)
         || args.get("scope").and_then(Value::as_str) == Some("desktop")
-}
-
-/// Convert desktop (screen) coordinates to `xid`'s window-local frame so the
-/// rest of the pointer pipeline (which is window-local by contract) is reused.
-pub(crate) fn desktop_to_window_local(xid: u64, x: f64, y: f64) -> anyhow::Result<(f64, f64)> {
-    // A niri window id is no X11 window: never ask XWayland about it.
-    if crate::session::is_wayland() && crate::session::native_is(crate::session::Compositor::Niri) {
-        return Err(crate::wayland::niri::desktop_frame_window_refusal(xid));
-    }
-    let (ox, oy) = window_local_to_screen(xid, 0.0, 0.0)?;
-    Ok((x - ox, y - oy))
 }
 
 /// A failed desktop-to-window mapping; a coded refusal keeps its structure.
@@ -2862,26 +2821,6 @@ pub(crate) fn chromium_background_must_refuse(
     chromium: bool,
 ) -> bool {
     chromium && !foreground && !focus_free_inject_mode
-}
-
-/// Screen-absolute center of a window (top-left from translate_coordinates plus
-/// half its geometry). Used to position the no-focus-steal scroll over the
-/// window's content. Blocking — call inside spawn_blocking.
-pub(crate) fn window_screen_center(xid: u64) -> anyhow::Result<(i32, i32)> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::ConnectionExt as _;
-    use x11rb::rust_connection::RustConnection;
-
-    let (conn, screen_num) = RustConnection::connect(None)?;
-    let root = conn.setup().roots[screen_num].root;
-    let geom = conn.get_geometry(xid as u32)?.reply()?;
-    let trans = conn
-        .translate_coordinates(xid as u32, root, 0, 0)?
-        .reply()?;
-    Ok((
-        trans.dst_x as i32 + geom.width as i32 / 2,
-        trans.dst_y as i32 + geom.height as i32 / 2,
-    ))
 }
 
 /// How a background pointer action was delivered on X11, with the cheap
@@ -4653,16 +4592,13 @@ async fn overlay_glide_to_target_for(cursor_id: &str, sx: f64, sy: f64, target: 
 /// The compositor snapshot a desktop-scope action is addressed in. One
 /// snapshot converts the action's points, places the overlay and sizes the
 /// virtual pointer, so they cannot disagree about the monitor layout.
-pub(crate) async fn desktop_input_space() -> anyhow::Result<crate::wayland::DesktopInputSpace> {
+pub(crate) async fn desktop_input_space() -> anyhow::Result<crate::layout::LayoutSnapshot> {
     tokio::task::spawn_blocking(|| {
         crate::interaction::admit_lock(
             crate::interaction::policy::Scope::DesktopInput,
             crate::interaction::facts::Fact::Unknown("desktop input addresses no window".into()),
         )?;
-        if !crate::session::is_wayland() {
-            return Ok(crate::wayland::DesktopInputSpace::default());
-        }
-        crate::wayland::DesktopInputSpace::current()
+        crate::layout::LayoutSnapshot::current()
     })
     .await
     .map_err(|error| anyhow::anyhow!("task error: {error}"))?
@@ -5300,35 +5236,6 @@ pub(crate) fn values_agree(wanted: &str, observed: &str) -> bool {
         (Ok(a), Ok(b)) => (a - b).abs() <= 1e-6 * a.abs().max(1.0),
         _ => false,
     }
-}
-
-/// Read the true X11 root-window size in pixels: (width, height).
-/// Shared by `get_screen_size` and `get_desktop_state`.
-pub(crate) fn x11_screen_size() -> anyhow::Result<(u32, u32)> {
-    use x11rb::connection::Connection;
-    use x11rb::rust_connection::RustConnection;
-    let (conn, screen_num) = RustConnection::connect(None)
-        .map_err(|e| anyhow::anyhow!("{e}{}", crate::no_display_hint()))?;
-    let setup = conn.setup();
-    let screen = &setup.roots[screen_num];
-    let w = screen.width_in_pixels as u32;
-    let h = screen.height_in_pixels as u32;
-    // WSLg / headless XWayland quirk: the X server connects but the
-    // root screen advertises a 0-px geometry until a real output is
-    // attached. Returning {width:0,height:0} here would propagate a
-    // success with zero dimensions to the client, which then either
-    // divides by zero when scaling or feeds the value into `int(...)`
-    // after the missing key collapses to None. Fail loudly with an
-    // actionable, typed error instead (never emit a 0/null where the
-    // client expects a usable int). See issue #2005.
-    if w == 0 || h == 0 {
-        anyhow::bail!(
-            "X11 connected but reports a 0x0 root screen — no usable \
-             display geometry.{}",
-            crate::no_display_hint()
-        );
-    }
-    Ok((w, h))
 }
 
 /// Put the desktop image in the exact coordinate frame consumed by desktop

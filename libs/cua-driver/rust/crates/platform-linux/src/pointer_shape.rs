@@ -150,8 +150,8 @@ impl LinuxPointerShape {
                 let Some(geom) = conn.get_geometry(xid).ok().and_then(|c| c.reply().ok()) else {
                     continue;
                 };
-                let Some(origin) = conn
-                    .translate_coordinates(xid, root, 0, 0)
+                let Some(origin) = crate::x11::XWindow::server(xid)
+                    .translate(conn, crate::x11::XWindow::server(root), 0, 0)
                     .ok()
                     .and_then(|c| c.reply().ok())
                 else {

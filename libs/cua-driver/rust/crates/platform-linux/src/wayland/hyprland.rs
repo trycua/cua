@@ -22,7 +22,9 @@ const QUERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
 const QUERY_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 const QUERY_MAX_ATTEMPTS: usize = 2;
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
-const MAX_LOGICAL_PIXELS: u64 = 64 * 1024 * 1024;
+use crate::layout::{
+    bounding_box, valid_dimensions, DesktopFrame, FrameOutput, LayoutSnapshot, Output, Provider,
+};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Workspace {
@@ -142,67 +144,6 @@ impl DisplayMonitor {
             bail!("invalid Hyprland logical display dimensions");
         }
         Ok((logical_width, logical_height))
-    }
-}
-
-/// One output's logical rectangle in Hyprland layout coordinates.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FrameOutput {
-    pub name: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-
-/// The desktop action frame: the bounding box of every powered output
-/// (enabled and not in DPMS standby), in logical Hyprland layout coordinates.
-/// Desktop-scope screenshots, sizes and actions all use this frame, with
-/// frame pixel (0, 0) at layout point (`x`, `y`). It is re-derived from the
-/// compositor on every call, so monitors turned on or off take effect
-/// immediately.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DesktopFrame {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    /// Output scale reported with the frame: the largest scale among its
-    /// outputs, so a single output reports its own scale.
-    pub scale: f64,
-    pub outputs: Vec<FrameOutput>,
-}
-
-impl DesktopFrame {
-    pub fn to_layout(&self, x: i32, y: i32) -> (i32, i32) {
-        (self.x.saturating_add(x), self.y.saturating_add(y))
-    }
-
-    pub fn from_layout(&self, x: i32, y: i32) -> (i32, i32) {
-        (x.saturating_sub(self.x), y.saturating_sub(self.y))
-    }
-
-    /// Whether a layout point lies on one of the frame's outputs. With
-    /// several outputs the frame's bounding box can include gaps and outputs
-    /// in standby, where the compositor would move the pointer to some other
-    /// output edge instead of the point the caller saw.
-    pub fn output_contains_layout(&self, x: i32, y: i32) -> bool {
-        self.outputs.iter().any(|o| {
-            let (x, y) = (i64::from(x), i64::from(y));
-            x >= i64::from(o.x)
-                && y >= i64::from(o.y)
-                && x < i64::from(o.x) + i64::from(o.width)
-                && y < i64::from(o.y) + i64::from(o.height)
-        })
-    }
-
-    /// Move window geometry from layout coordinates into this frame, so it
-    /// shares an origin with a screenshot of the frame. A window with no
-    /// geometry (the compositor did not report one) has nothing to move.
-    pub fn rebase_windows(&self, windows: &mut [crate::x11::WindowInfo]) {
-        for window in windows.iter_mut().filter(|w| w.width > 0 && w.height > 0) {
-            (window.x, window.y) = self.from_layout(window.x, window.y);
-        }
     }
 }
 
@@ -428,10 +369,6 @@ fn windows_from_clients(clients: Vec<Client>, active: &HashSet<i64>) -> Result<V
     Ok(windows)
 }
 
-fn valid_dimensions(width: u32, height: u32) -> bool {
-    width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_LOGICAL_PIXELS
-}
-
 /// Content-free logical geometry of the desktop frame (see [`DesktopFrame`])
 /// plus its output scale. A single output's frame is its mode divided by its
 /// scale, rounded as Hyprland rounds its logical monitor size. Desktop
@@ -448,65 +385,29 @@ fn screen_size_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<(u32, u32,
     Ok((frame.width, frame.height, frame.scale))
 }
 
-/// The desktop frame and every monitor in the layout with its power state
-/// and scale, both from one compositor snapshot so the size and the monitor
-/// list always describe the same layout. Sizes and positions are
-/// desktop-frame (logical) pixels; positions are `None` for monitors outside
-/// the frame (standby). Mirrors are omitted: they repeat another output.
-pub fn screen_report() -> Result<(DesktopFrame, serde_json::Value)> {
-    screen_report_from_monitors(query("j/monitors")?)
-}
-
-fn screen_report_from_monitors(
-    monitors: Vec<DisplayMonitor>,
-) -> Result<(DesktopFrame, serde_json::Value)> {
-    let frame = desktop_frame_from_monitors(monitors.clone())?;
-    let report = monitor_report_for(&monitors, &frame);
-    Ok((frame, report))
-}
-
-fn monitor_report_for(monitors: &[DisplayMonitor], frame: &DesktopFrame) -> serde_json::Value {
-    serde_json::Value::Array(
-        monitors
-            .iter()
-            .filter(|m| m.in_layout())
-            .map(|m| {
-                let size = m.logical_size().ok();
-                let (fx, fy) = frame.from_layout(m.x, m.y);
-                let in_frame = frame.outputs.iter().any(|o| o.name == m.name);
-                serde_json::json!({
-                    "name": m.name,
-                    "width": size.map(|(width, _)| width),
-                    "height": size.map(|(_, height)| height),
-                    "scale": m.scale,
-                    "powered": m.powered(),
-                    "frame_x": in_frame.then_some(fx),
-                    "frame_y": in_frame.then_some(fy),
-                })
-            })
-            .collect(),
-    )
-}
-
-/// One compositor snapshot of everything a desktop-scope action needs: the
-/// desktop frame (screenshot coordinates) and the virtual-pointer layout.
-/// `pointer` is `None` when the layout is a single output the pointer layout
-/// cannot qualify; the virtual pointer then keeps that output's own mode.
-#[derive(Clone, Debug)]
-pub struct DesktopSnapshot {
-    pub frame: DesktopFrame,
-    pub pointer: Option<(i32, i32, u32, u32)>,
-}
-
-pub fn desktop_snapshot() -> Result<DesktopSnapshot> {
+pub(crate) fn layout() -> Result<LayoutSnapshot> {
     desktop_snapshot_from_monitors(query("j/monitors")?)
 }
 
-fn desktop_snapshot_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<DesktopSnapshot> {
-    Ok(DesktopSnapshot {
-        frame: desktop_frame_from_monitors(monitors.clone())?,
-        pointer: pointer_space_from_monitors(monitors)?,
-    })
+fn desktop_snapshot_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<LayoutSnapshot> {
+    let frame = desktop_frame_from_monitors(monitors.clone())?;
+    let outputs = monitors
+        .iter()
+        .filter(|m| m.in_layout())
+        .map(|m| {
+            Ok(Output {
+                rect: frame_output(m)?,
+                mode: (m.width, m.height),
+                scale: m.scale,
+                transform: m.transform,
+                powered: m.powered(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut snapshot = LayoutSnapshot::new(Provider::Hyprland, frame, outputs)?;
+    snapshot.composite = monitors.len() > 1;
+    snapshot.pointer = pointer_space_from_monitors(monitors)?;
+    Ok(snapshot)
 }
 
 /// Current desktop frame spanning every powered output.
@@ -562,36 +463,6 @@ fn frame_output(monitor: &DisplayMonitor) -> Result<FrameOutput> {
         width,
         height,
     })
-}
-
-/// Bounding box of logical output rectangles, in layout coordinates.
-pub(super) fn bounding_box(outputs: &[FrameOutput]) -> Result<(i32, i32, u32, u32)> {
-    let min_x = outputs
-        .iter()
-        .map(|o| i64::from(o.x))
-        .min()
-        .context("no outputs")?;
-    let min_y = outputs
-        .iter()
-        .map(|o| i64::from(o.y))
-        .min()
-        .context("no outputs")?;
-    let max_x = outputs
-        .iter()
-        .map(|o| i64::from(o.x) + i64::from(o.width))
-        .max()
-        .context("no outputs")?;
-    let max_y = outputs
-        .iter()
-        .map(|o| i64::from(o.y) + i64::from(o.height))
-        .max()
-        .context("no outputs")?;
-    let width = u32::try_from(max_x - min_x)?;
-    let height = u32::try_from(max_y - min_y)?;
-    if !valid_dimensions(width, height) {
-        bail!("invalid display dimensions: {width}x{height}");
-    }
-    Ok((i32::try_from(min_x)?, i32::try_from(min_y)?, width, height))
 }
 
 /// Hyprland maps absolute virtual-pointer motion across the bounding box of
@@ -668,26 +539,6 @@ pub fn composite_desktop_capture() -> Option<Result<Vec<u8>>> {
     Some(desktop_frame_from_monitors(monitors).and_then(|frame| compose_desktop_capture(&frame)))
 }
 
-/// The desktop frame and whether capturing it needs per-output composition
-/// (more than one monitor in the layout), read from one compositor snapshot.
-pub struct DesktopCapturePlan {
-    pub frame: DesktopFrame,
-    pub composite: bool,
-}
-
-pub fn desktop_capture_plan() -> Result<DesktopCapturePlan> {
-    desktop_capture_plan_from_monitors(query("j/monitors")?)
-}
-
-fn desktop_capture_plan_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<DesktopCapturePlan> {
-    let composite = monitors.len() > 1;
-    Ok(DesktopCapturePlan {
-        frame: desktop_frame_from_monitors(monitors)?,
-        composite,
-    })
-}
-
-/// Compose `frame` from per-output captures (see [`composite_desktop_capture`]).
 pub fn compose_desktop_capture(frame: &DesktopFrame) -> Result<Vec<u8>> {
     let canvas = compose_frame(frame, |output| {
         let png = capture_output_png(&output.name)?;
@@ -1736,12 +1587,14 @@ mod tests {
     fn screen_report_describes_the_same_snapshot_as_its_frame() {
         let mut off = monitor_at("C", 1920, 0);
         off.dpms_status = false;
-        let (frame, report) = screen_report_from_monitors(vec![
+        let snapshot = desktop_snapshot_from_monitors(vec![
             monitor_at("A", -1920, 0),
             monitor_at("B", 0, 0),
             off,
         ])
         .unwrap();
+        let frame = &snapshot.frame;
+        let report = snapshot.monitors();
         assert_eq!((frame.x, frame.width, frame.height), (-1920, 3840, 1080));
         let report = report.as_array().unwrap();
         assert_eq!(report.len(), 3);
@@ -1756,7 +1609,7 @@ mod tests {
             ),
             (Some(false), None)
         );
-        assert!(screen_report_from_monitors(vec![]).is_err());
+        assert!(desktop_snapshot_from_monitors(vec![]).is_err());
     }
 
     #[test]
@@ -1790,14 +1643,13 @@ mod tests {
 
     #[test]
     fn capture_plan_composes_every_layout_with_more_than_one_monitor() {
-        let plan = desktop_capture_plan_from_monitors(vec![monitor_at("A", 0, 0)]).unwrap();
+        let plan = desktop_snapshot_from_monitors(vec![monitor_at("A", 0, 0)]).unwrap();
         assert!(!plan.composite);
         // A second monitor, even in standby, means the generic capture (which
         // copies one output) cannot be trusted to be the frame.
         let mut standby = monitor_at("B", 1920, 0);
         standby.dpms_status = false;
-        let plan =
-            desktop_capture_plan_from_monitors(vec![monitor_at("A", 0, 0), standby]).unwrap();
+        let plan = desktop_snapshot_from_monitors(vec![monitor_at("A", 0, 0), standby]).unwrap();
         assert!(plan.composite);
         assert_eq!((plan.frame.width, plan.frame.outputs.len()), (1920, 1));
     }

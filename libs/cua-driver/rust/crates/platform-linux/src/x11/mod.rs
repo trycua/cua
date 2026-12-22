@@ -9,7 +9,9 @@
 //! extension when the server can prove it is a local client (see
 //! [`crate::x11_client_pid`]); otherwise its `pid` stays `None`.
 
+mod geometry;
 use anyhow::Result;
+pub(crate) use geometry::XWindow;
 use x11rb::connection::Connection;
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xproto::*;
@@ -199,7 +201,7 @@ pub(crate) fn list_windows_on(
         // the class to avoid a round trip per field on every live check.
         let attributes = conn.get_window_attributes(xid)?;
         let geometry = conn.get_geometry(xid)?;
-        let translated = conn.translate_coordinates(xid, root, 0, 0)?;
+        let translated = XWindow::server(xid).translate(conn, XWindow::server(root), 0, 0)?;
         let app_name = get_window_class(conn, xid)
             .map(|(instance, class)| if class.is_empty() { instance } else { class })
             .unwrap_or_default();
@@ -664,8 +666,8 @@ pub fn window_info(xid: u64) -> Option<WindowInfo> {
     let root = conn.setup().roots[screen_num].root;
     let attributes = conn.get_window_attributes(window).ok()?.reply().ok()?;
     let geom = conn.get_geometry(window).ok()?.reply().ok()?;
-    let trans = conn
-        .translate_coordinates(window, root, 0, 0)
+    let trans = XWindow::server(window)
+        .translate(&conn, XWindow::server(root), 0, 0)
         .ok()?
         .reply()
         .ok()?;

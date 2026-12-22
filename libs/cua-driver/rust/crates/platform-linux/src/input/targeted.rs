@@ -309,8 +309,8 @@ pub(crate) fn window_at(conn: &RustConnection, root: Window, x: i32, y: i32) -> 
         }) {
             continue;
         }
-        let (wx, wy) = conn
-            .translate_coordinates(xid, root, 0, 0)
+        let (wx, wy) = crate::x11::XWindow::server(xid)
+            .translate(conn, crate::x11::XWindow::server(root), 0, 0)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .map(|reply| (i32::from(reply.dst_x), i32::from(reply.dst_y)))
@@ -392,8 +392,13 @@ fn to_local(
     x: i32,
     y: i32,
 ) -> Result<(i32, i32), TargetedInputError> {
-    let reply = conn
-        .translate_coordinates(root, window, x as i16, y as i16)
+    let reply = crate::x11::XWindow::server(root)
+        .translate(
+            conn,
+            crate::x11::XWindow::server(window),
+            x.try_into().map_err(failed)?,
+            y.try_into().map_err(failed)?,
+        )
         .map_err(failed)?
         .reply()
         .map_err(|_| gone())?;

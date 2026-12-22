@@ -239,7 +239,7 @@ pub(crate) trait LinuxPointer {
     /// callers refuse modified clicks on native Wayland first.
     fn click_desktop(
         &self,
-        space: &crate::wayland::DesktopInputSpace,
+        space: &crate::layout::LayoutSnapshot,
         at: (i32, i32),
         count: usize,
         button: u8,
@@ -248,7 +248,7 @@ pub(crate) trait LinuxPointer {
     /// Wayland sends `ticks` wheel ticks, X11 `amount` wheel buttons.
     fn scroll_desktop(
         &self,
-        space: &crate::wayland::DesktopInputSpace,
+        space: &crate::layout::LayoutSnapshot,
         at: (i32, i32),
         direction: &str,
         ticks: u32,
@@ -256,12 +256,12 @@ pub(crate) trait LinuxPointer {
     ) -> anyhow::Result<()>;
     fn drag_desktop(
         &self,
-        space: &crate::wayland::DesktopInputSpace,
+        space: &crate::layout::LayoutSnapshot,
         drag: DesktopDrag<'_>,
     ) -> anyhow::Result<()>;
     fn move_cursor_desktop(
         &self,
-        space: &crate::wayland::DesktopInputSpace,
+        space: &crate::layout::LayoutSnapshot,
         at: (i32, i32),
     ) -> anyhow::Result<cua_driver_core::action_record::ActionTransport>;
 }
@@ -398,7 +398,7 @@ impl LinuxKeyboard for LinuxRoutes {
 impl LinuxPointer for LinuxRoutes {
     fn click_desktop(
         &self,
-        space: &crate::wayland::DesktopInputSpace,
+        space: &crate::layout::LayoutSnapshot,
         at: (i32, i32),
         count: usize,
         button: u8,
@@ -411,7 +411,7 @@ impl LinuxPointer for LinuxRoutes {
 
     fn scroll_desktop(
         &self,
-        space: &crate::wayland::DesktopInputSpace,
+        space: &crate::layout::LayoutSnapshot,
         at: (i32, i32),
         direction: &str,
         ticks: u32,
@@ -424,7 +424,7 @@ impl LinuxPointer for LinuxRoutes {
 
     fn drag_desktop(
         &self,
-        space: &crate::wayland::DesktopInputSpace,
+        space: &crate::layout::LayoutSnapshot,
         drag: DesktopDrag<'_>,
     ) -> anyhow::Result<()> {
         first_route("desktop pointer", &self.desktop_pointer, |route| {
@@ -434,7 +434,7 @@ impl LinuxPointer for LinuxRoutes {
 
     fn move_cursor_desktop(
         &self,
-        space: &crate::wayland::DesktopInputSpace,
+        space: &crate::layout::LayoutSnapshot,
         at: (i32, i32),
     ) -> anyhow::Result<cua_driver_core::action_record::ActionTransport> {
         first_route("desktop pointer", &self.desktop_pointer, |route| {

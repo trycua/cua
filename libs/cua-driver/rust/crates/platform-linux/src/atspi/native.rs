@@ -4881,24 +4881,8 @@ async fn entry_find_window_xid(pid: u32) -> Option<u64> {
 
 /// Translate screen coordinates to window-local coordinates.
 fn screen_to_window_coords(xid: u64, screen_x: i32, screen_y: i32) -> Option<(i32, i32)> {
-    use x11rb::protocol::xproto::*;
-    use x11rb::rust_connection::RustConnection;
-
-    let (conn, _) = RustConnection::connect(None).ok()?;
-    let window = u32::try_from(xid).ok()?;
-
-    // Get window geometry to find its screen position.
-    let geom = conn.get_geometry(window).ok()?.reply().ok()?;
-
-    // Translate to root coordinates (screen coords of window's origin).
-    let trans = conn
-        .translate_coordinates(window, geom.root, 0, 0)
-        .ok()?
-        .reply()
-        .ok()?;
-
-    // Window-local = screen - window_origin.
-    Some((screen_x - trans.dst_x as i32, screen_y - trans.dst_y as i32))
+    let (x, y) = x11_window_origin(xid)?;
+    Some((screen_x.checked_sub(x)?, screen_y.checked_sub(y)?))
 }
 
 /// Activation verbs an AT-SPI action name may carry. Compared against the
@@ -9451,23 +9435,8 @@ pub(crate) fn x11_window_origin(xid: u64) -> Option<(i32, i32)> {
 }
 
 pub(crate) fn x11_window_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
-    use x11rb::protocol::xproto::*;
-    use x11rb::rust_connection::RustConnection;
-
-    let window = u32::try_from(xid).ok()?;
-    let (conn, _) = RustConnection::connect(None).ok()?;
-    let geom = conn.get_geometry(window).ok()?.reply().ok()?;
-    let trans = conn
-        .translate_coordinates(window, geom.root, 0, 0)
-        .ok()?
-        .reply()
-        .ok()?;
-    Some((
-        trans.dst_x as i32,
-        trans.dst_y as i32,
-        i32::from(geom.width),
-        i32::from(geom.height),
-    ))
+    let (x, y, width, height) = crate::x11::XWindow::target(xid).ok()?.geometry().ok()?;
+    Some((x, y, width.try_into().ok()?, height.try_into().ok()?))
 }
 
 fn x11_top_level_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {

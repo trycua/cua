@@ -97,21 +97,38 @@ pub fn pointer_space() -> Result<(i32, i32, u32, u32)> {
     pointer_space_of(&ipc().query(Request::Outputs)?)
 }
 
-/// The desktop frame (the single output's logical rectangle) and the pointer
-/// layout, from one snapshot.
-pub fn desktop_snapshot() -> Result<super::hyprland::DesktopSnapshot> {
+pub(crate) fn layout() -> Result<crate::layout::LayoutSnapshot> {
     desktop_snapshot_in(&ipc().scene()?)
 }
 
-fn desktop_snapshot_in(scene: &Scene) -> Result<super::hyprland::DesktopSnapshot> {
-    Ok(super::hyprland::DesktopSnapshot {
-        frame: screen_frame_in(scene)?,
-        pointer: Some(scene.pointer_space()?),
-    })
+fn desktop_snapshot_in(scene: &Scene) -> Result<crate::layout::LayoutSnapshot> {
+    use crate::layout::{LayoutSnapshot, Output, Provider};
+    let frame = screen_frame_in(scene)?;
+    let outputs = scene
+        .laid_out()
+        .into_iter()
+        .map(|(output, logical)| {
+            let mode = output
+                .current_mode
+                .and_then(|index| output.modes.get(index))
+                .context("niri output has no active mode")?;
+            Ok(Output {
+                rect: frame_output(output, logical),
+                mode: (mode.width, mode.height),
+                scale: logical.scale,
+                transform: transform_code(&logical.transform)?,
+                powered: true,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut snapshot = LayoutSnapshot::new(Provider::Niri, frame, outputs)?;
+    snapshot.pointer = Some(scene.pointer_space()?);
+    snapshot.composite = snapshot.outputs.len() > 1;
+    Ok(snapshot)
 }
 
-fn frame_output(output: &IpcOutput, logical: &IpcLogical) -> super::hyprland::FrameOutput {
-    super::hyprland::FrameOutput {
+fn frame_output(output: &IpcOutput, logical: &IpcLogical) -> crate::layout::FrameOutput {
+    crate::layout::FrameOutput {
         name: output.name.clone(),
         x: logical.x,
         y: logical.y,
@@ -124,7 +141,7 @@ fn frame_output(output: &IpcOutput, logical: &IpcLogical) -> super::hyprland::Fr
 /// largest scale, as Hyprland reports its frame. Desktop scope uses this
 /// frame: the capture composes every output and a point must land on one of
 /// them, not in a gap.
-fn screen_frame_in(scene: &Scene) -> Result<super::hyprland::DesktopFrame> {
+fn screen_frame_in(scene: &Scene) -> Result<crate::layout::DesktopFrame> {
     let mut outputs = Vec::new();
     let mut scale: f64 = 0.0;
     for (output, logical) in scene.laid_out() {
@@ -148,7 +165,7 @@ fn screen_frame_in(scene: &Scene) -> Result<super::hyprland::DesktopFrame> {
             "niri's outputs span {width}x{height} logical pixels, too large for one desktop frame"
         );
     }
-    Ok(super::hyprland::DesktopFrame {
+    Ok(crate::layout::DesktopFrame {
         x,
         y,
         width,
@@ -161,7 +178,7 @@ fn screen_frame_in(scene: &Scene) -> Result<super::hyprland::DesktopFrame> {
 /// Compose every output's capture into the bounding-box desktop frame niri
 /// reports. Reuse the Hyprland composer: the frame layout and scale rules are
 /// the same.
-pub fn compose_desktop_capture(frame: &super::hyprland::DesktopFrame) -> Result<Vec<u8>> {
+pub fn compose_desktop_capture(frame: &crate::layout::DesktopFrame) -> Result<Vec<u8>> {
     let canvas = super::hyprland::compose_frame(frame, |output| {
         let png = super::niri_capture_output_png(&output.name)?;
         Ok(image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgba8())
@@ -169,32 +186,6 @@ pub fn compose_desktop_capture(frame: &super::hyprland::DesktopFrame) -> Result<
     let mut encoded = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(canvas).write_to(&mut encoded, image::ImageFormat::Png)?;
     Ok(encoded.into_inner())
-}
-
-/// The output frame plus the monitor list `get_screen_size` reports, in the
-/// shape the Hyprland adapter publishes.
-pub fn screen_report() -> Result<(super::hyprland::DesktopFrame, serde_json::Value)> {
-    let scene = ipc().scene()?;
-    let frame = screen_frame_in(&scene)?;
-    let monitors = frame
-        .outputs
-        .iter()
-        .map(|output| {
-            serde_json::json!({
-                "name": output.name,
-                "width": output.width,
-                "height": output.height,
-                "scale": scene.outputs[&output.name]
-                    .logical
-                    .as_ref()
-                    .map_or(frame.scale, |logical| logical.scale),
-                "powered": true,
-                "frame_x": output.x - frame.x,
-                "frame_y": output.y - frame.y,
-            })
-        })
-        .collect();
-    Ok((frame, serde_json::Value::Array(monitors)))
 }
 
 /// wl_output transform of every enabled output, by name, for orienting a

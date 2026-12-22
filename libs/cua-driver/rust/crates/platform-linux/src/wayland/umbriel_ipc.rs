@@ -319,7 +319,7 @@ fn query_outputs(deadline: Instant) -> Result<Vec<RawOutput>> {
     serde_json::from_value(outputs_val).context("invalid Umbriel outputs payload")
 }
 
-fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<super::hyprland::DesktopFrame> {
+fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<crate::layout::DesktopFrame> {
     let mut outputs = Vec::new();
     let mut scale: f64 = 0.0;
     let mut min_x = i64::MAX;
@@ -354,7 +354,7 @@ fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<super::hyprla
         min_y = min_y.min(y1);
         max_x = max_x.max(x2);
         max_y = max_y.max(y2);
-        outputs.push(super::hyprland::FrameOutput {
+        outputs.push(crate::layout::FrameOutput {
             name: raw.name.clone(),
             x: raw.position.x,
             y: raw.position.y,
@@ -376,7 +376,7 @@ fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<super::hyprla
         );
     }
 
-    Ok(super::hyprland::DesktopFrame {
+    Ok(crate::layout::DesktopFrame {
         x: frame_x,
         y: frame_y,
         width,
@@ -386,24 +386,34 @@ fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<super::hyprla
     })
 }
 
-/// The desktop frame and virtual-pointer space from one Umbriel outputs query.
-pub fn desktop_snapshot() -> Result<super::hyprland::DesktopSnapshot> {
-    let deadline = crate::interaction::operation_deadline(QUERY_CAP);
-    let raw_outputs = query_outputs(deadline)?;
+pub(crate) fn layout() -> Result<crate::layout::LayoutSnapshot> {
+    use crate::layout::{FrameOutput, LayoutSnapshot, Output, Provider};
+    let raw_outputs = query_outputs(crate::interaction::operation_deadline(QUERY_CAP))?;
     let frame = desktop_frame_from_outputs(&raw_outputs)?;
-    let pointer = Some((frame.x, frame.y, frame.width, frame.height));
-    Ok(super::hyprland::DesktopSnapshot { frame, pointer })
-}
-
-/// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`:
-/// `(origin_x, origin_y, width, height)` spanning every enabled powered output.
-pub fn pointer_space() -> Result<(i32, i32, u32, u32)> {
-    let frame = desktop_snapshot()?.frame;
-    Ok((frame.x, frame.y, frame.width, frame.height))
+    let outputs = raw_outputs
+        .into_iter()
+        .filter(|o| o.enabled && o.logical_size.width > 0 && o.logical_size.height > 0)
+        .map(|o| Output {
+            rect: FrameOutput {
+                name: o.name,
+                x: o.position.x,
+                y: o.position.y,
+                width: o.logical_size.width as u32,
+                height: o.logical_size.height as u32,
+            },
+            mode: (0, 0),
+            scale: o.scale,
+            transform: 0,
+            powered: o.powered,
+        })
+        .collect();
+    let mut layout = LayoutSnapshot::new(Provider::Umbriel, frame, outputs)?;
+    layout.composite = true;
+    Ok(layout)
 }
 
 /// Compose every Umbriel output's screencopy into the logical bounding-box desktop frame.
-pub fn compose_desktop_capture(frame: &super::hyprland::DesktopFrame) -> Result<Vec<u8>> {
+pub fn compose_desktop_capture(frame: &crate::layout::DesktopFrame) -> Result<Vec<u8>> {
     let canvas = super::hyprland::compose_frame(frame, |output| {
         let png = super::umbriel_capture_output_png(&output.name)?;
         Ok(image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgba8())
@@ -411,44 +421,6 @@ pub fn compose_desktop_capture(frame: &super::hyprland::DesktopFrame) -> Result<
     let mut encoded = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(canvas).write_to(&mut encoded, image::ImageFormat::Png)?;
     Ok(encoded.into_inner())
-}
-
-/// The desktop frame plus the monitor list `get_screen_size` reports.
-pub fn screen_report() -> Result<(super::hyprland::DesktopFrame, Value)> {
-    let deadline = crate::interaction::operation_deadline(QUERY_CAP);
-    let raw_outputs = query_outputs(deadline)?;
-    let frame = desktop_frame_from_outputs(&raw_outputs)?;
-    let monitors: Vec<Value> = raw_outputs
-        .iter()
-        .filter(|o| o.enabled && o.logical_size.width > 0 && o.logical_size.height > 0)
-        .map(|o| {
-            let scale = if o.scale.is_finite() && o.scale > 0.0 {
-                o.scale
-            } else {
-                frame.scale
-            };
-            if o.powered {
-                serde_json::json!({
-                    "name": o.name,
-                    "width": o.logical_size.width,
-                    "height": o.logical_size.height,
-                    "scale": scale,
-                    "powered": true,
-                    "frame_x": o.position.x - frame.x,
-                    "frame_y": o.position.y - frame.y,
-                })
-            } else {
-                serde_json::json!({
-                    "name": o.name,
-                    "width": o.logical_size.width,
-                    "height": o.logical_size.height,
-                    "scale": scale,
-                    "powered": false,
-                })
-            }
-        })
-        .collect();
-    Ok((frame, Value::Array(monitors)))
 }
 
 fn query_windows(deadline: Instant) -> Result<Vec<Window>> {

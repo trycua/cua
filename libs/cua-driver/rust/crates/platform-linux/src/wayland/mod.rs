@@ -1808,126 +1808,7 @@ fn pointer_reaches(origin_x: i32, origin_y: i32, w: u32, h: u32, x: i32, y: i32)
     (origin_x + px as i32, origin_y + py as i32) == (x, y)
 }
 
-/// How one desktop-scope action is addressed: desktop-frame points (from
-/// `get_desktop_state`) convert to layout coordinates, and the virtual pointer
-/// is sized, from a single compositor snapshot. Compositors without an adapter
-/// keep the frame at the layout origin and the pointer on the output's own mode.
-#[derive(Clone, Debug, Default)]
-pub struct DesktopInputSpace {
-    snapshot: Option<hyprland::DesktopSnapshot>,
-    kwin_distorted: Option<logical_layout::DistortedCapture>,
-}
-
-impl DesktopInputSpace {
-    pub fn current() -> anyhow::Result<Self> {
-        if is_wayland() && crate::session::native_is(crate::session::Compositor::Hyprland) {
-            return Ok(Self {
-                snapshot: Some(hyprland::desktop_snapshot()?),
-                kwin_distorted: None,
-            });
-        }
-        if crate::session::native_is(crate::session::Compositor::Niri) {
-            return Ok(Self {
-                snapshot: Some(niri::desktop_snapshot()?),
-                kwin_distorted: None,
-            });
-        }
-        if crate::session::native_is(crate::session::Compositor::Umbriel) {
-            return Ok(Self {
-                snapshot: Some(umbriel_ipc::desktop_snapshot()?),
-                kwin_distorted: None,
-            });
-        }
-        // KWin and Mutter input goes through libei, which takes layout
-        // coordinates, so it has no virtual-pointer layout to qualify.
-        let Some(layout) = logical_desktop_layout()? else {
-            return Ok(Self::default());
-        };
-        Ok(Self {
-            snapshot: Some(hyprland::DesktopSnapshot {
-                frame: layout.frame,
-                pointer: None,
-            }),
-            kwin_distorted: layout.distorted,
-        })
-    }
-
-    /// Layout coordinates of a desktop-frame point.
-    pub fn to_layout(&self, x: i32, y: i32) -> (i32, i32) {
-        self.snapshot
-            .as_ref()
-            .map_or((x, y), |snapshot| snapshot.frame.to_layout(x, y))
-    }
-
-    /// Layout coordinates of a desktop-frame point that input may target.
-    /// On a multi-monitor frame a point in a gap or on an output in standby
-    /// is refused rather than left for the compositor to move to another
-    /// output edge. A single output keeps the existing edge clamping.
-    pub fn input_layout(&self, x: i32, y: i32) -> anyhow::Result<(i32, i32)> {
-        let Some(snapshot) = self.snapshot.as_ref() else {
-            return Ok((x, y));
-        };
-        let (layout_x, layout_y) = snapshot.frame.to_layout(x, y);
-        anyhow::ensure!(
-            snapshot.frame.outputs.len() <= 1
-                || snapshot.frame.output_contains_layout(layout_x, layout_y),
-            "desktop point ({x}, {y}) is not on a powered monitor in the current layout; call get_desktop_state again"
-        );
-        if let Some(distorted) = &self.kwin_distorted {
-            distorted.admit(&snapshot.frame, (x, y), (layout_x, layout_y))?;
-        }
-        Ok((layout_x, layout_y))
-    }
-}
-
-#[cfg(test)]
-mod desktop_input_space_tests {
-    use super::*;
-
-    fn space() -> DesktopInputSpace {
-        DesktopInputSpace {
-            snapshot: Some(hyprland::DesktopSnapshot {
-                frame: hyprland::DesktopFrame {
-                    x: 100,
-                    y: 50,
-                    width: 250,
-                    height: 100,
-                    scale: 1.0,
-                    outputs: vec![
-                        hyprland::FrameOutput {
-                            name: "DP-1".into(),
-                            x: 100,
-                            y: 50,
-                            width: 100,
-                            height: 100,
-                        },
-                        hyprland::FrameOutput {
-                            name: "DP-2".into(),
-                            x: 250,
-                            y: 50,
-                            width: 100,
-                            height: 100,
-                        },
-                    ],
-                },
-                pointer: None,
-            }),
-            kwin_distorted: None,
-        }
-    }
-
-    #[test]
-    fn multi_output_frame_adds_the_frame_origin_and_refuses_a_gap() {
-        let space = space();
-        assert_eq!(space.to_layout(0, 0), (100, 50));
-        assert_eq!(space.input_layout(10, 10).unwrap(), (110, 60));
-        assert_eq!(space.input_layout(160, 10).unwrap(), (260, 60));
-        assert!(
-            space.input_layout(125, 10).is_err(),
-            "layout (225, 60) is between two outputs"
-        );
-    }
-}
+use crate::layout::LayoutSnapshot;
 
 impl VptrSession {
     /// Puts the pointer at output pixel `(px, py)` so the compositor picks
@@ -1976,68 +1857,11 @@ fn approach_pixel(px: u32, extent: u32) -> u32 {
     }
 }
 
-/// Logical desktop frame published by a compositor adapter whose geometry is
-/// in logical pixels, or `None` when callers keep the protocol-native frame
-/// (for example the full-output screencopy buffer on Sway). Desktop capture
-/// and the virtual pointer both read this, so a desktop screenshot pixel and a
-/// pointer coordinate always share one frame.
-pub(crate) fn compositor_logical_frame() -> Option<anyhow::Result<(u32, u32)>> {
-    if crate::session::native_is(crate::session::Compositor::Niri) {
-        return Some(
-            niri::desktop_snapshot().map(|snapshot| (snapshot.frame.width, snapshot.frame.height)),
-        );
-    }
-    if crate::session::native_is(crate::session::Compositor::Hyprland) {
-        return Some(hyprland::screen_size().map(|(width, height, _scale)| (width, height)));
-    }
-    if crate::session::native_is(crate::session::Compositor::Umbriel) {
-        return Some(
-            umbriel_ipc::desktop_snapshot()
-                .map(|snapshot| (snapshot.frame.width, snapshot.frame.height)),
-        );
-    }
-    logical_desktop_layout()
-        .transpose()
-        .map(|layout| layout.map(|layout| (layout.frame.width, layout.frame.height)))
-}
-
-/// The KWin or GNOME Mutter desktop layout: their pointer input is logical
-/// while their screenshots can be physical, so a screenshot pixel and a
-/// pointer coordinate only agree in this frame. `None` on any other
-/// compositor; one that cannot report a usable layout is an error rather than
-/// a silent return to the mismatched physical frame.
-pub(crate) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
-    if !is_wayland()
-        || crate::session::native_is(crate::session::Compositor::Hyprland)
-        || crate::session::native_is(crate::session::Compositor::Niri)
-        || crate::session::native_is(crate::session::Compositor::Umbriel)
-    {
-        return Ok(None);
-    }
-    logical_layout::desktop_layout()
-}
-
-/// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`, as
-/// `(origin_x, origin_y, extent_w, extent_h)`. The compositor maps
-/// `x / x_extent` onto its logical layout, so the extent must be in the
-/// caller's coordinate frame. Hyprland maps absolute motion across the
-/// bounding box of every enabled output's logical rectangle, not just the
-/// first `wl_output`; a scaled output's `wl_output` mode is physical and
-/// would land every motion at `1 / scale` of its target. A single output
-/// the Hyprland adapter cannot qualify (a rotated one) keeps its own mode
-/// until that adapter publishes a layout for it; with several outputs that
-/// fallback would misplace every motion, so it is an error instead.
 fn virtual_pointer_space(output_mode: (u32, u32)) -> anyhow::Result<(i32, i32, u32, u32)> {
-    let layout = if crate::session::native_is(crate::session::Compositor::Hyprland) {
-        hyprland::pointer_space()?
-    } else if crate::session::native_is(crate::session::Compositor::Niri) {
-        Some(niri::pointer_space()?)
-    } else if crate::session::native_is(crate::session::Compositor::Umbriel) {
-        Some(umbriel_ipc::pointer_space()?)
-    } else {
-        None
-    };
-    Ok(select_virtual_pointer_space(output_mode, layout))
+    Ok(select_virtual_pointer_space(
+        output_mode,
+        LayoutSnapshot::current()?.pointer,
+    ))
 }
 
 fn select_virtual_pointer_space(
@@ -2062,7 +1886,7 @@ pub fn open_vptr_session(activate_window_id: Option<u64>) -> anyhow::Result<Vptr
 /// addressed in one.
 fn open_vptr_session_in(
     activate_window_id: Option<u64>,
-    snapshot: Option<&hyprland::DesktopSnapshot>,
+    snapshot: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<VptrSession> {
     // A niri window is activated by the pointer gate, once the action is
     // admitted; its id never reaches the foreign-toplevel match below.
@@ -2305,24 +2129,6 @@ pub fn activate_window_for_input_target(
     Err(no_input_activation(window_id))
 }
 
-/// Query one `wl_output`'s pixel dimensions via a short Wayland roundtrip,
-/// independent of the virtual-pointer protocol. Only used by the libei click to
-/// resolve its `(0, 0)` centre default; it is not the desktop layout, so it
-/// must not bound coordinates. Falls back to `(1, 1)` when no output reports a mode.
-#[cfg(feature = "portal-input")]
-fn output_dimensions() -> anyhow::Result<(u32, u32)> {
-    let conn = Connection::connect_to_env()?;
-    let mut queue = conn.new_event_queue::<State>();
-    let qh = queue.handle();
-    conn.display().get_registry(&qh, ());
-    let mut state = State::default();
-    queue.roundtrip(&mut state)?;
-    for _ in 0..4 {
-        queue.roundtrip(&mut state)?;
-    }
-    Ok((state.output_w.max(1), state.output_h.max(1)))
-}
-
 /// Map a cua/X11 pointer button (1=left / 2=middle / 3=right) to its evdev
 /// code, which is what `zwlr_virtual_pointer_v1::button` expects.
 pub fn evdev_pointer_button(button: u8) -> u32 {
@@ -2345,10 +2151,7 @@ fn event_time_ms() -> u32 {
 /// Click a native Wayland toplevel identified by its `window_id` (the
 /// foreign-toplevel protocol id from `list_windows`) at output-relative
 /// `(x, y)`, with `button` (1/2/3 = left/middle/right) emitted `count` times.
-/// Coordinates default to the output centre when both x and y are zero so
-/// the legacy focus-based behaviour is preserved when callers can't supply
-/// real coords. A short delay between iterations gives the compositor time
-/// to discriminate single vs. double clicks.
+/// A literal (0, 0) is a real pixel on every route.
 pub fn click(window_id: u64, at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
     kwin_bound(Some(window_id), || {
         with_libei_fallback(
@@ -2480,13 +2283,6 @@ fn held_motions<S>(
     Ok(())
 }
 
-/// The legacy wlroots route sends a click at `(0, 0)` to the output centre.
-/// On Hyprland and niri callers address the global layout, where `(0, 0)` is
-/// a real point (a window or bar at the top-left corner).
-fn centres_origin_click(x: i32, y: i32, layout_addressed: bool) -> bool {
-    x == 0 && y == 0 && !layout_addressed
-}
-
 /// On niri, admit the action's pointer input through [`niri::prepare_target`]:
 /// input addressed to a window, by id or by an outer foreground target,
 /// proves each layout point lands on that window and then activates it.
@@ -2494,7 +2290,7 @@ fn centres_origin_click(x: i32, y: i32, layout_addressed: bool) -> bool {
 /// output. Recheck the gate with [`niri_gate_holds`] before each event.
 fn niri_pointer_gate(
     window_id: Option<u64>,
-    desktop: Option<&DesktopInputSpace>,
+    desktop: Option<&LayoutSnapshot>,
     sess: &VptrSession,
     points: &[AimedPoint],
 ) -> anyhow::Result<Option<niri::PointerGate>> {
@@ -2528,30 +2324,13 @@ fn click_vptr(
     at: AimedPoint,
     count: u32,
     button: u8,
-    desktop: Option<&DesktopInputSpace>,
+    desktop: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    let mut sess = open_vptr_session_in(window_id, desktop)?;
     crate::interaction::pause(std::time::Duration::from_millis(40));
-    let (w, h) = (sess.output_w, sess.output_h);
     let (x, y) = at.point;
-    let centre = centres_origin_click(
-        x,
-        y,
-        crate::session::native_is(crate::session::Compositor::Hyprland)
-            || crate::session::native_is(crate::session::Compositor::Niri)
-            || crate::session::native_is(crate::session::Compositor::Umbriel),
-    );
-    let (px, py) = if centre {
-        (w / 2, h / 2)
-    } else {
-        sess.abs(x, y)
-    };
-    let aimed = if centre {
-        (sess.origin_x + px as i32, sess.origin_y + py as i32).into()
-    } else {
-        at
-    };
-    let mut gate = niri_pointer_gate(window_id, desktop, &sess, &[aimed])?;
+    let (px, py) = sess.abs(x, y);
+    let mut gate = niri_pointer_gate(window_id, desktop, &sess, &[at])?;
     let btn = evdev_pointer_button(button);
     sess.point_at(px, py)?;
     crate::interaction::pause(std::time::Duration::from_millis(15));
@@ -2596,10 +2375,12 @@ pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<
     if crate::session::native_is(crate::session::Compositor::Niri) {
         return niri::aim(window_id, x, y);
     }
-    Ok(window_geometry(window_id)
-        .map(|(window_x, window_y, _, _)| (window_x.saturating_add(x), window_y.saturating_add(y)))
-        .unwrap_or((x, y))
-        .into())
+    use crate::layout::space::{GeometryRefusal, Point, WindowLocal};
+    let rect = window_geometry(window_id).ok_or(GeometryRefusal::Unplaced)?;
+    let point = Point::<WindowLocal>::new(x, y)
+        .logical(rect)?
+        .on_output(&LayoutSnapshot::current()?)?;
+    Ok(point.xy().into())
 }
 
 /// Resolve geometry through stable title/app identity when a foreign-toplevel
@@ -2696,6 +2477,18 @@ pub fn scroll_at(
     direction: &str,
     amount: u32,
 ) -> anyhow::Result<()> {
+    let point = match point {
+        Some(p) => Some(p),
+        None => {
+            let (_, _, width, height) = window_geometry(window_id)
+                .ok_or(crate::layout::space::GeometryRefusal::Unplaced)?;
+            Some(window_local_to_output(
+                window_id,
+                i32::try_from(width / 2)?,
+                i32::try_from(height / 2)?,
+            )?)
+        }
+    };
     let direction = direction.to_string();
     kwin_bound(Some(window_id), || {
         with_libei_fallback(
@@ -2718,23 +2511,9 @@ fn scroll_vptr(
     point: Option<AimedPoint>,
     direction: &str,
     amount: u32,
-    desktop: Option<&DesktopInputSpace>,
+    desktop: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<()> {
-    // A niri window scroll without a point aims at the window's centre, so
-    // the wheel provably reaches the window rather than whatever is under the
-    // pointer.
-    let point = match (point, window_id) {
-        (None, Some(id)) if crate::session::native_is(crate::session::Compositor::Niri) => {
-            let (_, _, width, height) = window_geometry(id).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "foreground_unavailable: niri reports no on-screen place for window {id}; pass a point inside a floating window"
-                )
-            })?;
-            Some(niri::aim(id, (width / 2) as i32, (height / 2) as i32)?)
-        }
-        (point, _) => point,
-    };
-    let mut sess = open_vptr_session_in(window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    let mut sess = open_vptr_session_in(window_id, desktop)?;
     let mut gate = None;
     if let Some(aimed) = point {
         let (px, py) = sess.abs(aimed.point.0, aimed.point.1);
@@ -2827,16 +2606,15 @@ impl CursorReadoutRoute {
                 // The registry holds layout coordinates; a KWin or Mutter
                 // desktop frame can start elsewhere, and agents read this in
                 // that frame.
-                let frame = match logical_desktop_layout() {
-                    Ok(layout) => layout.map(|layout| layout.frame),
+                let frame = match LayoutSnapshot::current() {
+                    Ok(layout) => layout.frame,
                     Err(e) => {
                         return Outcome::Refused(anyhow::anyhow!(
                             "Could not read the desktop layout: {e:#}"
                         ))
                     }
                 };
-                let in_frame =
-                    |(x, y): (i32, i32)| frame.as_ref().map_or((x, y), |f| f.from_layout(x, y));
+                let in_frame = |(x, y): (i32, i32)| frame.from_layout(x, y);
                 Outcome::Done(CursorReadout::Unsupported {
                     last_synthetic: last_synth_cursor_pos().map(in_frame),
                 })
@@ -2876,9 +2654,9 @@ fn move_cursor_absolute_vptr(
     window_id: Option<u64>,
     x: i32,
     y: i32,
-    desktop: Option<&DesktopInputSpace>,
+    desktop: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    let mut sess = open_vptr_session_in(window_id, desktop)?;
     let (px, py) = sess.abs(x, y);
     niri_pointer_gate(window_id, desktop, &sess, &[(x, y).into()])?;
     sess.motion(px, py)?;
@@ -2946,9 +2724,9 @@ fn drag_vptr(
     to: AimedPoint,
     steps: u32,
     button: u8,
-    desktop: Option<&DesktopInputSpace>,
+    desktop: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
+    let mut sess = open_vptr_session_in(window_id, desktop)?;
     crate::interaction::pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let btn = evdev_pointer_button(button);
@@ -2986,7 +2764,7 @@ impl DesktopPointerRoute {
     /// toplevel: the Wayland peer of an XTest root-window click.
     pub(crate) fn click(
         self,
-        space: &DesktopInputSpace,
+        space: &LayoutSnapshot,
         (x, y): (i32, i32),
         count: usize,
         button: u8,
@@ -3025,7 +2803,7 @@ impl DesktopPointerRoute {
     /// Scroll at a desktop-frame point without activating a named toplevel.
     pub(crate) fn scroll(
         self,
-        space: &DesktopInputSpace,
+        space: &LayoutSnapshot,
         (x, y): (i32, i32),
         direction: &str,
         ticks: u32,
@@ -3064,7 +2842,7 @@ impl DesktopPointerRoute {
     }
 
     /// Drag through desktop-frame points without activating a named toplevel.
-    pub(crate) fn drag(self, space: &DesktopInputSpace, drag: DesktopDrag<'_>) -> Outcome<()> {
+    pub(crate) fn drag(self, space: &LayoutSnapshot, drag: DesktopDrag<'_>) -> Outcome<()> {
         let DesktopDrag {
             from,
             to,
@@ -3143,7 +2921,7 @@ impl DesktopPointerRoute {
     /// frame), returning the transport that moved it.
     pub(crate) fn move_cursor(
         self,
-        space: &DesktopInputSpace,
+        space: &LayoutSnapshot,
         (x, y): (i32, i32),
     ) -> Outcome<ActionTransport> {
         match self {
@@ -3722,24 +3500,7 @@ fn libei_wait_keyboard_ready() -> anyhow::Result<()> {
 
 #[cfg(feature = "portal-input")]
 fn libei_click(x: i32, y: i32, count: u32, button: u8) -> anyhow::Result<()> {
-    libei_click_with(x, y, count, button, output_dimensions)
-}
-
-#[cfg(feature = "portal-input")]
-fn libei_click_with(
-    x: i32,
-    y: i32,
-    count: u32,
-    button: u8,
-    dimensions: impl FnOnce() -> anyhow::Result<(u32, u32)>,
-) -> anyhow::Result<()> {
-    let (px, py) = if (x, y) == (0, 0) {
-        let (w, h) = dimensions()?;
-        ((w / 2) as i32, (h / 2) as i32)
-    } else {
-        (x, y)
-    };
-    libei_click_point(px, py, count, button)
+    libei_click_point(x, y, count, button)
 }
 
 /// Click exactly at layout point `(x, y)`. Desktop-scope clicks use this: there
@@ -5632,11 +5393,11 @@ mod tests {
         }
 
         #[test]
-        fn click_at_origin_means_output_centre_not_literal_origin() {
-            let (result, events) = record(|| libei_click_with(0, 0, 1, 1, || Ok((3840, 2160))));
+        fn click_at_origin_preserves_literal_origin() {
+            let (result, events) = record(|| libei_click(0, 0, 1, 1));
             result.unwrap();
-            assert!(!events.contains(&motion(0.0, 0.0)));
-            assert_eq!(events.first(), Some(&motion(1920.0, 1080.0)));
+            assert!(!events.contains(&motion(1920.0, 1080.0)));
+            assert_eq!(events.first(), Some(&motion(0.0, 0.0)));
             let buttons: Vec<bool> = events
                 .iter()
                 .filter_map(|e| match e {

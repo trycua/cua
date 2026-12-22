@@ -3,7 +3,7 @@
 
 use cua_driver_core::capture_runtime::{
     CaptureActionRequest, CapturePublication, CaptureService, CaptureTarget,
-    EncodedScreenshotDimensions, NativeActionDimensions, ScreenshotToActionTransform,
+    EncodedScreenshotDimensions, NativeActionDimensions,
 };
 use serde_json::Value;
 
@@ -17,13 +17,19 @@ fn publish(
     png_bytes: &[u8],
     target: CaptureTarget,
     encoded_dimensions: (u32, u32),
-    native_action_dimensions: (u32, u32),
-    screenshot_to_action: ScreenshotToActionTransform,
+    native_action_dimensions: NativeActionDimensions,
 ) -> anyhow::Result<String> {
     #[cfg(target_os = "linux")]
     crate::interaction::admit_lock(
         crate::interaction::policy::Scope::Capture,
         crate::interaction::facts::Fact::Unknown("capture needs no focus".into()),
+    )?;
+    let screenshot_to_action = scaled_transform(
+        encoded_dimensions,
+        (
+            native_action_dimensions.width(),
+            native_action_dimensions.height(),
+        ),
     )?;
     let binding = service.binding_from_args(args)?;
     let capture_id = service.publish(CapturePublication {
@@ -33,10 +39,7 @@ fn publish(
             encoded_dimensions.0,
             encoded_dimensions.1,
         )?,
-        native_action_dimensions: NativeActionDimensions::new(
-            native_action_dimensions.0,
-            native_action_dimensions.1,
-        )?,
+        native_action_dimensions,
         screenshot_to_action,
         session_id: binding.session_id().into(),
         session_generation: binding.session_generation(),
@@ -59,8 +62,7 @@ pub fn publish_window(
         png_bytes,
         window_target(pid, window_id),
         encoded_dimensions,
-        native_action_dimensions,
-        scaled_transform(encoded_dimensions, native_action_dimensions)?,
+        NativeActionDimensions::new(native_action_dimensions.0, native_action_dimensions.1)?,
     )
 }
 
@@ -69,7 +71,7 @@ pub fn publish_desktop(
     args: &Value,
     png_bytes: &[u8],
     encoded_dimensions: (u32, u32),
-    native_action_dimensions: (u32, u32),
+    native_action_dimensions: NativeActionDimensions,
 ) -> anyhow::Result<String> {
     // The desktop screenshot can be downsized below the action frame.
     publish(
@@ -79,30 +81,10 @@ pub fn publish_desktop(
         CaptureTarget::PrimaryDesktop,
         encoded_dimensions,
         native_action_dimensions,
-        scaled_transform(encoded_dimensions, native_action_dimensions)?,
     )
 }
 
-/// Screenshot-to-action scaling for a capture encoded at `encoded` pixels of
-/// a `native` action frame. The resizer preserves aspect ratio before rounding
-/// each encoded axis, so both ratios are derived independently: a one-pixel
-/// rounded height must not skew Y coordinates.
-fn scaled_transform(
-    encoded: (u32, u32),
-    native: (u32, u32),
-) -> anyhow::Result<ScreenshotToActionTransform> {
-    anyhow::ensure!(
-        encoded.0 > 0 && encoded.1 > 0,
-        "capture has an empty encoded frame: {}x{}",
-        encoded.0,
-        encoded.1
-    );
-    let scale_x = f64::from(native.0) / f64::from(encoded.0);
-    let scale_y = f64::from(native.1) / f64::from(encoded.1);
-    Ok(ScreenshotToActionTransform::new(
-        scale_x, 0.0, 0.0, scale_y, 0.0, 0.0,
-    )?)
-}
+use crate::layout::space::{scaled_transform, CapturePx, Point};
 
 /// Whether admitting a click spends its capture.
 #[derive(Clone, Copy)]
@@ -118,7 +100,7 @@ fn admit(
     args: &Value,
     capture_id: &str,
     target: CaptureTarget,
-    screenshot_point: (f64, f64),
+    screenshot_point: Point<CapturePx, f64>,
     spend: CaptureSpend,
 ) -> anyhow::Result<(f64, f64)> {
     let current_native_action_dimensions = live_action_dimensions(&target)?;
@@ -139,11 +121,12 @@ fn admit_with_live_dimensions(
     capture_id: &str,
     target: CaptureTarget,
     current_native_action_dimensions: NativeActionDimensions,
-    (screenshot_x, screenshot_y): (f64, f64),
+    point: Point<CapturePx, f64>,
     spend: CaptureSpend,
 ) -> anyhow::Result<(f64, f64)> {
     let binding = service.binding_from_args(args)?;
     let capture_id = service.parse_capture_id(capture_id)?;
+    let (screenshot_x, screenshot_y) = point.xy();
     let request = CaptureActionRequest {
         capture_id,
         binding,
@@ -177,9 +160,7 @@ fn live_action_dimensions(target: &CaptureTarget) -> anyhow::Result<NativeAction
             crate::capture::png_dimensions_pub(&png)?
         }
         CaptureTarget::PrimaryDesktop => {
-            let png = crate::capture::screenshot_display_bytes()?;
-            let native = crate::capture::png_dimensions_pub(&png)?;
-            desktop_action_dimensions(native)?
+            return crate::layout::LayoutSnapshot::current()?.native_dimensions()
         }
     };
     Ok(NativeActionDimensions::new(dimensions.0, dimensions.1)?)
@@ -188,30 +169,6 @@ fn live_action_dimensions(target: &CaptureTarget) -> anyhow::Result<NativeAction
 #[cfg(not(target_os = "linux"))]
 fn live_action_dimensions(_target: &CaptureTarget) -> anyhow::Result<NativeActionDimensions> {
     anyhow::bail!("live Linux capture validation is unavailable on this platform")
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn desktop_action_dimensions(native: (u32, u32)) -> anyhow::Result<(u32, u32)> {
-    let logical = if crate::session::is_wayland() {
-        crate::wayland::compositor_logical_frame().transpose()?
-    } else {
-        None
-    };
-    select_desktop_action_dimensions(native, logical)
-}
-
-fn select_desktop_action_dimensions(
-    native: (u32, u32),
-    compositor_logical: Option<(u32, u32)>,
-) -> anyhow::Result<(u32, u32)> {
-    let dimensions = compositor_logical.unwrap_or(native);
-    anyhow::ensure!(
-        dimensions.0 > 0 && dimensions.1 > 0,
-        "desktop action frame is empty: {}x{}",
-        dimensions.0,
-        dimensions.1
-    );
-    Ok(dimensions)
 }
 
 pub fn admit_window_click(
@@ -228,7 +185,7 @@ pub fn admit_window_click(
         args,
         capture_id,
         window_target(pid, window_id),
-        (screenshot_x, screenshot_y),
+        Point::new(screenshot_x, screenshot_y),
         CaptureSpend::Spend,
     )
 }
@@ -250,7 +207,7 @@ pub fn preview_window_click(
         args,
         capture_id,
         window_target(pid, window_id),
-        (screenshot_x, screenshot_y),
+        Point::new(screenshot_x, screenshot_y),
         CaptureSpend::Preview,
     )
 }
@@ -267,7 +224,7 @@ pub fn admit_desktop_click(
         args,
         capture_id,
         CaptureTarget::PrimaryDesktop,
-        (screenshot_x, screenshot_y),
+        Point::new(screenshot_x, screenshot_y),
         CaptureSpend::Spend,
     )
 }
@@ -314,7 +271,7 @@ mod tests {
             capture_id,
             window_target(pid, window_id),
             NativeActionDimensions::new(native.0, native.1).unwrap(),
-            point,
+            Point::new(point.0, point.1),
             CaptureSpend::Spend,
         )
     }
@@ -332,7 +289,7 @@ mod tests {
             capture_id,
             CaptureTarget::PrimaryDesktop,
             NativeActionDimensions::new(native.0, native.1).unwrap(),
-            point,
+            Point::new(point.0, point.1),
             CaptureSpend::Spend,
         )
     }
@@ -388,7 +345,14 @@ mod tests {
     fn retired_session_capture_is_stale() {
         let service = CaptureService::default();
         let call_args = args("retired");
-        let id = publish_desktop(&service, &call_args, &png(3, 2, 0x77), (3, 2), (3, 2)).unwrap();
+        let id = publish_desktop(
+            &service,
+            &call_args,
+            &png(3, 2, 0x77),
+            (3, 2),
+            NativeActionDimensions::new(3, 2).unwrap(),
+        )
+        .unwrap();
 
         let binding = service.binding_from_args(&call_args).unwrap();
         service.retire_session(&binding);
@@ -420,7 +384,14 @@ mod tests {
     fn another_session_cannot_admit_or_consume_a_capture() {
         let service = CaptureService::default();
         let owner = args("owner");
-        let id = publish_desktop(&service, &owner, &png(4, 3, 0x21), (4, 3), (4, 3)).unwrap();
+        let id = publish_desktop(
+            &service,
+            &owner,
+            &png(4, 3, 0x21),
+            (4, 3),
+            NativeActionDimensions::new(4, 3).unwrap(),
+        )
+        .unwrap();
 
         let refusal = admit_desktop(&service, &args("other"), &id, (2.0, 1.0), (4, 3))
             .expect_err("cross-session admission must fail");
@@ -436,9 +407,7 @@ mod tests {
 
     #[test]
     fn hidpi_desktop_uses_the_compositors_logical_action_frame() {
-        let native = (3200, 2000);
-        let logical = select_desktop_action_dimensions(native, Some((1600, 1000))).unwrap();
-        assert_eq!(logical, (1600, 1000));
+        let logical = (1600, 1000);
 
         let service = CaptureService::default();
         let call_args = args("hidpi");
@@ -447,7 +416,7 @@ mod tests {
             &call_args,
             &png(logical.0, logical.1, 0x31),
             logical,
-            logical,
+            NativeActionDimensions::new(logical.0, logical.1).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -458,9 +427,7 @@ mod tests {
 
     #[test]
     fn multi_output_desktop_uses_the_full_bounding_box() {
-        let native = (1920, 1080);
-        let logical = select_desktop_action_dimensions(native, Some((3840, 1080))).unwrap();
-        assert_eq!(logical, (3840, 1080));
+        let logical = (3840, 1080);
 
         let service = CaptureService::default();
         let call_args = args("multi-output");
@@ -469,7 +436,7 @@ mod tests {
             &call_args,
             &png(logical.0, logical.1, 0x51),
             logical,
-            logical,
+            NativeActionDimensions::new(logical.0, logical.1).unwrap(),
         )
         .unwrap();
         // A point on the second output maps to the same frame coordinate.
@@ -483,7 +450,14 @@ mod tests {
     fn downsized_desktop_capture_maps_back_to_the_action_frame() {
         let service = CaptureService::default();
         let call_args = args("downsized");
-        let id = publish_desktop(&service, &call_args, &png(4, 3, 0x42), (4, 3), (8, 6)).unwrap();
+        let id = publish_desktop(
+            &service,
+            &call_args,
+            &png(4, 3, 0x42),
+            (4, 3),
+            NativeActionDimensions::new(8, 6).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             admit_desktop(&service, &call_args, &id, (2.0, 1.5), (8, 6)).unwrap(),
             (4.0, 3.0)
@@ -494,7 +468,14 @@ mod tests {
     fn desktop_publication_uses_the_post_normalization_bytes() {
         let service = CaptureService::default();
         let normalized = png(4, 3, 0x18);
-        let id = publish_desktop(&service, &args("desktop"), &normalized, (4, 3), (4, 3)).unwrap();
+        let id = publish_desktop(
+            &service,
+            &args("desktop"),
+            &normalized,
+            (4, 3),
+            NativeActionDimensions::new(4, 3).unwrap(),
+        )
+        .unwrap();
         let binding = service.binding_from_args(&args("desktop")).unwrap();
         let capture = service
             .read_for_perception(service.parse_capture_id(&id).unwrap(), &binding)

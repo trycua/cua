@@ -1200,6 +1200,23 @@ pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
 // `CUA_DRIVER_RS_DEDUP_AUDIT.md`. RGBA-encoding callers below now go
 // through `cua_driver_core::image_utils::encode_rgba_to_png`.
 
+pub(crate) fn display_in(
+    layout: &crate::layout::LayoutSnapshot,
+) -> anyhow::Result<(Vec<u8>, DisplayCoverage)> {
+    use crate::layout::Provider;
+    if !layout.composite {
+        return screenshot_display_bytes_with_coverage();
+    }
+    let frame = &layout.frame;
+    let png = match layout.provider {
+        Provider::Hyprland => crate::wayland::hyprland::compose_desktop_capture(frame)?,
+        Provider::Niri => crate::wayland::niri::compose_desktop_capture(frame)?,
+        Provider::Umbriel => crate::wayland::umbriel_ipc::compose_desktop_capture(frame)?,
+        _ => anyhow::bail!("capture_unavailable: layout requires an unavailable monitor composer"),
+    };
+    Ok((png, DisplayCoverage::Screen))
+}
+
 /// Capture the primary display as raw PNG bytes, through this desktop's
 /// [`DisplayRoute`](crate::routes::DisplayRoute)s: X11 and XWayland capture
 /// the root window; native Wayland tries the compositor routes first.

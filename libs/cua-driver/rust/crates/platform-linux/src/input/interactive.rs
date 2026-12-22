@@ -193,9 +193,8 @@ impl InteractiveInputSession {
                     .map_err(x::failed)?
                     .reply()
                     .map_err(|_| x::gone())?;
-                let origin = state
-                    .conn
-                    .translate_coordinates(window, state.root, 0, 0)
+                let origin = crate::x11::XWindow::server(window)
+                    .translate(&state.conn, crate::x11::XWindow::server(state.root), 0, 0)
                     .map_err(x::failed)?
                     .reply()
                     .map_err(x::failed)?;
@@ -322,9 +321,13 @@ impl InteractiveInputSession {
         py: i32,
     ) -> Result<(u32, i32, i32), TargetedInputError> {
         let window = self.window()?;
-        let reply = state
-            .conn
-            .translate_coordinates(state.root, window, px as i16, py as i16)
+        let reply = crate::x11::XWindow::server(state.root)
+            .translate(
+                &state.conn,
+                crate::x11::XWindow::server(window),
+                px.try_into().map_err(x::failed)?,
+                py.try_into().map_err(x::failed)?,
+            )
             .map_err(x::failed)?
             .reply()
             .map_err(|_| x::gone())?;

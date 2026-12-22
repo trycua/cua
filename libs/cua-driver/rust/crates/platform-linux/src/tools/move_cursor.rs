@@ -84,12 +84,7 @@ impl Tool for MoveCursorTool {
                 }
             }
             let result = spawn_blocking_bounded("move_cursor", foreground_budget(0), move || {
-                // Only the Wayland routes read the input space.
-                let space = if wayland {
-                    crate::wayland::DesktopInputSpace::current()?
-                } else {
-                    crate::wayland::DesktopInputSpace::default()
-                };
+                let space = crate::layout::LayoutSnapshot::current()?;
                 crate::routes::routes().move_cursor_desktop(&space, (xi, yi))
             })
             .await;

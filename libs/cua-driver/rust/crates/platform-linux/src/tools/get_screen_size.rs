@@ -10,8 +10,6 @@ use cua_driver_core::{
 };
 use serde_json::{json, Value};
 
-use super::impl_::x11_screen_size;
-
 // ── get_screen_size ───────────────────────────────────────────────────────────
 
 pub struct GetScreenSizeTool;
@@ -40,33 +38,11 @@ impl Tool for GetScreenSizeTool {
             return result;
         }
         let result = tokio::task::spawn_blocking(|| {
-            if crate::session::is_wayland() {
-                // Use one attested snapshot for size, layout origin and
-                // powered outputs, even when there is no X11 DISPLAY.
-                let layout = if crate::session::native_is(crate::session::Compositor::Hyprland) {
-                    Some(crate::wayland::hyprland::screen_report()?)
-                } else if crate::session::native_is(crate::session::Compositor::Niri) {
-                    Some(crate::wayland::niri::screen_report()?)
-                } else if crate::session::native_is(crate::session::Compositor::Umbriel) {
-                    Some(crate::wayland::umbriel_ipc::screen_report()?)
-                } else {
-                    crate::wayland::logical_layout::screen_report()?
-                };
-                if let Some((frame, monitors)) = layout {
-                    return Ok((
-                        frame.width,
-                        frame.height,
-                        frame.scale,
-                        Some((frame.x, frame.y, monitors)),
-                    ));
-                }
-            }
-            // X11 reports pixel dimensions; scale factor on X11 is not
-            // well-defined per-monitor, so report 1.0 (matches DPI-unaware
-            // assumption). Other Wayland compositors retain their existing
-            // limitation; do not infer native metadata support there.
-            let (w, h) = x11_screen_size()?;
-            Ok::<_, anyhow::Error>((w, h, 1.0, None))
+            let layout = crate::layout::LayoutSnapshot::current()?;
+            let frame = &layout.frame;
+            let details =
+                crate::session::is_wayland().then(|| (frame.x, frame.y, layout.monitors()));
+            Ok::<_, anyhow::Error>((frame.width, frame.height, frame.scale, details))
         })
         .await;
         match result {

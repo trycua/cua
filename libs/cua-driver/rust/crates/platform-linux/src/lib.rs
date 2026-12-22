@@ -80,6 +80,7 @@ pub mod security_prompt;
 #[cfg(target_os = "linux")]
 pub mod video_wayland;
 
+pub mod layout;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 

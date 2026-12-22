@@ -2188,9 +2188,13 @@ fn mapped_popups(display: *mut x11::xlib::Display) -> Vec<PopupWindow> {
 
 // The direct child is the WM frame or an unmanaged popup.
 fn root_child_at(probe: &focus_guard::X, x: i32, y: i32) -> Result<Window> {
-    Ok(probe
-        .conn
-        .translate_coordinates(probe.root, probe.root, x.try_into()?, y.try_into()?)?
+    Ok(crate::x11::XWindow::server(probe.root)
+        .translate(
+            &probe.conn,
+            crate::x11::XWindow::server(probe.root),
+            x.try_into()?,
+            y.try_into()?,
+        )?
         .reply()?
         .child)
 }
@@ -2612,7 +2616,12 @@ fn check_point(
     let target = Window::try_from(window)?;
     let c = &probe.conn;
     let geometry = c.get_geometry(target)?;
-    let origin = c.translate_coordinates(target, probe.root, 0, 0)?;
+    let origin = crate::x11::XWindow::target(window)?.translate(
+        c,
+        crate::x11::XWindow::server(probe.root),
+        0,
+        0,
+    )?;
     let attributes = c.get_window_attributes(target)?;
     let g = geometry.reply()?;
     let pos = origin.reply()?;
@@ -3340,9 +3349,11 @@ fn build_event_target(
     local_x: i32,
     local_y: i32,
 ) -> Result<EventTarget> {
-    let top = xid as Window;
+    let top = crate::x11::XWindow::target(xid)?;
     let root = conn.setup().roots[0].root;
-    let root_pos = conn.translate_coordinates(top, root, 0, 0)?.reply()?;
+    let root_pos = top
+        .translate(conn, crate::x11::XWindow::server(root), 0, 0)?
+        .reply()?;
     Ok(EventTarget {
         window,
         local_x: local_x as i16,

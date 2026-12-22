@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The desktop layout in logical pixels on KWin and GNOME Mutter.
-//!
-//! Portal/libei pointer input takes logical desktop coordinates on both, while
-//! their screenshots can be physical pixels. On a scaled output those two
-//! frames differ, so a coordinate read off the screenshot lands in the wrong
-//! place. This reads the layout into the [`DesktopFrame`] Hyprland and niri
-//! publish, so capture and input share one frame, whatever the layout's origin.
+//! Logical layout for compositors exposing xdg-output. One known physical
+//! mode with an integer scale is sufficient on a single-output compositor.
+//! Multiple modes without their logical positions are ambiguous.
 
 use anyhow::Context as _;
 use wayland_client::{
@@ -19,7 +15,7 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
 
-use super::hyprland::{bounding_box, DesktopFrame, FrameOutput};
+use crate::layout::{bounding_box, DesktopFrame, FrameOutput, LayoutSnapshot, Output, Provider};
 
 /// One output's logical rectangle plus its current mode, as announced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -31,6 +27,10 @@ struct OutputRect {
     height: i32,
     mode_width: i32,
     mode_height: i32,
+    scale: i32,
+    transform: u32,
+    fallback: bool,
+    positioned: bool,
     /// Turned by 90 or 270 degrees, flipped or not.
     quarter_turned: bool,
 }
@@ -84,6 +84,7 @@ impl Announced {
 #[derive(Debug, Default)]
 struct Report {
     announced: Announced,
+    changed: bool,
     manager: Option<ZxdgOutputManagerV1>,
     outputs: Vec<(wl_output::WlOutput, Option<ZxdgOutputV1>, OutputRect)>,
 }
@@ -97,6 +98,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Report {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if matches!(event, wl_registry::Event::GlobalRemove { .. }) {
+            state.changed = true;
+        }
         let wl_registry::Event::Global {
             name,
             interface,
@@ -111,7 +115,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Report {
                 let index = state.outputs.len();
                 let output =
                     registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, index);
-                state.outputs.push((output, None, OutputRect::default()));
+                state.outputs.push((
+                    output,
+                    None,
+                    OutputRect {
+                        name: format!("wl-output-{name}"),
+                        scale: 1,
+                        ..Default::default()
+                    },
+                ));
             }
             "zxdg_output_manager_v1" => {
                 state.manager =
@@ -150,7 +162,13 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
                     rect.mode_height = height;
                 }
             }
+            wl_output::Event::Name { name } => rect.name = name,
+            wl_output::Event::Scale { factor } => rect.scale = factor,
             wl_output::Event::Geometry { transform, .. } => {
+                rect.transform = match transform {
+                    wayland_client::WEnum::Value(t) => t as u32,
+                    wayland_client::WEnum::Unknown(t) => t,
+                };
                 use wl_output::Transform as Turn;
                 rect.quarter_turned = matches!(
                     transform,
@@ -190,6 +208,7 @@ impl Dispatch<ZxdgOutputV1, usize> for Report {
         };
         match event {
             zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                rect.positioned = true;
                 rect.x = x;
                 rect.y = y;
             }
@@ -317,14 +336,6 @@ impl DistortedCapture {
     }
 }
 
-/// The desktop frame and what its capture gets wrong (KWin only).
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DesktopLayout {
-    pub compositor: Compositor,
-    pub frame: DesktopFrame,
-    pub distorted: Option<DistortedCapture>,
-}
-
 /// `major.minor` and the full version from KWin's support report.
 fn reported_version(support: &str) -> Option<((u32, u32), String)> {
     let (_, rest) = support.split_once("KWin version: ")?;
@@ -363,83 +374,101 @@ fn distorted_capture(
     }
 }
 
-/// The KWin or Mutter desktop layout. `Ok(None)` only when the compositor
-/// answered and is neither. A compositor that cannot be asked might be one, and
-/// a layout it cannot report is an error too: the physical frame would miss
-/// every click.
-pub(crate) fn desktop_layout() -> anyhow::Result<Option<DesktopLayout>> {
-    let Some((compositor, outputs)) = query()? else {
-        return Ok(None);
-    };
-    let distorted = match compositor {
-        Compositor::KWin => distorted_capture(&outputs, super::kwin_helper::support_information),
-        _ => None,
-    };
-    Ok(Some(DesktopLayout {
-        compositor,
-        frame: frame_of(compositor, &outputs)?,
-        distorted,
-    }))
-}
+const UNASKED: &str = "the Wayland output registry could not be read";
 
-/// The frame plus the monitor list `get_screen_size` reports, both from one
-/// read of the layout, in the shape the Hyprland and niri adapters publish.
-pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {
-    let Some((compositor, outputs)) = query()? else {
-        return Ok(None);
+pub(crate) fn layout(kind: Compositor) -> anyhow::Result<LayoutSnapshot> {
+    let cap = std::time::Duration::from_secs(2);
+    let deadline = crate::interaction::operation_deadline(cap);
+    let conn = super::compositor_peer::wayland_connection_with_timeout(
+        deadline.saturating_duration_since(std::time::Instant::now()),
+    )?;
+    let (observed, outputs) = query_on(&conn, deadline)?;
+    let frame = frame_of(kind, &outputs)?;
+    let provider = if outputs[0].fallback {
+        Provider::WlOutput
+    } else {
+        Provider::XdgOutput
     };
-    let frame = frame_of(compositor, &outputs)?;
-    let monitors = outputs
+    let metadata = outputs
         .iter()
-        .map(|output| {
-            let (frame_x, frame_y) = frame.from_layout(output.x, output.y);
-            serde_json::json!({
-                "name": output.name,
-                "width": output.width,
-                "height": output.height,
-                "scale": output_scale(output),
-                "powered": true,
-                "frame_x": frame_x,
-                "frame_y": frame_y,
-            })
+        .zip(&frame.outputs)
+        .map(|(o, rect)| Output {
+            rect: rect.clone(),
+            mode: (o.mode_width.max(0) as u32, o.mode_height.max(0) as u32),
+            scale: output_scale(o),
+            transform: o.transform,
+            powered: true,
         })
         .collect();
-    Ok(Some((frame, serde_json::Value::Array(monitors))))
+    let mut snapshot = LayoutSnapshot::new(provider, frame, metadata)?;
+    if observed == Compositor::KWin {
+        snapshot.distorted = distorted_capture(&outputs, super::kwin_helper::support_information);
+    }
+    Ok(snapshot)
 }
 
-const UNASKED: &str =
-    "the Wayland compositor could not be asked whether it is KWin or GNOME Mutter";
-
-fn query() -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
-    let connection = Connection::connect_to_env().context(UNASKED)?;
-    query_on(&connection)
+/// A single known output cannot have a gap. Never infer a multi-output
+/// layout or silently use a physical mode when a native IPC layout fails.
+fn fallback_mode(outputs: &mut [OutputRect]) -> anyhow::Result<()> {
+    let [o] = outputs else {
+        anyhow::bail!("geometry_unavailable: multiple Wayland outputs require xdg-output")
+    };
+    let (width, height) = if o.quarter_turned {
+        (o.mode_height, o.mode_width)
+    } else {
+        (o.mode_width, o.mode_height)
+    };
+    anyhow::ensure!(
+        width > 0
+            && height > 0
+            && o.scale > 0
+            && width % o.scale == 0
+            && height % o.scale == 0
+            && o.transform <= 7,
+        "geometry_unavailable: unknown or fractional Wayland mode without xdg-output"
+    );
+    o.width = width / o.scale;
+    o.height = height / o.scale;
+    o.fallback = true;
+    o.positioned = true;
+    Ok(())
 }
 
-fn query_on(connection: &Connection) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
+fn query_on(
+    connection: &Connection,
+    deadline: std::time::Instant,
+) -> anyhow::Result<(Compositor, Vec<OutputRect>)> {
     let mut queue = connection.new_event_queue::<Report>();
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
     let mut report = Report::default();
-    queue.roundtrip(&mut report).context(UNASKED)?;
-    let Some(compositor) = report.announced.compositor() else {
-        return Ok(None);
-    };
+    super::bounded_roundtrip(connection, &mut queue, &mut report, deadline).context(UNASKED)?;
+    let compositor = report.announced.compositor().unwrap_or(Compositor::Generic);
     let name = compositor.name();
-    let manager = report
-        .manager
-        .clone()
-        .with_context(|| format!("{name} did not announce zxdg_output_manager_v1"))?;
-    for index in 0..report.outputs.len() {
-        let xdg = manager.get_xdg_output(&report.outputs[index].0, &qh, index);
-        report.outputs[index].1 = Some(xdg);
+    let count = report.outputs.len();
+    if let Some(manager) = report.manager.clone() {
+        for index in 0..count {
+            let xdg = manager.get_xdg_output(&report.outputs[index].0, &qh, index);
+            report.outputs[index].1 = Some(xdg);
+        }
+    } else if matches!(compositor, Compositor::KWin | Compositor::Mutter) {
+        anyhow::bail!("{name} did not announce zxdg_output_manager_v1");
     }
-    queue
-        .roundtrip(&mut report)
+    super::bounded_roundtrip(connection, &mut queue, &mut report, deadline)
         .with_context(|| format!("{name}'s output layout could not be read"))?;
-    Ok(Some((
-        compositor,
-        report.outputs.into_iter().map(|o| o.2).collect(),
-    )))
+    anyhow::ensure!(
+        !report.changed && count == report.outputs.len(),
+        "layout_changed: outputs changed while reading geometry"
+    );
+    let mut outputs: Vec<_> = report.outputs.into_iter().map(|o| o.2).collect();
+    if report.manager.is_none() {
+        fallback_mode(&mut outputs)?;
+    }
+    anyhow::ensure!(
+        outputs.iter().all(|o| o.positioned && o.transform <= 7),
+        "geometry_unavailable: missing Wayland output position or unknown transform"
+    );
+    Ok((compositor, outputs))
 }
 
 #[cfg(test)]
@@ -459,6 +488,8 @@ mod tests {
             mode_width: mode.0,
             mode_height: mode.1,
             quarter_turned: false,
+            positioned: true,
+            ..Default::default()
         }
     }
 
@@ -777,11 +808,14 @@ mod tests {
         }
     }
 
-    fn query_script(script: Script) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
+    fn query_script(script: Script) -> anyhow::Result<(Compositor, Vec<OutputRect>)> {
         let (client, server) = UnixStream::pair().unwrap();
         let compositor = std::thread::spawn(move || serve(server, script));
         let connection = Connection::from_backend(Backend::connect(client).unwrap());
-        let result = query_on(&connection);
+        let result = query_on(
+            &connection,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
         drop(connection);
         compositor.join().unwrap();
         result
@@ -801,7 +835,6 @@ mod tests {
             logical: vec![(864, 0, 1920, 1080), (-100, 50, 1280, 720)],
             ..Script::default()
         })
-        .unwrap()
         .unwrap();
         assert_eq!(compositor, Compositor::KWin);
         let frame = frame_of(Compositor::KWin, &outputs).unwrap();
@@ -812,13 +845,19 @@ mod tests {
     }
 
     #[test]
-    fn a_compositor_that_is_neither_kwin_nor_mutter_has_no_layout_here() {
+    fn xdg_output_provides_a_pure_wayland_layout_without_x11() {
         let outputs = query_script(Script {
             globals: vec!["wl_output", "zxdg_output_manager_v1"],
+            logical: vec![(-200, -40, 1000, 600)],
             ..Script::default()
         })
         .unwrap();
-        assert_eq!(outputs, None);
+        assert_eq!(outputs.0, Compositor::Generic);
+        let frame = frame_of(outputs.0, &outputs.1).unwrap();
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height),
+            (-200, -40, 1000, 600)
+        );
     }
 
     /// What GNOME Shell 48 announces, in its order, up to the protocols that
@@ -839,7 +878,6 @@ mod tests {
             logical: vec![(0, 0, 2560, 1440)],
             ..Script::default()
         })
-        .unwrap()
         .unwrap();
         assert_eq!(compositor, Compositor::Mutter);
         let frame = frame_of(compositor, &outputs).unwrap();
@@ -859,10 +897,41 @@ mod tests {
                 "gtk_shell1",
                 "zwlr_layer_shell_v1",
             ],
+            logical: vec![(-200, -40, 1000, 600)],
             ..Script::default()
         })
         .unwrap();
-        assert_eq!(outputs, None);
+        assert_eq!(outputs.0, Compositor::Generic);
+        let frame = frame_of(outputs.0, &outputs.1).unwrap();
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height),
+            (-200, -40, 1000, 600)
+        );
+    }
+
+    #[test]
+    fn only_one_known_mode_can_replace_a_missing_logical_layout() {
+        let mut mode = OutputRect {
+            mode_width: 3840,
+            mode_height: 2160,
+            scale: 2,
+            quarter_turned: true,
+            transform: 1,
+            ..Default::default()
+        };
+        fallback_mode(std::slice::from_mut(&mut mode)).unwrap();
+        assert_eq!((mode.width, mode.height), (1080, 1920));
+        assert!(fallback_mode(&mut [mode.clone(), mode]).is_err());
+        assert!(fallback_mode(&mut [OutputRect::default()]).is_err());
+    }
+
+    #[test]
+    fn an_unresponsive_wayland_registry_has_a_deadline() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_backend(Backend::connect(client).unwrap());
+        let start = std::time::Instant::now();
+        assert!(query_on(&connection, start + std::time::Duration::from_millis(30)).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

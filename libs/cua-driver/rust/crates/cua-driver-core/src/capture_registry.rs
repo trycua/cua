@@ -13,9 +13,6 @@
 //!
 //! The registry grants no screenshot or action permission. Callers must pass
 //! already-authorized PNG bytes and must independently authorize every action.
-//! In particular, this foundation is not wired into platform adapters, action
-//! dispatch, session hooks, or permission checks. That P1 integration remains
-//! required before a capture ID can authorize or drive any production action.
 //! Target-specific bounds and coordinate semantics must be revalidated there.
 //!
 //! TTL cleanup is bounded and lazy: [`CaptureService::prune_expired`] scans at
@@ -157,23 +154,52 @@ impl EncodedScreenshotDimensions {
     }
 }
 
-/// Dimensions of the full-resolution native frame used by action coordinates.
-///
-/// These may differ from [`EncodedScreenshotDimensions`] when a screenshot is
-/// downscaled. They are metadata for later integration; this inert registry
-/// does not claim that the action frame matches the target's current bounds.
+/// Opaque platform observation, compared for equality alongside native size.
+/// This is independent of the image digest. Equal pixels can address different
+/// monitors, and an unchanged window may repaint or move.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameStamp([u8; 32]);
+
+impl FrameStamp {
+    pub fn from_digest(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+
+    /// For backends whose current freshness check is the native size alone.
+    pub fn dimensions(width: u32, height: u32) -> Self {
+        Self(
+            Sha256::new()
+                .chain_update(width.to_le_bytes())
+                .chain_update(height.to_le_bytes())
+                .finalize()
+                .into(),
+        )
+    }
+}
+
+/// Full-resolution frame used by actions, with the same stamp required at
+/// publication and admission. Encoded screenshots can be smaller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeActionDimensions {
     width: u32,
     height: u32,
+    stamp: FrameStamp,
 }
 
 impl NativeActionDimensions {
     pub fn new(width: u32, height: u32) -> Result<Self, CaptureStoreError> {
+        Self::stamped(width, height, FrameStamp::dimensions(width, height))
+    }
+
+    pub fn stamped(width: u32, height: u32, stamp: FrameStamp) -> Result<Self, CaptureStoreError> {
         if width == 0 || height == 0 {
             return Err(CaptureStoreError::InvalidNativeActionDimensions);
         }
-        Ok(Self { width, height })
+        Ok(Self {
+            width,
+            height,
+            stamp,
+        })
     }
 
     pub fn width(self) -> u32 {
@@ -1915,6 +1941,37 @@ mod tests {
             .registry
             .read_for_perception(foreign_id, &foreign)
             .is_ok());
+    }
+
+    #[test]
+    fn equal_size_different_stamp_refuses_preview_and_dispatch_without_spending() {
+        let service = CaptureService::new(config(4, 10_000)).unwrap();
+        let target = CaptureTarget::PrimaryDesktop;
+        let mut published = publication(png(2, 2, 1), target.clone(), "desk", 1);
+        let frame = |value| {
+            NativeActionDimensions::stamped(2, 2, FrameStamp::from_digest([value; 32])).unwrap()
+        };
+        published.native_action_dimensions = frame(1);
+        let id = service.publish(published).unwrap();
+        let request = |value| {
+            let mut r = action_request(
+                id,
+                service.binding("desk", 1).unwrap(),
+                target.clone(),
+                (2, 2),
+            );
+            r.current_native_action_dimensions = frame(value);
+            r
+        };
+        assert_eq!(
+            service.preview_action(request(2)).unwrap_err(),
+            CaptureActionError::NativeActionFrameMismatch
+        );
+        assert_eq!(
+            service.admit_action(request(2)).unwrap_err(),
+            CaptureActionError::NativeActionFrameMismatch
+        );
+        assert!(service.admit_action(request(1)).is_ok());
     }
 
     #[test]

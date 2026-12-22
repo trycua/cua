@@ -127,6 +127,11 @@ pub mod terminal;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod at_point_policy;
 
+// Pure screen-lock probe ordering, session matching, admission decisions, and
+// guard wrapper; un-gated so their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod screen_lock;
+
 #[cfg(target_os = "linux")]
 pub mod xauth;
 
